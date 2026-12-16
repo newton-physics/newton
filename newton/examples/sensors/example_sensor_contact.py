@@ -23,6 +23,8 @@ Runs:
 - `python -m newton.examples sensor_contact`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -30,6 +32,8 @@ import newton
 import newton.examples
 from newton.sensors import SensorContact
 from newton.tests.unittest_utils import find_nonfinite_members
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -56,9 +60,7 @@ class Example:
         # finalize model
         self.model = builder.finalize()
 
-        self.flap_contact_sensor = SensorContact(
-            self.model, sensing_shapes="*Flap", verbose=True, request_contact_attributes=False
-        )
+        self.flap_contact_sensor = SensorContact(self.model, sensing_shapes="*Flap", verbose=True)
 
         # String patterns return matches in ascending shape index order.
         # Plate1 has a lower index than Plate2 (added first), so row 0 → Plate1, row 1 → Plate2.
@@ -70,17 +72,21 @@ class Example:
             counterpart_shapes=counterpart_labels,
             measure_total=False,
             verbose=True,
-            request_contact_attributes=False,
         )
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.use_schur_complement = True
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
+            )
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -89,14 +95,11 @@ class Example:
                 cone="pyramidal",
                 impratio=1,
             )
-
-        # used for storing contact info required by contact sensor
-        self.collision_pipeline = newton.CollisionPipeline(
-            self.model,
-            rigid_contact_max=self.solver.get_max_contact_count() if self.solver_type == "mujoco" else None,
-            soft_contact_max=0,
-        )
-        self.contacts = self.collision_pipeline.contacts()
+            # used for storing contact info required by contact sensor
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
+            )
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = self.solver.observables(
             contacts=self.contacts, kinds=self.plate_contact_sensor.solver_observable_kinds
         )
@@ -160,8 +163,9 @@ class Example:
         self.viewer.apply_forces(self.state_0)
         wp.copy(self.contact_state.body_q, self.state_0.body_q)
         wp.copy(self.contact_state.body_qd, self.state_0.body_qd)
+        contacts = None if self.collision_pipeline is None else self.contacts
         self.solver.step(
-            self.state_0, self.state_1, self.control, self.contacts, self.sim_dt, observables=self.solver_observables
+            self.state_0, self.state_1, self.control, contacts, self.sim_dt, observables=self.solver_observables
         )
         # Keep state identities stable for graph replay while retaining input poses.
         self.state_0.assign(self.state_1)
@@ -192,7 +196,7 @@ class Example:
             self.plates_touched[i] = True
             plate_label = self.model.shape_label[plate_shape]
             counterpart_label = self.model.shape_label[counterpart_shape]
-            print(f"Plate {plate_label} was touched by counterpart {counterpart_label}")
+            logger.info("Plate %s was touched by counterpart %s", plate_label, counterpart_label)
             self._set_shape_colors({plate_shape: self.shape_colors[counterpart_label]})
 
         self.flap_contact_sensor.update(self.contact_state, self.contacts, observables=self.solver_observables)
@@ -210,7 +214,7 @@ class Example:
         self.plates_touched = 2 * [False]
         self.viewer.log_scalar("Flap Contact Force", 0.0, clear=True)
 
-        print("Resetting")
+        logger.info("Resetting")
         # Restore initial joint positions and velocities in-place.
         self.state_0.joint_q.assign(self.initial_joint_q)
         self.state_0.joint_qd.assign(self.initial_joint_qd)

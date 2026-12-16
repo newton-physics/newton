@@ -30,6 +30,7 @@ Runs:
 - `python -m newton.examples basic_plotting --world-count 4`
 """
 
+import logging
 import warnings
 
 import numpy as np
@@ -37,6 +38,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -61,8 +64,8 @@ class Example:
 
         builder = newton.ModelBuilder()
         builder.rigid_gap = humanoid.rigid_gap
-        builder.replicate(humanoid, args.world_count)
         builder.add_ground_plane()
+        builder.replicate(humanoid, args.world_count)
 
         self.model = builder.finalize()
 
@@ -192,20 +195,29 @@ class Example:
 
         fig.tight_layout()
         fig.savefig("solver_convergence.png", dpi=150)
-        print("Diagnostics plot saved to solver_convergence.png")
+        logger.info("Diagnostics plot saved to solver_convergence.png")
 
     def _print_summary(self):
-        """Print a text summary of diagnostics data."""
+        """Log a text summary of diagnostics data."""
         n = len(self.log_iterations)
         if n == 0:
-            print("\nSimulation diagnostics summary: no steps recorded.")
+            logger.info("Simulation diagnostics summary: no steps recorded.")
             return
         iters = np.array(self.log_iterations)
-        print(f"\nSimulation diagnostics summary ({n} steps):")
-        print(f"  Iterations (max):   mean={np.mean(iters):.1f}, peak={np.max(iters):.0f}")
-        print(f"  Kinetic E [J]:    final={self.log_energy_kinetic[-1]:.4f}")
-        print(f"  Potential E [J]:  final={self.log_energy_potential[-1]:.4f}")
-        print(f"  Constraints:        mean={np.mean(self.log_nefc):.1f}, peak={np.max(self.log_nefc):.1f}")
+        logger.info(
+            "Simulation diagnostics summary (%d steps):\n"
+            "  Iterations (max):   mean=%.1f, peak=%.0f\n"
+            "  Kinetic E [J]:    final=%.4f\n"
+            "  Potential E [J]:  final=%.4f\n"
+            "  Constraints:        mean=%.1f, peak=%.1f",
+            n,
+            np.mean(iters),
+            np.max(iters),
+            self.log_energy_kinetic[-1],
+            self.log_energy_potential[-1],
+            np.mean(self.log_nefc),
+            np.max(self.log_nefc),
+        )
 
     def gui(self, ui):
         n = len(self.log_iterations)

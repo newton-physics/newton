@@ -31,7 +31,13 @@ from newton.solvers.experimental.coupled import (
     SolverCoupledProxy,
 )
 from newton.tests._deformable_test_utils import _add_curve, _add_surface, _add_test_anchored_cable, _add_volume
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 
 @wp.kernel(enable_backward=False)
@@ -352,6 +358,22 @@ class _StepCountingCopySolver(SolverBase, CouplingInterface):
             wp.copy(state_out.particle_qd, state_in.particle_qd)
 
 
+class _ProxyHeightRecordingSolver(SolverBase, CouplingInterface):
+    """Test destination that records the proxy body height each step sees and writes no proxy rows."""
+
+    instances: ClassVar[dict[str, "_ProxyHeightRecordingSolver"]] = {}
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.proxy_row = int(np.flatnonzero(model.body_flags.numpy() & int(newton.BodyFlags.PROXY))[0])
+        self.heights = []
+        self.instances[model.name] = self
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        del state_out, control, contacts, dt
+        self.heights.append(float(state_in.body_q.numpy()[self.proxy_row][2]))
+
+
 class _EffectiveMassCountingSolver(_StepCountingCopySolver):
     """Copy solver that counts effective-mass evaluations and keeps the default refresh flags."""
 
@@ -665,8 +687,6 @@ class TestModelView(unittest.TestCase):
 
     def test_state_creation_respects_view_count_overrides(self):
         """view.state() should size state arrays from view-local counts."""
-        with self.assertWarns(DeprecationWarning):
-            self.model.request_state_attributes("body_qdd", "body_parent_f")
         view = ModelView(self.model, "test")
         view.body_count = 1
 
@@ -675,8 +695,6 @@ class TestModelView(unittest.TestCase):
         self.assertEqual(state.body_count, 1)
         self.assertEqual(state.body_qd.shape[0], 1)
         self.assertEqual(state.body_f.shape[0], 1)
-        self.assertEqual(state.body_qdd.shape[0], 1)
-        self.assertEqual(state.body_parent_f.shape[0], 1)
 
     def test_state_creation_respects_view_zero_count(self):
         """view.state() should clear state fields hidden by view-local counts."""
@@ -915,8 +933,6 @@ class TestSolverCoupledResetMask(unittest.TestCase):
                 builder.add_world(world)
                 builder.add_world(world)
                 model = builder.finalize(device="cpu")
-                with self.assertWarns(DeprecationWarning):
-                    model.request_state_attributes("body_qdd", "body_parent_f")
                 coupled = SolverCoupled(
                     model,
                     [SolverCoupled.Entry("recording", _ResetRecordingCopySolver, bodies=range(3), substeps=2)],
@@ -932,11 +948,8 @@ class TestSolverCoupledResetMask(unittest.TestCase):
                 for index, entry_state in enumerate(entry_states, start=1):
                     entry_state.body_qd.assign(spatial((100 * index + 1, 100 * index + 2, 100 * index + 3)))
                     entry_state.body_f.assign(spatial((100 * index + 4, 100 * index + 5, 100 * index + 6)))
-                    entry_state.body_qdd.fill_(100 * index + 7)
-                    entry_state.body_parent_f.fill_(100 * index + 8)
                     before[entry_state] = {
-                        name: getattr(entry_state, name).numpy().copy()
-                        for name in ("body_qd", "body_f", "body_qdd", "body_parent_f")
+                        name: getattr(entry_state, name).numpy().copy() for name in ("body_qd", "body_f")
                     }
                 parent_before = {name: getattr(parent, name).numpy().copy() for name in ("body_qd", "body_f")}
                 coupled._entry_output_state_valid = True
@@ -953,7 +966,7 @@ class TestSolverCoupledResetMask(unittest.TestCase):
                     expected_qd = before[entry_state]["body_qd"].copy()
                     expected_qd[list(selected_rows)] = parent_before["body_qd"][list(selected_rows)]
                     np.testing.assert_array_equal(entry_state.body_qd.numpy(), expected_qd)
-                    for name in ("body_f", "body_qdd", "body_parent_f"):
+                    for name in ("body_f",):
                         expected = before[entry_state][name].copy()
                         expected[list(selected_rows)] = 0.0
                         np.testing.assert_array_equal(getattr(entry_state, name).numpy(), expected)
@@ -1342,6 +1355,38 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertEqual(view.attachment_particle_body_count, 1)
         np.testing.assert_array_equal(view.attachment_particle_body_body.numpy(), [0])
         np.testing.assert_array_equal(view.attachment_particle_body_particle.numpy(), [owned_particle])
+
+    def test_compact_views_hide_cameras(self):
+        """Hide cameras from compact entry views, whose body indices no longer match the model."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body_a = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body_b = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_camera(body_b, label="mounted")
+        builder.add_camera(-1, label="fixed")
+        external_particle = builder.add_particle(pos=wp.vec3(), vel=wp.vec3(), mass=1.0)
+        owned_particle = builder.add_particle(pos=wp.vec3(), vel=wp.vec3(), mass=1.0)
+        builder.color()
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model,
+            (
+                SolverCoupled.Entry("other", _StepCountingCopySolver, particles=(external_particle,)),
+                SolverCoupled.Entry(
+                    "vbd",
+                    lambda view: SolverVBD(view, iterations=0),
+                    bodies=(body_a, body_b),
+                    particles=(owned_particle,),
+                ),
+            ),
+        )
+        view = coupled.view("vbd")
+        self.assertEqual(model.camera_count, 2)
+        self.assertEqual(view.camera_count, 0)
+        self.assertEqual(view.camera_body.shape[0], 0)
+        self.assertEqual(view.camera_label, [])
+        self.assertEqual(len(model.camera_label), 2)
 
     def test_noncompact_views_hide_cross_entry_attachments(self):
         """Filter attachment ownership even when an owned joint's out-of-entry child prevents compaction."""
@@ -1944,12 +1989,9 @@ class TestSolverCoupledBasic(unittest.TestCase):
         np.testing.assert_allclose(body_q[base, :3], [0.0, 0.0, 0.0], atol=1.0e-6)
         self.assertLess(body_q[child, 2], -0.01)
 
+    @requires(*MUJOCO_MODULES)
     def test_split_articulation_mujoco_child_moves_with_parent(self):
         """Let SolverMuJoCo step a split child through its synthesized FREE root joint."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError as exc:
-            self.skipTest(str(exc))
         model, parent, child, root = self._split_pair_model()
 
         coupled = SolverCoupled(
@@ -1966,12 +2008,9 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertLess(body_q[parent, 2], -0.01)
         np.testing.assert_allclose(body_q[child, 2], body_q[parent, 2], atol=1.0e-4)
 
+    @requires(*MUJOCO_MODULES)
     def test_uneven_world_selection_solver_error_names_entry(self):
         """Explain uneven entry views when a solver requiring identical worlds rejects them."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError as exc:
-            self.skipTest(str(exc))
         builder = newton.ModelBuilder()
         bodies = []
         for _ in range(2):
@@ -2821,6 +2860,50 @@ class TestSolverCoupledBasic(unittest.TestCase):
         np.testing.assert_allclose(solver.dt_values, [0.1, 0.1, 0.1])
         np.testing.assert_allclose(state.particle_qd.numpy()[0], np.array([0.0, 6.0, 0.0]))
 
+    def test_entry_scratch_substeps_see_synchronized_proxy_pose(self):
+        """Every substep of a non-in-place entry sees the proxy pose synchronized for the coupled step."""
+        _ProxyHeightRecordingSolver.instances.clear()
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        source_body = builder.add_body(mass=1.0)
+        recorder_body = builder.add_body(mass=1.0)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupledProxy(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="source", solver=SolverSemiImplicit, bodies=[source_body]),
+                SolverCoupled.Entry(
+                    name="recorder",
+                    solver=_ProxyHeightRecordingSolver,
+                    bodies=[recorder_body],
+                    substeps=2,
+                    in_place=False,
+                ),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[
+                    SolverCoupledProxy.Proxy(
+                        source="source",
+                        destination="recorder",
+                        bodies=[source_body],
+                        mode="staggered",
+                        collision_pipeline=lambda _view: None,
+                    )
+                ]
+            ),
+        )
+
+        state_0, state_1 = model.state(), model.state()
+        synced_heights = []
+        for _ in range(2):
+            coupled.step(state_0, state_1, control=None, contacts=None, dt=0.1)
+            # Staggered proxies see the source's end-of-step pose.
+            synced_heights.append(float(state_1.body_q.numpy()[source_body][2]))
+            state_0, state_1 = state_1, state_0
+
+        heights = _ProxyHeightRecordingSolver.instances["recorder"].heights
+        np.testing.assert_allclose(heights, np.repeat(synced_heights, 2), atol=1.0e-6)
+
     def test_particle_views_deactivate_non_owned_particles(self):
         """Each particle owner view should expose only its owned particles as active."""
         builder = newton.ModelBuilder()
@@ -3152,12 +3235,8 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
                     atol=1.0e-6,
                 )
 
+    @requires(*MUJOCO_MODULES)
     def test_effective_inertia_preserves_anisotropic_free_body_inertia(self):
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError as exc:
-            self.skipTest(str(exc))
-
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         body = builder.add_link(
             mass=2.0,
@@ -3184,13 +3263,9 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
         np.testing.assert_allclose(effective_mass.numpy(), model.body_mass.numpy(), rtol=1.0e-5)
         np.testing.assert_allclose(effective_inertia.numpy(), model.body_inertia.numpy(), rtol=1.0e-5)
 
+    @requires(*MUJOCO_MODULES)
     def test_proxy_effective_mass_follows_armature(self):
         """Refresh a MuJoCo source's proxy mass after an armature change."""
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError as exc:
-            self.skipTest(str(exc))
-
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
         joint = builder.add_joint_revolute(
@@ -3226,12 +3301,8 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
         coupled.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
         self.assertGreater(proxy_mass(), 10.0 * before)
 
+    @requires(*MUJOCO_MODULES)
     def test_gravity_acceleration_hook_uses_body_gravcomp(self):
-        try:
-            SolverMuJoCo.import_mujoco()
-        except ImportError as exc:
-            self.skipTest(str(exc))
-
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0), up_axis=newton.Axis.Z)
         SolverMuJoCo.register_custom_attributes(builder)
 
@@ -3450,8 +3521,7 @@ def _harvest_comoving_proxy_contact(
 
     Without gravity, the particle slightly penetrates the box top and moves up at
     ``particle_speed``, which defaults to ``speed`` (no relative motion). The VBD entry uses
-    closing-only contact damping: the penalty pushes the particle out of the box over the step, and
-    the default two-sided damping would damp that separation. With ``proxy="body"``
+    closing-only contact damping, so the penalty can push the particle out freely. With ``proxy="body"``
     the box is the proxy and the VBD destination entry simulates the particle; the harvested
     proxy-body force is returned. With ``proxy="particle"`` the roles are swapped and the
     harvested proxy-particle force is returned.
@@ -3490,7 +3560,7 @@ def _harvest_comoving_proxy_contact(
             ),
             SolverCoupled.Entry(
                 name="vbd",
-                solver=lambda view: _RecordingVBD(view, iterations=4, soft_contact_damping_bidirectional=False),
+                solver=lambda view: _RecordingVBD(view, iterations=4),
                 bodies=[] if proxy_bodies else [body],
                 particles=[] if proxy_particles else [0],
                 substeps=vbd_substeps,
@@ -4360,6 +4430,22 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [1.0, 0.5])
         np.testing.assert_allclose(self.model.particle_mass.numpy(), [2.0, 2.0])
 
+    def test_particle_properties_keep_view_particle_masses(self):
+        """Particle property updates keep scaled proxy masses and zero masses of particles another entry owns."""
+        _ParticleForceRecordingSolver.instances.clear()
+        coupled = self._make_coupled()
+        src_view = coupled.view("src")
+        dst_view = coupled.view("dst")
+
+        self.model.particle_mass.assign([4.0, 2.0])
+        self.model.particle_inv_mass.assign([0.25, 0.5])
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+        np.testing.assert_allclose(src_view.particle_mass.numpy(), [4.0, 0.0])
+        np.testing.assert_allclose(src_view.particle_inv_mass.numpy(), [0.25, 0.0])
+        np.testing.assert_allclose(dst_view.particle_mass.numpy(), [2.0, 2.0])
+        np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [0.5, 0.5])
+
     def test_particle_proxy_feedback_is_applied_on_next_step(self):
         _ParticleForceRecordingSolver.instances.clear()
         coupled = self._make_coupled()
@@ -4523,6 +4609,42 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         self.assertEqual(src_view.particle_flags.numpy()[0] & proxy_flag, 0)
         self.assertNotEqual(dst_view.particle_flags.numpy()[0] & proxy_flag, 0)
         self.assertEqual(self.model.particle_flags.numpy()[0] & proxy_flag, 0)
+
+    def test_particle_flags_notify_refreshes_view_flags_in_place(self):
+        """PARTICLE_PROPERTIES re-derives view-local particle flags while keeping disabled and proxy marks."""
+        coupled = self._make_coupled()
+        active = int(newton.ParticleFlags.ACTIVE)
+        proxy = int(newton.ParticleFlags.PROXY)
+        views = {name: coupled.view(name) for name in ("src", "dst")}
+        pointers = {name: view.particle_flags.ptr for name, view in views.items()}
+
+        def view_flags(name):
+            local_to_global = coupled._entries[name].particle_local_to_global.numpy()
+            return dict(zip(local_to_global.tolist(), views[name].particle_flags.numpy().tolist(), strict=True))
+
+        def check(parent_flags):
+            src, dst = view_flags("src"), view_flags("dst")
+            # src owns particle 0; particle 1 belongs to dst and stays disabled in the src view.
+            self.assertEqual(src[0], parent_flags[0])
+            self.assertEqual(src.get(1, 0) & active, 0)
+            # dst owns particle 1 and keeps particle 0 as a proxy.
+            self.assertEqual(dst[1], parent_flags[1])
+            self.assertEqual(dst[0], parent_flags[0] | proxy)
+            for name, view in views.items():
+                self.assertEqual(view.particle_flags.ptr, pointers[name])
+
+        flags = self.model.particle_flags.numpy()
+        check(flags)
+
+        flags[:] &= ~active
+        self.model.particle_flags.assign(flags)
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        check(flags)
+
+        flags[:] |= active
+        self.model.particle_flags.assign(flags)
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        check(flags)
 
     def test_xpbd_ignores_proxy_proxy_particle_contacts(self):
         flags = int(newton.ParticleFlags.ACTIVE) | int(newton.ParticleFlags.PROXY)
@@ -4691,6 +4813,28 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         self.assertEqual(view.vbd.namespace_marker, model.vbd.namespace_marker)
         self.assertEqual(view.vbd.dahl_eps_max.shape[0], view.joint_count)
         np.testing.assert_array_equal(view.vbd.dahl_eps_max.numpy(), parent_dahl_eps_max[vbd_joint_order])
+
+    @requires(*MUJOCO_MODULES)
+    def test_deprecated_condim_edits_reach_compact_entries(self):
+        """Apply edits of the deprecated ``mujoco:condim`` copy before the entry views are built."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        for i in range(4):
+            body = builder.add_body(xform=wp.transform((float(i), 0.0, 1.0), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device="cpu")
+        with self.assertWarns(newton.NewtonDeprecationWarning):
+            model.mujoco.condim.fill_(4)
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="src", solver=SolverXPBD, bodies=[0, 1]),
+                SolverCoupled.Entry(name="dst", solver=SolverMuJoCo, bodies=[2, 3]),
+            ],
+        )
+
+        np.testing.assert_array_equal(coupled.solver("dst").mjw_model.geom_condim.numpy(), [4, 4])
 
     def test_compacted_custom_frequency_namespace_metadata_is_generic(self):
         builder = newton.ModelBuilder()
@@ -5121,6 +5265,98 @@ class TestSolverCoupledProxyPipelineCapacity(unittest.TestCase):
         count = int(contacts.rigid_contact_count.numpy()[0])
         self.assertGreater(count, 0)
         self.assertTrue(np.any(observables.contact_f.numpy()[:count, 2] != 0.0))
+
+
+class _ParticleTargetRecordingCopySolver(_StepCountingCopySolver):
+    """Copy solver that records the entry-local particle targets it receives."""
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        target_q = control.particle_target_q
+        self.particle_target_q = None if target_q is None else target_q.numpy().copy()
+        super().step(state_in, state_out, control, contacts, dt)
+
+
+class TestSolverCoupledKinematicParticles(unittest.TestCase):
+    def _model(self):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for i in range(3):
+            builder.add_particle(pos=(float(i), 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=1.0)
+        builder.particle_flags[2] |= int(ParticleFlags.KINEMATIC)
+        return builder.finalize(device="cpu")
+
+    def test_particle_targets_are_gathered_per_entry(self):
+        """Forward global particle targets to every particle-owning entry."""
+        model = self._model()
+        coupled = SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _ParticleTargetRecordingCopySolver, particles=[0, 1]),
+                SolverCoupled.Entry("b", _ParticleTargetRecordingCopySolver, particles=[2]),
+            ],
+        )
+        control = model.control()
+        targets = np.array([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0]], dtype=np.float32)
+        control.particle_target_q.assign(targets)
+        coupled.step(model.state(), model.state(), control, None, 0.01)
+        np.testing.assert_array_equal(coupled._entries["a"].solver.particle_target_q, targets)
+        np.testing.assert_array_equal(coupled._entries["b"].solver.particle_target_q, targets)
+
+    def test_unsupported_entry_ignores_foreign_kinematic_particles(self):
+        """Build an entry without kinematic support next to an entry that owns KINEMATIC particles."""
+
+        class _NoKinematicSolver(_StepCountingCopySolver):
+            def __init__(self, model):
+                super().__init__(model)
+                self._raise_if_kinematic_particles()
+
+        model = self._model()
+        SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _NoKinematicSolver, particles=[0, 1]),
+                SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2]),
+            ],
+        )
+        with self.assertRaises(NotImplementedError):
+            SolverCoupled(model, [SolverCoupled.Entry("a", _NoKinematicSolver, particles=[0, 1, 2])])
+
+    def test_substepped_entry_rejects_kinematic_particles(self):
+        """Refuse substeps > 1 for an entry owning active KINEMATIC particles, since targets are not interpolated."""
+        model = self._model()
+        with self.assertRaises(NotImplementedError):
+            SolverCoupled(
+                model,
+                [
+                    SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1]),
+                    SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2], substeps=2),
+                ],
+            )
+        SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1], substeps=2),
+                SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2]),
+            ],
+        )
+        # A KINEMATIC particle without ACTIVE is inactive and does not block substepping.
+        flags = model.particle_flags.numpy()
+        flags[2] = int(ParticleFlags.KINEMATIC)
+        model.particle_flags.assign(flags)
+        SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1]),
+                SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2], substeps=2),
+            ],
+        )
+
+    def test_mark_proxy_particles_rejects_kinematic(self):
+        """Refuse to turn a KINEMATIC particle into a coupling proxy."""
+        view = ModelView(self._model(), "test")
+        with self.assertRaises(ValueError):
+            view.mark_proxy_particles(wp.array([2], dtype=int, device="cpu"))
+        view.mark_proxy_particles(wp.array([0], dtype=int, device="cpu"))
+        self.assertTrue(view.particle_flags.numpy()[0] & int(ParticleFlags.PROXY))
 
 
 if __name__ == "__main__":

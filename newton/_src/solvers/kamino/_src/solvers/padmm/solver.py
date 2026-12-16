@@ -11,6 +11,9 @@ See the :mod:`newton._src.solvers.kamino.solvers.padmm` module for a detailed de
 
 from __future__ import annotations
 
+import dataclasses
+
+import numpy as np
 import warp as wp
 
 from ......sim import ModelFlags
@@ -21,20 +24,23 @@ from ...core.size import SizeKamino
 from ...dynamics.dual import DualProblem
 from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
+from ...linalg import DirectSolver, IterativeSolver, LLTBlockedRCMSolver, LLTBlockedSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
+from ..common import check_uniform_redundancy_config, has_kinematic_loops
 from .kernels import (
     _apply_dual_preconditioner_to_solution,
     _apply_dual_preconditioner_to_state,
-    _compute_complementarity_residuals,
     _compute_desaxce_correction,
     _compute_final_desaxce_correction,
     _compute_projection_argument,
     _compute_solution_vectors,
     _compute_velocity_bias,
+    _fill_rho_scale,
     _make_compute_infnorm_residuals_kernel,
     _make_project_dual_convergence_accel_kernel,
     _project_to_feasible_cone,
     _reset_solver_data,
+    _restore_uniform_regularization,
     _scale_warmstart_forces,
     _update_delassus_proximal_regularization,
     _update_delassus_proximal_regularization_sparse,
@@ -99,9 +105,16 @@ class PADMMSolver:
     See :class:`PADMMSolverConfig` for the full list of configuration options and their descriptions.
     """
 
+    _redundancy_handling_with_iterative_solvers: bool = False
+    """
+    Whether to keep the Delassus dual residual, the detection of redundant kinematic constraints and the
+    unpenalized bilateral rows with iterative linear solvers, for testing and experiments.
+    """
+
     def __init__(
         self,
         model: ModelKamino | None = None,
+        problem: DualProblem | None = None,
         config: list[PADMMSolver.Config] | PADMMSolver.Config | None = None,
         warmstart: PADMMWarmStartMode = PADMMWarmStartMode.NONE,
         use_acceleration: bool = True,
@@ -116,8 +129,7 @@ class PADMMSolver:
 
         Args:
             model: The model for which to allocate the solver data.
-            limits: The limits container associated with the model.
-            contacts: The contacts container associated with the model.
+            problem: The dual problem to be solved. Required if a model is provided.
             config: The solver config to use.
             warmstart: The warm-start mode to use for the solver.
             use_acceleration: Set to `True` to enable Nesterov acceleration.
@@ -135,12 +147,22 @@ class PADMMSolver:
         self._use_adaptive_penalty: bool = False
         self._use_graph_conditionals: bool = True
         self._collect_info: bool = False
+        self._info_world_mask: wp.array[wp.bool] | None = None
 
         # Declare the model size cache
         self._size: SizeKamino | None = None
 
         # Declare the solver data container
         self._data: PADMMData | None = None
+
+        # Declare the reference to the dual problem
+        self._problem: DualProblem | None = None
+
+        # Declare the detection of redundant kinematic joint constraints
+        self._redundant_joints: RedundantRowShift | None = None
+        self._redundant_joints_update: str = "checked"
+        self._kinematic_cts_offset: wp.array[wp.int32] | None = None
+        self._num_kinematic_cts: wp.array[wp.int32] | None = None
 
         # Declare the device cache
         self._device: wp.DeviceLike = None
@@ -149,6 +171,7 @@ class PADMMSolver:
         if model is not None:
             self.finalize(
                 model=model,
+                problem=problem,
                 config=config,
                 warmstart=warmstart,
                 use_acceleration=use_acceleration,
@@ -191,13 +214,37 @@ class PADMMSolver:
         """
         return self._device
 
+    @property
+    def detects_redundant_kinematics_once(self) -> bool:
+        """
+        Whether the redundant kinematic joint constraints are detected once, with :meth:`detect_redundant_kinematics`.
+        """
+        return self._redundant_joints is not None and self._redundant_joints_update == "once"
+
     ###
     # Public API
     ###
 
+    def detect_redundant_kinematics(self, problem: DualProblem) -> np.ndarray:
+        """
+        Detects the redundant kinematic joint constraints of a problem built at the default state of the model,
+        which are kept in the `"once"` update mode.
+
+        Args:
+            problem: The dual problem provided to :meth:`finalize`, built at the default state.
+
+        Returns:
+            The number of dropped constraints of each world.
+        """
+        if not self.detects_redundant_kinematics_once:
+            raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
+        self._update_redundant_rows(problem, detect=True, shift_matrix=False)
+        return self._redundant_joints.shifted.numpy().sum(axis=1)
+
     def finalize(
         self,
         model: ModelKamino | None = None,
+        problem: DualProblem | None = None,
         config: list[PADMMSolver.Config] | PADMMSolver.Config | None = None,
         warmstart: PADMMWarmStartMode = PADMMWarmStartMode.NONE,
         use_acceleration: bool = True,
@@ -209,8 +256,7 @@ class PADMMSolver:
 
         Args:
             model: The model for which to allocate the solver data.
-            limits: The limits container associated with the model.
-            contacts: The contacts container associated with the model.
+            problem: The dual problem to be solved, on which all subsequent solves must be performed.
             config: The solver config to use.
             warmstart: The warm-start mode to use for the solver.
             use_acceleration: Set to `True` to enable Nesterov acceleration.
@@ -221,14 +267,17 @@ class PADMMSolver:
                 will increase memory consumption and reduce wall-clock time.
         """
 
-        # Ensure the model is valid
+        # Ensure the model and the problem are valid
         if model is None:
             raise ValueError("A model of type `ModelKamino` must be provided to allocate the Delassus operator.")
         elif not isinstance(model, ModelKamino):
             raise ValueError("Invalid model provided. Must be an instance of `ModelKamino`.")
+        if not isinstance(problem, DualProblem):
+            raise ValueError("A problem of type `DualProblem` must be provided.")
 
-        # Cache a reference to the model size meta-data container
+        # Cache references to the model size meta-data container and the dual problem
         self._size = model.size
+        self._problem = problem
 
         # Use the model's device
         self._device = model.device
@@ -241,6 +290,24 @@ class PADMMSolver:
         elif len(self._config) == 0:
             self._config = self._check_config(model, None)
 
+        # Keep the standard handling of redundant constraints with iterative linear solvers
+        # NOTE: These leave the null space of the Delassus matrix mostly unresolved without affecting the motion,
+        # while the shift makes them resolve it inexactly and the Delassus dual residual misses their inaccuracy
+        iterative = problem.sparse or isinstance(problem.delassus.solver, IterativeSolver)
+        if iterative and not self._redundancy_handling_with_iterative_solvers:
+            self._config = [
+                dataclasses.replace(
+                    c,
+                    dual_residual_mode="standard",
+                    detect_redundant_kinematics=False,
+                    unpenalized_bilateral_rows=False,
+                )
+                for c in self._config
+            ]
+
+        # Direct solvers on the dense Delassus matrix can skip the worlds that converged
+        self._skip_converged_solves = not problem.sparse and isinstance(problem.delassus.solver, DirectSolver)
+
         # Cache high-level solver options shared across all worlds
         self._warmstart = warmstart
         self._use_acceleration = use_acceleration
@@ -251,6 +318,9 @@ class PADMMSolver:
         self._use_adaptive_penalty = any(
             PADMMPenaltyUpdate.from_string(c.penalty_update_method) != PADMMPenaltyUpdate.FIXED for c in self._config
         )
+
+        # Check if any world scales the penalty of the bilateral joint rows
+        self._scale_joint_rho = any(c.unpenalized_bilateral_rows for c in self._config)
 
         # Compute the largest max iterations across all worlds
         # NOTE: This is needed to allocate the solver
@@ -267,6 +337,12 @@ class PADMMSolver:
             device=self._device,
         )
 
+        # Solver info is collected inside the iteration loop, which may be a
+        # conditional graph body where allocation is not allowed.
+        self._info_world_mask = None
+        if self._collect_info:
+            self._info_world_mask = wp.ones((self._size.num_worlds,), dtype=wp.bool, device=self._device)
+
         # Write algorithm configs into device memory
         configs = [convert_config_to_struct(c) for c in self._config]
         with wp.ScopedDevice(self._device):
@@ -276,12 +352,45 @@ class PADMMSolver:
         self._initialize_solver_kernel = make_initialize_solver_kernel(self._use_acceleration)
         self._collect_solver_info_kernel = make_collect_solver_info_kernel(self._use_acceleration)
         self._collect_solver_info_kernel_sparse = make_collect_solver_info_kernel_sparse(self._use_acceleration)
+        delassus_dual_residual = self._config[0].dual_residual_mode == "delassus"
         self._update_dual_variables_and_compute_primal_dual_residuals_kernel = (
-            make_update_dual_variables_and_compute_primal_dual_residuals(self._use_acceleration)
+            make_update_dual_variables_and_compute_primal_dual_residuals(
+                self._use_acceleration, delassus_dual_residual, self._config[0].contact_primal_relative_tolerance
+            )
         )
         tile_size = get_tile_size(self._size.max_of_max_total_cts)
         block_dim = get_block_dim(tile_size, ratio=2, min_size=1)
-        self._project_dual_convergence_accel_kernel = _make_project_dual_convergence_accel_kernel(block_dim)
+        self._project_dual_convergence_accel_kernel = _make_project_dual_convergence_accel_kernel(
+            block_dim, delassus_dual_residual, self._config[0].contact_primal_relative_tolerance
+        )
+
+        # Allocate the detection of redundant kinematic joint constraints if enabled and the model has loops
+        self._redundant_joints = None
+        check_uniform_redundancy_config(self._config, "PADMM")
+        if self._config[0].detect_redundant_kinematics and has_kinematic_loops(model):
+            self._kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
+            self._num_kinematic_cts = model.info.num_joint_kinematic_cts
+            self._redundant_joints_update = self._config[0].redundant_kinematics_update
+
+            # Check the redundant rows in the buffers of the dense Delassus factorization, recomputed right after
+            check = self._redundant_joints_update == "checked"
+            factor_scratch = block_scratch = None
+            solver = None if problem.sparse or not check else problem.delassus.solver
+            if isinstance(solver, (LLTBlockedSolver, LLTBlockedRCMSolver)):
+                factor_scratch = solver.L
+            if isinstance(solver, LLTBlockedRCMSolver):
+                block_scratch = solver.A_hat
+
+            self._redundant_joints = RedundantRowShift(
+                num_worlds=self._size.num_worlds,
+                max_rows=self._size.max_of_num_kinematic_joint_cts,
+                threshold=self._config[0].redundant_kinematics_pivot_threshold,
+                check=check,
+                sparse=problem.sparse,
+                factor_scratch=factor_scratch,
+                block_scratch=block_scratch,
+                device=self._device,
+            )
 
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         """Accept model changes, which need no backend-specific handling."""
@@ -299,6 +408,10 @@ class PADMMSolver:
         This does not modify the scratch solver state (`self._data.state`), since that is
         unconditionally reinitialized by `coldstart()`/`warmstart()`.
         """
+        # Detect the redundant joint rows again at the next solve, unless they are only detected once
+        if self._redundant_joints is not None and self._redundant_joints_update != "once":
+            self._redundant_joints.reset(world_mask)
+
         # If no world mask is provided, reset the solution cache of all worlds
         if world_mask is None:
             self._data.solution.zero()
@@ -394,7 +507,7 @@ class PADMMSolver:
     def write_world_residual(self, world_residual: wp.array[wp.float32]) -> None:
         """Write the terminal residual of each world relative to its stopping tolerances.
 
-        The value is ``max(r_p / primal_tolerance, r_d / dual_tolerance, r_c / compl_tolerance)``
+        The value is ``max(r_p / primal_tolerance, r_d / dual_tolerance)``
         of the latest solve, so values at most one satisfy every tolerance. With a
         zero tolerance, a zero residual contributes zero and any other infinity.
 
@@ -416,6 +529,9 @@ class PADMMSolver:
         Args:
             problem: The dual forward dynamics problem to be solved.
         """
+        if problem is not self._problem:
+            raise ValueError("The problem must be the one provided to `finalize()`.")
+
         # Pass the PADMM-owned tolerance array to the iterative linear solver (if present), so the
         # inexact-ADMM tolerance schedule (set in the convergence kernel) drives the inner solve.
         inner = getattr(problem._delassus._solver, "solver", None)
@@ -428,6 +544,10 @@ class PADMMSolver:
 
         # Initialize the solver status, ALM penalty, and iterative solver tolerance
         self._initialize()
+
+        # Scale the penalty of the bilateral joint rows
+        if self._scale_joint_rho:
+            self._update_rho_scale(problem)
 
         # Add the diagonal proximal regularization to the Delassus matrix
         # D_{eta,rho} := D + (eta + rho) * I_{ncts}
@@ -448,10 +568,30 @@ class PADMMSolver:
         # Update the final solution from the terminal PADMM state
         self._update_solution(problem)
 
+        # Restore the uniform regularization of the dense Delassus matrix, as expected by the solution metrics
+        detection = self._redundant_joints
+        if (self._scale_joint_rho or detection is not None) and not problem.sparse:
+            wp.launch(
+                kernel=_restore_uniform_regularization,
+                dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
+                inputs=[
+                    problem.data.dim,
+                    problem.data.vio,
+                    self._data.config,
+                    self._data.state.sigma,
+                    self._data.state.rho_scale,
+                    self._kinematic_cts_offset,
+                    self._num_kinematic_cts,
+                    detection.shifts if detection is not None else None,
+                ],
+                outputs=[problem.data.D],
+                device=self._device,
+            )
+
         # The solution is in the variables of the current joint decoupling, which an internal
         # warm-start must know to rebase it, whichever way this solve was started
         if problem.joint_decoupling is not None:
-            problem.joint_decoupling.record_solution_body_share()
+            problem.joint_decoupling.record_solution_coupling_coef()
 
     ###
     # Internals - High-Level Operations
@@ -508,11 +648,13 @@ class PADMMSolver:
             kernel=self._initialize_solver_kernel,
             dim=self._size.num_worlds,
             inputs=[
+                self._problem.data.dim,
                 self._data.config,
                 self._data.status,
                 self._data.penalty,
                 self._data.state.sigma,
                 self._data.state.a_p,
+                self._data.state.active_dim,
                 self._data.linear_solver_atol,
             ],
             device=self.device,
@@ -524,8 +666,32 @@ class PADMMSolver:
         # converges or reaches the maximum number of iterations
         self._data.state.done.fill_(self._size.num_worlds)
 
+    def _update_rho_scale(self, problem: DualProblem):
+        """Assign the per-row scale of the ALM penalty from the constraint groups."""
+        wp.launch(
+            kernel=_fill_rho_scale,
+            dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
+            inputs=[
+                # Inputs:
+                problem.data.dim,
+                problem.data.nbc,
+                problem.data.nl,
+                problem.data.nc,
+                problem.data.bcgo,
+                problem.data.lcgo,
+                problem.data.ccgo,
+                problem.data.vio,
+                self._data.config,
+                # Outputs:
+                self._data.state.rho_scale,
+            ],
+            device=self.device,
+        )
+
     def _update_sparse_regularization(self, problem: DualProblem):
-        """Propagate eta + rho to the sparse Delassus diagonal regularization."""
+        """Propagate eta + rho, and the shifts of the redundant joint rows, to the sparse Delassus diagonal
+        regularization."""
+        detection = self._redundant_joints
         wp.launch(
             kernel=_update_delassus_proximal_regularization_sparse,
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
@@ -535,6 +701,10 @@ class PADMMSolver:
                 self._data.config,
                 self._data.penalty,
                 self._data.status,
+                self._data.state.rho_scale,
+                self._kinematic_cts_offset,
+                self._num_kinematic_cts,
+                detection.shifts if detection is not None else None,
                 problem.delassus._eta,
             ],
             device=self.device,
@@ -566,6 +736,10 @@ class PADMMSolver:
         Args:
             problem: The dual forward dynamics problem to be solved.
         """
+        # Drop the redundant kinematic joint constraints from the bare Delassus matrix
+        if self._redundant_joints is not None:
+            self._update_redundant_rows(problem, detect=self._redundant_joints_update != "once")
+
         if problem.sparse:
             self._update_sparse_regularization(problem)
             # Let a raw-Jacobian linear solver (e.g. the fused single-kernel CR) rebuild its
@@ -580,9 +754,11 @@ class PADMMSolver:
                 inputs=[
                     # Inputs:
                     problem.data.dim,
-                    problem.data.mio,
+                    problem.data.vio,
+                    self._data.penalty,
                     self._data.status,
                     self._data.state.sigma,
+                    self._data.state.rho_scale,
                     # Outputs:
                     problem.data.D,
                 ],
@@ -591,6 +767,32 @@ class PADMMSolver:
 
             # Compute Cholesky/LDLT factorization of the Delassus matrix
             problem._delassus.compute(reset_to_zero=True)
+
+    def _update_redundant_rows(self, problem: DualProblem, detect: bool, shift_matrix: bool = True):
+        """
+        Shift the redundant kinematic joint rows of the bare Delassus matrix, after detecting them again if
+        ``detect``, where they fail the check in the `"checked"` update mode. Only update the shifts, without
+        shifting a dense Delassus matrix, if not ``shift_matrix``.
+        """
+        detection = self._redundant_joints
+        data = problem.data
+        if problem.sparse:
+            delassus = problem.delassus
+            detection.assemble(
+                self._kinematic_cts_offset,
+                self._num_kinematic_cts,
+                delassus.constraint_jacobian,
+                delassus._model.info.bodies_offset,
+                delassus._model.bodies.inv_m_i,
+                delassus._data.bodies.inv_I_i,
+                data.P,
+            )
+        else:
+            detection.load(data.dim, self._kinematic_cts_offset, self._num_kinematic_cts, data.D, shift_matrix)
+        if detect:
+            detection.detect(reuse=self._redundant_joints_update == "checked")
+        else:
+            detection.update_shifts()
 
     def _step(self, problem: DualProblem):
         """
@@ -986,6 +1188,7 @@ class PADMMSolver:
                 self._data.config,
                 self._data.penalty,
                 self._data.status,
+                self._data.state.rho_scale,
                 self._data.state.s,
                 self._data.state.x_p,
                 y,
@@ -1027,6 +1230,7 @@ class PADMMSolver:
                 self._data.config,
                 self._data.penalty,
                 self._data.status,
+                self._data.state.rho_scale,
                 self._data.state.x_p,
                 y,
                 z,
@@ -1048,7 +1252,11 @@ class PADMMSolver:
         # TODO: We should do this in-place
         # wp.copy(self._data.state.x, self._data.state.v)
         # problem._delassus.solve_inplace(x=self._data.state.x)
-        problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
+        # A stopped world keeps its iterates, so a direct solver skips it
+        if self._skip_converged_solves:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x, active_dim=self._data.state.active_dim)
+        else:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
 
     def _update_projection_argument(self, problem: DualProblem, z: wp.array[wp.float32]):
         """
@@ -1070,8 +1278,10 @@ class PADMMSolver:
                 # Inputs:
                 problem.data.dim,
                 problem.data.vio,
+                self._data.config,
                 self._data.penalty,
                 self._data.status,
+                self._data.state.rho_scale,
                 z,
                 self._data.state.x,
                 # Outputs:
@@ -1109,43 +1319,10 @@ class PADMMSolver:
                 problem.data.mu,
                 problem.data.bound_lower,
                 problem.data.bound_upper,
+                self._data.config,
                 self._data.status,
                 # Outputs:
                 self._data.state.y,
-            ],
-            device=self.device,
-        )
-
-    def _update_complementarity_residuals(self, problem: DualProblem):
-        """
-        Launches a kernel to compute the complementarity residuals from the current state variables.
-        The kernel is parallelized over the number of worlds and the maximum number of inequality constraints.
-
-        Args:
-            problem: The dual forward dynamics problem to be solved.
-        """
-        # Compute complementarity residual from the current state.
-        wp.launch(
-            kernel=_compute_complementarity_residuals,
-            dim=(self._size.num_worlds, self._size.max_of_max_inequalities),
-            inputs=[
-                # Inputs:
-                problem.data.nbc,
-                problem.data.nl,
-                problem.data.nc,
-                problem.data.vio,
-                problem.data.bcio,
-                problem.data.iio,
-                problem.data.bcgo,
-                problem.data.lcgo,
-                problem.data.ccgo,
-                self._data.status,
-                self._data.state.x,
-                self._data.state.z,
-                problem.data.bound_lower,
-                problem.data.bound_upper,
-                # Outputs:
-                self._data.residuals.r_compl,
             ],
             device=self.device,
         )
@@ -1169,10 +1346,19 @@ class PADMMSolver:
                 # Inputs:
                 problem.data.dim,
                 problem.data.vio,
+                problem.data.nc,
+                problem.data.ccgo,
                 problem.data.P,
                 self._data.config,
                 self._data.penalty,
                 self._data.status,
+                problem.sparse,
+                self._data.state.sigma,
+                self._data.state.rho_scale,
+                self._kinematic_cts_offset,
+                self._num_kinematic_cts,
+                self._redundant_joints.shifts if self._redundant_joints is not None else None,
+                self._data.state.v,
                 self._data.state.x,
                 self._data.state.y,
                 self._data.state.x_p,
@@ -1180,6 +1366,7 @@ class PADMMSolver:
                 self._data.state.z_p,
                 # Outputs:
                 self._data.state.z,
+                self._data.state.Dx_p,
                 self._data.residuals.r_primal,
                 self._data.residuals.r_dual,
                 self._data.residuals.r_dx,
@@ -1188,9 +1375,6 @@ class PADMMSolver:
             ],
             device=self.device,
         )
-
-        # Compute complementarity residual from the current state.
-        self._update_complementarity_residuals(problem)
 
     def _update_projection_dual_convergence_accel(self, problem: DualProblem):
         """Advance accelerated PADMM projection, residual status, and state cache."""
@@ -1219,6 +1403,13 @@ class PADMMSolver:
                 self._data.config,
                 self._data.penalty,
                 self._data.state.a_p,
+                problem.sparse,
+                self._data.state.sigma,
+                self._data.state.rho_scale,
+                self._kinematic_cts_offset,
+                self._num_kinematic_cts,
+                self._redundant_joints.shifts if self._redundant_joints is not None else None,
+                self._data.state.v,
                 self._data.state.x,
                 self._data.state.x_p,
                 self._data.state.y_hat,
@@ -1228,7 +1419,9 @@ class PADMMSolver:
                 # Outputs:
                 self._data.state.y,
                 self._data.state.z,
+                self._data.state.Dx_p,
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.state.a,
                 self._data.state.a_factor,
                 self._data.status,
@@ -1258,27 +1451,19 @@ class PADMMSolver:
         tile_size = get_tile_size(self._size.max_of_max_total_cts)
         block_dim = get_block_dim(tile_size, min_size=1)
         wp.launch_tiled(
-            kernel=_make_compute_infnorm_residuals_kernel(
-                tile_size,
-                self._size.max_of_max_total_cts,
-                self._size.max_of_max_inequalities,
-            ),
+            kernel=_make_compute_infnorm_residuals_kernel(tile_size, self._size.max_of_max_total_cts),
             dim=self._size.num_worlds,
             block_dim=block_dim,
             inputs=[
                 # Inputs:
-                problem.data.nbc,
-                problem.data.nl,
-                problem.data.nc,
-                problem.data.iio,
                 problem.data.dim,
                 problem.data.vio,
                 self._data.config,
                 self._data.residuals.r_primal,
                 self._data.residuals.r_dual,
-                self._data.residuals.r_compl,
                 # Outputs:
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.status,
                 self._data.penalty,
                 self._data.linear_solver_atol,
@@ -1310,7 +1495,7 @@ class PADMMSolver:
             problem.delassus.gemv(
                 x=self._data.state.y,
                 y=self._data.info.v_plus,
-                world_mask=wp.ones((problem.data.num_worlds,), dtype=wp.bool, device=self.device),
+                world_mask=self._info_world_mask,
                 alpha=1.0,
                 beta=1.0,
             )
@@ -1365,7 +1550,6 @@ class PADMMSolver:
                     self._data.info.r_dz,
                     self._data.info.r_primal,
                     self._data.info.r_dual,
-                    self._data.info.r_compl,
                     self._data.info.r_pd,
                     self._data.info.r_dp,
                     self._data.info.r_comb,
@@ -1393,14 +1577,18 @@ class PADMMSolver:
                     problem.data.ccgo,
                     problem.data.dim,
                     problem.data.vio,
-                    problem.data.mio,
                     problem.data.mu,
                     problem.data.v_f,
                     problem.data.D,
                     problem.data.P,
                     problem.data.bound_lower,
                     problem.data.bound_upper,
+                    self._data.config,
                     self._data.state.sigma,
+                    self._data.state.rho_scale,
+                    self._kinematic_cts_offset,
+                    self._num_kinematic_cts,
+                    self._redundant_joints.shifts if self._redundant_joints is not None else None,
                     self._data.state.s,
                     self._data.state.x,
                     self._data.state.x_p,
@@ -1431,7 +1619,6 @@ class PADMMSolver:
                     self._data.info.r_dz,
                     self._data.info.r_primal,
                     self._data.info.r_dual,
-                    self._data.info.r_compl,
                     self._data.info.r_pd,
                     self._data.info.r_dp,
                     self._data.info.r_comb,

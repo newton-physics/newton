@@ -9,8 +9,6 @@ See this link for relevant details:
 https://nvidia.github.io/warp/stable/user_guide/runtime.html#random-number-generation
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import get_args
 
@@ -38,7 +36,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###

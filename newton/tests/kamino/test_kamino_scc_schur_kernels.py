@@ -8,8 +8,12 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
+from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
 from newton._src.solvers.kamino._src.solvers.scc.kernels import _compute_scc_status_residuals
 from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
+    COMPACT_SCHUR_PGS_BLOCK_DIM,
+    COMPACT_SCHUR_PGS_TIERS,
     _apply_small_bilateral_inverse,
     _assemble_compact_unilateral_schur_blocked,
     _invert_small_bilateral_block,
@@ -20,10 +24,14 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
     _prepare_full_sparse_unilateral_schur as kernel,
 )
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCStatus
+from newton.tests.kamino import setup_test_output, setup_tests
+from newton.tests.kamino.utils.make import make_row_storage
+from newton.tests.unittest_utils import NewtonTestCase
 
 
-class TestKaminoCompactSchur(unittest.TestCase):
+class TestKaminoCompactSchur(NewtonTestCase):
     def setUp(self):
+        setup_test_output(self)
         if not wp.get_cuda_device_count():
             self.skipTest("Compact tile and warp kernels require CUDA")
         self.device = wp.get_cuda_devices()[0]
@@ -156,10 +164,18 @@ class TestKaminoCompactSchur(unittest.TestCase):
                     "enable_compact_schur": True,
                     "block_iteration": 0,
                 }
+                # No decoupled joint rows
+                data.update(
+                    zip(
+                        ("has_coupled_rows", "coupled_row", "coupled_coef", "jacobian_row_scale"),
+                        SparseDecoupledRows(self.device).disabled_inputs(data["problem_P"]),
+                        strict=True,
+                    )
+                )
                 results = []
                 for kernels in (
                     (_solve_scc_sparse_inequalities_pgs_cooperative,),
-                    (make_compact_schur_pgs_kernel(64), make_compact_schur_pgs_kernel(128)),
+                    tuple(make_compact_schur_pgs_kernel(rows) for rows in COMPACT_SCHUR_PGS_TIERS),
                 ):
                     data["compact_q"] = self.floats(np.concatenate([np.zeros(n), q0]))
                     data["solution_lambdas"] = self.floats(initial)
@@ -174,12 +190,16 @@ class TestKaminoCompactSchur(unittest.TestCase):
                                 # Full compact sweeps never read sparse body-space inputs.
                                 shape = (1, 2) if arg.type.ndim == 2 else 1
                                 inputs.append(wp.zeros(shape, dtype=arg.type.dtype, device=self.device))
-                        wp.launch(kernel, dim=32, inputs=inputs, device=self.device, block_dim=32)
-                        # Each world must be updated by exactly one specialization,
-                        # including the partially filled vectors at 63/64/65 rows.
-                        if len(kernels) == 2 and (nu > 64 if index == 0 else nu <= 64):
-                            np.testing.assert_array_equal(data["solution_lambdas"].numpy(), before[0])
-                            np.testing.assert_array_equal(data["compact_q"].numpy(), before[1])
+                        wp.launch(
+                            kernel, dim=32, inputs=inputs, device=self.device, block_dim=COMPACT_SCHUR_PGS_BLOCK_DIM
+                        )
+                        # Each world must be updated by exactly one tier, including the
+                        # partially filled vectors at 63/64/65 and 95/96/97 rows.
+                        if kernels[0] is not _solve_scc_sparse_inequalities_pgs_cooperative:
+                            lower = COMPACT_SCHUR_PGS_TIERS[index - 1] if index > 0 else 0
+                            if not lower < nu <= COMPACT_SCHUR_PGS_TIERS[index]:
+                                np.testing.assert_array_equal(data["solution_lambdas"].numpy(), before[0])
+                                np.testing.assert_array_equal(data["compact_q"].numpy(), before[1])
                     results.append((data["solution_lambdas"].numpy(), data["compact_q"].numpy()))
                 np.testing.assert_array_equal(results[1][0][:n], initial[:n])
                 np.testing.assert_allclose(results[0][0], results[1][0], atol=3e-6, rtol=3e-6)
@@ -189,7 +209,10 @@ class TestKaminoCompactSchur(unittest.TestCase):
                     np.testing.assert_array_equal(results[1][0][inactive], initial[inactive])
 
 
-class TestKaminoSmallBilateralInverse(unittest.TestCase):
+class TestKaminoSmallBilateralInverse(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_matches_dense_solve(self):
         """Invert partial-tile blocks and apply them, keeping the old solution for inactive worlds."""
         if not wp.get_cuda_device_count():
@@ -206,31 +229,34 @@ class TestKaminoSmallBilateralInverse(unittest.TestCase):
             matrices.append(matrix)
             # Garbage above the diagonal must not leak into the inverse.
             factors.append(np.linalg.cholesky(matrix) + np.triu(rng.normal(size=(n, n)), 1))
-        L = wp.array(np.concatenate([f.ravel() for f in factors]), dtype=wp.float32, device=device)
+        flat_factors = np.concatenate([f.ravel() for f in factors])
         dim = wp.array(dims, dtype=wp.int32, device=device)
-        mio_wp = wp.array(mio, dtype=wp.int32, device=device)
         vio_wp = wp.array(vio, dtype=wp.int32, device=device)
-        lower_inverse = wp.zeros(L.size, dtype=wp.float32, device=device)
-        inverse = wp.zeros(L.size, dtype=wp.float32, device=device)
-        wp.launch_tiled(
-            _invert_small_bilateral_block,
-            dim=len(dims),
-            inputs=[dim, mio_wp, L, lower_inverse, inverse],
-            block_dim=128,
-            device=device,
-        )
         rhs = rng.normal(size=sum(dims))
         previous = rng.normal(size=sum(dims))
         scale = rng.uniform(0.5, 2.0, size=sum(dims))
+        active = [1, 33, 0, 128]
+        expected = previous.copy()
+        for n, matrix, start, used in zip(dims, matrices, vio, active, strict=True):
+            if used:
+                expected[start : start + n] = np.linalg.solve(matrix, rhs[start : start + n])
+        L = wp.array(make_row_storage(flat_factors, mio, np.square(dims)), dtype=wp.float32, device=device)
+        lower_inverse = wp.zeros_like(L)
+        inverse = wp.zeros_like(L)
+        wp.launch_tiled(
+            _invert_small_bilateral_block,
+            dim=len(dims),
+            inputs=[dim, L, lower_inverse, inverse],
+            block_dim=128,
+            device=device,
+        )
         solution = wp.array(previous, dtype=wp.float32, device=device)
         lambdas = wp.zeros(sum(dims), dtype=wp.float32, device=device)
-        active = [1, 33, 0, 128]
         wp.launch(
             _apply_small_bilateral_inverse,
             dim=(len(dims), max(dims)),
             inputs=[
                 wp.array(active, dtype=wp.int32, device=device),
-                mio_wp,
                 vio_wp,
                 inverse,
                 wp.array(rhs, dtype=wp.float32, device=device),
@@ -242,17 +268,23 @@ class TestKaminoSmallBilateralInverse(unittest.TestCase):
             ],
             device=device,
         )
-        expected = previous.copy()
-        for n, matrix, start, used in zip(dims, matrices, vio, active, strict=True):
-            if used:
-                expected[start : start + n] = np.linalg.solve(matrix, rhs[start : start + n])
         np.testing.assert_allclose(solution.numpy(), expected, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(lambdas.numpy(), scale * expected, rtol=1e-4, atol=1e-4)
 
 
-class TestKaminoFullSchurAssembly(unittest.TestCase):
+class TestKaminoFullSchurAssembly(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_dense_oracle(self):
         """Cover mixed row types, capacity boundaries, and inactive worlds."""
+        self._check_dense_oracle(decoupled=False)
+
+    def test_dense_oracle_with_decoupled_joint_rows(self):
+        """Add the joint-space couplings of decoupled bounded joint rows to the compact operator and velocities."""
+        self._check_dense_oracle(decoupled=True)
+
+    def _check_dense_oracle(self, decoupled: bool):
         rng = np.random.default_rng(123)
         cases = [
             (33, 3, 2, 2, 16),
@@ -295,6 +327,9 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 "compact_q",
                 "body_space",
                 "solution_lambdas",
+                "coupled_row",
+                "coupled_coef",
+                "jacobian_row_scale",
             )
         }
         expected_s, expected_q = [], []
@@ -351,11 +386,31 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
             p, vf, eta, lambdas, q = rng.normal(size=(5, n + nu)).astype(np.float32)
             body = rng.normal(size=12).astype(np.float32)
             schur = rng.normal(size=n * stride).astype(np.float32)
+            # With decoupling, each bounded row couples to a joint dynamics row and to another
+            # bounded row, relative to their entries of the row-scaled impulses.
+            coupled_row = np.full((n + nu, 2), -1, dtype=np.int32)
+            coupled_coef = np.zeros((n + nu, 2), dtype=np.float32)
+            row_scale = np.ones(n + nu, dtype=np.float32)
+            if decoupled:
+                row_scale = rng.uniform(0.01, 1.5, size=n + nu).astype(np.float32)
+                for row in range(nb):
+                    coupled_row[n + row, 0] = row % n
+                    if row ^ 1 < nb:
+                        coupled_row[n + row, 1] = n + (row ^ 1)
+                    coupled_coef[n + row] = rng.normal(size=2) * (coupled_row[n + row] >= 0)
+            coupling = np.zeros((nu, nu))
+            coupled_velocity = np.zeros(nu)
+            for row in range(nb):
+                for col, coef in zip(coupled_row[n + row], coupled_coef[n + row], strict=True):
+                    if col >= 0:
+                        coupled_velocity[row] += coef * row_scale[col] * lambdas[col]
+                    if col >= n:
+                        coupling[row, col - n] += coef * row_scale[col]
             expected_matrix, expected_velocity = schur.copy(), q.copy()
             if 0 < nu <= 512 and nu * nu <= n * stride:
-                operator = (weighted @ jacobian.T) * p[None, n:] + np.diag(eta[n:])
+                operator = (weighted @ jacobian.T) * p[None, n:] + np.diag(eta[n:]) + coupling
                 expected_matrix[: nu * nu] -= operator.T.ravel()
-                expected_velocity[n:] = weighted @ body + eta[n:] * lambdas[n:] + vf[n:]
+                expected_velocity[n:] = weighted @ body + eta[n:] * lambdas[n:] + vf[n:] + coupled_velocity
             expected_s.extend(expected_matrix)
             expected_q.extend(expected_velocity)
             for name, values in (
@@ -366,13 +421,18 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 ("compact_q", q),
                 ("body_space", body),
                 ("compact_schur", schur),
+                ("coupled_row", coupled_row),
+                ("coupled_coef", coupled_coef),
+                ("jacobian_row_scale", row_scale),
             ):
                 data[name].extend(values)
 
         for device in wp.get_devices():
-            arrays = {}
+            arrays = {"has_coupled_rows": wp.bool(decoupled)}
             for arg in kernel.adj.args:
                 name = arg.label
+                if name in arrays:
+                    continue
                 if name == "workers_per_world":
                     arrays[name] = 128
                 else:
@@ -400,7 +460,10 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 reference_s, reference_q = actual_s, actual_q
 
 
-class TestSCCResiduals(unittest.TestCase):
+class TestSCCResiduals(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_cooperative_matches_serial(self):
         """Preserve all status fields across ragged worlds and constraint types."""
         if not wp.get_cuda_device_count():
@@ -477,3 +540,9 @@ class TestSCCResiduals(unittest.TestCase):
                 residual = abs(velocities[vector_offsets[2]])
                 self.assertEqual(outputs[1]["r_b"][2], residual)
                 self.assertEqual(outputs[1]["r_d"][2], residual)
+
+
+if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
+    unittest.main()
