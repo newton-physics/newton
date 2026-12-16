@@ -153,9 +153,6 @@ class SupportMapDataProvider:
 
     shape_support_data: wp.array[wp.vec4i]
     support_neighbors: wp.array[int]
-    # Lanes of the warp that share each hull scan of a warp-cooperative
-    # support function. Zero or one scans serially.
-    scan_lanes: int
 
 
 @wp.struct
@@ -166,8 +163,27 @@ class AcceleratedSupportMapDataProvider:
     support_lut: wp.array[int]
     support_vertex_offsets: wp.array[int]
     support_neighbors: wp.array[int]
-    # Lanes of the warp that share each hull scan of a warp-cooperative
-    # support function. Zero or one scans serially.
+
+
+# Separate types keep ``scan_lanes`` out of the other kernels: the extra field made their driver JIT 2.5x slower.
+@wp.struct
+class CooperativeSupportMapDataProvider:
+    """:class:`SupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_neighbors: wp.array[int]
+    # Lanes of the warp that share each hull scan. Zero or one scans serially.
+    scan_lanes: int
+
+
+@wp.struct
+class CooperativeAcceleratedSupportMapDataProvider:
+    """:class:`AcceleratedSupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_lut: wp.array[int]
+    support_vertex_offsets: wp.array[int]
+    support_neighbors: wp.array[int]
     scan_lanes: int
 
 
@@ -267,9 +283,7 @@ def _octahedral_support_seed(direction: wp.vec3, resolution: int, lut_start: int
 
 
 @wp.func
-def _support_map_convex_mesh(
-    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
-) -> wp.vec3:
+def _support_map_convex_mesh(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
     """Return convex-mesh support, using an edge walk when acceleration data is available."""
     mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
     scaled_dir = wp.cw_mul(direction, geom.scale)
@@ -355,9 +369,7 @@ def _support_map_convex_mesh_exhaustive_warp(geom: GenericShapeData, direction: 
 
 
 @wp.func
-def _support_map_convex_mesh_warp(
-    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
-) -> wp.vec3:
+def _support_map_convex_mesh_warp(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
     """Return :func:`_support_map_convex_mesh`'s vertex, computed by a whole warp.
 
     Every lane of the warp must call this with the same arguments. With

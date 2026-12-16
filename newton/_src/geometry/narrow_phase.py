@@ -102,6 +102,8 @@ from ..geometry.sdf_texture import TextureSDFData
 from ..geometry.simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from ..geometry.support_function import (
     AcceleratedSupportMapDataProvider,
+    CooperativeAcceleratedSupportMapDataProvider,
+    CooperativeSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
     _warp_ballot,
@@ -1619,6 +1621,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     suffix = f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}_{warp_shared}"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
+    cooperative_provider_type = (
+        CooperativeAcceleratedSupportMapDataProvider if accelerated_support else CooperativeSupportMapDataProvider
+    )
 
     @wp.func
     def contact_template_for(query: ConvexPairQueryData) -> tuple[ContactData, bool]:
@@ -1918,7 +1923,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             # Lane zero's view decides, so the whole warp takes one branch.
             full = _warp_shuffle(int(writer_data.contact_count[0] >= writer_data.contact_max), 0)
             if valid and full == 0:
-                provider = provider_type()
+                provider = cooperative_provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
                 provider.scan_lanes = lanes
@@ -2067,7 +2072,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             )
             needs_manifold = False
             if valid:
-                provider = provider_type()
+                provider = cooperative_provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
                 provider.scan_lanes = lanes
