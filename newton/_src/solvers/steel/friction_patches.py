@@ -14,15 +14,15 @@ centroid (three contacts on a cylinder's rim) moves onto the line through it.
 For a body held by contacts alone (no joint other than a free joint) against
 static geometry, with a friction budget, the shares follow the region's center
 of pressure, the point where its normal resultant acts, estimated as the
-projection of the body's center of mass (exact for a body resting or sliding
-without tipping).
+projection of the body's center of mass. The estimate neglects the load
+transfer of friction acting below the center of mass (about mu h at
+saturation, h its height) and of loads resting on the body.
 They split the budget by the lever rule along the span, clamped to [0, 1], and
-the locations move across the span onto the center of pressure. A pure slide's
-friction resultant then acts at the center of pressure, so a sliding body that
-does not spin keeps not spinning, and an end-loaded body holds on a slope as
-long as Coulomb friction does. Loads centered within ``_SHARE_TOLERANCE`` keep
-equal shares and unmoved locations, and so does a center of mass beyond the
-footprint. Articulation links and rod segments (whose joints carry load) and
+the locations move across the span onto the estimate, so a pure slide's
+friction resultant acts there instead of at the locations' midpoint. Loads
+centered within ``_SHARE_TOLERANCE`` keep equal shares and unmoved locations,
+and so does a center of mass outside the members' extent along and across the
+span. Articulation links and rod segments (whose joints carry load) and
 regions between two moving bodies (grasps, stacks) have no such estimate and
 keep equal shares.
 
@@ -1057,11 +1057,11 @@ def _build(
         body_a = frame.body_a[first]
         body_b = frame.body_b[first]
         # Only a body held by contacts alone (no joint but a free one) against static geometry, with a friction
-        # budget. There the center of pressure of the body resting or sliding without tipping lies under its center
-        # of mass, which every device computes alike. Joint loads move it away from there (an articulation link, a
+        # budget. There the projected center of mass estimates the center of pressure (neglecting friction load
+        # transfer), and every device computes it alike. Joint loads move it away from there (an articulation link, a
         # rod segment), and so do loads from a second moving body (a grasp, a stack); the solved normal impulses of
         # redundant contacts do not fix it either: their split is the solver's and differs with summation order.
-        # All those regions keep equal shares and their anchors, as before.
+        # All those regions keep equal shares and their anchors.
         if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
             pressure_body = body_a
             if pressure_body < 0:
@@ -1098,9 +1098,9 @@ def _build(
                 offset -= normal * wp.dot(offset, normal)
                 along = wp.dot(offset, span)
                 aside = wp.dot(offset, across)
-                # A center of mass beyond the footprint (a body rocking on an edge) gives no estimate. One within
-                # _SHARE_TOLERANCE of the span from the midpoint and from the anchor line keeps equal shares and
-                # the anchors in place, so symmetric loads are unchanged bit for bit.
+                # A center of mass outside the members' extent along and across the span (a body rocking on an
+                # edge) gives no estimate. One within _SHARE_TOLERANCE of the span from the midpoint and from the
+                # anchor line keeps equal shares and the anchors in place, so symmetric loads are unchanged bit for bit.
                 if along >= along_low and along <= along_high and aside >= across_low and aside <= across_high:
                     along = along / span_sq
                     if wp.abs(along) > _SHARE_TOLERANCE:

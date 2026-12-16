@@ -2967,7 +2967,7 @@ def test_end_loaded_body_slides_without_turning(test, device):
 
 
 def test_end_loaded_body_holds_on_a_slope(test, device):
-    """Hold an end-loaded body on a slope at 0.8 of the friction angle, as Coulomb friction does."""
+    """Hold an end-loaded body on a slope with tan(slope) = 0.8 mu, as Coulomb friction does."""
     slope = math.atan(0.8 * 0.5)
     gravity = (0.0, -9.81 * math.sin(slope), -9.81 * math.cos(slope))
     model, solver, pipeline, contacts, states = _end_loaded_plate(device, gravity=gravity)
@@ -2976,7 +2976,7 @@ def test_end_loaded_body_holds_on_a_slope(test, device):
         solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
         states.reverse()
     q = states[0].body_q.numpy()[0]
-    # Equal shares cap the loaded end at mu N / 2: it slid 0.29 m in this second, from 0.54 of the friction angle.
+    # Equal shares cap the loaded end at mu N / 2: it slid 0.29 m in this second.
     test.assertLess(abs(float(q[1])), 1.0e-4)
     test.assertLess(abs(_yaw_degrees(q)), 0.01)
 
