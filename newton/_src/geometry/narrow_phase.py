@@ -93,6 +93,7 @@ from ..geometry.sdf_contact import (
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
     mesh_edge_cluster_bounds,
+    mesh_pair_for_block,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -3018,16 +3019,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
         # Grid stride loop over (pair, sub-block) combos for multi-block load balancing.
         for combo_idx in range(block_id, total_combos, total_num_blocks):
-            # Binary search block_offsets to find the pair for this block
-            lo = int(0)
-            hi = int(pair_count)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if block_offsets[mid + 1] <= combo_idx:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            pair_idx = int(lo)
+            pair_idx = mesh_pair_for_block(block_offsets, pair_count, total_combos, combo_idx)
             pair_block_start = block_offsets[pair_idx]
             block_in_pair = combo_idx - pair_block_start
             blocks_for_pair = block_offsets[pair_idx + 1] - pair_block_start

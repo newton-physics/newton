@@ -1305,6 +1305,22 @@ def compute_block_counts_from_weights(
         block_counts[i] = 1 + (wp.max(weights[i], 1) - 1) // chunk
 
 
+@wp.func
+def mesh_pair_for_block(offsets: wp.array[wp.int32], pair_count: int, block_count: int, block: int) -> int:
+    """Find the pair owning a block in the exclusive scan of positive block counts."""
+    # Each pair owns at least one block. Only extra blocks can displace
+    # the pair index, so one block per pair needs no search.
+    lo = wp.max(0, block - (block_count - pair_count))
+    hi = wp.min(block, pair_count - 1)
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if offsets[mid + 1] <= block:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
 def compute_mesh_mesh_block_offsets_scan(
     shape_pairs_mesh_mesh: wp.array[wp.vec2i],
     shape_pairs_mesh_mesh_count: wp.array[int],
@@ -2096,15 +2112,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         progress = wp.tile_zeros(shape=1, dtype=int, storage="shared")
 
         for combo_idx in range(block_id, total_combos, total_num_blocks):
-            lo = int(0)
-            hi = int(pair_count)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if block_offsets[mid + 1] <= combo_idx:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            pair_idx = int(lo)
+            pair_idx = mesh_pair_for_block(block_offsets, pair_count, total_combos, combo_idx)
             pair_encoded = shape_pairs_mesh_mesh[pair_idx]
             if pair_was_recovered(recovery, pair_encoded):
                 continue
