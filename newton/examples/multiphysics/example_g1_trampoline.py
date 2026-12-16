@@ -342,7 +342,7 @@ class Example:
         mass = model.body_mass[: scene.body_count].numpy()
         self.mass_fraction = wp.array(mass / mass.sum(), dtype=wp.float32, device=model.device)
 
-        # Keep the foot contact order stable across repeated landings.
+        # RUN_TO_RUN sorts rigid contacts. Foot-mat contacts use the unsorted soft-contact path.
         self.pipeline = newton.CollisionPipeline(
             model,
             soft_contact_gap=0.035,
