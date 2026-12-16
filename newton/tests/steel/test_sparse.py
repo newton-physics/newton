@@ -2653,11 +2653,15 @@ class TestSteelSparseSolver(unittest.TestCase):
     def test_default_selects_sparse_factors_for_branched_articulations(self):
         """Select sparse factors for branched trees with point friction and keep dense factors for chains."""
         point = {"friction_anchor_beta": 0.0}
-        self.assertEqual(SolverSteel(_build_model(), **point)._sparse_mass_matrix_size, 9)
-        self.assertEqual(SolverSteel(_build_model(free_count=1), **point)._sparse_mass_matrix_size, 9)
-        self.assertIsNone(SolverSteel(_build_chain("cuda:0"), **point)._sparse_mass_matrix_size)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9)
+        self.assertEqual(
+            SolverSteel(_build_model(free_count=1), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9
+        )
+        self.assertIsNone(
+            SolverSteel(_build_chain("cuda:0"), enable_joint_limits=False, **point)._sparse_mass_matrix_size
+        )
         # Persistent friction patches, the default friction, take the sparse factors too.
-        self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False)._sparse_mass_matrix_size, 9)
 
     def test_sparse_rows_past_the_32_bit_index_range_keep_dense_factors(self):
         """Keep dense factors when the sparse contact rows of all worlds would pass their 32-bit indices."""
