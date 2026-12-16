@@ -3719,6 +3719,56 @@ class TestImportMjcfGeometry(unittest.TestCase):
             self.assertGreater(np.trace(inertia), 0.0, msg=f"Body {body_index} should have non-zero inertia")
         self.assertEqual(np.trace(model.body_inertia.numpy()[5]), 0.0)
 
+    @requires(*MUJOCO_MODULES)
+    def test_primitive_shellinertia_matches_native_mujoco(self):
+        """Compute primitive shell mass properties like native MuJoCo."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        sizes = {
+            "sphere": "0.2",
+            "capsule": "0.1 0.2",
+            "cylinder": "0.1 0.2",
+            "ellipsoid": "0.1 0.2 0.3",
+            "box": "0.1 0.2 0.3",
+        }
+        cases = {
+            f"{geom_type}_{name}": f'<geom type="{geom_type}" size="{size}" {attribute} shellinertia="true"/>'
+            for geom_type, size in sizes.items()
+            for name, attribute in (("mass", 'mass="2"'), ("density", 'density="3"'))
+        }
+        cases["sphere_unused_sizes"] = '<geom type="sphere" size="0.2 0 0" density="3" shellinertia="true"/>'
+        cases["posed_with_solid"] = (
+            '<geom type="box" size="0.1 0.2 0.3" pos="0.1 0.2 0" euler="30 40 50" density="7" shellinertia="true"/>'
+            '<geom type="sphere" size="0.1" pos="-0.2 0 0.1" density="3"/>'
+        )
+        for name, geoms in cases.items():
+            with self.subTest(name=name):
+                mjcf = f'<mujoco><worldbody><body name="body"><freejoint/>{geoms}</body></worldbody></mujoco>'
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf)
+                rotation = np.zeros(9)
+                mujoco.mju_quat2Mat(rotation, native.body_iquat[1])
+                rotation = rotation.reshape(3, 3)
+                self.assertAlmostEqual(builder.body_mass[0], native.body_mass[1], places=5)
+                np.testing.assert_allclose(builder.body_com[0], native.body_ipos[1], atol=1e-6)
+                np.testing.assert_allclose(
+                    np.array(builder.body_inertia[0]).reshape(3, 3),
+                    rotation @ np.diag(native.body_inertia[1]) @ rotation.T,
+                    rtol=1e-5,
+                    atol=1e-8,
+                )
+
+        # MuJoCo rejects a zero radius; keep the inertia finite instead of dividing by zero area.
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(
+            '<mujoco><worldbody><body><geom type="capsule" size="0 0.2" mass="2" shellinertia="true"/></body></worldbody></mujoco>'
+        )
+        self.assertTrue(np.isfinite(np.array(builder.body_inertia[0])).all())
+        with self.assertRaises(ValueError):
+            newton.ModelBuilder().add_mjcf(
+                '<mujoco><worldbody><body><geom type="sphere" size="0.2" density="-1" shellinertia="true"/></body></worldbody></mujoco>'
+            )
+
     @requires("trimesh")
     def test_explicit_small_mesh_geom_mass(self):
         """Test that a positive mass on a solid or hollow mesh sets body mass and inertia."""
@@ -5387,6 +5437,12 @@ f 4 5 8
                     f.write(struct.pack("<fff", *v))
                 f.write(struct.pack("<H", 0))
 
+    @staticmethod
+    def _fitted_world_half_extents(builder, shape):
+        """Return the half-extents of a fitted box or ellipsoid along the body axes."""
+        rot = np.array(wp.quat_to_matrix(builder.shape_transform[shape].q)).reshape(3, 3)
+        return np.abs(rot) @ np.array(builder.shape_scale[shape])
+
     @requires("trimesh")
     def test_fit_box_to_mesh_aabb(self):
         """type='box' mesh='...' with fitaabb='true' produces a box matching the mesh AABB."""
@@ -5407,9 +5463,10 @@ f 4 5 8
             builder = newton.ModelBuilder()
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.BOX)
-            # shape_scale stores (hx, hy, hz)
+            # MuJoCo fits the box in the mesh's principal-axis frame, longest axis last.
             s = builder.shape_scale[0]
-            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 0.5, 2.0], atol=1e-4)
+            np.testing.assert_allclose([s[0], s[1], s[2]], [0.5, 1.0, 2.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [1.0, 0.5, 2.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_box_applies_mesh_reference_pose(self):
@@ -5468,7 +5525,8 @@ f 4 5 8
             builder.add_mjcf(mjcf)
 
         scale = builder.shape_scale[0]
-        np.testing.assert_allclose([scale[0], scale[1], scale[2]], [2.0, 1.0, 4.0], atol=1e-4)
+        np.testing.assert_allclose([scale[0], scale[1], scale[2]], [1.0, 2.0, 4.0], atol=1e-4)
+        np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [2.0, 1.0, 4.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_sphere_to_mesh_aabb(self):
@@ -5634,7 +5692,8 @@ f 4 5 8
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.BOX)
             s = builder.shape_scale[0]
-            np.testing.assert_allclose([s[0], s[1], s[2]], [2.0, 1.0, 4.0], atol=1e-4)
+            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 2.0, 4.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [2.0, 1.0, 4.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_cylinder_to_mesh_aabb(self):
@@ -5682,8 +5741,48 @@ f 4 5 8
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.ELLIPSOID)
             s = builder.shape_scale[0]
-            # Ellipsoid uses AABB half-extents directly: (1.0, 0.5, 2.0)
-            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 0.5, 2.0], atol=1e-4)
+            # Ellipsoid uses the AABB half-extents in the principal-axis frame.
+            np.testing.assert_allclose([s[0], s[1], s[2]], [0.5, 1.0, 2.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [1.0, 0.5, 2.0], atol=1e-4)
+
+    @requires("scipy", "mujoco")
+    def test_fit_to_mesh_matches_mujoco(self):
+        """Fitted primitives match MuJoCo's size, position and axes for an irregular mesh."""
+        import mujoco
+
+        vertices = "0 0 0 1 0 0 0 1 0 0 0 1 0.3 0.4 1.2 0.8 0.9 0.1"
+        types = {"sphere": 1, "capsule": 2, "cylinder": 2, "box": 3, "ellipsoid": 3}
+        # The small mesh's volume is below compute_inertia_box()'s cutoff but above MuJoCo's.
+        for scale in (1.0, 5e-5):
+            for fitaabb in ("true", "false"):
+                for geom_type, size_count in types.items():
+                    with self.subTest(scale=scale, fitaabb=fitaabb, geom_type=geom_type):
+                        mjcf = f"""\
+<mujoco>
+    <compiler fitaabb="{fitaabb}"/>
+    <asset><mesh name="m" vertex="{vertices}" scale="{scale} {scale} {scale}"/></asset>
+    <worldbody>
+        <body name="b">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <geom name="g" type="{geom_type}" mesh="m" pos="0.1 0.2 0.3" euler="10 20 30"/>
+        </body>
+    </worldbody>
+</mujoco>"""
+                        reference = mujoco.MjModel.from_xml_string(mjcf)
+                        builder = newton.ModelBuilder()
+                        builder.add_mjcf(mjcf)
+                        s = np.array(builder.shape_scale[0])
+                        np.testing.assert_allclose(s[:size_count], reference.geom_size[0, :size_count], rtol=1e-4)
+                        t = builder.shape_transform[0]
+                        np.testing.assert_allclose([t.p[0], t.p[1], t.p[2]], reference.geom_pos[0], rtol=1e-5)
+                        if geom_type != "sphere":
+                            rot = np.array(wp.quat_to_matrix(t.q)).reshape(3, 3)
+                            reference_rot = np.zeros(9)
+                            mujoco.mju_quat2Mat(reference_rot, reference.geom_quat[0])
+                            # Principal-axis signs are arbitrary; compare corresponding axes as lines.
+                            reference_rot = reference_rot.reshape(3, 3)
+                            for axis in range(3):
+                                self.assertAlmostEqual(abs(rot[:, axis] @ reference_rot[:, axis]), 1.0, places=4)
 
     @requires("trimesh", *MUJOCO_MODULES)
     def test_mesh_geom_type_defaults(self):
@@ -11511,6 +11610,15 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
         builder.add_mjcf(cls.MJCF, ctrl_direct=True)
         cls.model = builder.finalize()
 
+    def test_last_position_drive_sets_both_joint_gains(self):
+        """Keep the last position actuator's gains together unless a velocity actuator owns damping."""
+        for velocity, expected_kd in (("", 3.0), ('<velocity joint="j1" kv="7"/>', 7.0)):
+            with self.subTest(velocity=velocity):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(self.MJCF.replace("<actuator>", f"<actuator>{velocity}"))
+                self.assertEqual(builder.joint_target_ke[-1], 50.0)
+                self.assertEqual(builder.joint_target_kd[-1], expected_kd)
+
     def test_dampratio_encoded_in_biasprm(self):
         """dampratio should be stored as unresolved biasprm[2] > 0."""
         biasprm = self.model.mujoco.actuator_biasprm.numpy()
@@ -11975,6 +12083,41 @@ class TestContypeConaffinityZero(unittest.TestCase):
             int(contype[geom_b]) & int(conaffinity[geom_a])
         )
         self.assertTrue(masks_allow_pair)
+
+    def test_collision_mask_domains_stay_distinct_across_merges(self):
+        """Give each MJCF import its own mask domain through merges and replication."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <body name="body">
+                    <freejoint/>
+                    <geom name="shape_a" type="sphere" size="0.1"/>
+                    <geom name="shape_b" type="sphere" size="0.1" pos="0.2 0 0"/>
+                </body>
+            </worldbody>
+        </mujoco>"""
+        source_a = newton.ModelBuilder()
+        # A shape without MJCF provenance keeps the unset domain.
+        source_a.add_shape_sphere(body=-1, radius=0.1)
+        source_a.add_mjcf(mjcf, parse_visuals=False)
+        source_b = newton.ModelBuilder()
+        source_b.add_mjcf(mjcf, parse_visuals=False)
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, parse_visuals=False)
+        builder.add_builder(source_b)
+        builder.replicate(source_a, 2)
+        model = builder.finalize(device="cpu")
+
+        domains = model.mujoco.collision_mask_domain.numpy()
+        # Direct import, merged source_b, and two replicated source_a worlds,
+        # each made of two MJCF shapes (and one unset shape for source_a).
+        expected_groups = [[0, 1], [2, 3], [5, 6], [8, 9]]
+        np.testing.assert_array_equal(domains[[4, 7]], [-1, -1])
+        for group in expected_groups:
+            self.assertEqual(len(set(domains[group].tolist())), 1)
+        group_domains = [int(domains[group[0]]) for group in expected_groups]
+        self.assertTrue(all(domain >= 0 for domain in group_domains))
+        self.assertEqual(len(set(group_domains)), len(expected_groups))
 
     def test_collision_group_zero_for_zero_contype(self):
         """Collision-class geoms with contype=conaffinity=0 get collision_group=0."""
