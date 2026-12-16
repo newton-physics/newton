@@ -13337,6 +13337,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # Compaction can place long runs throughout the prefix, including
                 # point contacts on dense mesh pairs.
                 compact = grouped and self._propagation_color_order == "compact"
+                compact_points = compact and not self._friction_anchors_enabled
                 variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
                 passes = wide_color_blocks(
                     bodies,
@@ -13367,7 +13368,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         parallel_pairs=parallel_pairs,
                         grouped=grouped,
                         friction_patches=self._friction_anchors_enabled,
-                        compact_points=compact and not self._friction_anchors_enabled,
+                        compact_points=compact_points,
+                        point_triples=compact_points and self._friction_every_contact,
                     )
                     return kernel, tiles, threads, islands
 
@@ -20894,6 +20896,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     grouped: bool = False,
     friction_patches: bool = False,
     compact_points: bool = False,
+    point_triples: bool = False,
     island_tail: bool = False,
     parallel_pairs: bool = False,
 ) -> "wp.Kernel":
@@ -21024,25 +21027,48 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 float* v{side} = propagation_body_qd.data + (size_t)max(0, b{side}) * 6;
                 float* p{side} = propagation_body_impulses.data + (size_t)max(0, b{side}) * 6;
             """
+    row_header = f"""
+            {row_loop} {{
+                const int slot = start_slot + rr;
+                if (slot >= {row_end}) break;
+                const int off = world_base + slot;
+                const int row_type = propagation_row_type.data[off];
+    """
+    clear_sibling = ""
+    radius = _PROPAGATION_FRICTION_RADIUS_CUDA
+    if point_triples:
+        # Each point has one normal and two tangents. Solve the tangents
+        # together in the second pass through the same row update. Unrolling
+        # exposes both rows' loads without changing Gauss-Seidel order.
+        row_header = f"""
+            for (int point = start_slot; point < pair_end; point += 3)
+            #pragma unroll
+            for (int tangent = 0; tangent < 2; ++tangent) {{
+                const int slot = point + tangent;
+                const int off = world_base + slot;
+                const int row_type = tangent ? {friction_type} : {contact_type};
+        """
+        skip_sibling = ""
+        clear_sibling = "propagation_impulses.data[off + 1] = 0.0f;"
+        radius = """
+                    const int parent_idx = slot - 1;
+                    const float radius = fmaxf(propagation_row_mu.data[off] * propagation_impulses.data[off - 1], 0.f);
+        """
     if compact_points:
         # A point's two tangents follow their sole normal. The first tangent
         # solves both. A stale warm start must still be removed at zero load.
         row_load = f"""
                 if (row_type == {friction_type} && propagation_impulses.data[off - 1] == 0.f &&
                     propagation_impulses.data[off] == 0.f && propagation_impulses.data[off + 1] == 0.f) {{
-                    ++rr;
+                    {skip_sibling}
                     continue;
                 }}
             """
-    unit_rows = f"""
-            {row_loop} {{
-                const int slot = start_slot + rr;
-                if (slot >= {row_end}) break;
-                const int off = world_base + slot;
-                const int row_type = propagation_row_type.data[off];
+    unit_rows = f"""{row_header}
                 {stop_unit}
                 if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
                     propagation_impulses.data[off] = 0.0f;
+                    {clear_sibling}
                     continue;
                 }}
                 const float eff_inv = __ldg(&propagation_eff_mass_inv.data[off]);
@@ -21076,7 +21102,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
+                    {radius}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -21461,7 +21487,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         if friction_patches and blocks_per_world > 1:
             name += "_patches"
         if compact_points:
-            name += "_points"
+            name += "_triples" if point_triples else "_points"
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(

@@ -1488,7 +1488,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipeline.collide(a, contacts)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 2 * m.body_count)
 
-        def run(rows, order="contact", anchor_beta=None):
+        def run(rows, order="contact", anchor_beta=None, **options):
             solver = SolverSteel(
                 m,
                 articulated_contact_response="propagation",
@@ -1498,6 +1498,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 friction_anchor_beta=anchor_beta,
                 articulation_constraint_max=32,
                 iterations=4,
+                **options,
             )
             out = m.state()
             solver.step(a, out, None, contacts, 1.0 / 240)
@@ -1520,6 +1521,14 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_array_equal(compact, ordered)
         np.testing.assert_array_equal(compact[::2, 0], 1.0)
         self.assertLess(compact[1::2, 0].max(), 1.0)
+
+        # Delayed friction clears both tangents. A finite gap limit can
+        # omit them altogether and must keep the variable row stride.
+        for options in ({"contact_friction_position_iterations": 2}, {"contact_friction_gap_max": -1.0}):
+            with self.subTest(**options):
+                ordered = run(131072, anchor_beta=0.0, **options)
+                compact = run(131072, order="compact", anchor_beta=0.0, **options)
+                np.testing.assert_array_equal(compact, ordered)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_contact_island_replay(self):
