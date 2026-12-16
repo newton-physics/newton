@@ -1509,6 +1509,8 @@ class TestSteelLargeWorld(unittest.TestCase):
             out = m.state()
             solver.step(a, out, None, contacts, 1.0 / 240)
             solver.check_constraint_capacity()
+            if order == "split":
+                self.assertIsNotNone(solver._color_unit_friction_setup)
             if rows == 131072:
                 self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
             return out.body_qd.numpy()
@@ -1524,6 +1526,10 @@ class TestSteelLargeWorld(unittest.TestCase):
         newton.eval_fk(m, a.joint_q, a.joint_qd, a)
         ordered = run(131072, anchor_beta=0.0)
         compact = run(131072, order="compact", anchor_beta=0.0)
+        # One pair per body leaves no split tail. Reusing the tangent
+        # setup across sweeps must preserve the point-friction result.
+        split = run(131072, order="split", anchor_beta=0.0, deterministic=wp.DeterministicMode.NOT_GUARANTEED)
+        np.testing.assert_array_equal(split, ordered)
         np.testing.assert_array_equal(compact, ordered)
         np.testing.assert_array_equal(compact[::2, 0], 1.0)
         self.assertLess(compact[1::2, 0].max(), 1.0)

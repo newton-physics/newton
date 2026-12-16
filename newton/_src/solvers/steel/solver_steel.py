@@ -13225,7 +13225,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_world_unit_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._color_unit_meta_stale = True
         self._color_unit_friction_setup = None
-        if self._split_tail is not None and self._friction_anchors_enabled:
+        if self._split_tail is not None:
             # A friction pair occupies three rows including its normal. Consecutive
             # first tangents are at least three rows apart even with unpaired normals.
             self._color_unit_friction_setup = wp.empty(
@@ -13453,12 +13453,12 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                 def make_pass(width):
                     split = self._split_tail if width == 1 else None
-                    free_pairs = self._split_tail is not None and self._friction_anchors_enabled
+                    free_pairs = self._split_tail is not None
                     if split is not None:
                         width = passes[0]
                     elif free_pairs:
                         # Spread the ordered colors over roughly one warp per dynamic pair
-                        # so long anchor patches do not stall other pairs in the same warp.
+                        # so long manifolds do not stall other pairs in the same warp.
                         width *= 2
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
