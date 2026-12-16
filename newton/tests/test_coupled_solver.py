@@ -358,6 +358,22 @@ class _StepCountingCopySolver(SolverBase, CouplingInterface):
             wp.copy(state_out.particle_qd, state_in.particle_qd)
 
 
+class _ProxyHeightRecordingSolver(SolverBase, CouplingInterface):
+    """Test destination that records the proxy body height each step sees and writes no proxy rows."""
+
+    instances: ClassVar[dict[str, "_ProxyHeightRecordingSolver"]] = {}
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.proxy_row = int(np.flatnonzero(model.body_flags.numpy() & int(newton.BodyFlags.PROXY))[0])
+        self.heights = []
+        self.instances[model.name] = self
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        del state_out, control, contacts, dt
+        self.heights.append(float(state_in.body_q.numpy()[self.proxy_row][2]))
+
+
 class _EffectiveMassCountingSolver(_StepCountingCopySolver):
     """Copy solver that counts effective-mass evaluations and keeps the default refresh flags."""
 
@@ -1185,7 +1201,7 @@ class TestSolverCoupledEntryTasks(unittest.TestCase):
     """The base coupled step records its entries as independent branches of a CUDA graph."""
 
     @staticmethod
-    def _run(device, records_tasks=None, capture=False, groups=None):
+    def _run(device, records_tasks=None, capture=False, groups=None, *, apic=False):
         builder = newton.ModelBuilder()
         for i in range(3):
             body = builder.add_body(
@@ -1224,7 +1240,7 @@ class TestSolverCoupledEntryTasks(unittest.TestCase):
 
             with wp.ScopedDevice(device):
                 with mock.patch.object(wp, "ScopedTaskGroup", spy):
-                    with wp.ScopedCapture() as recorded:
+                    with wp.ScopedCapture(apic=apic) as recorded:
                         solver.step(state_0, state_1, control, None, dt)
                 wp.capture_launch(recorded.graph)
         return state_1.body_q.numpy(), state_1.body_qd.numpy(), state_0.body_q.numpy()
@@ -1248,6 +1264,13 @@ class TestSolverCoupledEntryTasks(unittest.TestCase):
         # Opted out, the recorded step is the sequential one: no group records anything.
         groups = []
         q, qd, _ = self._run(device, records_tasks=False, capture=True, groups=groups)
+        self.assertFalse(any(groups))
+        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(qd, expected_qd)
+
+        # APIC cannot serialize task dependencies. The automatic path must leave capture valid.
+        groups = []
+        q, qd, _ = self._run(device, capture=True, groups=groups, apic=True)
         self.assertFalse(any(groups))
         np.testing.assert_array_equal(q, expected_q)
         np.testing.assert_array_equal(qd, expected_qd)
@@ -2919,6 +2942,50 @@ class TestSolverCoupledBasic(unittest.TestCase):
         np.testing.assert_allclose(solver.dt_values, [0.1, 0.1, 0.1])
         np.testing.assert_allclose(state.particle_qd.numpy()[0], np.array([0.0, 6.0, 0.0]))
 
+    def test_entry_scratch_substeps_see_synchronized_proxy_pose(self):
+        """Every substep of a non-in-place entry sees the proxy pose synchronized for the coupled step."""
+        _ProxyHeightRecordingSolver.instances.clear()
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        source_body = builder.add_body(mass=1.0)
+        recorder_body = builder.add_body(mass=1.0)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupledProxy(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="source", solver=SolverSemiImplicit, bodies=[source_body]),
+                SolverCoupled.Entry(
+                    name="recorder",
+                    solver=_ProxyHeightRecordingSolver,
+                    bodies=[recorder_body],
+                    substeps=2,
+                    in_place=False,
+                ),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[
+                    SolverCoupledProxy.Proxy(
+                        source="source",
+                        destination="recorder",
+                        bodies=[source_body],
+                        mode="staggered",
+                        collision_pipeline=lambda _view: None,
+                    )
+                ]
+            ),
+        )
+
+        state_0, state_1 = model.state(), model.state()
+        synced_heights = []
+        for _ in range(2):
+            coupled.step(state_0, state_1, control=None, contacts=None, dt=0.1)
+            # Staggered proxies see the source's end-of-step pose.
+            synced_heights.append(float(state_1.body_q.numpy()[source_body][2]))
+            state_0, state_1 = state_1, state_0
+
+        heights = _ProxyHeightRecordingSolver.instances["recorder"].heights
+        np.testing.assert_allclose(heights, np.repeat(synced_heights, 2), atol=1.0e-6)
+
     def test_particle_views_deactivate_non_owned_particles(self):
         """Each particle owner view should expose only its owned particles as active."""
         builder = newton.ModelBuilder()
@@ -3536,8 +3603,7 @@ def _harvest_comoving_proxy_contact(
 
     Without gravity, the particle slightly penetrates the box top and moves up at
     ``particle_speed``, which defaults to ``speed`` (no relative motion). The VBD entry uses
-    closing-only contact damping: the penalty pushes the particle out of the box over the step, and
-    the default two-sided damping would damp that separation. With ``proxy="body"``
+    closing-only contact damping, so the penalty can push the particle out freely. With ``proxy="body"``
     the box is the proxy and the VBD destination entry simulates the particle; the harvested
     proxy-body force is returned. With ``proxy="particle"`` the roles are swapped and the
     harvested proxy-particle force is returned.
@@ -3576,7 +3642,7 @@ def _harvest_comoving_proxy_contact(
             ),
             SolverCoupled.Entry(
                 name="vbd",
-                solver=lambda view: _RecordingVBD(view, iterations=4, soft_contact_damping_bidirectional=False),
+                solver=lambda view: _RecordingVBD(view, iterations=4),
                 bodies=[] if proxy_bodies else [body],
                 particles=[] if proxy_particles else [0],
                 substeps=vbd_substeps,

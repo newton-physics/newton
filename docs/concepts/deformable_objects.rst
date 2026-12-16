@@ -11,6 +11,16 @@ simulation elements. The families describe geometry: curves, surfaces,
 volumes, and point sets. Native construction and supported USD imports record these objects
 on the builder. Finalization exposes their labels, worlds, and ranges on the model.
 
+.. figure:: ../images/deformable_object_families.svg
+   :alt: The four deformable object families: curve, surface, volume, and point set
+   :width: 100%
+   :align: center
+
+   The four deformable object families and a builder method that creates each.
+   Curves are rods of rigid segments connected by joints; surfaces are particles
+   connected by triangles; volumes are particles connected by tetrahedra; point
+   sets are particles without connectivity.
+
 The sections below explain what each family records. See :ref:`usd_parsing`
 for supported USD schemas, materials, attachments, and import limitations. A
 :ref:`deformable visual mesh <deformable-visual-meshes>` can follow a recorded
@@ -354,7 +364,9 @@ kernel covers every world.
   :class:`~newton.solvers.SolverFeatherstone`. :class:`~newton.solvers.SolverStyle3D`,
   :class:`~newton.solvers.SolverImplicitMPM`, and :class:`~newton.solvers.SolverMuJoCo`
   raise ``NotImplementedError`` if a particle is kinematic at construction; they ignore
-  the flag if it is set later.
+  the flag if it is set later. :class:`~newton.solvers.SolverSteel` and
+  :class:`~newton.solvers.SolverKamino` do not simulate particles and reject models
+  that have any.
   :class:`~newton.solvers.SolverCoupled` entries copy particle flags at construction,
   so set the flag before building the coupled solver. An entry with kinematic particles
   must use ``substeps=1``, and kinematic particles cannot be coupling proxies.

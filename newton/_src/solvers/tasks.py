@@ -26,8 +26,8 @@ An application has nothing to do: a step recorded in a CUDA graph gets its branc
 step that is not recorded is the sequential step, since every construct then runs in place.
 A group opened by the solver nests in whatever the caller has open: inside a caller's task
 its branches stay inside that task. Setting ``records_tasks = False`` on a solver instance
-gives the sequential step back. With a Warp that has no task groups the constructs do
-nothing. Tasks that read the same token must not depend on each other; nothing checks it.
+gives the sequential step back. Captures with ``apic=True`` also stay sequential because APIC
+cannot serialize task dependencies. With a Warp that has no task groups the constructs do nothing. Tasks that read the same token must not depend on each other; nothing checks it.
 """
 
 import contextlib
@@ -51,22 +51,27 @@ if hasattr(wp, "ScopedTaskGroup"):
         """Return a context manager for one task with the given token accesses."""
         return wp.ScopedTask(*deps)
 
+    def _task_group():
+        # APIC cannot save dependency sets. Decide before recording the first task,
+        # since a failed task invalidates the whole capture.
+        graph = wp.capture_get_graph()
+        return wp.ScopedTaskGroup(enabled=graph is None or not graph.apic)
+
+    @contextlib.contextmanager
     def step_group(solver):
-        """Return the group one step of ``solver`` runs in: a task group while the solver's
-        device is recording a CUDA graph and the solver records tasks, nothing otherwise."""
+        """Open the solver's task group on its device during CUDA graph capture."""
         if getattr(solver, "records_tasks", False):
             device = solver.model.device
             if device.is_cuda and device.stream.is_capturing:
-                stack = contextlib.ExitStack()
-                stack.enter_context(wp.ScopedDevice(device))
-                stack.enter_context(wp.ScopedTaskGroup())
-                return stack
-        return contextlib.nullcontext()
+                with wp.ScopedDevice(device), _task_group():
+                    yield
+                return
+        yield
 
     @contextlib.contextmanager
     def scope(reads=(), writes=()):
         """A group of its own, ordered in the enclosing group by the tokens it reads and writes."""
-        with wp.ScopedTask(*(t.read() for t in reads), *(t.rw() for t in writes)), wp.ScopedTaskGroup():
+        with wp.ScopedTask(*(t.read() for t in reads), *(t.rw() for t in writes)), _task_group():
             yield
 
 else:  # a Warp without task groups: the constructs do nothing

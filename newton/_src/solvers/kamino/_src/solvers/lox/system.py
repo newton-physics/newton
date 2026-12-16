@@ -9,8 +9,6 @@ contributes six linear-first velocity unknowns. Prescribed bodies retain their
 global packed body indices but map to ``-1`` in the matrix layout.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable, Sequence
 
 import numpy as np

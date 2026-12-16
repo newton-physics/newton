@@ -490,11 +490,12 @@ class ContactSorter:
             dim=n,
             inputs=[data, contact_count, sort_keys, self._sort_keys_copy, self._sort_indices],
             device=device,
+            record_tape=False,
         )
         perm = self._sort_permutation(
             _pair_keys_from_shapes_kernel, [data.shape0_buf, data.shape1_buf], contact_count, device
         )
-        wp.launch(_gather_full_kernel, dim=n, inputs=[data, perm, contact_count], device=device)
+        wp.launch(_gather_full_kernel, dim=n, inputs=[data, perm, contact_count], device=device, record_tape=False)
 
     def _sort_permutation(
         self, pair_keys_kernel, shape_inputs: list, contact_count: wp.array[wp.int32], device: Devicelike
@@ -513,6 +514,7 @@ class ContactSorter:
             inputs=[*shape_inputs, contact_count, self._sort_indices, bits],
             outputs=[self._pair_keys],
             device=device,
+            record_tape=False,
         )
         # One bit above the pair key keeps the sentinel past every real pair.
         wp.utils.radix_sort_pairs(self._pair_keys, self._sort_indices, n, end_bit=2 * bits + 1)

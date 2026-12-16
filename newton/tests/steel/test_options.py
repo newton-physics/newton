@@ -875,7 +875,7 @@ def test_global_kinematic_floor_supports_every_world(test, device, solve_mode="s
     joint_qd[8] = -1.0
     state.joint_qd.assign(joint_qd)
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    pipeline = newton.CollisionPipeline(model)
+    pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     solver.step(state, output, model.control(), contacts, _DT)
@@ -1495,9 +1495,11 @@ class TestSteelPrivateApi(unittest.TestCase):
         default to the values that leave the model's per-body and per-shape properties in charge.
         """
         parameters = inspect.signature(SolverSteel.__init__).parameters
-        for opt_in in ("enable_joint_limits", "enable_joint_friction", "contact_compliance"):
+        for opt_in in ("enable_joint_friction", "contact_compliance"):
             with self.subTest(opt_in=opt_in):
                 self.assertIs(parameters[opt_in].default, False)
+        # None ignores joint limits like False, and warns about finite ones.
+        self.assertIsNone(parameters["enable_joint_limits"].default)
         self.assertEqual(parameters["friction_mode"].default, "fixed_normal")
         self.assertIn(".. experimental::", SolverSteel.__doc__)
         for option, default in (
