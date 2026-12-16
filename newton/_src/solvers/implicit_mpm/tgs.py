@@ -11,8 +11,9 @@ The grid, contact geometry and material state stay fixed across sweeps.
 """
 
 import warp as wp
+import warp.sparse as sp
 
-from .rheology_solver_kernels import _symmetric_part_transposed_op, compliance_row_end, mat66, vec6
+from .rheology_solver_kernels import _symmetric_part_transposed_op, mat66, vec6
 
 wp.set_module_options({"enable_backward": False})
 
@@ -52,6 +53,23 @@ def next_stage(remaining: wp.array[int]):
 
 
 @wp.kernel
+def _compliance_diagonal(
+    offsets: wp.array[int],
+    columns: wp.array[int],
+    counts: wp.array[int],
+    values: wp.array[mat66],
+    diagonal: wp.array[wp.vec2],
+):
+    # A P1d row can start with a block coupling two different strain nodes.
+    i = wp.tid()
+    k = sp.bsr_block_index(i, i, offsets, columns, counts)
+    c = wp.vec2(0.0)
+    if k >= 0:
+        c = wp.vec2(values[k][0, 0], values[k][1, 1])
+    diagonal[i] = c
+
+
+@wp.kernel
 def prepare_sweep(
     remaining: wp.array[int],
     free: wp.array[wp.vec3],
@@ -60,9 +78,7 @@ def prepare_sweep(
     virtual_im: wp.array[float],
     full_d: wp.array[vec6],
     d: wp.array[vec6],
-    offsets: wp.array[int],
-    counts: wp.array[int],
-    compliance: wp.array[mat66],
+    compliance: wp.array[wp.vec2],
     full_contact: wp.array[float],
     contact: wp.array[float],
 ):
@@ -79,14 +95,12 @@ def prepare_sweep(
     if i < contact.shape[0]:
         contact[i] = a * full_contact[i]
     if i < d.shape[0]:
-        # In isotropic P0, C is scalar on each of pressure and deviatoric
-        # space. A convex combination of C and the full majorizer bounds
-        # C + a B M^-1 B^T in the original eigenbasis.
+        # Only the inertial term scales with a. Isotropic compliance is
+        # scalar on pressure and deviatoric modes in the full GS eigenbasis.
         row = a * full_d[i]
-        if compliance and offsets[i] < compliance_row_end(offsets, counts, i):
-            block = compliance[offsets[i]]
-            c = vec6(block[1, 1])
-            c[0] = block[0, 0]
+        if compliance:
+            c = vec6(compliance[i][1])
+            c[0] = compliance[i][0]
             row += (1.0 - a) * c
         d[i] = row
 
@@ -113,6 +127,15 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
     d = op.delassus_diagonal
     h = contact.collider_delassus_diagonal
     full_d, full_h = wp.clone(d), wp.clone(h)
+    compliance = None
+    if mat.values.size:
+        compliance = wp.empty(len(d), dtype=wp.vec2, device=d.device)
+        wp.launch(
+            _compliance_diagonal,
+            dim=len(d),
+            inputs=[mat.offsets, mat.columns, mat.row_counts, mat.values],
+            outputs=[compliance],
+        )
     bt, gt = r.transposed_strain_mat, c.transposed_collider_mat
     rows = [
         bt.offsets,
@@ -138,7 +161,7 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
         wp.launch(
             prepare_sweep,
             max(len(v), len(h), len(d)),
-            inputs=[remaining, free, v, full_im, im, full_d, d, mat.offsets, mat.row_counts, mat.values, full_h, h],
+            inputs=[remaining, free, v, full_im, im, full_d, d, compliance, full_h, h],
         )
         wp.launch(predict, len(v), inputs=[*rows, im, v])
         gs.solve()

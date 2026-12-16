@@ -1046,11 +1046,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             ``"tgs"`` performs exactly :attr:`max_iterations` virtual temporal
             Gauss-Seidel sweeps within one backward Euler step. It uses
             colored strain updates followed by parallel subgrid contacts
-            with optional rigid feedback. TGS requires P0 strain and accepts
+            with optional rigid feedback. TGS supports P0 and P1d strain and accepts
             the same optional linear and Jacobi warm starts as GS. The TGS
             sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
             They run in a fixed host loop when CUDA conditional graphs
             are unavailable.
+
+            The USD importer reads an explicitly authored ``"tgs"`` token
+            in ``newton:mpm:rheologySolvers``. The allowed tokens in
+            ``newton-usd-schemas`` 0.9.0 omit it, so schema-driven tools
+            may not offer this option. Use the Python configuration to
+            select TGS in that case.
         """
         warmstart_mode: Literal["none", "auto", "particles", "grid", "smoothed"] = "auto"
         """Warmstart mode to use for the rheology solver.
@@ -1992,8 +1998,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
         if "tgs" in self.solver:
             _validate_tgs(self.solver, self.max_iterations)
-            if self.strain_basis != "P0":
-                raise ValueError("TGS requires P0 strain.")
+            if self.strain_basis not in ("P0", "P1d"):
+                raise ValueError("TGS requires P0 or P1d strain.")
             if self.collider_basis == self.velocity_basis:
                 raise ValueError("TGS requires subgrid contacts, for example S2 or pic8 with Q1 velocities.")
 
