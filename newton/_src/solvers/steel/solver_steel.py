@@ -13214,6 +13214,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_unit_len = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_unit_sorted = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_world_unit_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._color_unit_meta_stale = True
+        self._color_unit_friction_setup = None
+        if self._split_tail is not None and self._friction_anchors_enabled:
+            # A friction pair occupies three rows including its normal. Consecutive
+            # first tangents are at least three rows apart even with unpaired normals.
+            self._color_unit_friction_setup = wp.empty(
+                (rows // 3) * PROPAGATION_UNIT_FRICTION_SETUP, dtype=float, device=device
+            )
         if self._pgs_solve_propagation_colored_warp_kernel is None:
             return
         self._color_unit_meta = wp.zeros((units * PROPAGATION_UNIT_META,), dtype=wp.int32, device=device)
@@ -13226,7 +13234,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_unit_friction_setup = wp.zeros(
             (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
-        self._color_unit_meta_stale = True
 
     def _init_propagation_kernels(self, model) -> None:
         """Resolve the size-specialized propagation kernels."""
@@ -14723,6 +14730,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         ]
         outputs = [self._propagation_impulses, self._propagation_body_qd, self._propagation_body_impulses]
         if self._wide_color_passes:
+            if self._color_unit_meta_stale and self._color_unit_friction_setup is not None:
+                self._color_unit_meta_stale = False
+                self._launch_friction_setup(grouped=True)
+            inputs.append(self._color_unit_friction_setup)
             inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
 
             def launch(entry, color):
@@ -14743,6 +14754,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:
+            inputs.append(None)  # No separate friction setup for a single block.
             wp.launch_tiled(
                 self._pgs_solve_propagation_colored_block_kernel,
                 dim=[self._world_count],
@@ -14773,6 +14785,30 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             outputs=outputs,
             block_dim=self._colored_width * wpb,
+            device=device,
+        )
+
+    def _launch_friction_setup(self, *, grouped: bool) -> None:
+        device = self.model.device
+        rows = self._propagation_max_constraints
+        entries = PROPAGATION_COLOR_TAIL + 2
+        wp.launch(
+            _get_colored_friction_setup_kernel(rows, entries, device.arch, grouped),
+            dim=self._world_count * rows,
+            inputs=[
+                self._color_world_offsets,
+                self._propagation_constraint_count,
+                self._propagation_row_type.flatten() if grouped else self._color_unit_meta,
+                self._propagation_eff_mass_inv,
+                self._propagation_body_a,
+                self._propagation_body_b,
+                self._propagation_body_local_slot,
+                self._propagation_J_a,
+                self._propagation_J_b,
+                self._propagation_MiJt_a,
+                self._propagation_MiJt_b,
+            ],
+            outputs=[self._color_unit_friction_setup],
             device=device,
         )
 
@@ -14820,25 +14856,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._color_unit_meta, self._color_ring_overflow],
             device=device,
         )
-        wp.launch(
-            _get_colored_friction_setup_kernel(rows, entries, device.arch),
-            dim=self._world_count * rows,
-            inputs=[
-                self._color_world_offsets,
-                self._propagation_constraint_count,
-                self._color_unit_meta,
-                self._propagation_eff_mass_inv,
-                self._propagation_body_a,
-                self._propagation_body_b,
-                self._propagation_body_local_slot,
-                self._propagation_J_a,
-                self._propagation_J_b,
-                self._propagation_MiJt_a,
-                self._propagation_MiJt_b,
-            ],
-            outputs=[self._color_unit_friction_setup],
-            device=device,
-        )
+        self._launch_friction_setup(grouped=False)
         if self._color_unit_payload is not None:
             wp.launch(
                 _get_colored_payload_pack_kernel(rows, entries, device.arch),
@@ -19152,12 +19170,12 @@ PROPAGATION_UNIT_FRICTION_SETUP = 5
 
 @cache
 def _get_colored_friction_setup_kernel(
-    propagation_max_constraints: int, n_color_entries: int, device_arch: str
+    propagation_max_constraints: int, n_color_entries: int, device_arch: str, grouped: bool = False
 ) -> "wp.Kernel":
     """Build the kernel computing every colored unit's friction-pair setup once per step.
 
-    The pair the unit solves at its second row (rows 1 and 2) has a fixed 2x2 operator for
-    the whole step: its diagonal inverses and cross term come from the rows, so its scaled
+    Each tangent pair has a fixed 2x2 operator during the sweeps of a substep.
+    Its diagonal inverses and cross term come from the rows, so its scaled
     eigenbasis (``friction_pair_setup``) is computed here with the arithmetic, operand order
     and slot clamping of the solve, which then only runs ``friction_pair_solve``.
     """
@@ -19166,23 +19184,35 @@ def _get_colored_friction_setup_kernel(
     NE = n_color_entries
     MR = int(PROPAGATION_UNIT_META)
     FS = int(PROPAGATION_UNIT_FRICTION_SETUP)
-    snippet = f"""
-#if defined(__CUDA_ARCH__)
+    locate = f"""
     const int world = tid / {M};
     const int pos = tid - world * {M};
     if (pos >= world_color_offsets.data[world * {NE} + {NE - 1}]) return;
     int m = propagation_constraint_count.data[world];
     if (m > {M}) m = {M};
     const int base = world * {M};
-    const int start = propagation_unit_meta.data[tid * {MR}];
+    const int start = layout.data[tid * {MR}];
     const int o1 = base + ((start + 1 < m) ? start + 1 : start);
     const int o2 = base + ((start + 2 < m) ? start + 2 : start);
+    """
+    if grouped:
+        # A grouped unit may have several anchors. Identify them by the
+        # normal immediately before the first tangent in each triple.
+        locate = f"""
+        if (tid + 2 >= min(propagation_constraint_count.data[0], {M})) return;
+        if (layout.data[tid] != {int(PGS_CONSTRAINT_TYPE_CONTACT)} ||
+            layout.data[tid + 1] != {int(PGS_CONSTRAINT_TYPE_FRICTION)}) return;
+        const int o1 = tid + 1, o2 = tid + 2;
+        """
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    {locate}
     const float e1 = propagation_eff_mass_inv.data[o1];
     const float e2 = propagation_eff_mass_inv.data[o2];
     const int ba = propagation_body_a.data[o1];
     const int bb = propagation_body_b.data[o1];
-    const int la = (ba >= 0) ? propagation_body_local_slot.data[ba] : -1;
-    const int lb = (bb >= 0) ? propagation_body_local_slot.data[bb] : -1;
+    const int la = {"ba" if grouped else "(ba >= 0) ? propagation_body_local_slot.data[ba] : -1"};
+    const int lb = {"bb" if grouped else "(bb >= 0) ? propagation_body_local_slot.data[bb] : -1"};
     float cross = 0.0f;
     for (int k = 0; k < 6; ++k) {{
         if (la >= 0) cross += propagation_J_a.data[o1 * 6 + k] * propagation_MiJt_a.data[o2 * 6 + k];
@@ -19190,7 +19220,7 @@ def _get_colored_friction_setup_kernel(
     }}
     float scale, largest, smallest, vx, vy;
     friction_pair_setup(e1 > 0.0f ? 1.0f / e1 : 0.0f, cross, e2 > 0.0f ? 1.0f / e2 : 0.0f, scale, largest, smallest, vx, vy);
-    float* out = &unit_friction_setup.data[tid * {FS}];
+    float* out = &unit_friction_setup.data[{"(tid / 3)" if grouped else "tid"} * {FS}];
     out[0] = scale; out[1] = largest; out[2] = smallest; out[3] = vx; out[4] = vy;
 #endif
 """
@@ -19201,7 +19231,7 @@ def _get_colored_friction_setup_kernel(
         tid: int,
         world_color_offsets: wp.array[int],
         propagation_constraint_count: wp.array[int],
-        propagation_unit_meta: wp.array[int],
+        layout: wp.array[int],
         propagation_eff_mass_inv: wp.array2d[float],
         propagation_body_a: wp.array2d[int],
         propagation_body_b: wp.array2d[int],
@@ -19216,7 +19246,7 @@ def _get_colored_friction_setup_kernel(
     def colored_friction_setup_template(  # pragma: no cover - compiled by wp.kernel
         world_color_offsets: wp.array[int],
         propagation_constraint_count: wp.array[int],
-        propagation_unit_meta: wp.array[int],
+        layout: wp.array[int],
         propagation_eff_mass_inv: wp.array2d[float],
         propagation_body_a: wp.array2d[int],
         propagation_body_b: wp.array2d[int],
@@ -19232,7 +19262,7 @@ def _get_colored_friction_setup_kernel(
             tid,
             world_color_offsets,
             propagation_constraint_count,
-            propagation_unit_meta,
+            layout,
             propagation_eff_mass_inv,
             propagation_body_a,
             propagation_body_b,
@@ -19244,7 +19274,7 @@ def _get_colored_friction_setup_kernel(
             unit_friction_setup,
         )
 
-    name = f"colored_friction_setup_{M}_{NE}"
+    name = f"colored_friction_setup_{M}_{NE}" + ("_grouped" if grouped else "")
     colored_friction_setup_template.__name__ = name
     colored_friction_setup_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -20828,7 +20858,9 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     )
 
 
-def _tangent_projection(*, staged: bool = False, parallel: bool = False, cooperative: bool = False) -> str:
+def _tangent_projection(
+    *, staged: bool = False, parallel: bool = False, cooperative: bool = False, cached: bool = False
+) -> str:
     """Project a fixed-normal tangent pair using the sweep's velocity storage."""
     sibling = "off + 1" if parallel else "world_base + (parent_idx + 2)"
     # A cooperative warp broadcasts the sibling row and its impulse change
@@ -20865,16 +20897,27 @@ def _tangent_projection(*, staged: bool = False, parallel: bool = False, coopera
         residual = f"sibling_residual += propagation_J_{side}.data[sib_off * 6 + k] * {velocity};"
         cross = f"cross += {jacobian} * propagation_MiJt_{side}.data[sib_off * 6 + k];"
         # Combining the two guards changes register use in shared and register-backed sweeps.
-        if cooperative and not staged:
+        if cached:
+            source += f"if ({body} >= 0) {residual}\n"
+        elif cooperative and not staged:
             source += f"if ({body} >= 0) {{ {residual} {cross} }}\n"
         else:
             source += f"if ({body} >= 0) {residual}\nif ({body} >= 0) {cross}\n"
-    source += f"""
-        }}
+    source += "    }\n"
+    if cached:
+        source += f"""
+        const float* fp = unit_friction_setup.data + (parent_idx / 3) * {PROPAGATION_UNIT_FRICTION_SETUP};
+        float2 pair = friction_pair_solve(fp[0], fp[1], fp[2], fp[3], fp[4],
+            residual, sibling_residual, old_impulse, other, radius, omega);
+        """
+    else:
+        source += f"""
         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
         float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross,
             inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse, other,
             radius, {"friction_omega" if parallel else "omega"});
+        """
+    source += f"""
         new_impulse = pair.x;
         const float trial_sib = pair.y;
         const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
@@ -21054,7 +21097,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
 
     global_pair = (
-        _tangent_projection()
+        _tangent_projection(cached=free_pairs)
         + """
                         if (ba >= 0) {
                             for (int k = 0; k < 6; ++k) {
@@ -21550,6 +21593,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         propagation_body_list: wp.array2d[int],
         propagation_body_count: wp.array[int],
         propagation_body_local_slot: wp.array[int],
+        unit_friction_setup: wp.array[float],
         omega: float,
         regularize: int,
         friction_start_iteration: int,
@@ -21584,6 +21628,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         propagation_body_list: wp.array2d[int],
         propagation_body_count: wp.array[int],
         propagation_body_local_slot: wp.array[int],
+        unit_friction_setup: wp.array[float],
         omega: float,
         regularize: int,
         friction_start_iteration: int,
@@ -21619,6 +21664,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             propagation_body_list,
             propagation_body_count,
             propagation_body_local_slot,
+            unit_friction_setup,
             omega,
             regularize,
             friction_start_iteration,
