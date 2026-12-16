@@ -1202,8 +1202,9 @@ class TestSteelLargeWorld(unittest.TestCase):
         for mode in ("explicit", "sap", "bvh", "tree"):
             with self.subTest(broad_phase=mode):
                 self._check_captured_membership(mode)
+        self._check_captured_membership("sap", sleeping=True)
 
-    def _check_captured_membership(self, mode):
+    def _check_captured_membership(self, mode, sleeping=False):
         b = newton.ModelBuilder()
         body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity()))
         b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(collision_group=7))
@@ -1212,7 +1213,11 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipe = newton.CollisionPipeline(m, broad_phase=mode, contact_matching="latest")
         contacts = pipe.contacts()
         solver = SolverSteel(
-            m, articulated_contact_response="propagation", solve_mode="colored", contact_warmstart=True
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            contact_warmstart=True,
+            enable_sleeping=sleeping,
         )
         state, out = m.state(), m.state()
         ctrl = m.control()

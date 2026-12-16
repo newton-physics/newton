@@ -119,14 +119,6 @@ def apply_membership(solver, state, active):
     if solver._slot_groups is None:
         solver._slot_groups = wp.empty_like(m.shape_collision_group)
         solver._slot_inserted = wp.empty_like(active)
-        # Sleeping rewrites dynamics flags every step. Reuse them for
-        # membership only when they persist between edits.
-        if solver._sleeping is None:
-            solver._slot_arts = solver._dynamics_art_active
-            solver._slot_bodies = solver._dynamics_body_active
-        else:
-            solver._slot_arts = wp.ones(m.articulation_count, dtype=int, device=m.device)
-            solver._slot_bodies = wp.ones(m.body_count, dtype=int, device=m.device)
         m._collision_body_active = solver._slot_bodies
     if m.shape_count:
         wp.launch(

@@ -3726,8 +3726,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._local_joints = None
         self._slot_groups = None
-        self._slot_arts = None
-        self._slot_bodies = None
         if self._local_d6 and articulated_contact_response != "propagation":
             raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
@@ -3994,6 +3992,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._dynamics_joint_active = wp.ones(model.joint_count, dtype=wp.int32, device=model.device)
         self._dynamics_dof_active = wp.ones(model.joint_dof_count, dtype=wp.int32, device=model.device)
         self._dynamics_body_active = wp.ones(model.body_count, dtype=wp.int32, device=model.device)
+        # Sleeping overwrites dynamics flags. Initialize persistent membership here so a
+        # captured first edit cannot reset it to all active on every graph replay.
+        self._slot_arts = wp.ones_like(self._dynamics_art_active) if enable_sleeping else self._dynamics_art_active
+        self._slot_bodies = wp.ones_like(self._dynamics_body_active) if enable_sleeping else self._dynamics_body_active
         self._constraint_art_active = wp.ones(model.articulation_count, dtype=wp.int32, device=model.device)
         self._propagation_dynamics_active = wp.zeros(1, dtype=wp.int32, device=model.device)
         self._enable_sleeping = bool(enable_sleeping)
