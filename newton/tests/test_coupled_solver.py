@@ -1232,20 +1232,20 @@ class TestSolverCoupledEntryTasks(unittest.TestCase):
             solver.step(state_0, state_1, control, None, dt)
         else:
 
-            class spy(wp.ScopedTaskGroup):
+            class spy(wp.tasks.TaskGroup):
                 def __enter__(self):
                     group = super().__enter__()
                     groups.append(group.recording)
                     return group
 
             with wp.ScopedDevice(device):
-                with mock.patch.object(wp, "ScopedTaskGroup", spy):
+                with mock.patch.object(wp.tasks, "TaskGroup", spy):
                     with wp.ScopedCapture(apic=apic) as recorded:
                         solver.step(state_0, state_1, control, None, dt)
                 wp.capture_launch(recorded.graph)
         return state_1.body_q.numpy(), state_1.body_qd.numpy(), state_0.body_q.numpy()
 
-    @unittest.skipUnless(hasattr(wp, "ScopedTaskGroup"), "Warp has no task groups")
+    @requires("warp.tasks")
     def test_recorded_step_with_entry_tasks_matches_sequential_step(self):
         devices = get_cuda_test_devices()
         if not devices:
@@ -1254,10 +1254,10 @@ class TestSolverCoupledEntryTasks(unittest.TestCase):
         expected_q, expected_qd, initial_q = self._run(device)
         self.assertFalse(np.array_equal(expected_q, initial_q))
 
-        # Recorded in a CUDA graph: one group for the step and one for each entry.
+        # Recorded in a CUDA graph: one group for the step.
         groups = []
         q, qd, _ = self._run(device, capture=True, groups=groups)
-        self.assertEqual(groups, [True, True, True])
+        self.assertEqual(groups, [True])
         np.testing.assert_array_equal(q, expected_q)
         np.testing.assert_array_equal(qd, expected_qd)
 

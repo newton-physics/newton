@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 from collections.abc import Callable, Iterable, Sequence
@@ -15,13 +14,19 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    from . import _serial_tasks as wt
+
 from ...core.reset import reset_world_selected as _reset_world_selected
 from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
 from ..solver import SolverBase
-from ..tasks import scope, scope_token, step_group, warp_task
 from .interface import (
     CouplingEndpointKind,
     CouplingInterface,
@@ -485,7 +490,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     #: The base step exchanges nothing between entries, so while it is recorded in a CUDA
     #: graph each entry is recorded as a branch of its own (see
-    #: :mod:`newton._src.solvers.tasks`). Entries must then not write data they share
+    #: ``warp.tasks``). Entries must then not write data they share
     #: during the step. Set to ``False`` on an instance to record the sequential step.
     records_tasks = True
 
@@ -3028,24 +3033,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        # Tasks only matter to a solver that records its own (``records_tasks``, see
-        # newton._src.solvers.tasks): its step then runs in a task group while it is
-        # recorded in a CUDA graph. Otherwise the constructs are no-ops.
-        with step_group(self):
-            seq = scope_token()
-            with warp_task(seq.rw()):
-                self._distribute_state(state_in, dt=dt)
+        # Even on opt-out, keep this solver's tasks out of the caller's group.
+        with (
+            wp.ScopedDevice(self.model.device),
+            wt.TaskGroup(enabled=self.records_tasks, on_unsupported="sequential"),
+        ):
+            self._distribute_state(state_in, dt=dt)
             self._active_observables = observables
             try:
                 self._step_coupled(state_in, state_out, control, contacts, dt)
             finally:
                 self._active_observables = None
-            with warp_task(seq.rw()):
-                # External force inputs are never written to the output state.
-                _copy_state(state_in, state_out, copy_forces=False)
-                self._reconcile_state(state_out)
-                if observables is not None:
-                    self._reconcile_observables(observables)
+            # External force inputs are never written to the output state.
+            _copy_state(state_in, state_out, copy_forces=False)
+            self._reconcile_state(state_out)
+            if observables is not None:
+                self._reconcile_observables(observables)
         self._entry_output_state_valid = True
 
     def _reconcile_observables(self, observables: Observables) -> None:
@@ -3221,15 +3224,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Template method for coupling algorithms."""
         del state_out
-        # Entries exchange nothing here: each reads its own input state and writes its own
-        # output state, between the distribution and the reconciliation of the step. Each
-        # is a group of its own that only reads the sequence, so the entries are
-        # independent of each other while the tasks of one entry keep their order.
-        seq = scope_token()
+        # The entries share no writable state. Each entry owns its internal ordering.
         for name in self._solver_order:
-            entry = self._entries[name]
-            with scope(reads=(seq,)) if self.records_tasks else contextlib.nullcontext():
-                self._step_entry(entry, control, contacts, dt)
+            with wt.Task():
+                self._step_entry(self._entries[name], control, contacts, dt)
 
     # ------------------------------------------------------------------
     # State distribution and reconciliation
@@ -3529,13 +3527,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         control_callback: Callable[[Control | None], None] | None = None,
     ) -> Contacts | None:
         """Step one sub-solver entry, honoring its local substep count."""
-        seq = scope_token()
-        with warp_task(seq.rw()):
-            if filter_contacts:
-                contacts = self._contacts_for_entry(entry, contacts)
-            control = _copy_control_to_entry(control, entry)
-            if control_callback is not None:
-                control_callback(control)
+        if filter_contacts:
+            contacts = self._contacts_for_entry(entry, contacts)
+        control = _copy_control_to_entry(control, entry)
+        if control_callback is not None:
+            control_callback(control)
         entry_observables = None
         if self._active_observables is not None:
             entry_observables = self._active_observables.entry_observables[entry.name]
@@ -3545,15 +3541,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 entry_observables = None
 
         def step_solver(state_in: State, state_out: State, step_dt: float) -> None:
-            if getattr(entry.solver, "records_tasks", False):
-                step = contextlib.nullcontext()  # the solver records its own tasks
+            if entry_observables is None:
+                entry.solver.step(state_in, state_out, control, contacts, step_dt)
             else:
-                step = warp_task(seq.rw())
-            with step:
-                if entry_observables is None:
-                    entry.solver.step(state_in, state_out, control, contacts, step_dt)
-                else:
-                    entry.solver.step(state_in, state_out, control, contacts, step_dt, observables=entry_observables)
+                entry.solver.step(state_in, state_out, control, contacts, step_dt, observables=entry_observables)
 
         if entry.in_place:
             substep_dt = dt / float(entry.substeps)
@@ -3568,21 +3559,18 @@ class SolverCoupled(SolverBase, CouplingInterface):
         substep_dt = dt / float(entry.substeps)
         if entry.state_tmp is None:
             raise RuntimeError(f"SolverCoupled.Entry {entry.name!r} is missing a substep scratch state")
-        # Both ping-pong states need the input rows that the solver leaves untouched.
-        with warp_task(seq.rw()):
-            _copy_same_view_state(entry.state_0, entry.state_1)
-            _copy_same_view_state(entry.state_0, entry.state_tmp)
+        # Solvers write only the rows they own, so both ping-pong states start from the step input.
+        _copy_same_view_state(entry.state_0, entry.state_1)
+        _copy_same_view_state(entry.state_0, entry.state_tmp)
         state_in = entry.state_1
         state_out = entry.state_tmp
         for substep in range(entry.substeps):
             if substep > 0:
-                with warp_task(seq.rw()):
-                    _copy_forces(entry.state_0, state_in)
+                _copy_forces(entry.state_0, state_in)
             step_solver(state_in, state_out, substep_dt)
             state_in, state_out = state_out, state_in
         if state_in is entry.state_tmp:
-            with warp_task(seq.rw()):
-                _copy_same_view_state(entry.state_tmp, entry.state_1)
+            _copy_same_view_state(entry.state_tmp, entry.state_1)
         return contacts
 
     def _contacts_for_entry(self, entry: SolverEntry, contacts: Contacts | None) -> Contacts | None:

@@ -65,6 +65,13 @@ import warp as wp
 import newton
 import newton.examples
 
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    wt = None
+
 logger = logging.getLogger(__name__)
 
 JOINTS_PER_LIMB = 2
@@ -310,7 +317,7 @@ class Example:
         self.no_correction = wp.zeros((len(arm_dofs), 1), dtype=float, device=self.device)
 
         self.use_tasks = self.tasks != "none"
-        if self.use_tasks and not hasattr(wp, "ScopedTaskGroup"):
+        if self.use_tasks and wt is None:
             logger.warning(
                 "--tasks %s is unavailable: Warp %s has no task groups. Capturing the frame as a chain.",
                 self.tasks,
@@ -319,13 +326,13 @@ class Example:
             self.use_tasks = False
         if self.use_tasks:
             # What the tasks of a frame take turns on. The tokens hold no data.
-            self.state_token = wp.TaskToken()  # the joint state
-            self.control_token = wp.TaskToken()  # the joint efforts given to the solver
-            self.limb_tokens = [wp.TaskToken() for _ in LIMBS]  # the output of each limb network
-            self.arm_token = wp.TaskToken()  # the output of the arm network
-            self.leg_token = wp.TaskToken()  # the output of the leg network
-            self.filtered_token = wp.TaskToken()  # the output of the arm effort filter
-            self.balance_token = wp.TaskToken()  # the output of the balance network
+            self.state_token = wt.Token()  # the joint state
+            self.control_token = wt.Token()  # the joint efforts given to the solver
+            self.limb_tokens = [wt.Token() for _ in LIMBS]  # the output of each limb network
+            self.arm_token = wt.Token()  # the output of the arm network
+            self.leg_token = wt.Token()  # the output of the leg network
+            self.filtered_token = wt.Token()  # the output of the arm effort filter
+            self.balance_token = wt.Token()  # the output of the balance network
 
         self.viewer.set_model(self.model)
         self.viewer.set_camera(pos=wp.vec3(-3.5, -3.5, 2.5), pitch=-15.0, yaw=45.0)
@@ -432,13 +439,13 @@ class Example:
     def simulate_limbs_tasks(self):
         # A fork and a join: with tokens or with a group of independent tasks, the graph is the same.
         state, control = self.state_token, self.control_token
-        with wp.ScopedTaskGroup():
-            with wp.ScopedTask(state.write(), control.read()):
+        with wt.TaskGroup():
+            with wt.Task(state.write(), control.read()):
                 self.integrate()
             for network, limb in zip(self.limb_networks, self.limb_tokens, strict=True):
-                with wp.ScopedTask(state.read(), limb.write()):
+                with wt.Task(state.read(), limb.write()):
                     self.evaluate_actuator_network(network)
-            with wp.ScopedTask(*(limb.read() for limb in self.limb_tokens), control.write()):
+            with wt.Task(*(limb.read() for limb in self.limb_tokens), control.write()):
                 self.apply_limb_efforts()
 
     def simulate_coordination_chain(self):
@@ -452,33 +459,33 @@ class Example:
     def simulate_coordination_fork_join(self):
         # The closest fork and join form: work recorded after a group follows all of its tasks.
         self.integrate()
-        with wp.ScopedTaskGroup():
-            with wp.ScopedTask():
+        with wt.TaskGroup():
+            with wt.Task():
                 self.evaluate_actuator_network(self.arm_network)
-            with wp.ScopedTask():
+            with wt.Task():
                 self.evaluate_actuator_network(self.leg_network)
-        with wp.ScopedTaskGroup():
-            with wp.ScopedTask():  # also waits for the leg network
+        with wt.TaskGroup():
+            with wt.Task():  # also waits for the leg network
                 self.evaluate_filter_network()
-            with wp.ScopedTask():
+            with wt.Task():
                 self.evaluate_balance_network()
         self.apply_coordinated_efforts()
 
     def simulate_coordination_tokens(self):
         state, control = self.state_token, self.control_token
         arm, leg, filtered, balance = self.arm_token, self.leg_token, self.filtered_token, self.balance_token
-        with wp.ScopedTaskGroup():
-            with wp.ScopedTask(state.write(), control.read()):
+        with wt.TaskGroup():
+            with wt.Task(state.write(), control.read()):
                 self.integrate()
-            with wp.ScopedTask(state.read(), arm.write()):
+            with wt.Task(state.read(), arm.write()):
                 self.evaluate_actuator_network(self.arm_network)
-            with wp.ScopedTask(state.read(), leg.write()):
+            with wt.Task(state.read(), leg.write()):
                 self.evaluate_actuator_network(self.leg_network)
-            with wp.ScopedTask(state.read(), arm.read(), filtered.write()):  # does not wait for the leg network
+            with wt.Task(state.read(), arm.read(), filtered.write()):  # does not wait for the leg network
                 self.evaluate_filter_network()
-            with wp.ScopedTask(arm.read(), leg.read(), balance.write()):
+            with wt.Task(arm.read(), leg.read(), balance.write()):
                 self.evaluate_balance_network()
-            with wp.ScopedTask(filtered.read(), leg.read(), balance.read(), control.write()):
+            with wt.Task(filtered.read(), leg.read(), balance.read(), control.write()):
                 self.apply_coordinated_efforts()
 
     def step(self):
