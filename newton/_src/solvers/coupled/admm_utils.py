@@ -1265,6 +1265,15 @@ def contact_rr_compute_Jv_kernel(
     body_q_b: wp.array[wp.transform],
     body_com_b: wp.array[wp.vec3],
     body_qd_b: wp.array[wp.spatial_vector],
+    end_q_a: wp.array[wp.transform],
+    end_q_b: wp.array[wp.transform],
+    dt: float,
+    min_gain: wp.array[float],
+    normal: wp.array[wp.vec3],
+    u_min: wp.array[float],
+    W: wp.array[float],
+    rho: float,
+    lambda_: wp.array[wp.vec3],
     Jv: wp.array[wp.vec3],
 ):
     """Compute relative point velocity for compact active rigid contacts."""
@@ -1284,7 +1293,35 @@ def contact_rr_compute_Jv_kernel(
     arm_b = point_b - wp.transform_point(xform_b, body_com_b[bb])
     vel_b = velocity_at_point(body_qd_b[bb], arm_b)
 
-    Jv[i] = vel_a - vel_b
+    relative = vel_a - vel_b
+    n = normal[i]
+    terminal = wp.dot(n, relative)
+    if end_q_a.shape[0] > 0 and dt > 0.0:
+        # Substeps can end at the requested speed after accumulating a larger
+        # displacement. Enforce the tighter normal residual while retaining
+        # the terminal tangential velocity for the Coulomb projection.
+        end_a = contact_surface_point(end_q_a[ba], point_a_local[i], point_a_offset_local[i])
+        end_b = contact_surface_point(end_q_b[bb], point_b_local[i], point_b_offset_local[i])
+        average = wp.dot(n, (end_a - point_a) - (end_b - point_b)) / dt
+        relative -= wp.max(terminal - average, 0.0) * n
+    if min_gain.shape[0] > 0 and min_gain[i] > 0.0:
+        # A cold row's first trial applies rho W^2 times its normal velocity
+        # deficit. Estimate the impulse to close that deficit from the observed
+        # change in relative velocity. Do this only once, before the dual update.
+        initial = wp.dot(n, Jv[i])
+        deficit = u_min[i] - initial
+        change = terminal - initial
+        improvement = wp.dot(n, relative) - initial
+        if improvement > 0.0 and change > 0.0 and change < deficit:
+            gain = wp.max(change / deficit, min_gain[i])
+            progress = improvement / deficit
+            # The next normal force also contains the dual update and the
+            # penalty, together correcting 2g(1-progress) of the deficit.
+            # In this scalar estimate, leave room for both and bound the
+            # velocity change by the elastic reflection (twice the deficit).
+            factor = wp.min(1.0 / wp.max(progress, 0.5 * gain), 2.0 / gain - 2.0 * (1.0 - progress))
+            lambda_[i] = n * (rho * W[i] * deficit * factor)
+    Jv[i] = relative
 
 
 @wp.func
@@ -1316,10 +1353,14 @@ def contact_rr_prepare_kernel(
     rho: float,
     local_to_global_a: wp.array[int],
     local_to_global_b: wp.array[int],
-    body_com: wp.array[wp.vec3],
-    body_inv_mass: wp.array[float],
-    body_inv_inertia: wp.array[wp.mat33],
+    com_a: wp.array[wp.vec3],
+    inv_mass_a: wp.array[float],
+    inv_inertia_a: wp.array[wp.mat33],
+    com_b: wp.array[wp.vec3],
+    inv_mass_b: wp.array[float],
+    inv_inertia_b: wp.array[wp.mat33],
     contact_counts: wp.array[int],
+    min_gain: wp.array[float],
     W: wp.array[float],
     lambda_: wp.array[wp.vec3],
     u_min: wp.array[float],
@@ -1336,6 +1377,7 @@ def contact_rr_prepare_kernel(
     u_min[i] = _contact_u_min_from_gap(gap, baumgarte, dt)
 
     if contact_counts.shape[0] > 0 and dt > 0.0:
+        min_gain[i] = 0.0
         # For a mode a of rho * dt * W J M^-1 J^T W on a fixed active set, the linearized
         # normal error iteration has eigenvalues (1 - 2a +/- sqrt(1 + 4a^2)) / 2.
         # Its spectral radius is smallest at a = 1/2 and reaches one at a = 2/3.
@@ -1344,15 +1386,20 @@ def contact_rr_prepare_kernel(
         # metrics times the degree-weighted inverse mass below.
         ga = local_to_global_a[ba]
         gb = local_to_global_b[bb]
-        arm_a = point_a_local[i] + point_a_offset_local[i] - body_com[ga]
-        arm_b = point_b_local[i] + point_b_offset_local[i] - body_com[gb]
-        inv_a = _point_inverse_mass_bound(arm_a, body_inv_mass[ga], body_inv_inertia[ga])
-        inv_b = _point_inverse_mass_bound(arm_b, body_inv_mass[gb], body_inv_inertia[gb])
+        arm_a = point_a_local[i] + point_a_offset_local[i] - com_a[ba]
+        arm_b = point_b_local[i] + point_b_offset_local[i] - com_b[bb]
+        inv_a = _point_inverse_mass_bound(arm_a, inv_mass_a[ba], inv_inertia_a[ba])
+        inv_b = _point_inverse_mass_bound(arm_b, inv_mass_b[bb], inv_inertia_b[bb])
         scale = rho * dt * (float(contact_counts[ga]) * inv_a + float(contact_counts[gb]) * inv_b)
         if scale * W[i] * W[i] > 0.5:
             limit = wp.sqrt(0.5 / scale)
             lambda_[i] = _rescale_lambda(lambda_[i], W[i], limit)
             W[i] = limit
+            if wp.length_sq(lambda_[i]) == 0.0:
+                # Limit the estimated impulse to the shared translational mass.
+                a = float(contact_counts[ga]) * inv_mass_a[ba]
+                b = float(contact_counts[gb]) * inv_mass_b[bb]
+                min_gain[i] = rho * dt * limit * limit * (a + b)
 
 
 @wp.kernel(enable_backward=False)

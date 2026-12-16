@@ -1417,20 +1417,27 @@ class TestAdmmCollisionDetection(unittest.TestCase):
     """Collision-detected ADMM contact constraints."""
 
     @staticmethod
-    def _make_box_pair(gap, offset, matching="disabled"):
+    def _make_box_pair(gap, offset, matching="disabled", *, iterations=8, scale=1.0, substeps=(1, 1)):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         for pos in ((0.0, 0.0, 0.0), (0.2 + gap, offset, 0.0)):
             body = builder.add_body(xform=wp.transform(pos, wp.quat_identity()))
             builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device="cpu")
+
+        def configure(view):
+            if scale != 1.0:
+                view.scale_body_mass(wp.array([0], dtype=int, device=view.device), scale)
+
         solver = SolverCoupledADMM(
             model,
             entries=[
-                SolverCoupled.Entry("left", SolverXPBD, bodies=[0], joints=[0]),
-                SolverCoupled.Entry("right", SolverXPBD, bodies=[1], joints=[1]),
+                SolverCoupled.Entry("left", SolverXPBD, bodies=[0], joints=[0], substeps=substeps[0]),
+                SolverCoupled.Entry(
+                    "right", SolverXPBD, bodies=[1], joints=[1], substeps=substeps[1], configure_view=configure
+                ),
             ],
             coupling=SolverCoupledADMM.Config(
-                iterations=8,
+                iterations=iterations,
                 rho=200.0,
                 baumgarte=0.1,
                 rigid_contact_matching=matching,
@@ -1461,6 +1468,38 @@ class TestAdmmCollisionDetection(unittest.TestCase):
                     self.assertGreater(x[1] - x[0], 0.199)
                 self.assertGreater(v[1, 0], v[0, 0])
                 self.assertGreater(x[1] - x[0], 0.2)
+
+    def test_rigid_impact_small_budget(self):
+        """Check separation and the maximum overlap with a short iteration budget."""
+        for iterations, substeps in ((3, (1, 1)), (5, (1, 1)), (8, (2, 3)), (8, (3, 2)), (2, (16, 16)), (32, (2, 3))):
+            with self.subTest(iterations=iterations, substeps=substeps):
+                model, solver = self._make_box_pair(0.005, 0.0, iterations=iterations, substeps=substeps)
+                state, output, control = model.state(), model.state(), model.control()
+                state.body_qd.assign([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0] * 6])
+                for step in range(20):
+                    state.clear_forces()
+                    solver.step(state, output, control, None, 0.001)
+                    state, output = output, state
+                    x = state.body_q.numpy()[:, 0]
+                    v = state.body_qd.numpy()[:, 0]
+                    self.assertGreater(x[1] - x[0], 0.1998)
+                    self.assertAlmostEqual(float(v.sum()), 1.0, delta=1.0e-5)
+                    self.assertLessEqual(v @ v, 1.0001)
+                    if iterations == 5 and step == 5:
+                        self.assertGreater(v[1], v[0])
+                self.assertGreater(x[1] - x[0], 0.2)
+
+    def test_rigid_contact_view_inertia(self):
+        """Scaling a compact view must change the contact response bound."""
+        model, solver = self._make_box_pair(0.0, 0.0, scale=0.01)
+        solver.step(model.state(), model.state(), model.control(), None, 0.001)
+        group = solver._admm_dynamic_rr_contact_groups[0]
+        self.assertEqual(group.active_count.numpy()[0], 4)
+        self.assertAlmostEqual(model.body_mass.numpy()[1], 8.0, delta=1.0e-5)
+        # A cube corner has squared radius 0.03 and inertia/mass = 0.02/3.
+        inverse_mass = 5.5 * (1.0 / 8.0 + 1.0 / 0.08)
+        response = 200.0 * 0.001 * 4 * inverse_mass * group.W.numpy()[:4] ** 2
+        np.testing.assert_allclose(response, 0.5, rtol=1.0e-3)
 
     def test_rigid_contact_weight_change(self):
         """Changing the step size preserves the physical force of matched contact rows."""
