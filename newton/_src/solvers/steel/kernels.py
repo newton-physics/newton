@@ -5035,7 +5035,9 @@ def _allocate_world_contact_slot(
 
     # Only the selected patch anchors receive friction rows.
     slots_needed = 1
-    add_friction = phi <= contact_friction_gap_limit
+    # Unbounded point friction selects kernels that index fixed triples.
+    # A NaN gap must not shorten a triple and shift every later contact.
+    add_friction = contact_friction_gap_limit == wp.inf or phi <= contact_friction_gap_limit
     if friction_patches.enabled != 0:
         add_friction = add_friction and friction_patches.weight[c] > 0.0
     if add_friction:

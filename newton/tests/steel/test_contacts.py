@@ -735,6 +735,9 @@ def test_friction_gap_max_applies_to_every_route(test, device):
             near = _launch_contact_allocator(device, route=route, gap=0.001, enable_friction=True, friction_gap=0.002)
             far = _launch_contact_allocator(device, route=route, gap=0.004, enable_friction=True, friction_gap=0.002)
             test.assertEqual((near["slots_needed"], far["slots_needed"]), (3, 1))
+            # An unbounded friction gap selects fixed triples even during a divergent step.
+            invalid = _launch_contact_allocator(device, route=route, gap=np.nan, enable_friction=True)
+            test.assertEqual(invalid["slots_needed"], 3)
     shallow = _launch_articulation_pair_contact_allocator(
         device, gap=-0.0005, enable_friction=True, friction_gap=-0.001
     )
