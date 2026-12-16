@@ -13334,11 +13334,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                         island_start=island_start,
                     )
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
+                # Compaction can place long patches throughout the prefix.
+                variable_colors = 0
+                if grouped and self._friction_anchors_enabled:
+                    variable_colors = head if self._propagation_color_order == "compact" else 4
                 passes = wide_color_blocks(
                     bodies,
                     block_size=32,
                     parallel_colors=island_start or head,
-                    variable_work=grouped and self._friction_anchors_enabled,
+                    variable_colors=variable_colors,
                 )
 
                 def make_pass(width):

@@ -221,11 +221,13 @@ class TestSolverScheduling(unittest.TestCase):
         # Variable-length jobs need more independent blocks in the busiest
         # colors. Both schedules must leave serial overflow on a single block.
         regular = wide_color_blocks(16384, block_size=32, parallel_colors=8)
-        skewed = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_work=True)
+        skewed = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=4)
         self.assertEqual(regular, (512,) * 8 + (1,))
         self.assertGreater(skewed[0], regular[0])
         self.assertEqual(skewed[4:], regular[4:])
-        self.assertEqual(wide_color_blocks(1024, block_size=32, parallel_colors=0, variable_work=True), (1,))
+        dense = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=8)
+        self.assertEqual(dense, (skewed[0],) * 8 + (1,))
+        self.assertEqual(wide_color_blocks(1024, block_size=32, parallel_colors=0, variable_colors=4), (1,))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grid_schedule(self):
@@ -332,18 +334,24 @@ class TestSolverScheduling(unittest.TestCase):
     def test_compact_grid_schedule(self):
         """A priority-ordered path needs two colors even when bids serialize."""
         device = wp.get_device("cuda:0")
-        n = 40
+        n = 96
         ids = np.arange(n, dtype=np.int32)
         g = GridColoring(n, n + 1, n, device, longest_first=True)
         arrays = [wp.array(arr, dtype=int, device=device) for arr in ([n], ids, ids, ids + 1, n - ids)]
         outputs = [wp.zeros(size, dtype=int, device=device) for size in (n, n, n, n + 2, n)]
         g.build(*arrays, *outputs, compact=True)
+        cutoff = wp.zeros(1, dtype=int, device=device)
         with wp.ScopedCapture(device=device) as capture:
             g.build(*arrays, *outputs, compact=True)
+            g.schedule_tail(24, cutoff.fill_, compact=True)
         for left, expected in ((ids, ids % 2), (np.zeros_like(ids), ids), (ids, ids % 2)):
             arrays[2].assign(left)
             wp.capture_launch(capture.graph)
             colors, _, _, offsets, order = [a.numpy() for a in outputs]
+            # All cases use 96 matching rounds. Only the star still needs
+            # the wide prefix after compaction.
+            extended = wp.is_conditional_graph_supported() and offsets[64] < n
+            self.assertEqual(cutoff.numpy()[0], n if extended else 24)
             np.testing.assert_array_equal(colors, expected)
             np.testing.assert_array_equal(order, np.argsort(expected, kind="stable"))
             np.testing.assert_array_equal(np.diff(offsets), np.bincount(expected, minlength=n + 1))

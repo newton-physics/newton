@@ -78,16 +78,15 @@ def island_color_runs(colors: Iterable[Iterable[int]], *, max_colors: int | None
 
 
 def wide_color_blocks(
-    items: int, *, block_size: int, parallel_colors: int, variable_work: bool = False
+    items: int, *, block_size: int, parallel_colors: int, variable_colors: int = 0
 ) -> tuple[int, ...]:
     """Launch a bounded grid per wide color and retain one block for the ordered tail."""
-    if items <= block_size or block_size <= 0 or parallel_colors < 0:
+    if items <= block_size or block_size <= 0 or parallel_colors < 0 or variable_colors < 0:
         raise ValueError("Expected multiple blocks and a nonnegative color count")
     blocks = min(512, (items + block_size - 1) // block_size)
     # For longest-first jobs distributed across blocks before lanes, spread
-    # the busiest colors across more warps. Later colors usually have short
-    # runs and benefit from a smaller grid.
-    prefix = min(parallel_colors, 4) if variable_work else 0
+    # the busiest colors across more warps.
+    prefix = min(parallel_colors, variable_colors)
     return (blocks * 8,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
 
 
