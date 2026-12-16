@@ -20,6 +20,7 @@ import warp as wp
 from ..core.types import Devicelike
 from .broad_phase_common import (
     binary_search,
+    check_aabb_overlap,
     check_aabb_overlap_moving,
     is_pair_excluded,
     is_shape_pair_immovable_filtered,
@@ -290,6 +291,7 @@ def _process_single_sap_pair(
     shape_body: wp.array[int],
     body_flags: wp.array[int],
     include_static_kinematic_pairs: bool,
+    overlap_checked: bool = False,
 ):
     shape1 = pair[0]
     shape2 = pair[1]
@@ -304,22 +306,18 @@ def _process_single_sap_pair(
     if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
         return
 
-    # Check if margins are provided (empty array means AABBs are pre-expanded)
-    gap1 = 0.0
-    gap2 = 0.0
-    if shape_gap.shape[0] > 0:
-        gap1 = shape_gap[shape1]
-        gap2 = shape_gap[shape2]
+    if not overlap_checked:
+        gap1 = 0.0
+        gap2 = 0.0
+        if shape_gap.shape[0] > 0:
+            gap1 = shape_gap[shape1]
+            gap2 = shape_gap[shape2]
+        if not check_aabb_overlap_moving(
+            shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+        ):
+            return
 
-    if check_aabb_overlap_moving(
-        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
-    ):
-        write_pair(
-            pair,
-            candidate_pair,
-            candidate_pair_count,
-            max_candidate_pair,
-        )
+    write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
 
 
 @wp.func
@@ -388,6 +386,19 @@ def _process_sap_work_package(
     if shape1_tmp == shape2_tmp:
         return
 
+    # With pre-expanded boxes, prune in 3D before gathering per-shape
+    # metadata. Keep the cheaper filters first for swept or gapped boxes.
+    pre_expanded = shape_gap.shape[0] == 0 and shape_displacement.shape[0] == 0
+    if pre_expanded and not check_aabb_overlap(
+        shape_bounding_box_lower[shape1_tmp],
+        shape_bounding_box_upper[shape1_tmp],
+        0.0,
+        shape_bounding_box_lower[shape2_tmp],
+        shape_bounding_box_upper[shape2_tmp],
+        0.0,
+    ):
+        return
+
     shape1 = wp.min(shape1_tmp, shape2_tmp)
     shape2 = wp.max(shape1_tmp, shape2_tmp)
 
@@ -420,6 +431,7 @@ def _process_sap_work_package(
             shape_body,
             body_flags,
             include_static_kinematic_pairs,
+            pre_expanded,
         )
 
 
