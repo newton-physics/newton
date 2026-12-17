@@ -3080,11 +3080,19 @@ def _plate_on_two_tables(device, seam, velocity):
 
 def test_split_support_keeps_equal_shares(test, device):
     """A body on two static regions keeps equal anchor shares, even with its center of mass inside one of them."""
-    _model, solver, _pipeline, contacts, _states = _plate_on_two_tables(device, 0.25, (0.0,) * 6)
+    model, solver, pipeline, contacts, states = _plate_on_two_tables(device, 0.25, (0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
     count = int(contacts.rigid_contact_count.numpy()[0])
     weights = solver._friction_patches.view.weight.numpy()[:count]
     test.assertEqual(int(np.count_nonzero(weights)), 4)
     np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], 0.5)
+    for _ in range(15):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    # The CPU solve splits the normal load unevenly between the two boxes, so the plate turns there with equal
+    # shares too. On CUDA the shared center of mass applied to each region turned it 5.8 deg in these 0.25 s.
+    if wp.get_device(device).is_cuda:
+        test.assertLess(abs(_yaw_degrees(states[0].body_q.numpy()[0])), 0.1)
 
 
 def test_split_support_resists_twist(test, device):
