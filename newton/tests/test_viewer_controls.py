@@ -95,7 +95,7 @@ class TestViewerUI(unittest.TestCase):
             joint = builder.add_joint_rod(-1, body) if i == 3 else builder.add_joint_revolute(-1, body)
             if i < 2:
                 builder.add_articulation([joint])
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         for name, frequency, width in (
             ("joint_q", Frequency.JOINT_COORD, 1),
             ("joint_qd", Frequency.JOINT_DOF, 1),

@@ -331,9 +331,9 @@ def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, cap
     set_torsion_radius(model, options.pop("torsion_radius", 0.0))
     if options.get("contact_shared_anchor"):
         with test.assertWarnsRegex(NewtonWarning, "Patch friction selects"):
-            solver = SolverSteel(model, **options)
+            solver = SolverSteel(model, enable_joint_limits=False, **options)
     else:
-        solver = SolverSteel(model, **options)
+        solver = SolverSteel(model, enable_joint_limits=False, **options)
     solver._rigid_body_angular_damping.zero_()
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, contact_matching="sticky")
     observables = solver.observables(FLAGS)
@@ -1038,6 +1038,14 @@ def test_parent_wrench_of_a_commanded_free_joint(test, device):
             wrench, qdd = _step_armature_scene(model, state, control, solver)
             np.testing.assert_allclose(qdd[[0, 5]], 10.0 / (1.0 + armature), rtol=1.0e-5)
             np.testing.assert_allclose(wrench[0], [expected, 0.0, 0.0, 0.0, 0.0, expected], rtol=1.0e-4, atol=1.0e-4)
+
+            # With a second velocity pass, integration may overwrite the input velocity before
+            # the solver reconstructs the wrench. The same command must give the same reading.
+            in_place = SolverSteel(model, velocity_iterations=1)
+            in_place._rigid_body_angular_damping.zero_()
+            observables = in_place.observables(FLAGS)
+            in_place.step(state, state, control, None, ARMATURE_DT, observables=observables)
+            np.testing.assert_allclose(observables.body_parent_f.numpy(), wrench, rtol=1.0e-4, atol=1.0e-4)
 
 
 def test_parent_wrench_of_a_held_kinematic_joint(test, device):

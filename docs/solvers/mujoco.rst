@@ -284,13 +284,13 @@ Geometry types
      -
    * - :attr:`~newton.GeoType.PLANE`
      - ``mjGEOM_PLANE``
-     - Must be attached to the world (``body=-1``), a static zero-DOF body
-       chain, or a zero-DOF kinematic mocap root; attaching to a body that
-       retains MuJoCo DOFs (including massive kinematic roots under
-       ``kinematic_root_mode="weld"``) raises ``ValueError`` at conversion
-       time. Planes are infinite for collision in MuJoCo regardless of size;
-       the configured :attr:`~newton.Model.shape_scale` only affects rendering,
-       defaulting to ``5 × 5 × 5`` when unset.
+     - Can be attached to the world (``body=-1``) or to a body whose chain
+       to the world contains no MuJoCo joints. This includes fixed and
+       eligible kinematic mocap roots and their fixed descendants. Other
+       attachments raise ``ValueError`` at conversion time. Planes
+       are infinite for collision in MuJoCo regardless of size; the
+       configured :attr:`~newton.Model.shape_scale` only affects rendering, defaulting to
+       ``5 × 5 × 5`` when unset.
    * - :attr:`~newton.GeoType.HFIELD`
      - ``mjGEOM_HFIELD``
      - Heightfield data is stored normalized to ``[0, 1]`` on the Newton
@@ -487,6 +487,18 @@ takes precedence over mode inference from ``mjc:solref``. The
 the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
 value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
 and other colliders use mode ``2``.
+
+MJCF and USD import do not derive ``shape_material_ke`` /
+``shape_material_kd`` from the ``solref`` of a ``SOLREF_MODE_RAW`` shape.
+``solref`` gives per-unit-mass gains with no single force-space equivalent, so
+these shapes keep the material or builder values. Author force-space gains
+explicitly (for example ``newton:contactStiffness`` and
+``newton:contactDamping`` on the bound material) for solvers that read them,
+such as :class:`~newton.solvers.SolverVBD`. A USD collider that is not in raw
+mode (``mujoco.solref_mode`` is not registered, or the collider selects another
+mode explicitly) still gets ke/kd from an authored ``mjc:solref`` through the
+legacy conversion, because :class:`~newton.solvers.SolverMuJoCo` then reads
+them.
 
 .. _mujoco-hydroelastic-patch-response:
 
@@ -1592,8 +1604,14 @@ such as MJCF ``solreflimit`` or USD ``mjc:solreflimit`` remain in the
 joint-limit gains.
 
 MuJoCo joint ``damping`` maps to :attr:`~newton.Model.joint_damping`;
-``stiffness`` maps to :attr:`~newton.Model.joint_stiffness`, and scalar
-``springref - ref`` maps to :attr:`~newton.Model.joint_rest_q`.
+``stiffness`` maps to :attr:`~newton.Model.joint_stiffness`, scalar
+``springref - ref`` maps to :attr:`~newton.Model.joint_rest_q`, and mesh
+``mjc:inertia`` on meshes with ``MjcMeshCollisionAPI`` maps to MuJoCo's mesh
+inertia modes. When it is unauthored on a mesh with ``MjcMeshCollisionAPI``,
+``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``, the mode is ``"convex"`` for
+``physics:approximation = "convexHull"`` and ``"exact"`` otherwise, while a
+shell mass model from ``newton:massModel`` or ``mjc:shellinertia`` keeps
+Newton's thickness-based shell inertia.
 When importing MuJoCo-authored USD, opt into that mapping explicitly::
 
     from newton.usd import SchemaResolverMjc, SchemaResolverNewton
@@ -1630,12 +1648,15 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
 
-With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
-and whose enabled torsional and rolling friction are zero too, gets ``condim``
-1 for either cone and every ``solref_mode``. The solver checks the resolved
-coefficients before MuJoCo's minimum of 1e-5 is applied. Any positive
-per-contact friction scale leaves zero sliding friction at zero, and positive
-coefficients retain their friction rows even at or below the minimum.
+With ``use_mujoco_contacts=False``, the solver drops trailing friction rows
+for either cone and every ``solref_mode``. Zero rolling friction reduces
+``condim`` from 6 to 4, zero torsional friction reduces 4 to 3, and zero
+sliding friction reduces 3 to 1. These reductions apply in order, so positive
+rolling friction still requires ``condim`` 6 even without torsion. The solver
+checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
+Any positive per-contact friction scale leaves zero sliding friction at zero.
+The pyramidal force-space normal gain uses the reduced ``condim``, which can
+change the normal response.
 
 
 Unsupported MuJoCo features

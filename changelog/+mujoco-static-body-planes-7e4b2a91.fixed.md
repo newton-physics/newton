@@ -1,1 +1,1 @@
-Allow `GeoType.PLANE` shapes on static and zero-DOF kinematic mocap bodies in `SolverMuJoCo`.
+Allow MuJoCo planes on fixed and kinematic mocap bodies with zero MuJoCo degrees of freedom along the chain to the world.

@@ -883,12 +883,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
         rolling = wp.max(MJ_MINMU, resolved_friction[2])
         friction = vec5(sliding, sliding, torsional, rolling, rolling)
 
-        # Use the unclamped coefficients to distinguish zero from small positive friction.
-        # A pyramid built from zero friction would reduce the normal gain by mu^2 and leave
-        # the contact sinking at a near-constant speed.
-        if condim > 1 and resolved_friction[0] * friction_scale <= 0.0:
-            if (condim < 4 or resolved_friction[1] <= 0.0) and (condim < 6 or resolved_friction[2] <= 0.0):
-                condim = 1
+        # Drop only trailing rows using the unclamped coefficients. Positive rolling
+        # needs condim 6 even without torsion. The pyramid gain uses the final condim.
+        if condim == 6 and resolved_friction[2] <= 0.0:
+            condim = 4
+        if condim == 4 and resolved_friction[1] <= 0.0:
+            condim = 3
+        if condim == 3 and resolved_friction[0] * friction_scale <= 0.0:
+            condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
@@ -2069,6 +2071,8 @@ def apply_mjc_control_func(
             else:
                 # Ball-joint position target
                 # Position targets store a quaternion at the joint's coordinate base.
+                if not joint_target_q:
+                    return
                 last_elem = world_target_q + 3
                 assert last_elem < joint_target_q.shape[0]
                 if not last_elem < joint_target_q.shape[0]:
@@ -2097,11 +2101,14 @@ def apply_mjc_control_func(
             axis_idx = mjc_actuator_to_target_q_axis_idx[actuator]
             if axis_idx < 0:
                 world_dof = world * dofs_per_world + newton_axis
-                mj_ctrl[world, actuator] = joint_target_qd[world_dof]
+                if world_dof < joint_target_qd.shape[0]:
+                    mj_ctrl[world, actuator] = joint_target_qd[world_dof]
             else:
                 # Ball-joint velocity target: rotate into MuJoCo's current child body frame.
                 qd_start = newton_axis - axis_idx
                 qd_base = world * dofs_per_world + qd_start
+                if not qd_base + 2 < joint_target_qd.shape[0]:
+                    return
                 # target_q_idx for ball-velocity points at the coord-indexed q_start of the ball
                 # quat in joint_q (which is always coord-indexed regardless of layout).
                 target_q_idx = mjc_actuator_to_newton_target_q_idx[actuator]
@@ -2267,7 +2274,7 @@ def apply_mjc_qfrc_func(
     for i in range(dof_count):
         qfrc_applied[worldid, qd_i + i] = 0.0
 
-    if (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
+    if not joint_f or (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
         return
 
     # Free/DISTANCE joint forces are routed via xfrc_applied in a separate kernel
@@ -3077,34 +3084,13 @@ def update_jointless_body_transforms_kernel(
     body_pos: wp.array2d[wp.vec3],
     body_quat: wp.array2d[wp.quat],
 ):
-    """Update MuJoCo body_pos/body_quat for non-mocap bodies without MuJoCo joints."""
+    """Update relative poses of bodies that have no MuJoCo joint."""
     world, idx = wp.tid()
-    newton_jnt = body_to_newton_jnt[world, idx]
-    if newton_jnt < 0:
-        return
-    tf = newton_joint_X_p[newton_jnt] * wp.transform_inverse(newton_joint_X_c[newton_jnt])
+    joint = body_to_newton_jnt[world, idx]
+    tf = newton_joint_X_p[joint] * wp.transform_inverse(newton_joint_X_c[joint])
     mjc_body = mjc_body_ids[idx]
     body_pos[world, mjc_body] = tf.p
     body_quat[world, mjc_body] = quat_xyzw_to_wxyz(tf.q)
-
-
-@wp.kernel
-def update_standalone_static_root_body_q_kernel(
-    standalone_jnts: wp.array[wp.int32],
-    joint_child: wp.array[wp.int32],
-    joint_X_p: wp.array[wp.transform],
-    joint_X_c: wp.array[wp.transform],
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-):
-    """Write world poses of standalone fixed roots into Newton body_q and body_qd."""
-    idx = wp.tid()
-    j = standalone_jnts[idx]
-    if j < 0:
-        return
-    child = joint_child[j]
-    body_q[child] = joint_X_p[j] * wp.transform_inverse(joint_X_c[j])
-    body_qd[child] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 @wp.kernel
