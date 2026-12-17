@@ -877,16 +877,14 @@ def compare_site_sizes(
     if newton_type.ndim == 2:
         newton_type = newton_type[0]
 
-    # Normalize size to 3D (nworld, nsite, 3): may be (nsite, 3) or (nworld, nsite, 3)
-    if newton_size.ndim == 2:
-        newton_size = newton_size[np.newaxis]
-        native_size = native_size[np.newaxis]
+    # Newton batches site_size per world; the native model has one world.
+    native_size = native_size.reshape(-1, nsite, 3)[0]
 
     for w in range(newton_size.shape[0]):
         for s in range(nsite):
             stype = newton_type[s]
             n_sz = newton_size[w, s]
-            nat_sz = native_size[w, s]
+            nat_sz = native_size[s]
             if stype == 2:  # SPHERE
                 np.testing.assert_allclose(
                     n_sz[0],

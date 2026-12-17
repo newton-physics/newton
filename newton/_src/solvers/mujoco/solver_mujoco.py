@@ -478,6 +478,7 @@ _MJW_BATCHED_MODEL_FIELDS = (
     # "geom_rgba",
     "site_pos",
     "site_quat",
+    "site_size",
     # "cam_pos",
     # "cam_quat",
     # "cam_poscom0",
@@ -11895,8 +11896,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def _update_site_properties(self) -> None:
         """Update MuJoCo site poses and sizes from Newton shape properties.
 
-        ``site_size`` is not batched, so sizes are synced from the first world;
-        per-world scale differences are not supported.
+        The CPU backend simulates one world and takes world 0's sizes.
         """
         if self.mj_model.nsite == 0:
             return

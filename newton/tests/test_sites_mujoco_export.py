@@ -268,7 +268,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                     )
 
     def test_site_size_updates_batched_worlds(self):
-        """Sync site sizes from uniform runtime scale updates across batched worlds."""
+        """Sync each world's site sizes from runtime scale updates."""
         world = newton.ModelBuilder()
         body = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         joint = world.add_joint_free(child=body)
@@ -281,15 +281,17 @@ class TestMuJoCoSiteExport(unittest.TestCase):
         model = builder.finalize()
         solver = SolverMuJoCo(model, disable_contacts=True)
 
-        np.testing.assert_allclose(solver.mjw_model.site_size.numpy()[0], [[0.1, 0.2, 0.3]], atol=1e-6)
+        np.testing.assert_allclose(solver.mjw_model.site_size.numpy(), [[[0.1, 0.2, 0.3]]] * 2, atol=1e-6)
 
         site_shapes = np.flatnonzero(model.shape_flags.numpy() & int(newton.ShapeFlags.SITE))
         scales = model.shape_scale.numpy()
-        scales[site_shapes] = [0.4, 0.5, 0.6]
+        scales[site_shapes] = [[0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]
         model.shape_scale.assign(scales)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
-        np.testing.assert_allclose(solver.mjw_model.site_size.numpy()[0], [[0.4, 0.5, 0.6]], atol=1e-6)
+        np.testing.assert_allclose(
+            solver.mjw_model.site_size.numpy(), [[[0.4, 0.5, 0.6]], [[0.7, 0.8, 0.9]]], atol=1e-6
+        )
 
     def test_export_single_site(self):
         """Test that a site is exported to both MuJoCo Warp and regular MuJoCo models."""

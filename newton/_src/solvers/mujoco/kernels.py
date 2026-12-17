@@ -3244,25 +3244,23 @@ def update_site_properties_kernel(
     site_pos[world, site] = tf.p
     site_quat[world, site] = quat_xyzw_to_wxyz(tf.q)
 
-    # site_size is not batched, so world 0 is the source of truth.
-    if world == 0:
-        scale = shape_scale[shape]
-        # Mirror export: fill zero components with the first positive one.
-        nonzero = 0.0
-        if scale[0] > 0.0:
-            nonzero = scale[0]
-        elif scale[1] > 0.0:
-            nonzero = scale[1]
-        elif scale[2] > 0.0:
-            nonzero = scale[2]
-        if nonzero > 0.0:
-            site_size[0, site] = wp.vec3(
-                wp.where(scale[0] == 0.0, nonzero, scale[0]),
-                wp.where(scale[1] == 0.0, nonzero, scale[1]),
-                wp.where(scale[2] == 0.0, nonzero, scale[2]),
-            )
-        else:
-            site_size[0, site] = wp.vec3(0.01, 0.01, 0.01)
+    scale = shape_scale[shape]
+    # Mirror export: fill zero components with the first positive one.
+    nonzero = 0.0
+    if scale[0] > 0.0:
+        nonzero = scale[0]
+    elif scale[1] > 0.0:
+        nonzero = scale[1]
+    elif scale[2] > 0.0:
+        nonzero = scale[2]
+    if nonzero > 0.0:
+        site_size[world, site] = wp.vec3(
+            wp.where(scale[0] == 0.0, nonzero, scale[0]),
+            wp.where(scale[1] == 0.0, nonzero, scale[1]),
+            wp.where(scale[2] == 0.0, nonzero, scale[2]),
+        )
+    else:
+        site_size[world, site] = wp.vec3(0.01, 0.01, 0.01)
 
 
 @wp.kernel

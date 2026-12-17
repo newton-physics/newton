@@ -1,0 +1,1 @@
+Write per-world site sizes from `Model.shape_scale` to `SolverMuJoCo.mjw_model.site_size`, at construction and after `notify_model_changed(ModelFlags.SHAPE_PROPERTIES)`; previously every MuJoCo Warp world used the sizes of world 0.
