@@ -218,8 +218,9 @@ Why are the indices or labels I stored wrong after ``add_builder`` or ``replicat
 Indices returned by a sub-builder are local to that builder; after it is added
 to a scene, offset them by the scene's counts at the time of the call. Copies
 made by :meth:`~newton.ModelBuilder.replicate` keep the same labels unless you
-pass ``label_prefixes``, so a lookup by label alone finds the first copy. See
-:ref:`World starts` and :doc:`concepts/selection`.
+pass ``label_prefixes``, so a first-match lookup such as
+``model.body_label.index(label)`` finds only the first copy, while selection
+views match all copies. See :ref:`World starts` and :doc:`concepts/selection`.
 
 My URDF robot is frozen in a maximal-coordinate solver. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -281,8 +282,9 @@ them, so direct writes can be lost silently. On the MuJoCo Warp backend,
 My per-world parameter edits only affect the first world. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Model arrays hold the entities of all worlds, so an index or label lookup that
-ignores the world finds the first world's entry. Index per world using the world
+Model arrays hold the entities of all worlds, so a first-match lookup that
+ignores the world, such as ``model.body_label.index(label)``, finds the first
+world's entry. Index per world using the world
 start arrays, or use the :doc:`concepts/selection`. Check edits by printing the
 array per world, and compare one world alone with the same world in the batch.
 See :ref:`World starts`.
@@ -316,10 +318,8 @@ Why do I get so many contacts, or run out of contact memory?
 
 Shapes without an explicit ``gap`` use the builder's ``rigid_gap``, which
 defaults to 0.1 m, and a pair detects contacts within the sum of both gaps.
-These early contacts usually stay inactive until the surfaces touch (an
-exception is :class:`~newton.solvers.SolverMuJoCo` with
-``use_speculative_contacts=True``), but they still fill buffers and cost solver
-work.
+Whether these early contacts exert force before the surfaces touch depends on
+the solver and its options, but they always fill buffers and cost solver work.
 Lower ``gap`` per shape, or ``rigid_gap`` before adding shapes. See
 :ref:`margin and gap semantics <margin-gap-semantics>`.
 
@@ -331,8 +331,9 @@ I changed friction or stiffness on an object and nothing happened. Why?
 A contact combines the parameters of both shapes, and the rule depends on the
 solver:
 
-- :class:`~newton.solvers.SolverMuJoCo`: if one shape has a higher
-  ``mujoco:geom_priority``, its friction, ``condim``, ``solref``, and ``solimp``
+- :class:`~newton.solvers.SolverMuJoCo`: an explicit contact pair, such as an
+  MJCF ``<pair>``, overrides both shapes (see :ref:`mujoco-contact-pairs`).
+  Otherwise, if one shape has a higher ``mujoco:geom_priority``, its friction, ``condim``, ``solref``, and ``solimp``
   define the contact alone. At equal priority, friction and ``condim`` take the
   larger value of the two shapes. ``solref`` and ``solimp`` are averaged when
   both shapes use the standard (time constant, damping ratio) ``solref``
@@ -363,8 +364,9 @@ solref mode and the contact path (see
 :ref:`shape-material-contact-stiffness-and-damping` and
 :ref:`mujoco-contact-solref-conversion`). In the legacy mapping, the time
 constant is ``2 / kd``, so raising ``ke`` alone lowers the damping ratio and
-makes contacts bouncier. With MuJoCo's default ``refsafe`` option, time
-constants shorter than two time steps are clamped, so stiffening at a fixed
+makes contacts bouncier. With MuJoCo's default ``refsafe`` option and a
+non-discrete integrator, time constants shorter than two time steps are
+clamped, so stiffening at a fixed
 damping ratio eventually has no effect; reduce the time step instead. See
 :ref:`Tuning MuJoCo` and :ref:`contact-stiffness-sanity-checks`.
 
@@ -416,8 +418,10 @@ such as :class:`~newton.solvers.SolverMuJoCo`, fix the friction mode when they
 are created, and no notification flag covers it; create a new solver after
 changing it.
 ``mu_torsional`` and ``mu_rolling`` are lengths in meters, and these terms
-resist spinning and rolling, not sliding. For
-:class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`.
+resist spinning and rolling, not sliding. With
+:class:`~newton.solvers.SolverMuJoCo` and MuJoCo's collision detection, a
+``SLIDING_ROLLING`` shape can still get torsional friction from the shape it
+touches; see :ref:`mujoco-friction-modes`.
 
 How do I read contact forces?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

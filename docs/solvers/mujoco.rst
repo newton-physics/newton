@@ -1274,6 +1274,8 @@ currently remains single-contact for cylinder--box;
 see :ref:`Geometry Pair Contact Behavior`.
 
 
+.. _mujoco-contact-pairs:
+
 Contact pairs
 -------------
 
