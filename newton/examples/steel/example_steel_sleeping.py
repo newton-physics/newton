@@ -227,8 +227,9 @@ class Example:
 
     def test_post_step(self):
         """Record which towers wake after the kick and whether a sleeping body changes its pose."""
-        body_q = self.state_0.body_q.numpy()
-        body_awake = self.observables.body_awake.numpy()
+        # On the CPU, the NumPy view aliases the array, which the next replay overwrites.
+        body_q = self.state_0.body_q.numpy().copy()
+        body_awake = self.observables.body_awake.numpy().copy()
         if self.previous_body_q is not None:
             asleep = ~body_awake & ~self.previous_body_awake
             frozen = body_q[asleep].tobytes() == self.previous_body_q[asleep].tobytes()

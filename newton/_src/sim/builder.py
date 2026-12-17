@@ -1412,10 +1412,10 @@ class ModelBuilder:
         """The narrow band distance range (inner, outer) for primitive SDF computation."""
         sdf_target_voxel_size: float | None = None
         """Target voxel size [m] for primitive texture SDF generation.
-        See :meth:`configure_sdf` for supported shapes and CUDA requirements."""
+        See :meth:`configure_sdf` for supported shapes."""
         sdf_max_resolution: int | None = None
         """Maximum dimension for sparse SDF grid (must be divisible by 8).
-        See :meth:`configure_sdf` for supported shapes and CUDA requirements."""
+        See :meth:`configure_sdf` for supported shapes."""
         force_sdf: bool = False
         """If True, :meth:`ModelBuilder.finalize` builds a volume SDF for this mesh/convex shape even
         when neither ``sdf_max_resolution`` nor ``sdf_target_voxel_size`` is set (built at the default
@@ -1470,14 +1470,14 @@ class ModelBuilder:
         ) -> None:
             """Configure texture SDF generation and hydroelastic contact.
 
-            Primitive texture SDFs require CUDA and are generated for hydroelastic
+            Primitive texture SDFs are generated on CPU or CUDA for hydroelastic
             shape contacts on spheres, boxes, capsules, cylinders, cones, and ellipsoids.
             Outside hydroelastic mode, only boxes honor explicit resolution requests,
             with either shape or particle collisions enabled.
 
             Particle and full-surface contacts with these primitives use analytic
             distances and do not need textures. Leave :attr:`sdf_max_resolution` and
-            :attr:`sdf_target_voxel_size` unset for CPU particle-only models.
+            :attr:`sdf_target_voxel_size` unset for particle-only models.
 
             Args:
                 max_resolution: Maximum dimension for sparse SDF grid (must be divisible by 8).

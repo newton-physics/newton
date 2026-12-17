@@ -357,6 +357,10 @@ class Actuator:
                     else:
                         state_0, state_1 = state_1, state_0
 
+            On CPU, Warp 1.20 and earlier can capture this copy only for
+            contiguous Warp array fields, such as those the built-in
+            components allocate.
+
             Args:
                 other: State to copy from.
 

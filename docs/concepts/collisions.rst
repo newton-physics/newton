@@ -3008,7 +3008,9 @@ captured region so it is replayed each frame:
     wp.capture_launch(graph)
 
 This loop assumes an even ``sim_substeps``. For odd counts, see
-:ref:`performance-odd-substeps`.
+:ref:`performance-odd-substeps`. The solver must support capture: the native
+MuJoCo backend (``SolverMuJoCo(use_mujoco_cpu=True)``) steps on the host, so
+step it outside the graph.
 
 .. _Solver Integration:
 

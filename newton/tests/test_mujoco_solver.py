@@ -6161,11 +6161,31 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
 
         with wp.ScopedCapture(device=device) as capture:
             simulate()
+        # Replay from a sliding state, so a graph that runs nothing fails the comparison below.
+        sliding_qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        sliding_qd[0] = 0.5
+        state_in.joint_qd.assign(sliding_qd)
         for _ in range(3):
             wp.capture_launch(capture.graph)
 
-        self.assertTrue(np.isfinite(state_in.body_q.numpy()).all())
-        self.assertTrue(np.isfinite(state_in.body_qd.numpy()).all())
+        # Six eager steps of a fresh solver from the same state.
+        reference = SolverMuJoCo(model, use_mujoco_contacts=False)
+        reference_in, reference_out = model.state(), model.state()
+        reference_pipeline = newton.CollisionPipeline(model)
+        reference_contacts = reference_pipeline.contacts()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, reference_in)
+        reference_in.joint_qd.assign(sliding_qd)
+        for _ in range(6):
+            reference_in.clear_forces()
+            reference_pipeline.collide(reference_in, reference_contacts)
+            reference.step(reference_in, reference_out, control, reference_contacts, 1.0 / 240.0)
+            reference_in, reference_out = reference_out, reference_in
+
+        self.assertGreater(float(state_in.body_q.numpy()[0, 0]), 1.0e-3)
+        for name in ("body_q", "body_qd"):
+            np.testing.assert_allclose(
+                getattr(state_in, name).numpy(), getattr(reference_in, name).numpy(), rtol=1.0e-5, atol=1.0e-6
+            )
 
     def test_ephemeral_contacts_wrapper_keeps_fast_path_armed(self):
         """A new ``Contacts`` wrapper that shares the same underlying

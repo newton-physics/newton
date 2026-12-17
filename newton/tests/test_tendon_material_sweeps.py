@@ -135,7 +135,8 @@ def solve_material_case(
     inputs.extend([law, floor])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture:
-        eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
+        # On the CPU, the NumPy view aliases the array.
+        eager_stretch, eager_rest = stretch.numpy().copy(), rest_gpu.numpy().copy()
         with wp.ScopedCapture(device=device) as capture:
             wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
         wp.capture_launch(capture.graph)
@@ -183,7 +184,8 @@ def test_rolling_material_exhaustion_diagnostic(test, device):
             # Windows cannot reliably capture native CPU/CUDA printf. Numerical
             # conservation and exhaustion assertions still run on every device.
             if sys.platform != "win32":
-                expected = (8 if device.is_cuda else 4) if exhausted else 0
+                # Each eager step and each graph replay reports the exhausted budget once.
+                expected = 8 if exhausted else 0
                 test.assertEqual(diagnostic.count("ERROR: Tendon 0 material rest-length floor"), expected, diagnostic)
                 test.assertNotIn("supported wrap range", diagnostic)
 
@@ -416,7 +418,8 @@ def test_adaptive_sweeps_coincident_pinholes(test, device):
                 solver = solver_type(model, iterations=1, tendon_settle_tol=1.0e-6)
                 state, output, control = model.state(), model.state(), model.control()
                 solver.step(state, output, control, None, 0.01)
-                tension = solver.tendon_segment_material_tension.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                tension = solver.tendon_segment_material_tension.numpy().copy()
                 ordered = tension[::-1] if reverse else tension
                 test.assertGreater(ordered[2], 0.0)
                 np.testing.assert_allclose(ordered / ordered[2], ratios, atol=2e-5, rtol=0)

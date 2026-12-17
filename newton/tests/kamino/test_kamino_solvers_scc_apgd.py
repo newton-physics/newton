@@ -967,71 +967,74 @@ class TestSCCAPGDDynamics(NewtonTestCase):
     @requires("git", "pxr.Usd")
     def test_dr_legs_support_and_reset(self):
         """Support DR Legs after impact and remain stable after a tipped-pose reset."""
+        if not wp.is_cuda_available():
+            self.skipTest("DR Legs acceptance exercises the CUDA graph path")
         from newton.examples.kamino.example_kamino_robot_dr_legs import Example  # noqa: PLC0415
 
-        args = SimpleNamespace(
-            world_count=1,
-            dynamics_solver="scc",
-            unilateral_solver="apgd",
-            use_schur_complement=True,
-            # Match the upstream support test; bounded rows have separate tests.
-            joint_effort_limit=math.inf,
-        )
-        config_from_model = SolverKamino.Config.from_model
+        with wp.ScopedDevice("cuda:0"):
+            args = SimpleNamespace(
+                world_count=1,
+                dynamics_solver="scc",
+                unilateral_solver="apgd",
+                use_schur_complement=True,
+                # Match the upstream support test; bounded rows have separate tests.
+                joint_effort_limit=math.inf,
+            )
+            config_from_model = SolverKamino.Config.from_model
 
-        def make_accuracy_config(*args, **kwargs):
-            """Set the DR Legs residual budget before solver allocation and capture."""
-            config = config_from_model(*args, **kwargs)
-            config.scc.apgd.max_nonlinear_corrections = 20
-            return config
+            def make_accuracy_config(*args, **kwargs):
+                """Set the DR Legs residual budget before solver allocation and capture."""
+                config = config_from_model(*args, **kwargs)
+                config.scc.apgd.max_nonlinear_corrections = 20
+                return config
 
-        with patch.object(SolverKamino.Config, "from_model", side_effect=make_accuracy_config):
-            example = Example(ViewerNull(num_frames=1), args)
-        base_z = []
-        for _ in range(120):
-            example.step()
-            q = example.state_0.body_q.numpy()
-            v = example.state_0.body_qd.numpy()
-            self.assertTrue(np.all(np.isfinite(q)))
-            self.assertTrue(np.all(np.isfinite(v)))
-            self.assertLess(float(np.max(np.abs(v))), 100.0)
-            base_z.append(float(q[0, 2]))
-        contacts = example.solver._contacts_kamino
-        aggregation = ContactAggregation(model=example.solver._model_kamino, contacts=contacts)
-        aggregation.compute()
-        force = aggregation.body_net_force.numpy()[0].sum(axis=0)
-        weight = float(example.model.body_mass.numpy().sum() * 9.81)
-        self.assertAlmostEqual(float(force[2] / weight), 1.0, delta=0.05)
-        z = np.asarray(base_z[60:])
-        t = np.arange(len(z))
-        oscillation = z - np.polyval(np.polyfit(t, z, 1), t)
-        self.assertLess(float(np.ptp(oscillation)), 0.001)
-        info = example.solver._solver_kamino.solver_fd.data.status.numpy()[0]
-        self.assertEqual(int(info["apgd_line_search_failed"]), 0)
-        self.assertLess(float(info["apgd_residual"]), 1.1e-5)
-        self.assertLess(float(info["r_b"]), 0.002)
+            with patch.object(SolverKamino.Config, "from_model", side_effect=make_accuracy_config):
+                example = Example(ViewerNull(num_frames=1), args)
+            base_z = []
+            for _ in range(120):
+                example.step()
+                q = example.state_0.body_q.numpy()
+                v = example.state_0.body_qd.numpy()
+                self.assertTrue(np.all(np.isfinite(q)))
+                self.assertTrue(np.all(np.isfinite(v)))
+                self.assertLess(float(np.max(np.abs(v))), 100.0)
+                base_z.append(float(q[0, 2]))
+            contacts = example.solver._contacts_kamino
+            aggregation = ContactAggregation(model=example.solver._model_kamino, contacts=contacts)
+            aggregation.compute()
+            force = aggregation.body_net_force.numpy()[0].sum(axis=0)
+            weight = float(example.model.body_mass.numpy().sum() * 9.81)
+            self.assertAlmostEqual(float(force[2] / weight), 1.0, delta=0.05)
+            z = np.asarray(base_z[60:])
+            t = np.arange(len(z))
+            oscillation = z - np.polyval(np.polyfit(t, z, 1), t)
+            self.assertLess(float(np.ptp(oscillation)), 0.001)
+            info = example.solver._solver_kamino.solver_fd.data.status.numpy()[0]
+            self.assertEqual(int(info["apgd_line_search_failed"]), 0)
+            self.assertLess(float(info["apgd_residual"]), 1.1e-5)
+            self.assertLess(float(info["r_b"]), 0.002)
 
-        tip = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.pi * 0.5))
-        example.base_q.assign([wp.transformf((0.0, 0.0, 0.25), tip)])
-        reset = SolverKamino.ResetConfig(base_pose=SolverKamino.ResetConfig.FromBaseQ(example.base_q))
-        example.solver.reset(state=example.state_0, config=reset)
-        example.solver.reset(state=example.state_1, config=reset)
-        example.capture()
-        start = example.state_0.body_q.numpy()[0, :2].copy()
-        penetration = []
-        settled_xy = []
-        for step in range(150):
-            example.step()
-            count = int(contacts.world_active_contacts.numpy()[0])
-            if step >= 40 and count:
-                penetration.append(float(max(0.0, -np.min(contacts.gapfunc.numpy()[:count, 3]))))
-            if step >= 75:
-                settled_xy.append(example.state_0.body_q.numpy()[0, :2].copy())
-        self.assertTrue(np.all(np.isfinite(example.state_0.body_qd.numpy())))
-        self.assertGreater(len(penetration), 0)
-        self.assertLess(float(np.percentile(penetration, 95)), 0.0035)
-        self.assertLess(float(np.linalg.norm(settled_xy[-1] - start)), 0.008)
-        self.assertLess(float(np.linalg.norm(settled_xy[-1] - settled_xy[0])), 7.5e-5)
+            tip = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.pi * 0.5))
+            example.base_q.assign([wp.transformf((0.0, 0.0, 0.25), tip)])
+            reset = SolverKamino.ResetConfig(base_pose=SolverKamino.ResetConfig.FromBaseQ(example.base_q))
+            example.solver.reset(state=example.state_0, config=reset)
+            example.solver.reset(state=example.state_1, config=reset)
+            example.capture()
+            start = example.state_0.body_q.numpy()[0, :2].copy()
+            penetration = []
+            settled_xy = []
+            for step in range(150):
+                example.step()
+                count = int(contacts.world_active_contacts.numpy()[0])
+                if step >= 40 and count:
+                    penetration.append(float(max(0.0, -np.min(contacts.gapfunc.numpy()[:count, 3]))))
+                if step >= 75:
+                    settled_xy.append(example.state_0.body_q.numpy()[0, :2].copy())
+            self.assertTrue(np.all(np.isfinite(example.state_0.body_qd.numpy())))
+            self.assertGreater(len(penetration), 0)
+            self.assertLess(float(np.percentile(penetration, 95)), 0.0035)
+            self.assertLess(float(np.linalg.norm(settled_xy[-1] - start)), 0.008)
+            self.assertLess(float(np.linalg.norm(settled_xy[-1] - settled_xy[0])), 7.5e-5)
 
 
 if __name__ == "__main__":

@@ -2169,6 +2169,9 @@ def _run_solver_loop(
 
         iteration = iteration_and_condition[:1]
         condition = iteration_and_condition[1:]
+        if max_iterations <= 0:
+            # The loop checks its condition before each batch; like the eager loop, run none.
+            condition.zero_()
 
         def do_iteration_with_condition():
             iterate(solve_granularity, checked_externally=True)

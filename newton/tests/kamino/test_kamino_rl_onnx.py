@@ -184,14 +184,24 @@ import newton._src.solvers.kamino.examples.rl.example_rl_drlegs  # noqa: F401, E
                 use_torch=False,
             )
             self.assertEqual(sim._reset_graph is not None, use_graph)
+            model = sim.sim.model
+            in_world_1 = model.bodies.wid.numpy() == 1
+            # Give world 1 a velocity that the masked reset must keep.
+            u = sim.sim.state.u_i.numpy().copy()
+            u[in_world_1] = np.array([0.1, 0.2, 0.3, -0.4, 0.5, -0.6], dtype=np.float32)
+            sim.sim.state.u_i.assign(u)
             # Stage a root velocity for world 0, as set_root() does with Torch tensors.
-            sim._reset_base_u_wp.assign(np.array([[0.3, -0.2, 0.1, 0.0, 0.0, 0.5], [0.0] * 6], dtype=np.float32))
+            base_u = np.array([[0.3, -0.2, 0.1, 0.0, 0.0, 0.5], [0.0] * 6], dtype=np.float32)
+            sim._reset_base_u_wp.assign(base_u)
             sim._update_base_u = True
             sim._world_mask_wp.assign(np.array([True, False]))
             sim.apply_resets()
-            velocities.append(sim.sim.state.u_i.numpy().copy())
+            reset_u = sim.sim.state.u_i.numpy().copy()
+            np.testing.assert_array_equal(reset_u[in_world_1], u[in_world_1])
+            base_body = model.info.base_body_index.numpy()[0]
+            np.testing.assert_allclose(reset_u[base_body], base_u[0], rtol=0.0, atol=1e-6)
+            velocities.append(reset_u)
         eager, replayed = velocities
-        self.assertTrue(np.any(eager != 0.0))
         np.testing.assert_array_equal(replayed, eager)
 
 

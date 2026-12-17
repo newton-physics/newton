@@ -49,7 +49,7 @@ run the same kernels on the same buffers, so the loss being differentiated is
 exactly the loss being accepted. Together with the solver's tile-based
 mass-matrix assembly (``use_tile_gemm=True``) a full run of all three skills
 takes a few minutes on a single GPU. ``--test`` skips the optimization
-entirely and runs only the gradient check (seconds); ``--rec`` saves the
+entirely and runs only the gradient checks (seconds); ``--rec`` saves the
 optimized playback to a ViewerFile recording. The optimization advances a
 little every frame, so an interactive viewer stays live (and can pause it)
 while it runs.
@@ -73,7 +73,8 @@ Success criteria:
 - Phase C: the dog settles standing after the impact (settled gate: tilt
   <= 15 deg, |vz| <= 0.15 m/s, |z - stand| <= 0.10 m, |w| <= 0.6 rad/s).
 - When ``--test`` runs, numeric and analytic gradients agree within the
-  check tolerance.
+  check tolerance, and a captured landing window gives the loss and
+  gradient of the same window run without graphs.
 
 Runs:
 - `python -m newton.examples diffsim_anymal_backflip`
@@ -1567,9 +1568,10 @@ class Example:
         return parser
 
     def test_final(self):
-        """Gradient check: a 2-step landing-servo rollout from the settled
-        stance, linear probe loss; tape gradient vs central finite differences
-        on a spread of joint channels (skips the optimization)."""
+        """Gradient checks (skips the optimization): a 2-step landing-servo
+        rollout from the settled stance, linear probe loss; tape gradient vs
+        central finite differences on a spread of joint channels. Then a
+        captured 4-step landing window vs the same window without graphs."""
         model = self.model
         solver = self.solver
         cts = self.cts
@@ -1680,6 +1682,29 @@ class Example:
                 f"grad check {'q' if arr_idx == 0 else 'qd'}[{c}]: tape={gv:.5e} fd={fd:.5e} rel={rel:.2e} abs={err:.2e}"
             )
             logger.info("grad check %s[%s]: tape=%.5e fd=%.5e rel=%.2e", "q" if arr_idx == 0 else "qd", c, gv, fd, rel)
+
+        # The optimization captures its windows into graphs. A short captured
+        # landing window must give the loss and gradient of the same window
+        # run without graphs, for one parameter set and then another: each
+        # replay reads the parameters just loaded and clears the gradient of
+        # the call before.
+        captured = Rollout(self, "land", 4, LAND_NPAR)
+        uncaptured = Rollout(self, "land", 4, LAND_NPAR)
+        uncaptured.fwd_graph = uncaptured.grad_graph = None
+        for amps in (
+            np.full(LAND_NPAR, amp, dtype=np.float32),
+            np.linspace(-amp, amp, LAND_NPAR, dtype=np.float32),
+        ):
+            loss, grad = uncaptured.loss_and_grad(amps, snap)
+            captured_loss, captured_grad = captured.loss_and_grad(amps, snap)
+            forward_loss = captured.loss(amps, snap)
+            assert np.isclose(captured_loss, loss, rtol=1e-5, atol=0.0), (
+                f"captured rollout loss {captured_loss:.6e} != {loss:.6e}"
+            )
+            assert np.isclose(forward_loss, loss, rtol=1e-5, atol=0.0), (
+                f"captured forward loss {forward_loss:.6e} != {loss:.6e}"
+            )
+            np.testing.assert_allclose(captured_grad, grad, rtol=1e-4, atol=1e-6 * np.max(np.abs(grad)))
 
         logger.info("gradient check passed")
 

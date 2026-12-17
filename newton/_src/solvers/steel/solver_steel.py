@@ -1917,7 +1917,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
       treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
       joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
-    - Graph capture of :meth:`step` and :meth:`reset`.
+    - Graph capture of :meth:`step` and :meth:`reset`. On CPU, Warp 1.20 and earlier can capture
+      them only with contiguous state arrays, such as those :meth:`~newton.Model.state` allocates.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
       wake event.

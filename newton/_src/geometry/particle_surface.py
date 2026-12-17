@@ -1647,6 +1647,12 @@ class ParticleSurface:
         synchronization and can be captured in a graph. Otherwise it
         allocates exact-size field and mesh arrays.
 
+        Capturing on CPU requires Warp 1.20 or newer. Warp 1.19's CPU graphs
+        replay the sparse-grid topology recorded at capture, so their surface
+        doesn't follow particles that move after the capture. Warp 1.20 and
+        earlier also can't capture a copy of non-contiguous ``positions`` on
+        CPU, so pass a contiguous array there.
+
         Args:
             positions: Particle positions [m], shape ``(N,)``, dtype ``wp.vec3``.
             radii: Per-particle radii [m], shape ``(N,)``, dtype ``wp.float32``.

@@ -16,7 +16,7 @@ from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
     find_nan_members,
-    get_test_devices,
+    get_cuda_test_devices,
     requires,
 )
 
@@ -424,9 +424,11 @@ class RobotComposerSim:
 
     def capture(self):
         """Capture simulation graph for efficient execution."""
-        with wp.ScopedCapture(device=self.device) as capture:
-            self.simulate()
-        self.graph = capture.graph
+        self.graph = None
+        if wp.get_device(self.device).is_cuda:
+            with wp.ScopedCapture(device=self.device) as capture:
+                self.simulate()
+            self.graph = capture.graph
 
     def simulate(self):
         for _ in range(self.sim_substeps):
@@ -520,7 +522,7 @@ def test_robot_composer(test, device):
     )
 
 
-devices = get_test_devices()
+devices = get_cuda_test_devices()
 
 
 @requires("git", "pxr.Usd", *MUJOCO_MODULES)

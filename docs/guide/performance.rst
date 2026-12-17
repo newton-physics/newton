@@ -433,6 +433,18 @@ Some components have their own capture requirements. See
    do selection-view setters and getters used for several data types in one
    graph. Capture such graphs on CUDA.
 
+   With Warp 1.20.0 and earlier, a CPU graph cannot record a copy between
+   non-contiguous arrays, such as strided or indexed views: the capture
+   raises ``NotImplementedError``. Captured Newton calls copy some caller
+   arrays, such as state arrays, so pass contiguous arrays to code that you
+   capture on CPU.
+
+   Warp 1.19's CPU graphs run mesh refits and volume rebuilds only while
+   recording, and their replays reuse the recorded result without an error.
+   On CPU, capture :meth:`SensorCamera.update() <sensors.SensorCamera.update>`
+   with deformable triangle meshes and :meth:`ParticleSurface.extract()
+   <geometry.ParticleSurface.extract>` only with Warp 1.20 or newer.
+
 .. warning::
 
    Capture mistakes rarely raise errors. A graph that reads a stale buffer, as

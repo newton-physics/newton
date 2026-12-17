@@ -513,6 +513,8 @@ def test_array_layout_validation(test, device):
 def test_graph_extraction(test, device):
     """Capture and replay fixed-capacity extraction in a graph."""
     device = wp.get_device(device)
+    if device.is_cpu and tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20):
+        test.skipTest("Warp 1.19's CPU graphs replay the sparse-grid topology recorded at capture")
 
     positions, radii = _make_sphere_particles(n=256, seed=9, device=device)
     surface = ParticleSurface(
@@ -533,7 +535,8 @@ def test_graph_extraction(test, device):
     with wp.ScopedCapture(device=device) as capture:
         captured_mesh = surface.extract(positions, radii, compute_normals=False)
 
-    translation = np.array([4.0 * surface.voxel_size, 0.0, 0.0], dtype=np.float32)
+    # Move far enough that the replay must rebuild the sparse-grid topology.
+    translation = np.array([12.0 * surface.voxel_size, 0.0, 0.0], dtype=np.float32)
     moved_positions = wp.array(positions.numpy() + translation, dtype=wp.vec3, device=device)
     wp.copy(positions, moved_positions)
     wp.capture_launch(capture.graph)

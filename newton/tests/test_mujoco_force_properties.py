@@ -480,7 +480,8 @@ class TestMuJoCoForceProperties(unittest.TestCase):
             )
             solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         for scale in (1.0, 0.0, 3.0):
-            values.assign(np.arange(1, model.joint_dof_count + 1, dtype=np.float32) * scale)
+            budget = np.arange(1, model.joint_dof_count + 1, dtype=np.float32) * scale
+            values.assign(budget)
             solref = model.mujoco.solreffriction.numpy()
             solref[:, 0] = np.arange(1, model.joint_dof_count + 1) * -100.0
             solref[:, 1] = -10.0
@@ -496,6 +497,9 @@ class TestMuJoCoForceProperties(unittest.TestCase):
                 ("dof_solimp", model.mujoco.solimpfriction),
             ):
                 np.testing.assert_allclose(getattr(solver.mjw_model, target).numpy(), source.numpy()[mapping])
+            # The replayed kernel publishes the even DOFs' budget and leaves the odd DOFs alone.
+            np.testing.assert_array_equal(model.joint_friction.numpy()[0::2], budget[0::2])
+            np.testing.assert_array_equal(model.joint_damping.numpy()[0::2], 2.0 * budget[0::2])
             np.testing.assert_array_equal(model.joint_friction.numpy()[1::2], 0.0)
             np.testing.assert_allclose(model.joint_damping.numpy()[1::2], 0.2)
             for name in untouched:
@@ -703,7 +707,10 @@ class TestMuJoCoForceProperties(unittest.TestCase):
             model.joint_friction.assign(budget)
             reference.notify_model_changed(ModelFlags.JOINT_DOF_PROPERTIES)
             reference.step(state_in, reference_out, control, None, 0.005)
+            # The replay must copy the budget itself, so overwrite its destination first.
+            model.joint_friction.fill_(5.0)
             wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(model.joint_friction.numpy(), np.array(values, dtype=np.float32))
             for field in ("joint_q", "joint_qd"):
                 np.testing.assert_allclose(
                     getattr(captured_out, field).numpy(),

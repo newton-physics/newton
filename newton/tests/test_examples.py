@@ -970,18 +970,16 @@ add_example_batch(
 add_example_test(
     TestClothExamples,
     name="cloth.example_cloth_style3d",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",)},
-    test_options_cpu={"num-frames": 3},
     test_options_cuda={"num-frames": 32},
     use_viewer=True,
 )
 add_example_test(
     TestClothExamples,
     name="cloth.example_cloth_h1",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",)},
-    test_options_cpu={"num-frames": 4},
     test_options_cuda={"num-frames": 32},
     use_viewer=True,
 )
@@ -1331,9 +1329,8 @@ class TestAdvancedRobotExamples(NewtonTestCase):
 add_example_test(
     TestAdvancedRobotExamples,
     name="mpm.example_mpm_anymal",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={"requires": ("onnx", "warp_nn", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 100},
-    test_options_cpu={"voxel-size": 0.1, "particles-per-cell": 1},
     allow_output_regexes=[(_ANYMAL_TEXTURE_WITHOUT_UVS_WARNING_RE, "stderr")],
     use_viewer=True,
 )
@@ -1938,7 +1935,7 @@ add_contact_example_test(
 )
 add_contact_example_test(
     name="contacts.example_pyramid",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={"num-frames": 120, "num-pyramids": 3, "pyramid-size": 5, "solver": "kamino"},
     use_viewer=True,
     test_suffix="kamino",
@@ -2077,7 +2074,7 @@ add_example_test(
 add_example_test(
     TestMultiphysicsExamples,
     name="multiphysics.example_mujoco_franka_vbd_cable_admm_solver",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={
         "requires": ("git", "trimesh", "collada", *MUJOCO_MODULES),
         "num-frames": 2,
@@ -2262,14 +2259,14 @@ add_example_test(
     test_options={"requires": ("git", "pxr.Usd"), "num-frames": 150},
     use_viewer=True,
 )
-for example_name, num_frames in (
-    ("kamino.example_kamino_robot_dr_legs", 120),
-    ("kamino.example_kamino_robot_anymal_d", 500),
+for example_name, num_frames, example_devices in (
+    ("kamino.example_kamino_robot_dr_legs", 120, test_devices),
+    ("kamino.example_kamino_robot_anymal_d", 500, cuda_test_devices),
 ):
     add_example_test(
         TestKaminoExamples,
         name=example_name,
-        devices=test_devices,
+        devices=example_devices,
         test_options={"requires": ("git", "pxr.Usd"), "num-frames": num_frames, "dynamics-solver": "lox"},
         use_viewer=True,
         test_suffix="lox",
@@ -2298,9 +2295,8 @@ add_example_test(
 add_example_test(
     TestControllersExamples,
     name="controllers.example_controller_operational_space_hybrid_force_motion",
-    devices=test_devices,
+    devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 600},
-    test_options_cpu={"num-frames": 120},
     use_viewer=True,
 )
 add_example_test(

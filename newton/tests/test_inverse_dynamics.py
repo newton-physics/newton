@@ -3312,6 +3312,14 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
         state = model.state()
         arrays = _InverseDynamicsArrays(model)
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        expected = _InverseDynamicsArrays(model)
+        newton.eval_inverse_dynamics_passive(
+            model,
+            state,
+            mass_matrix=expected.mass_matrix,
+            gravity_force=expected.gravity_force,
+            coriolis_force=expected.coriolis_force,
+        )
 
         with wp.ScopedCapture(device=self.device) as capture:
             newton.eval_inverse_dynamics_passive(
@@ -3322,11 +3330,19 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
                 coriolis_force=arrays.coriolis_force,
             )
 
-        wp.capture_launch(capture.graph)
-        wp.capture_launch(capture.graph)
-        self.assertTrue(np.all(np.isfinite(arrays.mass_matrix.numpy())))
-        self.assertTrue(np.all(np.isfinite(arrays.gravity_force.numpy())))
-        self.assertTrue(np.all(np.isfinite(arrays.coriolis_force.numpy())))
+        for _ in range(2):
+            # Poison the outputs so that each replay must write all of them.
+            arrays.mass_matrix.fill_(np.nan)
+            arrays.gravity_force.fill_(np.nan)
+            arrays.coriolis_force.fill_(np.nan)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(arrays.mass_matrix.numpy(), expected.mass_matrix.numpy(), rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(
+                arrays.gravity_force.numpy(), expected.gravity_force.numpy(), rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_allclose(
+                arrays.coriolis_force.numpy(), expected.coriolis_force.numpy(), rtol=1e-6, atol=1e-6
+            )
 
     def test_eval_inverse_dynamics_force_zero_articulations_preserves_joint_f(self):
         """``eval_inverse_dynamics_force`` short-circuits on a model with

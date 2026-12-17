@@ -175,7 +175,7 @@ class TestKaminoGraphCapture(NewtonTestCase):
         device = wp.get_device()
         if device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("The captured solver loops require conditional CUDA graphs")
-        model, chain, large_batch = _build_model(), _build_chain(), _build_large_batch()
+        model = _build_model()
         # Each row allocates or branches differently on its first captured step.
         rows = {
             "padmm_dense": (model, make_padmm_dense_config, None),
@@ -185,20 +185,19 @@ class TestKaminoGraphCapture(NewtonTestCase):
             "scc_dense": (model, make_scc_dense_config, None),
             "scc_sparse": (model, make_scc_sparse_config, None),
             "lox": (model, _make_lox_config, None),
+        }
+        if device.is_cuda:
             # Test configs for path that is only taken while capturing, so eager
             # stepping is the reference for its optimized solve; the Jacobian
-            # changes on every replayed step.
-            "scc_sparse_joint_blocks": (chain, _make_scc_joint_block_config, _PERSISTENT_JOINT_BLOCKS),
-            "scc_sparse_joint_blocks_large_batch": (
-                large_batch,
+            # changes on every replayed step. SCC selects joint blocks only on CUDA.
+            rows["scc_sparse_joint_blocks"] = (_build_chain(), _make_scc_joint_block_config, _PERSISTENT_JOINT_BLOCKS)
+            rows["scc_sparse_joint_blocks_large_batch"] = (
+                _build_large_batch(),
                 _make_scc_joint_block_config,
                 _LARGE_BATCH_JOINT_BLOCKS,
-            ),
-        }
+            )
         for name, (row_model, config_factory, joint_block_components) in rows.items():
             with self.subTest(config=name):
-                if not device.is_cuda and joint_block_components is not None:
-                    self.skipTest("SCC selects joint blocks only on CUDA")
                 if not device.is_cuda and name.startswith("padmm_sparse"):
                     # PADMM's sparse path solves with the conjugate residual solver, which copies strided arrays.
                     self.skipTest("CPU graphs can't record strided copies yet")

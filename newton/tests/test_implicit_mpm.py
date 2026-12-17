@@ -1575,6 +1575,39 @@ def test_small_iteration_budget_holds_ground(test, device):
     test.assertGreater(state.particle_q.numpy()[:, 2].min(), -0.5 * spacing)
 
 
+def test_zero_iteration_budget_skips_graph_iterations(test, device):
+    """Run no rheology iteration for a zero budget in the graph loop, as the eager loop does."""
+    spacing = 0.025
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_particle_grid(
+        pos=wp.vec3(0.0, 0.0, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=4,
+        dim_y=4,
+        dim_z=6,
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=spacing**3 * 1000.0,
+        jitter=0.0,
+        radius_mean=0.5 * spacing,
+        custom_attributes={"mpm:young_modulus": 1.0e5, "mpm:friction": 0.5},
+    )
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    config = SolverImplicitMPM.Config(
+        grid_type="dense", voxel_size=2.0 * spacing, solver="jacobi", max_iterations=0, tolerance=0.0
+    )
+    if not SolverImplicitMPM(model, config=config)._use_graph:
+        test.skipTest("The rheology solve runs eagerly on this device")
+    _, eager = _step_mpm(model, config, step_count=1, dt=1.0 / 120.0, use_graph=False)
+    _, graph = _step_mpm(model, config, step_count=1, dt=1.0 / 120.0, use_graph=True)
+    np.testing.assert_array_equal(graph.particle_qd.numpy(), eager.particle_qd.numpy())
+    np.testing.assert_array_equal(graph.particle_q.numpy(), eager.particle_q.numpy())
+
+
 def test_unbinned_particles_keep_state(test, device):
     """Keep the state of particles without a grid cell: frozen on a rebuildable grid, or outside a fixed grid.
 
@@ -3886,6 +3919,13 @@ add_function_test(
     test_small_iteration_budget_holds_ground,
     # CPU defaults to graphs on Warp 1.20 or newer; force the eager iteration loop here.
     devices=["cpu"],
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_zero_iteration_budget_skips_graph_iterations",
+    test_zero_iteration_budget_skips_graph_iterations,
+    devices=devices,
 )
 
 add_function_test(
