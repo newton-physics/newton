@@ -559,6 +559,8 @@ class FastConvexCollision:
     """Benchmark lean-hull and mixed-type convex collision workloads."""
 
     params = (CONVEX_COLLISION_CASES,)
+    # ASV includes setup. Cold compilation for large_hulls took 794 s on sm89 (see #6107).
+    timeout = 1200
     param_names: ClassVar[list[str]] = ["case"]
     repeat = pr_gate_repeat(5)
     number = 1

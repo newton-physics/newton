@@ -77,7 +77,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 "update_sys_path(root); "
                 "benchmarks = disc_benchmarks(root); "
                 "data = [{key: getattr(benchmark, key, None) "
-                "for key in ('name', 'params', 'repeat', 'rounds', 'setup_cache_key')} "
+                "for key in ('name', 'params', 'repeat', 'rounds', 'timeout', 'setup_cache_key')} "
                 "for benchmark in benchmarks]; "
                 "print('ASV_INVENTORY=' + json.dumps(data))"
             )
@@ -653,10 +653,13 @@ class TestSimulationBenchmarks(unittest.TestCase):
         create_anymal.assert_not_called()
         create_quadruped.assert_not_called()
 
-    def test_kpi_dr_legs_setup_cache_timeout_exceeds_default(self):
-        """Give the DR Legs cache longer than ASV's default timeout."""
+    def test_cold_benchmark_timeouts(self):
+        """Allow cold kernel compilation before timing the workloads."""
         config = json.loads((BENCHMARK_DIR.parents[1] / "asv.conf.json").read_text(encoding="utf-8"))
         self.assertGreater(bench_kamino.KpiDRLegs.setup_cache.timeout, config["default_benchmark_timeout"])
+        inventory = {b["name"]: b for b in self._discover_benchmarks(pr_gate=True)}
+        convex = inventory["simulation.bench_contacts.FastConvexCollision.time_collide"]
+        self.assertGreater(convex["timeout"] or config["default_benchmark_timeout"], 794)
 
     def test_fast_dr_legs_solver_does_not_import_torch(self):
         """Construct the fast DR Legs solver without importing PyTorch."""
