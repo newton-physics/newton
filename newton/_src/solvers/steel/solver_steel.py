@@ -3674,8 +3674,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._tile_threads not in (32, 64, 128, 256):
             raise ValueError("tile_threads must be one of (32, 64, 128, 256)")
         self._serial_kernel_block_dim = self._kernel_overrides.get("serial_kernel_block_dim", "auto")
-        if self._serial_kernel_block_dim != "auto" and self._serial_kernel_block_dim not in _SERIAL_KERNEL_BLOCK_DIMS:
-            raise ValueError(f"serial_kernel_block_dim must be 'auto' or one of {_SERIAL_KERNEL_BLOCK_DIMS}")
+        if self._serial_kernel_block_dim != "auto":
+            if self._serial_kernel_block_dim not in _SERIAL_KERNEL_BLOCK_DIMS:
+                raise ValueError(f"serial_kernel_block_dim must be 'auto' or one of {_SERIAL_KERNEL_BLOCK_DIMS}")
+            self._serial_kernel_block_dim = int(self._serial_kernel_block_dim)
         self._sm_count = int(getattr(model.device, "sm_count", 0) or 0)
         if not model.device.is_cuda:
             # The tiled and native kernels are CUDA-only; CPU runs the scalar Warp kernels.
@@ -5667,8 +5669,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_count = 0
         self._connect_slot = None
         self._connect_row_inv_norm = None
-        self._connect_at_midpoint = None
-        self._connect_lever = None
+        self._connect_arm = None
         loop_joint_articulation = self._model_plan.loop_joint_articulation
         loop_joints = np.flatnonzero(loop_joint_articulation >= 0)
         self._revolute_loop_joints = np.zeros(0, dtype=np.int32)
@@ -5755,8 +5756,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_rows = wp.array(self._connect_rows_np, dtype=wp.int32, device=device)
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
-        self._connect_at_midpoint = wp.zeros(n, dtype=wp.int32, device=device)
-        self._connect_lever = wp.zeros((n, 2), dtype=wp.vec3, device=device)
+        self._connect_arm = wp.zeros((n, 2), dtype=wp.vec3, device=device)
         self._connect_count = n
 
     def _warn_ignored_revolute_loop_inputs(self, stacklevel: int) -> None:
@@ -6026,8 +6026,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._phi,
                         self._target_velocity,
                         self._connect_row_inv_norm,
-                        self._connect_at_midpoint,
-                        self._connect_lever,
+                        self._connect_arm,
                     ],
                     device=model.device,
                     block_dim=self._serial_block_dim(self._connect_count * CONNECT_MAX_ROWS),
@@ -9495,12 +9494,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_qd_start,
                     model.joint_X_p,
                     model.joint_X_c,
-                    self._connect_at_midpoint,
-                    self._connect_lever,
+                    self._connect_arm,
                     self._connect_row_inv_norm,
                     self._art_to_world,
                     state_in.body_q,
-                    model.body_com,
                     self._body_to_articulation,
                     self._articulation_origin,
                     self._constraint_count,
@@ -9531,6 +9528,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.body_flags,
                 state_in.body_q,
                 model.body_com,
+                self._body_rel_t,
                 model.body_mass,
                 model.body_inertia,
                 self._articulation_origin,
@@ -25731,18 +25729,21 @@ def _parent_first_joint_order(
         joints = range(start, end)
         if all(joint_ancestor[j] < j for j in joints):
             continue
-        placed, pending, out = set(), list(joints), []
-        while pending:
-            ready = [
-                j
-                for j in pending
-                if joint_ancestor[j] < start or joint_ancestor[j] >= end or joint_ancestor[j] in placed
-            ]
-            if not ready:  # not a tree: keep the stored order for the rest
-                out += pending
-                break
-            out += ready
-            placed.update(ready)
-            pending = [j for j in pending if j not in placed]
+        # Build only the trimmed tree range. Keep stored order within each depth.
+        children = {}
+        ready = []
+        for j in joints:
+            parent = joint_ancestor[j]
+            if start <= parent < end:
+                children.setdefault(parent, []).append(j)
+            else:
+                ready.append(j)
+        out = []
+        while ready:
+            out.extend(ready)
+            ready = sorted(child for parent in ready for child in children.get(parent, ()))
+        if len(out) != len(joints):  # Keep the original order for any cyclic remainder.
+            placed = set(out)
+            out.extend(j for j in joints if j not in placed)
         order[start:end] = out
     return order

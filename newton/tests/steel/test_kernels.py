@@ -65,11 +65,12 @@ def test_default_launch_settings(test, device):
 def test_kernel_overrides_are_scoped_to_construction(test, device):
     """Apply overrides to solvers built inside the block only, and keep them on that instance."""
     model = _build_contact_scene(device)
-    with kernel_overrides({"tile_threads": 32, "serial_kernel_block_dim": 64}):
+    with kernel_overrides({"tile_threads": 32, "serial_kernel_block_dim": 64.0}):
         pinned = SolverSteel(model)
         with kernel_overrides({"tile_threads": 128}):
             nested = SolverSteel(model)
     default = SolverSteel(model)
+    test.assertIs(type(pinned._serial_kernel_block_dim), int)
     test.assertEqual((pinned._tile_threads, pinned._serial_kernel_block_dim), (32, 64))
     test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, "auto"))
     test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
