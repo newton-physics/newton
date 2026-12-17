@@ -630,6 +630,12 @@ add_example_batch(
             "test_suffix": "kamino",
             "allow_output_regexes": [(_KAMINO_NON_FLOATING_ROOT_WARNING_RE, "stderr")],
         },
+        {
+            "devices": test_devices,
+            "test_options": {"solver": "style3d"},
+            "test_suffix": "style3d",
+            "allow_output_regexes": [(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
+        },
     ],
 )
 
