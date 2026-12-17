@@ -1175,6 +1175,24 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
     flat_gap[3, :2] = 2.0**-24
     edge_gap = edge.copy()
     edge_gap[3:5, 0] = 2.0**-25
+    # Edges (0, 1) and (3, 5) share a midpoint. The signed volume at
+    # the touch cancels beyond FP64 precision in one argument order.
+    midpoint = (
+        np.array(
+            [
+                (266485, 1475280, 1231051),
+                (992475, 1690182, 1093269),
+                (1503650, 0, 1213854),
+                (0, 423364, 2324320),
+                (1627279, 1620015, 2329393),
+                (1258960, 2742098, 0),
+            ],
+            dtype=np.float32,
+        )
+        * 2.0**-20
+    )
+    midpoint_gap = midpoint.copy()
+    midpoint_gap[3, 0] = -(2.0**-50)
     for name, points, expected, scales in (
         ("disjoint", vertices, [0, 0], (1.0, 0.001)),
         ("parallel", parallel, [0, 0], (1.0, 0.001)),
@@ -1190,6 +1208,8 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
         ("coincident vertices", coincident, [1, 1], (1.0,)),
         ("flat gap", flat_gap, [0, 0], (1.0,)),
         ("edge gap", edge_gap, [0, 0], (1.0,)),
+        ("midpoint touch", midpoint, [1, 1], (1.0,)),
+        ("midpoint gap", midpoint_gap, [0, 0], (1.0,)),
     ):
         for scale in scales:
             with test.subTest(pair=name, scale=scale):
