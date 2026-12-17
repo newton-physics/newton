@@ -175,7 +175,7 @@ def test_vbd_membrane_plasticity_commits_bounded_history(test, device):
 
 
 def test_vbd_membrane_plasticity_parameter_lifetime(test, device):
-    """Each solver keeps the activation, yield strain, and stretch bounds it was built with."""
+    """Check that solvers retain their material settings and tightening bounds preserves existing history."""
     builder, tip, _ = _triangle_builder(0.0, 1.0, 1.0, bounds=(0.9, 1.1))
     model = builder.finalize(device=device)
     elastic = newton.solvers.SolverVBD(model, iterations=1)
@@ -196,6 +196,31 @@ def test_vbd_membrane_plasticity_parameter_lifetime(test, device):
                 np.testing.assert_allclose(
                     other.vbd.tri_membrane_plastic_metric.numpy()[0], (expected**2, 0.0, 1.0), atol=2.0e-6
                 )
+
+    lower, upper = 0.97, 1.03
+    model.vbd.tri_membrane_plastic_stretch_bounds.fill_(wp.vec2(lower, upper))
+    tightened = newton.solvers.SolverVBD(model, iterations=1)
+    for stretch, bound in ((0.9, lower), (1.2, upper)):
+        with test.subTest(stretch=stretch, bound=bound):
+            state, other = model.state(), model.state()
+            state.particle_q[tip : tip + 1].fill_(wp.vec3(stretch, 0.0, 0.0))
+            rebuilt.step(state, other, None, None, 0.1)
+            previous = other.vbd.tri_membrane_plastic_metric.numpy()[0].copy()
+            expected = stretch * math.exp(0.04 if stretch < 1.0 else -0.04)
+            np.testing.assert_allclose(previous, (expected**2, 0.0, 1.0), atol=2.0e-6, rtol=0.0)
+
+            # Holding the deformation at yield must not retroactively clip the old metric.
+            tightened.step(other, state, None, None, 0.1)
+            np.testing.assert_array_equal(state.vbd.tri_membrane_plastic_metric.numpy()[0], previous)
+
+            tightened.reset(state, flags=newton.StateFlags.PARTICLE_Q)
+            np.testing.assert_array_equal(state.particle_q.numpy()[tip], (1.0, 0.0, 0.0))
+            np.testing.assert_array_equal(state.vbd.tri_membrane_plastic_metric.numpy()[0], (1.0, 0.0, 1.0))
+            state.particle_q[tip : tip + 1].fill_(wp.vec3(stretch, 0.0, 0.0))
+            tightened.step(state, other, None, None, 0.1)
+            np.testing.assert_allclose(
+                other.vbd.tri_membrane_plastic_metric.numpy()[0], (bound**2, 0.0, 1.0), atol=2.0e-6, rtol=0.0
+            )
 
 
 def test_vbd_membrane_plasticity_invalid_configuration(test, device):

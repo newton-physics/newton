@@ -2500,7 +2500,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         .. experimental::
             Membrane plasticity attributes may change. The solver fixes membrane activation,
             yield strains, and stretch bounds at construction. Rebuild it after editing these
-            model arrays. The history update does not support differentiation.
+            model arrays. Stretch bounds apply to candidate updates. Rebuilding leaves
+            existing history unchanged. Before reusing a state, ensure its principal
+            plastic stretches satisfy the new bounds on each active triangle.
+            Otherwise, start with a fresh state or reset particle positions and active
+            plastic histories with ``StateFlags.PARTICLE_Q``. The history update does
+            not support differentiation.
 
         Attributes are declared in the ``vbd`` namespace so they can be authored
         in scenes. The Dahl attributes are authored in USD as

@@ -444,6 +444,16 @@ of the yield strains and stretch bounds. Editing either model array with
 new solver on the same model to apply edits, including the first finite
 yield strain. If using a CUDA graph, capture the new solver's step again.
 
+Stretch bounds apply to candidate plastic updates. Rebuilding the solver
+leaves the metric in an existing state unchanged. Before reusing a state
+after tightening the bounds, check that the square roots of both eigenvalues
+of each active triangle's plastic metric lie within its new bounds.
+An out-of-range metric can persist until the next accepted update and
+change abruptly during unloading. If the history is incompatible, start
+with a fresh ``model.state()``. Alternatively, use
+``solver.reset(state, flags=newton.StateFlags.PARTICLE_Q)`` to restore
+initial particle positions and clear active membrane and bending histories.
+
 VBD freezes the effective reference at the start of each substep. After the
 position solve it projects the trial principal log strains onto the yield
 surface, limits the cumulative stretches when requested, and accepts only
