@@ -2032,10 +2032,14 @@ def test_body_active(test, device):
         with test.subTest(mode=mode):
             pipe = newton.CollisionPipeline(model, broad_phase=mode, reuse_stationary_contacts=mode == "tree")
             contacts = pipe.contacts()
-            pipe.collide(state, contacts, body_active=active)
+            pipe.collide(state, contacts)
             if wp.get_device(device).is_cuda:
                 with wp.ScopedCapture(device=device) as capture:
                     pipe.collide(state, contacts, body_active=active)
+                # Mask scratch must be usable before the graph's first replay.
+                active.zero_()
+                pipe.collide(state, contacts, body_active=active)
+                test.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
             for mask, count in (((0, 1), 1), ((0, 0), 0), ((1, 1), 3)):
                 active.assign(np.array(mask, dtype=np.int32))
                 if wp.get_device(device).is_cuda:

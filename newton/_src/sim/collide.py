@@ -2417,7 +2417,6 @@ class CollisionPipeline:
         self._mesh_recovery_pair_max = None
         self.shape_count = shape_count
         self.device = device
-        self._masked_collision_groups: wp.array[int] | None = None
         self._compute_shape_aabbs = compute_shape_aabbs
         # Shapes whose AABB and narrow-phase data collide() updates; None updates every shape.
         self._updated_shapes: wp.array[wp.int32] | None = None
@@ -2983,6 +2982,10 @@ class CollisionPipeline:
         with wp.ScopedDevice(device):
             self.broad_phase_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
             self.broad_phase_shape_pairs = wp.zeros(self.shape_pairs_max, dtype=wp.vec2i, device=device)
+            # The first masked call can be captured, then an eager call can precede replay.
+            self._masked_collision_groups = (
+                wp.empty_like(model.shape_collision_group) if self.broad_phase_mode != "explicit" else None
+            )
             self.geom_data = wp.zeros(shape_count, dtype=wp.vec4, device=device)
             self.geom_transform = wp.zeros(shape_count, dtype=wp.transform, device=device)
             # Updated in place by Model.select_body_variants(); skipped for models without variants.
@@ -3833,8 +3836,6 @@ class CollisionPipeline:
             if body_active is not None:
                 # Generated broad phases already exclude group zero. Preserve the model
                 # groups for unmasked calls and pipelines sharing this model.
-                if self._masked_collision_groups is None:
-                    self._masked_collision_groups = wp.empty_like(groups)
                 wp.launch(
                     _mask_collision_groups,
                     dim=model.shape_count,
