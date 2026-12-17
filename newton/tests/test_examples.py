@@ -1293,6 +1293,7 @@ add_example_test(
     name="robot.example_robot_panda_hydro",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 720},
+    allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
 
