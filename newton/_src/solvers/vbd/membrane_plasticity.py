@@ -48,16 +48,18 @@ def _metric_stretch(metric: wp.vec3, inverse: bool):
     b = wp.float64(metric[1])
     d = wp.float64(metric[2])
     determinant = a * d - b * b
-    if inverse and not _metric_is_usable(_symmetric_values(a, b, d, determinant)):
-        return wp.mat22d(), False
+    if inverse:
+        values = _symmetric_values(a, b, d, determinant)
+        if not _metric_is_usable(values):
+            return wp.mat22d(), False, values
 
     # The principal square root of an SPD 2x2 matrix is (C + sqrt(det(C)) I)
     # divided by sqrt(trace(C) + 2 sqrt(det(C))).
     root_det = wp.sqrt(determinant)
     scale = wp.float64(1.0) / wp.sqrt(a + d + wp.float64(2.0) * root_det)
     if inverse:
-        return wp.mat22d(d + root_det, -b, -b, a + root_det) * (scale / root_det), True
-    return wp.mat22d(a + root_det, b, b, d + root_det) * scale, True
+        return wp.mat22d(d + root_det, -b, -b, a + root_det) * (scale / root_det), True, values
+    return wp.mat22d(a + root_det, b, b, d + root_det) * scale, True, wp.vec2d()
 
 
 @wp.func
@@ -116,7 +118,7 @@ def prepare_reference(
     effective[face] = poses[face]
     status[face] = 0
     if wp.isfinite(thresholds[face]):
-        inverse_stretch, usable = _metric_stretch(metric[face], True)
+        inverse_stretch, usable, _ = _metric_stretch(metric[face], True)
         if usable:
             effective[face] = wp.mat22(wp.mat22d(poses[face]) * inverse_stretch)
         else:
@@ -149,11 +151,12 @@ def _project_metric(
         return old, 0
 
     axes = _symmetric_axes(a, b, d)
-    stretch, _ = _metric_stretch(old, False)
+    stretch, _usable, _values = _metric_stretch(old, False)
     increment = wp.float64(2.0) * (wp.float64(1.0) - threshold / norm) * strain
     candidate = stretch * _spectral_matrix(wp.vec2d(wp.exp(increment[0]), wp.exp(increment[1])), axes) * stretch
     limited = False
-    if limit[0] > 0.0 or wp.isfinite(limit[1]):
+    bounded = limit[0] > 0.0 or wp.isfinite(limit[1])
+    if bounded:
         a = candidate[0, 0]
         b = wp.float64(0.5) * (candidate[0, 1] + candidate[1, 0])
         d = candidate[1, 1]
@@ -171,9 +174,14 @@ def _project_metric(
     stored = wp.vec3(
         float(candidate[0, 0]), float(wp.float64(0.5) * (candidate[0, 1] + candidate[1, 0])), float(candidate[1, 1])
     )
-    inverse_stretch, usable = _metric_stretch(stored, True)
+    inverse_stretch, usable, values = _metric_stretch(stored, True)
     if not usable:
         return old, INVALID
+    if bounded:
+        # Allow eight float32 epsilons of relative rounding error in each squared stretch.
+        tol = wp.float64(8.0 * 1.1920928955078125e-7)
+        if values[1] < lo * (wp.float64(1.0) - tol) or values[0] > hi * (wp.float64(1.0) + tol):
+            return old, INVALID
     corrected_pose = wp.mat22(pose * inverse_stretch)
     g0, g1 = _elastic_columns(edge1, edge2, wp.mat22d(corrected_pose))
     corrected = _elastic_stretches(g0, g1, wp.length_sq(g0), wp.dot(g0, g1), wp.length_sq(g1))

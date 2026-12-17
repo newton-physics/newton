@@ -10,7 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.vbd.membrane_plasticity import BOUND_LIMITED, ELASTIC_FAST_PATH
+from newton._src.solvers.vbd.membrane_plasticity import BOUND_LIMITED, ELASTIC_FAST_PATH, INVALID
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
@@ -172,6 +172,30 @@ def test_vbd_membrane_plasticity_commits_bounded_history(test, device):
             # With unit transverse stretch, the NH energy is proportional to (elastic_stretch - 1)^2.
             elastic_stretch = float(positions[tip, 0]) / math.sqrt(float(metric[0]))
             test.assertLess((elastic_stretch - 1.0) ** 2, (float(positions[tip, 0]) - 1.0) ** 2)
+
+
+def test_vbd_membrane_plasticity_rounded_bounds(test, device):
+    """Reject a stored metric whose small principal stretch falls below the configured bound."""
+    builder, _, _ = _triangle_builder(0.0, 1.0, 1.0, yield_strain=0.0, bounds=(0.97, math.inf))
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    y = 0.8 / math.sqrt(2.0)
+    # At 45 degrees the small eigenvalue is the difference of two nearly equal entries.
+    # For the larger load, float32 packing reduces it from 0.97**2 to 0.5.
+    for x, expected_status in ((1.0, BOUND_LIMITED), (2235.3359375, INVALID)):
+        with test.subTest(x=x):
+            state, other = model.state(), model.state()
+            other.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(4.0, 0.0, 4.0))
+            state.particle_q.assign(np.array([[0, 0, 0], [x, -y, 0], [x, y, 0]], dtype=np.float32))
+            solver.step(state, other, None, None, 0.1)
+            metric = other.vbd.tri_membrane_plastic_metric.numpy()[0]
+            if expected_status == INVALID:
+                np.testing.assert_array_equal(metric, state.vbd.tri_membrane_plastic_metric.numpy()[0])
+            else:
+                a, b, d = metric.astype(np.float64)
+                stretches = np.sqrt(np.linalg.eigvalsh([[a, b], [b, d]]))
+                np.testing.assert_allclose(stretches, (0.97, math.sqrt(2.0)), atol=1.0e-6, rtol=0.0)
+            test.assertEqual(int(solver._membrane_plasticity_status.numpy()[0]), expected_status)
 
 
 def test_vbd_membrane_plasticity_parameter_lifetime(test, device):
@@ -570,6 +594,12 @@ add_function_test(
     TestSolverVBDMembranePlasticity,
     "test_vbd_membrane_plasticity_commits_bounded_history",
     test_vbd_membrane_plasticity_commits_bounded_history,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSolverVBDMembranePlasticity,
+    "test_vbd_membrane_plasticity_rounded_bounds",
+    test_vbd_membrane_plasticity_rounded_bounds,
     devices=get_test_devices(),
 )
 add_function_test(
