@@ -78,12 +78,13 @@ orders of magnitude; they change with solver settings and between versions.
      - ~50 MiB
      - 256 worlds: ~14 GiB
 
-Most of the per-world memory goes to preallocated contact and constraint
+Much of the per-world memory goes to preallocated contact and constraint
 buffers rather than to the model itself:
 
 - **Cloth** cost grows with mesh resolution. By default, the soft-contact
-  buffer holds a slot for every particle against every shape in its world, so
-  each robot collision shape adds to it. Sizing ``soft_contact_max`` for the
+  buffer holds a slot for every particle against every shape it can collide
+  with, including shapes shared by all worlds such as the ground, so each robot
+  collision shape adds to it. Sizing ``soft_contact_max`` for the
   measured peak reduces this; see :ref:`performance-buffer-capacity`.
 - **SDFs** are built once per unique shape and shared by copies made with
   :meth:`ModelBuilder.replicate`, so they mostly raise the fixed cost.
