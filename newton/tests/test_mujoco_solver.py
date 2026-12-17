@@ -17542,7 +17542,7 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
     def test_one_actuator_applies_both_targets(self):
-        """Apply kp and kd of a POSITION_VELOCITY axis through one actuator, holding each missing target."""
+        """Apply kp and kd of a POSITION_VELOCITY axis through one MuJoCo Warp actuator, holding each missing target."""
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 self._check_one_actuator(use_mujoco_cpu)
@@ -17569,7 +17569,8 @@ class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
         model.joint_target_kd.assign(np.array([2.0, 0.0, 3.0, 1.0][:dof_count], dtype=np.float32))
         solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
         solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        self.assertEqual(solver.mj_model.nu, 2)
+        # Native MuJoCo keeps the actuator pair.
+        self.assertEqual(solver.mj_model.nu, 4 if use_mujoco_cpu else 2)
         q, qd = np.float32(0.1), np.float32(-0.2)
 
         def check(control, target_q, target_qd):
@@ -17578,9 +17579,9 @@ class TestMuJoCoPositionVelocityActuator(unittest.TestCase):
             state.joint_qd.fill_(qd)
             solver.step(state, next_state, control, None, 0.002)
             if use_mujoco_cpu:
-                force = np.array(solver.mj_data.actuator_force).reshape(-1)
+                force = np.array(solver.mj_data.qfrc_actuator).reshape(-1)
             else:
-                force = solver.mjw_data.actuator_force.numpy().reshape(-1)
+                force = solver.mjw_data.qfrc_actuator.numpy().reshape(-1)
             kp, kd = model.joint_target_ke.numpy(), model.joint_target_kd.numpy()
             np.testing.assert_allclose(force, kp * (target_q - q) + kd * (target_qd - qd), rtol=1e-5)
 

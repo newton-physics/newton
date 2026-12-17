@@ -5108,7 +5108,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         gains, ``-1`` otherwise. Shape ``[nu]``."""
         self._held_target_q: wp.array2d[wp.float32] | None = None
         self._held_target_qd: wp.array2d[wp.float32] | None = None
-        self._scalar_pd_actuators = np.zeros(0, dtype=bool)
         self.mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32] | None = None
         """Per-actuator template-world Newton joint index for BALL-joint actuators, ``-1`` otherwise.
 
@@ -5836,9 +5835,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             d.ctrl[:] = 0.0
             d.act[:] = 0.0
             d.xfrc_applied[:] = 0.0
-            if self._held_target_q is not None:
-                self._held_target_q.zero_()
-                self._held_target_qd.zero_()
             return
 
         d = self.mjw_data
@@ -6925,13 +6921,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mj_data.xfrc_applied = xfrc.numpy()
             if apply_ctrl:
                 mj_data.ctrl[:] = ctrl.numpy().flatten()
-                if self._held_target_q is not None:
-                    # Recombine in double precision, which native MuJoCo would keep in two actuators.
-                    pd = self._scalar_pd_actuators
-                    bias = self.mj_model.actuator_biasprm[pd]
-                    held_q = self._held_target_q.numpy()[0, pd].astype(np.float64)
-                    held_qd = self._held_target_qd.numpy()[0, pd].astype(np.float64)
-                    mj_data.ctrl[pd] = -bias[:, 1] * held_q - bias[:, 2] * held_qd
             if apply_control or apply_particle_f:
                 mj_data.qfrc_applied[:] = qfrc.numpy()
 
@@ -9603,9 +9592,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         template_dof = ai
                         template_target_q = tq_start + i
                         # Scalar slot (PRISMATIC/REVOLUTE/D6 axis) — no quaternion conversion.
-                        # Without authored sub-actuator ranges, one actuator applies kp and kd.
+                        # Without authored sub-actuator ranges, one actuator applies kp and kd. Native MuJoCo
+                        # keeps the pair: it rejects a ctrl above mjMAXVAL, which kp * target_q can reach.
                         combine_pd = (
-                            mode == JointTargetMode.POSITION_VELOCITY
+                            not self.use_mujoco_cpu
+                            and mode == JointTargetMode.POSITION_VELOCITY
                             and (ai, True) not in joint_target_ranges
                             and (ai, False) not in joint_target_ranges
                         )
@@ -9740,9 +9731,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         template_dof = ai
                         template_target_q = tq_start + i
                         # Scalar slot (REVOLUTE/D6 angular axis) — no quaternion conversion.
-                        # Without authored sub-actuator ranges, one actuator applies kp and kd.
+                        # Without authored sub-actuator ranges, one actuator applies kp and kd. Native MuJoCo
+                        # keeps the pair: it rejects a ctrl above mjMAXVAL, which kp * target_q can reach.
                         combine_pd = (
-                            mode == JointTargetMode.POSITION_VELOCITY
+                            not self.use_mujoco_cpu
+                            and mode == JointTargetMode.POSITION_VELOCITY
                             and (ai, True) not in joint_target_ranges
                             and (ai, False) not in joint_target_ranges
                         )
@@ -10781,9 +10774,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
             self.nvmax = self.mjw_data.nvmax
             self._held_target_q = self._held_target_qd = None
-            if self.mjc_actuator_to_target_q_axis_idx is not None:
-                self._scalar_pd_actuators = self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
-            if np.any(self._scalar_pd_actuators):
+            if self.mjc_actuator_to_target_q_axis_idx is not None and np.any(
+                self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
+            ):
                 self._held_target_q = wp.zeros_like(self.mjw_data.ctrl)
                 self._held_target_qd = wp.zeros_like(self.mjw_data.ctrl)
             if self.enable_sleeping:

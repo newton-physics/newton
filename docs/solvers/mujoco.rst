@@ -700,8 +700,9 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
    * - :attr:`~newton.JointTargetMode.POSITION_VELOCITY`
      - One actuator: ``gainprm = [1]``, ``biasprm = [0, -kp, -kd]``, whose
        ``ctrl`` is the force ``kp * (target_q + ref) + kd * target_qd``.
-       Ball joints, and axes that ``mujoco:actuator`` rows with
-       ``ctrl_source=JOINT_TARGET`` target, get two actuators instead — a
+       Ball joints, axes that ``mujoco:actuator`` rows with
+       ``ctrl_source=JOINT_TARGET`` target, and native MuJoCo
+       (``use_mujoco_cpu=True``) get two actuators instead — a
        position actuator (``gainprm = [kp]``, ``biasprm = [0, -kp, 0]``) and
        a velocity actuator (``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``).
    * - :attr:`~newton.JointTargetMode.NONE`,
@@ -728,10 +729,9 @@ like the actuator pair: the solver keeps each target while its
 from the kept targets and the notified gains. Code that reads MuJoCo's
 actuator arrays (``nu``, ``ctrl``, ``actuator_force``) sees one row per such
 axis, and a model written with ``save_to_mjcf`` takes that force as ``ctrl``.
-On MuJoCo Warp, ``ctrl`` is float32, so the velocity force is rounded together
+MuJoCo Warp's ``ctrl`` is float32, so the velocity force is rounded together
 with ``kp * (target_q + ref)`` and is lost when it is smaller than about
-``6e-8 * kp * |target_q + ref|``, which the actuator pair kept. Native MuJoCo
-(``use_mujoco_cpu=True``) combines the targets in double precision.
+``6e-8 * kp * |target_q + ref|``, which the actuator pair kept.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
