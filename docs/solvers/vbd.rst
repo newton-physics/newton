@@ -327,6 +327,11 @@ flags and calling ``notify_model_changed()`` does not transfer history or
 assign a previously unassigned vertex. Include vertices that may move in
 the entry from the start, even if they are initially fixed.
 
+When VBD plasticity is active, coupled steps and particle position resets
+reject ``requires_grad=True`` on the parent state's ``particle_q`` or any active
+plastic history array. Steps check both input and output states. Velocity-only
+resets and ``sync_entry_states()`` can still copy values for these states.
+
 Contact Handling
 ~~~~~~~~~~~~~~~~
 

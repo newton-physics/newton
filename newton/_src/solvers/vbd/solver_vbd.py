@@ -2680,6 +2680,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._effective_edge_rest_angles = wp.empty_like(model.edge_rest_angle)
         self._bending_owned = getattr(model, "_edge_state_owned", None)
 
+    # The coupler must check parent positions and active histories before copying them into local states.
+    _coupling_mesh_state_requires_no_grad = True
+
     @property
     def _coupling_mesh_state_attributes(self) -> tuple[str, ...]:
         """Identify the element history this solver reads and updates."""

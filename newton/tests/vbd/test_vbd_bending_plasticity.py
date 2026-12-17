@@ -427,6 +427,65 @@ def _bending_plasticity_coupled_missing_history(test, device):
     np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
 
 
+def _bending_plasticity_coupled_gradients(test, device):
+    """Check parent gradient flags before distribution, only for active plasticity."""
+    builder = _plastic_hinge_builder(yield_strain=0.02)
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    for membrane, bending in ((False, False), (True, False), (False, True), (True, True)):
+        model.vbd.tri_membrane_yield_strain.fill_(0.02 if membrane else math.inf)
+        entry = SolverCoupled.Entry(
+            name="shell",
+            solver=lambda view, bending=bending: SolverVBD(
+                view, iterations=1, particle_enable_bending_plasticity=bending
+            ),
+            particles=list(range(model.particle_count)),
+        )
+        solver = SolverCoupled(model, entries=[entry])
+        state, other = model.state(), model.state()
+        state.particle_q.assign(_plastic_hinge_points(1.0))
+        state.vbd.edge_plastic_angle.fill_(0.25)
+        state.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.25, 0.0, 1.0))
+        state.particle_qd.requires_grad = True
+        state.particle_q.requires_grad = not (membrane or bending)
+        state.vbd.tri_membrane_plastic_metric.requires_grad = not membrane
+        state.vbd.edge_plastic_angle.requires_grad = not bending
+        solver.step(state, other, None, None, 0.01)
+        np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [0.8 if bending else 0.25], atol=1.0e-6)
+        if not membrane:
+            np.testing.assert_array_equal(other.vbd.tri_membrane_plastic_metric.numpy(), [(1.25, 0.0, 1.0)] * 2)
+        if not (membrane or bending):
+            continue
+
+        # Synchronization and velocity-only resets do not evolve plastic history.
+        grad = model.state(requires_grad=True)
+        grad.particle_q.assign(_plastic_hinge_points(0.5))
+        grad.particle_qd.fill_(wp.vec3(1.0))
+        solver.sync_entry_states(grad)
+        solver.reset(grad, flags=newton.StateFlags.PARTICLE_QD)
+        np.testing.assert_array_equal(grad.particle_qd.numpy(), 0.0)
+        with test.subTest(membrane=membrane, bending=bending, action="reset"):
+            with test.assertRaisesRegex(ValueError, "differentiation"):
+                solver.reset(grad, flags=newton.StateFlags.PARTICLE_Q)
+            np.testing.assert_array_equal(grad.particle_q.numpy(), _plastic_hinge_points(0.5))
+
+        fields = ["particle_q"]
+        if membrane:
+            fields.append("tri_membrane_plastic_metric")
+        if bending:
+            fields.append("edge_plastic_angle")
+        for field in fields:
+            bad = model.state()
+            getattr(bad if field == "particle_q" else bad.vbd, field).requires_grad = True
+            for action, src, dst in (("input", bad, other), ("output", state, bad), ("in_place", bad, bad)):
+                with test.subTest(membrane=membrane, bending=bending, field=field, action=action):
+                    with test.assertRaisesRegex(ValueError, "differentiation"):
+                        solver.step(src, dst, None, None, 0.01)
+        # None of the rejected steps should have overwritten the synchronized input.
+        entry_state = solver.entry_state("shell", "input")
+        np.testing.assert_array_equal(entry_state.particle_q.numpy(), _plastic_hinge_points(0.5))
+
+
 def _bending_plasticity_admm_restart(test, device):
     """Keep membrane and bending history independent of ADMM restarts on an isolated shell."""
     builder = _plastic_hinge_builder(yield_strain=0.02)
@@ -510,6 +569,7 @@ for _plasticity_test in (
     _bending_plasticity_coupled_reset,
     _bending_plasticity_split_ownership,
     _bending_plasticity_coupled_missing_history,
+    _bending_plasticity_coupled_gradients,
     _bending_plasticity_admm_restart,
     _bending_plasticity_reset_worlds,
 ):

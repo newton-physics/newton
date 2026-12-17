@@ -644,6 +644,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             for entry in self._entries.values()
             for name in entry.mesh_state_attributes
         }
+        self._nondifferentiable_mesh_state = {
+            name
+            for entry in self._entries.values()
+            if getattr(entry.solver, "_coupling_mesh_state_requires_no_grad", False)
+            for name in entry.mesh_state_attributes
+        }
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -3047,7 +3053,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             state_in: Parent-model state to distribute into entry-local states.
             dt: Time step metadata forwarded to coupling input-state hooks.
         """
-        self._validate_mesh_state(state_in, "state_in")
+        self._validate_mesh_state(state_in, "state_in", check_grad=False)
         self._distribute_state(state_in, dt=dt)
         self._entry_output_state_valid = False
 
@@ -3078,7 +3084,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if state is None:
             raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
-        self._validate_mesh_state(state, "state")
+        reset_positions = flags is None or bool(flags & StateFlags.PARTICLE_Q)
+        self._validate_mesh_state(state, "state", check_grad=reset_positions)
 
         output_state_was_valid = self._entry_output_state_valid
         reset_world_mask = self._full_reset_world_mask if world_mask is None else world_mask
@@ -3360,7 +3367,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             notify_flags |= _sync_free_root_joint_state(entry, entry.state_0)
             self._notify_input_state_update(entry, notify_flags, iteration_restart=True)
 
-    def _validate_mesh_state(self, state: State, label: str) -> None:
+    def _validate_mesh_state(self, state: State, label: str, *, check_grad: bool = True) -> None:
         """Check active parent histories before modifying any reusable entry buffers."""
         for name, (count, dtype) in self._required_mesh_state.items():
             value = _nested_attribute_value(state, name)
@@ -3374,6 +3381,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     f"{label} requires mesh history '{name}' with shape ({count},) and dtype {dtype.__name__} "
                     f"on {self.model.device}."
                 )
+            if check_grad and value.requires_grad and name in self._nondifferentiable_mesh_state:
+                raise ValueError(f"Mesh history '{name}' in {label} does not support differentiation.")
+
+        # Entry buffers inherit model flags, so they cannot detect a parent state's gradient request.
+        if check_grad and self._nondifferentiable_mesh_state:
+            if state.particle_q is not None and state.particle_q.requires_grad:
+                raise ValueError(f"Active mesh history does not support differentiation of {label}.particle_q.")
 
     def _distribute_mesh_state(self, state_in: State, entry: SolverEntry) -> None:
         """Gather the entry's active mesh history from the parent step input."""
