@@ -304,6 +304,7 @@ _NOTIFY_TORSIONAL_ENABLED = wp.constant(2)
 _NOTIFY_TORSIONAL_INVALID = wp.constant(4)
 _NOTIFY_ROLLING_ENABLED = wp.constant(8)
 _NOTIFY_ROLLING_INVALID = wp.constant(16)
+_WIDE_PAIR_COLORS = 24
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -3285,7 +3286,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 sort of the contacts by world and row family and 24 bytes of storage per contact slot. With
                 the ``"propagation"`` response it also lists each world's
                 contact-active bodies by body index and sums each body's warm-start seed in row order. The
-                seed walks a world's rows serially, so its cost grows with the contact rows in one world;
+                seed visits each world's rows serially except on a single-world coloring grid, where
+                disjoint units within each wide color can run together without changing the sum order.
                 ``solve_mode="colored"`` regroups a world's contact rows by color, an order fixed by the
                 contact set. ``GPU_TO_GPU`` is not supported: passing it raises :class:`ValueError`, and an
                 inherited one emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
@@ -13758,7 +13760,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         island_start=2 if adaptive else island_start,
                         island_limit=64 if adaptive else None,
                     )
-                    head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
+                    head = min(entries - 2, _WIDE_PAIR_COLORS if grouped else max(8, 4 * rows // bodies))
                 # Compaction can place long runs throughout the prefix, including
                 # point contacts on dense mesh pairs.
                 compact = grouped and self._propagation_color_order in ("compact", "split")
@@ -14847,10 +14849,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             ]
             # Split sweeps only update free bodies. No tree consumes their impulses.
             pending = self._propagation_body_impulses if self._split_tail is None else None
+            outputs = [self._propagation_body_qd, pending]
             if not self._ordered_rows:
                 skip_free = pending is not None and self._compact_free and self._propagation_cached_gemv_kernel is None
                 inputs.extend([self._body_to_articulation, self._is_free_rigid if skip_free else None])
-            outputs = [self._propagation_body_qd, pending]
+            elif self._grid_coloring is None:
+                inputs.extend([None, None, 0, True])
+            else:
+                # Slots already follow color order. Each unit needs at least one
+                # responsive body, and units in a color have disjoint endpoints.
+                inputs.extend([self._color_world_offsets, self._color_world_row_order])
+                head = min(self._grid_coloring.colors, _WIDE_PAIR_COLORS)
+                width = min(self.model.body_count, self._grid_coloring.capacity)
+                for color in range(head):
+                    wp.launch(
+                        kernel,
+                        dim=(width, 6),
+                        inputs=[*inputs, color, False],
+                        outputs=outputs,
+                        device=self.model.device,
+                    )
+                inputs.extend([head, True])
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         # Compact temporal sweeps already have the free twists in place. Publish them
         # once per sweep for integration after the contact and joint updates.

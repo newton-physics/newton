@@ -1744,6 +1744,24 @@ class TestSteelLargeWorld(unittest.TestCase):
         deterministic.step(a, m.state(), None, contacts, 1.0 / 240)
         self.assertIsNotNone(deterministic._compact_color_limit)
         self.assertIsNone(deterministic._split_tail)
+
+        # Replay the solved impulses as a warm start. Disjoint pairs can run
+        # together, but each body's contributions must retain their row order.
+        def seed():
+            velocity = deterministic._propagation_body_qd
+            impulses = deterministic._propagation_body_impulses
+            velocity.zero_()
+            impulses.zero_()
+            with patch.object(deterministic, "_propagation_propagate_impulses"):
+                deterministic._apply_propagation_warmstart_velocity()
+            return np.stack((velocity.numpy(), impulses.numpy()))
+
+        with patch.object(wp, "launch", wraps=wp.launch) as launch:
+            parallel = seed()
+            self.assertGreater(launch.call_count, 1)
+        self.assertTrue(np.any(parallel))
+        with patch.object(deterministic, "_grid_coloring", None):
+            np.testing.assert_array_equal(seed(), parallel)
         del deterministic
 
         reference = run(32768)

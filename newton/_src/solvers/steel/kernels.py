@@ -9857,17 +9857,31 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
     propagation_MiJt_b: wp.array3d[float],
     propagation_impulses: wp.array2d[float],
     propagation_max_constraints: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    color: int,
+    tail: bool,
     # in/out
     propagation_body_qd: wp.array2d[float],
     propagation_body_impulses: wp.array2d[float],
 ):
-    """Turn the seeded propagation impulses into body twists and pending body impulses, summed in row order.
-
-    One thread per world and twist component walks the rows; a row's bodies belong to the row's world.
-    """
+    """Sum each body's warm start in row order, parallel across disjoint units of a color."""
     world, k = wp.tid()
-    count = wp.min(propagation_constraint_count[world], propagation_max_constraints)
-    for row in range(count):
+    start = int(0)
+    end = propagation_max_constraints
+    if offsets:
+        # A single grid-colored world stores each unit's rows consecutively.
+        # The final launch walks all remaining colors and any serial overflow.
+        pair = offsets[color] + world
+        world = 0
+        total = offsets[offsets.shape[0] - 1]
+        if pair >= total or (not tail and pair >= offsets[color + 1]):
+            return
+        start = starts[pair]
+        if not tail and pair + 1 < total:
+            end = wp.min(end, starts[pair + 1])
+    end = wp.min(end, propagation_constraint_count[world])
+    for row in range(start, end):
         impulse = propagation_impulses[world, row]
         if impulse == 0.0:
             continue
