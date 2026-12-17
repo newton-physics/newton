@@ -16908,6 +16908,10 @@ def _get_pgs_solve_mf_gs_kernel(
         if fuse_vel_limits
         else ""
     )
+    if not stateless_velocity_limits and fused_velocity_clamp_pass:
+        # Releasable rows keep their changes in the velocity history; only the fused clamp's are excluded.
+        fused_velocity_clamp_pass = clamp_snapshot + fused_velocity_clamp_pass + clamp_adjustment
+        clamp_snapshot = clamp_adjustment = ""
     drive_shared_declarations = (
         f"""
     __shared__ float s_drive_target_dense[{M_D}];

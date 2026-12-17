@@ -20,6 +20,7 @@ from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     allocate_world_contact_slots,
     apply_world_contact_restitution,
@@ -4423,7 +4424,8 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
 
     With ``velocity_limit_mode="stateless"`` a row stores only its last clamp, so no dense or free-body velocity-limit
     row is extrapolated while the clamps change and beta is nonzero. Releasable rows (the default) accumulate their
-    impulses, so momentum moves them with the other rows.
+    impulses, so momentum moves them with the other rows, and the fused clamp of driven DOFs is the only stateless
+    change left out of the velocity history.
     """
     builder = newton.ModelBuilder()
     SolverSteel.register_custom_attributes(builder)
@@ -4461,6 +4463,8 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
     for mode in ("stateless", "releasable"):
         with test.subTest(velocity_limit_mode=mode):
             _check_nesterov_velocity_limit_rows(test, model, contacts, state, start, output, mode)
+    with test.subTest(velocity_limit_mode="releasable", fused_clamp=True):
+        _check_nesterov_fused_clamp_history(test, device)
 
 
 def _check_nesterov_velocity_limit_rows(test, model, contacts, state, start, output, mode):
@@ -4507,6 +4511,68 @@ def _check_nesterov_velocity_limit_rows(test, model, contacts, state, start, out
             extrapolated[1] |= bool(np.any(mf_e[mf_limits] != 0.0))
     if mode == "releasable":
         test.assertEqual(extrapolated, [True, True])
+
+
+def _check_nesterov_fused_clamp_history(test, device):
+    # A driven root held by the fused clamp, and two undriven hinges spun past their releasable limit rows.
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent, joints = -1, []
+    for i in range(3):
+        link = builder.add_link(xform=wp.transform((0.2 * i + 0.1, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.1, hy=0.04, hz=0.03)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                link,
+                axis=(0.0, 1.0, 0.0),
+                parent_xform=wp.transform((0.0, 0.0, 1.0) if parent < 0 else (0.1, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((-0.1, 0.0, 0.0), wp.quat_identity()),
+                velocity_limit=0.2,
+                target_q=3.0 if i == 0 else 0.0,
+                target_ke=500.0 if i == 0 else 0.0,
+                target_kd=5.0 if i == 0 else 0.0,
+            )
+        )
+        parent = link
+    builder.add_articulation(joints)
+    builder.joint_qd[:3] = [0.0, 1.5, -1.0]
+    model = builder.finalize(device=device)
+    state, control = model.state(), model.control()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    for iterations in (4, 8, 16):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            nesterov_momentum=True,
+            drive_mode="rows",
+            enable_joint_velocity_limits=True,
+            velocity_limit_mode="releasable",
+        )
+        test.assertTrue(solver.velocity_limits_fused)
+        solver.step(state, model.state(), control, None, 0.01)
+        count = int(solver._constraint_count.numpy()[0])
+        row_type = solver._row_type.numpy()[0, :count]
+        drives = row_type == PGS_CONSTRAINT_TYPE_JOINT_TARGET
+        limits = row_type == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        dofs = solver._world_dof_indices.numpy()[0]
+        valid = dofs >= 0
+        dofs = dofs[valid]
+        response = solver._Y_world.numpy()[0, :count][:, valid].astype(np.float64)
+        impulses = solver._impulses.numpy()[0, :count].astype(np.float64)
+        test.assertEqual(int(np.count_nonzero(drives)), 1)
+        test.assertTrue(np.any(impulses[limits] > 0.0), iterations)
+        # The clamp stores no impulse and acts along the drive row's response; the rest is the stored impulses.
+        unstored = solver._v_out.numpy()[dofs] - solver._v_hat.numpy()[dofs] - impulses @ response
+        clamp_impulse, *_ = np.linalg.lstsq(response[drives].T, unstored, rcond=None)
+        test.assertGreater(np.max(np.abs(unstored)), 0.01, f"the clamp did not act at {iterations} sweeps")
+        scale = np.max(np.abs(solver._v_hat.numpy()[dofs]) + np.abs(impulses) @ np.abs(response))
+        np.testing.assert_allclose(
+            unstored,
+            clamp_impulse @ response[drives],
+            atol=32 * np.finfo(np.float32).eps * scale,
+            rtol=0,
+            err_msg=f"{iterations} sweeps",
+        )
 
 
 def test_nesterov_momentum_velocity_matches_impulses_on_a_closure(test, device):
