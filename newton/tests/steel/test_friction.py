@@ -1699,6 +1699,20 @@ class TestFrictionPatchHistory(unittest.TestCase):
         self.assertGreaterEqual(int(patches.current.source.numpy()[0]), 0)
         self.assertAlmostEqual(float(np.linalg.norm(patches.view.phi.numpy()[0])), 0.001, delta=1.0e-7)
 
+    def test_surviving_anchor_keeps_its_end_after_slip(self):
+        """A released endpoint must not take the other endpoint's spring on rebuild."""
+        for survivor in (0, 1):
+            with self.subTest(survivor=survivor):
+                model, state, contacts, patches = _patch_fixture([[-0.05, 0, 0], [0.05, 0, 0]])
+                patches.store(state)
+                valid = patches.previous.valid.numpy()
+                valid[1 - survivor] = 0
+                patches.previous.valid.assign(valid)
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+                source = patches.current.source.numpy()
+                self.assertEqual(source[survivor], survivor)
+                self.assertEqual(source[1 - survivor], -1)
+
     def test_rocking_face_retires_the_lifted_anchor(self):
         """Keep the supported edge's history and replace the opposite anchor after rocking."""
         points = [[-0.1, -0.1, 0], [0.1, -0.1, 0], [-0.1, 0.1, 0], [0.1, 0.1, 0]]
