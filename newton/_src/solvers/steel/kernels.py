@@ -1141,9 +1141,9 @@ def eval_rigid_fk_id(
 ):
     """Evaluate articulation poses and the inverse-dynamics bias wrenches in one serial pass.
 
-    The solver runs :func:`eval_rigid_fk_kinematics` and :func:`finalize_body_dynamics` instead, and the
-    parallel tree has kernels of its own over :func:`compute_link_velocity`; this fused kernel remains the
-    bitwise reference the split is tested against.
+    The solver runs :func:`eval_rigid_fk_kinematics` or the parallel tree traversal, then
+    :func:`finalize_body_dynamics`, instead; this fused kernel remains the bitwise reference the split
+    is tested against.
     """
     index = wp.tid()
     if articulation_active[index] == 0:
@@ -1567,8 +1567,9 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
     grouped into levels; the branches of one level run in parallel and levels are
     separated by a warp barrier. The per-joint mathematics is the serial kernels'.
 
-    ``mode`` ``"id"`` evaluates poses and the inverse-dynamics bias with the
-    :func:`eval_rigid_fk_id` signature after the six schedule arguments;
+    ``mode`` ``"id"`` evaluates poses, motion subspaces and link motion like
+    :func:`eval_rigid_fk_kinematics`; :func:`finalize_body_dynamics` then forms each
+    body's inertia and bias wrench in parallel, off the serial tree walk;
     ``"public"`` publishes ``body_q`` / ``body_qd`` like :func:`newton.eval_fk`.
     Launch complete 32-thread warps.
     """
@@ -1675,22 +1676,12 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
         joint_axis: wp.array[wp.vec3],
         joint_dof_dim: wp.array2d[int],
         body_com: wp.array[wp.vec3],
-        body_mass: wp.array[float],
-        body_inertia: wp.array[wp.mat33],
-        is_free_rigid: wp.array[int],
-        materialize_all_body_inertia: int,
-        materialize_body_inertia_terms: int,
-        body_world: wp.array[int],
-        gravity: wp.array[wp.vec3],
         articulation_active: wp.array[int],
         body_q: wp.array[wp.transform],
         body_q_com: wp.array[wp.transform],
         articulation_origin: wp.array[wp.vec3],
         joint_S_s: wp.array[wp.spatial_vector],
-        body_I_s: wp.array[wp.spatial_matrix],
-        body_inertia_terms: wp.array2d[float],
         body_v_s: wp.array[wp.spatial_vector],
-        body_f_s: wp.array[wp.spatial_vector],
         body_a_s: wp.array[wp.spatial_vector],
     ):
         block, lane = wp.tid()
@@ -1736,11 +1727,8 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
             _tree_warp_sync()
 
         origin = wp.vec3()
-        write_body_inertia = materialize_all_body_inertia
         if active:
             origin = articulation_origin[articulation]
-            if is_free_rigid[articulation] != 0:
-                write_body_inertia = 1
 
         # A joint needs only its parent's pose and motion and the articulation origin, so
         # one pass evaluates both, carrying the parent motion along each unary chain.
@@ -1778,8 +1766,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                                 body_q,
                                 body_q_com,
                             )
-                        gravity_s = gravity[body_world[child]]
-                        parent_v_s, parent_a_s = compute_link_velocity(
+                        parent_v_s, parent_a_s = compute_link_kinematics(
                             joint,
                             parent,
                             child,
@@ -1787,7 +1774,6 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             parent_a_s,
                             origin,
                             seed_joint,
-                            gravity_s,
                             joint_type,
                             joint_q_start,
                             joint_qd_start,
@@ -1795,18 +1781,11 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             joint_qd,
                             joint_axis,
                             joint_dof_dim,
-                            body_mass,
-                            body_inertia,
-                            write_body_inertia,
-                            materialize_body_inertia_terms,
                             body_q,
                             body_q_com,
                             joint_X_p,
                             joint_S_s,
-                            body_I_s,
-                            body_inertia_terms,
                             body_v_s,
-                            body_f_s,
                             body_a_s,
                         )
                     segment += lanes
