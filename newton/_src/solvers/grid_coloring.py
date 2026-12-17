@@ -326,7 +326,7 @@ def _tail_keys(
 
 
 @wp.kernel
-def _tail_ranges(overflow: int, plan: IslandColors):
+def _tail_ranges(overflow: int, plan: IslandColors, limit: int, large: wp.array[int]):
     keys = plan.keys
     i = wp.tid()
     if keys[i] == wp.int64(9223372036854775807):
@@ -334,7 +334,14 @@ def _tail_ranges(overflow: int, plan: IslandColors):
     root = keys[i] >> wp.int64(32)
     serial = (keys[i] & wp.int64(0xFFFFFFFF)) == wp.int64(overflow)
     # One thread per run. Keep overflow serial even if several jobs share a body.
-    if i == 0 or keys[i - 1] >> wp.int64(32) != root:
+    first = i == 0 or keys[i - 1] >> wp.int64(32) != root
+    # Reject large islands before scanning long runs of the same color.
+    # The global schedule retains the original ordering and needs no ranges.
+    if large and i < plan.ends.shape[0] - limit and keys[i + limit] >> wp.int64(32) == root:
+        if first:
+            wp.atomic_max(large, 0, 1)
+        return
+    if first:
         plan.starts[1 + wp.atomic_add(plan.starts, 0, 1)] = i
     elif not serial and keys[i - 1] == keys[i]:
         return
@@ -361,7 +368,18 @@ class GridColoring:
     visit their occupied colors. Each component keeps its original row order.
     """
 
-    def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False, island_start=None):
+    def __init__(
+        self,
+        capacity,
+        nodes,
+        colors,
+        device,
+        *,
+        longest_first=False,
+        group_pairs=False,
+        island_start=None,
+        island_limit=None,
+    ):
         if colors < 1:
             raise ValueError("colors must be positive")
         self.group_pairs = group_pairs
@@ -380,7 +398,13 @@ class GridColoring:
         self.longest = longest_first
         self.device = device
         self.counts = wp.zeros(colors + 2, dtype=int, device=device)
-        self.wide_tail = wp.empty_like(self.counts) if colors > 64 and island_start is None else None
+        self.island_limit = island_limit
+        if island_limit is not None and (island_start is None or island_limit < 1 or colors <= 64):
+            raise ValueError("A positive island limit requires an island start and more than 64 colors")
+        self.large_island = wp.zeros(1, dtype=int, device=device) if island_limit is not None else None
+        self.wide_tail = (
+            wp.empty_like(self.counts) if colors > 64 and (island_start is None or island_limit is not None) else None
+        )
         # A graph allocation would be inaccessible to an eager build before
         # the first replay if the first compact build occurred during capture.
         self.masks = wp.empty(nodes, dtype=int, device=device)
@@ -407,7 +431,7 @@ class GridColoring:
             self.island_start = island_start
             self.parent = wp.empty(nodes, dtype=int, device=device)
             self.islands = IslandColors()
-            self.islands.starts = wp.empty(nodes + 1, dtype=int, device=device)
+            self.islands.starts = wp.zeros(nodes + 1, dtype=int, device=device)
             self.islands.keys = self.keys
             self.islands.jobs = self.values
             self.islands.ends = self.scratch_values
@@ -428,10 +452,11 @@ class GridColoring:
         """Choose the first single-block color on device during graph replay.
 
         The callback receives the cutoff for one or more sweeps of the same
-        coloring. Colors below first always use grid passes. A single block
-        handles colors from the cutoff onward and serial overflow.
+        coloring. Adaptive scheduling can select an earlier cutoff at
+        island_start when each island fits the local work budget. Otherwise
+        one block handles colors from the cutoff onward and serial overflow.
         """
-        if self.islands is None and first < 64 < self.colors and can_capture_condition(self.counts.device):
+        if self.wide_tail is not None and first < 64 and can_capture_condition(self.counts.device):
             counts = self.histogram if compact else self.counts
 
             def extend():
@@ -441,7 +466,13 @@ class GridColoring:
                     on_false=lambda: launch(64),
                 )
 
-            wp.capture_if(self.wide_tail[first : first + 1], on_true=extend, on_false=lambda: launch(first))
+            def global_tail():
+                wp.capture_if(self.wide_tail[first : first + 1], on_true=extend, on_false=lambda: launch(first))
+
+            if self.large_island is None or first <= self.island_start:
+                global_tail()
+            else:
+                wp.capture_if(self.large_island, on_true=global_tail, on_false=lambda: launch(self.island_start))
         else:
             launch(first)
 
@@ -624,7 +655,12 @@ class GridColoring:
             device=self.device,
         )
         if self.islands is not None:
+            if self.large_island is not None and not can_capture_condition(self.counts.device):
+                # Eager sweeps always use the global schedule.
+                return
             # Reuse the sort and queue buffers once all global slots are final.
+            if self.large_island is not None:
+                self.large_island.zero_()
             self.islands.starts.zero_()
             wp.launch(reset_islands, dim=len(self.parent), inputs=[self.parent], device=self.device)
             wp.launch(
@@ -656,6 +692,6 @@ class GridColoring:
             wp.launch(
                 _tail_ranges,
                 dim=self.capacity,
-                inputs=[self.colors, self.islands],
+                inputs=[self.colors, self.islands, self.island_limit or 0, self.large_island],
                 device=self.device,
             )

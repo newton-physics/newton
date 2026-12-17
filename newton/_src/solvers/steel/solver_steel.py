@@ -13556,6 +13556,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._grid_coloring = None
         self._compact_color_limit = None
         self._wide_color_passes = ()
+        self._island_pass = None
         self._split_tail = None
         self._split_spring = None
         self._pgs_solve_propagation_colored_warp_kernel = None
@@ -13727,6 +13728,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                         and (self._parallel_contact_rows or self._local_joints is not None)
                     ):
                         island_start = 2
+                    # Compact tree sweeps can finish small independent groups in
+                    # one warp each. Keep global passes for larger components.
+                    adaptive = (
+                        island_start is None
+                        and grouped
+                        and self._friction_anchors_enabled
+                        and self._propagation_color_order == "compact"
+                        and not self._free_only_response
+                        and not self._ordered_rows
+                        and self._temporal_steps == 1
+                        and self._iterations > 1
+                    )
                     self._grid_coloring = GridColoring(
                         min(self._max_contacts_alloc, rows),
                         model.body_count,
@@ -13734,7 +13747,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.device,
                         longest_first=self._propagation_color_order == "longest_first",
                         group_pairs=grouped,
-                        island_start=island_start,
+                        island_start=2 if adaptive else island_start,
+                        island_limit=64 if adaptive else None,
                     )
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
                 # Compaction can place long runs throughout the prefix, including
@@ -13813,6 +13827,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     return kernel, tiles, threads, islands if split is None else split
 
                 self._wide_color_passes = tuple(make_pass(width) for width in passes)
+                if self._grid_coloring is not None and self._grid_coloring.large_island is not None:
+                    kernel = make_block(32, island_tail=True, grouped=True, friction_patches=True, compact_pairs=True)
+                    self._island_pass = kernel, model.body_count, 32, self._grid_coloring.islands
             else:
                 self._pgs_solve_propagation_colored_block_kernel = make_block(_COLORED_BLOCK_DIM)
         self._allocate_colored_buffers(model, rows)
@@ -15192,6 +15209,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             launch_color_passes(
                 self._wide_color_passes,
                 launch,
+                island_pass=self._island_pass,
                 grid=self._grid_coloring if self._split_tail is None else None,
                 compact_limit=self._compact_color_limit,
                 tail_start=tail_start,

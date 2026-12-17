@@ -128,7 +128,7 @@ def can_capture_condition(device: wp.Device) -> bool:
 
 
 def launch_color_passes(
-    passes, launch, *, grid=None, compact_limit: int | None = None, tail_start: int | None = None
+    passes, launch, *, grid=None, compact_limit: int | None = None, tail_start: int | None = None, island_pass=None
 ) -> None:
     """Dispatch solver-supplied work in color order.
 
@@ -137,16 +137,23 @@ def launch_color_passes(
     the last parallel entry for extra colors before switching to the tail.
     For compacted colors, compact_limit bounds the initial parallel prefix.
     Pass tail_start when the grid has already selected the cutoff for a batch of sweeps.
+    With island_pass, a cutoff at grid.island_start selects that pass for the entire tail.
     """
     head = len(passes) - 1
     if compact_limit is not None:
         head = min(head, compact_limit)
-    for color in range(head):
+    # Only the prefix common to both schedules can run before the GPU
+    # selects the tail. This applies to single sweeps and batched solves.
+    prefix = grid.island_start if island_pass is not None else head
+    for color in range(prefix):
         launch(passes[color], color)
 
     def finish(stop):
-        for color in range(head, stop):
-            launch(passes[-2], color)
+        if island_pass is not None and stop == prefix:
+            launch(island_pass, stop)
+            return
+        for color in range(prefix, stop):
+            launch(passes[color] if color < head else passes[-2], color)
         launch(passes[-1], stop)
 
     if tail_start is not None:

@@ -376,6 +376,36 @@ class TestSolverScheduling(unittest.TestCase):
                 self.assertEqual(visits, sorted(visits))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_adaptive_island_tail(self):
+        """Replay the same graph as a star grows past the island budget and shrinks again."""
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("Requires CUDA conditional graphs")
+        device = wp.get_device("cuda:0")
+        g = GridColoring(8, 9, 80, device, group_pairs=True, island_start=2, island_limit=4)
+        count = wp.zeros(1, dtype=int, device=device)
+        ids = wp.array(np.arange(8), dtype=int, device=device)
+        inputs = [wp.empty_like(ids) for _ in range(4)]
+        outputs = [wp.zeros(n, dtype=int, device=device) for n in (8, 8, 8, 82, 8)]
+        calls = wp.zeros(g.colors + 1, dtype=int, device=device)
+
+        def launch(entry, color):
+            calls[color : color + 1].fill_(entry)
+
+        with wp.ScopedCapture(device=device) as capture:
+            wp.copy(inputs[0], ids)
+            inputs[1].fill_(8)
+            wp.copy(inputs[2], ids)
+            inputs[3].fill_(1)
+            g.build(count, *inputs, *outputs, compact=True)
+            calls.zero_()
+            launch_color_passes((1,) * 6 + (2,), launch, grid=g, compact_limit=6, island_pass=3)
+        for size in (6, 7, 0, 8, 5):
+            count.fill_(size)
+            wp.capture_launch(capture.graph)
+            expected = [1, 1, 3, 0, 0, 0, 0] if size <= 6 else [1] * 6 + [2]
+            np.testing.assert_array_equal(calls.numpy(), expected + [0] * (len(calls) - len(expected)))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_compact_grid_schedule(self):
         """A priority-ordered path needs two colors even when bids serialize."""
         device = wp.get_device("cuda:0")
