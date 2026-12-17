@@ -1093,7 +1093,7 @@ class TestSDFContact(unittest.TestCase):
                     np.testing.assert_array_equal(endpoints.numpy(), [1, 2, 1, 2, 1, 2])
 
     def test_mesh_block_scan_large_total(self) -> None:
-        """A shared mesh can contribute its edges to enough pairs to exceed 32 bits."""
+        """Preserve mesh block offsets when the 32-bit edge total would wrap to zero or a small positive value."""
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
                 builder = newton.ModelBuilder()
@@ -1102,21 +1102,25 @@ class TestSDFContact(unittest.TestCase):
                 pipeline = newton.CollisionPipeline(builder.finalize())
                 total = pipeline.narrow_phase.mesh_mesh_total_weight
                 self.assertIsNotNone(total)
-                offsets = wp.zeros(5, dtype=int)
-                compute_mesh_mesh_block_offsets_scan(
-                    shape_pairs_mesh_mesh=wp.array([(0, 1)] * 4, dtype=wp.vec2i),
-                    shape_pairs_mesh_mesh_count=wp.array([4], dtype=int),
-                    shape_edge_range=wp.array([(0, 1 << 29)] * 2, dtype=wp.vec2i),
-                    shape_heightfield_index=None,
-                    heightfield_data=None,
-                    target_blocks=8,
-                    block_offsets=offsets,
-                    block_counts=wp.empty(4, dtype=int),
-                    total_edge_count=total,
-                    total_num_threads=2,  # Each thread accumulates 2**31 edges.
-                )
-                self.assertEqual(int(total.numpy()[0]), 1 << 32)
-                np.testing.assert_array_equal(offsets.numpy(), [0, 2, 4, 6, 8])
+                # Zero used to assign one block per pair. A wrap to 512 inflated
+                # the block counts until the scan itself overflowed and skipped work.
+                for count, extra, blocks in ((4, 0, 2), (512, 1, 1)):
+                    total.zero_()
+                    offsets = wp.zeros(count + 1, dtype=int)
+                    compute_mesh_mesh_block_offsets_scan(
+                        shape_pairs_mesh_mesh=wp.array([(0, 1)] * count, dtype=wp.vec2i),
+                        shape_pairs_mesh_mesh_count=wp.array([count], dtype=int),
+                        shape_edge_range=wp.array([(0, 1 << 29), (0, (1 << 29) + extra)], dtype=wp.vec2i),
+                        shape_heightfield_index=None,
+                        heightfield_data=None,
+                        target_blocks=8,
+                        block_offsets=offsets,
+                        block_counts=wp.empty(count, dtype=int),
+                        total_edge_count=total,
+                        total_num_threads=2,
+                    )
+                    self.assertEqual(int(total.numpy()[0]), count * ((1 << 30) + extra))
+                    np.testing.assert_array_equal(offsets.numpy(), np.arange(count + 1) * blocks)
 
     def test_block_count_scan_ignores_inactive_tail(self) -> None:
         """Scan active block counts with either launch floor and ignore stale inactive slots."""
