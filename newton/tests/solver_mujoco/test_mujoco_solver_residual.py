@@ -183,6 +183,16 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
                         solver.observables({RESIDUAL})
         self.assertIn(RESIDUAL, _make_solver(model, solver="newton").supported_observables)
 
+    def test_step_rejects_options_changed_after_allocation(self):
+        """Raise at step time if noslip is enabled after the residual was allocated."""
+        model = _build_model()
+        solver = _make_solver(model, use_mujoco_cpu=True)
+        observables = solver.observables({RESIDUAL})
+        solver.mj_model.opt.noslip_iterations = 1
+        state_in, state_out = model.state(), model.state()
+        with self.assertRaisesRegex(ValueError, "noslip_iterations"):
+            solver.step(state_in, state_out, model.control(), None, DT, observables=observables)
+
     def test_no_scratch_on_cpu_backend(self):
         """Do not allocate the MuJoCo Warp scratch array on the C backend."""
         model = _build_model()

@@ -569,7 +569,7 @@ class TestSolverObservables(unittest.TestCase):
         mujoco.use_mujoco_cpu = False
         mujoco.enable_sleeping = False
         mujoco.mjw_model = SimpleNamespace(
-            opt=SimpleNamespace(run_collision_detection=True, run_qacc_smooth=False, integrator=0)
+            opt=SimpleNamespace(run_collision_detection=True, run_qacc_smooth=False, integrator=0, noslip_iterations=0)
         )
         mujoco._mujoco = SimpleNamespace(
             mjtIntegrator=SimpleNamespace(mjINT_EULER=0, mjINT_RK4=1, mjINT_IMPLICITFAST=3)

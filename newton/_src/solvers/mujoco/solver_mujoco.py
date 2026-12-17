@@ -883,6 +883,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             out = out[world_count : world_count + 1]
         wp.copy(out, self.mjw_data.solver_niter, count=self.mjw_data.nworld)
 
+    def _require_solver_residual_support(self) -> None:
+        """Raise if the options changed after allocation so that the residual is no longer supported."""
+        if not self._supports_solver_residual():
+            raise ValueError(
+                "SOLVER_RESIDUAL is unsupported for the current solver options (integrator other than Euler or "
+                "implicitfast, noslip_iterations > 0, sleeping, or a dense MuJoCo Warp mass matrix); the options "
+                "changed after the observables were allocated."
+            )
+
     def _allocate_solver_residual_scratch(self) -> None:
         """Allocate the persistent scratch arrays of the residual evaluation (outside graph capture)."""
         if self._mjw_residual_m_qacc is None:
@@ -890,6 +899,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_solver_residual_cpu(self, observables: SolverBase.Observables) -> None:
         """Write the residual of :meth:`_update_solver_residual` for MuJoCo's C backend (host evaluation)."""
+        self._require_solver_residual_support()
         m, d = self.mj_model, self.mj_data
         value = 0.0
         if m.nv > 0:
@@ -911,6 +921,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Evaluated on the ``qacc`` returned by the constraint solve. MuJoCo Warp's implicit integrators advance
         with a separate array, so integration does not alter it.
         """
+        self._require_solver_residual_support()
         data, model = self.mjw_data, self.mjw_model
         self._allocate_solver_residual_scratch()
         # Report each MuJoCo world in the entry of the Newton world it simulates; a single
