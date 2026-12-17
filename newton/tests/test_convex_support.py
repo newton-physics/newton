@@ -14,6 +14,8 @@ import warp as wp
 import newton
 from newton._src.geometry.support_function import (
     AcceleratedSupportMapDataProvider,
+    CooperativeAcceleratedSupportMapDataProvider,
+    CooperativeSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
     _has_verified_hull,
@@ -77,7 +79,7 @@ def _warp_support_kernel(
     shape.auxiliary = pack_mesh_ptr(mesh_id)
     shape.center = wp.vec3(0.0)
     shape.shape_index = -1
-    provider = SupportMapDataProvider()
+    provider = CooperativeSupportMapDataProvider()
     # A one-thread block exercises the serial fallback.
     provider.scan_lanes = wp.block_dim()
     warp_result[tid] = _warp_support(shape, directions[query], provider)
@@ -108,7 +110,7 @@ def _warp_accelerated_support_kernel(
     shape.auxiliary = pack_mesh_ptr(mesh_id)
     shape.center = wp.vec3(0.0)
     shape.shape_index = 0
-    provider = AcceleratedSupportMapDataProvider()
+    provider = CooperativeAcceleratedSupportMapDataProvider()
     provider.shape_support_data = shape_support_data
     provider.support_lut = support_lut
     provider.support_vertex_offsets = support_vertex_offsets
