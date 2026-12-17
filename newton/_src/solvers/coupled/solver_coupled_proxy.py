@@ -1159,9 +1159,11 @@ class SolverCoupledProxy(SolverCoupled):
                     )
 
         for config in self._proxy_collision_configs.values():
-            config.refresh_pending = False
             if world_mask is None:
                 config.collide_counter = 0
+                config.refresh_pending = False
+            # A masked reset retains cached contacts, including detection already
+            # completed for a failed step. Invalidate selected history at the next refresh.
             if config.pipeline is not None:
                 self._reset_collision_provider_contact_matching(config.pipeline, world_mask)
             if world_mask is None and config.contacts is not None:

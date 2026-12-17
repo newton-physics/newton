@@ -752,6 +752,55 @@ class TestModelView(unittest.TestCase):
 class TestSolverCoupledContactsAndMPM(unittest.TestCase):
     """Test coupled contact preparation and implicit MPM integration."""
 
+    def test_correct_source_preserves_backward_mpm_collider_velocity(self):
+        """Replay moving-collider contact with the same finite-difference velocity."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverImplicitMPM.register_custom_attributes(builder)
+        particle = builder.add_particle((0.12, 0.0, 0.0), (0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+        collider = builder.add_body(is_kinematic=True)
+        builder.add_shape_sphere(collider, radius=0.1)
+        destination = builder.add_body(xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()))
+        builder.add_shape_box(destination, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device="cpu")
+        config = SolverImplicitMPM.Config(
+            collider_velocity_mode="backward",
+            collider_basis="pic",
+            grid_type="dense",
+            grid_padding=2,
+            voxel_size=0.05,
+            solver="jacobi",
+            max_iterations=10,
+            transfer_scheme="pic",
+            warmstart_mode="none",
+        )
+        coupled = SolverCoupledProxy(
+            model,
+            entries=[
+                SolverCoupled.Entry(
+                    "mpm",
+                    lambda view: SolverImplicitMPM(view, config=config),
+                    particles=[particle],
+                    bodies=[collider],
+                    joints=[collider],
+                ),
+                SolverCoupled.Entry("dst", SolverXPBD, bodies=[destination], joints=[destination]),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[SolverCoupledProxy.Proxy("mpm", "dst", particles=[particle], proxy_relaxation=0.0)],
+                correct_source=True,
+            ),
+        )
+        state, output, control = model.state(), model.state(), model.control()
+        dt = 0.01
+        coupled.step(state, output, control, None, dt)
+        state, output = output, state
+        pose = state.body_q.numpy()
+        pose[collider, 0] = 0.03
+        state.body_q.assign(pose)
+        coupled.step(state, output, control, None, dt)
+        # The collider advances 3 cm over 10 ms and pushes the particle along its normal.
+        np.testing.assert_allclose(output.particle_qd.numpy()[particle], (3.0, 0.0, 0.0), atol=1.0e-4)
+
     def test_implicit_mpm_reset_syncs_namespaced_non_in_place_state(self):
         """Verify coupled reset mirrors MPM history into the non-in-place output state."""
         world_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -4577,6 +4626,64 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
             coupled.step(state, output, None, None, dt=0.5)
             self.assertEqual(coupled.get_proxy_collision_state(), {("src", "dst"): counter + 1})
             self.assertEqual(pipeline.collide_calls, counter)
+
+    def test_correct_source_retry_preserves_contacts_after_masked_reset(self):
+        """Keep pending detection and invalidate only the selected world's matching history."""
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        world.add_particle((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+        for x in (0.0, 0.19995):
+            body = world.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+            world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_world(world)
+        builder.add_world(world)
+        model = builder.finalize(device="cpu")
+
+        def collision_pipeline(view):
+            return newton.CollisionPipeline(view, contact_matching="latest")
+
+        coupled = SolverCoupledProxy(
+            model,
+            entries=[
+                SolverCoupled.Entry("src", SolverSemiImplicit, particles=[0, 1]),
+                SolverCoupled.Entry("dst", SolverXPBD, bodies=list(range(4)), joints=list(range(4))),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[
+                    SolverCoupledProxy.Proxy("src", "dst", particles=[0, 1], collision_pipeline=collision_pipeline)
+                ],
+                correct_source=True,
+            ),
+        )
+        state, output, control = model.state(), model.state(), model.control()
+        source = coupled.solver("src")
+        predict = source.step
+
+        def fail_replay(*args, **kwargs):
+            if step.call_count == 2:
+                raise RuntimeError("replay failed")
+            return predict(*args, **kwargs)
+
+        with mock.patch.object(source, "step", side_effect=fail_replay) as step:
+            with self.assertRaisesRegex(RuntimeError, "replay failed"):
+                coupled.step(state, output, control, None, 0.001)
+
+        contacts = coupled.get_proxy_contacts("src", "dst")
+        generation = contacts.contact_generation.numpy()[0]
+        self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
+        coupled.reset(state, world_mask=wp.array([True, False, False], dtype=wp.bool, device=model.device), flags=0)
+        coupled.step(state, output, control, None, 0.001)
+        self.assertEqual(contacts.contact_generation.numpy()[0], generation)
+
+        coupled.step(state, output, control, None, 0.001)
+        self.assertEqual(contacts.contact_generation.numpy()[0], generation + 1)
+        count = contacts.rigid_contact_count.numpy()[0]
+        worlds = model.shape_world.numpy()[contacts.rigid_contact_shape0.numpy()[:count]]
+        matches = contacts.rigid_contact_match_index.numpy()[:count]
+        self.assertTrue(np.any(worlds == 0))
+        self.assertTrue(np.any(worlds == 1))
+        np.testing.assert_array_equal(matches[worlds == 0], -1)
+        self.assertTrue(np.all(matches[worlds == 1] >= 0))
 
     def test_correct_source_rejects_unsupported_mappings(self):
         """Only one direction of lagged particle feedback can be replayed."""

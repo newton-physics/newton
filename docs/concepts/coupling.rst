@@ -258,9 +258,11 @@ is ``False``, which leaves the final feedback for the next step.
 If source correction raises, the coupler restores the incoming particle
 feedback and keeps the proxy collision cadence at the failed step. Retrying
 with identical inputs reuses that step's local detection if it completed,
-so contact matching advances only once. Reset the coupler before changing
-the inputs after a failure. Solvers with private history must support
-retries themselves. The coupler cannot roll back arbitrary solver internals.
+so contact matching advances only once. Use a full reset before retrying with
+changed inputs after a failure. A masked reset retains any completed detection
+and invalidates matching history for the selected worlds on the next refresh.
+Solvers with private history must support retries themselves. The coupler
+cannot roll back arbitrary solver internals.
 
 Proxy-local collision detection is optional. A proxy can provide a
 ``collision_pipeline`` factory that receives the destination ``ModelView``. If
