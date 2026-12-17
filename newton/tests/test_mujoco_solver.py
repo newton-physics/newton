@@ -2906,8 +2906,9 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                         update_data_interval=1000,
                         kinematic_root_mode="weld",
                     )
-                self.assertEqual(len(caught), 1)
-                self.assertIn("update_data_interval is deprecated", str(caught[0].message))
+                deprecations = [w for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                self.assertEqual(len(deprecations), 1)
+                self.assertIn("update_data_interval is deprecated", str(deprecations[0].message))
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 qvel = []
                 for _ in range(100):
@@ -2970,8 +2971,9 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                             disable_contacts=True,
                             kinematic_root_mode="weld",
                         )
-                    self.assertEqual(len(caught), 1)
-                    self.assertIn("update_data_interval is deprecated", str(caught[0].message))
+                    deprecations = [w for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                    self.assertEqual(len(deprecations), 1)
+                    self.assertIn("update_data_interval is deprecated", str(deprecations[0].message))
                     state_0, state_1, control = model.state(), model.state(), model.control()
                     for i in range(30):
                         q = state_0.joint_q.numpy()
