@@ -1892,7 +1892,17 @@ Soft contacts are generated automatically when particles are present. They use a
     particles = contacts.soft_contact_particle.numpy()[:n_soft]
     shapes = contacts.soft_contact_shape.numpy()[:n_soft]
 
-With full-surface deformable-rigid mesh contacts enabled, detection retains
+Full-surface deformable-rigid contacts query rigid meshes with the back-end
+selected by ``rigid_soft_full_surface_mesh_backend``. With ``"sdf"``, a mesh that
+carries a volume SDF reports one contact per deformable vertex, edge, and face
+from that SDF, as analytic shapes do; these contacts carry no rigid feature and
+:class:`~solvers.SolverVBD` applies all of them. They ignore per-vertex mesh
+surface velocities (``Mesh.mesh.velocities``), which ``"bvh"`` and per-particle
+mesh contacts apply to friction and normal contact damping; the motion of the
+shape's body is still applied. A mesh without a volume SDF
+keeps the default ``"bvh"`` contacts, which the rest of this section describes.
+
+With the ``"bvh"`` mesh back-end, detection retains
 the returned feature pairs, including endpoint contacts. :class:`~solvers.SolverVBD`
 selects force contributions inside each consuming kernel using its current particle
 and body positions, including during CUDA graph replay. Selection can change
@@ -1922,7 +1932,8 @@ Full-surface mesh contact costs
 
 Full-surface contact catches rigid features that can pass between deformable
 vertices, which is useful for coarse cloth. On finely tessellated or complex
-rigid meshes, however, retaining nearby feature pairs can produce many more
+rigid meshes, however, retaining nearby feature pairs (the ``"bvh"`` mesh
+back-end) can produce many more
 records than particle-only contacts or SDF minimization. This increases contact
 storage and can substantially increase both collision detection and VBD solve
 time. Larger contact bands also admit more pairs. Profile the intended scene;
@@ -2681,30 +2692,43 @@ See :doc:`custom_attributes` and :doc:`usd_parsing` for details.
 Deterministic Contact Ordering
 ------------------------------
 
-GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass
-``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
-(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
-Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``:
+GPU threads can write the same contacts in a different order on each run.
+This can change the order in which a solver sums their forces. To order both
+rigid and rigid-soft contacts, enable ``RUN_TO_RUN`` on
+:class:`~newton.CollisionPipeline`. Omitting ``deterministic`` inherits
+``wp.config.deterministic``.
 
 .. code-block:: python
 
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-This enables two mechanisms:
+For **rigid-soft contacts**, the pipeline scans the active particle, edge and
+face candidates in a fixed order. This requires storage per candidate even
+when ``soft_contact_max`` is small. Mesh queries can produce multiple contacts
+per candidate, so the pipeline sorts their records by feature type, shape and
+feature IDs before evaluating geometry. Size ``soft_contact_max`` to hold all
+contacts. If mesh contacts overflow the buffer, the retained subset can vary
+between runs.
+
+To use the rigid-soft scan inside ``wp.capture_if()`` or ``wp.capture_while()``,
+allocate the contact buffer with ``pipeline.contacts()`` before capture and
+use Warp 1.20 or later. Warp 1.19 allocates temporary scan storage inside the
+call, which conditional CUDA graph bodies do not support.
+
+The standalone :class:`~newton.geometry.NarrowPhase` handles only rigid
+contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
 
 1. **Fingerprint tiebreaking** — each contact carries a geometry-derived
    fingerprint (triangle/edge index) that is used as a deterministic tiebreaker
    in the ``atomic_max`` contact reduction, so the reduction winner is
    independent of thread scheduling.
-2. **Radix sort** — after the narrow phase, all contact arrays are reordered by
+2. **Radix sort** — after the narrow phase, rigid contact arrays are reordered by
    a 64-bit key encoding ``(shape_a, shape_b, sub_key)`` via a radix sort +
    gather pass.
 
-The overhead is small: fingerprint storage per contact, modified packing in
-the reduction, and one radix sort + gather pass per frame.  The sort is
-fully CUDA-graph-capturable.
+Rigid contact ordering requires fingerprint storage per contact, modified
+packing in the reduction, and a radix sort and gather pass per frame.
+The sort supports CUDA graph capture.
 
 The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575

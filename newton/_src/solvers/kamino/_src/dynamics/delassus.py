@@ -234,7 +234,15 @@ def _build_delassus_elementwise_dense(
         delassus_D[ncts * j + i] = D_ij
 
 
-@wp.kernel
+# In its own module, without Warp's deterministic mode: its per-pair storage exceeds Warp's limit on large models.
+@wp.kernel(
+    module="unique",
+    module_options={
+        "enable_backward": False,
+        "default_grid_stride": False,
+        "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+    },
+)
 def _build_delassus_elementwise_sparse(
     # Inputs:
     model_info_bodies_offset: wp.array[wp.int32],
@@ -306,7 +314,8 @@ def _build_delassus_elementwise_sparse(
     inv_I_k = data_bodies_inv_I_i[bid_k]
     D_ij = inv_m_k * wp.dot(Jv_i, Jv_j) + wp.dot(Jw_i, inv_I_k @ Jw_j)
 
-    # Write upper triangle and mirror to lower
+    # Write upper triangle and mirror to lower. The sums do not depend on thread order: the matrix starts
+    # at zero and an entry gets at most two terms, as a constraint row has at most two blocks, one per body.
     wp.atomic_add(delassus_D, ncts * ct_i + ct_j, D_ij)
     if ct_i != ct_j:
         wp.atomic_add(delassus_D, ncts * ct_j + ct_i, D_ij)
@@ -669,7 +678,14 @@ def _make_merge_preconditioner_kernel(block_type: BlockDType):
     # Generic overloads with deferred statics rehash after their first build; a concrete dtype keeps the hash stable.
     block_warp_type = block_type.warp_type
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def merge_preconditioner_kernel(
         # Inputs:
         num_nzb: wp.array[wp.int32],
@@ -973,7 +989,14 @@ def _make_block_sparse_gemv_regularization_kernel(alpha: wp.float32, coupled_row
     # alpha changes over time, this would need to be revisited (to avoid multiple recompilations).
     # With ``coupled_rows``, the regularization also adds the joint-space couplings of decoupled
     # joint rows from the per-row coupled-row table (see `update_decoupled_coupled_rows`).
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _block_sparse_gemv_regularization_kernel(
         # Matrix data:
         dims: wp.array2d[wp.int32],

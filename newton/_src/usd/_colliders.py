@@ -27,6 +27,7 @@ from ._body_mass import MassInputCollider, _quat_matrix
 from ._collision_filters import _collect_filtered_pairs
 from ._mass_properties import _is_enabled_collider, _read_mass_api
 from ._resolution_policy import (
+    _resolve_mesh_inertia,
     _resolve_physics_material,
     _resolve_shape_contact,
     _resolve_shape_friction_mode,
@@ -69,6 +70,8 @@ class _ColliderProperties:
     shell_thickness: float | None
     maxhullvert: int | None = None
     approximation: str | None = None
+    mesh_inertia: str | None = None
+    mesh_inertia_maxhullvert: int = 0
 
 
 def _parse_colliders(
@@ -254,6 +257,13 @@ def _parse_colliders(
                             verbose=verbose,
                         )
                         mesh_properties["approximation"] = usd.get_attribute(prim, "physics:approximation", None)
+                        mesh_inertia, inertia_hullvert = _resolve_mesh_inertia(prim, R, verbose=verbose)
+                        if mesh_inertia is not None:
+                            shape_is_solid = mesh_inertia != "shell"
+                            inertia_margin = margin_val
+                            shell_thickness_val = None
+                        mesh_properties["mesh_inertia"] = mesh_inertia
+                        mesh_properties["mesh_inertia_maxhullvert"] = inertia_hullvert
                     contact = _resolve_shape_contact(
                         prim,
                         R,
@@ -548,18 +558,25 @@ def _parse_colliders(
                         missing_material_prims.append(prim)
                         missing_material_indices.append(len(collider_masses))
                     # Captured before mesh approximation replaces the shape source.
-                    collider_masses.append(
-                        MassInputCollider.from_shape(
-                            builder,
-                            shape_id,
-                            label=path,
-                            density=material.density if has_shape_material else default_shape_density,
-                            thickness=inertia_margin,
-                            mass_api=mass_api,
-                            prim_xform=local_xform if mass_api is not None else None,
-                            prim_scale=prim_scale,
-                        )
+                    collider_mass = MassInputCollider.from_shape(
+                        builder,
+                        shape_id,
+                        label=path,
+                        density=material.density if has_shape_material else default_shape_density,
+                        thickness=inertia_margin,
+                        mass_api=mass_api,
+                        prim_xform=local_xform if mass_api is not None else None,
+                        prim_scale=prim_scale,
+                        mesh_inertia=collider_properties.mesh_inertia,
+                        mesh_inertia_maxhullvert=collider_properties.mesh_inertia_maxhullvert,
                     )
+                    if (
+                        collider_properties.mesh_inertia == "convex"
+                        and collider_properties.mesh_inertia_maxhullvert > 0
+                    ):
+                        # A limited hull depends on vertex order, which normal and UV splitting change.
+                        collider_mass = replace(collider_mass, src=visuals.get_mesh_cached(prim))
+                    collider_masses.append(collider_mass)
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
 
