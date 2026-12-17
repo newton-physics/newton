@@ -1564,6 +1564,31 @@ class TestSteelLargeWorld(unittest.TestCase):
         split = run(131072, order="split", deterministic=wp.DeterministicMode.NOT_GUARANTEED, **options)
         np.testing.assert_array_equal(split, ordered)
 
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_split_free_motion(self):
+        """Compare the shared inverse and Cholesky predictors for spinning, driven free bodies."""
+        m = self._split_platforms(0.3)
+        m.joint_armature.fill_(0.01)
+        a, ref, out = m.state(), m.state(), m.state()
+        a.joint_qd.assign(np.tile(np.array([0.2, -0.3, 0.1, 4.0, 2.0, -8.0], dtype=np.float32), m.body_count))
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        a.body_f.fill_(wp.spatial_vector(0.1, -0.2, 0.3, 0.4, -0.5, 0.6))
+        for order, state in (("compact", ref), ("split", out)):
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                propagation_color_order=order,
+                deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+                propagation_constraint_max=131072,
+                articulation_constraint_max=32,
+            )
+            with patch.object(solver, "_factor_mass", wraps=solver._factor_mass) as factor:
+                solver.step(a, state, None, None, 1.0 / 120)
+            self.assertEqual(factor.call_count, int(order == "compact"))
+        np.testing.assert_allclose(out.body_q.numpy(), ref.body_q.numpy(), atol=2e-6)
+        np.testing.assert_allclose(out.body_qd.numpy(), ref.body_qd.numpy(), atol=2e-5)
+
     @staticmethod
     def _split_platforms(height):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))

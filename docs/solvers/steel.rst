@@ -78,6 +78,12 @@ Deterministic solves, articulated response, standalone joints, island
 scheduling, compliance and temporal iterations retain compact ordering.
 Both options use the ordinary contact order outside grouped CUDA scheduling.
 
+For large free-body worlds using ``split`` ordering without sleeping and
+with ``update_mass_matrix_interval=1``, Steel can use each body's inverse
+inertia for both unconstrained acceleration and contact response. It
+retains the angular Schur complement for the gyroscopic correction.
+This avoids a separate Cholesky factorization and can change roundoff.
+
 With ``split`` ordering, multiple substeps, ``contact_hertz``, friction
 anchors and warm starts, a conditional CUDA graph can reuse the first
 substep's contact Jacobians and mass response. Each substep measures

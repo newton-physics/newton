@@ -3218,7 +3218,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 round. This can shorten long sweeps in dense stacks but changes
                 convergence. Experimental ``"split"`` runs nine compact colors, then solves
                 remaining pairs concurrently with each body's mass divided among its
-                remaining pairs. For frequency-based contacts with patch anchors and
+                remaining pairs. Large free-body worlds without sleeping can reuse
+                the inverse inertia for unconstrained acceleration when the mass
+                matrix updates every substep. For frequency-based contacts with patch anchors and
                 warm starts, conditional CUDA graphs can reuse the first substep's
                 response while updating contact gaps. This can change convergence
                 relative to eager execution. Split ordering uses atomic velocity
@@ -3918,6 +3920,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._update_effective_armature()
         self._init_tiled_kernels(model)
+        # A split world with only free bodies needs the same inertia for
+        # unconstrained motion and contact response at every substep.
+        self._split_angular_inertia = None
+        if (
+            self._split_tail is not None
+            and not self._dense_row_sizes
+            and not self._has_mf_rows
+            and self._update_mass_matrix_interval == 1
+            and not enable_sleeping
+        ):
+            self._split_angular_inertia = wp.empty(model.body_count, dtype=wp.mat33, device=model.device)
         self._init_streams(model)
         # Free-body groups read their body inertia directly; every other responding
         # articulation reads composite inertias.
@@ -8844,13 +8857,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         shared_mass = (
             self._world_count == 1 and (keep_rows or reuse_rows) and self._update_mass_matrix_interval == self._substeps
         )
-        if not (shared_mass and reuse_rows):
+        direct = self._split_angular_inertia is not None
+        if not direct and not (shared_mass and reuse_rows):
             self._factor_mass(state_aug, dt, shared_mass)
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
         state_aug._joint_qdd.zero_()
-        for size in self._for_sizes():
+        if direct:
+            self._mf_pgs_setup(state_aug, dt)
+        for size in () if direct else self._for_sizes():
             if size == self._sparse_mass_matrix_size:
                 wp.launch(
                     solve_sparse_mass_matrix,
@@ -9708,7 +9724,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._rhs],
             device=model.device,
         )
-        if self._has_free_rigid_bodies:
+        if self._has_free_rigid_bodies and self._split_angular_inertia is None:
             self._mf_pgs_setup(state_aug, dt)
         if self._has_mf_rows:
             wp.launch(
@@ -11172,6 +11188,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._free_root_rotation,
                     model.body_inertia,
                     self._L_by_size[6],
+                    self._split_angular_inertia,
                     stage3_qd,
                     dt,
                     self._dynamics_joint_active,
@@ -12692,6 +12709,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _mf_pgs_setup(self, state_aug: State, dt: float):
         """Build the inverse inertia shared with propagation, then prepare any separate free-body rows."""
         model = self.model
+        direct = self._split_angular_inertia is not None
         wp.launch(
             compute_mf_body_Hinv,
             dim=self._free_rigid_body_count,
@@ -12704,8 +12722,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._articulation_dof_start,
                 self._joint_armature_device,
                 self._free_root_anchor,
+                self._dynamics_art_active,
+                state_aug._joint_tau if direct else None,
             ],
-            outputs=[self._mf_body_Hinv],
+            outputs=[self._mf_body_Hinv, self._split_angular_inertia, state_aug._joint_qdd if direct else None],
             device=model.device,
         )
         if not self._has_mf_rows:
