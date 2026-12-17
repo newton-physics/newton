@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton import ModelFlags
+from newton import ModelFlags, NewtonDeprecationWarning
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
@@ -136,28 +136,36 @@ class TestMuJoCoSleeping(unittest.TestCase):
         return state_0, state_1
 
     def test_sleeping_disabled_by_default(self):
-        model, solver, *_ = self._make_sim()
+        _, solver, *_ = self._make_sim()
         sleep_bit = int(solver._mujoco.mjtEnableBit.mjENBL_SLEEP)
 
         self.assertFalse(solver.enable_sleeping)
         self.assertEqual(int(solver.mj_model.opt.enableflags) & sleep_bit, 0)
-        self.assertEqual(solver.nvmax, model.joint_dof_count)
 
     def test_sleeping_configuration_reaches_mujoco_warp(self):
-        _, solver, *_ = self._make_sim(enable_sleeping=True, nvmax=1, sleep_tolerance=0.025)
+        _, solver, *_ = self._make_sim(enable_sleeping=True, sleep_tolerance=0.025)
         sleep_bit = int(solver._mujoco.mjtEnableBit.mjENBL_SLEEP)
 
         self.assertNotEqual(int(solver.mj_model.opt.enableflags) & sleep_bit, 0)
         self.assertNotEqual(int(solver.mjw_model.opt.enableflags) & sleep_bit, 0)
-        self.assertEqual(solver.nvmax, 1)
         self.assertAlmostEqual(float(solver.mjw_model.opt.sleep_tolerance.numpy()[0]), 0.025)
+
+    def test_nvmax_is_deprecated_and_ignored(self):
+        model = _build_sleep_model()
+        # Caller attribution keeps the warning visible from __main__ under default filters.
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "nvmax is deprecated") as cm:
+            solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=1, iterations=2, disable_contacts=True)
+        self.assertEqual(cm.filename, __file__)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "nvmax is deprecated") as cm:
+            self.assertEqual(solver.nvmax, 1)
+        self.assertEqual(cm.filename, __file__)
 
     def test_per_world_sleep_tolerance(self):
         model = _build_sleep_model(world_count=2, register_custom_attributes=True)
         # Two local worlds followed by the global world, which MuJoCo ignores.
         model.mujoco.sleep_tolerance.assign(np.array([0.01, 0.02, 0.5], dtype=np.float32))
 
-        solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=1, iterations=2, disable_contacts=True)
+        solver = SolverMuJoCo(model, enable_sleeping=True, iterations=2, disable_contacts=True)
 
         np.testing.assert_allclose(solver.mjw_model.opt.sleep_tolerance.numpy(), [0.01, 0.02])
 
@@ -172,16 +180,8 @@ class TestMuJoCoSleeping(unittest.TestCase):
             SolverMuJoCo(model, enable_sleeping=True, solver="cg")
         with self.assertRaisesRegex(ValueError, "does not support integrator='rk4'"):
             SolverMuJoCo(model, enable_sleeping=True, integrator="rk4")
-        with self.assertRaisesRegex(ValueError, "must not exceed"):
-            SolverMuJoCo(model, enable_sleeping=True, nvmax=2)
-        with self.assertRaisesRegex(ValueError, "only supported when sleeping is enabled"):
-            SolverMuJoCo(model, nvmax=0)
         with self.assertRaisesRegex(ValueError, "non-negative"):
             SolverMuJoCo(model, enable_sleeping=True, sleep_tolerance=-1.0)
-
-        multi_tree_model = _build_contact_wake_model()
-        with self.assertRaisesRegex(ValueError, "initial state has 12 awake"):
-            SolverMuJoCo(multi_tree_model, enable_sleeping=True, nvmax=6)
 
         custom_integrator_model = _build_sleep_model(register_custom_attributes=True)
         custom_integrator_model.mujoco.integrator.fill_(SolverMuJoCo._parse_integrator("rk4"))
@@ -201,11 +201,11 @@ class TestMuJoCoSleeping(unittest.TestCase):
         model.mujoco.sleep_tolerance.assign(np.array([0.01, -1.0, 1.0e-3], dtype=np.float32))
 
         with self.assertRaisesRegex(ValueError, "got -1.0 at world 1"):
-            SolverMuJoCo(model, enable_sleeping=True, nvmax=1)
+            SolverMuJoCo(model, enable_sleeping=True)
 
         # MuJoCo ignores the final global-world entry, so it is not validated.
         model.mujoco.sleep_tolerance.assign(np.array([0.01, 0.02, -1.0], dtype=np.float32))
-        SolverMuJoCo(model, enable_sleeping=True, nvmax=1)
+        SolverMuJoCo(model, enable_sleeping=True)
 
     def test_parallel_world_sleeping_requires_matching_default_velocities(self):
         model = _build_sleep_model(world_count=2)
@@ -214,7 +214,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
         model.joint_qd.assign(joint_qd)
 
         with self.assertRaisesRegex(ValueError, "identical default joint velocities"):
-            SolverMuJoCo(model, enable_sleeping=True, nvmax=1)
+            SolverMuJoCo(model, enable_sleeping=True)
 
     def test_mjcf_sleep_configuration_enables_compact_initial_state(self):
         model = _build_imported_sleep_policy_model()
@@ -228,11 +228,10 @@ class TestMuJoCoSleeping(unittest.TestCase):
             [sleep_policy.AUTO, sleep_policy.NEVER, sleep_policy.ALLOWED, sleep_policy.INIT],
         )
 
-        solver = SolverMuJoCo(model, nvmax=3, iterations=2, disable_contacts=True)
+        solver = SolverMuJoCo(model, iterations=2, disable_contacts=True)
         mujoco_policy = solver._mujoco.mjtSleepPolicy
 
         self.assertTrue(solver.enable_sleeping)
-        self.assertEqual(solver.nvmax, 3)
         np.testing.assert_array_equal(
             solver.mj_model.tree_sleep_policy,
             [
@@ -264,7 +263,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_reset_restores_compact_initial_sleep_state(self):
         model = _build_imported_sleep_policy_model()
-        solver = SolverMuJoCo(model, nvmax=3, iterations=2, disable_contacts=True)
+        solver = SolverMuJoCo(model, iterations=2, disable_contacts=True)
         state = model.state()
         solver.mjw_data.overflow.fill_(64)
 
@@ -279,7 +278,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_reset_rebuilds_initially_sleeping_tree_state(self):
         model = _build_imported_sleep_policy_model()
-        solver = SolverMuJoCo(model, nvmax=3, iterations=2, disable_contacts=True)
+        solver = SolverMuJoCo(model, iterations=2, disable_contacts=True)
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
@@ -308,7 +307,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
         np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0])
 
     def test_resting_tree_sleeps_and_force_wakes_it(self):
-        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
+        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True)
         state_0, state_1 = self._sleep_all(solver, state_0, state_1, control, contacts)
 
         self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 0)
@@ -322,7 +321,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_contact_with_awake_tree_wakes_sleeping_tree(self):
         model = _build_contact_wake_model()
-        solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=12, iterations=2, ls_iterations=2)
+        solver = SolverMuJoCo(model, enable_sleeping=True, iterations=2, ls_iterations=2)
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
@@ -345,9 +344,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
         self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 2)
 
     def test_reset_wakes_only_selected_worlds(self):
-        model, solver, state_0, state_1, control, contacts = self._make_sim(
-            world_count=2, enable_sleeping=True, nvmax=1
-        )
+        model, solver, state_0, state_1, control, contacts = self._make_sim(world_count=2, enable_sleeping=True)
         state_0, _ = self._sleep_all(solver, state_0, state_1, control, contacts)
         np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
 
@@ -388,7 +385,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
             np.testing.assert_array_equal(getattr(solver.mjw_data, name).numpy(), values, err_msg=name)
 
     def test_model_update_wakes_sleeping_trees(self):
-        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
+        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True)
         self._sleep_all(solver, state_0, state_1, control, contacts)
         self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 0)
 
@@ -406,9 +403,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
-            _, solver, state_0, state_1, control, contacts = self._make_sim(
-                world_count=2, enable_sleeping=True, nvmax=1
-            )
+            _, solver, state_0, state_1, control, contacts = self._make_sim(world_count=2, enable_sleeping=True)
             solver.notify_model_changed(ModelFlags.ALL)
             with wp.ScopedCapture(device=device) as capture:
                 solver.notify_model_changed(ModelFlags.ALL)
@@ -422,7 +417,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
                 self.assertTrue(np.all(solver.mjw_data.tree_asleep.numpy() < 0))
 
     def test_wake_preserves_overflow_until_reset(self):
-        _, solver, state_0, *_ = self._make_sim(enable_sleeping=True, nvmax=1)
+        _, solver, state_0, *_ = self._make_sim(enable_sleeping=True)
         solver.mjw_data.overflow.fill_(64)
 
         solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
@@ -433,7 +428,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_wake_keeps_fixed_mocap_descendants_awake(self):
         model = _build_mocap_descendant_model()
-        solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=0, disable_contacts=True)
+        solver = SolverMuJoCo(model, enable_sleeping=True, disable_contacts=True)
 
         solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
 
@@ -448,7 +443,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
         )
 
     def test_joint_position_update_wakes_sleeping_tree(self):
-        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
+        _, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True)
         state_0, state_1 = self._sleep_all(solver, state_0, state_1, control, contacts)
         self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 0)
 
@@ -460,7 +455,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_joint_position_update_wakes_only_affected_tree(self):
         model = _build_selective_wake_model()
-        solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=2, iterations=2, disable_contacts=True)
+        solver = SolverMuJoCo(model, enable_sleeping=True, iterations=2, disable_contacts=True)
         state_0 = model.state()
         state_1 = model.state()
         joint_q = state_0.joint_q.numpy()
@@ -475,7 +470,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
         np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0])
 
     def test_sleeping_step_and_reset_support_cuda_graph_capture(self):
-        model, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
+        model, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True)
         if not model.device.is_cuda:
             self.skipTest("CUDA graph capture requires a CUDA device")
 

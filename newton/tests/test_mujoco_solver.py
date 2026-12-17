@@ -1337,14 +1337,16 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
                 dynamic = int(BodyFlags.DYNAMIC)
                 # Roots start kinematic so they can switch later, then start out dynamic.
                 model.body_flags.fill_(kinematic)
-                solver = SolverMuJoCo(
-                    model,
-                    use_mujoco_cpu=False,
-                    disable_contacts=True,
-                    enable_sleeping=enable_sleeping,
-                    iterations=1,
-                    kinematic_switchable_roots=False,
-                )
+                # The tendon couples two trees, whose inertial coupling MuJoCo doesn't model.
+                with self.assertWarnsRegex(UserWarning, "inertial coupling between branches"):
+                    solver = SolverMuJoCo(
+                        model,
+                        use_mujoco_cpu=False,
+                        disable_contacts=True,
+                        enable_sleeping=enable_sleeping,
+                        iterations=1,
+                        kinematic_switchable_roots=False,
+                    )
                 model.body_flags.fill_(dynamic)
                 solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
 

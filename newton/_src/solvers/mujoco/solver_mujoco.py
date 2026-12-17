@@ -547,6 +547,11 @@ _GEOM_SOLMIX_DEPRECATION_MSG = (
     "MuJoCo 4.1 removed per-geom solmix, so SolverMuJoCo ignores it and weights both geoms of an "
     "equal-priority contact equally. Use mujoco:geom_priority to let one geom's parameters win."
 )
+_NVMAX_DEPRECATION_MSG = (
+    "SolverMuJoCo nvmax is deprecated in Newton 1.10 and ignored; MuJoCo Warp solves only the awake "
+    "islands of sleeping worlds and needs no active-DOF capacity. Remove its use."
+)
+
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
     "multi-world models always map each world to its own MuJoCo world. Remove its use. "
@@ -766,6 +771,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def update_data_interval(self, value: int) -> None:
         warnings.warn(_UPDATE_DATA_INTERVAL_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         self._update_data_interval = value
+
+    @property
+    def nvmax(self) -> int | None:
+        """The ``nvmax`` value passed to the constructor.
+
+        .. deprecated:: 1.10
+            Reading this attribute warns; MuJoCo Warp ignores ``nvmax``.
+        """
+        warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        return self._nvmax
 
     @property
     def supported_observables(self):
@@ -4873,7 +4888,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             use_mujoco_cpu: If True, use MuJoCo's C implementation instead of `mujoco_warp`.
             enable_multiccd: If True, enable multi-CCD contact generation (up to 4 contact points per geom pair instead of 1). If False, disable it. If None, use the model custom attribute or disable it by default.
             enable_sleeping: Whether to enable MuJoCo Warp's sleeping optimization. If None, uses the model custom attribute or defaults to False. Sleeping requires the GPU backend, the Newton solver, MuJoCo contact handling, island detection, and a non-RK4 integrator.
-            nvmax: Maximum number of active degrees of freedom per world when sleeping is enabled. Must accommodate every initially awake degree of freedom. If None, allocates space for every degree of freedom, which is safe but provides no compact-solver memory savings.
+            nvmax: Ignored.
+
+                .. deprecated:: 1.10
+                    Passing any value is deprecated; MuJoCo Warp solves only the awake islands of sleeping worlds.
             sleep_tolerance: Sleep velocity tolerance. If None, uses model custom attribute or MuJoCo default (0.001).
             disable_contacts: If True, disable contact computation in MuJoCo. If False, enable it. If None, use the model custom attribute or enable it by default.
             disable_sensors: If True, disable sensor computation in MuJoCo. If False, enable it. If None, use the model custom attribute or enable it by default. ``body_qdd`` and ``body_parent_f`` are still computed on either backend when requested through solver observables.
@@ -4959,6 +4977,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         if update_data_interval is not None:
             warnings.warn(_UPDATE_DATA_INTERVAL_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        if nvmax is not None:
+            warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         if separate_worlds is not None:
             warnings.warn(_SEPARATE_WORLDS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         super().__init__(model)
@@ -4994,22 +5014,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if njmax_nnz < 0:
                 raise ValueError(f"njmax_nnz must be non-negative, got {njmax_nnz}.")
             njmax_nnz = int(njmax_nnz)
-        if nvmax is not None:
-            if isinstance(nvmax, bool) or not isinstance(nvmax, (int, np.integer)):
-                raise TypeError(f"nvmax must be an integer or None, got {type(nvmax).__name__}.")
-            if nvmax < 0:
-                raise ValueError(f"nvmax must be non-negative, got {nvmax}.")
-            if not enable_sleeping:
-                raise ValueError("nvmax is only supported when sleeping is enabled.")
-            if use_mujoco_cpu:
-                raise ValueError("nvmax is only supported by the MuJoCo Warp GPU backend.")
-            nvmax = int(nvmax)
         if sleep_tolerance is not None and (not math.isfinite(sleep_tolerance) or sleep_tolerance < 0.0):
             raise ValueError(f"sleep_tolerance must be finite and non-negative, got {sleep_tolerance}.")
         self.enable_sleeping = enable_sleeping
         """Whether MuJoCo Warp sleeping is enabled."""
-        self.nvmax = nvmax
-        """Maximum number of active degrees of freedom allocated per world."""
+        self._nvmax = nvmax
         self._sleep_awake_value = -(1 + int(mujoco.mjMINAWAKE))
         self._sleep_qpos: wp.array2d[wp.float32] | None = None
         self._sleep_qpos_treeid: wp.array[wp.int32] | None = None
@@ -5361,7 +5370,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 njmax=njmax,
                 njmax_nnz=njmax_nnz,
                 nconmax=nconmax,
-                nvmax=nvmax,
                 iterations=iterations,
                 ls_iterations=ls_iterations,
                 ccd_iterations=ccd_iterations,
@@ -5577,7 +5585,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         Bits 0-15 carry MuJoCo Warp's own
         ``mujoco_warp.OverflowType`` flags (``NEFC``, ``NJMAX_NNZ``,
-        ``BROADPHASE``, ``NVMAX``, …).  The bits Newton adds are
+        ``BROADPHASE``, …).  The bits Newton adds are
         :attr:`SolverMuJoCo.OverflowBits.CONTACT_PIPELINE`, set when the Newton
         collision pipeline dropped contacts beyond ``rigid_contact_max``, and
         :attr:`SolverMuJoCo.OverflowBits.SOLVER_NCONMAX`, set when runtime
@@ -7781,7 +7789,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         njmax: int | None = None,  # number of constraints per world
         njmax_nnz: int | None = None,
         nconmax: int | None = None,
-        nvmax: int | None = None,
         solver: int | str | None = None,
         integrator: int | str | None = None,
         enableflags: int = 0,
@@ -7824,7 +7831,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             njmax: Maximum number of constraints per world.
             njmax_nnz: Sparse constraint Jacobian nonzero capacity per world.
             nconmax: Maximum number of contacts.
-            nvmax: Maximum number of active degrees of freedom per world.
             solver: Constraint solver type ("cg" or "newton"). If None, uses model custom attribute or Newton's default ("newton").
             integrator: Integration method ("euler", "rk4", "implicit", "implicitfast", "discrete"). If None, uses model custom attribute or Newton's default ("implicitfast").
             enableflags: MuJoCo enable flags bitmask.
@@ -10649,19 +10655,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     wider_rows = _max_contact_row_dofs(self.mj_model) - _calculate_max_contact_nnz(self.mj_model)
                     njmax_nnz += default_njmax * max(0, wider_rows)
 
-            if nvmax is not None:
-                if nvmax > self.mj_model.nv:
-                    raise ValueError(f"nvmax must not exceed the model's {self.mj_model.nv} degrees of freedom.")
-                sleeping_enabled = bool(enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-                if not sleeping_enabled:
-                    raise ValueError("nvmax is only supported when sleeping is enabled.")
-                initially_awake = self.mj_data.tree_asleep < 0
-                minimum_nvmax = int(np.sum(self.mj_model.tree_dofnum[initially_awake]))
-                if nvmax < minimum_nvmax:
-                    raise ValueError(
-                        f"nvmax={nvmax} is too small: the initial state has {minimum_nvmax} awake degrees of freedom."
-                    )
-
             # MuJoCo's bindings expose unallocated efm_* arrays as uninitialized memory,
             # whose float32 conversion can spuriously warn about overflow.
             with np.errstate(over="ignore"):
@@ -10672,9 +10665,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     nconmax=nconmax,
                     njmax=njmax,
                     njmax_nnz=njmax_nnz,
-                    nvmax=nvmax,
                 )
-            self.nvmax = self.mjw_data.nvmax
             if self.enable_sleeping:
                 self._capture_initial_sleeping_state()
                 self._sleep_qpos = wp.empty_like(self.mjw_data.qpos)
@@ -10887,13 +10878,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 catalog.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh.name)
             source = catalog.compile()
             source_geoms = {int(mesh): geom for geom, mesh in enumerate(source.geom_dataid)}
+            # put_model also derives the mesh fields MjModel lacks (hill-climb sizes).
+            catalog_model = self._mujoco_warp.put_model(source)
             for field in fields(self.mjw_model):
                 if field.name.startswith(("mesh_", "nmesh")) or field.name == "npolygonmax":
-                    value = getattr(source, field.name)
-                    current = getattr(self.mjw_model, field.name)
-                    if isinstance(current, wp.array):
-                        value = wp.array(value, dtype=current.dtype, device=self.model.device)
-                    setattr(self.mjw_model, field.name, value)
+                    setattr(self.mjw_model, field.name, getattr(catalog_model, field.name))
 
         mesh_ids = {name: mujoco.mj_name2id(source, mujoco.mjtObj.mjOBJ_MESH, name) for name in assets}
         # Both compiles retain registration order, including meshes used by cones.
