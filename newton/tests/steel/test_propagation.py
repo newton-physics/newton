@@ -234,6 +234,43 @@ def test_uncached_tree_batches(test, device):
     np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
 
 
+def test_branched_tree_walk_matches_generic(test, device):
+    """A floating base with six two-link legs puts more joints on one level than the walk has lane groups."""
+    builder = newton.ModelBuilder()
+    root = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_rpy(0.1, 0.05, 0.0)))
+    builder.add_shape_box(root, hx=0.25, hy=0.15, hz=0.05)
+    joints = [builder.add_joint_free(root)]
+    for leg in range(6):
+        angle = leg * np.pi / 3.0
+        x, y = 0.2 * np.cos(angle), 0.12 * np.sin(angle)
+        parent, parent_xform = root, wp.transform(wp.vec3(x, y, -0.03), wp.quat_identity())
+        for segment in range(2):
+            link = builder.add_link(xform=wp.transform(wp.vec3(x, y, 0.16 - 0.13 * segment), wp.quat_identity()))
+            builder.add_shape_capsule(link, radius=0.03, half_height=0.05)
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    link,
+                    axis=wp.vec3(-np.sin(angle), np.cos(angle), 0.0),
+                    parent_xform=parent_xform,
+                    child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.065), wp.quat_identity()),
+                )
+            )
+            parent, parent_xform = link, wp.transform(wp.vec3(0.0, 0.0, -0.065), wp.quat_identity())
+    builder.add_articulation(joints)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    results = []
+    for tree_kernel in ("auto", "generic"):
+        with kernel_overrides({"propagation_tree_kernel": tree_kernel}):
+            solver = SolverSteel(model, iterations=8, propagation_cached_response=False, **_response("colored"))
+        test.assertEqual(any(solver._propagation_native_tree.values()), tree_kernel == "auto")
+        state, contacts = _step(model, solver, steps=4)
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 6)
+        results.append(state.joint_qd.numpy())
+    np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
+
+
 def test_propagation_row_overflow_is_flagged_and_reset(test, device):
     """Flag a world whose propagation rows exceed their capacity until that world is reset."""
     builder = newton.ModelBuilder()
@@ -548,6 +585,7 @@ for _name in (
     "test_contact_effective_mass_matches_dense_response",
     "test_native_tree_kernels_match_generic",
     "test_uncached_tree_batches",
+    "test_branched_tree_walk_matches_generic",
     "test_propagation_row_overflow_is_flagged_and_reset",
     "test_captured_steps_match_eager",
     "test_global_kinematic_floor_moves_articulated_bodies",

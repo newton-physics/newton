@@ -13366,6 +13366,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if int(joint_parent[j]) >= 0:
                     parent_slot[j] = child_to_slot.get(int(joint_parent[j]), -1)
         self._propagation_joint_parent_slot = wp.array(parent_slot, dtype=wp.int32, device=model.device)
+        self._propagation_joint_walk = wp.array(
+            _tree_walk_schedule(articulation_start, parent_slot), dtype=wp.vec4i, device=model.device
+        )
 
     def _allocate_propagation_buffers(self, model) -> None:
         """Allocate the per-world propagation rows and the per-body and per-joint tree buffers.
@@ -13585,7 +13588,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 size, device_arch, has_free_root=free_root
             )
             self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
-                size, max_joints, device_arch, has_free_root=free_root, unroll=bool(self._mixed_tree_caps)
+                size, max_joints, device_arch, has_free_root=free_root
             )
             if size in self._propagation_refresh_arts:
                 self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
@@ -14649,6 +14652,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         guard,
                         *tree_inputs,
                         self._propagation_joint_parent_slot,
+                        self._propagation_joint_walk,
                         self._propagation_joint_S_flat,
                         self._propagation_body_com_rel,
                         self._propagation_tree_U,
@@ -23314,19 +23318,47 @@ def _get_propagation_tree_body_response_revolute_kernel(
     )
 
 
-def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, unroll: bool) -> str:
+def _tree_walk_schedule(articulation_start: np.ndarray, parent_slot: np.ndarray) -> np.ndarray:
+    """Order each tree's joints by depth for the warp-local impulse walks.
+
+    Row ``joint_start + k`` holds the ``k``-th joint slot in depth order, the
+    end of depth level ``k`` in that order (the tree's joint count past its
+    deepest level), the joint's last child slot and the next lower sibling slot
+    (-1 for none). Parents precede their children within a tree.
+    """
+    walk = np.full((max(len(parent_slot), 1), 4), -1, dtype=np.int32)
+    for art in range(len(articulation_start) - 1):
+        start, end = int(articulation_start[art]), int(articulation_start[art + 1])
+        if end - start == 1:
+            walk[start, :2] = (0, 1)
+            continue
+        parents = parent_slot[start:end]
+        depth = np.zeros(end - start, dtype=np.int64)
+        for k, parent in enumerate(parents):
+            if parent >= 0:
+                depth[k] = depth[parent] + 1
+                walk[start + k, 3] = walk[start + parent, 2]
+                walk[start + parent, 2] = k
+        walk[start:end, 0] = np.argsort(depth, kind="stable")
+        level_end = np.cumsum(np.bincount(depth, minlength=end - start))
+        walk[start:end, 1] = level_end[: end - start]
+    return walk
+
+
+def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -> str:
     """Emit the warp-local tree walk, preserving each joint layout's reduction order.
 
     With multi_axis, use the same warp launch and argument layout for
     trees with up to six DOFs per joint. Other cases specialize non-root
-    joints to zero or one DOF.
+    joints to zero or one DOF, walk the joints of one depth in parallel
+    and keep the reduction order of a serial walk.
 
     All per-joint metadata (indices, motion subspace, U, D_inv, COM offsets)
     is preloaded into shared memory with lane-parallel strided loads, so the
-    two serial tree passes use on-chip data and warp shuffles. Only the
+    two tree passes use on-chip data and warp shuffles. Only the
     velocity writes and deferred impulse clear touch global memory after
     the preload. This matters because the passes are dependent
-    serial chains whose cost is dominated by memory latency per joint.
+    chains whose cost is dominated by latency per tree level.
 
     ``has_free_root`` compiles a special case for articulations whose FIRST
     joint is a multi-DOF world-rooted joint (e.g. a floating base, up to
@@ -23350,6 +23382,7 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
     const int root_dc = joint_qd_start.data[joint_start + 1] - root_gdof;
 """
         root_gdof_guard = " && j != 0"
+        skip_root = "if (j == 0) continue;"
         root_preload = """
     for (int idx = lane; idx < root_dc * 6; idx += 32) {
         const int a = idx / 6;
@@ -23366,8 +23399,13 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
     }
 """
         root_backward = """
-            if (j == 0) {
-                // Multi-DOF root: u_a = -S_a . pA(root); no parent to propagate to.
+    // Multi-DOF root: gather its children, then u_a = -S_a . pA(root); no parent to propagate to.
+    if (lane < 6) {
+        float sum = s_pA[lane];
+        for (int ch = s_walk[0].z; ch >= 0; ch = s_walk[ch].w) sum += s_prop[ch * 6 + lane];
+        s_pA[lane] = sum;
+    }
+    __syncwarp(mask);
                 if (lane < root_dc) {
                     float u_root = 0.0f;
                     for (int r = 0; r < 6; ++r) {
@@ -23376,11 +23414,8 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
                     s_u_root[lane] = u_root;
                 }
                 __syncwarp(mask);
-                continue;
-            }
 """
         root_forward = """
-            if (j == 0) {
                 // Multi-DOF root: qdd = D^-1 u (no parent term), delta = S qdd.
                 if (lane < root_dc) {
                     float qdd_root = 0.0f;
@@ -23404,12 +23439,11 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
                     propagation_body_impulses.data[s_child[0] * 6 + lane] = 0.0f;
                 }
                 __syncwarp(mask);
-                continue;
-            }
 """
     else:
         root_decl = ""
         root_gdof_guard = ""
+        skip_root = ""
         root_preload = ""
         root_backward = ""
         root_forward = ""
@@ -23524,21 +23558,11 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
     }}
 """
     else:
-        # Constant joint slots shorten the dependent walks in mixed D6
-        # sweeps. Keep long trees dynamic to bound generated code size.
-        if unroll and joints_cap <= 16:
-            backward = f"""#pragma unroll
-    for (int j = {joints_cap} - 1; j >= 0; --j) {{
-        if (j >= n_joints) continue;"""
-            forward = f"""#pragma unroll
-    for (int j = 0; j < {joints_cap}; ++j) {{
-        if (j >= n_joints) break;"""
-        else:
-            backward = """for (int offset = 0; offset < n_joints; ++offset) {
-        const int j = n_joints - 1 - offset;"""
-            forward = "for (int j = 0; j < n_joints; ++j) {"
         return f"""
+    // Joints of equal depth run in parallel, eight lanes each. A parent sums
+    // its children in descending joint order, the order of a serial walk.
     __shared__ float s_pA[{joints_cap} * 6];
+    __shared__ float s_prop[{joints_cap} * 6];
     __shared__ float s_bd[{joints_cap} * 6];
     __shared__ float s_u[{joints_cap}];
     __shared__ float s_U[{joints_cap} * 6];
@@ -23548,7 +23572,9 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
     __shared__ int s_child[{joints_cap}];
     __shared__ int s_pslot[{joints_cap}];
     __shared__ int s_gdof[{joints_cap}];
+    __shared__ int4 s_walk[{joints_cap}];
 {root_decl}
+    int levels = 0;
     for (int j = lane; j < n_joints; j += 32) {{
         const int joint = joint_start + j;
         const int child = joint_child.data[joint];
@@ -23561,7 +23587,14 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
         s_u[j] = 0.0f;
         // Stage the old speed in the joint's unused delta slot until the forward pass.
         if (has_dof{root_gdof_guard}) s_bd[6 * j] = v_out.data[dof_start];
+        const int4 walk = ((const int4*)joint_walk.data)[joint];
+        s_walk[j] = walk;
+        levels += walk.y < n_joints;
     }}
+    for (int shfl = 16; shfl > 0; shfl >>= 1) {{
+        levels += __shfl_xor_sync(mask, levels, shfl);
+    }}
+    ++levels;
     __syncwarp(mask);
 
     int any_impulse = 0;
@@ -23595,75 +23628,95 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, u
 {root_preload}
     __syncwarp(mask);
 
-    // Cyclic components of the cross products. Only lanes 0..5 contribute to the reductions.
+    // Each eight-lane group walks one joint at a time, components on lanes 0..5.
     // XOR exchanges at distances 4, 2 and 1 give all six lanes the same
     // sum as lane zero's reduction without a separate broadcast.
-    const int a = (lane + 1) % 3, b = (lane + 2) % 3;
-    {backward}
-{root_backward}
-        const int parent_slot = s_pslot[j];
-        const int has_dof = (s_gdof[j] >= 0);
-
-        float u = 0.0f;
-        if (has_dof && lane < 6) {{
-            u = -s_S[j * 6 + lane] * s_pA[j * 6 + lane];
-        }}
-        for (int shfl = 4; shfl > 0; shfl >>= 1) {{
-            u += __shfl_xor_sync(mask, u, shfl);
-        }}
-        if (has_dof && lane == 0) {{
-            s_u[j] = u;
-        }}
-
-        if (parent_slot >= 0 && lane < 6) {{
-            const float inv_du = has_dof ? s_dinv[j] * u : 0.0f;
-            float propagated = s_pA[j * 6 + lane] + s_U[j * 6 + lane] * inv_du;
-            if (lane >= 3) {{
-                const float pa = s_pA[j * 6 + a] + s_U[j * 6 + a] * inv_du;
-                const float pb = s_pA[j * 6 + b] + s_U[j * 6 + b] * inv_du;
-                propagated += s_e[j * 3 + a] * pb - s_e[j * 3 + b] * pa;
+    const int c = lane & 7;
+    const int group = lane >> 3;
+    const unsigned group_mask = 0xffu << (lane & 24);
+    const int a = (c + 1) % 3, b = (c + 2) % 3;
+    for (int level = levels - 1; level >= 0; --level) {{
+        const int level_end = s_walk[level].y;
+        for (int k = (level ? s_walk[level - 1].y : 0) + group; k < level_end; k += 4) {{
+            const int j = s_walk[k].x;
+            {skip_root}
+            if (c < 6) {{
+                float sum = s_pA[j * 6 + c];
+                for (int ch = s_walk[j].z; ch >= 0; ch = s_walk[ch].w) sum += s_prop[ch * 6 + c];
+                s_pA[j * 6 + c] = sum;
             }}
-            s_pA[parent_slot * 6 + lane] += propagated;
+            __syncwarp(group_mask);
+            const int parent_slot = s_pslot[j];
+            const int has_dof = (s_gdof[j] >= 0);
+
+            float u = 0.0f;
+            if (has_dof && c < 6) {{
+                u = -s_S[j * 6 + c] * s_pA[j * 6 + c];
+            }}
+            for (int shfl = 4; shfl > 0; shfl >>= 1) {{
+                u += __shfl_xor_sync(group_mask, u, shfl);
+            }}
+            if (has_dof && c == 0) {{
+                s_u[j] = u;
+            }}
+
+            if (parent_slot >= 0 && c < 6) {{
+                const float inv_du = has_dof ? s_dinv[j] * u : 0.0f;
+                float propagated = s_pA[j * 6 + c] + s_U[j * 6 + c] * inv_du;
+                if (c >= 3) {{
+                    const float pa = s_pA[j * 6 + a] + s_U[j * 6 + a] * inv_du;
+                    const float pb = s_pA[j * 6 + b] + s_U[j * 6 + b] * inv_du;
+                    propagated += s_e[j * 3 + a] * pb - s_e[j * 3 + b] * pa;
+                }}
+                s_prop[j * 6 + c] = propagated;
+            }}
+            __syncwarp(group_mask);
         }}
         __syncwarp(mask);
     }}
-
+{root_backward}
     // Carry both the velocity increment and the full twist down the tree.
     // The backward pass is done with s_pA, so reuse it for the full twists.
-    {forward}
 {root_forward}
-        const int parent_slot = s_pslot[j];
-        const int gdof = s_gdof[j];
-        float parent_delta = 0.0f, value = 0.0f;
-        if (parent_slot >= 0 && lane < 6) {{
-            const int p = 6 * parent_slot;
-            parent_delta = s_bd[p + lane];
-            value = s_pA[p + lane];
-            if (lane < 3) {{
-                const float ea = s_e[3 * j + a], eb = s_e[3 * j + b];
-                parent_delta += s_bd[p + 3 + a] * eb - s_bd[p + 3 + b] * ea;
-                value += s_pA[p + 3 + a] * eb - s_pA[p + 3 + b] * ea;
+    for (int level = 0; level < levels; ++level) {{
+        const int level_end = s_walk[level].y;
+        for (int k = (level ? s_walk[level - 1].y : 0) + group; k < level_end; k += 4) {{
+            const int j = s_walk[k].x;
+            {skip_root}
+            const int parent_slot = s_pslot[j];
+            const int gdof = s_gdof[j];
+            float parent_delta = 0.0f, value = 0.0f;
+            if (parent_slot >= 0 && c < 6) {{
+                const int p = 6 * parent_slot;
+                parent_delta = s_bd[p + c];
+                value = s_pA[p + c];
+                if (c < 3) {{
+                    const float ea = s_e[3 * j + a], eb = s_e[3 * j + b];
+                    parent_delta += s_bd[p + 3 + a] * eb - s_bd[p + 3 + b] * ea;
+                    value += s_pA[p + 3 + a] * eb - s_pA[p + 3 + b] * ea;
+                }}
             }}
-        }}
-        float qdd = 0.0f, speed = 0.0f;
-        if (gdof >= 0) {{
-            float term = 0.0f;
-            if (parent_slot >= 0 && lane < 6) term = s_U[j * 6 + lane] * parent_delta;
-            for (int shfl = 4; shfl > 0; shfl >>= 1) {{
-                term += __shfl_xor_sync(mask, term, shfl);
+            float qdd = 0.0f, speed = 0.0f;
+            if (gdof >= 0) {{
+                float term = 0.0f;
+                if (parent_slot >= 0 && c < 6) term = s_U[j * 6 + c] * parent_delta;
+                for (int shfl = 4; shfl > 0; shfl >>= 1) {{
+                    term += __shfl_xor_sync(group_mask, term, shfl);
+                }}
+                qdd = s_dinv[j] * (s_u[j] - term);
+                speed = __shfl_sync(group_mask, c == 0 ? s_bd[j * 6] : 0.0f, lane & 24) + qdd;
+                if (c == 0) v_out.data[gdof] = speed;
             }}
-            qdd = s_dinv[j] * (s_u[j] - term);
-            speed = __shfl_sync(mask, lane == 0 ? s_bd[j * 6] : 0.0f, 0) + qdd;
-            if (lane == 0) v_out.data[gdof] = speed;
-        }}
-        if (lane < 6) {{
-            const int idx = j * 6 + lane;
-            const int body_idx = s_child[j] * 6 + lane;
-            if (gdof >= 0) value += s_S[idx] * speed;
-            s_bd[idx] = parent_delta + (gdof >= 0 ? s_S[idx] * qdd : 0.0f);
-            s_pA[idx] = value;
-            propagation_body_qd.data[body_idx] = value;
-            propagation_body_impulses.data[body_idx] = 0.0f;
+            if (c < 6) {{
+                const int idx = j * 6 + c;
+                const int body_idx = s_child[j] * 6 + c;
+                if (gdof >= 0) value += s_S[idx] * speed;
+                s_bd[idx] = parent_delta + (gdof >= 0 ? s_S[idx] * qdd : 0.0f);
+                s_pA[idx] = value;
+                propagation_body_qd.data[body_idx] = value;
+                propagation_body_impulses.data[body_idx] = 0.0f;
+            }}
+            __syncwarp(group_mask);
         }}
         __syncwarp(mask);
     }}
@@ -23679,7 +23732,6 @@ def _get_propagate_tree_impulses_kernel(
     has_free_root: bool = False,
     multi_axis: bool = False,
     mixed: tuple[int, ...] = (),
-    unroll: bool = False,
 ) -> "wp.Kernel":
     """Build a one-warp impulse propagation kernel for articulated trees.
 
@@ -23707,10 +23759,10 @@ def _get_propagate_tree_impulses_kernel(
         for kind, count in enumerate(mixed):
             if count:
                 snippet += f"if (group_to_art.data[group_idx][1] == {kind}) {{\n"
-                snippet += _tree_impulse_body(count, kind == 1, kind == 2, unroll=True)
+                snippet += _tree_impulse_body(count, kind == 1, kind == 2)
                 snippet += "}\n"
     else:
-        snippet += _tree_impulse_body(joints_cap, has_free_root, multi_axis, unroll)
+        snippet += _tree_impulse_body(joints_cap, has_free_root, multi_axis)
     snippet += "#endif\n"
 
     @wp.func_native(snippet)
@@ -23725,6 +23777,7 @@ def _get_propagate_tree_impulses_kernel(
         joint_child: wp.array[int],
         joint_qd_start: wp.array[int],
         joint_parent_slot: wp.array[int],
+        joint_walk: wp.array[wp.vec4i],
         propagation_joint_S_flat: wp.array2d[float],
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_U: wp.array2d[float],
@@ -23744,6 +23797,7 @@ def _get_propagate_tree_impulses_kernel(
         joint_child: wp.array[int],
         joint_qd_start: wp.array[int],
         joint_parent_slot: wp.array[int],
+        joint_walk: wp.array[wp.vec4i],
         propagation_joint_S_flat: wp.array2d[float],
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_U: wp.array2d[float],
@@ -23764,6 +23818,7 @@ def _get_propagate_tree_impulses_kernel(
             joint_child,
             joint_qd_start,
             joint_parent_slot,
+            joint_walk,
             propagation_joint_S_flat,
             propagation_body_com_rel,
             propagation_tree_U,
