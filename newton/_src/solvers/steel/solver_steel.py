@@ -8815,6 +8815,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 body_parent_f if remaining == 1 else None,
                 batch_input=state_in if reuse and current is not state_in else None,
                 keep_rows=reuse and remaining > 1,
+                last_substep=remaining == 1,
             )
             current = output
 
@@ -8849,6 +8850,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         *,
         batch_input: State | None = None,
         keep_rows: bool = False,
+        last_substep: bool = True,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
         reuse_rows = batch_input is not None
@@ -9144,7 +9146,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Inactive joints skip integration. Only the original input is guaranteed
             # to hold their frozen coordinates when intermediate states are reused.
             source = batch_input if reuse_rows else state_in
-            self._sleeping.finish(source, state_out, state_aug, dt * self._substeps if reuse_rows else dt)
+            self._sleeping.finish(source, state_out, state_aug, dt * self._substeps if reuse_rows else dt, last_substep)
         if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
             body_parent_f.assign(computed_parent_f)
 

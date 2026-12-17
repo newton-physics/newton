@@ -240,11 +240,9 @@ can discard contacts needed to stop fast bodies before impact.
 
 To keep normal response while reducing friction work on separated pairs,
 set ``contact_friction_gap_max``. For example, with point friction and a limit
-of ``0.002`` m, contacts more than 2 mm apart get only a normal row. When
-Steel reuses rows across substeps, a gap that closes during the step can
-delay friction until Steel rebuilds the rows. Check sliding and settling
-at the intended step size. The default ``None`` applies no distance limit
-to friction.
+of ``0.002`` m, contacts more than 2 mm apart get only a normal row. With
+a finite limit, Steel rebuilds rows each substep and checks the gap again.
+The default ``None`` applies no distance limit to friction.
 
 Standalone and temporary joints
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

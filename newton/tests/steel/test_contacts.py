@@ -1488,6 +1488,50 @@ def _check_rows(test, contacts, contact_f):
     np.testing.assert_array_equal(contact_f[count:], 0.0)
 
 
+def test_pyramid_layer_loads(test, device):
+    """Each horizontal cut carries the weight above it, independent of how patches share the load."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(density=125.0, mu=0.6, gap=0.001)
+    builder.add_ground_plane(cfg=cfg)
+    layers = []
+    for level in range(5):
+        centers = (np.arange(5 - level) - (4 - level) / 2) * 0.22
+        for x in centers:
+            for y in centers:
+                body = builder.add_body(xform=wp.transform((x, y, 0.1 + 0.2 * level), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+                layers.append(level)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="tree", contact_matching="sticky", rigid_contact_max=2048)
+    contacts = pipeline.contacts()
+    solver = SolverSteel(
+        model,
+        iterations=10,
+        substeps=4,
+        velocity_iterations=1,
+        contact_hertz=240.0,
+        contact_warmstart=True,
+        articulated_contact_response="propagation",
+        solve_mode="colored",
+        propagation_color_order="split",
+        propagation_constraint_max=8192,
+    )
+    obs = solver.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+    a, z = model.state(), model.state()
+    with wp.ScopedCapture(device=device) as capture:
+        for src, dst in ((a, z), (z, a)):
+            pipeline.collide(src, contacts, dt=DT)
+            solver.step(src, dst, None, contacts, DT, observables=obs)
+    for _ in range(60):
+        wp.capture_launch(capture.graph)
+    solver.check_constraint_capacity()
+    _check_rows(test, contacts, obs.contact_f.numpy())
+    net = _net_body_forces(model, contacts, obs.contact_f.numpy())
+    loads = np.cumsum(np.bincount(layers, weights=net[:, 2])[::-1])
+    weights = -model.gravity.numpy()[0, 2] * np.cumsum(np.bincount(layers, weights=model.body_mass.numpy())[::-1])
+    np.testing.assert_allclose(loads, weights, rtol=0.01)
+
+
 def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radius=None, **options):
     """Report linear-only per-contact forces that sum to each box's weight at rest."""
     model, pipeline = _stacked_boxes(device)
@@ -1608,7 +1652,7 @@ SLEEP_SETTLE_STEPS = 12
 class _SleepingContactForces:
     """Stacked boxes in ``worlds`` worlds under a sleeping solver that skips rows, with contact matching."""
 
-    def __init__(self, device, worlds=1, contact_matching="latest", skip_constraints=True):
+    def __init__(self, device, worlds=1, contact_matching="latest", skip_constraints=True, **options):
         self.model, self.pipeline = _stacked_boxes(device, worlds, contact_matching)
         self.solver = SolverSteel(
             self.model,
@@ -1616,6 +1660,7 @@ class _SleepingContactForces:
             enable_sleeping=True,
             sleep_quiet_time=0.05,
             sleep_skip_constraints=skip_constraints,
+            **options,
             friction_anchor_beta=0.0,
         )
         self.contacts = self.pipeline.contacts()
@@ -1694,6 +1739,17 @@ def test_sleeping_contact_f_keeps_the_last_force(test, device):
         if asleep_steps == 10:
             break
     test.assertEqual(asleep_steps, 10)
+
+
+def test_sleeping_contact_f_rebuilt_substeps(test, device):
+    """Rebuilding rows each substep must not advance the outer contact history multiple times."""
+    scene = _SleepingContactForces(device, substeps=4, contact_friction_gap_max=0.002)
+    scene.settle()
+    test.assertFalse(scene.awake().any())
+    scene.assert_resting(scene.net())
+    scene.step(observables=False)
+    scene.step()
+    np.testing.assert_array_equal(scene.net(), 0.0)
 
 
 def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
@@ -2012,7 +2068,13 @@ add_function_test(
 )
 
 
+add_function_test(
+    TestSteelContactObservable, "test_pyramid_layer_loads", test_pyramid_layer_loads, devices=cuda_devices
+)
+
+
 for _name in (
+    "test_sleeping_contact_f_rebuilt_substeps",
     "test_sleeping_contact_f_keeps_the_last_force",
     "test_sleeping_contact_f_wakes_to_the_solved_force",
     "test_sleeping_contact_f_across_reset",

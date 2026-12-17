@@ -592,7 +592,7 @@ class _SleepState:
             device=device,
         )
 
-    def finish(self, state_in, state_out, state_aug, dt):
+    def finish(self, state_in, state_out, state_aug, dt, last_substep):
         """Freeze quiet supported islands and publish synchronized state history."""
         model = self.model
         device = model.device
@@ -667,7 +667,15 @@ class _SleepState:
         wp.launch(
             _publish_components,
             self.parent.size,
-            [self.parent, self.root_ready, self.art_awake, self.previous_root, self.asleep_steps, self.step_stamp],
+            [
+                self.parent,
+                self.root_ready,
+                self.art_awake,
+                self.previous_root,
+                self.asleep_steps,
+                self.step_stamp,
+                last_substep,
+            ],
             device=device,
         )
         wp.launch(
@@ -1263,9 +1271,11 @@ def _publish_components(
     previous: wp.array[int],
     asleep: wp.array[int],
     step_stamp: wp.array[int],
+    last_substep: bool,
 ):
     i = wp.tid()
-    if i == 0:
+    # Contact forces are latched once per outer step, even when each substep rebuilds rows.
+    if i == 0 and last_substep:
         step_stamp[0] += 1
     awake[i] = 1 - ready[parent[i]]
     previous[i] = parent[i]
