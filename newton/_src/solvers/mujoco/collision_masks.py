@@ -125,29 +125,6 @@ def add_mjcf_body_collision_filters(builder, joint_indices: Sequence[int], start
                     builder.add_shape_collision_filter_pair(first, second)
 
 
-def has_allowed_parent_collision(model) -> bool:
-    """Check whether MuJoCo's parent filter would suppress an exported allowed pair."""
-    weld_geoms = {}
-    for geom, body in enumerate(model.geom_bodyid):
-        if model.geom_contype[geom] or model.geom_conaffinity[geom]:
-            weld_geoms.setdefault(int(model.body_weldid[body]), []).append(geom)
-    excludes = {int(signature) for signature in model.exclude_signature}
-    for root, geoms in weld_geoms.items():
-        parent = int(model.body_weldid[model.body_parentid[root]])
-        if not root or not parent or parent == root:
-            continue
-        for first in geoms:
-            for second in weld_geoms.get(parent, ()):
-                body1, body2 = sorted((int(model.geom_bodyid[first]), int(model.geom_bodyid[second])))
-                if (body1 << 16 | body2) in excludes:
-                    continue
-                if (model.geom_contype[first] & model.geom_conaffinity[second]) or (
-                    model.geom_contype[second] & model.geom_conaffinity[first]
-                ):
-                    return True
-    return False
-
-
 def mujoco_mask_to_signed(value: int) -> int:
     """Return a 32-bit MuJoCo mask as its signed integer representation."""
     normalized = np.asarray(int(value) & 0xFFFFFFFF, dtype=np.uint32)

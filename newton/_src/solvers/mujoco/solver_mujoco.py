@@ -54,7 +54,6 @@ from .collision_masks import (
     NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
     compile_newton_collision_graph,
     compile_newton_collision_groups,
-    has_allowed_parent_collision,
     mujoco_mask_to_signed,
 )
 from .condim import finalize_condim, resolve_shape_condim, shapes_rolling_without_torsion, skip_imported_condim
@@ -10138,10 +10137,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ignore", message=r".*is not rigid and has no equality constraints or passive forces"
             )
             self.mj_model = spec.compile()
-        if has_native_parameters and not self.mj_model.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_FILTERPARENT:
-            if has_allowed_parent_collision(self.mj_model):
-                self.mj_model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_FILTERPARENT
-                spec.option.disableflags |= mujoco.mjtDisableBit.mjDSBL_FILTERPARENT
         if not self.use_mujoco_cpu and self.mj_model.opt.disableactuator:
             warnings.warn(
                 "SolverMuJoCo's MuJoCo-Warp backend does not support actuator group disabling. "
