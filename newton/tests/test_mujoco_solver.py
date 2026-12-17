@@ -9580,6 +9580,7 @@ class TestMuJoCoOptions(unittest.TestCase):
                 solver.ObservableKind.BODY_QDD,
                 solver.ObservableKind.BODY_PARENT_F,
                 solver.ObservableKind.CONTACT_F,
+                solver.ObservableKind.SOLVER_ITERATIONS,
             },
         )
         self.assertIsNotNone(observables.body_qdd)
@@ -9593,7 +9594,10 @@ class TestMuJoCoOptions(unittest.TestCase):
         # Discrete stepping works, but its native integrator has no Python binding
         # for inserting body exports before integration.
         solver = SolverMuJoCo(model, use_mujoco_cpu=True, integrator=int(solver._mujoco.mjtIntegrator.mjINT_DISCRETE))
-        self.assertEqual(solver.supported_observables, qfrc_kinds | {solver.ObservableKind.CONTACT_F})
+        self.assertEqual(
+            solver.supported_observables,
+            qfrc_kinds | {solver.ObservableKind.CONTACT_F, solver.ObservableKind.SOLVER_ITERATIONS},
+        )
         for kind in (solver.ObservableKind.BODY_QDD, solver.ObservableKind.BODY_PARENT_F):
             with self.subTest(integrator="discrete", kind=kind):
                 with self.assertRaisesRegex(ValueError, "does not support"):
@@ -9655,6 +9659,7 @@ class TestMuJoCoOptions(unittest.TestCase):
             SolverMuJoCo.ObservableKind.QFRC_BIAS,
             SolverMuJoCo.ObservableKind.QFRC_CONSTRAINT,
             SolverMuJoCo.ObservableKind.QFRC_FRICTIONLOSS,
+            SolverMuJoCo.ObservableKind.SOLVER_ITERATIONS,
         }
 
         for use_mujoco_cpu in (False, True):
@@ -9662,9 +9667,18 @@ class TestMuJoCoOptions(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                 observables = solver.observables(kinds)
                 state_0, state_1, control = model.state(), model.state(), model.control()
+                island_max_differs = 0
                 for _ in range(240):
                     solver.step(state_0, state_1, control, None, 1.0 / 240.0, observables=observables)
                     state_0, state_1 = state_1, state_0
+                    if use_mujoco_cpu:
+                        # The C backend reports the largest per-island count, not the first island's.
+                        data = solver.mj_data
+                        counts = data.solver_niter[: max(1, int(data.nisland))]
+                        self.assertEqual(int(observables.solver_iterations.numpy()[-1]), int(counts.max()))
+                        island_max_differs += int(counts.max() != counts[0])
+                if use_mujoco_cpu:
+                    self.assertGreater(island_max_differs, 0, "some step should have a larger count than island 0")
 
                 bias = observables.qfrc_bias.numpy()
                 constraint = observables.qfrc_constraint.numpy()
@@ -9683,6 +9697,18 @@ class TestMuJoCoOptions(unittest.TestCase):
                 np.testing.assert_allclose((constraint - frictionloss)[:2], 0.0, atol=1e-4)
                 self.assertEqual(frictionloss[2], 0.0)
                 np.testing.assert_allclose(constraint[2], -gravity_torque, rtol=1e-2)
+
+                # The model has no worlds, so its single MuJoCo world reports in the global (last) entry.
+                iterations = observables.solver_iterations.numpy()
+                self.assertEqual(iterations.shape, (model.world_count + 1,))
+                if use_mujoco_cpu:
+                    data = solver.mj_data
+                    expected = int(data.solver_niter[: max(1, int(data.nisland))].max())
+                else:
+                    expected = int(solver.mjw_data.solver_niter.numpy()[0])
+                self.assertGreater(expected, 0)
+                self.assertEqual(int(iterations[-1]), expected)
+                self.assertEqual(int(iterations[0]), 0)
 
     def _create_body_observable_builder(self):
         """Build a moving chain with nonzero velocity-dependent acceleration."""
@@ -16550,7 +16576,7 @@ class TestMuJoCoSolverOverflowObservable(unittest.TestCase):
         state_0, state_1 = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
         contacts = pipeline.contacts()
-        observables = solver.observables({solver.ObservableKind.OVERFLOW})
+        observables = solver.observables({solver.ObservableKind.OVERFLOW, solver.ObservableKind.SOLVER_ITERATIONS})
         return solver, pipeline, state_0, state_1, model.control(), contacts, observables
 
     def test_overflow_lifecycle(self):
@@ -16582,8 +16608,13 @@ class TestMuJoCoSolverOverflowObservable(unittest.TestCase):
         with wp.ScopedCapture() as capture:
             solver.step(s0, s1, ctrl, contacts, dt, observables=obs)
         obs.overflow.zero_()
+        obs.solver_iterations.fill_(-1)
         wp.capture_launch(capture.graph)
         self.assertTrue(int(obs.overflow.numpy()[-1]) & bits.SOLVER_NCONMAX)
+        # The replay also refreshes the iteration counts, in the global entry of this scene.
+        replayed = obs.solver_iterations.numpy()
+        self.assertEqual(int(replayed[-1]), int(solver.mjw_data.solver_niter.numpy()[0]))
+        self.assertEqual(int(replayed[0]), 0)
 
     def test_pipeline_capacity_overflow(self):
         """The pipeline bit fires when contacts exceed ``rigid_contact_max``, independently of nconmax."""
