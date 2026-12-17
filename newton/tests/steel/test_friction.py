@@ -1400,6 +1400,11 @@ def _ground_box(device, **solver_kwargs):
     return model, solver, contacts, step
 
 
+def _turning_surface_velocity(world, center, rot, sign, dt):
+    """Surface velocity samples of a surface turning by ``rot`` about ``center`` over ``dt``, signed per contact order."""
+    return (sign[:, None] * ((world - center) @ rot.T + center - world) / dt).astype(np.float32)
+
+
 @unittest.skipUnless(wp.is_cuda_available(), "SolverSteel requires CUDA")
 class TestFrictionPatchHistory(unittest.TestCase):
     def test_surface_motion_transports_with_relocated_anchors(self):
@@ -1437,31 +1442,49 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
 
     def test_surface_motion_keeps_tripod_anchors_on_their_contacts(self):
-        """Keep zero anchor error on a co-rotating surface under an odd footprint, whose anchors are left on the
-        sampled contacts instead of centered."""
+        """Leave an odd footprint's anchors on their sampled contacts, instead of centering them, under a turning surface,
+        also when one anchor's contact has its shapes reversed, and keep zero anchor error over a step."""
         theta, dt = 0.01, 1.0 / 240.0
         rot = np.array([[np.cos(theta), -np.sin(theta), 0.0], [np.sin(theta), np.cos(theta), 0.0], [0.0, 0.0, 1.0]])
         angles = np.radians([90.0, 210.0, 330.0])
         points = (0.05 * np.stack([np.cos(angles), np.sin(angles), np.zeros(3)], axis=1)).astype(np.float32)
-        model, state, contacts, patches = _patch_fixture(points.tolist())
-        contacts.rigid_contact_surface_velocity = wp.array(
-            (points @ rot.T - points) / dt, dtype=wp.vec3, device=_DEVICE
-        )
-        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
-        weights = patches.view.weight.numpy()[:3]
-        self.assertEqual(int(np.count_nonzero(weights)), 2)
-        np.testing.assert_array_equal(patches.view.point_a.numpy()[:3][weights > 0.0], points[weights > 0.0])
-        patches.store(state)
-        q = state.body_q.numpy()
-        q[0, 3:] = (0.0, 0.0, np.sin(theta / 2), np.cos(theta / 2))
-        state.body_q.assign(q)
-        turned = (points @ rot.T).astype(np.float32)
-        contacts.rigid_contact_point1.assign(turned)
-        contacts.rigid_contact_surface_velocity.assign(((turned @ rot.T - turned) / dt).astype(np.float32))
-        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
-        np.testing.assert_array_equal(patches.current.source.numpy()[:3][weights > 0.0] >= 0, True)
-        # Centered anchors kept the surface motion sampled at the contacts: a 2.2e-4 m error here.
-        self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
+        centroid = np.zeros(3, dtype=np.float32)
+        # Turning about the anchors' midpoint gives them opposite surface velocities. The farthest pair of the
+        # equilateral footprint is a tie, so only the first build's anchor choice is pinned there.
+        midpoint = 0.5 * (points[0] + points[1])
+        for center, reversed_contact in ((centroid, None), (centroid, 1), (midpoint, 1)):
+            with self.subTest(center=center.tolist(), reversed_contact=reversed_contact):
+                # A reversed contact swaps its shapes and points and negates its normal and surface velocity.
+                sign = np.ones(3, dtype=np.float32)
+                if reversed_contact is not None:
+                    sign[reversed_contact] = -1.0
+                model, state, contacts, patches = _patch_fixture(
+                    points.tolist(),
+                    shape0=[1 if s < 0 else 0 for s in sign],
+                    normals=[[0.0, 0.0, -float(s)] for s in sign],
+                )
+                contacts.rigid_contact_shape1.assign([0 if s < 0 else 1 for s in sign])
+                contacts.rigid_contact_surface_velocity = wp.array(
+                    _turning_surface_velocity(points, center, rot, sign, dt), dtype=wp.vec3, device=_DEVICE
+                )
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+                weights = patches.view.weight.numpy()[:3]
+                np.testing.assert_array_equal(weights > 0.0, [True, True, False])
+                np.testing.assert_array_equal(patches.view.point_a.numpy()[:2], points[:2])
+                if center is midpoint:
+                    continue
+                patches.store(state)
+                # Body 0 turns with the surface.
+                q = state.body_q.numpy()
+                q[0, 3:] = (0.0, 0.0, np.sin(theta / 2), np.cos(theta / 2))
+                state.body_q.assign(q)
+                turned = (points @ rot.T).astype(np.float32)
+                contacts.rigid_contact_point0.assign(np.where(sign[:, None] < 0, turned, points))
+                contacts.rigid_contact_point1.assign(np.where(sign[:, None] < 0, points, turned))
+                contacts.rigid_contact_surface_velocity.assign(_turning_surface_velocity(turned, center, rot, sign, dt))
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+                np.testing.assert_array_equal(patches.current.source.numpy()[:2] >= 0, True)
+                self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
 
     def test_surface_motion_keeps_only_its_tangential_part_when_the_normal_turns(self):
         """Carry a surface step's tangential displacement at full length, and none of its normal part, across a turned normal."""

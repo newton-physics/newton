@@ -1080,7 +1080,7 @@ def _build(
                 if (
                     wp.length_sq(offset) > tolerance * tolerance
                     and wp.length_sq(axis) > 0.0
-                    and not _surface_velocity_varies(contact_surface_velocity, first, second, normal)
+                    and not _surface_velocity_varies(contact_surface_velocity, frame, first, second, normal)
                 ):
                     axis = wp.normalize(axis)
                     location0 = (
@@ -1157,7 +1157,7 @@ def _build(
                         share1 = wp.clamp(0.5 + along, 0.0, 1.0)
                         share0 = 1.0 - share1
                     if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq and not _surface_velocity_varies(
-                        contact_surface_velocity, first, second, normal
+                        contact_surface_velocity, frame, first, second, normal
                     ):
                         location0 = location0 + aside * across
                         location1 = location1 + aside * across
@@ -1351,13 +1351,18 @@ def _pair_frozen(frozen_bodies: wp.array[int], frame: _PatchFrame, index: int):
 
 @wp.func
 def _surface_velocity_varies(
-    contact_surface_velocity: wp.array[wp.vec3], first: int, second: int, normal: wp.vec3
+    contact_surface_velocity: wp.array[wp.vec3], frame: _PatchFrame, first: int, second: int, normal: wp.vec3
 ) -> bool:
     """Whether two contacts' sampled surface velocities differ tangentially beyond ``_SURFACE_VELOCITY_TOLERANCE``."""
     if not contact_surface_velocity:
         return False
+    # Samples are shape 1's velocity relative to shape 0; orient both in the pair's sorted order.
     v0 = contact_surface_velocity[first]
+    if frame.flipped[first] == 0:
+        v0 = -v0
     v1 = contact_surface_velocity[second]
+    if frame.flipped[second] == 0:
+        v1 = -v1
     difference = v1 - v0
     difference -= normal * wp.dot(difference, normal)
     scale = wp.max(wp.length_sq(v0), wp.length_sq(v1))
