@@ -24,7 +24,7 @@ from newton._src.solvers.mujoco.constants import (
     SOLREF_MODE_RAW,
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
-from newton._src.utils.import_mjcf import _load_and_expand_mjcf, parse_mjcf
+from newton._src.utils.import_mjcf import _load_and_expand_mjcf, _orient_mesh_faces, parse_mjcf
 from newton._src.utils.texture import load_texture, normalize_texture
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, has_module, requires
@@ -2947,6 +2947,63 @@ class TestImportMjcfMeshScale(unittest.TestCase):
     </body>
   </worldbody>
 </mujoco>""")
+
+    def test_orient_mesh_faces_counts_negative_scale_components(self):
+        """Flip MJCF faces by the parity of negative scale components, not their underflowing product."""
+        faces = np.array([0, 1, 2], dtype=np.int32)
+        for scale, flipped in (
+            ((-1e-16, 1e-16, 1e-16), True),
+            ((-1.0, -1.0, 1.0), False),
+            ((-1.0, -1.0, -1.0), True),
+            ((-1.0, 0.0, 1.0), False),
+        ):
+            with self.subTest(scale=scale):
+                result = _orient_mesh_faces(faces, np.array(scale, dtype=np.float32))
+                np.testing.assert_array_equal(result, [0, 2, 1] if flipped else [0, 1, 2])
+
+    @requires("trimesh", "scipy")
+    def test_mirrored_mesh_scale_keeps_faces_and_normals_outward(self):
+        """Keep mesh faces and normals outward under mirroring and nonuniform asset scales."""
+        # A closed tetrahedron with outward winding.
+        vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        obj = "".join(f"v {x} {y} {z}\n" for x, y, z in vertices)
+        obj += "".join(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces)
+        inline = f'vertex="{" ".join(map(str, vertices.ravel()))}" face="{" ".join(map(str, faces.ravel()))}"'
+
+        for source, scale, refpos in itertools.product(
+            ('file="mesh.obj"', inline), ("1 1 1", "-1 1 1", "-1 -1 -1", "1 1 3"), ("", 'refpos="0.1 0 0"')
+        ):
+            with self.subTest(source=source[:6], scale=scale, refpos=refpos):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with open(os.path.join(tmpdir, "mesh.obj"), "w") as f:
+                        f.write(obj)
+                    mjcf_path = os.path.join(tmpdir, "test.xml")
+                    with open(mjcf_path, "w") as f:
+                        f.write(f"""\
+<mujoco>
+  <asset>
+    <mesh name="m" {source} scale="{scale}" {refpos}/>
+  </asset>
+  <worldbody>
+    <body>
+      <geom type="mesh" mesh="m"/>
+    </body>
+  </worldbody>
+</mujoco>""")
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(mjcf_path, parse_meshes=True)
+
+                mesh = builder.shape_source[0]
+                points = np.asarray(mesh.vertices, dtype=np.float64)
+                triangles = points[np.asarray(mesh.indices).reshape(-1, 3)]
+                face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+                outward = triangles.mean(axis=1) - points.mean(axis=0)
+                self.assertTrue(np.all(np.einsum("ij,ij->i", face_normals, outward) > 0.0))
+                if mesh.normals is not None:
+                    # every vertex normal points away from the centroid of the convex mesh
+                    normals = np.asarray(mesh.normals, dtype=np.float64)
+                    self.assertTrue(np.all(np.einsum("ij,ij->i", normals, points - points.mean(axis=0)) > 0.0))
 
 
 class TestImportMjcfMeshInertia(unittest.TestCase):

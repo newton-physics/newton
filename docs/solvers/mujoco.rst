@@ -493,7 +493,8 @@ at the solver boundary:
   position coordinates only.
 * MuJoCo-side quantities keep MuJoCo's absolute convention: the solver
   adds ``ref`` back when it writes ``qpos``, ``jnt_range``, and
-  position-actuator ``ctrl``, so the compiled MuJoCo model and its
+  position-actuator ``ctrl`` (the position target inside a single
+  position-velocity actuator's force), so the compiled MuJoCo model and its
   runtime observables (``qpos``, sensors) match the authored MJCF and
   native MuJoCo exactly.
 * Attributes in the ``mujoco.*`` custom-attribute namespace (for example
@@ -744,7 +745,7 @@ Shape-material contact stiffness and damping
 damping (``N/m`` and ``N·s/m``), but their realized response depends on the
 active mapping. On the force-space Newton-contacts path,
 :class:`~newton.solvers.SolverMuJoCo` mixes the two shapes' gains and scales the
-pair by ``1 - dmax`` and the sum of the bodies' translational
+stiffness by ``1 - dmax`` and the sum of the bodies' translational
 ``body_invweight0[..., 0]`` values before writing per-contact ``solref``. Here
 ``dmax = solimp[1]``. This inverse-weight scaling is Newton's implemented
 force-space contract. For pyramidal contacts with ``condim > 1``, the factor
@@ -753,11 +754,24 @@ for the summed pyramid-edge normal response. Here ``mu`` is the final sliding
 friction after contact overrides. Elliptic and frictionless contacts retain
 the inverse-weight factor alone. Because the pyramid factor scales the normal
 gain by ``mu**2``, pyramidal contacts with small nonzero ``mu`` settle much more
-slowly than ``ke`` suggests; use ``cone="elliptic"`` when low friction and an
-accurate normal response are both needed. The same mapping applies to positive
-per-contact stiffness and damping overrides, except for the hydroelastic patch
-response below; zero per-contact damping otherwise retains the critical-damping
-fallback.
+slowly than ``ke`` suggests. Use ``cone="elliptic"`` when low friction and an
+accurate normal response are both needed.
+
+MuJoCo's impedance makes a contact respond as if the body were
+``1 / (1 - d_eff)`` times heavier, where ``1 - d_eff = g / (dmax + g)``
+and ``g`` is the factor above divided by the inverse weight. Shape-material
+damping is scaled by ``1 / sqrt(1 - d_eff)`` more than stiffness. This matches
+a single contact's damping ratio ``kd / (2 * sqrt(ke * m))``, but its natural
+frequency remains ``sqrt(1 - d_eff)`` times lower. Each contact is tuned as if
+it carried the whole body. At high effective impedance, ``N`` similar contacts
+resisting the same motion give about ``1 / sqrt(N)`` of the damping ratio of
+``N`` parallel spring-dampers.
+
+Explicit per-contact stiffness and damping retain their existing conversion.
+Outside the :ref:`mujoco-hydroelastic-patch-response`, both gains receive the
+same scaling, preserving ``damping / stiffness`` before timestep limiting;
+zero damping retains the critical-damping fallback. The hydroelastic patch
+response uses its separate mapping below.
 
 This resting-contact approximation is not the full scalar contact effective mass
 :math:`(J M^{-1} J^T)^{-1}` for arbitrary articulated or off-center contacts.
@@ -903,8 +917,8 @@ For positive numeric ``ke`` and ``kd``, the legacy
 Under this unit-mass numerical mapping, ``sqrt(ke)`` behaves like a frequency
 and holding the numerical damping ratio fixed requires ``kd`` to scale with
 ``sqrt(ke)``. This is not a dimensionally physical critical-damping rule for an
-arbitrary contact mass. The force-space path applies the implemented
-``body_invweight0`` factor above before the same conversion; the formula then
+arbitrary contact mass. The force-space paths apply the stiffness and damping
+scalings described above before this conversion; the formula then
 describes the scaled numerical ``solref``, not an exact Jacobian-derived contact
 response. See the implementation in
 :github:`newton/_src/solvers/mujoco/kernels.py` and its force-space contact tests
@@ -920,11 +934,11 @@ reduce the step passed to :meth:`~newton.solvers.SolverMuJoCo.step` instead. See
 MuJoCo's `refsafe option
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-flag-refsafe>`__.
 
-For overdamped Newton contacts with per-contact stiffness and damping, except
-the :ref:`mujoco-hydroelastic-patch-response`, the adapter caps damping when the
-requested time constant falls below this floor.
-It adjusts the damping ratio to preserve stiffness. Underdamped contacts keep
-their existing conversion. If the critical-damping time constant is below the
+For overdamped shape-material force-space gains and explicit per-contact gains,
+except the :ref:`mujoco-hydroelastic-patch-response`, the adapter caps damping
+when the requested time constant falls below this floor.
+It adjusts the damping ratio to preserve stiffness. The damping cap applies
+only to overdamped contacts. If the critical-damping time constant is below the
 floor, MuJoCo can still soften the contact. Use a smaller timestep to retain
 the requested gains.
 With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
@@ -996,9 +1010,13 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
    * - :attr:`~newton.JointTargetMode.VELOCITY`
      - One actuator: ``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``.
    * - :attr:`~newton.JointTargetMode.POSITION_VELOCITY`
-     - Two actuators — a position actuator (``gainprm = [kp]``,
-       ``biasprm = [0, -kp, 0]``) and a velocity actuator
-       (``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``).
+     - One actuator: ``gainprm = [1]``, ``biasprm = [0, -kp, -kd]``, whose
+       ``ctrl`` is the force ``kp * (target_q + ref) + kd * target_qd``.
+       Ball joints, axes that ``mujoco:actuator`` rows with
+       ``ctrl_source=JOINT_TARGET`` target, and native MuJoCo
+       (``use_mujoco_cpu=True``) get two actuators instead — a
+       position actuator (``gainprm = [kp]``, ``biasprm = [0, -kp, 0]``) and
+       a velocity actuator (``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``).
    * - :attr:`~newton.JointTargetMode.NONE`,
        :attr:`~newton.JointTargetMode.EFFORT`
      - No MuJoCo actuator created.
@@ -1024,6 +1042,16 @@ to builder edits, solver construction, and ``JOINT_DOF_FORCE_PROPERTIES``
 notifications. Restoring the imported value restores the source limit. Each
 replicated world retains its own choice; untouched unlimited worlds stay
 unlimited when another world enables a limit.
+
+The single :attr:`~newton.JointTargetMode.POSITION_VELOCITY` actuator behaves
+like the actuator pair: the solver keeps each target while its
+:class:`~newton.Control` array is ``None`` and recomputes ``ctrl`` every step
+from the kept targets and the notified gains. Code that reads MuJoCo's
+actuator arrays (``nu``, ``ctrl``, ``actuator_force``) sees one row per such
+axis, and a model written with ``save_to_mjcf`` takes that force as ``ctrl``.
+MuJoCo Warp's ``ctrl`` is float32, so the velocity force is rounded together
+with ``kp * (target_q + ref)`` and is lost when it is smaller than about
+``6e-8 * kp * |target_q + ref|``, which the actuator pair kept.
 
 .. _mujoco-imported-gains:
 
