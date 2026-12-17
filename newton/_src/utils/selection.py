@@ -1417,6 +1417,10 @@ class ArticulationView:
             # each selected articulation's rows, in row order: one sort over all rows instead of a loop
             owners = owner_array.numpy()
             owned = np.flatnonzero(owners >= 0)
+            if owned.size == 0:
+                self.custom_frequency_counts[frequency] = 0
+                self.custom_frequency_labels[frequency] = []
+                continue
             grouped = owned[np.argsort(owners[owned], kind="stable")]
             owner_ids, group_starts, group_counts = np.unique(owners[grouped], return_index=True, return_counts=True)
             group = np.searchsorted(owner_ids, slot_ids).clip(max=max(len(owner_ids) - 1, 0))
