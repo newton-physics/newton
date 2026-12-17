@@ -599,7 +599,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
             impact = model.state()
             impact.body_qd.fill_(wp.spatial_vector(0.1, 0.0, -0.1, 0.0, 0.0, 0.0))
             floor_solver.step(impact, next_state, control, floor_contacts, dt)
-            inelastic = next_state.body_qd.numpy()[body]
+            inelastic = next_state.body_qd.numpy()[body].copy()
             elastic_solver = newton.solvers.SolverXPBD(model, iterations=1, enable_restitution=True)
             elastic_solver.step(impact, next_state, control, floor_contacts, dt)
             elastic = next_state.body_qd.numpy()[body]
@@ -1143,27 +1143,27 @@ add_function_test(
     TestSDFContact,
     "test_mesh_sdf_normal_at_slab_midplane",
     test_mesh_sdf_normal_at_slab_midplane,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSDFContact,
     "test_mesh_sdf_normal_at_coarse_slab_midplane",
     test_mesh_sdf_normal_at_slab_midplane,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     coarse=True,
 )
 add_function_test(
     TestSDFContact,
     "test_mesh_sdf_normal_at_slab_midplane_texture_only",
     test_mesh_sdf_normal_at_slab_midplane,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     probe_sdf=True,
 )
 add_function_test(
     TestSDFContact,
     "test_mesh_sdf_normal_at_slab_midplane_reversed_winding",
     test_mesh_sdf_normal_at_slab_midplane,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     reverse_winding=True,
 )
 add_function_test(
@@ -1188,13 +1188,13 @@ add_function_test(
     TestSDFContact,
     "test_planar_recovery_solver_consumers",
     test_planar_recovery_solver_consumers,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSDFContact,
     "test_planar_mesh_recovery_with_xpbd_unreduced",
     test_planar_mesh_recovery_under_load,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     reduce_contacts=False,
 )
 add_function_test(
@@ -1244,14 +1244,14 @@ add_function_test(
     TestSDFContact,
     "test_mesh_mesh_sdf_surface_witnesses_bvh_texture",
     test_mesh_mesh_sdf_surface_witnesses,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     box_sdf=True,
 )
 add_function_test(
     TestSDFContact,
     "test_mesh_mesh_sdf_surface_witnesses_texture_texture",
     test_mesh_mesh_sdf_surface_witnesses,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     box_sdf=True,
     probe_sdf=True,
 )

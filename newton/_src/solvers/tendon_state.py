@@ -303,8 +303,8 @@ class TendonStateMixin:
         .. experimental::
             The ``check_tendon_material()`` method is experimental in both material modes.
 
-        This check synchronizes with the device. Call it outside CUDA
-        graph capture after stepping or replay, before consuming the result. A
+        This check synchronizes with the device. Call it outside graph
+        capture after stepping or replay, before consuming the result. A
         failure remains in the State through subsequent steps and State.assign().
         Discard the affected trajectory; correct its input and reset its tendon
         history before trying again. A successful sweep fallback does not latch a failure.
@@ -408,7 +408,7 @@ class TendonStateMixin:
     def _refresh_tendon_properties(self) -> None:
         """Refresh authored reset lengths; material-only edits preserve trajectory history.
 
-        This host-side notification must run outside CUDA graph capture. Route
+        This host-side notification must run outside graph capture. Route
         topology and guide geometry are immutable for the lifetime of a solver.
         Rest-length edits update the reset baseline only. Existing trajectories
         retain their material history until explicitly reset.

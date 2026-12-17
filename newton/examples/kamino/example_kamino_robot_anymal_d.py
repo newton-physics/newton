@@ -109,8 +109,7 @@ class Example:
         )
         self.solver.reset(state=self.state_0, config=reset_config)
 
-        # Capture the simulation graph if running on CUDA
-        # NOTE: This only has an effect on GPU devices
+        # Capture the simulation graph
         self.capture()
 
         # If only a single-world is created, set initial
@@ -123,7 +122,7 @@ class Example:
 
     def capture(self):
         self.graph = None
-        if self.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
@@ -186,9 +185,8 @@ class Example:
         leg_q = joint_q[joint_q_start[:-1][joint_type == int(newton.JointType.REVOLUTE)]]
         max_leg_error = float(np.max(np.abs(leg_q)))
         assert max_leg_error < 0.15, f"Leg joints left the standing stance: max |q| = {max_leg_error:.3f} rad"
-        # Only check velocities on CUDA, where example tests run enough frames to settle.
-        # Short CPU smoke runs may still be falling when they finish.
-        if self.device.is_cuda:
+        # The robot lands within the first second of simulated time, so shorter runs skip this check.
+        if self.sim_time >= 1.0:
             # Relaxed from 0.1 - residual velocities up to ~0.2
             newton.examples.test_body_state(
                 self.model,

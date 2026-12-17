@@ -142,6 +142,10 @@ from .implicit_mpm_solver_kernels import (
     voxel_coordinates,
 )
 
+# Warp's linear solvers stop early inside CPU graphs from 1.20; 1.19 runs every iteration.
+# Remove once Newton requires Warp 1.20.
+_WARP_CPU_SOLVER_GRAPHS = tuple(int(part) for part in wp.config.version.split(".")[:2]) >= (1, 20)
+
 
 def _as_2d_array(array, shape, dtype):
     return wp.array(
@@ -957,7 +961,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     all FEM environments, and resolved capacities must satisfy
     ``upper <= lower <= leaf <= active``.
 
-    Outer graph capture requires CUDA, an enabled memory pool, conditional
+    The inner rheology solve uses CPU conditional graphs by default with Warp
+    1.20 or newer. Whole-step capture requires CUDA: CPU graphs of Warp 1.19
+    rebuild sparse grids and refit deformable-collider meshes only while
+    recording, and those of Warp 1.20 and earlier mix up the overloads of
+    generic kernels that a step launches for several data types.
+
+    Whole-step CUDA capture requires an enabled memory pool, conditional
     graph support, ``enable_timers=False``, positive active-cell capacity, and
     either a fixed or rebuildable sparse grid. Construction creates persistent
     capture resources internally. Run an uncaptured warm-up step for rheology
@@ -1971,7 +1981,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         self._stress_warmstart = "" if warmstart_mode == "none" else warmstart_mode
 
-        self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
+        self._use_graph = _WARP_CPU_SOLVER_GRAPHS if self.model.device.is_cpu else wp.is_conditional_graph_supported()
 
         self._timers_use_nvtx = False
 
@@ -2582,7 +2592,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         the particle flags, masses, radii and ``model.mpm.*`` material arrays:
         particle volumes and densities, and the transfer and material particle
         masks. This only launches kernels on existing arrays, so the
-        notification may be issued every step and recorded in a CUDA graph.
+        notification may be issued every step and recorded in a graph.
 
         ``ModelFlags.MODEL_PROPERTIES`` triggers the same refresh, for
         compatibility with code that notified material changes this way. The
@@ -5006,7 +5016,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 collision_data,
                 scratch.delassus_scale,
                 temporary_store=self.temporary_store,
-                use_graph=self._use_cuda_graph,
+                use_graph=self._use_graph,
                 verbose=self.verbose,
                 acceleration=self._rheology_acceleration,
             )

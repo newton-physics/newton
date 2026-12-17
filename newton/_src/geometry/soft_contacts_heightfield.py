@@ -349,7 +349,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
     if workspace is None:
         return
     wp.utils.array_scan(task_counts, offsets, inclusive=False)
-    # A persistent grid consumes every task without a host readback, including in CUDA graphs.
+    # A persistent grid consumes every task without a host readback, including in graphs.
     grid_size = 4096
     wp.launch(
         find_heightfield_task_contacts,

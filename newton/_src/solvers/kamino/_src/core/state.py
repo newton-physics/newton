@@ -409,7 +409,7 @@ def _joint_multiplier_dofs(model: Model, state: State) -> tuple[wp.array, ...]:
 
     The arrays are allocated by :meth:`newton.Model.state` when the attributes are registered
     through :meth:`SolverKamino.register_custom_attributes`. Otherwise they are allocated here,
-    which is not safe inside a CUDA graph capture.
+    which is not safe inside a graph capture.
     """
     arrays = []
     for name in JOINT_MULTIPLIER_ATTRIBUTES:

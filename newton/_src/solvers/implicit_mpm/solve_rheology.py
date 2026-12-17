@@ -2325,7 +2325,7 @@ def solve_rheology(
       collider velocities each iteration.
     - Iterates until the residual on the stress update falls below
       ``tolerance`` or ``max_iterations`` is reached. Optionally records and
-      executes CUDA graphs to reduce CPU overhead.
+      executes graphs to reduce Python overhead.
       With separate environments, retains each environment's first converged
       iterate while the remaining environments finish.
 
@@ -2370,7 +2370,7 @@ def solve_rheology(
             iterations to run before the main Gauss-Seidel solve (ignored
             for Jacobi solver).
         temporary_store: Temporary storage arena for intermediate arrays.
-        use_graph: If True, uses conditional CUDA graphs for the iteration loop.
+        use_graph: If True, uses conditional graphs for the iteration loop.
         verbose: If True, log residuals/iteration counts. If False, suppress details. If None, log details when
             ``wp.config.log_level`` is configured for debug logging.
         acceleration: Acceleration of the final nonlinear solver iterations.

@@ -38,7 +38,7 @@ from newton._src.sim.contacts import Contacts
 from newton.geometry import HydroelasticSDF
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.steel._fixtures import printf_capture_is_reliable
-from newton.tests.unittest_utils import MUJOCO_MODULES, StdOutCapture, requires
+from newton.tests.unittest_utils import MUJOCO_MODULES, StdOutCapture, get_test_devices, requires
 
 DT = 1.0 / 240.0
 
@@ -913,8 +913,6 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
     def test_active_hydroelastic_contacts_rejected_at_construction(self):
         """Reject body-pair reduction when hydroelastic contacts are active."""
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("hydroelastic contacts require a CUDA device")
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
             is_hydroelastic=True,
@@ -1067,8 +1065,6 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
     @requires(*MUJOCO_MODULES)
     def test_mujoco_consumes_reduced_newton_contacts(self):
         """Resolve a penetrating compound patch through MuJoCo Warp's Newton contact adapter."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("MuJoCo Warp requires CUDA")
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         _sphere_grid_body(builder, (0.0, 0.0, 0.0095))
@@ -1347,11 +1343,8 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
         pipeline.collide(state, contacts)
         reducer = pipeline.narrow_phase.group_contact_reducer
         pointer = reducer.group_lower.ptr
-        graph = None
-        if model.device.is_cuda:
-            with wp.ScopedCapture(device=model.device) as capture:
-                pipeline.collide(state, contacts)
-            graph = capture.graph
+        with wp.ScopedCapture(device=model.device) as capture:
+            pipeline.collide(state, contacts)
         mu = model.shape_material_mu.numpy()
         mu[1] = 0.9
         model.shape_material_mu.assign(mu)
@@ -1366,10 +1359,7 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
         groups = reducer.shape_group.numpy()
         self.assertNotEqual(groups[0], groups[1])
         np.testing.assert_allclose(reducer.group_lower.numpy()[groups[1]], (0.477, -0.023, -0.023), atol=1e-7)
-        if graph is not None:
-            wp.capture_launch(graph)
-        else:
-            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
         _n, s0, s1, *_ = _contact_snapshot(contacts)
         self.assertTrue(np.any((s0 == 0) | (s1 == 0)))
         self.assertTrue(np.any((s0 == 1) | (s1 == 1)))
@@ -1961,33 +1951,33 @@ class TestBodyPairReductionSafety(unittest.TestCase):
             self.assertEqual(cleared[key], 0, f"{key} survived clear")
 
     def test_telemetry_rejected_during_capture(self):
-        """Reject stats reads, clears and group refreshes while a CUDA graph capture is active.
+        """Reject stats reads, clears and group refreshes during graph capture.
 
-        stats() would die on its device sync anyway, but cryptically;
-        clear_stats() would silently record its zeroing into the graph and
-        wipe telemetry on every replay.  Skipped on CPU devices.
+        CPU reads would return stale data, while clears would be recorded
+        and wipe telemetry on every replay.
         """
-        device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        _cylinder_foot(builder, (0.0, 0.0, 0.0175))
-        builder.add_ground_plane()
-        model = builder.finalize(device=device)
-        state = model.state()
-        pipeline = _make_pipeline(model, True)
-        contacts = pipeline.contacts()
-        with wp.ScopedCapture(device) as capture:
-            # Record real reducer work first so the guard is exercised during
-            # a non-empty capture, not only in an otherwise empty graph.
-            pipeline.collide(state, contacts)
-            with self.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
-                pipeline._body_pair_reducer.stats()
-            with self.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
-                pipeline._body_pair_reducer.clear_stats()
-            with self.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
-                pipeline.refresh_body_pair_reduction_groups()
-        self.assertIsNotNone(capture.graph)
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+                _cylinder_foot(builder, (0.0, 0.0, 0.0175))
+                builder.add_ground_plane()
+                model = builder.finalize(device=device)
+                state = model.state()
+                pipeline = _make_pipeline(model, True)
+                contacts = pipeline.contacts()
+                with wp.ScopedCapture(device) as capture:
+                    # Record real reducer work before exercising the guards.
+                    pipeline.collide(state, contacts)
+                    with self.assertRaisesRegex(RuntimeError, "outside.*graph capture"):
+                        pipeline._body_pair_reducer.stats()
+                    with self.assertRaisesRegex(RuntimeError, "outside.*graph capture"):
+                        pipeline._body_pair_reducer.clear_stats()
+                    with self.assertRaisesRegex(RuntimeError, "outside.*graph capture"):
+                        pipeline.refresh_body_pair_reduction_groups()
+                self.assertIsNotNone(capture.graph)
+                wp.capture_launch(capture.graph)
+                wp.capture_launch(capture.graph)
+                self.assertEqual(pipeline._body_pair_reducer.stats()["total_frames"], 2)
 
 
 class TestBodyPairReductionRobustness(unittest.TestCase):
@@ -2031,17 +2021,15 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at most 5 groups"):
                 _make_pipeline(model, True)
 
-    def test_cuda_graph_capture(self):
+    def test_graph_capture(self):
         """Capture collide() cold and replay it on changing states against an uncaptured reference.
 
         All reducer buffers are allocated at construction, so the very first
         collide on a fresh buffer can be captured.  Every solver-visible contact
         field is compared, on the settled pose and again after pitching the
-        foot in place.  Skipped on CPU devices.
+        foot in place.
         """
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
         model = self._foot_scene()
         state = model.state()
         pipeline = _make_pipeline(model, True)
@@ -2079,11 +2067,9 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
 
         The reducer keeps no state across frames, so separate substep and
         reset graphs into one buffer, or graphs into two double-buffered
-        Contacts, replay to the eager result.  Skipped on CPU devices.
+        Contacts, replay to the eager result.
         """
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
         model = self._foot_scene()
         state = model.state()
         pipeline = _make_pipeline(model, True, contact_matching="latest")
@@ -2111,8 +2097,6 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
     def test_semi_implicit_consumes_reduced_contacts_in_capture(self):
         """Replay collision and a semi-implicit step using the same reduced contact buffer."""
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
         model = self._foot_scene()
         state_0, state_1 = model.state(), model.state()
         pipeline = _make_pipeline(model, True)

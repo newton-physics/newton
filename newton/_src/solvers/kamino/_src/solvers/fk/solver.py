@@ -146,7 +146,7 @@ class ForwardKinematicsSolver:
         """ Internal solver data, allocated by finalize() """
 
         self.graph: wp.Graph | None = None
-        """Cuda graph for the convenience function with verbosity options"""
+        """Graph for the convenience function with verbosity options"""
 
         # Set model and config, and finalize if model was provided
         self.model = model
@@ -2638,9 +2638,10 @@ class ForwardKinematicsSolver:
         # Run solve (with or without graph)
         if use_graph:
             if self.graph is None:
-                wp.capture_begin(self.device)
-                self.run_fk_solve(actuator_q, body_q, base_q, actuator_u, base_u, body_u, world_mask)
-                self.graph = wp.capture_end()
+                # The scope ends the capture if recording raises, so the device doesn't stay capturing.
+                with wp.ScopedCapture(self.device) as capture:
+                    self.run_fk_solve(actuator_q, body_q, base_q, actuator_u, base_u, body_u, world_mask)
+                self.graph = capture.graph
             wp.capture_launch(self.graph)
         else:
             self.run_fk_solve(actuator_q, body_q, base_q, actuator_u, base_u, body_u, world_mask)

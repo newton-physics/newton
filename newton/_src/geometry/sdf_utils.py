@@ -368,7 +368,7 @@ class SDF:
             isovalue: Surface level to extract [m] in base geometry
                 distance units.  ``0.0`` gives the original surface;
                 positive values give an outward offset.
-            device: CUDA device.  When ``None`` uses the current device.
+            device: Warp device. When ``None``, uses the current device.
 
         Returns:
             :class:`Mesh` or ``None`` when the SDF has no data or the
@@ -477,7 +477,7 @@ class SDF:
 
         Args:
             filename: File written by :meth:`save`.
-            device: CUDA device for the textures. When ``None``, uses the
+            device: Warp device for the textures. When ``None``, uses the
                 current :class:`wp.ScopedDevice` or the Warp default device.
             paired_samples: Store each SDF sample with its positive-X neighbor,
                 as in :meth:`create_from_mesh`. This only changes the texture
@@ -490,15 +490,12 @@ class SDF:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file was not written by :meth:`save`, has an
                 unsupported format version, or is invalid.
-            RuntimeError: If the device is not a CUDA device.
         """
         from .sdf_texture import SLOT_EMPTY, TextureSDFData, _pack_sdf_x_pairs  # noqa: PLC0415
 
         data = _load_sdf_file(filename)
         with wp.ScopedDevice(device):
             target = wp.get_device()
-            if not target.is_cuda:
-                raise RuntimeError("SDF.create_from_file requires a CUDA device: texture SDFs use CUDA 3D textures.")
             paired = _resolve_paired_samples_flag(paired_samples, target)
             textures = [
                 wp.Texture3D(
@@ -561,7 +558,7 @@ class SDF:
         Args:
             points: Vertex positions [m], shape ``(N, 3)``.
             indices: Triangle vertex indices [index], flattened or shape ``(M, 3)``.
-            device: CUDA device for SDF allocation. When ``None``, uses the
+            device: Warp device for SDF allocation. When ``None``, uses the
                 current :class:`wp.ScopedDevice` or the Warp default device.
             narrow_band_range: Signed narrow-band distance range [m] as ``(inner, outer)``.
             target_voxel_size: Target sparse-grid voxel size [m]. If provided, takes
@@ -611,7 +608,7 @@ class SDF:
 
         Args:
             mesh: Source mesh geometry.
-            device: CUDA device for SDF allocation. When ``None``, uses the
+            device: Warp device for SDF allocation. When ``None``, uses the
                 current :class:`wp.ScopedDevice` or the Warp default device.
             narrow_band_range: Signed narrow-band distance range [m] as
                 ``(inner, outer)``.
@@ -653,7 +650,7 @@ class SDF:
                   neither parity nor winding defines a consistent inside.
             cache_dir: Optional directory holding cached cooked SDFs. When
                 provided, the cooked SDF data (everything that backs the
-                GPU 3D textures) is keyed by mesh content + build
+                3D textures) is keyed by mesh content + build
                 parameters and persisted as a single ``{hash}.sdf.npz``
                 file (an uncompressed ``np.savez`` bundle of typed
                 numpy arrays). A subsequent call with the same inputs
@@ -672,18 +669,9 @@ class SDF:
             A validated :class:`SDF` runtime handle.
 
         Raises:
-            RuntimeError: if no CUDA device is available. The texture SDF build
-                pipeline requires CUDA kernels and 3D textures.
             ValueError: if ``texture_format`` or ``sign_method`` is not one of
                 the supported values.
         """
-        if not wp.is_cuda_available():
-            raise RuntimeError(
-                "SDF.create_from_mesh requires a CUDA device: the texture SDF "
-                "build pipeline uses CUDA kernels and wp.Texture3D. "
-                "No CUDA-capable device was detected."
-            )
-
         valid_sign_methods: tuple[SignMethod, ...] = ("auto", "parity", "winding", "normal")
         if sign_method not in valid_sign_methods:
             raise ValueError(f"Unknown sign_method {sign_method!r}. Expected one of {list(valid_sign_methods)}.")
@@ -922,7 +910,7 @@ def compute_mesh_signed_volume_kernel(
 
 
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
-    """Compute signed volume of a mesh on GPU. Positive = correct winding, negative = inverted."""
+    """Compute signed volume of a mesh. Positive = correct winding, negative = inverted."""
     num_tris = indices.shape[0] // 3
     volume_sum = wp.zeros(1, dtype=wp.float32)
     wp.launch(compute_mesh_signed_volume_kernel, dim=num_tris, inputs=[points, indices, volume_sum])
@@ -1158,7 +1146,7 @@ def _compute_sdf_from_shape_impl(
         max_resolution: Maximum dimension for sparse SDF grid when target_voxel_size is None. Must be divisible by 8.
         bake_scale: If True, bake shape_scale into the SDF. If False, use (1,1,1) scale.
         verbose: Log debug info.
-        device: CUDA device for all GPU allocations. When ``None``, uses the
+        device: Warp device for all allocations. When ``None``, uses the
             current :class:`wp.ScopedDevice` or the Warp default device.
 
     Returns:
@@ -1167,13 +1155,7 @@ def _compute_sdf_from_shape_impl(
         - sparse_volume: wp.Volume object for sparse SDF (keep alive for reference counting)
         - coarse_volume: wp.Volume object for coarse SDF (keep alive for reference counting)
         - block_coords: List of wp.vec3us tile coordinates for allocated blocks in the sparse volume
-
-    Raises:
-        RuntimeError: If CUDA is not available.
     """
-    if not wp.is_cuda_available():
-        raise RuntimeError("compute_sdf_from_shape requires CUDA but no CUDA device is available")
-
     if shape_type == GeoType.PLANE or shape_type == GeoType.HFIELD:
         # SDF collisions are not supported for Plane or HField shapes, falling back to mesh collisions
         return create_empty_sdf_data(), None, None, []
@@ -1389,7 +1371,7 @@ def compute_sdf_from_shape(
             ``target_voxel_size`` is not provided.
         bake_scale: If ``True``, bake ``shape_scale`` into generated SDF data.
         verbose: If ``True``, log debug information during SDF construction.
-        device: CUDA device for SDF allocation. When ``None``, uses the
+        device: Warp device for SDF allocation. When ``None``, uses the
             current :class:`wp.ScopedDevice` or the Warp default device.
 
     Returns:
@@ -1438,7 +1420,7 @@ def compute_isomesh(volume: wp.Volume, isovalue: float = 0.0, device: Devicelike
         volume: The SDF volume.
         isovalue: Surface level to extract [m].  ``0.0`` gives the
             zero-isosurface; positive values extract an outward offset surface.
-        device: CUDA device for GPU allocations.  When ``None``, uses the
+        device: Warp device for allocations. When ``None``, uses the
             current :class:`wp.ScopedDevice` or the Warp default device.
 
     Returns:
@@ -1514,7 +1496,8 @@ def compute_offset_mesh(
         shape_scale: Shape scale factors [unitless].
         offset: Outward surface offset [m].  Use ``0`` for the original surface.
         max_resolution: Maximum grid dimension [voxels].
-        device: CUDA device for GPU allocations.
+        device: Warp device for allocations. When ``None``, uses the
+            current :class:`wp.ScopedDevice` or the Warp default device.
 
     Returns:
         A :class:`Mesh` representing the offset isosurface, or ``None`` when
@@ -1854,7 +1837,8 @@ def compute_offset_mesh_analytical(
         shape_scale: Shape scale factors [unitless].
         offset: Outward surface offset [m].  Use ``0`` for the original surface.
         max_resolution: Maximum grid dimension [voxels].
-        device: CUDA device for GPU allocations.
+        device: Warp device for allocations. When ``None``, uses the
+            current :class:`wp.ScopedDevice` or the Warp default device.
 
     Returns:
         A :class:`Mesh` representing the offset isosurface, or ``None`` when
@@ -1862,10 +1846,6 @@ def compute_offset_mesh_analytical(
     """
     if shape_type not in _ANALYTICAL_SDF_TYPES:
         return None
-
-    if device is None:
-        cur = wp.get_device()
-        device = cur if cur.is_cuda else "cuda:0"
 
     with wp.ScopedDevice(device):
         min_ext_list, max_ext_list = get_primitive_extents(shape_type, shape_scale)

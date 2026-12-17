@@ -214,9 +214,7 @@ class TestKaminoFactorTileReuse(NewtonTestCase):
 
     def test_disappearing_tiles_are_zero(self):
         """Clear old off-diagonal values when a reused factor's sparsity shrinks."""
-        if not wp.is_cuda_available():
-            self.skipTest("Blocked factorization requires CUDA")
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         for parallel in (False, True):
             for n in (64, 65):
                 with self.subTest(parallel=parallel, dimension=n):
@@ -255,9 +253,7 @@ class TestKaminoFailedPivotRetry(NewtonTestCase):
 
     def test_blocked_llt_rcm_only_failed_blocks_are_shifted(self):
         """Refactor an indefinite block with a diagonal shift and leave healthy blocks untouched."""
-        if not wp.is_cuda_available():
-            self.skipTest("Blocked factorization requires CUDA")
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         shift = 1.0e-5
         rng = np.random.default_rng(97)
         n = 40
@@ -313,7 +309,7 @@ class TestKaminoFailedPivotRetry(NewtonTestCase):
         dims = [b.shape[0] for b in blocks]
         device = wp.get_device()
         for block_size in (32, 64):
-            for captured in (False, True) if device.is_cuda else (False,):
+            for captured in (False, True):
                 with self.subTest(block_size=block_size, captured=captured):
                     info = DenseSquareMultiLinearInfo()
                     info.finalize(dimensions=dims, dtype=wp.float32, device=device)

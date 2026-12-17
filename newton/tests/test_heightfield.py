@@ -342,7 +342,6 @@ class TestHeightfield(unittest.TestCase):
         runtime_pos = solver.mjw_model.geom_pos.numpy().reshape(-1, mj_model.ngeom, 3)[0, geom]
         np.testing.assert_allclose(runtime_pos, expected_pos, atol=1e-6)
 
-    @unittest.skipUnless(_cuda_available, "graph capture requires CUDA")
     @requires(*MUJOCO_MODULES)
     def test_solver_mujoco_hfield_shape_update_is_graph_capturable(self):
         """Capture a SHAPE_PROPERTIES notification for a scene with an offset heightfield."""
@@ -353,10 +352,10 @@ class TestHeightfield(unittest.TestCase):
         )
         sphere_body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
         builder.add_shape_sphere(body=sphere_body, radius=0.1)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         solver = SolverMuJoCo(model)
 
-        with wp.ScopedCapture(device="cuda:0") as capture:
+        with wp.ScopedCapture(device=model.device) as capture:
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         wp.capture_launch(capture.graph)
 

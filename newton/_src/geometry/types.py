@@ -931,7 +931,7 @@ class Mesh:
         resulting :class:`Model` ships with the simplified edge set.
 
         Args:
-            device: CUDA device for SDF allocation. Defaults to the current
+            device: Warp device for SDF allocation. Defaults to the current
                 :class:`wp.ScopedDevice` or the Warp default device.
             narrow_band_range: Signed narrow-band distance range [m] as
                 ``(inner, outer)``. Defaults to ``(-0.1, 0.1)``.

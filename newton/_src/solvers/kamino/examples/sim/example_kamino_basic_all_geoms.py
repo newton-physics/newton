@@ -99,8 +99,7 @@ class Example:
         self.viewer.set_model(self.model)
         self.viewer.set_world_offsets(spacing=(6.0, 6.0, 0.0))
 
-        # Capture the simulation graph if running on CUDA
-        # NOTE: This only has an effect on GPU devices
+        # Capture the simulation graph
         self.capture()
 
         # If only a single-world is created, set initial
@@ -113,7 +112,7 @@ class Example:
 
     def capture(self):
         self.graph = None
-        if self.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph

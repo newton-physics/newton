@@ -1020,7 +1020,8 @@ def test_fourbar_linkage(test, device, solver_fn, use_loop_joint=False):
     # Warmup
     solver.step(state, state, control, None, sim_dt)
 
-    use_graph = device.is_cuda
+    # Native MuJoCo steps on the host, which a graph can't record.
+    use_graph = not solver.use_mujoco_cpu
     if use_graph:
         with wp.ScopedCapture(device) as capture:
             wp.launch(

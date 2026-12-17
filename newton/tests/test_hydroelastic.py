@@ -289,8 +289,8 @@ def test_scan_with_total_boundaries(test, device):
 
 def test_scan_with_total_under_captures(test, device):
     """Replay the scratch scan bitwise like ``array_scan`` in a Warp capture, a conditional body and a driver capture."""
-    # More tiles than scan blocks, so blocks loop over tiles.
-    capacity = 2 * wp.get_device(device).sm_count * 8 * 1024 + 1
+    # More tiles than scan blocks, so CUDA blocks loop over tiles. The CPU scans serially.
+    capacity = 2 * max(wp.get_device(device).sm_count, 1) * 8 * 1024 + 1
     counts_np = np.random.default_rng(3).integers(0, 9, capacity).astype(np.int32)
     counts = wp.array(counts_np, dtype=wp.int32, device=device)
     expected = wp.zeros(capacity, dtype=wp.int32, device=device)
@@ -313,11 +313,13 @@ def test_scan_with_total_under_captures(test, device):
     with wp.ScopedCapture(device=device) as capture:
         scan()
     captures["warp"] = lambda graph=capture.graph: wp.capture_launch(graph)
-    if wp.is_conditional_graph_supported():
+    # CPU graphs record conditional bodies with any CUDA version.
+    if wp.get_device(device).is_cpu or wp.is_conditional_graph_supported():
         with wp.ScopedCapture(device=device) as capture:
             wp.capture_while(condition, scan_once)
         captures["capture_while"] = lambda graph=capture.graph: (condition.fill_(1), wp.capture_launch(graph))
-    if sys.platform.startswith("linux"):
+    release = None
+    if wp.get_device(device).is_cuda and sys.platform.startswith("linux"):
         captures["driver"], release = capture_with_cuda_driver(device, scan)
     try:
         for name, replay in captures.items():
@@ -333,7 +335,7 @@ def test_scan_with_total_under_captures(test, device):
                     test.assertEqual(int(total.numpy()[0]), int(counts_np[:active].sum()))
                     test.assertFalse(scratch.numpy().any())
     finally:
-        if sys.platform.startswith("linux"):
+        if release is not None:
             release()
 
 
@@ -2695,7 +2697,9 @@ def test_scalar_sdf_texture_hydroelastic_contacts(test, device):
     paired_channels, paired = collide(True)
     scalar_channels, scalar = collide(False)
     toolkit_version = wp.get_cuda_toolkit_version()
-    paired_samples_supported = device.arch >= 90 or (toolkit_version is not None and toolkit_version >= (13, 1))
+    paired_samples_supported = (
+        device.is_cpu or device.arch >= 90 or (toolkit_version is not None and toolkit_version >= (13, 1))
+    )
     test.assertEqual(paired_channels, 2 if paired_samples_supported else 1)
     test.assertEqual(scalar_channels, 1)
     test.assertEqual(len(scalar[0]), len(paired[0]))
@@ -3025,7 +3029,7 @@ add_function_test(
     TestHydroelastic,
     "test_scalar_sdf_texture_hydroelastic_contacts",
     test_scalar_sdf_texture_hydroelastic_contacts,
-    devices=cuda_devices,
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -3041,7 +3045,7 @@ add_function_test(
     TestHydroelastic,
     "test_deterministic_hydroelastic_contacts",
     test_deterministic_hydroelastic_contacts,
-    devices=cuda_devices,
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -3118,7 +3122,7 @@ add_function_test(
     TestHydroelastic,
     "test_reduced_vs_unreduced_contact_forces",
     test_reduced_vs_unreduced_contact_forces,
-    devices=cuda_devices,
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -3163,7 +3167,7 @@ add_function_test(
     TestHydroelastic,
     "test_scan_with_total_under_captures",
     test_scan_with_total_under_captures,
-    devices=cuda_devices,
+    devices=get_test_devices(),
 )
 
 add_function_test(
@@ -3899,7 +3903,7 @@ add_function_test(
     TestHydroelastic,
     "test_capture_on_a_poll_step",
     test_capture_on_a_poll_step,
-    devices=cuda_devices,
+    devices=get_test_devices(),
 )
 
 

@@ -213,7 +213,7 @@ class Example:
             )
 
             # With an odd substep count, copy instead of swapping on the last
-            # substep so every CUDA graph replay starts from state_0.
+            # substep so every graph replay starts from state_0.
             if self.sim_substeps % 2 == 1 and last_substep:
                 self.state_0.assign(self.state_1)
             else:

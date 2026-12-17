@@ -186,8 +186,7 @@ class Example:
         # Attach the model to the viewer for visualization
         self.viewer.set_model(self.model)
 
-        # Capture the simulation graph if running on CUDA
-        # NOTE: This only has an effect on GPU devices
+        # Capture the simulation graph
         self.graph = None
         self.capture()
 
@@ -200,10 +199,13 @@ class Example:
 
     def capture(self):
         self.graph = None
-        if self.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
+            # Recording simulate() doesn't step the simulation, so keep its step count.
+            sim_steps = self.sim_steps
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
+            self.sim_steps = sim_steps
 
     def simulate(self):
         for _ in range(self.sim_substeps):

@@ -158,8 +158,6 @@ class TestRedundantRowShift(NewtonTestCase):
 
     def test_04_graph_capture(self):
         """Check that the shifts are recomputed from the current matrices when replaying a captured graph."""
-        if not wp.get_device(self.device).is_cuda:
-            self.skipTest("Requires a CUDA device")
         problem = RedundantProblem(dims=[12], offsets=[0], num_rows=[8], num_redundant=[2], device=self.device)
         for reuse in (False, True):
             with self.subTest(reuse=reuse):

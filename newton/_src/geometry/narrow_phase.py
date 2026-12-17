@@ -3381,7 +3381,7 @@ class NarrowPhase:
                 read those counters themselves.  Overhead is one extra kernel
                 launch per collision pass (roughly a few µs of launch latency on
                 CUDA; the kernel body is a handful of scalar comparisons on one
-                thread).  Disable in hot loops or CUDA graph capture once buffer
+                thread).  Disable in hot loops or graph capture once buffer
                 sizes are known to be adequate.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
@@ -5240,12 +5240,12 @@ class NarrowPhase:
 
         # Verify sort-key buffer and sorter match the contact output capacity.
         # Raising instead of silently reallocating keeps this path
-        # CUDA-graph-capturable and consistent with CollisionPipeline.collide().
+        # graph-capturable and consistent with CollisionPipeline.collide().
         if self.deterministic and self._sort_key_array.shape[0] != contact_max:
             raise ValueError(
                 f"Contact output capacity ({contact_max}) does not match the "
                 f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
-                f"The sorter operates over fixed-capacity buffers for CUDA graph capture "
+                f"The sorter operates over fixed-capacity buffers for graph capture "
                 f"compatibility, so the sizes must match exactly."
             )
         if self.deterministic and shape_types.shape[0] > 1 << self._contact_sort_shape_index_bits:

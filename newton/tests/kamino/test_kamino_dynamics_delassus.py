@@ -1597,7 +1597,7 @@ class TestDelassusOperatorSparse(NewtonTestCase):
 
     def test_14_matvec_inside_conditional_graph_body(self):
         """Apply the operator first inside a conditional graph body, where allocation is not allowed."""
-        if not self.default_device.is_cuda or not wp.is_conditional_graph_supported():
+        if self.default_device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("Conditional CUDA graphs are required")
         builder = make_basics_heterogeneous_builder(dynamic_joints=self.dynamic_joints, implicit_pd=self.dynamic_joints)
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))

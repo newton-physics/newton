@@ -29,7 +29,7 @@ Unloaded regions and saturated friction with opposing slip release history;
 saturation alone does not. All matching tolerances are internal so correction
 strength is the only new user control.
 
-Sorting body pairs makes construction local to a pair and preserves CUDA graph
+Sorting body pairs makes construction local to a pair and preserves graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
 

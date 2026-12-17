@@ -328,7 +328,7 @@ class ActuatorControlBase:
         raise NotImplementedError(f"{type(self).__name__} must implement is_stateful")
 
     def is_graphable(self) -> bool:
-        """Return True if compute() can be captured in a CUDA graph."""
+        """Return True if compute() can be captured in a graph."""
         raise NotImplementedError(f"{type(self).__name__} must implement is_graphable")
 
     def state(self, num_actuators: int, device: wp.Device) -> ActuatorControlBase.State | None:

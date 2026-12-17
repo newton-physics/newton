@@ -3291,11 +3291,11 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
                 arrays.joint_f,
             )
 
-    def test_eval_inverse_dynamics_passive_cuda_graph_capture(self):
+    def test_eval_inverse_dynamics_passive_graph_capture(self):
         """Internally allocated scratch remains valid in a captured graph."""
-        if self.device is None or not self.device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        if not wp.is_mempool_enabled(self.device):
+        if self.device is None:
+            self.skipTest("No device available")
+        if self.device.is_cuda and not wp.is_mempool_enabled(self.device):
             self.skipTest("CUDA graph capture requires the memory pool")
 
         builder = self._build_two_link_articulation(

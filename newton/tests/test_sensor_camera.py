@@ -488,13 +488,10 @@ class TestSensorCamera(unittest.TestCase):
 
     def test_ambient_light_survives_first_render_capture(self) -> None:
         """Preserve ambient lighting and subsequent color changes when the first render is captured."""
-        devices = [device for device in get_test_devices() if device.is_cuda]
-        if not devices:
-            self.skipTest("Requires CUDA graph capture")
         srgb = np.array([0.25, 0.5, 0.75])
         albedo = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
 
-        for device in devices:
+        for device in get_test_devices():
             with self.subTest(device=device):
                 model = self._sphere_world_builder().finalize(device=device)
                 camera = SensorCamera(model)
@@ -1150,7 +1147,7 @@ class TestSensorCamera(unittest.TestCase):
 
                 # Reselecting views reuses free slots without moving the storage, so a graph captured
                 # earlier renders the new rays.
-                if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device):
+                if not wp.get_device(device).is_cuda or wp.is_mempool_enabled(device):
                     depth = camera.allocate_image_depth()
                     camera.update(state, depth_image=depth)
                     with wp.ScopedCapture(device=device) as capture:
@@ -1222,7 +1219,8 @@ class TestSensorCamera(unittest.TestCase):
                 camera = SensorCamera(model, cameras="pinhole", width=8, height=8)
                 self.assertEqual(camera._camera_rays.size, 0)
                 depth = camera.allocate_image_depth()
-                focal = model.camera_focal_length.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                focal = model.camera_focal_length.numpy().copy()
 
                 camera.update(state, depth_image=depth)
                 self.assertEqual(float(depth.numpy()[0][corner]), 0.0)
@@ -1230,7 +1228,7 @@ class TestSensorCamera(unittest.TestCase):
                 camera.update(state, depth_image=depth)
                 self.assertGreater(float(depth.numpy()[0][corner]), 2.0)
 
-                if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device):
+                if not wp.get_device(device).is_cuda or wp.is_mempool_enabled(device):
                     model.camera_focal_length.assign(focal)
                     with wp.ScopedCapture(device=device) as capture:
                         camera.update(state, depth_image=depth)
@@ -2388,11 +2386,8 @@ class TestSensorCamera(unittest.TestCase):
                     np.testing.assert_array_equal(tiled.numpy(), expected_tiled)
 
     def test_utils_depth_helpers_capture_array_ranges(self) -> None:
-        """Reuse device-resident ranges and output buffers during CUDA graph replay."""
-        devices = [d for d in get_test_devices() if wp.get_device(d).is_cuda]
-        if not devices:
-            self.skipTest("Requires CUDA graph capture")
-        for device in devices:
+        """Reuse device-resident ranges and output buffers during graph replay."""
+        for device in get_test_devices():
             depth = wp.array([[[1.0, 2.0]]], dtype=wp.float32, device=device)
             depth_range = wp.array([0.0, 4.0], dtype=wp.float32, device=device)
             rgba = SensorCamera.Utils.to_rgba_from_depth(depth, depth_range=depth_range)

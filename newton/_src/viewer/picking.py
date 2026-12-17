@@ -191,7 +191,7 @@ class Picking:
             self._set_pick_state_field("picking_target_world", target)
 
     def _set_pick_state_field(self, name: str, value) -> None:
-        # Writes in place, so CUDA graphs that captured apply_force() see the change.
+        # Writes in place, so graphs that captured apply_force() see the change.
         pick_state = self._pick_state.numpy()
         pick_state[0][name] = value
         self._pick_state.assign(pick_state)
@@ -202,7 +202,7 @@ class Picking:
         The wrench is accumulated into :attr:`State.body_f <newton.State.body_f>`,
         so call this after the state's forces are cleared and before the solver
         step. Does nothing when no body is picked. The kernel is launched even
-        then, so this call can be captured in a CUDA graph.
+        then, so this call can be captured in a graph.
 
         Args:
             state: The simulation state to read the picked body's pose and

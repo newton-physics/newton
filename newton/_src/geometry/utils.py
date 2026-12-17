@@ -1098,7 +1098,7 @@ def scan_with_total(
 
     Pass ``scratch`` (a zeroed ``int64`` array of at least ``_scan_scratch_size(counts.shape[0], device)``
     entries, allocated once by the caller) to read and write only the first ``num_elements[0]`` entries in
-    one launch with no allocation, which any CUDA graph capture can record. Scans sharing a scratch must
+    one launch with no allocation, which any graph capture can record. Scans sharing a scratch must
     run one at a time; each leaves it zeroed. Without it the whole buffer is scanned with
     :func:`warp.utils.array_scan`.
 

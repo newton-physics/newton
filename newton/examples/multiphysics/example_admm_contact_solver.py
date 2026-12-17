@@ -171,16 +171,12 @@ class Example:
         self.capture()
 
     def capture(self):
-        if not self.model.device.is_cuda:
-            self.graph = None
-            return
-
         with wp.ScopedDevice(self.model.device):
             with wp.ScopedCapture() as capture:
                 self.simulate()
         self.graph = capture.graph
         if self.graph is None:
-            raise RuntimeError(f"CUDA graph capture failed on device {self.model.device}")
+            raise RuntimeError(f"Graph capture failed on device {self.model.device}")
 
     def simulate(self):
         for _ in range(self.sim_substeps):

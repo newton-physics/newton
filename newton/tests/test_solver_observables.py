@@ -231,11 +231,9 @@ class TestSolverObservables(unittest.TestCase):
 
     def test_select_graph_substeps(self):
         """Capture a fixed schedule of shared subsets without changing skipped arrays."""
-        if not wp.is_cuda_available():
-            self.skipTest("CUDA graph capture requires a CUDA device")
         builder = newton.ModelBuilder()
         builder.add_body(mass=0.0)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         solver = ContactSolver(model)
         kinds = newton.solvers.SolverBase.ObservableKind
         observables = solver.observables(kinds={kinds.BODY_QDD, kinds.BODY_PARENT_F})
@@ -257,9 +255,9 @@ class TestSolverObservables(unittest.TestCase):
 
     def test_select_conditional_graph(self):
         """Preserve skipped custom fields and share contact binding through a conditional graph."""
-        if not wp.is_cuda_available() or not wp.is_conditional_graph_supported():
+        model = newton.ModelBuilder().finalize()
+        if model.device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("Conditional CUDA graphs are unavailable")
-        model = newton.ModelBuilder().finalize(device="cuda:0")
         pipeline = newton.CollisionPipeline(model, rigid_contact_max=2, soft_contact_max=0)
         contacts = pipeline.contacts()
         solver = CustomContactSolver(model)
@@ -586,10 +584,8 @@ class TestSolverObservables(unittest.TestCase):
         mujoco.validate_observables(observables.select(set()), contacts)
 
     def test_graph_reuses_preallocated_output(self):
-        """Reuse a preallocated output across CUDA graph replays."""
-        if not wp.is_cuda_available():
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        model = newton.ModelBuilder().finalize(device="cuda:0")
+        """Reuse a preallocated output across graph replays."""
+        model = newton.ModelBuilder().finalize()
         pipeline = newton.CollisionPipeline(model, rigid_contact_max=3, soft_contact_max=0)
         contacts = pipeline.contacts()
         solver = ContactSolver(model)
@@ -605,9 +601,9 @@ class TestSolverObservables(unittest.TestCase):
 
     def test_conditional_graph_uses_preallocated_output(self):
         """Use contact observables in a conditional graph without allocating there."""
-        if not wp.is_cuda_available() or not wp.is_conditional_graph_supported():
+        model = newton.ModelBuilder().finalize()
+        if model.device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("Conditional CUDA graphs are unavailable")
-        model = newton.ModelBuilder().finalize(device="cuda:0")
         pipeline = newton.CollisionPipeline(model, rigid_contact_max=3, soft_contact_max=0)
         contacts = pipeline.contacts()
         solver = ContactSolver(model)

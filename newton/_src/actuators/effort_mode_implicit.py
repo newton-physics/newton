@@ -907,8 +907,8 @@ class _EffortModeImplicit:
         self._bias_velocity = wp.zeros(self._num_actuators, dtype=wp.float64, device=device)
         self._joint_dof_count = int(model.joint_dof_count)
 
-        # One thread block per group on CUDA when the group is large enough and
-        # fits a tile, one thread per group otherwise.
+        # The block solve gathers per-lane values with wp.tile(), which needs
+        # cooperative block execution. CPU uses the per-thread solve.
         self._block_kernel = None
         tile = max(32, ((max_ng + 15) // 16) * 16)
         if wp.get_device(device).is_cuda and _BLOCK_SOLVE_MIN_ROWS <= max_ng and tile <= _BLOCK_SOLVE_MAX_ROWS:

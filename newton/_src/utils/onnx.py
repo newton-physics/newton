@@ -35,7 +35,7 @@ def load_onnx_runtime(
     Warp-NN's deprecated constructor overrides. Leave the source file intact.
     This preserves the existing batch override; it does not rewrite batch
     constants baked into graph operators. Prefer exports with dynamic batch
-    axes. Call the runtime with the intended inputs before CUDA graph capture.
+    axes. Call the runtime with the intended inputs before graph capture.
     """
     try:
         import onnx  # noqa: PLC0415

@@ -14,7 +14,7 @@ contact as a surface: every shape carries a pressure field that grows with
 depth below its surface, and where two shapes overlap, the contact force is
 the pressure integrated over the surface on which both pressures are equal.
 The model follows the pressure-field contact model of Elandt et al. (2019);
-Newton's GPU implementation based on signed distance fields is described in
+Newton's implementation based on signed distance fields is described in
 Röstel et al. (2026).
 
 .. figure:: ../images/hydroelastic_contact.svg
@@ -121,7 +121,7 @@ Both shapes in a pair must have ``is_hydroelastic=True`` and SDF data:
 - For primitive shapes, set ``sdf_max_resolution`` or ``sdf_target_voxel_size``
   on :class:`~ModelBuilder.ShapeConfig`.
 - For mesh shapes, use closed, volumetric meshes and call
-  :meth:`Mesh.build_sdf` on CUDA before finalizing the model.
+  :meth:`Mesh.build_sdf` on the simulation device before finalizing the model.
 - For non-unit shape scale, the attached SDF must be scale-baked.
 - Planes, heightfields, and non-watertight meshes are not supported.
 
@@ -148,15 +148,14 @@ overlapping copies of the same mesh, so they share one SDF:
     import newton
     import warp as wp
 
-    with wp.ScopedDevice("cuda:0"):
-        mesh = newton.Mesh.create_box(0.02, duplicate_vertices=False)
-        mesh.build_sdf(max_resolution=64, margin=0.005)
-        builder = newton.ModelBuilder()
-        cfg = newton.ModelBuilder.ShapeConfig(is_hydroelastic=True, kh=2.0e9, gap=0.0)
-        builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.039), wp.quat_identity()))
-        builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
-        model = builder.finalize()
+    mesh = newton.Mesh.create_box(0.02, duplicate_vertices=False)
+    mesh.build_sdf(max_resolution=64, margin=0.005)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(is_hydroelastic=True, kh=2.0e9, gap=0.0)
+    builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.039), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
+    model = builder.finalize()
 
 Set ``gap`` explicitly: an omitted value inherits ``builder.rigid_gap``
 (0.1 m by default), which makes Newton generate force-free speculative contacts

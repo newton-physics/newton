@@ -2213,7 +2213,7 @@ def scatter_particle_body_contact_force_and_hessian(
     Launched once per color per iteration with ``dim = worker_count``, a host-static grid no larger
     than the capacity. Each worker strides over the active records ``tid, tid + worker_count, ...``
     read from the device-side count, so the work follows the active count rather than the capacity
-    and the launch stays CUDA-graph safe. A record is evaluated only when one of its corners has the
+    and the launch stays graph-safe. A record is evaluated only when one of its corners has the
     active color, so the evaluations per iteration equal the per-particle gather's (one per corner
     incidence) but run one record per thread. Contributions are added with atomics, so the summation
     order follows scheduling; deterministic modes use

@@ -7,8 +7,8 @@ Provides the machinery to reorder contact arrays into a canonical,
 deterministic order after the narrow-phase collision pipeline has
 written contacts in GPU-scheduling-dependent order.
 
-The sort always operates over the full pre-allocated buffer (for CUDA
-graph capture compatibility).  Unused slots beyond ``contact_count``
+The sort always operates over the full pre-allocated buffer (for graph
+capture compatibility).  Unused slots beyond ``contact_count``
 are filled with ``0x7FFFFFFFFFFFFFFF`` so they sort to the end.
 """
 
@@ -252,7 +252,7 @@ class ContactSorter:
 
     Pre-allocates double-buffer arrays and permutation indices at construction
     time so that the per-frame :meth:`sort_simple` / :meth:`sort_full` calls
-    are allocation-free and fully CUDA-graph-capturable (no host synchronization).
+    are allocation-free and fully graph-capturable (no host synchronization).
 
     The radix sort always runs over the full *capacity* buffer.  Slots beyond
     the active ``contact_count`` are filled with a sentinel key

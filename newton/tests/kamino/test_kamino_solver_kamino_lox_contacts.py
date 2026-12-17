@@ -414,14 +414,12 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
             for name in world_residuals + dual_residuals:
                 self.assertTrue(np.isfinite(getattr(metrics, name).numpy()).all(), name)
 
-    def test_spatial_contact_cuda_graph_replay(self):
-        """Replay combined compliant spatial contact laws from a CUDA graph, with and without conditional nodes."""
-        if not self.default_device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device.")
+    def test_spatial_contact_graph_replay(self):
+        """Replay combined compliant spatial contact laws from a graph, with and without conditional nodes."""
         cases = [(method, True) for method in _PROJECTION_SCHEDULES] + [("jacobi", False)]
         for method, use_graph_conditionals in cases:
             with self.subTest(method=method, use_graph_conditionals=use_graph_conditionals):
-                if use_graph_conditionals and not wp.is_conditional_graph_supported():
+                if use_graph_conditionals and self.default_device.is_cuda and not wp.is_conditional_graph_supported():
                     self.skipTest("CUDA conditional graph nodes require CUDA 12.4 or newer.")
                 model = self._sphere(
                     gap=-0.002,
@@ -441,7 +439,8 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
                 contacts = self._collide(model, state_in, stiffness=1000.0)
                 control = model.control()
                 solver.step(state_in, state_out, control, contacts, dt=0.01)
-                expected = state_out.body_qd.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                expected = state_out.body_qd.numpy().copy()
                 with wp.ScopedCapture(device=self.default_device) as capture:
                     solver.step(state_in, state_out, control, contacts, dt=0.01)
                 for _ in range(2):

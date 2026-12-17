@@ -1362,8 +1362,6 @@ def test_free_anchor_rotated_after_construction(test, device, solve_mode="serial
     solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
     np.testing.assert_allclose(_run_anchored_sphere(model, solver, steps, dt), expected, rtol=0.0, atol=2.0e-4)
 
-    if not wp.get_device(device).is_cuda:
-        return
     model = _anchored_sphere(device, wp.quat_identity(), gravity)
     solver = SolverSteel(model, solve_mode=solve_mode, iterations=64, articulated_contact_response=response)
     pipeline = newton.CollisionPipeline(model)
@@ -1969,7 +1967,7 @@ add_function_test(
     TestSteelContactObservable,
     "test_overflowing_contact_count_stays_in_the_rigid_rows_captured",
     test_overflowing_contact_count_stays_in_the_rigid_rows,
-    devices=cuda_devices,
+    devices=all_devices,
     capture=True,
 )
 
@@ -1986,7 +1984,7 @@ add_function_test(
     TestSteelContactObservable,
     "test_contact_f_in_a_captured_graph",
     test_contact_f_in_a_captured_graph,
-    devices=cuda_devices,
+    devices=all_devices,
 )
 
 
@@ -2040,7 +2038,7 @@ add_function_test(
     TestSteelContactObservable,
     "test_sleeping_contact_f_in_a_captured_graph",
     test_sleeping_contact_f_in_a_captured_graph,
-    devices=cuda_devices,
+    devices=all_devices,
 )
 
 
@@ -2050,9 +2048,6 @@ add_function_test(
     test_contact_f_of_compliant_hydroelastic_rows,
     devices=cuda_devices,
 )
-
-
-_DEVICE = "cuda:0"
 
 
 def _cylinder_foot(builder, pos, mass=1.0, num_cyl=7, radius=0.02, half_height=0.015):
@@ -2073,7 +2068,6 @@ def _cylinder_foot(builder, pos, mass=1.0, num_cyl=7, radius=0.02, half_height=0
     return body
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "SolverSteel requires CUDA")
 class TestSteelPersistentContacts(unittest.TestCase):
     def test_combined_history_reset_replays_with_changed_world_mask(self):
         """Capture contact-matching and solver resets with a live device mask."""
@@ -2082,7 +2076,7 @@ class TestSteelPersistentContacts(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.replicate(template, 2, spacing=(1.0, 0.0, 0.0))
         builder.add_ground_plane()
-        model = builder.finalize(device=_DEVICE)
+        model = builder.finalize()
         pipeline = newton.CollisionPipeline(model, contact_matching="latest")
         solver = SolverSteel(model, contact_warmstart=True)
         state, output = model.state(), model.state()
@@ -2116,7 +2110,7 @@ class TestSteelPersistentContacts(unittest.TestCase):
             self.assertTrue(np.all(matches[worlds == selected] < 0))
             self.assertTrue(np.all(matches[worlds == 1 - selected] >= 0))
 
-    def _seed_rotating_contact(self, friction, *, oblique=False, rotated=False, device=_DEVICE):
+    def _seed_rotating_contact(self, friction, *, oblique=False, rotated=False, device=None):
         """Prepare a cached friction impulse and move its normal across a basis seam."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.X, gravity=wp.vec3(0.0))
         builder.add_ground_plane()
@@ -2146,8 +2140,8 @@ class TestSteelPersistentContacts(unittest.TestCase):
         solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
         # Material edits reach the solver through a notification, which discards the carried
         # contact impulses; keep their row layout so both carriers are seeded below.
-        row_type = solver._ws_prev_mf_row_type.numpy()
-        row_parent = solver._ws_prev_mf_row_parent.numpy()
+        row_type = solver._ws_prev_mf_row_type.numpy().copy()
+        row_parent = solver._ws_prev_mf_row_parent.numpy().copy()
         model.shape_material_mu.fill_(friction)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         solver._ws_prev_mf_row_type.assign(row_type)
@@ -4126,24 +4120,19 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
                     np.testing.assert_array_equal(state.body_qd.numpy()[body], body_qd[body])
         self.assertTrue(np.isfinite(states[0].body_q.numpy()[box]).all())
 
-    @unittest.skipUnless(wp.is_cuda_available(), "graph capture requires CUDA")
     def test_jointless_kinematic_body_publishes_its_prescribed_state(self):
         """Pass jointless kinematic bodies' input poses and velocities through every step, eager and captured."""
-        for response in ("immediate", "propagation"):
-            for capture in (False, True):
-                with self.subTest(response=response, capture=capture):
-                    self._published(wp.get_cuda_device(), capture, articulated_contact_response=response)
+        for device in ("cpu", "cuda:0") if wp.is_cuda_available() else ("cpu",):
+            for response in ("immediate", "propagation"):
+                for capture in (False, True):
+                    with self.subTest(device=device, response=response, capture=capture):
+                        self._published(device, capture, articulated_contact_response=response)
 
-    def test_jointless_kinematic_body_publishes_its_prescribed_state_cpu(self):
-        """Pass jointless kinematic bodies' input poses and velocities through CPU steps beside a free body."""
-        self._published("cpu")
-
-    @unittest.skipUnless(wp.is_cuda_available(), "friction patches require CUDA")
     def test_jointless_kinematic_floor_velocity_leaves_patch_friction_unchanged(self):
         """Hold a box at the Coulomb limit on a jointless kinematic floor the same for any published floor velocity."""
         mu, mass, half = 0.5, 2.0, 0.05
 
-        def run(floor_velocity):
+        def run(device, floor_velocity):
             builder = newton.ModelBuilder()
             floor = builder.add_link(is_kinematic=True)
             builder.add_shape_box(
@@ -4162,7 +4151,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
                 hz=half,
                 cfg=newton.ModelBuilder.ShapeConfig(mu=mu, density=mass / (2 * half) ** 3),
             )
-            model = builder.finalize(device=wp.get_cuda_device())
+            model = builder.finalize(device=device)
             solver = SolverSteel(model, friction_anchor_beta=0.2)
             pipeline = newton.CollisionPipeline(model)
             contacts = pipeline.contacts()
@@ -4184,14 +4173,15 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
                 states.reverse()
             return np.array(kept), states[0].body_q.numpy()[box], states[0].body_qd.numpy()[box]
 
-        kept, box_q, box_qd = run(0.0)
-        self.assertGreater(kept.min(), 0)
-        for floor_velocity in (-0.3, -3.0):
-            with self.subTest(floor_velocity=floor_velocity):
-                moving_kept, moving_q, moving_qd = run(floor_velocity)
-                np.testing.assert_array_equal(moving_kept, kept)
-                np.testing.assert_array_equal(moving_q, box_q)
-                np.testing.assert_array_equal(moving_qd, box_qd)
+        for device in ("cpu", "cuda:0") if wp.is_cuda_available() else ("cpu",):
+            kept, box_q, box_qd = run(device, 0.0)
+            self.assertGreater(kept.min(), 0)
+            for floor_velocity in (-0.3, -3.0):
+                with self.subTest(device=device, floor_velocity=floor_velocity):
+                    moving_kept, moving_q, moving_qd = run(device, floor_velocity)
+                    np.testing.assert_array_equal(moving_kept, kept)
+                    np.testing.assert_array_equal(moving_q, box_q)
+                    np.testing.assert_array_equal(moving_qd, box_qd)
 
     def test_model_without_joints_publishes_its_prescribed_state(self):
         """Pass a jointless kinematic body's state through a step of a model that has no joints."""

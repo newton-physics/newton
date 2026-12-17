@@ -229,7 +229,7 @@ class BvhResources:
     from the displayed live state; solver-owned structures are inspected as-is.
     History does not retain BVHs, so diagnostics are hidden during replay.
 
-    CUDA graphs cache refit, traversal, and line generation by buffer identity.
+    Graphs cache refit, traversal, and line generation by buffer identity.
     Lines stay on the device when CUDA/GL interop is available; focusing performs
     a separate full-bounds reduction with only six floats returned to the host.
     """
@@ -801,21 +801,18 @@ class BvhResources:
             )
             wp.launch(_bounds_lines, dim=(budget, 12), inputs=args, outputs=[starts, ends], device=device)
 
-        if device.is_cuda:
-            if signature != self._signature:
-                if signature not in self._graphs:
-                    # Retain both state buffers used by double-buffered solvers.
-                    # Compile before capture; never allocate in the replay path.
+        if signature != self._signature:
+            if signature not in self._graphs:
+                # Retain both state buffers used by double-buffered solvers.
+                # Compile before capture; never allocate in the replay path.
+                launch()
+                with wp.ScopedCapture(device=device) as capture:
                     launch()
-                    with wp.ScopedCapture(device=device) as capture:
-                        launch()
-                    if len(self._graphs) >= 2:
-                        self._graphs.pop(next(iter(self._graphs)))
-                    self._graphs[signature] = capture.graph
-                self._graph, self._signature = self._graphs[signature], signature
-            wp.capture_launch(self._graph)
-        else:
-            launch()
+                if len(self._graphs) >= 2:
+                    self._graphs.pop(next(iter(self._graphs)))
+                self._graphs[signature] = capture.graph
+            self._graph, self._signature = self._graphs[signature], signature
+        wp.capture_launch(self._graph)
         self._line_name = viewer._qualify("bvh_bounds")
         if self._line_name not in viewer.lines or viewer.lines[self._line_name].max_lines < len(starts):
             from .gl.opengl import LinesGL  # noqa: PLC0415

@@ -15,7 +15,7 @@ import warp as wp
 
 import newton
 from newton._src.geometry.sdf_texture import TextureSDFData, texture_sample_sdf
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _DESCRIPTOR_FIELDS = (
     "sdf_box_lower",
@@ -225,14 +225,6 @@ def test_load_rejects_invalid_files(test, device):
             newton.SDF.create_from_file(folder / "good.npz", device=device)
 
 
-def test_load_requires_cuda(test, device):
-    """Loading onto the CPU raises: texture SDFs need CUDA."""
-    with _TempDir() as folder:
-        _sdf(device).save(folder / "sdf.npz")
-        with test.assertRaisesRegex(RuntimeError, "CUDA"):
-            newton.SDF.create_from_file(folder / "sdf.npz", device="cpu")
-
-
 def test_loaded_sdf_drives_hydroelastic_shapes(test, device):
     """A mesh with a loaded SDF works as a hydroelastic shape in a model."""
     mesh = _make_mesh()
@@ -257,14 +249,13 @@ class TestSDFSaveLoad(unittest.TestCase):
     pass
 
 
-_devices = get_cuda_test_devices()
+_devices = get_test_devices()
 for _test in (
     test_round_trip_is_exact,
     test_texture_layouts_save_and_load_alike,
     test_round_trip_baked_scale,
     test_save_failures_raise,
     test_load_rejects_invalid_files,
-    test_load_requires_cuda,
     test_loaded_sdf_drives_hydroelastic_shapes,
 ):
     add_function_test(TestSDFSaveLoad, _test.__name__, _test, devices=_devices)

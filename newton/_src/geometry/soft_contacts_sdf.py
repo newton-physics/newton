@@ -41,7 +41,7 @@ from .utils import WARP_DETERMINISM_OFF
 # option, which rejects some of them.
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
-# Fixed iteration counts -> data-independent loops -> CUDA-graph-capturable. Tuned against a
+# Fixed iteration counts -> data-independent loops -> graph-capturable. Tuned against a
 # brute-force grid reference
 # (newton/tests/test_collision_pipeline.py, TestFullSurfaceSoftContact): edge golden-section is
 # accurate (~1e-4); the face
@@ -558,7 +558,7 @@ def _emit_soft_ef_contact(
     particle pass. ``tid_base`` offsets this pass's thread ids into the shared tids array so the
     three passes (particle / edge / face) never alias the same tids slot: particle uses ``[0, ...)``,
     edge ``[n_particle_pairs, ...)``, face ``[n_particle_pairs + n_edge_pairs, ...)``. The offsets
-    are static (pair counts fixed at pipeline init), so this stays CUDA-graph-capturable.
+    are static (pair counts fixed at pipeline init), so this stays graph-capturable.
 
     The counter is incremented even when the record overflows ``soft_contact_max`` (the write is
     guarded); ``counter_increment`` returns -1 in that case."""

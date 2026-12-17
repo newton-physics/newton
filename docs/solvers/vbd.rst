@@ -113,11 +113,11 @@ second is not. The constructor therefore raises ``ValueError`` when the
 matching, and also when ``rigid_contact_history=True`` meets an owned pipeline
 without matching.
 
-For CUDA graph capture keep the same order, pipeline, contacts, solver, all
+For graph capture keep the same order, pipeline, contacts, solver, all
 before capture. Body-body contact state is pre-sized from the pipeline's
 published rigid contact maximum and body-particle contact state from the
 particle-shape pair count; both grow from :class:`~newton.Contacts` on the first step.
-During capture that growth needs Warp's stream-ordered memory pool, otherwise
+During CUDA capture that growth needs Warp's stream-ordered memory pool, otherwise
 the solver raises and asks you to pre-size. ``rigid_contact_history=True``
 needs its warm-start buffers allocated before capture, on every device:
 construct the :class:`~newton.CollisionPipeline` before the solver, which

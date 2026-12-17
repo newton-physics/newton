@@ -7269,7 +7269,7 @@ def update_body_velocity(
         body_qd: Output body velocities (spatial vectors, world frame), bound to state_out.
         body_qd_mirror: Output body velocities, bound to state_in. Mirrors body_qd so the
             next step's forward integrator sees the finalized velocity even when the
-            caller's Python-level state swap is not recorded in a captured CUDA graph.
+            caller's Python-level state swap is not recorded in a captured graph.
         body_q_out: Output body transforms (state_out), fused copy of body_q.
     """
     tid = wp.tid()
@@ -7296,7 +7296,7 @@ def update_body_velocity(
 
     body_qd[tid] = wp.spatial_vector(v, omega)
 
-    # Mirror to state_in (CUDA-graph-capture safety).
+    # Mirror to state_in (graph-capture safety).
     body_qd_mirror[tid] = wp.spatial_vector(v, omega)
 
     # Advance body_q_prev for next step (for kinematic bodies this is the only write).

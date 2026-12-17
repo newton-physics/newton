@@ -204,7 +204,7 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
             return snapshots
 
     baseline = run(False)
-    for captured in (False, True) if device.is_cuda else (False,):
+    for captured in (False, True):
         for first, second in zip(baseline, run(captured), strict=True):
             for name in first:
                 np.testing.assert_array_equal(first[name], second[name], err_msg=name)

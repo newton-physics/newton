@@ -59,7 +59,7 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
             matrix[np.diag_indices(n)] = np.sum(np.abs(matrix), axis=1) + 1.0
             matrices.append(matrix)
             vectors.append(rng.standard_normal(n).astype(np.float32))
-        for parallel in (False, True) if self.default_device.is_cuda else (False,):
+        for parallel in (False, True):
             with self.subTest(parallel=parallel):
                 info = DenseSquareMultiLinearInfo()
                 info.finalize(dimensions=capacities, dtype=wp.float32, device=self.default_device)
@@ -81,18 +81,18 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
                 x = wp.zeros_like(b)
                 solver.compute(data)
                 solver.solve(b, x)
-                result = x.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                result = x.numpy().copy()
                 np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5)
                 x.assign(rhs)
                 solver.solve_inplace(x)
                 np.testing.assert_allclose(x.numpy(), expected, rtol=1.0e-4, atol=1.0e-5)
-                if self.default_device.is_cuda:
-                    with wp.ScopedCapture(device=self.default_device) as capture:
-                        solver.compute(data)
-                        solver.solve(b, x)
-                    for _ in range(2):
-                        wp.capture_launch(capture.graph)
-                    np.testing.assert_array_equal(x.numpy(), result)
+                with wp.ScopedCapture(device=self.default_device) as capture:
+                    solver.compute(data)
+                    solver.solve(b, x)
+                for _ in range(2):
+                    wp.capture_launch(capture.graph)
+                np.testing.assert_array_equal(x.numpy(), result)
 
     @staticmethod
     def _run_rcm(matrix: np.ndarray, device, use_cuda_graph: bool = False) -> np.ndarray:
@@ -157,7 +157,7 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
 
         for device in devices:
             with self.subTest(device=device):
-                permutation = self._run_rcm(matrix, device, use_cuda_graph=device.is_cuda)
+                permutation = self._run_rcm(matrix, device, use_cuda_graph=True)
 
                 np.testing.assert_array_equal(np.sort(permutation), np.arange(n))
                 self.assertEqual(self._path_bandwidth(permutation, paths), 1)
@@ -250,9 +250,6 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
 
     def test_unlaunched_capture_recomputes_permutation(self):
         """Recompute RCM after a captured initialization is never launched."""
-        if not self.default_device.is_cuda:
-            self.skipTest("CUDA graph capture is required")
-
         n = 8
         matrix = np.eye(n, dtype=np.float32) * 2.0
         indices = np.arange(n - 1)
@@ -299,6 +296,37 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
         expected = np.linalg.solve(matrix, rhs)
         np.testing.assert_allclose(result_wp.numpy(), expected, rtol=1.0e-4, atol=1.0e-5)
 
+    def test_capture_after_unlaunched_capture_replays_reordering(self):
+        """Replay a capture recorded after an unlaunched one with a computed permutation."""
+        n = 8
+        matrix = np.eye(n, dtype=np.float32) * 2.0
+        indices = np.arange(n - 1)
+        matrix[indices, indices + 1] = -0.25
+        matrix[indices + 1, indices] = -0.25
+        rhs = np.arange(1, n + 1, dtype=np.float32)
+
+        info = DenseSquareMultiLinearInfo()
+        info.finalize(dimensions=[n], dtype=wp.float32, device=self.default_device)
+        matrix_wp = wp.array(matrix.reshape(1, -1), dtype=wp.float32, device=self.default_device)
+        rhs_wp = wp.array(rhs, dtype=wp.float32, device=self.default_device)
+        result_wp = wp.zeros(n, dtype=wp.float32, device=self.default_device)
+        operator = DenseLinearOperatorData(info=info, mat=matrix_wp)
+        solver = LLTBlockedRCMSolver(operator=operator, block_size=4, device=self.default_device)
+
+        # Warm kernel modules, then invalidate the cached permutation before capture.
+        solver.compute(matrix_wp)
+        solver.reset()
+        with wp.ScopedCapture(self.default_device):
+            solver.compute(matrix_wp)
+        with wp.ScopedCapture(self.default_device) as capture:
+            solver.compute(matrix_wp)
+            solver.solve(rhs_wp, result_wp)
+        wp.capture_launch(capture.graph)
+
+        np.testing.assert_array_equal(solver._rcm_scratch["permutation_valid"].numpy(), [1])
+        expected = np.linalg.solve(matrix, rhs)
+        np.testing.assert_allclose(result_wp.numpy(), expected, rtol=1.0e-4, atol=1.0e-5)
+
     def test_parallel_factorization_with_partial_tile(self):
         """Handle partial tiles and clear panels removed between factorizations."""
         for n, batch_size in ((33, 1), (65, 1), (33, 18), (65, 18)):
@@ -339,7 +367,7 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
                     np.testing.assert_allclose(np.tril(factor), np.eye(n) * np.sqrt(2.0), rtol=1.0e-6, atol=0.0)
 
     def test_cached_permutation_on_cpu_fallback(self):
-        """Verify the CPU fallback reuses a cached permutation."""
+        """Verify the CPU fallback reuses a cached permutation, also in captures, and recomputes it when invalid."""
         device = wp.get_device("cpu")
         n = 8
 
@@ -392,6 +420,36 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
         )
         recompute()
         self.assertFalse(np.array_equal(recomputed.numpy(), cached))
+
+        # A capture records the launch that sets the reorder flags without running it, so the
+        # traversal must be recorded whatever the flags hold, here zeros.
+        captured = wp.zeros_like(permutation)
+        capture_scratch = rcm_batch.allocate_rcm_batch_scratch(n, 1, device)
+        capture_scratch["reorder_active"].zero_()
+        captured_reorder = rcm_batch.create_rcm_batch_launch(
+            A_flat=matrix_wp,
+            perm_flat=captured,
+            dims=dims,
+            vio=offsets,
+            scratch=capture_scratch,
+            num_blocks=1,
+            max_dim=n,
+            use_cuda_graph=False,
+            device=device,
+        )
+        with wp.ScopedCapture(device) as capture:
+            captured_reorder()
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(captured.numpy(), recomputed.numpy())
+
+        # Replays keep the cached permutation, and compute a new one once the cache is invalid.
+        with wp.ScopedCapture(device) as cached_capture:
+            reorder()
+        wp.capture_launch(cached_capture.graph)
+        np.testing.assert_array_equal(permutation.numpy(), cached)
+        scratch["permutation_valid"].zero_()
+        wp.capture_launch(cached_capture.graph)
+        np.testing.assert_array_equal(permutation.numpy(), recomputed.numpy())
 
     def test_empty_block_is_skipped(self):
         """Verify a block emptied after a cached ordering leaves the shared scratch buffers untouched."""

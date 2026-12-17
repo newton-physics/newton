@@ -77,10 +77,9 @@ class TestTendonState(unittest.TestCase):
                         advance = partial(step_pair, solver, state, output, control)
                         advance()
                         initial_rest = state.tendon_segment_material_length.numpy().copy()
-                        if device.is_cuda:
-                            with wp.ScopedCapture(device=device) as capture:
-                                advance()
-                            advance = partial(wp.capture_launch, capture.graph)
+                        with wp.ScopedCapture(device=device) as capture:
+                            advance()
+                        advance = partial(wp.capture_launch, capture.graph)
                         for _ in range(16):
                             advance()
                         for delta in (solver.tendon_segment_rolling_delta_l, solver.tendon_segment_rolling_delta_r):
@@ -132,11 +131,10 @@ class TestTendonState(unittest.TestCase):
 
                         advance = partial(step_pair, solver, state, output, control)
                         advance()
-                        if device.is_cuda:
-                            with wp.ScopedCapture(device=device) as capture:
-                                advance()
+                        with wp.ScopedCapture(device=device) as capture:
+                            advance()
 
-                            advance = partial(wp.capture_launch, capture.graph)
+                        advance = partial(wp.capture_launch, capture.graph)
 
                         advance()
                         np.testing.assert_allclose(state.tendon_segment_material_length.numpy(), [0.9, 0.9], atol=1e-6)
@@ -330,10 +328,7 @@ class TestTendonState(unittest.TestCase):
 
     def test_captured_reset_uses_updated_baseline(self):
         """Replay one graph after a property update without replacing its history buffers."""
-        devices = wp.get_cuda_devices()
-        if not devices:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        for device in devices:
+        for device in wp.get_devices():
             for world_attached in (False, True):
                 for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
                     with self.subTest(device=device, solver=solver_type.__name__, world_attached=world_attached):

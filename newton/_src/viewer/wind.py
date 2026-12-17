@@ -3,7 +3,7 @@
 
 """
 Wind system for Newton viewer.
-Provides GPU-accelerated wind for particle with CUDA graph support.
+Provides GPU-accelerated wind for particle with graph support.
 """
 
 import warp as wp

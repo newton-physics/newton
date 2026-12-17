@@ -402,14 +402,13 @@ class TestSolverObservableFields(unittest.TestCase):
                 tape.backward(grads={selected.temperature: wp.ones(1, device=device)})
                 np.testing.assert_array_equal(source.grad.numpy(), [2.0])
                 self.assertIs(selected.temperature.grad, observables.temperature.grad)
-                if model.device.is_cuda:
-                    pointer = selected.temperature.ptr
-                    with wp.ScopedCapture(device=device) as capture:
-                        wp.launch(double_values, dim=1, inputs=[source], outputs=[selected.temperature], device=device)
-                    source.fill_(5.0)
-                    wp.capture_launch(capture.graph)
-                    np.testing.assert_array_equal(observables.temperature.numpy(), [10.0])
-                    self.assertEqual(selected.temperature.ptr, pointer)
+                pointer = selected.temperature.ptr
+                with wp.ScopedCapture(device=device) as capture:
+                    wp.launch(double_values, dim=1, inputs=[source], outputs=[selected.temperature], device=device)
+                source.fill_(5.0)
+                wp.capture_launch(capture.graph)
+                np.testing.assert_array_equal(observables.temperature.numpy(), [10.0])
+                self.assertEqual(selected.temperature.ptr, pointer)
 
 
 if __name__ == "__main__":

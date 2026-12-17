@@ -600,7 +600,7 @@ add_function_test(
     TestImplicitMPMRecovery,
     test_captured_query_follows_radius_growth.__name__,
     test_captured_query_follows_radius_growth,
-    devices=get_cuda_test_devices(mode="basic"),
+    devices=get_test_devices(mode="basic"),
 )
 
 # Sparse grids with separate worlds build their per-world volumes on CUDA devices

@@ -13,7 +13,6 @@ from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSpeculativeContacts(unittest.TestCase):
     def test_fast_thin_object(self):
@@ -28,7 +27,7 @@ class TestMuJoCoSpeculativeContacts(unittest.TestCase):
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.156)), mass=0.05)
         builder.add_shape_box(body, hx=0.1, hy=0.01, hz=0.001, cfg=cfg)
         builder.body_qd[body] = wp.spatial_vector(0.0, 0.0, -3.0, 0.0, 0.0, 0.0)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         control = model.control()
         pipeline = newton.CollisionPipeline(model, speculative_contact_gap_max=0.1)
         contacts = pipeline.contacts()
@@ -79,7 +78,7 @@ class TestMuJoCoSpeculativeContacts(unittest.TestCase):
                     hz=0.1,
                     cfg=cfg,
                 )
-                model = builder.finalize(device="cuda:0")
+                model = builder.finalize()
                 state_in, state_out = model.state(), model.state()
                 control = model.control()
                 control.joint_target_q.fill_(0.15)
@@ -131,7 +130,7 @@ class TestMuJoCoSpeculativeContacts(unittest.TestCase):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         builder.add_world(template)
         builder.add_world(template, xform=wp.transform(wp.vec3(1.0, 0.0, 0.0)))
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         state_in, state_out = model.state(), model.state()
         state_in.joint_qd.assign([0.1, 0.0, 0.02, 0.0, 0.0, 0.0] * 2)
         newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
@@ -155,7 +154,7 @@ class TestMuJoCoSpeculativeContacts(unittest.TestCase):
         builder = newton.ModelBuilder()
         body = builder.add_body()
         builder.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         with self.assertRaisesRegex(ValueError, "requires Newton contacts"):
             SolverMuJoCo(model, use_speculative_contacts=True)
         with self.assertRaisesRegex(ValueError, "Euler or implicitfast"):
@@ -175,7 +174,7 @@ class TestMuJoCoSpeculativeContacts(unittest.TestCase):
         builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
         builder.add_world(template)
         builder.add_world(template, xform=wp.transform(wp.vec3(1.0, 0.0, 0.0)))
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         dt = 1.0 / 60.0
         for capture_enabled in (False, True):
             results = []

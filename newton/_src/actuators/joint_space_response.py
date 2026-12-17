@@ -11,7 +11,7 @@ articulation. There are two ways to update it:
   without materializing it, so factorized solvers work too.
 
 Both use preallocated buffers and device kernels, so they can be captured in a
-CUDA graph.
+graph.
 """
 
 from __future__ import annotations
@@ -446,8 +446,8 @@ class JointSpaceResponse:
         solvers work too -- the inverse is recovered one column at a time by
         back-substituting unit vectors.
 
-        That is one solve per DOF, all on device, so this is CUDA-graph
-        capturable if *solve_inverse* is. Call it once outside capture when
+        That is one solve per DOF, all on device, so this is graph-capturable
+        if *solve_inverse* is. Call it once outside capture when
         *dof_map* has a different width than the model's DOF layout; that first
         call resizes the scratch buffers.
 

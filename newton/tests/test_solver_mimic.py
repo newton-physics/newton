@@ -415,11 +415,10 @@ def test_vbd_mimic_shared_reference(test, device):
                 np.testing.assert_allclose(qd, 0.01 / (follower_count + 1), atol=1.0e-5)
 
                 if follower_count == 5 and joint_type == newton.JointType.PRISMATIC:
-                    if device.is_cuda:
-                        # Capture before modifying the model so replay must read the new relationships.
-                        with wp.ScopedCapture(device=device) as capture:
-                            solver.step(state_in, state_out, None, None, 1.0 / 960.0)
-                            solver.step(state_out, state_in, None, None, 1.0 / 960.0)
+                    # Capture before modifying the model so replay must read the new relationships.
+                    with wp.ScopedCapture(device=device) as capture:
+                        solver.step(state_in, state_out, None, None, 1.0 / 960.0)
+                        solver.step(state_out, state_in, None, None, 1.0 / 960.0)
 
                     # Disabled relationships must stop contributing to the body solve.
                     enabled = model.joint_enabled.numpy()
@@ -444,11 +443,7 @@ def test_vbd_mimic_shared_reference(test, device):
                             # VBD's finite-stiffness mimic rows settle the new
                             # velocity mismatch over time, like structural rows.
                             for _ in range(48):
-                                if device.is_cuda:
-                                    wp.capture_launch(capture.graph)
-                                else:
-                                    solver.step(state_in, state_out, None, None, 1.0 / 960.0)
-                                    solver.step(state_out, state_in, None, None, 1.0 / 960.0)
+                                wp.capture_launch(capture.graph)
                             updated = state_in.body_qd.numpy()
                             np.testing.assert_allclose(updated[:2, 2], expected, atol=2.0e-5)
                             np.testing.assert_allclose(updated[2:], velocities[2:], atol=1.0e-6)
@@ -672,16 +667,15 @@ def test_eval_mimic_selection(test, device):
     with test.assertRaisesRegex(ValueError, "both mask and indices"):
         newton.eval_mimic(model, state_in, mask=mask, indices=indices)
 
-    if device.is_cuda:
-        state_in.joint_q.assign(q)
-        state_in.joint_qd.assign(qd)
-        mask.zero_()
-        with wp.ScopedCapture(device=device) as capture:
-            newton.eval_mimic(model, state_in, mask=mask)
-        mask.assign([False, True])
-        wp.capture_launch(capture.graph)
-        np.testing.assert_array_equal(state_in.joint_q.numpy(), [1.0, 9.0, 2.0, -3.5])
-        np.testing.assert_array_equal(state_in.joint_qd.numpy(), [3.0, 9.0, 4.0, -8.0])
+    state_in.joint_q.assign(q)
+    state_in.joint_qd.assign(qd)
+    mask.zero_()
+    with wp.ScopedCapture(device=device) as capture:
+        newton.eval_mimic(model, state_in, mask=mask)
+    mask.assign([False, True])
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(state_in.joint_q.numpy(), [1.0, 9.0, 2.0, -3.5])
+    np.testing.assert_array_equal(state_in.joint_qd.numpy(), [3.0, 9.0, 4.0, -8.0])
 
 
 class TestSolverMimic(unittest.TestCase):

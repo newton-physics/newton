@@ -1536,11 +1536,8 @@ class TestActuatorControlNeuralGRU(unittest.TestCase):
             with self.subTest(custom_inputs=declared), self.assertRaisesRegex(ValueError, "must be a list of valid"):
                 ActuatorControlNeuralGRU(path)
 
-    def test_step_replays_under_cuda_graph_capture(self):
-        """Capture a GRU step into a CUDA graph and reproduce the eager effort on replay."""
-        if not self.device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-
+    def test_step_replays_under_graph_capture(self):
+        """Capture a GRU step into a graph and reproduce the eager effort on replay."""
         case = self._make_case(self._save_gru("captured.onnx"), 2)
         eager, _ = self._step(case)
 
@@ -2051,12 +2048,9 @@ class TestActuatorControlNeuralMLP(unittest.TestCase):
         inputs = np.array([[1.0, 2.0], [-1.0, 0.5], [0.0, 4.0]], dtype=np.float32)
         drive._net_input.assign(inputs)
         arguments = {drive._net_input_name: drive._net_input}
-        if self.device.is_cuda:
-            with wp.ScopedCapture(device=self.device) as capture:
-                outputs = drive._network(arguments)
-            wp.capture_launch(capture.graph)
-        else:
+        with wp.ScopedCapture(device=self.device) as capture:
             outputs = drive._network(arguments)
+        wp.capture_launch(capture.graph)
         np.testing.assert_allclose(outputs[drive._net_output_name].numpy(), inputs @ weights.T + bias)
         self.assertEqual([file.read_bytes() for file in files], original)
         self.assertEqual(onnx.load(path).graph.input[0].type.tensor_type.shape.dim[0].dim_value, 1)
@@ -2105,21 +2099,20 @@ class TestActuatorControlNeuralMLP(unittest.TestCase):
 
         # Same step under graph capture, with no warm-up: the per-step wp.Tape
         # backward and the network's gradient buffers must both be capture-safe.
-        if device.is_cuda:
-            fresh = ActuatorControlNeuralMLP(model_path=path)
-            captured = Actuator(
-                indices=wp.array([0], dtype=wp.uint32, device=device),
-                control=fresh,
-                control_target_pos_attr="joint_target_q",
-                control_target_vel_attr="joint_target_qd",
-            )
-            captured.set_effort_mode_implicit(response=response)
-            cap_a, cap_b = captured.state(), captured.state()
-            control.joint_f.zero_()
-            with wp.ScopedCapture() as capture:
-                captured.step(state, control, cap_a, cap_b, dt=h)
-            wp.capture_launch(capture.graph)
-            self.assertAlmostEqual(control.joint_f.numpy()[0], expected_tau, delta=abs(expected_tau) * 1e-4)
+        fresh = ActuatorControlNeuralMLP(model_path=path)
+        captured = Actuator(
+            indices=wp.array([0], dtype=wp.uint32, device=device),
+            control=fresh,
+            control_target_pos_attr="joint_target_q",
+            control_target_vel_attr="joint_target_qd",
+        )
+        captured.set_effort_mode_implicit(response=response)
+        cap_a, cap_b = captured.state(), captured.state()
+        control.joint_f.zero_()
+        with wp.ScopedCapture() as capture:
+            captured.step(state, control, cap_a, cap_b, dt=h)
+        wp.capture_launch(capture.graph)
+        self.assertAlmostEqual(control.joint_f.numpy()[0], expected_tau, delta=abs(expected_tau) * 1e-4)
 
     def test_neural_mlp_implicit_multi_dof_uses_per_dof_response(self):
         """Each DOF must be capped with its own inverse mass, not DOF 0's.
@@ -2312,12 +2305,9 @@ class TestActuatorControlNeuralLSTM(unittest.TestCase):
             "h_in": wp.zeros((1, 3, 8), dtype=wp.float32, device=self.device),
             "c_in": wp.zeros((1, 3, 8), dtype=wp.float32, device=self.device),
         }
-        if self.device.is_cuda:
-            with wp.ScopedCapture(device=self.device) as capture:
-                outputs = ctrl._network(inputs)
-            wp.capture_launch(capture.graph)
-        else:
+        with wp.ScopedCapture(device=self.device) as capture:
             outputs = ctrl._network(inputs)
+        wp.capture_launch(capture.graph)
         self.assertEqual(outputs["output"].shape, (3, 1))
         self.assertTrue(np.all(np.isfinite(outputs["output"].numpy())))
         self.assertEqual(Path(path).read_bytes(), original)
@@ -3833,14 +3823,13 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     tape.backward(grads={control.joint_f: wp.ones(5, dtype=float)})
                     expected_grad = [0.05, 0.1, 0.025, 0.25] if nominal else [0.0, 0.0, 0.0, 0.25]
                     np.testing.assert_allclose(supply.grad.numpy()[[0, 1, 2, 4]], expected_grad, atol=1e-6)
-                    if device.is_cuda:
-                        with wp.ScopedCapture() as capture:
-                            control.joint_f.zero_()
-                            actuator.step(state, control, dt=0.01)
-                        supply.assign([5.0, 5.0, 5.0, 0.0, 5.0])
-                        wp.capture_launch(capture.graph)
-                        expected = [0.25, 0.5, 0.125, -0.5, -2.5] if nominal else [0.5, 0.5, 0.5, -0.5, -2.5]
-                        np.testing.assert_allclose(control.joint_f.numpy(), expected, atol=1e-6)
+                    with wp.ScopedCapture() as capture:
+                        control.joint_f.zero_()
+                        actuator.step(state, control, dt=0.01)
+                    supply.assign([5.0, 5.0, 5.0, 0.0, 5.0])
+                    wp.capture_launch(capture.graph)
+                    expected = [0.25, 0.5, 0.125, -0.5, -2.5] if nominal else [0.5, 0.5, 0.5, -0.5, -2.5]
+                    np.testing.assert_allclose(control.joint_f.numpy(), expected, atol=1e-6)
 
     def test_voltage_source_validation(self):
         """Require the selected voltage source without silently using another source."""
@@ -4272,9 +4261,9 @@ class TestActuatorStep(unittest.TestCase):
         the kernel solves. Implicit mode evaluates the law and the clamp at the
         predicted end-of-step state, explicit mode at the current state.
 
-        On a CUDA device with memory pools the refresh + step pair runs from a
-        captured graph rather than eagerly, so every configuration doubles as a
-        check that the pipeline is capturable. Correctness is still judged only
+        On CPU, and on a CUDA device with memory pools, the refresh + step pair
+        runs from a captured graph rather than eagerly, so every configuration
+        doubles as a check that the pipeline is capturable. Correctness is still judged only
         by the reference comparison, which now covers the replayed efforts.
 
         Args:
@@ -4421,7 +4410,7 @@ class TestActuatorStep(unittest.TestCase):
         integral = np.zeros(n, dtype=np.float64)
         kp_now, kd_now = kp, kd
         stateful = actuator.is_stateful()
-        use_graph = device.is_cuda and wp.is_mempool_enabled(device)
+        use_graph = not device.is_cuda or wp.is_mempool_enabled(device)
         graphs = {}
 
         def step_actuator():
@@ -5665,9 +5654,6 @@ class TestJointSpaceResponse(unittest.TestCase):
         capturing stream would fail here.
         """
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("graph capture requires CUDA")
-
         model = _build_two_link(device, dummy_body=True)
         n = len(_arm_dofs(model))
         state = model.state()
@@ -5897,12 +5883,9 @@ class TestJointSpaceResponse(unittest.TestCase):
             two_steps()  # warm-up: module loads and lazy allocations before capture
 
             reset()
-            if device.is_cuda:
-                with wp.ScopedCapture(device) as capture:
-                    two_steps()
-                step_fn = lambda: wp.capture_launch(capture.graph)  # noqa: E731
-            else:
-                step_fn = two_steps
+            with wp.ScopedCapture(device) as capture:
+                two_steps()
+            step_fn = lambda: wp.capture_launch(capture.graph)  # noqa: E731
 
             traj = []
             for _ in range(outer_iters):
@@ -7144,15 +7127,15 @@ class TestStateReset(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-@unittest.skipUnless(
-    wp.get_device().is_cuda and wp.is_mempool_enabled(wp.get_device()),
+@unittest.skipIf(
+    wp.get_device().is_cuda and not wp.is_mempool_enabled(wp.get_device()),
     "CUDA graph capture requires CUDA device with memory pools",
 )
 @requires(*MUJOCO_MODULES)
 class TestDelayGraphCapture(unittest.TestCase):
     """Verify delayed actuator is graph-safe with device-side write_idx.
 
-    Captures N actuator + K physics substeps as a CUDA graph and replays
+    Captures N actuator + K physics substeps as a graph and replays
     with varying targets. With N even and N % buf_depth != 0, the test
     confirms graph replay matches eager execution — proving the write
     pointer advances correctly on-device during replay.
@@ -7163,7 +7146,7 @@ class TestDelayGraphCapture(unittest.TestCase):
 
         This configuration (N < buf_depth, N % buf_depth != 0) previously
         failed when write_idx was a host-side scalar baked into the graph.
-        With device-side write_idx the kernel advances the pointer on-GPU,
+        With device-side write_idx the kernel advances the pointer on the device,
         making graph replay correct for any even N.
         """
         max_delay = 5
@@ -7423,8 +7406,8 @@ class TestActuatorStateAssign(unittest.TestCase):
             Actuator.State(control_state=state).assign(Actuator.State())
 
 
-@unittest.skipUnless(
-    wp.get_device().is_cuda and wp.is_mempool_enabled(wp.get_device()),
+@unittest.skipIf(
+    wp.get_device().is_cuda and not wp.is_mempool_enabled(wp.get_device()),
     "CUDA graph capture requires CUDA device with memory pools",
 )
 class TestActuatorControlStateGraphCapture(unittest.TestCase):

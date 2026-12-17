@@ -216,17 +216,11 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem)
 
                 solve()
-                graph = None
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solve()
-                    graph = capture.graph
+                with wp.ScopedCapture(device=device) as capture:
+                    solve()
                 for values in (scales, scales[::-1]):
                     problem.data.D.assign(values.copy())
-                    if graph is None:
-                        solve()
-                    else:
-                        wp.capture_launch(graph)
+                    wp.capture_launch(capture.graph)
                     impulses = solver.owner.data.solution.lambdas.numpy().astype(np.float64)
                     np.testing.assert_allclose(values.astype(np.float64) * impulses, 1.0, atol=2e-6, rtol=0.0)
                     info = solver.owner.data.status.numpy()
@@ -255,12 +249,11 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                 )
                 solver.solve(problem)
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solver.owner.data.solution.lambdas.zero_()
-                        solver.owner.data.status.zero_()
-                        solver.solve(problem)
-                    wp.capture_launch(capture.graph)
+                with wp.ScopedCapture(device=device) as capture:
+                    solver.owner.data.solution.lambdas.zero_()
+                    solver.owner.data.status.zero_()
+                    solver.solve(problem)
+                wp.capture_launch(capture.graph)
                 np.testing.assert_allclose(solver.operator_scale.numpy(), [2.0, 1.0, 1.0], atol=1e-6)
                 impulses = solver.owner.data.solution.lambdas.numpy()
                 # The singular problem has a family of solutions with x0 - x1 = 1.
@@ -298,12 +291,9 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                     configs=configs,
                 )
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solver.solve(problem)
-                    wp.capture_launch(capture.graph)
-                else:
+                with wp.ScopedCapture(device=device) as capture:
                     solver.solve(problem)
+                wp.capture_launch(capture.graph)
                 impulses = solver.owner.data.solution.lambdas.numpy().reshape(-1, 2).astype(np.float64)
                 for scale, impulse in zip(scales, impulses, strict=True):
                     np.testing.assert_allclose(scale * impulse, expected, atol=2e-5, rtol=0.0)
@@ -333,12 +323,9 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                     configs=configs,
                 )
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solver.solve(problem)
-                    wp.capture_launch(capture.graph)
-                else:
+                with wp.ScopedCapture(device=device) as capture:
                     solver.solve(problem)
+                wp.capture_launch(capture.graph)
                 impulses = solver.owner.data.solution.lambdas.numpy().reshape(-1, 3).astype(np.float64)
                 for scale, impulse in zip(scales, impulses, strict=True):
                     np.testing.assert_allclose(scale * impulse, [-0.5, 0.0, 1.0], atol=2e-5, rtol=0.0)
@@ -375,10 +362,9 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem, block_iteration=1)
 
                 solve()
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solve()
-                    wp.capture_launch(capture.graph)
+                with wp.ScopedCapture(device=device) as capture:
+                    solve()
+                wp.capture_launch(capture.graph)
                 before, after = previous_state.numpy()[0], solver.state.numpy()[0]
                 self.assertAlmostEqual(float(before["lipschitz"]), 4.0, delta=1e-5)
                 self.assertAlmostEqual(float(after["lipschitz"]), 0.9 * float(before["lipschitz"]), delta=1e-6)
@@ -551,10 +537,9 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem)
 
                 solve()
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solve()
-                    wp.capture_launch(capture.graph)
+                with wp.ScopedCapture(device=device) as capture:
+                    solve()
+                wp.capture_launch(capture.graph)
                 info = solver.owner.data.status.numpy()[0]
                 self.assertEqual(int(info["apgd_line_search_failed"]), 1)
                 self.assertEqual(int(info["iterations"]), 0)
@@ -565,7 +550,7 @@ class TestSCCAPGD(NewtonTestCase):
                 self.assertFalse(np.any(solver.searching.numpy()))
 
     def test_early_termination_at_every_level(self):
-        """Exit all three loops before their budgets, including in a captured CUDA graph."""
+        """Exit all three loops before their budgets, including in a captured graph."""
         options = SCCAPGDConfig(max_iterations=12, max_backtracks=4, max_nonlinear_corrections=12)
         for device in _devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
@@ -588,18 +573,12 @@ class TestSCCAPGD(NewtonTestCase):
 
                 solve()
                 eager_status = solver.owner.data.status.numpy().copy()
-                graph = None
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solve()
-                    graph = capture.graph
+                with wp.ScopedCapture(device=device) as capture:
+                    solve()
 
                 for replay in range(2):
                     with self.subTest(replay=replay):
-                        if graph is None:
-                            solve()
-                        else:
-                            wp.capture_launch(graph)
+                        wp.capture_launch(capture.graph)
                         status = solver.owner.data.status.numpy()
                         np.testing.assert_array_equal(status, eager_status)
                         info = status[0]
@@ -695,12 +674,9 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem)
 
                 solve()
-                graph = None
-                if solver.device.is_cuda:
-                    with wp.ScopedCapture(device=device) as capture:
-                        solve()
-                    graph = capture.graph
-                    wp.capture_launch(graph)
+                with wp.ScopedCapture(device=device) as capture:
+                    solve()
+                wp.capture_launch(capture.graph)
                 impulses = solver.owner.data.solution.lambdas.numpy().copy()
                 info = solver.owner.data.status.numpy().copy()
                 np.testing.assert_array_equal(info["iterations"], [0, 1, 9, 2, 2, 8, 2, 1, 0, 10])
@@ -725,10 +701,7 @@ class TestSCCAPGD(NewtonTestCase):
                 dimensions = problem.data.dim.numpy().copy()
                 for active in (False, True):
                     problem.data.dim.assign(dimensions if active else np.zeros_like(dimensions))
-                    if graph is None:
-                        solve()
-                    else:
-                        wp.capture_launch(graph)
+                    wp.capture_launch(capture.graph)
                     actual = solver.owner.data.status.numpy()
                     if active:
                         np.testing.assert_array_equal(actual, info)
@@ -829,13 +802,13 @@ class TestSCCAPGD(NewtonTestCase):
                     self.assertEqual(solver._bilateral_solver.ordering, ordering)
                 solver.coldstart()
                 solver.solve(problem)
-                if solver.device.is_cuda:
-                    eager_velocity = solver.data.solution.v_plus.numpy()
-                    with wp.ScopedCapture(device=device) as capture:
-                        solver.coldstart()
-                        solver.solve(problem)
-                    wp.capture_launch(capture.graph)
-                    np.testing.assert_allclose(solver.data.solution.v_plus.numpy(), eager_velocity, atol=3e-4)
+                # On the CPU, the NumPy view aliases the array.
+                eager_velocity = solver.data.solution.v_plus.numpy().copy()
+                with wp.ScopedCapture(device=device) as capture:
+                    solver.coldstart()
+                    solver.solve(problem)
+                wp.capture_launch(capture.graph)
+                np.testing.assert_allclose(solver.data.solution.v_plus.numpy(), eager_velocity, atol=3e-4)
                 data = problem.data
                 n = int(data.dim.numpy()[0])
                 nb = int(data.njc.numpy()[0])
@@ -902,27 +875,27 @@ class TestSCCAPGD(NewtonTestCase):
 
     def test_graph_replay_with_active_contact_changes(self):
         """Replay a preallocated solve as a contact disappears and returns."""
-        if not wp.is_cuda_available():
-            self.skipTest("CUDA graph replay requires a CUDA device")
-        solver, problem = _problem(
-            [np.eye(3)],
-            [[10.0, 0.0, -1.0]],
-            [(0, 0, 1)],
-            [0.5],
-            "cuda:0",
-            options=SCCAPGDConfig(max_nonlinear_corrections=8),
-        )
-        solver.solve(problem)
-        with wp.ScopedCapture(device="cuda:0") as capture:
-            solver.solve(problem)
-        for active in (False, True, True):
-            problem.data.dim.fill_(3 if active else 0)
-            problem.data.nc.fill_(1 if active else 0)
-            solver.owner.data.solution.lambdas.zero_()
-            solver.owner.data.status.zero_()
-            wp.capture_launch(capture.graph)
-            expected = [-0.5, 0.0, 1.0] if active else [0.0, 0.0, 0.0]
-            np.testing.assert_allclose(solver.owner.data.solution.lambdas.numpy(), expected, atol=2e-5)
+        for device in _devices():
+            with self.subTest(device=device):
+                solver, problem = _problem(
+                    [np.eye(3)],
+                    [[10.0, 0.0, -1.0]],
+                    [(0, 0, 1)],
+                    [0.5],
+                    device,
+                    options=SCCAPGDConfig(max_nonlinear_corrections=8),
+                )
+                solver.solve(problem)
+                with wp.ScopedCapture(device=device) as capture:
+                    solver.solve(problem)
+                for active in (False, True, True):
+                    problem.data.dim.fill_(3 if active else 0)
+                    problem.data.nc.fill_(1 if active else 0)
+                    solver.owner.data.solution.lambdas.zero_()
+                    solver.owner.data.status.zero_()
+                    wp.capture_launch(capture.graph)
+                    expected = [-0.5, 0.0, 1.0] if active else [0.0, 0.0, 0.0]
+                    np.testing.assert_allclose(solver.owner.data.solution.lambdas.numpy(), expected, atol=2e-5)
 
 
 class TestSCCAPGDDynamics(NewtonTestCase):
@@ -973,14 +946,10 @@ class TestSCCAPGDDynamics(NewtonTestCase):
                         solver.step(state_1, state_0, control=None, contacts=None, dt=dt)
 
                     step_pair()
-                    if wp.get_device(device).is_cuda:
-                        with wp.ScopedCapture(device=device) as capture:
-                            step_pair()
-                        for _ in range(49):
-                            wp.capture_launch(capture.graph)
-                    else:
-                        for _ in range(49):
-                            step_pair()
+                    with wp.ScopedCapture(device=device) as capture:
+                        step_pair()
+                    for _ in range(49):
+                        wp.capture_launch(capture.graph)
                     final = state_0.body_q.numpy()[:, :3]
                     self.assertTrue(np.all(np.isfinite(final)))
                     self.assertLess(float(np.max(np.abs(final - initial))), 1e-3)
@@ -998,74 +967,71 @@ class TestSCCAPGDDynamics(NewtonTestCase):
     @requires("git", "pxr.Usd")
     def test_dr_legs_support_and_reset(self):
         """Support DR Legs after impact and remain stable after a tipped-pose reset."""
-        if not wp.is_cuda_available():
-            self.skipTest("DR Legs acceptance exercises the CUDA graph path")
         from newton.examples.kamino.example_kamino_robot_dr_legs import Example  # noqa: PLC0415
 
-        with wp.ScopedDevice("cuda:0"):
-            args = SimpleNamespace(
-                world_count=1,
-                dynamics_solver="scc",
-                unilateral_solver="apgd",
-                use_schur_complement=True,
-                # Match the upstream support test; bounded rows have separate tests.
-                joint_effort_limit=math.inf,
-            )
-            config_from_model = SolverKamino.Config.from_model
+        args = SimpleNamespace(
+            world_count=1,
+            dynamics_solver="scc",
+            unilateral_solver="apgd",
+            use_schur_complement=True,
+            # Match the upstream support test; bounded rows have separate tests.
+            joint_effort_limit=math.inf,
+        )
+        config_from_model = SolverKamino.Config.from_model
 
-            def make_accuracy_config(*args, **kwargs):
-                """Set the DR Legs residual budget before solver allocation and capture."""
-                config = config_from_model(*args, **kwargs)
-                config.scc.apgd.max_nonlinear_corrections = 20
-                return config
+        def make_accuracy_config(*args, **kwargs):
+            """Set the DR Legs residual budget before solver allocation and capture."""
+            config = config_from_model(*args, **kwargs)
+            config.scc.apgd.max_nonlinear_corrections = 20
+            return config
 
-            with patch.object(SolverKamino.Config, "from_model", side_effect=make_accuracy_config):
-                example = Example(ViewerNull(num_frames=1), args)
-            base_z = []
-            for _ in range(120):
-                example.step()
-                q = example.state_0.body_q.numpy()
-                v = example.state_0.body_qd.numpy()
-                self.assertTrue(np.all(np.isfinite(q)))
-                self.assertTrue(np.all(np.isfinite(v)))
-                self.assertLess(float(np.max(np.abs(v))), 100.0)
-                base_z.append(float(q[0, 2]))
-            contacts = example.solver._contacts_kamino
-            aggregation = ContactAggregation(model=example.solver._model_kamino, contacts=contacts)
-            aggregation.compute()
-            force = aggregation.body_net_force.numpy()[0].sum(axis=0)
-            weight = float(example.model.body_mass.numpy().sum() * 9.81)
-            self.assertAlmostEqual(float(force[2] / weight), 1.0, delta=0.05)
-            z = np.asarray(base_z[60:])
-            t = np.arange(len(z))
-            oscillation = z - np.polyval(np.polyfit(t, z, 1), t)
-            self.assertLess(float(np.ptp(oscillation)), 0.001)
-            info = example.solver._solver_kamino.solver_fd.data.status.numpy()[0]
-            self.assertEqual(int(info["apgd_line_search_failed"]), 0)
-            self.assertLess(float(info["apgd_residual"]), 1.1e-5)
-            self.assertLess(float(info["r_b"]), 0.002)
+        with patch.object(SolverKamino.Config, "from_model", side_effect=make_accuracy_config):
+            example = Example(ViewerNull(num_frames=1), args)
+        base_z = []
+        for _ in range(120):
+            example.step()
+            q = example.state_0.body_q.numpy()
+            v = example.state_0.body_qd.numpy()
+            self.assertTrue(np.all(np.isfinite(q)))
+            self.assertTrue(np.all(np.isfinite(v)))
+            self.assertLess(float(np.max(np.abs(v))), 100.0)
+            base_z.append(float(q[0, 2]))
+        contacts = example.solver._contacts_kamino
+        aggregation = ContactAggregation(model=example.solver._model_kamino, contacts=contacts)
+        aggregation.compute()
+        force = aggregation.body_net_force.numpy()[0].sum(axis=0)
+        weight = float(example.model.body_mass.numpy().sum() * 9.81)
+        self.assertAlmostEqual(float(force[2] / weight), 1.0, delta=0.05)
+        z = np.asarray(base_z[60:])
+        t = np.arange(len(z))
+        oscillation = z - np.polyval(np.polyfit(t, z, 1), t)
+        self.assertLess(float(np.ptp(oscillation)), 0.001)
+        info = example.solver._solver_kamino.solver_fd.data.status.numpy()[0]
+        self.assertEqual(int(info["apgd_line_search_failed"]), 0)
+        self.assertLess(float(info["apgd_residual"]), 1.1e-5)
+        self.assertLess(float(info["r_b"]), 0.002)
 
-            tip = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.pi * 0.5))
-            example.base_q.assign([wp.transformf((0.0, 0.0, 0.25), tip)])
-            reset = SolverKamino.ResetConfig(base_pose=SolverKamino.ResetConfig.FromBaseQ(example.base_q))
-            example.solver.reset(state=example.state_0, config=reset)
-            example.solver.reset(state=example.state_1, config=reset)
-            example.capture()
-            start = example.state_0.body_q.numpy()[0, :2].copy()
-            penetration = []
-            settled_xy = []
-            for step in range(150):
-                example.step()
-                count = int(contacts.world_active_contacts.numpy()[0])
-                if step >= 40 and count:
-                    penetration.append(float(max(0.0, -np.min(contacts.gapfunc.numpy()[:count, 3]))))
-                if step >= 75:
-                    settled_xy.append(example.state_0.body_q.numpy()[0, :2].copy())
-            self.assertTrue(np.all(np.isfinite(example.state_0.body_qd.numpy())))
-            self.assertGreater(len(penetration), 0)
-            self.assertLess(float(np.percentile(penetration, 95)), 0.0035)
-            self.assertLess(float(np.linalg.norm(settled_xy[-1] - start)), 0.008)
-            self.assertLess(float(np.linalg.norm(settled_xy[-1] - settled_xy[0])), 7.5e-5)
+        tip = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.pi * 0.5))
+        example.base_q.assign([wp.transformf((0.0, 0.0, 0.25), tip)])
+        reset = SolverKamino.ResetConfig(base_pose=SolverKamino.ResetConfig.FromBaseQ(example.base_q))
+        example.solver.reset(state=example.state_0, config=reset)
+        example.solver.reset(state=example.state_1, config=reset)
+        example.capture()
+        start = example.state_0.body_q.numpy()[0, :2].copy()
+        penetration = []
+        settled_xy = []
+        for step in range(150):
+            example.step()
+            count = int(contacts.world_active_contacts.numpy()[0])
+            if step >= 40 and count:
+                penetration.append(float(max(0.0, -np.min(contacts.gapfunc.numpy()[:count, 3]))))
+            if step >= 75:
+                settled_xy.append(example.state_0.body_q.numpy()[0, :2].copy())
+        self.assertTrue(np.all(np.isfinite(example.state_0.body_qd.numpy())))
+        self.assertGreater(len(penetration), 0)
+        self.assertLess(float(np.percentile(penetration, 95)), 0.0035)
+        self.assertLess(float(np.linalg.norm(settled_xy[-1] - start)), 0.008)
+        self.assertLess(float(np.linalg.norm(settled_xy[-1] - settled_xy[0])), 7.5e-5)
 
 
 if __name__ == "__main__":

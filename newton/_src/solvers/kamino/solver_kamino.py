@@ -1291,7 +1291,7 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         Counts accumulate over steps until :meth:`reset` resets the world. The array aliases
         the solver's device-resident storage, so kernels can read it without host
-        synchronization, also under CUDA graph capture. Shape ``(world_count,)``.
+        synchronization, also under graph capture. Shape ``(world_count,)``.
         """
         return self._contacts_converted.world_contacts_dropped
 
@@ -1302,13 +1302,13 @@ class SolverKamino(SolverBase, CouplingInterface):
         :attr:`world_contact_capacity` contacts and drops the contacts beyond it, see
         :attr:`Config.max_contacts_per_world`. Contacts that the collision pipeline drops
         because its own buffer is full are not counted. Reads :attr:`contacts_dropped` on
-        the host, so call it outside CUDA graph capture, for example at the end of a rollout.
+        the host, so call it outside graph capture, for example at the end of a rollout.
 
         Raises:
             RuntimeError: If called during graph capture, or if any world dropped contacts.
         """
         if self.model.device.is_capturing:
-            raise RuntimeError("check_contact_capacity() must run outside CUDA graph capture")
+            raise RuntimeError("check_contact_capacity() must run outside graph capture")
         dropped = self.contacts_dropped.numpy()
         worlds = np.flatnonzero(dropped)
         if worlds.size == 0:

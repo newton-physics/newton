@@ -849,10 +849,11 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         # Count the contacts beyond the capacity of world 0, including in graph replays
         solver.check_contact_capacity()
         simulate()
-        dropped = solver.contacts_dropped.numpy()
+        # On the CPU, the NumPy view aliases the array.
+        dropped = solver.contacts_dropped.numpy().copy()
         self.assertGreater(dropped[0], 0)
         self.assertEqual(dropped[1], 0)
-        if self.default_device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture(device=self.default_device) as capture:
                 simulate()
             wp.capture_launch(capture.graph)
@@ -929,13 +930,14 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         self.assertEqual(observables.contact_f.ptr, pointer)
         self.assertTrue(np.all(np.isfinite(observables.contact_f.numpy())))
 
-        if self.default_device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             state_in, state_out = model.state(), model.state()
             selected = observables.select(flags)
             control = model.control()
             with wp.ScopedCapture() as capture:
                 solver.step(state_in, state_out, control, contacts, SIM_DT, observables=selected)
-            poses = state_in.body_q.numpy()
+            # On the CPU, the NumPy view aliases the array.
+            poses = state_in.body_q.numpy().copy()
             poses[:, 0] += 0.1
             state_in.body_q.assign(poses)
             wp.capture_launch(capture.graph)
@@ -1297,8 +1299,8 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
 
     def test_graph_capture_with_toggled_detection(self):
         """Match uncaptured steps when replaying graphs, alternating ones that do and do not detect under Euler."""
-        if not self.default_device.is_cuda or wp.config.verify_cuda:
-            self.skipTest("Requires CUDA graph capture")
+        if wp.config.verify_cuda:
+            self.skipTest("Requires graph capture without CUDA error verification")
         Frequency = newton.solvers.SolverBase.CollisionFrequencyType
         rigid = newton.solvers.SolverBase.CollisionSlot.RIGID
         for integrator, schedule in (

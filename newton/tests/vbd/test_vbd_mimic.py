@@ -263,15 +263,14 @@ def test_vbd_mimic_reset(test, device):
     after = solver._joint_mimics.lambda_.numpy()
     np.testing.assert_array_equal(after[worlds == 0], 0.0)
     np.testing.assert_array_equal(after[worlds != 0], before[worlds != 0])
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            solver.reset(state, world_mask=mask)
-        solver._joint_mimics.lambda_.assign(before)
-        mask.assign([False, False, True])
-        wp.capture_launch(capture.graph)
-        after = solver._joint_mimics.lambda_.numpy()
-        np.testing.assert_array_equal(after[worlds < 0], 0.0)
-        np.testing.assert_array_equal(after[worlds >= 0], before[worlds >= 0])
+    with wp.ScopedCapture(device=device) as capture:
+        solver.reset(state, world_mask=mask)
+    solver._joint_mimics.lambda_.assign(before)
+    mask.assign([False, False, True])
+    wp.capture_launch(capture.graph)
+    after = solver._joint_mimics.lambda_.numpy()
+    np.testing.assert_array_equal(after[worlds < 0], 0.0)
+    np.testing.assert_array_equal(after[worlds >= 0], before[worlds >= 0])
     solver.reset(state)
     np.testing.assert_array_equal(solver._joint_mimics.lambda_.numpy(), 0.0)
 

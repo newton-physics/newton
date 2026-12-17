@@ -9,7 +9,7 @@ island and falls asleep once it has settled. A block is then thrown into
 one tower and wakes only that tower. Awake bodies use their tower's
 color and sleeping bodies are slate blue.
 
-Requires a CUDA device. Use the GL viewer to observe the live sleeping colors.
+Use the GL viewer to observe the live sleeping colors.
 
 Success criteria:
 - Four separate box towers fall and settle on the ground.
@@ -129,9 +129,6 @@ class Example:
         self.sim_time = 0.0
         self.frame = 0
 
-        if not wp.get_device().is_cuda:
-            raise RuntimeError("The Steel sleeping example requires a CUDA device.")
-
         scene, self.body_tower, self.block = build_scene()
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
@@ -184,13 +181,13 @@ class Example:
         self.capture()
 
     def capture(self):
-        """Capture one frame, including the kick of the thrown block, in a CUDA graph."""
+        """Capture one frame, including the kick of the thrown block, in a graph."""
         with wp.ScopedCapture() as capture:
             self.simulate()
         self.graph = capture.graph
 
     def simulate(self):
-        """Launch one rendered frame of substeps; ``capture()`` records it into the CUDA graph."""
+        """Launch one rendered frame of substeps; ``capture()`` records it into the graph."""
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
@@ -211,7 +208,7 @@ class Example:
         wp.launch(advance_frame_index, dim=1, outputs=[self.frame_index])
 
     def step(self):
-        """Advance the towers by one rendered frame by replaying the CUDA graph."""
+        """Advance the towers by one rendered frame by replaying the graph."""
         wp.capture_launch(self.graph)
         self.sim_time += self.frame_dt
         self.frame += 1

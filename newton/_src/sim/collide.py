@@ -2341,7 +2341,7 @@ class CollisionPipeline:
                 candidate-pair or final rigid contact buffer overflow; see
                 :class:`NarrowPhase` for the full counter list.  Defaults to
                 ``True``.  Overhead is one extra kernel launch per collision
-                pass; disable in hot loops or CUDA graph capture once buffer
+                pass; disable in hot loops or graph capture once buffer
                 sizes are known to be adequate.
             speculative_contact_gap_max: Cap on the velocity-derived rigid-contact
                 detection gap [m]. The effective gap is the larger of the authored
@@ -2651,8 +2651,8 @@ class CollisionPipeline:
                     pair_shapes = explicit_pairs_host.ravel()
                     route_mask[pair_shapes[(pair_shapes >= 0) & (pair_shapes < len(shape_types))]] = True
                 # Variant rows may change their source geometry at runtime.
-                # Keep their existing kernel, as well as CPU and tiny scenes.
-                if wp.get_device(device).is_cuda and variant_options is None:
+                # Keep their existing kernel, as well as tiny scenes.
+                if variant_options is None:
                     convex_mask = route_mask & (shape_types == int(GeoType.CONVEX_MESH))
                     convex_count = np.count_nonzero(convex_mask)
                     if convex_count >= _TETRAHEDRON_AABB_MIN_SHAPE_COUNT:
@@ -3270,8 +3270,8 @@ class CollisionPipeline:
     def body_pair_reduction_stats(self) -> dict | None:
         """Whole-run body-pair reduction telemetry, or ``None`` when body-pair reduction is disabled.
 
-        Forces a device sync; call it outside CUDA graph capture. Counters accumulate over every collision
-        pass of this pipeline.
+        Call outside graph capture; CUDA reads synchronize the device. Counters accumulate over every
+        collision pass of this pipeline.
 
         Returns:
             A dict with the keys below. Every value is an int except ``hashtable_load``, a float.
@@ -3308,7 +3308,7 @@ class CollisionPipeline:
     def refresh_body_pair_reduction_groups(self):
         """Rebuild body-pair material groups and fixed local coverage bounds.
 
-        Groups are built at construction.  Call this outside CUDA graph capture
+        Groups are built on the host at construction. Call this outside graph capture
         after changing ``shape_material_*``, a grouped per-shape attribute, or
         local collider transforms or margins. Automatic coverage bounds refresh in place.
         No-op when body-pair reduction is disabled.
@@ -3317,8 +3317,7 @@ class CollisionPipeline:
         """
         if self._body_pair_reducer is None:
             return
-        if self.device.is_cuda and self.device.is_capturing:
-            raise RuntimeError("refresh_body_pair_reduction_groups() must be called outside CUDA graph capture")
+        self._body_pair_reducer._raise_if_capturing("refresh_body_pair_reduction_groups()")
         shape_group, group_count = build_reduction_groups(self.model, self.body_pair_reduction.material_attributes)
         if group_count > MAX_GROUP_ID + 1:
             raise ValueError(f"body_pair_reduction supports at most {MAX_GROUP_ID + 1} groups, got {group_count}")
@@ -3379,7 +3378,7 @@ class CollisionPipeline:
         The returned buffer uses this pipeline's ``requires_grad`` flag (resolved at
         construction from the argument or ``model.requires_grad``).
 
-        For solver-only CUDA graphs, use this method or collide once with a
+        For solver-only graphs, use this method or collide once with a
         directly constructed buffer before capture to bind its recovery storage.
         Recapture the graph if that storage is replaced.
 
@@ -3903,7 +3902,7 @@ class CollisionPipeline:
             raise ValueError(
                 f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
                 f"deterministic sort buffer size ({self._sort_key_array.shape[0]}). "
-                f"The sorter operates over fixed-capacity buffers for CUDA graph capture "
+                f"The sorter operates over fixed-capacity buffers for graph capture "
                 f"compatibility, so the sizes must match exactly. Use CollisionPipeline.contacts() "
                 f"or pass matching rigid_contact_max."
             )

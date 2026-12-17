@@ -22,7 +22,7 @@ PARAMS to compare against penalty contacts alone: at the default 4 substeps x
 penalty-only run lets the sheets sink 6-15 mm into the bodies and DAT still
 holds them outside.
 
-Cost: with the frame replayed as a CUDA graph (the default on CUDA devices),
+Cost: with the frame replayed as a graph (the default),
 DAT adds a few percent per frame in this scene (23.8 -> 24.5 ms, median of 3
 runs on an RTX 6000 Ada at 4 substeps x 8 iterations, within the +-1.5 ms
 run-to-run noise), including the extra ``PRE_POST_INIT`` detection pass that
@@ -314,14 +314,14 @@ class Example:
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def capture(self):
-        """Record one frame of substeps as a CUDA graph that :meth:`step` replays.
+        """Record one frame of substeps as a graph that :meth:`step` replays.
 
         ``simulate`` swaps the state buffers once per substep, so the recorded frame
         only returns them to their starting roles for an even substep count; odd
         counts run without graph capture.
         """
         self.graph = None
-        if wp.get_device().is_cuda and self.sim_substeps % 2 == 0:
+        if self.sim_substeps % 2 == 0:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph

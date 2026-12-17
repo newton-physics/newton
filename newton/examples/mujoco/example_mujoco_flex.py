@@ -147,11 +147,9 @@ class Example:
         self.viewer.set_world_offsets((0.0, 0.0, 0.0))
         self.viewer.set_camera(pos=wp.vec3(1.0, -1.0, 0.7), pitch=-25.0, yaw=135.0)
 
-        self.graph = None
-        if wp.get_device().is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         """Run the substeps of one rendered frame."""

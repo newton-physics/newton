@@ -159,7 +159,6 @@ class TestHobermanGeometry(NewtonTestCase):
                     self.assertIn("positive integer", errors.getvalue())
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA for Kamino")
 class TestEarwormPlayback(NewtonTestCase):
     def setUp(self):
         setup_test_output(self)

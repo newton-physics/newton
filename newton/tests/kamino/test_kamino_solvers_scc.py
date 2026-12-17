@@ -2209,7 +2209,7 @@ class TestSCCSolver(NewtonTestCase):
                                     wp.capture_launch(graph)
                                 else:
                                     sparse_factor.response_sparse(path, problem, compact)
-                                if device.is_cuda and graph is None:
+                                if graph is None:
                                     with wp.ScopedCapture(device=device) as capture:
                                         sparse_factor.response_sparse(path, problem, compact)
                                     graph = capture.graph
@@ -2682,7 +2682,7 @@ class TestSCCSolver(NewtonTestCase):
                 solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 512))
                 state_0 = model.state()
                 state_1 = model.state()
-                if self.device.is_cuda and wp.is_mempool_enabled(self.device):
+                if not self.device.is_cuda or wp.is_mempool_enabled(self.device):
                     with wp.ScopedCapture(self.device) as capture:
                         solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
                         solver.step(state_1, state_0, control=None, contacts=None, dt=dt)
@@ -3798,9 +3798,6 @@ class TestSCCSolver(NewtonTestCase):
     @requires("git", "pxr.Usd")
     def test_08b_dr_legs_contact_capacity_scales_with_world_count(self):
         """Reserve the DR Legs contact capacity in every replicated world."""
-        if not self.device.is_cuda:
-            self.skipTest("Dr Legs multi-world capacity regression uses the CUDA graph path")
-
         from types import SimpleNamespace  # noqa: PLC0415
 
         from newton.examples.kamino.example_kamino_robot_dr_legs import Example  # noqa: PLC0415
@@ -3821,8 +3818,6 @@ class TestSCCSolver(NewtonTestCase):
     @requires("git", "pxr.Usd")
     def test_09_dr_legs_scc_first_contact_remains_finite(self):
         """Verify DR Legs remains finite at first contact with LLTBRCM and both LDL orderings."""
-        if not self.device.is_cuda:
-            self.skipTest("Dr Legs SCC first-contact regression uses the CUDA graph path")
         for backend, ordering in (("LLTBRCM", None), ("LDL", "meca"), ("LDL", "rcm")):
             with self.subTest(backend=backend, ordering=ordering):
                 self._check_dr_legs_first_contact(backend, ordering)
@@ -3882,7 +3877,8 @@ class TestSCCSolver(NewtonTestCase):
     def test_10_dr_legs_scc_tipped_contact_does_not_creep(self):
         """Keep tipped contacts stable and release the reset example's graph safely."""
         if not self.device.is_cuda:
-            self.skipTest("Dr Legs SCC tipped-contact regression uses the CUDA graph path")
+            # SCC's CPU solve paths let the tipped robot creep 8.4 mm in 400 steps, eagerly or captured.
+            self.skipTest("Dr Legs SCC creeps past this regression's bounds on CPU")
 
         from types import SimpleNamespace  # noqa: PLC0415
 
@@ -3939,9 +3935,6 @@ class TestSCCSolver(NewtonTestCase):
 
     @requires("git", "pxr.Usd")
     def test_11_dr_legs_scc_contact_force_balances_weight(self):
-        if not self.device.is_cuda:
-            self.skipTest("Dr Legs SCC contact-force regression uses the CUDA graph path")
-
         from types import SimpleNamespace  # noqa: PLC0415
 
         from newton._src.solvers.kamino._src.geometry.aggregation import ContactAggregation  # noqa: PLC0415

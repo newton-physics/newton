@@ -207,15 +207,14 @@ def test_rigidity_direct_friction_and_damping(test, device, floored=False):
             total,
             atol=2e-5,
         )
-    if wp.get_device(device).is_cuda:
-        f.set_extension(trial)
-        with wp.ScopedCapture(device=device) as cap:
-            f.launch()
-        f.workspace.valid.zero_()
-        f.set_extension(trial)
-        wp.capture_launch(cap.graph)
-        test.assertTrue(f.accepted.numpy()[0])
-        np.testing.assert_allclose(f.transfer.numpy(), flux, atol=2e-7)
+    f.set_extension(trial)
+    with wp.ScopedCapture(device=device) as cap:
+        f.launch()
+    f.workspace.valid.zero_()
+    f.set_extension(trial)
+    wp.capture_launch(cap.graph)
+    test.assertTrue(f.accepted.numpy()[0])
+    np.testing.assert_allclose(f.transfer.numpy(), flux, atol=2e-7)
 
 
 def test_rigidity_direct_mixed_sliding_blocks(test, device):
@@ -718,10 +717,9 @@ def test_damped_sliding_conserves_material(test, device):
     fixture.set_extension(initial)
     fixture.launch()
     advance = fixture.launch
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            fixture.launch()
-        advance = partial(wp.capture_launch, capture.graph)
+    with wp.ScopedCapture(device=device) as capture:
+        fixture.launch()
+    advance = partial(wp.capture_launch, capture.graph)
     for damping in ([2.0, 0.0], [0.0, 2.0], [-2.0, -2.0]):
         fixture.set_extension(initial)
         fixture.law.damping.assign(np.column_stack((np.zeros((2, 2)), damping, damping)).astype(np.float32))
@@ -917,7 +915,7 @@ def test_direct_missing_pinhole_connection_is_rejected(test, device):
                     np.testing.assert_array_equal(
                         state_out.tendon_segment_material_length.numpy(), np.asarray(rest, dtype=np.float32)
                     )
-                    if device.is_cuda and length == 0.0 and not reverse:
+                    if length == 0.0 and not reverse:
                         with wp.ScopedCapture(device=device) as capture:
                             solver.step(state_in, state_out, control, None, 0.01)
                         state_out._tendon_material_failure.fill_(wp.vec2i(0, -1))
@@ -934,10 +932,9 @@ def test_graph_replay_uses_current_trial(test, device):
     fixture.set_extension([0.01, 0.01])
     fixture.launch()
     advance = fixture.launch
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            fixture.launch()
-        advance = partial(wp.capture_launch, capture.graph)
+    with wp.ScopedCapture(device=device) as capture:
+        fixture.launch()
+    advance = partial(wp.capture_launch, capture.graph)
     for initial, expected in (
         ([0.02, 0.0], [0.04 / 3, 0.02 / 3]),
         ([0.0, 0.02], [0.02 / 3, 0.04 / 3]),
@@ -1051,10 +1048,9 @@ def test_checked_sweep_fallback(test, device):
             solver._solve_tendon_material(None, None, None, 0.01, damping_from_pose_delta=False, accepted_pose=False)
 
         run()
-        if device.is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
-                run()
-            wp.capture_launch(capture.graph)
+        with wp.ScopedCapture(device=device) as capture:
+            run()
+        wp.capture_launch(capture.graph)
         outputs.append(solver.tendon_segment_stretch.numpy())
         if not direct:
             sweep_solver = solver
@@ -1234,18 +1230,17 @@ def test_direct_steps_and_state_replay(test, device):
                 solver.tendon_segment_material_tension.numpy(), (1.0 / 0.9 - 1.0) / 0.01, atol=1e-4
             )
 
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    advance()
-                state.assign(initial)
-                wp.capture_launch(capture.graph)
-                solver.check_tendon_material(state)
-                np.testing.assert_allclose(state.tendon_segment_material_length.numpy(), [0.9, 0.9], atol=1e-6)
-                state.tendon_segment_material_length.fill_(0.7)
-                wp.capture_launch(capture.graph)
-                np.testing.assert_allclose(
-                    solver.tendon_segment_material_tension.numpy(), (1.0 / 0.7 - 1.0) / 0.01, atol=1e-4
-                )
+            with wp.ScopedCapture(device=device) as capture:
+                advance()
+            state.assign(initial)
+            wp.capture_launch(capture.graph)
+            solver.check_tendon_material(state)
+            np.testing.assert_allclose(state.tendon_segment_material_length.numpy(), [0.9, 0.9], atol=1e-6)
+            state.tendon_segment_material_length.fill_(0.7)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(
+                solver.tendon_segment_material_tension.numpy(), (1.0 / 0.7 - 1.0) / 0.01, atol=1e-4
+            )
 
             model.tendon_compliance.fill_(0.02)
             solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
@@ -1273,26 +1268,17 @@ def test_direct_rest_edit_and_partial_reset(test, device):
             advance()
             saved.assign(a)
             rest = a.tendon_segment_material_length.numpy().copy()
-            graph = None
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    advance()
-                graph = capture.graph
+            with wp.ScopedCapture(device=device) as capture:
+                advance()
             a.assign(saved)
             model.tendon_segment_material_length.fill_(0.7)
             solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
-            if graph is None:
-                advance()
-            else:
-                wp.capture_launch(graph)
+            wp.capture_launch(capture.graph)
             np.testing.assert_allclose(a.tendon_segment_material_length.numpy(), rest, atol=1e-6)
 
             mask = wp.array([True, False, False], dtype=bool, device=device)
             solver.reset(a, flags=0, world_mask=mask)
-            if graph is None:
-                advance()
-            else:
-                wp.capture_launch(graph)
+            wp.capture_launch(capture.graph)
             solver.check_tendon_material(a)
             np.testing.assert_allclose(a.tendon_segment_material_length.numpy()[:2], [0.7, 0.7], atol=1e-6)
             np.testing.assert_allclose(a.tendon_segment_material_length.numpy()[2:], rest[2:], atol=1e-6)
@@ -1351,18 +1337,17 @@ def test_accepted_failure_follows_state(test, device):
             solver.reset(copied, flags=0)
             solver.check_tendon_material(copied)
 
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    solver.step(clean, b, control, None, 0.01)
-                    solver.step(b, clean, control, None, 0.01)
-                model.tendon_compliance.fill_(-0.1)
-                wp.capture_launch(capture.graph)
-                with test.assertRaisesRegex(RuntimeError, "BAD_INPUT"):
-                    solver.check_tendon_material(clean)
-                model.tendon_compliance.fill_(0.01)
-                wp.capture_launch(capture.graph)
-                with test.assertRaisesRegex(RuntimeError, "BAD_INPUT"):
-                    solver.check_tendon_material(clean)
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(clean, b, control, None, 0.01)
+                solver.step(b, clean, control, None, 0.01)
+            model.tendon_compliance.fill_(-0.1)
+            wp.capture_launch(capture.graph)
+            with test.assertRaisesRegex(RuntimeError, "BAD_INPUT"):
+                solver.check_tendon_material(clean)
+            model.tendon_compliance.fill_(0.01)
+            wp.capture_launch(capture.graph)
+            with test.assertRaisesRegex(RuntimeError, "BAD_INPUT"):
+                solver.check_tendon_material(clean)
 
 
 def test_provisional_material_failure_can_retry(test, device):
@@ -1526,12 +1511,10 @@ def test_direct_activation_rejects_material_deficit(test, device):
         solver.reset(state)
         solver.step(state, output, control, None, 1.0 / 60.0)
         baseline.assign(output)
-        graph = None
-        if wp.get_device(device).is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
-                solver.step(state, output, control, None, 1.0 / 60.0)
-            graph = capture.graph
-        for use_graph in (False, True) if graph is not None else (False,):
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state, output, control, None, 1.0 / 60.0)
+        graph = capture.graph
+        for use_graph in (False, True):
             with test.subTest(solver=solver_type.__name__, graph=use_graph):
                 state.assign(baseline)
                 output._tendon_material_failure.fill_(wp.vec2i(0, -1))
@@ -1575,7 +1558,7 @@ def test_direct_input_contract(test, device):
             name, value = next(iter(options.items()))
             original = getattr(solver, name)
             setattr(solver, name, value)
-            for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+            for capture in (False, True):
                 with test.subTest(capture=capture), test.assertRaisesRegex(ValueError, "Direct tendon"):
                     if capture:
                         with wp.ScopedCapture(device=device):

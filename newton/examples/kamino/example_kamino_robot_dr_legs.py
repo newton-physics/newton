@@ -206,8 +206,7 @@ class Example:
             animation_asset = str(asset_path / "dr_legs" / "animation" / "dr_legs_animation_100fps.npy")
             self._init_animation(asset_file, animation_asset)
 
-        # Capture the simulation graph if running on CUDA
-        # NOTE: This only has an effect on GPU devices
+        # Capture the simulation graph
         self.graph = None
         self.capture()
 
@@ -221,7 +220,7 @@ class Example:
 
     def capture(self):
         self.graph = None
-        if self.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
@@ -415,7 +414,7 @@ class Example:
             "--no-graph-conditionals",
             dest="use_graph_conditionals",
             action="store_false",
-            help="Disable CUDA graph conditional nodes in Kamino PADMM.",
+            help="Disable graph conditional nodes in Kamino PADMM.",
         )
         parser.add_argument(
             "--animated",

@@ -200,12 +200,9 @@ class CollisionSetup:
             raise NotImplementedError(f"Shape type {shape_type} not implemented")
 
     def capture(self):
-        if wp.get_device(self._device).is_cuda:
-            with wp.ScopedCapture(device=self._device) as capture:
-                self.simulate()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        with wp.ScopedCapture(device=self._device) as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         self.collision_pipeline.collide(self.state_0, self.contacts)
@@ -269,6 +266,8 @@ class CollisionSetup:
 # The exhaustive shape/broad-phase matrix is one of the heaviest GPU suites.
 # Keep it on one CUDA device; targeted deterministic tests below use all selected CUDA devices.
 devices = get_cuda_test_devices(mode="basic")
+# The matrix and the mesh-mesh SDF modes replay graph-captured steps, which the CPU runs cheaply too.
+matrix_devices = get_test_devices(mode="basic")
 
 
 def _expert_mesh_box_model(device):
@@ -319,11 +318,10 @@ def test_expert_narrow_phase_default_voxel_resolution(test, device):
     reference.collide(state, reference_contacts)
     test.assertEqual(count, int(reference_contacts.rigid_contact_count.numpy()[0]))
 
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts)
-        wp.capture_launch(capture.graph)
-        test.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    wp.capture_launch(capture.graph)
+    test.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
 
 
 def test_expert_narrow_phase_preserves_voxel_resolution(test, device):
@@ -596,7 +594,7 @@ add_function_test(
     TestCollisionPipeline,
     "test_collision_pipeline_first_call_capture",
     test_collision_pipeline_first_call_capture,
-    devices=get_cuda_test_devices(mode="basic"),
+    devices=get_test_devices(mode="basic"),
 )
 
 
@@ -706,7 +704,7 @@ for test_config in collision_pipeline_contact_tests:
         TestCollisionPipeline,
         f"test_{type_to_str(shape_type_a)}_{type_to_str(shape_type_b)}_explicit",
         test_collision_pipeline_explicit,
-        devices=devices,
+        devices=matrix_devices,
         shape_type_a=shape_type_a,
         shape_type_b=shape_type_b,
         test_level_a=test_level_a,
@@ -718,7 +716,7 @@ for test_config in collision_pipeline_contact_tests:
         TestCollisionPipeline,
         f"test_{type_to_str(shape_type_a)}_{type_to_str(shape_type_b)}_nxn",
         test_collision_pipeline_nxn,
-        devices=devices,
+        devices=matrix_devices,
         shape_type_a=shape_type_a,
         shape_type_b=shape_type_b,
         test_level_a=test_level_a,
@@ -730,7 +728,7 @@ for test_config in collision_pipeline_contact_tests:
         TestCollisionPipeline,
         f"test_{type_to_str(shape_type_a)}_{type_to_str(shape_type_b)}_sap",
         test_collision_pipeline_sap,
-        devices=devices,
+        devices=matrix_devices,
         shape_type_a=shape_type_a,
         shape_type_b=shape_type_b,
         test_level_a=test_level_a,
@@ -866,7 +864,7 @@ for mode_name, test_func in mesh_mesh_sdf_tests:
             TestCollisionPipeline,
             f"test_mesh_mesh_{mode_name}_{broad_phase_name}",
             test_func,
-            devices=devices,
+            devices=matrix_devices,
             broad_phase=broad_phase,
             check_output=False,  # Disable output checking due to Warp module loading messages
         )
@@ -5024,7 +5022,7 @@ for broad_phase in ("explicit", "nxn", "sap"):
         TestDeterministicPipeline,
         f"test_static_empty_gjk_specialization_under_graph_capture_{broad_phase}",
         test_static_empty_gjk_specialization_under_graph_capture,
-        devices=get_cuda_test_devices(),
+        devices=get_test_devices(),
         check_output=False,
         broad_phase=broad_phase,
     )
@@ -5617,21 +5615,21 @@ add_function_test(
     TestDeterministicPipeline,
     "test_unit_scale_sdf_rescale_raises",
     test_unit_scale_sdf_rescale_raises,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 add_function_test(
     TestDeterministicPipeline,
     "test_unit_scale_sdf_rescale_on_plane_matches_rebuild",
     test_unit_scale_sdf_rescale_on_plane_matches_rebuild,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 add_function_test(
     TestDeterministicPipeline,
     "test_dynamic_shape_scale_graph_replay_matches_rebuild",
     test_dynamic_shape_scale_graph_replay_matches_rebuild,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 add_function_test(
     TestDeterministicPipeline,
@@ -5819,7 +5817,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_mesh_convex_with_sdf_routes_to_sdf_contact",
     test_mesh_convex_with_sdf_routes_to_sdf_contact,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5827,7 +5825,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_deferred_convex_sdf_edges_use_deduplicated_topology",
     test_deferred_convex_sdf_edges_use_deduplicated_topology,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5835,7 +5833,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_deferred_sdf_cache_distinguishes_mesh_topology",
     test_deferred_sdf_cache_distinguishes_mesh_topology,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5843,7 +5841,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_scalar_sdf_texture_routes_to_sdf_contact",
     test_scalar_sdf_texture_routes_to_sdf_contact,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5851,7 +5849,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_mesh_convex_one_sdf_keeps_existing_route",
     test_mesh_convex_one_sdf_keeps_existing_route,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5859,7 +5857,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_mesh_box_with_sdf_routes_to_sdf_contact",
     test_mesh_box_with_sdf_routes_to_sdf_contact,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5867,7 +5865,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_box_box_with_sdf_keeps_primitive_route",
     test_box_box_with_sdf_keeps_primitive_route,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5875,7 +5873,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_convex_convex_with_sdf_routes_to_sdf_contact",
     test_convex_convex_with_sdf_routes_to_sdf_contact,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     check_output=False,
 )
 
@@ -5890,7 +5888,7 @@ add_function_test(
     TestPlanarSDFRouting,
     "test_sdf_edge_pairs_get_mesh_pair_budget",
     test_sdf_edge_pairs_get_mesh_pair_budget,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 
 add_function_test(
@@ -7224,10 +7222,8 @@ def test_full_surface_contact_order(test, device):
 
     # A smaller gap exercises stale slots and proves that the graph ran.
     pipeline.soft_contact_gap = 0.01
-    if (
-        wp.get_device(device).is_cuda
-        and wp.is_conditional_graph_supported()
-        and hasattr(wp.utils, "array_scan_temp_storage_size")
+    if wp.get_device(device).is_cpu or (
+        wp.is_conditional_graph_supported() and hasattr(wp.utils, "array_scan_temp_storage_size")
     ):
         enabled = wp.ones(1, dtype=wp.int32, device=device)
         with wp.ScopedCapture(device=device) as capture:
@@ -8608,7 +8604,7 @@ add_function_test(
     TestFullSurfaceSoftContact,
     "test_graph_capture_stable",
     test_graph_capture_stable,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 
 
@@ -8925,10 +8921,9 @@ def test_plane_convex_support(test, device):
         pipeline.narrow_phase.split_gjk_mpr = False
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
-        if wp.get_device(device).is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
-                pipeline.collide(state, contacts)
-            wp.capture_launch(capture.graph)
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
         distance = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
         newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
         count = int(contacts.rigid_contact_count.numpy()[0])
@@ -8977,7 +8972,7 @@ def test_small_hull_broad_phase_bounds(test, device):
     cfg = builder.ShapeConfig(margin=0.003, gap=0.007)
     rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.63)
     local = wp.transform(wp.vec3(0.1, -0.03, 0.05), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.2))
-    # 128 routed hulls activate the CUDA specialization; two additional worlds
+    # 128 routed hulls activate the specialization; two additional worlds
     # cover static transforms, which do not produce static-static candidate pairs.
     for world in range(66):
         builder.begin_world()
@@ -9072,7 +9067,7 @@ add_function_test(
     TestCollisionPipeline,
     "test_small_hull_broad_phase_bounds",
     test_small_hull_broad_phase_bounds,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 
 
@@ -9144,7 +9139,7 @@ add_function_test(
     TestCollisionPipeline,
     "test_tetrahedron_local_bounds_routing",
     test_tetrahedron_local_bounds_routing,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 
 

@@ -455,8 +455,6 @@ class TestBroadPhase(unittest.TestCase):
     def test_tree_graph_capture_follows_moving_shapes(self):
         """Replay a captured tree launch after the shapes moved."""
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
         count = 64
         centers = np.zeros((count, 3), dtype=np.float32)
         centers[:, 0] = np.arange(count) // 2
@@ -2690,8 +2688,8 @@ class TestBroadPhase(unittest.TestCase):
     def test_sap_conditional_capture_retains_overlapping_pairs(self):
         """Capture SAP without allocating scan storage inside a conditional body."""
         device = wp.get_device()
-        if not device.is_cuda or not wp.is_conditional_graph_supported():
-            self.skipTest("Conditional graph capture requires a supported CUDA device")
+        if device.is_cuda and not wp.is_conditional_graph_supported():
+            self.skipTest("CUDA conditional graph capture requires CUDA 12.4 or newer")
         if not hasattr(wp.utils, "array_scan_temp_storage_size"):
             self.skipTest("Conditional SAP capture requires Warp scan storage support")
 

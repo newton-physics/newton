@@ -3,7 +3,7 @@
 
 """Texture-based (tex3d) sparse SDF construction and sampling.
 
-This module provides a GPU-accelerated sparse SDF implementation using 3D CUDA textures.
+This module provides a sparse SDF implementation using Warp 3D textures.
 Construction mirrors the NanoVDB sparse-volume pattern in ``sdf_utils.py``:
 
 1. Check subgrid occupancy by querying the source SDF at subgrid centers
@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 import numpy as np
 import warp as wp
 
-from ..core.types import Axis
+from ..core.types import Axis, Devicelike
 from .kernels import sdf_box, sdf_capsule, sdf_cone, sdf_cylinder, sdf_ellipsoid, sdf_sphere
 from .sdf_mc import MC_EDGE_CLAMP_MAX, MC_EDGE_CLAMP_MIN, MC_EDGE_VAL_DIFF_EPS
 from .sdf_utils import (
@@ -125,7 +125,7 @@ class QuantizationMode:
 
 @wp.struct
 class TextureSDFData:
-    """Sparse SDF stored in 3D CUDA textures with indirection array.
+    """Sparse SDF stored in Warp 3D textures with indirection array.
 
     Uses a two-level structure:
     - A coarse 3D texture for background/far-field sampling
@@ -2085,7 +2085,7 @@ def _build_sparse_sdf(
     winding_threshold: float = 0.5,
     linearization_error_threshold: float | None = None,
     sign_mode: int = SIGN_MODE_WINDING,
-    device: str = "cuda",
+    device: Devicelike | None = None,
 ) -> dict:
     """Build sparse SDF texture representation by querying a source directly.
 
@@ -2121,7 +2121,7 @@ def _build_sparse_sdf(
             a closed manifold mesh); :data:`SIGN_MODE_NORMAL` uses the
             angle-weighted pseudo-normal (local side-of-surface, for open
             meshes).
-        device: Warp device string.
+        device: Warp device. ``None`` uses the current device.
 
     Returns:
         Dictionary with all sparse SDF data.
@@ -2441,7 +2441,7 @@ def build_sparse_sdf_from_mesh(
     winding_threshold: float = 0.5,
     linearization_error_threshold: float | None = None,
     sign_mode: int = SIGN_MODE_WINDING,
-    device: str = "cuda",
+    device: Devicelike | None = None,
 ) -> dict:
     """Build sparse SDF texture representation by querying a mesh directly.
 
@@ -2461,11 +2461,13 @@ def build_sparse_sdf_from_mesh(
         linearization_error_threshold: maximum absolute SDF error [m] below
             which an occupied subgrid is considered linear.
         sign_mode: inside/outside strategy for mesh distance queries.
-        device: Warp device string.
+        device: Warp device. ``None`` uses the mesh's device.
 
     Returns:
         Dictionary with all sparse SDF data.
     """
+    if device is None:
+        device = mesh.device
     return _build_sparse_sdf(
         _SDF_SOURCE_MESH,
         mesh,
@@ -2500,7 +2502,7 @@ def build_sparse_sdf_from_primitive(
     narrow_band_thickness: float = 0.1,
     quantization_mode: int = QuantizationMode.UINT16,
     linearization_error_threshold: float | None = None,
-    device: str = "cuda",
+    device: Devicelike | None = None,
 ) -> dict:
     """Build sparse SDF texture representation from an analytical primitive.
 
@@ -2518,7 +2520,7 @@ def build_sparse_sdf_from_primitive(
         quantization_mode: :class:`QuantizationMode` value.
         linearization_error_threshold: maximum absolute SDF error [m] below
             which an occupied subgrid is considered linear.
-        device: Warp device string.
+        device: Warp device. ``None`` uses the current device.
 
     Returns:
         Dictionary with all sparse SDF data.
@@ -2554,14 +2556,14 @@ def _pack_sdf_x_pairs(data: np.ndarray) -> np.ndarray:
 
 def create_sparse_sdf_textures(
     sparse_data: dict,
-    device: str = "cuda",
+    device: Devicelike | None = None,
     paired_samples: bool = True,
 ) -> tuple[TextureSDFData, wp.Texture3D, wp.Texture3D]:
-    """Create TextureSDFData struct with GPU textures from sparse data.
+    """Create TextureSDFData struct with Warp textures from sparse data.
 
     Args:
         sparse_data: Dictionary produced by a sparse SDF builder.
-        device: Warp device string.
+        device: Warp device. ``None`` uses the current device.
         paired_samples: Store adjacent X samples together for faster software interpolation.
 
     Returns:
@@ -2632,7 +2634,7 @@ def _create_texture_sdf_from_source(
     subgrid_size: int,
     quantization_mode: int,
     scale_baked: bool,
-    device: str,
+    device: Devicelike | None,
     paired_samples: bool,
     return_sparse_data: bool = False,
 ) -> tuple[TextureSDFData, wp.Texture3D, wp.Texture3D] | tuple[TextureSDFData, wp.Texture3D, wp.Texture3D, dict | None]:
@@ -2698,7 +2700,7 @@ def create_texture_sdf_from_mesh(
     scale_baked: bool = False,
     sign_mode: int = SIGN_MODE_WINDING,
     paired_samples: bool = True,
-    device: str | None = None,
+    device: Devicelike | None = None,
     return_sparse_data: bool = False,
 ) -> tuple[TextureSDFData, wp.Texture3D, wp.Texture3D] | tuple[TextureSDFData, wp.Texture3D, wp.Texture3D, dict | None]:
     """Create texture SDF from a Warp mesh.
@@ -2729,13 +2731,13 @@ def create_texture_sdf_from_mesh(
             requires a closed manifold mesh); :data:`SIGN_MODE_NORMAL`
             uses the angle-weighted pseudo-normal (for open meshes).
         paired_samples: Store adjacent X samples together for faster software interpolation.
-        device: Warp device string. ``None`` uses the mesh's device.
+        device: Warp device. ``None`` uses the mesh's device.
         return_sparse_data: when ``True``, also return the raw cooked
             ``sparse_data`` dict produced by
             :func:`build_sparse_sdf_from_mesh` (or ``None`` for degenerate
             meshes). Intended for callers that want to persist the cook
             output (e.g. an on-disk SDF cache) before it is consumed by
-            the GPU upload. The default ``False`` preserves the original
+            the texture upload. The default ``False`` preserves the original
             return signature.
 
     Returns:
@@ -2788,7 +2790,7 @@ def create_texture_sdf_from_primitive(
     quantization_mode: int = QuantizationMode.UINT16,
     scale_baked: bool = False,
     paired_samples: bool = True,
-    device: str = "cuda",
+    device: Devicelike | None = None,
 ) -> tuple[TextureSDFData, wp.Texture3D, wp.Texture3D]:
     """Create texture SDF from an analytical primitive.
 
@@ -2806,7 +2808,7 @@ def create_texture_sdf_from_primitive(
         quantization_mode: :class:`QuantizationMode` value.
         scale_baked: whether shape scale was baked into the SDF values.
         paired_samples: Store adjacent X samples together for faster software interpolation.
-        device: Warp device string.
+        device: Warp device. ``None`` uses the current device.
 
     Returns:
         Tuple of ``(texture_sdf, coarse_texture, subgrid_texture)``.

@@ -177,7 +177,7 @@ def _particle_contact_scatter_worker_count(soft_contact_max: int, particle_count
 
     Enough workers to fill the device (two 256-thread blocks per SM) or one per particle, whichever
     is larger, but never more than the contact capacity. Each worker strides over the active contact
-    prefix, so the launch size is fixed for CUDA-graph capture while the work follows the active count.
+    prefix, so the launch size is fixed for graph capture while the work follows the active count.
     """
     sm_count = device.sm_count if device.is_cuda else 1
     return max(1, min(soft_contact_max, max(2 * 256 * sm_count, particle_count)))
@@ -379,7 +379,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         :attr:`~newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`; the broader
         :attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES` also refreshes it.
 
-        For CUDA graph capture, the recommended construction order is
+        For graph capture, the recommended construction order is
         ``CollisionPipeline`` -> ``Contacts`` -> ``SolverVBD``, all before capture.
 
     Example
@@ -732,7 +732,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 The direct solve is not differentiable.
 
                 In either mode, call :meth:`check_tendon_material` on the output state after stepping
-                or replaying a CUDA graph.
+                or replaying a graph.
 
             collision_pipeline: Optional :class:`~newton.CollisionPipeline`
                 owned by this solver. When given, the solver allocates its own
@@ -1595,7 +1595,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         :attr:`~newton.ModelFlags.JOINT_PROPERTIES` in VBD. This flag refreshes
         their array bindings and clears their multipliers.
 
-        Shape-material validation is skipped during CUDA graph capture. Validate
+        Shape-material validation is skipped during graph capture. Validate
         host-side edits outside capture; captured updates must preserve finite,
         nonnegative material coefficients.
 

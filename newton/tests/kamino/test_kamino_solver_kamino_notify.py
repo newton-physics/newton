@@ -166,9 +166,7 @@ def _assert_model_arrays_unchanged(
 class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_joint_transforms_remain_capture_safe_without_host_validation(self):
         """Publish joint transforms eagerly and during capture without host structural checks."""
-        if not wp.get_cuda_device_count():
-            self.skipTest("CUDA capture requires a CUDA device")
-        with wp.ScopedDevice("cuda:0"):
+        with wp.ScopedDevice(self.device):
             model = _build_revolute()
             solver = SolverKamino(model)
             body_com = model.body_com.numpy()[0]

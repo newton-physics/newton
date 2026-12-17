@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA graph capture of :meth:`SolverKamino.step` on never-stepped solvers and states."""
+"""Graph capture of :meth:`SolverKamino.step` on never-stepped solvers and states."""
 
 import gc
 import unittest
@@ -172,9 +172,8 @@ class TestKaminoGraphCapture(NewtonTestCase):
 
     def test_first_use_capture_and_replay(self):
         """Capture the first-ever steps of a solver and replay them against eager stepping."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        if not wp.is_conditional_graph_supported():
+        device = wp.get_device()
+        if device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("The captured solver loops require conditional CUDA graphs")
         model, chain, large_batch = _build_model(), _build_chain(), _build_large_batch()
         # Each row allocates or branches differently on its first captured step.
@@ -198,6 +197,11 @@ class TestKaminoGraphCapture(NewtonTestCase):
         }
         for name, (row_model, config_factory, joint_block_components) in rows.items():
             with self.subTest(config=name):
+                if not device.is_cuda and joint_block_components is not None:
+                    self.skipTest("SCC selects joint blocks only on CUDA")
+                if not device.is_cuda and name.startswith("padmm_sparse"):
+                    # PADMM's sparse path solves with the conjugate residual solver, which copies strided arrays.
+                    self.skipTest("CPU graphs can't record strided copies yet")
                 targets = _TARGETS if row_model is model else None
                 solver, state_0, state_1, control = _make_simulation(row_model, config_factory(), targets)
                 for _ in range(2):
@@ -216,9 +220,7 @@ class TestKaminoGraphCapture(NewtonTestCase):
 
     def test_graph_replacement_on_fresh_states(self):
         """Replay a recaptured graph after the first, never-launched capture is destroyed."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        if not wp.is_conditional_graph_supported():
+        if wp.get_device().is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("The captured solver loops require conditional CUDA graphs")
         model = _build_model()
 

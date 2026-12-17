@@ -1021,7 +1021,7 @@ def test_getter_gradients(test, device):
                     test.assertFalse(getter(state).requires_grad)
 
 
-def test_getter_gradients_cuda_graph(test, device):
+def test_getter_gradients_graph(test, device):
     """Replay getter gradients with warmed buffers and a fixed configuration."""
 
     def evaluate(getter, state, loss):
@@ -1101,7 +1101,7 @@ def test_batched_state_round_trips(test, device):
 
 def test_irregular_getter_cold_capture_keeps_buffers_separate(test, device):
     """Read eagerly before replaying independent first-use getter captures."""
-    if not wp.is_mempool_enabled(device):
+    if wp.get_device(device).is_cuda and not wp.is_mempool_enabled(device):
         test.skipTest("CUDA graph capture of allocations requires the mempool")
     model = _irregular_model(device=device)
     state = model.state()
@@ -1127,7 +1127,7 @@ def test_irregular_getter_cold_capture_keeps_buffers_separate(test, device):
 
 
 def test_irregular_getters_capture_all_state_dtypes(test, device):
-    """Internally staged vec3, transform, and spatial-vector reads replay in a CUDA graph."""
+    """Internally staged vec3, transform, and spatial-vector reads replay in a graph."""
     model = _irregular_model(device=device)
     state = model.state()
     for getter, setter, _attribute in _state_accessors(model, pattern="selected_*"):
@@ -1189,12 +1189,19 @@ for _test in (
 
 
 for _test in (
-    test_particle_property_capture,
-    test_getter_gradients_cuda_graph,
+    test_getter_gradients_graph,
     test_irregular_getter_cold_capture_keeps_buffers_separate,
     test_irregular_getters_capture_all_state_dtypes,
 ):
-    add_function_test(TestDeformableStateReads, _test.__name__, _test, devices=get_cuda_test_devices())
+    add_function_test(TestDeformableStateReads, _test.__name__, _test, devices=get_test_devices())
+
+# Regular selections return strided views, and CPU graphs can't record copies of them yet.
+add_function_test(
+    TestDeformableStateReads,
+    "test_particle_property_capture",
+    test_particle_property_capture,
+    devices=get_cuda_test_devices(),
+)
 
 
 def test_state_arrays_validate_before_access(test, device):
@@ -1435,7 +1442,7 @@ def test_conversion_rejects_host_indices_during_capture(test, device):
         for indices in ([0], []):
             with wp.ScopedMempool(device, enable=pooled):
                 with wp.ScopedCapture(device):
-                    with test.assertRaisesRegex(RuntimeError, "before CUDA capture"):
+                    with test.assertRaisesRegex(RuntimeError, "before graph capture"):
                         view.set_mask_from_indices(mask, indices)
             np.testing.assert_array_equal(mask.numpy(), [True] * 3)
 
@@ -1527,15 +1534,14 @@ def test_separate_masked_writes_preserve_gradients(test, device):
                 for value, gradient in zip(values, expected, strict=True):
                     np.testing.assert_array_equal(value.grad.numpy(), gradient)
 
-                if device.is_cuda:
+                tape.zero()
+                with wp.ScopedCapture(device) as capture:
+                    tape = differentiate(setter, states, values, masks, seeds, selectors)
+                for _ in range(2):
                     tape.zero()
-                    with wp.ScopedCapture(device) as capture:
-                        tape = differentiate(setter, states, values, masks, seeds, selectors)
-                    for _ in range(2):
-                        tape.zero()
-                        wp.capture_launch(capture.graph)
-                        for value, gradient in zip(values, expected, strict=True):
-                            np.testing.assert_array_equal(value.grad.numpy(), gradient)
+                    wp.capture_launch(capture.graph)
+                    for value, gradient in zip(values, expected, strict=True):
+                        np.testing.assert_array_equal(value.grad.numpy(), gradient)
 
 
 def test_masked_setters_capture_without_allocations(test, device):
@@ -1579,7 +1585,7 @@ def test_host_inputs_rejected_during_capture(test, device):
                 with test.subTest(setter=setter.__name__, pooled=pooled):
                     with wp.ScopedMempool(device, enable=pooled):
                         with wp.ScopedCapture(device):
-                            with test.assertRaisesRegex(RuntimeError, "before CUDA capture"):
+                            with test.assertRaisesRegex(RuntimeError, "before graph capture"):
                                 setter(state, value, mask=mask)
                     np.testing.assert_array_equal(getattr(state, attribute).numpy(), before)
 
@@ -1653,8 +1659,13 @@ for _test in (
 
 for _test in (
     test_conversion_and_reset_replay_changing_membership,
-    test_conversion_rejects_host_indices_during_capture,
     test_masked_setters_capture_without_allocations,
+):
+    add_function_test(TestDeformableStateWrites, _test.__name__, _test, devices=get_test_devices())
+
+# These disable the CUDA memory pool, which the CPU device does not have.
+for _test in (
+    test_conversion_rejects_host_indices_during_capture,
     test_host_inputs_rejected_during_capture,
 ):
     add_function_test(TestDeformableStateWrites, _test.__name__, _test, devices=get_cuda_test_devices())
@@ -1668,7 +1679,7 @@ def test_partial_resets_update_both_active_states(test, device):
     builder = newton.ModelBuilder()
     builder.replicate(prototype, 4)
     model = builder.finalize(device=device)
-    for captured in (False, True) if device.is_cuda else (False,):
+    for captured in (False, True):
         with test.subTest(device=device, captured=captured):
             cloths = DeformableSurfaceView(model, "cloth_left")
             test.assertEqual(cloths.worlds, list(range(model.world_count)))

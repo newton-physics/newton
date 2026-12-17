@@ -500,9 +500,9 @@ class SensorCamera:
 
         The rays are copied into sensor-owned storage with one slot per distinct
         ray set. Repeating a call with the same selection only copies the rays,
-        so it can run inside a captured CUDA graph. A call with a new selection
+        so it can run inside a captured graph. A call with a new selection
         moves the selected views to a free slot; only when no slot is free does
-        the storage grow, which moves it and invalidates CUDA graphs captured
+        the storage grow, which moves it and invalidates graphs captured
         before the call.
 
         .. experimental::

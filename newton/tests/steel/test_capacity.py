@@ -202,11 +202,11 @@ def test_released_snapshot_solver_keeps_another_capture_valid(test, device):
 
 
 def test_status_snapshot_is_refused_during_capture(test, device):
-    """Refuse a snapshot inside CUDA graph capture."""
+    """Refuse a snapshot inside a graph capture."""
     model = _box_on_ground(device)
     solver = SolverSteel(model)
     with wp.ScopedCapture(device):
-        with test.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
+        with test.assertRaisesRegex(RuntimeError, "outside graph capture"):
             solver.snapshot_constraint_status()
 
 
@@ -263,7 +263,7 @@ add_function_test(
     TestSteelCapacityStatus,
     "test_released_snapshot_solver_keeps_another_capture_valid",
     test_released_snapshot_solver_keeps_another_capture_valid,
-    devices=devices,
+    devices=get_test_devices(),
 )
 
 
@@ -271,7 +271,7 @@ add_function_test(
     TestSteelCapacityStatus,
     "test_status_snapshot_is_refused_during_capture",
     test_status_snapshot_is_refused_during_capture,
-    devices=devices,
+    devices=get_test_devices(),
 )
 
 
@@ -597,8 +597,6 @@ def test_partial_reset_refreshes_only_selected_mass_factors(test, device, solve_
     solver.reset(state, mask)
     solver.step(state, output, control, None, 0.01)
     np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [1, 0, 0])
-    if not wp.get_device(device).is_cuda:
-        return
 
     first_mask = wp.empty_like(solver._mass_update_mask)
     with wp.ScopedCapture(device=device) as capture:
@@ -1065,7 +1063,7 @@ def test_watermarks_record_capacity_overflow(test, device, solve_mode="serial"):
 
 
 def test_watermarks_accumulate_in_captured_steps(test, device):
-    """Accumulate the same marks under CUDA graph replay as in eager steps; reading them during capture raises."""
+    """Accumulate the same marks under graph replay as in eager steps; reading them during capture raises."""
     results = []
     for capture in (False, True):
         model = _scene(device)
@@ -1090,7 +1088,7 @@ def test_watermarks_accumulate_in_captured_steps(test, device):
             substep()
             with wp.ScopedCapture(device) as capture_scope:
                 substep()
-                with test.assertRaisesRegex(RuntimeError, "outside CUDA graph capture"):
+                with test.assertRaisesRegex(RuntimeError, "outside graph capture"):
                     solver.constraint_row_watermarks()
             for _ in range(9):
                 wp.capture_launch(capture_scope.graph)
@@ -1129,7 +1127,7 @@ add_function_test(
     TestSteelRowWatermark,
     "test_watermarks_accumulate_in_captured_steps",
     test_watermarks_accumulate_in_captured_steps,
-    devices=cuda_devices,
+    devices=get_test_devices(),
 )
 
 

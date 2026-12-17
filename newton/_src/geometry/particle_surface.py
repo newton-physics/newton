@@ -1644,7 +1644,7 @@ class ParticleSurface:
         """Extract a triangle mesh from particle positions.
 
         When ``max_grid_cells`` is set, this method performs no host
-        synchronization and can be captured in a CUDA graph. Otherwise it
+        synchronization and can be captured in a graph. Otherwise it
         allocates exact-size field and mesh arrays.
 
         Args:

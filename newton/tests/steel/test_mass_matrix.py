@@ -472,23 +472,22 @@ def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"
         state_0, state_1 = state_1, state_0
         test.assertEqual(solver._mass_update_mask.numpy().tolist(), expected, f"step {step_index}")
 
-    if wp.get_device(device).is_cuda:
-        # Capture a reuse step at phase 1; capture itself does not advance the device phase.
-        with wp.ScopedCapture(device) as capture:
-            solver.step(state_0, state_1, control, None, DT)
-        masks = []
-        for _ in range(5):
-            wp.capture_launch(capture.graph)
-            masks.append(solver._mass_update_mask.numpy().tolist())
-        test.assertEqual(masks, [[0, 0], [0, 0], [0, 0], [1, 1], [0, 0]])
+    # Capture a reuse step at phase 1; capture itself does not advance the device phase.
+    with wp.ScopedCapture(device) as capture:
+        solver.step(state_0, state_1, control, None, DT)
+    masks = []
+    for _ in range(5):
+        wp.capture_launch(capture.graph)
+        masks.append(solver._mass_update_mask.numpy().tolist())
+    test.assertEqual(masks, [[0, 0], [0, 0], [0, 0], [1, 1], [0, 0]])
 
-        # Only world 0 requests an extra refresh at phase 2; the shared cadence continues.
-        solver.reset(state_0, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
-        masks = []
-        for _ in range(3):
-            wp.capture_launch(capture.graph)
-            masks.append(solver._mass_update_mask.numpy().tolist())
-        test.assertEqual(masks, [[1, 0], [0, 0], [1, 1]])
+    # Only world 0 requests an extra refresh at phase 2; the shared cadence continues.
+    solver.reset(state_0, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
+    masks = []
+    for _ in range(3):
+        wp.capture_launch(capture.graph)
+        masks.append(solver._mass_update_mask.numpy().tolist())
+    test.assertEqual(masks, [[1, 0], [0, 0], [1, 1]])
 
 
 def test_stale_factorization_stays_close_to_interval_one(test, device, solve_mode="serial"):
@@ -588,8 +587,7 @@ for _name in (
     "test_timestep_change_forces_a_refresh",
     "test_captured_two_substep_replay_matches_eager",
 ):
-    serial_devices = devices if _name == "test_captured_two_substep_replay_matches_eager" else get_test_devices()
-    add_function_test(TestSteelMassUpdateInterval, _name, globals()[_name], devices=serial_devices)
+    add_function_test(TestSteelMassUpdateInterval, _name, globals()[_name], devices=get_test_devices())
 
 
 INITIAL_JOINT_Q_notify_inertial = 0.3
@@ -787,7 +785,7 @@ def test_joint_frame_change_with_notify_matches_freshly_built_solver(test, devic
         5,
     )
 
-    for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+    for capture in (False, True):
         with test.subTest(capture=capture):
             model = _build_model_notify_inertial(device)
             solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
@@ -823,8 +821,7 @@ def test_joint_frame_change_with_notify_matches_freshly_built_solver(test, devic
 
 def _check_damping_edit_matches_fresh_solver(test, device, replace: bool, solve_mode: str):
     """Edit joint damping after a step, notify, and compare the next eager or captured step to a fresh solver."""
-    # Graph capture needs a CUDA device.
-    for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+    for capture in (False, True):
         with test.subTest(capture=capture):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
             link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -869,8 +866,7 @@ def test_assigned_joint_damping_matches_fresh_solver(test, device, solve_mode="s
 
 def _check_joint_dof_edit_matches_fresh_solver(test, device, name: str, value: float, flag, solve_mode: str):
     """Assign one joint DOF property after a step, notify ``flag``, and compare the next step to a fresh solver."""
-    # Graph capture needs a CUDA device.
-    for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+    for capture in (False, True):
         with test.subTest(capture=capture):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
             link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -923,8 +919,7 @@ def test_dof_inertial_flag_refreshes_armature(test, device, solve_mode="serial")
 
 def _check_friction_edit_matches_fresh_solver(test, device, replace: bool, solve_mode: str):
     """Edit shape friction after a step, notify, and compare the next eager or captured step to a fresh solver."""
-    # Graph capture needs a CUDA device.
-    for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+    for capture in (False, True):
         with test.subTest(capture=capture):
             builder = newton.ModelBuilder()
             builder.default_shape_cfg.mu = 0.0
@@ -1210,10 +1205,9 @@ class TestSteelNotifyDevice(unittest.TestCase):
         """Keep the host reference's geometry fields equal to the solver's."""
         self.assertEqual(GEOMETRY_FIELDS, _GEOMETRY_FIELDS)
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires a CUDA device")
     def test_armature_and_shape_notify_capture_into_a_graph(self):
         """Replay a captured notify and pick up armature and geometry written in place after the capture."""
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         model = _build_model_notify_device(device)
         solver = SolverSteel(model, friction_anchor_beta=0.2)
         patches = solver._friction_patches
@@ -1228,7 +1222,7 @@ class TestSteelNotifyDevice(unittest.TestCase):
         seen = {name: getattr(model, name).numpy().copy() for name in GEOMETRY_FIELDS}
         rng = np.random.default_rng(2)
         _randomize_history(patches, model, rng)
-        valid_before = patches.previous.valid.numpy()
+        valid_before = patches.previous.valid.numpy().copy()
         model.joint_armature.assign(rng.uniform(0.0, 0.5, model.joint_dof_count).astype(np.float32))
         model.shape_collision_radius.assign(model.shape_collision_radius.numpy() * 2.0)
         scale = model.shape_scale.numpy()
@@ -1241,10 +1235,9 @@ class TestSteelNotifyDevice(unittest.TestCase):
         np.testing.assert_array_equal(patches.previous.valid.numpy(), expected_valid)
         self.assertLess(np.count_nonzero(expected_valid), np.count_nonzero(valid_before))
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires a CUDA device")
     def test_narrow_dof_flags_and_material_copies_capture_into_a_graph(self):
         """Replay a captured narrow-flag notify and pick up armature, damping and materials edited in place."""
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         model = _build_model_notify_device(device)
         solver = SolverSteel(model)
         flags = (
@@ -1271,10 +1264,9 @@ class TestSteelNotifyDevice(unittest.TestCase):
             np.testing.assert_array_equal(buffer.numpy()[: model.shape_count], edited[name], err_msg=name)
         self.assertTrue(np.all(solver._mass_update_requested.numpy() == 1))
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires a CUDA device")
     def test_captured_notify_reads_its_captured_arrays(self):
         """Keep reading the captured armature array after a replacement until an eager notify."""
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         model = _build_model_notify_device(device)
         solver = SolverSteel(model)
         with wp.ScopedCapture(device=device) as capture:
@@ -1287,10 +1279,9 @@ class TestSteelNotifyDevice(unittest.TestCase):
         solver.notify_model_changed(ModelFlags.JOINT_DOF_PROPERTIES)
         _assert_armature_matches(self, solver, SolverSteel(model))
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires a CUDA device")
     def test_captured_world_mask_follows_the_live_mask(self):
         """Replay a captured masked notify against the mask values written before each replay."""
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         model = _build_model_notify_device(device)
         solver = SolverSteel(model, contact_warmstart=True)
         mask = wp.zeros(NOTIFY_WORLD_COUNT + 1, dtype=wp.bool, device=device)
@@ -1306,10 +1297,9 @@ class TestSteelNotifyDevice(unittest.TestCase):
             self.assertTrue(np.all(history[selected] == 0.0))
             self.assertTrue(np.all(np.delete(history, selected, axis=0) == 7.0))
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires a CUDA device")
     def test_captured_notify_steps_like_eager_notify(self):
         """Step bitwise like an eager notify after a captured notify of in-place model edits."""
-        device = wp.get_device("cuda:0")
+        device = wp.get_device()
         trajectories = []
         for capture_notify in (False, True):
             model = _build_model_notify_device(device, ground=True)

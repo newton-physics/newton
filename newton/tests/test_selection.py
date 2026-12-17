@@ -2533,7 +2533,7 @@ def test_actuator_parameters_capture_cold(test, device):
     mapping cache. The cold capture leaves the cache empty, an eager access then fills it, and a
     second capture reuses the cached mapping. Replays use the values present at launch time.
     """
-    if not wp.is_mempool_enabled(device):
+    if wp.get_device(device).is_cuda and not wp.is_mempool_enabled(device):
         test.skipTest("CUDA graph capture of allocations requires the mempool")
     cases = (
         ("dense", _world_major_actuator),
@@ -2582,7 +2582,7 @@ def test_actuator_access_after_capture_before_replay(test, device):
     Covers retained, discarded and aborted captures and a second graph replayed before the first,
     followed by eager gets and sets, replays of the retained graphs and a replaced parameter array.
     """
-    if not wp.is_mempool_enabled(device):
+    if wp.get_device(device).is_cuda and not wp.is_mempool_enabled(device):
         test.skipTest("CUDA graph capture of allocations requires the mempool")
     for layout in ("dense", "regular", "irregular"):
         for scenario in ("retained", "discarded", "aborted", "second_graph_first"):
@@ -2715,7 +2715,7 @@ class _BorrowedActuatorView:
 def test_borrowed_view_with_device_alias(test, device):
     """Accept a view whose ``device`` is an alias string in borrowed actuator-parameter methods.
 
-    Covers eager get/set and, on CUDA, cold and warmed capture with replay.
+    Covers eager get/set and cold and warmed capture with replay.
     """
     alias = wp.get_device(device).alias
     test.assertIsInstance(alias, str)
@@ -2726,19 +2726,18 @@ def test_borrowed_view_with_device_alias(test, device):
         control=ActuatorControlPD(kp=wp.array(kp, device=alias), kd=wp.zeros(6, device=alias)),
     )
 
-    if wp.get_device(alias).is_cuda:
-        if not wp.is_mempool_enabled(alias):
-            test.skipTest("CUDA graph capture of allocations requires the mempool")
-        # compile the kernels on another view, then capture the target view's first access
-        _BorrowedActuatorView(world_count=2, dof_count=3, device=alias).get_actuator_parameter(
-            actuator, actuator.control, "kd"
-        )
-        cold = wp.zeros((2, 3), dtype=float, device=alias)
-        with _no_host_transfers():
-            with wp.ScopedCapture(alias) as capture:
-                wp.copy(cold, view.get_actuator_parameter(actuator, actuator.control, "kp"))
-        wp.capture_launch(capture.graph)
-        assert_np_equal(cold.numpy(), kp.reshape(2, 3))
+    if wp.get_device(alias).is_cuda and not wp.is_mempool_enabled(alias):
+        test.skipTest("CUDA graph capture of allocations requires the mempool")
+    # compile the kernels on another view, then capture the target view's first access
+    _BorrowedActuatorView(world_count=2, dof_count=3, device=alias).get_actuator_parameter(
+        actuator, actuator.control, "kd"
+    )
+    cold = wp.zeros((2, 3), dtype=float, device=alias)
+    with _no_host_transfers():
+        with wp.ScopedCapture(alias) as capture:
+            wp.copy(cold, view.get_actuator_parameter(actuator, actuator.control, "kp"))
+    wp.capture_launch(capture.graph)
+    assert_np_equal(cold.numpy(), kp.reshape(2, 3))
 
     assert_np_equal(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), kp.reshape(2, 3))
     view.set_actuator_parameter(
@@ -2751,8 +2750,6 @@ def test_borrowed_view_with_device_alias(test, device):
     expected = np.array([1.0, 2.0, 3.0, -4.0, -5.0, -6.0], np.float32)
     assert_np_equal(actuator.control.kp.numpy(), expected)
 
-    if not wp.get_device(alias).is_cuda:
-        return
     # the calls above cached the mapping, so the same accesses capture and replay
     gathered = wp.zeros((2, 3), dtype=float, device=alias)
     values = wp.zeros((2, 3), dtype=float, device=alias)
@@ -2791,8 +2788,8 @@ for _test, _devices in (
     (test_actuator_mapping_built_once_and_cached, devices),
     (test_borrowed_view_with_device_alias, devices),
     (test_borrowed_view_without_dof_layout, devices),
-    (test_actuator_parameters_capture_cold, get_cuda_test_devices()),
-    (test_actuator_access_after_capture_before_replay, get_cuda_test_devices()),
+    (test_actuator_parameters_capture_cold, devices),
+    (test_actuator_access_after_capture_before_replay, devices),
     (test_actuator_capture_without_mempool_raises, get_cuda_test_devices()),
 ):
     add_function_test(TestSelectionActuatorMapping, _test.__name__, _test, devices=_devices)
@@ -2976,7 +2973,7 @@ def test_interleaved_shape_rows_require_matching_owners(test, device):
 
 def test_interleaved_shape_rows_capture_cold(test, device):
     """Gather and scatter explicit shape rows inside a cold CUDA graph capture."""
-    if not wp.is_mempool_enabled(device):
+    if wp.get_device(device).is_cuda and not wp.is_mempool_enabled(device):
         test.skipTest("CUDA graph capture of allocations requires the mempool")
     model = _make_interleaved_robot_model(device)
     view = ArticulationView(model, "robot", homogeneous=False, verbose=False)
@@ -3005,7 +3002,7 @@ for _test, _devices in (
     (test_interleaved_shape_rows_of_grouped_objects, devices),
     (test_appended_shape_rows, devices),
     (test_interleaved_shape_rows_require_matching_owners, devices),
-    (test_interleaved_shape_rows_capture_cold, get_cuda_test_devices()),
+    (test_interleaved_shape_rows_capture_cold, devices),
 ):
     add_function_test(TestSelectionShapeRows, _test.__name__, _test, devices=_devices)
 

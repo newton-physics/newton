@@ -794,12 +794,19 @@ def test_lazy_hydroelastic(test, device):
 
 
 def test_pair_cache_graph_capture(test, device):
-    """Reject unsafe first use during capture and replay an initialized cache safely."""
+    """Build the cache on first use in a CPU capture, reject that in a CUDA capture, and replay it safely."""
     model = _make_builder().finalize(device=device)
-    with wp.ScopedCapture(device=device):
-        with test.assertRaisesRegex(RuntimeError, "before CUDA graph capture"):
-            _ = model.shape_contact_pairs
-    test.assertIsNone(model._shape_contact_pairs)
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device):
+            with test.assertRaisesRegex(RuntimeError, "before CUDA graph capture"):
+                _ = model.shape_contact_pairs
+        test.assertIsNone(model._shape_contact_pairs)
+    else:
+        # A CPU capture builds the pairs from host data while recording.
+        with wp.ScopedCapture(device=device):
+            first = model.shape_contact_pairs
+        reference = _make_builder().finalize(device=device).shape_contact_pairs
+        np.testing.assert_array_equal(first.numpy(), reference.numpy())
     pairs = model.shape_contact_pairs
     expected = pairs.numpy().copy()
     output = wp.empty_like(pairs)
@@ -817,14 +824,12 @@ def test_pair_cache_graph_capture(test, device):
 
 
 add_function_test(TestShapeContactPairs, "test_lazy_collision", test_lazy_collision, devices=get_test_devices())
-add_function_test(
-    TestShapeContactPairs, "test_lazy_hydroelastic", test_lazy_hydroelastic, devices=get_selected_cuda_test_devices()
-)
+add_function_test(TestShapeContactPairs, "test_lazy_hydroelastic", test_lazy_hydroelastic, devices=get_test_devices())
 add_function_test(
     TestShapeContactPairs,
     "test_pair_cache_graph_capture",
     test_pair_cache_graph_capture,
-    devices=get_selected_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 if __name__ == "__main__":
     unittest.main(verbosity=2)

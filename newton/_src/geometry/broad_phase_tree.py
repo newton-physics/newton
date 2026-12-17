@@ -398,7 +398,7 @@ class _BroadPhaseImplicitTree:
     caps displacement along its sort axis. Three-axis pruning can improve
     performance in large worlds where many boxes share intervals on the SAP
     sweep axis, such as piles or scenes spread over a plane. A launch uses
-    preallocated tree buffers and can be captured in a CUDA graph.
+    preallocated tree buffers and can be captured in a graph.
 
     .. experimental::
     """

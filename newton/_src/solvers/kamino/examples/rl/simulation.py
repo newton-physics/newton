@@ -6,7 +6,7 @@
 #
 # Consolidates common simulation infrastructure (model building, solver
 # setup, state/control tensor wiring, contact aggregation, selective
-# resets, CUDA graphs) into a single reusable class.  Any robot RL
+# resets, graph capture) into a single reusable class.  Any robot RL
 # example can use this instead of duplicating ~300 lines of boilerplate.
 ###########################################################################
 
@@ -55,7 +55,7 @@ class RigidBodySim:
         * Zero-copy PyTorch views of state, control and contact arrays
         * Automatic extraction of actuated joint metadata
         * Selective per-world reset infrastructure (world mask + deferred buffers)
-        * Optional CUDA graph capture for step and reset
+        * Optional graph capture for step and reset
         * Optional Newton ViewerGL
 
     Args:
@@ -70,8 +70,8 @@ class RigidBodySim:
         add_ground: Add a ground-plane to each world.
         enable_gravity: Enable gravity in every world.
         settings: Simulator settings.  ``None`` uses ``default_settings(sim_dt)``.
-        use_cuda_graph: Capture CUDA graphs for step and reset (requires
-            CUDA device with memory pool enabled).
+        use_cuda_graph: Capture graphs for step and reset (on a CUDA
+            device, this requires its memory pool).
         render_config: Viewer appearance settings.  ``None`` uses defaults.
         terrain_fn: Optional callable ``fn(builder)`` that adds terrain
             shapes to the multi-world :class:`~newton.ModelBuilder`.
@@ -207,11 +207,11 @@ class RigidBodySim:
             self._newton_state = self._newton_model.state()
             self._apply_render_config(self._render_config)
 
-        # ----- Initialize empty CUDA graphs -----
+        # ----- Initialize empty graphs -----
         self._reset_graph = None
         self._step_graph = None
 
-        # ----- Capture CUDA graphs -----
+        # ----- Capture graphs -----
         self._capture_graphs()
 
     # ------------------------------------------------------------------
@@ -441,18 +441,18 @@ class RigidBodySim:
             self._joint_limits.append([lower, upper])
 
     # ------------------------------------------------------------------
-    # CUDA graph capture
+    # Graph capture
     # ------------------------------------------------------------------
 
     def _capture_graphs(self):
-        """Capture CUDA graphs for step and reset if requested and available."""
+        """Capture graphs for step and reset if requested and available."""
         if not self._use_cuda_graph:
             return
-        if not (self._device.is_cuda and wp.is_mempool_enabled(self._device)):
-            logger.warning("CUDA graphs requested but not available (need CUDA device with mempool). Using kernels.")
+        if self._device.is_cuda and not wp.is_mempool_enabled(self._device):
+            logger.warning("Graphs requested but not available (need the CUDA memory pool). Using kernels.")
             return
 
-        logger.info("Capturing CUDA graphs ...")
+        logger.info("Capturing graphs ...")
         with wp.ScopedCapture(device=self._device) as reset_capture:
             self._reset_worlds()
         self._reset_graph = reset_capture.graph
@@ -470,7 +470,7 @@ class RigidBodySim:
         """Execute a single physics step (simulator + contact aggregation).
 
         Flushes any pending resets via :meth:`apply_resets` first, then runs
-        the physics step.  Uses CUDA graph replay if available.
+        the physics step.  Uses graph replay if available.
         """
         self.apply_resets()
         if self._step_graph:
@@ -492,7 +492,9 @@ class RigidBodySim:
         the mask and all update flags.  Call this before :meth:`step` when
         using deferred resets.
         """
-        if self._reset_graph:
+        # The reset graph restores the default state; staged states need a reset of their own.
+        staged = self._update_q_j or self._update_dq_j or self._update_base_q or self._update_base_u
+        if self._reset_graph and not staged:
             wp.capture_launch(self._reset_graph)
         else:
             self._reset_worlds()
@@ -816,7 +818,7 @@ class RigidBodySim:
         """Configure detection of contacts between two named bodies.
 
         Must be called after construction. The detection runs outside the
-        CUDA graph via :meth:`compute_body_pair_contacts`.
+        step graph via :meth:`compute_body_pair_contacts`.
 
         Args:
             body_a_name: Name of the first body.

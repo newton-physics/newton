@@ -208,7 +208,7 @@ constraints, relaxation may need adjustment for strongly coupled routes.
 ### Checking for material failures
 
 With either sweeps or direct projection, call `solver.check_tendon_material(state_out)`
-after stepping or replaying a CUDA graph. The check synchronizes with the device,
+after stepping or replaying a graph. The check synchronizes with the device,
 so call it outside graph capture. It raises `RuntimeError` with the world and tendon
 indices if material transfer failed at an accepted pose. For example, an expanding
 wrap can require more material than the tendon contains.
@@ -269,7 +269,7 @@ Segment slots for tendon `i` run from `model.tendon_segment_start[i]` up to (exc
 
 With dynamic routing, `state_out.tendon_guide_active` identifies engaged guides. When a roller is bypassed, its two segments become one: the earlier slot reports the merged segment, and the later slot reports zero for all three measurements. Request `TENDON_SEGMENT_ACTIVE` to distinguish a bypassed slot from an active segment carrying zero tension. To sample the link end of such a route, take the last **active** slot in the tendon's range.
 
-Allocate the observables once; pass them only to steps you want to sample. Device kernels can consume the arrays directly; read them with `.numpy()` outside CUDA graph capture. The `tendon_arm` example plots four link-side tensions alongside a pad contact force.
+Allocate the observables once; pass them only to steps you want to sample. Device kernels can consume the arrays directly; read them with `.numpy()` outside graph capture. The `tendon_arm` example plots four link-side tensions alongside a pad contact force.
 
 ### Tension components (experimental diagnostics)
 
@@ -386,7 +386,7 @@ and reject unsupported semantics rather than silently discard them.
   floor adds material beyond float32 roundoff at the accepted pose, XPBD and VBD emit an `ERROR`
   diagnostic identifying the tendon and added length. This can happen when
   growing wrapped arcs exhaust the available material, or material transfers
-  have not converged. The diagnostic also runs during CUDA graph replay, without
+  have not converged. The diagnostic also runs during graph replay, without
   host synchronization. It does not stop the simulation or repair the material
   budget; reported material lengths and tensions are invalid after this error.
   Direct mode rejects incompatible material bounds, including an activation
@@ -451,7 +451,7 @@ the authored reset baseline: notify the solver, then reset a trajectory to apply
 the new lengths. Initialized states keep their existing material distribution
 until reset. This is not a tendon actuation interface. Negative
 authored material lengths are remeasured from the model's initial pose. Notifications
-must run outside CUDA graph capture; in-place edits and resets preserve the buffer
+must run outside graph capture; in-place edits and resets preserve the buffer
 addresses used by captured steps. Replacing model arrays requires recapturing graphs.
 Changing route topology or guide geometry requires rebuilding the model and solver.
 

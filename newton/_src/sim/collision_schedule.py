@@ -183,7 +183,7 @@ class CollisionSubstepScheduler:
     The speed bound is reevaluated after every substep, including the final
     substep for overflow reporting.
     Selection stays on the device and uses :func:`warp.capture_if`, so it is
-    compatible with CUDA graph capture.
+    compatible with graph capture.
 
     Collision detection keeps the pipeline's velocity-guided speculative
     extension. The global speed bound only selects refresh times; it does not
@@ -203,7 +203,7 @@ class CollisionSubstepScheduler:
     This is an optimization for speculative rigid contacts, not continuous
     collision detection. Use enough solver substeps for the expected motion.
 
-    :meth:`step` works both directly and during CUDA graph capture. When an
+    :meth:`step` works both directly and during graph capture. When an
     outer capture is active, the complete fixed schedule is recorded inline.
     CUDA graph conditional nodes require CUDA 12.4 or newer.
 
@@ -363,7 +363,7 @@ class CollisionSubstepScheduler:
             self._collision_callback(self._states[substep_index % 2], interval * self._substep_dt)
 
         # Larger intervals produce the same horizon at the frame boundary;
-        # omit their conditional branches when recording the CUDA graph.
+        # omit their conditional branches when recording the graph.
         if interval_index == len(self._collision_intervals) - 1 or interval == self._substeps - substep_index:
             run_collision()
             return

@@ -828,7 +828,7 @@ class SolverBase:
         every N steps is expressed by toggling a slot between
         ``CollisionFrequencyType.NONE`` and an active type from the calling
         loop. ``None`` keeps the corresponding current setting. Recapture an
-        existing CUDA graph after changing the schedule.
+        existing graph after changing the schedule.
 
         Args:
             collision_frequency: Frequency numbers keyed by
@@ -1490,12 +1490,12 @@ class SolverBase:
           activated or deactivated at runtime. Solvers that read these arrays
           directly may ignore it; solvers that derive data from them refresh
           it, on the device where possible, so that this notification can be
-          issued every step and recorded in a CUDA graph.
+          issued every step and recorded in a graph.
 
         :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
         returns the flags that cover an edited attribute, and
         :meth:`is_notify_model_changed_graphable` tells whether a notification
-        can be captured in a CUDA graph.
+        can be captured in a graph.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` or custom ``int``
@@ -1505,7 +1505,7 @@ class SolverBase:
         pass
 
     def is_notify_model_changed_graphable(self, flags: ModelFlags | int) -> bool:
-        """Check whether :meth:`notify_model_changed` can be captured in a CUDA graph for ``flags``.
+        """Check whether :meth:`notify_model_changed` can be captured in a graph for ``flags``.
 
         Returns ``True`` when, for this solver as configured and for any model data, handling
         ``flags`` neither synchronizes with the host nor allocates memory outside Warp's
@@ -1541,7 +1541,7 @@ class SolverBase:
             flags: Bit-mask of :class:`~newton.ModelFlags` or custom ``int`` bits to notify.
 
         Returns:
-            Whether ``notify_model_changed(flags)`` can be captured in a CUDA graph.
+            Whether ``notify_model_changed(flags)`` can be captured in a graph.
         """
         return not int(flags) & self._non_graphable_model_flags()
 

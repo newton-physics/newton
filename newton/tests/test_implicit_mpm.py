@@ -869,8 +869,10 @@ def _make_box_collider_mesh(device, half_extent=0.5, center=(0.0, 0.0, 0.0)):
     return wp.Mesh(points, indices, wp.zeros_like(points))
 
 
-def _step_mpm(model, config, step_count=3, dt=0.01):
+def _step_mpm(model, config, step_count=3, dt=0.01, use_graph=None):
     solver = SolverImplicitMPM(model, config=config)
+    if use_graph is not None:
+        solver._use_graph = use_graph
     state_0 = model.state()
     state_1 = model.state()
     for _ in range(step_count):
@@ -1366,7 +1368,7 @@ def test_multiworld_fixed_capped_jacobi_matches_uncapped(test, device):
     )
 
     for solver in (capped_solver, uncapped_solver):
-        solver._use_cuda_graph = False
+        solver._use_graph = False
         solver.max_iterations = 50
 
     dt = 0.02
@@ -1569,7 +1571,7 @@ def test_small_iteration_budget_holds_ground(test, device):
     config = SolverImplicitMPM.Config(
         grid_type="dense", voxel_size=2.0 * spacing, solver="jacobi", max_iterations=10, tolerance=0.0
     )
-    _, state = _step_mpm(model, config, step_count=20, dt=1.0 / 120.0)
+    _, state = _step_mpm(model, config, step_count=20, dt=1.0 / 120.0, use_graph=False)
     test.assertGreater(state.particle_q.numpy()[:, 2].min(), -0.5 * spacing)
 
 
@@ -3733,7 +3735,7 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestImplicitMPM, "test_majorized_rheology_solve", test_majorized_rheology_solve, devices=devices)
-add_function_test(TestImplicitMPM, "test_majorizer_capture", test_majorizer_capture, devices=get_cuda_test_devices())
+add_function_test(TestImplicitMPM, "test_majorizer_capture", test_majorizer_capture, devices=devices)
 add_function_test(
     TestImplicitMPM,
     "test_rheology_residual_inactive_strain_nodes",
@@ -3745,14 +3747,14 @@ add_function_test(
     TestImplicitMPM,
     "test_strain_cell_velocity_cache_capture",
     test_strain_cell_velocity_cache,
-    devices=get_cuda_test_devices(),
+    devices=devices,
     capture=True,
 )
 add_function_test(
     TestImplicitMPM,
     "test_majorized_rheology_capture",
     test_majorized_rheology_solve,
-    devices=get_cuda_test_devices(),
+    devices=devices,
     capture=True,
 )
 add_function_test(
@@ -3882,7 +3884,7 @@ add_function_test(
     TestImplicitMPM,
     "test_small_iteration_budget_holds_ground",
     test_small_iteration_budget_holds_ground,
-    # CUDA runs this budget through the captured-graph path, which already rounds up.
+    # CPU defaults to graphs on Warp 1.20 or newer; force the eager iteration loop here.
     devices=["cpu"],
 )
 

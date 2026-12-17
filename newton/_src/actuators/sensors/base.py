@@ -84,5 +84,5 @@ class ActuatorSensorBase:
         raise NotImplementedError(f"{type(self).__name__} must implement compute")
 
     def is_graphable(self) -> bool:
-        """Return True if :meth:`compute` can be captured in a CUDA graph."""
+        """Return True if :meth:`compute` can be captured in a graph."""
         return True

@@ -510,11 +510,9 @@ def test_array_layout_validation(test, device):
         surface.extract(positions, radii, particle_world=wp.zeros(4, dtype=wp.float32, device=device))
 
 
-def test_cuda_graph_extraction(test, device):
-    """Capture and replay fixed-capacity extraction in a CUDA graph."""
+def test_graph_extraction(test, device):
+    """Capture and replay fixed-capacity extraction in a graph."""
     device = wp.get_device(device)
-    if not device.is_cuda:
-        test.skipTest("requires CUDA graph capture")
 
     positions, radii = _make_sphere_particles(n=256, seed=9, device=device)
     surface = ParticleSurface(
@@ -815,7 +813,7 @@ add_function_test(
 add_function_test(TestParticleSurface, "test_radii_length_mismatch", test_radii_length_mismatch, devices=devices)
 add_function_test(TestParticleSurface, "test_radii_device_mismatch", test_radii_device_mismatch, devices=devices)
 add_function_test(TestParticleSurface, "test_array_layout_validation", test_array_layout_validation, devices=devices)
-add_function_test(TestParticleSurface, "test_cuda_graph_extraction", test_cuda_graph_extraction, devices=devices)
+add_function_test(TestParticleSurface, "test_graph_extraction", test_graph_extraction, devices=devices)
 add_function_test(
     TestParticleSurface,
     "test_particle_sdf_surface_method",

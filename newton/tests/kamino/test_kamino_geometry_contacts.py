@@ -1761,8 +1761,8 @@ class TestGeometryContactConversions(NewtonTestCase):
     def test_19_deterministic_slots_grow_inside_graph_capture(self):
         """A conversion captured with more source contacts than the scratch holds leaves the scratch usable."""
         device = self.default_device
-        if not (device.is_cuda and device.is_mempool_enabled):
-            self.skipTest("Allocating during CUDA graph capture requires a CUDA device with its memory pool")
+        if device.is_cuda and not device.is_mempool_enabled:
+            self.skipTest("Allocating during CUDA graph capture requires the device's memory pool")
         box = ModelBuilder()
         body = box.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25), q=wp.quat_identity()))
         box.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=ModelBuilder.ShapeConfig(gap=0.0))
@@ -1802,7 +1802,7 @@ class TestGeometryContactConversions(NewtonTestCase):
 
         with wp.ScopedCapture(device=device) as capture:
             convert(large)
-        # Storage allocated during the capture exists only once the graph runs, so it must not replace the scratch.
+        # A capture allocates its own storage, which exists only once a CUDA graph runs, so it keeps the scratch.
         self.assertIs(out._rank_scratch, scratch)
         self.assertEqual(scratch.capacity, small.rigid_contact_max)
 

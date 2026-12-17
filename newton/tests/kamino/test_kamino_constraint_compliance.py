@@ -354,9 +354,9 @@ class TestKaminoConstraintCompliance(NewtonTestCase):
                 np.testing.assert_array_equal(solver._solver_kamino.problem_fd.data.compliance.numpy(), 0.0)
 
     def test_sparse_pgs_compliance_refresh(self):
-        """Refresh contact-only sparse PGS compliance eagerly and on CUDA graph replay."""
+        """Refresh contact-only sparse PGS compliance eagerly and on graph replay."""
         dt, gap, velocity, gravity = 0.01, -0.02, -0.3, -10.0
-        for captured in (False, True) if self.device.is_cuda else (False,):
+        for captured in (False, True):
             with self.subTest(captured=captured):
                 model = self._sphere(gap=gap, velocity=velocity, gravity=gravity)
                 # Diagnostics must not refresh the operator on behalf of the solve.
@@ -400,8 +400,8 @@ class TestKaminoConstraintCompliance(NewtonTestCase):
                         )
 
     def test_apgd_and_captured_replay(self):
-        """Retain compliance through APGD operator products and repeated CUDA graph replay."""
-        if not self.device.is_cuda:
+        """Retain compliance through APGD operator products and repeated graph replay."""
+        if self.device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("CUDA conditional graphs are required")
         model = self._sphere()
         for sparse in (False, True):

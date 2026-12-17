@@ -4891,7 +4891,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             viscosity: Medium viscosity for lift and drag forces. If None, uses model custom attribute or MuJoCo's default (0.0).
             wind: Wind velocity vector (x, y, z) for lift and drag forces. If None, uses model custom attribute or MuJoCo's default (0, 0, 0).
             magnetic: Global magnetic flux vector (x, y, z). If None, uses model custom attribute or MuJoCo's default (0, -0.5, 0).
-            use_mujoco_cpu: If True, use MuJoCo's C implementation instead of `mujoco_warp`.
+            use_mujoco_cpu: If True, use MuJoCo's C implementation instead of `mujoco_warp`. It runs on the
+                host, so a graph can't capture :meth:`step`, :meth:`reset`, :meth:`update_contacts` or
+                :meth:`notify_model_changed`, which raise :class:`RuntimeError` during graph capture.
             enable_multiccd: If True, enable multi-CCD contact generation (up to 4 contact points per geom pair instead of 1). If False, disable it. If None, use the model custom attribute or disable it by default.
             enable_sleeping: Whether to enable MuJoCo Warp's sleeping optimization. If None, uses the model custom attribute or defaults to False. Sleeping requires the GPU backend, the Newton solver, MuJoCo contact handling, island detection, and a non-RK4 integrator.
             nvmax: Maximum number of active degrees of freedom per world when sleeping is enabled. Must accommodate every initially awake degree of freedom. If None, allocates space for every degree of freedom, which is safe but provides no compact-solver memory savings.
@@ -5413,7 +5415,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._compact_stale_contacts = bool(self.mjw_model.nacttrnbody or self.mjw_model.flg_adhesion)
         if not use_mujoco_contacts:
             # Persistent mappings must be initialized outside step(), which may
-            # first run inside a CUDA graph that is discarded without replay.
+            # first run inside a graph that is discarded without replay.
             self._create_inverse_shape_mapping()
             map_size = self.mjw_data.naconmax
             if self._compact_stale_contacts or (
@@ -5589,7 +5591,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ``Observables.overflow``, a per-world ``int32`` bitmask.  Allocate it
         with :meth:`observables` using ``ObservableKind.OVERFLOW`` and pass
         the container to this method, then read the bitmask after each step (or
-        after :func:`warp.capture_launch` when using CUDA graphs).  The request
+        after :func:`warp.capture_launch` when using graphs).  The request
         is only supported with MuJoCo Warp (``use_mujoco_cpu=False``)::
 
             observables = solver.observables({solver.ObservableKind.OVERFLOW})
@@ -5625,6 +5627,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             observables: Optional solver observable arrays allocated by
                 :meth:`observables`.
         """
+        self._require_native_mujoco_outside_capture("step")
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         if (
@@ -5790,6 +5793,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         if state is None:
             raise ValueError("'state' argument is required.")
+        self._require_native_mujoco_outside_capture("reset")
 
         world_mask = self._normalize_reset_world_mask(world_mask)
         world_count = self.model.world_count
@@ -6230,7 +6234,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         launch_dim = contacts.rigid_contact_max if compact_stale else min(contacts.rigid_contact_max, naconmax)
         if launch_dim > self._contact_tid_to_cid.shape[0]:
             if model.device.is_capturing:
-                raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
+                raise RuntimeError("Run an eager solver step with the larger contact buffer before graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
             self._contact_unlimited_solref = wp.zeros(launch_dim, dtype=wp.vec2, device=model.device)
             if self._hydroelastic_pressure is not None:
@@ -6397,6 +6401,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         if self.use_mujoco_cpu:
+            if int(flags):
+                self._require_native_mujoco_outside_capture("notify_model_changed")
             self._notify_model_changed(flags)
         else:
             with self._scoped_mujoco_warp_execution():
@@ -7676,7 +7682,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ``contacts``. Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F`
         and pass the resulting container to :meth:`step` to obtain contact forces.
         """
+        self._require_native_mujoco_outside_capture("update_contacts")
         self._populate_contact_observables(contacts, None)
+
+    def _require_native_mujoco_outside_capture(self, method: str) -> None:
+        """Reject capturing a call that runs native MuJoCo (``use_mujoco_cpu=True``) on the host.
+
+        A graph would record the kernels around the host work but not the work itself, so its
+        replays would silently skip it.
+        """
+        if self.use_mujoco_cpu and self.model.device.is_capturing:
+            raise RuntimeError(
+                f"SolverMuJoCo.{method}() with use_mujoco_cpu=True runs MuJoCo on the host, which graph "
+                "capture can't record. Call it outside graph capture, or use MuJoCo Warp (use_mujoco_cpu=False)."
+            )
 
     def _populate_contact_observables(
         self,
@@ -9184,7 +9203,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mass = body_mass[child]
             # Always pass Newton's inertial: without one MuJoCo re-derives mass
             # from the geoms at its own default density.
-            body_kwargs = {"name": name, "pos": tf.p, "quat": quat_to_mjc(tf.q), "mocap": mocap}
+            # MuJoCo reads a NumPy bool as an index, which NumPy deprecates.
+            body_kwargs = {"name": name, "pos": tf.p, "quat": quat_to_mjc(tf.q), "mocap": bool(mocap)}
             # The compact simple-body qM layout cannot hold runtime COM or inertia-frame edits.
             body_kwargs["simple"] = 0
             if body_gravcomp is not None and body_gravcomp[child] != 0.0:

@@ -164,14 +164,12 @@ class Example:
         self.viewer.set_camera(pos=wp.vec3(-4.5, -5.0, 2.7), pitch=-13.0, yaw=48.0)
 
         # Preallocate lazy collision-pipeline storage before the pipeline is
-        # invoked from a CUDA conditional graph body.
+        # invoked from a conditional graph body.
         self._collide(self.state_0, self.frame_dt)
 
-        self.graph = None
-        if wp.get_device().is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def _collide(self, state, collision_dt):
         self.collision_pipeline.collide(state, self.contacts, dt=collision_dt)

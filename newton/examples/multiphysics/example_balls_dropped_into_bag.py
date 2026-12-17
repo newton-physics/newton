@@ -128,11 +128,9 @@ class Example:
         self.contacts = self.collision_pipeline.contacts()
         self.viewer.set_model(self.model)
         self.viewer.set_camera(wp.vec3(1.7, -2.4, 2.1), -18.0, 125.0)
-        self.graph = None
-        if self.model.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         for _ in range(self.sim_substeps):

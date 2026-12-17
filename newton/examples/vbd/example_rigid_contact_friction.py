@@ -162,11 +162,9 @@ class Example:
         push[self.axle, :3] = 0.5 * 0.5 * self.gravity * np.array([0.6, 0.8, 0.0])
         push[self.axle, 3:] = np.cross([0.0, 0.0, -self.radius], push[self.axle, :3])
         self.push.assign(push)
-        self.graph = None
-        if self.model.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
         self.max_velocity_error = np.zeros(5)
         self.max_rolling_slip = 0.0
         self.checked_frames = 0

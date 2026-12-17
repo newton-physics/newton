@@ -235,6 +235,8 @@ class Example:
     def _capture_surface_extraction(self):
         self.surface_graph = None
         self.surface_mesh = None
+        # Warp 1.19 CPU graphs run Volume.rebuild and Volume.get_voxels once while recording
+        # rather than on every replay, which would freeze the surface topology.
         if not self.model.device.is_cuda:
             return
         if self.sim_substeps % 2 != 0:

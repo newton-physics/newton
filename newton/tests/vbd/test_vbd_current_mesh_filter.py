@@ -254,9 +254,8 @@ def test_current_mesh_filter_consumers(test, device):
     masks, forces = [], []
     for gather in (False, True):
         _evaluate(solver, state, contacts, gather, full_buffers)
-        if device.is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
-                _evaluate(solver, state, contacts, gather, full_buffers)
+        with wp.ScopedCapture(device=device) as capture:
+            _evaluate(solver, state, contacts, gather, full_buffers)
         for particle_shift, body_shift in ((0.0, 0.0), (-0.01, 0.0), (0.0, -0.01), (0.0, 0.0)):
             state.particle_q.assign(q0 + np.float32(particle_shift))
             poses = b0.copy()
@@ -273,10 +272,7 @@ def test_current_mesh_filter_consumers(test, device):
                 getattr(compact, name).assign(values)
             reference._refresh_body_particle_contact_state(compact, True)
             _evaluate(reference, state, compact, gather, reference_buffers)
-            if device.is_cuda:
-                wp.capture_launch(capture.graph)
-            else:
-                _evaluate(solver, state, contacts, gather, full_buffers)
+            wp.capture_launch(capture.graph)
             for i in (*range(7), 8):
                 np.testing.assert_allclose(full_buffers[i].numpy(), reference_buffers[i].numpy(), rtol=3e-5, atol=3e-4)
             actual = full_buffers[7].numpy()
@@ -311,10 +307,7 @@ def test_current_mesh_filter_consumers(test, device):
                 model.particle_inv_mass.assign(
                     np.zeros_like(particle_inv_mass_np) if activity == "active_zero_mass" else particle_inv_mass_np
                 )
-                if device.is_cuda:
-                    wp.capture_launch(capture.graph)
-                else:
-                    _evaluate(solver, state, contacts, gather, full_buffers)
+                wp.capture_launch(capture.graph)
                 if activity == "inactive":
                     for array in full_buffers[:9]:
                         np.testing.assert_array_equal(array.numpy(), 0.0)
@@ -427,17 +420,13 @@ def test_body_candidate_overflow_preserves_reactions(test, device):
     test.assertGreater(int(limited.body_particle_contact_overflow_max.numpy()[0]), 4)
     full_buffers, limited_buffers = _buffers(model, contacts), _buffers(model, contacts)
     _evaluate(limited, state, contacts, True, limited_buffers)
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as captured:
-            _evaluate(limited, state, contacts, True, limited_buffers)
+    with wp.ScopedCapture(device=device) as captured:
+        _evaluate(limited, state, contacts, True, limited_buffers)
     q0 = state.particle_q.numpy().copy()
     for shift in (0.0, -0.01, 0.0):
         state.particle_q.assign(q0 + np.float32(shift))
         _evaluate(full, state, contacts, True, full_buffers)
-        if device.is_cuda:
-            wp.capture_launch(captured.graph)
-        else:
-            _evaluate(limited, state, contacts, True, limited_buffers)
+        wp.capture_launch(captured.graph)
         for actual, expected in zip(limited_buffers[:9], full_buffers[:9], strict=True):
             np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=5e-5, atol=5e-4)
         test.assertTrue(np.all(np.linalg.norm(full_buffers[2].numpy(), axis=1) > 0.0))
@@ -471,9 +460,8 @@ def test_mesh_contacts_reused_by_particle_pipeline(test, device):
     full.collide(state, contacts)
     solver.step(state, output, None, contacts, 0.001)
     particle_only.collide(state, contacts)
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as captured:
-            particle_only.collide(state, contacts)
+    with wp.ScopedCapture(device=device) as captured:
+        particle_only.collide(state, contacts)
 
     for _ in range(2):
         state.particle_q.assign([[0.0, 0.0, 0.01]])
@@ -481,10 +469,7 @@ def test_mesh_contacts_reused_by_particle_pipeline(test, device):
         test.assertTrue(np.any(features.numpy()[:, 0] >= 0))
         solver.step(state, output, None, contacts, 0.001)
         state.particle_q.assign([[10.0, 0.0, 1.01]])
-        if device.is_cuda:
-            wp.capture_launch(captured.graph)
-        else:
-            particle_only.collide(state, contacts)
+        wp.capture_launch(captured.graph)
         test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
         test.assertEqual(int(contacts.soft_contact_shape.numpy()[0]), 1)
         # Check before solving. A stale tag would use the sphere's zero source ID in a mesh query.
@@ -569,15 +554,11 @@ def test_coupled_mesh_source_overflow(test, device):
     copied = detect_and_copy()
     source_solver, entry_solver = _solver(model, contacts), _solver(entry.view, copied)
     source_buffers, entry_buffers = _buffers(model, contacts), _buffers(entry.view, copied)
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as captured:
-            detect_and_copy()
+    with wp.ScopedCapture(device=device) as captured:
+        detect_and_copy()
     for shift in (0.0, 10.0, 0.0):
         state.particle_q.assign(q0 + np.float32(shift))
-        if device.is_cuda:
-            wp.capture_launch(captured.graph)
-        else:
-            detect_and_copy()
+        wp.capture_launch(captured.graph)
         overflow = int(contacts.soft_contact_count.numpy()[0]) > contacts.soft_contact_max
         test.assertEqual(overflow, shift == 0.0)
         test.assertEqual(int(copied._soft_contact_source_overflow.numpy()[0]), int(overflow))

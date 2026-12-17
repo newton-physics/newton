@@ -42,16 +42,17 @@ gate, the chain is retried from a slightly shallower or deeper crouch warm
 start (``CR_WARM_SCALES``).
 
 Each phase window is a ``Rollout``: its states, controls and contact buffers
-are allocated once, and on CUDA the forward pass and the forward + backward
-pass are each captured into a CUDA graph. The optimizer's gradients, its
-line-search loss evaluations and the replays all run the same kernels on the
-same buffers, so the loss being differentiated is exactly the loss being
-accepted. Together with the solver's tile-based mass-matrix assembly
-(``use_tile_gemm=True``) a full run of all three skills takes a few minutes
-on a single GPU. ``--test`` skips the optimization entirely and runs only the
-gradient check (seconds); ``--rec`` saves the optimized playback to a
-ViewerFile recording. The optimization advances a little every frame, so
-an interactive viewer stays live (and can pause it) while it runs.
+are allocated once, and the forward pass and the forward + backward pass are
+each captured into a graph (on CUDA, this needs memory pools). The
+optimizer's gradients, its line-search loss evaluations and the replays all
+run the same kernels on the same buffers, so the loss being differentiated is
+exactly the loss being accepted. Together with the solver's tile-based
+mass-matrix assembly (``use_tile_gemm=True``) a full run of all three skills
+takes a few minutes on a single GPU. ``--test`` skips the optimization
+entirely and runs only the gradient check (seconds); ``--rec`` saves the
+optimized playback to a ViewerFile recording. The optimization advances a
+little every frame, so an interactive viewer stays live (and can pause it)
+while it runs.
 
 Writing differentiable loss kernels: Warp does not replay dynamic
 (runtime-bound) loops in the backward pass (see "Dynamic Loops" in Warp's
@@ -625,12 +626,12 @@ def _load_snapshot(st, snap):
 
 
 # ------------------------------------------------------------------------------
-# Rollout: preallocated, CUDA-graph-captured optimization window
+# Rollout: preallocated, graph-captured optimization window
 # ------------------------------------------------------------------------------
 
 
 class Rollout:
-    """All buffers of one phase window, allocated once, plus two CUDA graphs
+    """All buffers of one phase window, allocated once, plus two graphs
     captured over them: the forward pass alone (loss evaluations for the line
     search, and replays) and forward + backward (loss and gradient).
 
@@ -643,8 +644,8 @@ class Rollout:
 
     Launching a captured graph replays the whole window with a single call,
     which removes the Python launch overhead of the thousands of kernels a
-    1000+ step window issues. Without CUDA graph support (e.g. on CPU) the
-    same code runs uncaptured."""
+    1000+ step window issues. On a CUDA device without memory pools the same
+    code runs uncaptured."""
 
     def __init__(self, example, mode, n, n_params):
         model = example.model
@@ -677,7 +678,7 @@ class Rollout:
         self.fwd_graph = None
         self.grad_graph = None
         device = model.device
-        if device.is_cuda and device.is_mempool_enabled:
+        if not device.is_cuda or device.is_mempool_enabled:
             # warm-up pass outside the capture: the solver allocates its
             # per-state scratch on the first step into each state, and those
             # buffers must exist before (not inside) the graphs that share them

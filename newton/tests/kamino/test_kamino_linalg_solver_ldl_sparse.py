@@ -58,12 +58,9 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
                     operator=DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering
                 )
                 solver.compute(matrix)
-                graph = None
-                if device.is_cuda:
-                    with wp.ScopedCapture(device) as capture:
-                        solver.compute(matrix)
-                        solver.solve(rhs, x)
-                    graph = capture.graph
+                with wp.ScopedCapture(device) as capture:
+                    solver.compute(matrix)
+                    solver.solve(rhs, x)
                 for n in (7, 13, 0, 11):
                     info.dim.assign([n])
                     storage = np.zeros(info.matrix_shape, dtype=np.float32)
@@ -72,11 +69,7 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
                     storage[0, : n * n] = a.ravel()
                     matrix.assign(storage)
                     x.fill_(-123.0)
-                    if graph is None:
-                        solver.compute(matrix)
-                        solver.solve(rhs, x)
-                    else:
-                        wp.capture_launch(graph)
+                    wp.capture_launch(capture.graph)
                     if n:
                         np.testing.assert_allclose(
                             x.numpy()[:n], np.linalg.solve(a.astype(np.float64), rhs.numpy()[:n]), atol=3e-6, rtol=3e-6
@@ -228,16 +221,16 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
                 info.dim.assign([8, 4, 1])
                 wp.copy(x, b)
                 solver.solve_inplace(x)
-                reference = x.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                reference = x.numpy().copy()
                 # Every capture replay must refresh the factors and preserve RHS aliasing.
-                if device.is_cuda:
-                    with wp.ScopedCapture(device) as capture:
-                        solver.compute(a)
-                        solver.solve(b, x)
-                    for multiplier in (2.0, 0.5):
-                        a.assign(source * multiplier)
-                        wp.capture_launch(capture.graph)
-                        np.testing.assert_allclose(x.numpy(), reference / multiplier, atol=3e-6, rtol=3e-6)
+                with wp.ScopedCapture(device) as capture:
+                    solver.compute(a)
+                    solver.solve(b, x)
+                for multiplier in (2.0, 0.5):
+                    a.assign(source * multiplier)
+                    wp.capture_launch(capture.graph)
+                    np.testing.assert_allclose(x.numpy(), reference / multiplier, atol=3e-6, rtol=3e-6)
 
     def test_dense_rhs_and_pivot_retry(self):
         """Solve ragged dense systems and multiple RHS without modifying the input."""

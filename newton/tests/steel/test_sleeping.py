@@ -2895,7 +2895,7 @@ def _arm_heap_model(device, worlds=4, heap=(5, 2, 2)):
 
 
 def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, device):
-    """Sleeping notify is device-only, preserves selective waking, and is CUDA-graph capturable."""
+    """Sleeping notify is device-only, preserves selective waking, and is graph capturable."""
     vb0 = newton.ModelBuilder(up_axis=newton.Axis.Z)
     b0 = vb0.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
     vb0.add_shape_box(body=b0, hx=0.05, hy=0.05, hz=0.05)
@@ -3017,78 +3017,81 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
     model.body_mass = orig_mass_arr
     solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
 
-    # CUDA-graph capture of tracked-only flags (BODY_INERTIAL_PROPERTIES & SHAPE_PROPERTIES) and variant swap.
-    if wp.get_device(device).is_cuda:
-        # 1) Tracked BODY_INERTIAL_PROPERTIES graph: selective waking & snapshot advancement across replays.
-        with wp.ScopedCapture(device=device) as cap_inertial:
-            solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    # Graph capture of tracked-only flags (BODY_INERTIAL_PROPERTIES & SHAPE_PROPERTIES) and variant swap.
+    # 1) Tracked BODY_INERTIAL_PROPERTIES graph: selective waking & snapshot advancement across replays.
+    with wp.ScopedCapture(device=device) as cap_inertial:
+        solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
 
-        solver._sleeping.changed.zero_()
-        m_edit = model.body_mass.numpy().copy()
-        m_edit[0] *= 1.15
-        model.body_mass.assign(m_edit)
-        wp.capture_launch(cap_inertial.graph)
-        ch1 = solver._sleeping.changed.numpy()
-        test.assertEqual(int(ch1[0]), 1)
-        test.assertEqual(int(ch1[1:].sum()), 0)
+    solver._sleeping.changed.zero_()
+    m_edit = model.body_mass.numpy().copy()
+    m_edit[0] *= 1.15
+    model.body_mass.assign(m_edit)
+    wp.capture_launch(cap_inertial.graph)
+    ch1 = solver._sleeping.changed.numpy()
+    test.assertEqual(int(ch1[0]), 1)
+    test.assertEqual(int(ch1[1:].sum()), 0)
 
-        # Replay with no further edits: snapshot must have advanced inside the graph.
-        solver._sleeping.changed.zero_()
-        wp.capture_launch(cap_inertial.graph)
-        test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
+    # Replay with no further edits: snapshot must have advanced inside the graph.
+    solver._sleeping.changed.zero_()
+    wp.capture_launch(cap_inertial.graph)
+    test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
 
-        # Replay after editing body 2 only.
-        m_edit[2] *= 1.15
-        model.body_mass.assign(m_edit)
-        wp.capture_launch(cap_inertial.graph)
-        ch3 = solver._sleeping.changed.numpy()
-        test.assertEqual(int(ch3[2]), 1)
-        test.assertEqual(int(ch3.sum()), 1)
+    # Replay after editing body 2 only.
+    m_edit[2] *= 1.15
+    model.body_mass.assign(m_edit)
+    wp.capture_launch(cap_inertial.graph)
+    ch3 = solver._sleeping.changed.numpy()
+    test.assertEqual(int(ch3[2]), 1)
+    test.assertEqual(int(ch3.sum()), 1)
 
-        # 2) Tracked SHAPE_PROPERTIES graph: unowned static ground shape edit wakes every sleeping island.
-        with wp.ScopedCapture(device=device) as cap_shape:
-            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    # 2) Tracked SHAPE_PROPERTIES graph: unowned static ground shape edit wakes every sleeping island.
+    with wp.ScopedCapture(device=device) as cap_shape:
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
-        solver._sleeping.art_awake.zero_()
-        solver._sleeping.body_awake.zero_()
-        mu_edit = model.shape_material_mu.numpy().copy()
-        ground_shapes = np.flatnonzero(model.shape_body.numpy() < 0)
-        test.assertGreater(ground_shapes.size, 0)
-        mu_edit[int(ground_shapes[0])] += 0.1
-        model.shape_material_mu.assign(mu_edit)
-        wp.capture_launch(cap_shape.graph)
-        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
-        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+    solver._sleeping.art_awake.zero_()
+    solver._sleeping.body_awake.zero_()
+    mu_edit = model.shape_material_mu.numpy().copy()
+    ground_shapes = np.flatnonzero(model.shape_body.numpy() < 0)
+    test.assertGreater(ground_shapes.size, 0)
+    mu_edit[int(ground_shapes[0])] += 0.1
+    model.shape_material_mu.assign(mu_edit)
+    wp.capture_launch(cap_shape.graph)
+    test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+    test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
 
-        # Replay with no edit: the first replay advanced the shape snapshot, so nothing wakes.
-        solver._sleeping.art_awake.zero_()
-        solver._sleeping.body_awake.zero_()
-        wp.capture_launch(cap_shape.graph)
-        test.assertFalse(bool(np.any(solver._sleeping.art_awake.numpy())))
-        test.assertFalse(bool(np.any(solver._sleeping.body_awake.numpy())))
+    # Replay with no edit: the first replay advanced the shape snapshot, so nothing wakes.
+    solver._sleeping.art_awake.zero_()
+    solver._sleeping.body_awake.zero_()
+    wp.capture_launch(cap_shape.graph)
+    test.assertFalse(bool(np.any(solver._sleeping.art_awake.numpy())))
+    test.assertFalse(bool(np.any(solver._sleeping.body_awake.numpy())))
 
-        # 3) Variant swap (wake-all path) under CUDA graph capture, replayed with a selection changed in place.
-        slots = [0, 2, 4, 6]
-        slot_bodies = wp.array(np.array(slots, dtype=np.int32), dtype=wp.int32, device=device)
-        sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
-        wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
+    # 3) Variant swap (wake-all path) under graph capture, replayed with a selection changed in place.
+    # Variant selection launches one generic kernel for several data types, whose overloads CPU graphs
+    # mix up in Warp 1.20 and earlier (Warp GH-2140).
+    if not wp.get_device(device).is_cuda:
+        return
+    slots = [0, 2, 4, 6]
+    slot_bodies = wp.array(np.array(slots, dtype=np.int32), dtype=wp.int32, device=device)
+    sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
+    wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
+    f = model.select_body_variants(sel, bodies=slot_bodies)
+    solver.notify_model_changed(f, world_mask=wmask)
+    eager_mass = model.body_mass.numpy()[slots]
+    test.assertNotEqual(eager_mass[0], eager_mass[1])
+    with wp.ScopedCapture(device=device) as capture:
         f = model.select_body_variants(sel, bodies=slot_bodies)
         solver.notify_model_changed(f, world_mask=wmask)
-        eager_mass = model.body_mass.numpy()[slots]
-        test.assertNotEqual(eager_mass[0], eager_mass[1])
-        with wp.ScopedCapture(device=device) as capture:
-            f = model.select_body_variants(sel, bodies=slot_bodies)
-            solver.notify_model_changed(f, world_mask=wmask)
-        sel.assign(np.array([0, 1, 0, 1], dtype=np.int32))
-        solver._sleeping.art_awake.zero_()
-        solver._sleeping.body_awake.zero_()
-        solver._mass_update_requested.zero_()
-        wp.capture_launch(capture.graph)
-        np.testing.assert_array_equal(model.body_variant.numpy()[slots], [0, 1, 0, 1])
-        np.testing.assert_array_equal(model.body_mass.numpy()[slots], eager_mass[[1, 0, 3, 2]])
-        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
-        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
-        test.assertTrue(bool(np.all(solver._mass_update_requested.numpy() == 1)))
+    sel.assign(np.array([0, 1, 0, 1], dtype=np.int32))
+    solver._sleeping.art_awake.zero_()
+    solver._sleeping.body_awake.zero_()
+    solver._mass_update_requested.zero_()
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(model.body_variant.numpy()[slots], [0, 1, 0, 1])
+    np.testing.assert_array_equal(model.body_mass.numpy()[slots], eager_mass[[1, 0, 3, 2]])
+    test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+    test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+    test.assertTrue(bool(np.all(solver._mass_update_requested.numpy() == 1)))
 
 
 def test_sleeping_notify_float16_attributes(test, device):
@@ -3213,15 +3216,14 @@ def test_sleeping_notify_float16_attributes(test, device):
         return masks
 
     eager_masks = _run_sequence(use_graph=False)
-    if wp.get_device(device).is_cuda:
-        graphed_masks = _run_sequence(use_graph=True)
-        for (e_tag, e_mask, _), (g_tag, g_mask, _) in zip(eager_masks, graphed_masks, strict=True):
-            test.assertEqual(e_tag, g_tag)
-            np.testing.assert_array_equal(g_mask, e_mask, err_msg=e_tag)
+    graphed_masks = _run_sequence(use_graph=True)
+    for (e_tag, e_mask, _), (g_tag, g_mask, _) in zip(eager_masks, graphed_masks, strict=True):
+        test.assertEqual(e_tag, g_tag)
+        np.testing.assert_array_equal(g_mask, e_mask, err_msg=e_tag)
 
 
 class TestSteelSleepingGraphNotify(unittest.TestCase):
-    """Sleeping notifications run on device and support CUDA graph capture."""
+    """Sleeping notifications run on device and support graph capture."""
 
 
 add_function_test(

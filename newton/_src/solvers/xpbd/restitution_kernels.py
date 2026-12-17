@@ -116,7 +116,7 @@ def build_restitution_manifolds(
     onto the slot's uncapped linked chain
     (``manifold_head``/``contact_next``); :func:`select_manifold_contacts`
     later reduces each chain to a bounded best-K subset. Fixed-size table, no
-    host sync: CUDA-graph-capture safe.
+    host sync: graph-capture safe.
 
     Alongside, packed per-contact records consumed by
     :func:`solve_manifold_restitution` are cached:

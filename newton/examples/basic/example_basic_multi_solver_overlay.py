@@ -14,7 +14,7 @@ independently via the "Layers" group in the viewer sidebar.
 Layers are created via ``viewer.activate(layer_id)``. Each layer owns its
 own model, state, and shape batches; the viewer accumulates the render
 objects from all layers and draws them together every frame. Each layer
-also captures its own CUDA graph so per-solver stepping stays fast.
+also captures its own graph so per-solver stepping stays fast.
 The per-layer transform applied via ``set_layer_transform`` is a pure
 render-time displacement: it shifts every drawn object in the layer
 without changing the underlying physics state, so passing
@@ -107,11 +107,10 @@ def _create_kamino_solver(model: newton.Model) -> newton.solvers.SolverKamino:
 class _SolverLayer:
     """Bundle of (layer_id, model, solver, states, contacts) tracked together.
 
-    Each layer captures its own CUDA graph (when running on a CUDA device)
-    so the per-frame ``simulate`` step is a single graph replay per
-    solver. Solvers that don't support capture (some MuJoCo configurations)
-    transparently fall back to eager execution while the others keep their
-    graphs.
+    Each layer captures its own graph so the per-frame ``simulate`` step
+    is a single graph replay per solver. Solvers that don't support capture
+    (some MuJoCo configurations) transparently fall back to eager execution
+    while the others keep their graphs.
     """
 
     def __init__(
@@ -175,15 +174,13 @@ class _SolverLayer:
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def _capture(self) -> wp.Graph | None:
-        if not wp.get_device().is_cuda:
-            return None
         try:
             with wp.ScopedCapture() as capture:
                 self._simulate()
             return capture.graph
         except Exception as exc:
             warnings.warn(
-                f"CUDA graph capture failed for layer '{self.layer_id}': {exc}",
+                f"Graph capture failed for layer '{self.layer_id}': {exc}",
                 stacklevel=2,
             )
             return None
@@ -208,7 +205,7 @@ class Example:
 
         # The colors make it easy to tell the solvers apart when toggling layers in the
         # "Layers" group of the viewer sidebar. Each layer captures its own
-        # CUDA graph after binding its model to the viewer (where supported).
+        # graph after binding its model to the viewer (where supported).
         specs = [
             ("XPBD", (0.95, 0.45, 0.10), newton.solvers.SolverXPBD, None, False),
             ("Featherstone", (0.20, 0.70, 0.95), newton.solvers.SolverFeatherstone, None, False),

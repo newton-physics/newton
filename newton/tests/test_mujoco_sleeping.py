@@ -399,10 +399,8 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_captured_model_update_wakes_sleeping_trees(self):
         """Wake every sleeping world when replaying a captured model notification."""
-        if wp.get_cuda_device_count() == 0:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        device = wp.get_cuda_device(0)
-        if not wp.is_mempool_enabled(device):
+        device = wp.get_device()
+        if device.is_cuda and not wp.is_mempool_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -474,11 +472,8 @@ class TestMuJoCoSleeping(unittest.TestCase):
         self.assertEqual(int(solver.mjw_data.nv_awake.numpy()[0]), 2)
         np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0])
 
-    def test_sleeping_step_and_reset_support_cuda_graph_capture(self):
+    def test_sleeping_step_and_reset_support_graph_capture(self):
         model, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
-        if not model.device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-
         solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
         with wp.ScopedCapture(device=model.device) as capture:
             solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)

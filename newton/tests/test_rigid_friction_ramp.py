@@ -177,10 +177,13 @@ def simulate(solver, model, state_0, state_1, control, collision_pipeline, conta
 
 
 def capture_frame(solver, model, state_0, state_1, control, collision_pipeline, contacts):
-    """Capture one frame on CUDA; launch overhead dominates these small scenes."""
+    """Capture one frame; launch overhead dominates these small scenes."""
     # An even substep count returns both states to their roles, so the graph replays as-is.
     assert SIM_SUBSTEPS % 2 == 0
-    if not (model.device.is_cuda and wp.is_mempool_enabled(model.device)):
+    # Native MuJoCo steps on the host, which a graph can't record, so it runs eagerly.
+    if isinstance(solver, newton.solvers.SolverMuJoCo) and solver.use_mujoco_cpu:
+        return None
+    if model.device.is_cuda and not wp.is_mempool_enabled(model.device):
         return None
     with wp.ScopedCapture(model.device) as capture:
         simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, 1)

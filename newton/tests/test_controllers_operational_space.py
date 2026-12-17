@@ -247,22 +247,16 @@ def test_spd_inverse_heterogeneous_strided_blocks_and_replay(test, device):
             operation = _SPDInverse(len(block_sizes), max_dim, wp.get_device(device))
             matrix_view = matrix[:, 1:-1, 1:-1]
             inverse_view = inverse[:, 1:-1, 1:-1]
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    operation.launch(matrix_view, block_dim, inverse_view)
-                wp.capture_launch(capture.graph)
-            else:
+            with wp.ScopedCapture(device=device) as capture:
                 operation.launch(matrix_view, block_dim, inverse_view)
+            wp.capture_launch(capture.graph)
             np.testing.assert_allclose(inverse.numpy(), expected, atol=1e-6, rtol=1e-5)
 
             # Reuse the same storage with changed inputs, including on graph replay.
             matrix.assign(matrix_np * 2.0)
             for block_idx, n in enumerate(block_sizes):
                 expected[block_idx, 1 : n + 1, 1 : n + 1] *= 0.5
-            if wp.get_device(device).is_cuda:
-                wp.capture_launch(capture.graph)
-            else:
-                operation.launch(matrix_view, block_dim, inverse_view)
+            wp.capture_launch(capture.graph)
             np.testing.assert_allclose(inverse.numpy(), expected, atol=1e-6, rtol=1e-5)
 
 

@@ -2085,7 +2085,7 @@ class ViewerWorkspace:
             }
 
     def reset_control(self, *, zero: bool = False) -> bool:
-        """Reset the complete live Control in place, preserving CUDA graph bindings."""
+        """Reset the complete live Control in place, preserving graph bindings."""
         if not self.can_edit_control():
             self.message = "Return to the live frame to reset Control inputs."
             return False
