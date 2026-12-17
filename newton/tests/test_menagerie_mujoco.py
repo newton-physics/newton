@@ -1766,7 +1766,9 @@ class TestMenagerieBase(unittest.TestCase):
         # Sync perturbed joints to Newton's mjwarp qpos
         solver._update_mjc_data(solver.mjw_data, model, state)
 
-        # Copy the same qpos to native so both sides start from identical joint positions
+        # Copy the same qpos to native so both sides start from identical joint positions.
+        # The native data is shared by the class, so restore its qpos once FK has run.
+        native_qpos = self._native_mjw_data.qpos.numpy().copy()
         self._native_mjw_data.qpos.assign(solver.mjw_data.qpos.numpy())
 
         # Newton side: eval_fk → copy body poses to mjwarp data
@@ -1775,6 +1777,7 @@ class TestMenagerieBase(unittest.TestCase):
         # Native side: mjwarp kinematics
         mjw_smooth.kinematics(self._native_mjw_model, self._native_mjw_data)
         mjw_smooth.com_pos(self._native_mjw_model, self._native_mjw_data)
+        self._native_mjw_data.qpos.assign(native_qpos)
 
         # Compare FK fields
         for field_name in self.fk_fields:
