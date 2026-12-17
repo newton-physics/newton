@@ -1770,14 +1770,15 @@ class TestMenagerieBase(unittest.TestCase):
         # The native data is shared by the class, so restore its qpos once FK has run.
         native_qpos = self._native_mjw_data.qpos.numpy().copy()
         self._native_mjw_data.qpos.assign(solver.mjw_data.qpos.numpy())
+        try:
+            # Newton side: eval_fk → copy body poses to mjwarp data
+            run_newton_eval_fk(solver, model, state)
 
-        # Newton side: eval_fk → copy body poses to mjwarp data
-        run_newton_eval_fk(solver, model, state)
-
-        # Native side: mjwarp kinematics
-        mjw_smooth.kinematics(self._native_mjw_model, self._native_mjw_data)
-        mjw_smooth.com_pos(self._native_mjw_model, self._native_mjw_data)
-        self._native_mjw_data.qpos.assign(native_qpos)
+            # Native side: mjwarp kinematics
+            mjw_smooth.kinematics(self._native_mjw_model, self._native_mjw_data)
+            mjw_smooth.com_pos(self._native_mjw_model, self._native_mjw_data)
+        finally:
+            self._native_mjw_data.qpos.assign(native_qpos)
 
         # Compare FK fields
         for field_name in self.fk_fields:
