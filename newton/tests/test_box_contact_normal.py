@@ -388,16 +388,18 @@ add_function_test(
 
 def test_small_convex_contact_footprint(test, device, *, split=False):
     """Preserve both sides of submillimeter contact faces in either shape order."""
-    for scale, geometry, swap in product((1.0, 10.0), ("box", "cylinder_face", "cylinder_edge"), (False, True)):
+    for scale, geometry, swap in product(
+        (1.0, 10.0), ("box", "square", "cylinder_face", "cylinder_edge"), (False, True)
+    ):
         with test.subTest(scale=scale, geometry=geometry, swap=swap):
             builder = newton.ModelBuilder()
-            cylinder = geometry != "box"
+            cylinder = geometry.startswith("cylinder")
             phase = wp.pi / 64 if geometry == "cylinder_face" else 0.0
             rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -wp.pi / 2)
             rotation *= wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), phase)
             radius = 0.00725 * scale
             half_width = radius * np.sin(phase) if cylinder else 0.0004 * scale
-            half_height = 0.024375 * scale
+            half_height = half_width if geometry == "square" else 0.024375 * scale
             bottom = radius * np.cos(phase) if cylinder else radius
             pose = wp.transform(wp.vec3(0.585, -0.22, 0.23 + bottom - 1.0e-5 * scale), rotation)
             body = builder.add_body(xform=pose)
