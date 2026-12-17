@@ -8804,6 +8804,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._collision_pipeline.collide(state_in, contacts, dt=outer_dt, body_active=self._slot_bodies)
                 elif frequency != SolverBase.CollisionFrequencyType.NONE:
                     raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
+            # Graph capture records both substep branches. Consume the host flags once
+            # before branching so either replay path starts from the same patch history.
+            if self._coupling_patch_history_restore_pending:
+                self._friction_patches.restore_history()
+            elif self._coupling_patch_history_snapshot_pending:
+                self._friction_patches.snapshot_history()
+            self._coupling_patch_history_restore_pending = False
+            self._coupling_patch_history_snapshot_pending = False
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
             else:
@@ -8927,12 +8935,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Run the stages of :meth:`step` after its input checks."""
         reuse_rows = batch_input is not None
         self._check_rigid_body_velocity_limit_slots()
-        if self._coupling_patch_history_restore_pending:
-            self._friction_patches.restore_history()
-        elif self._coupling_patch_history_snapshot_pending:
-            self._friction_patches.snapshot_history()
-        self._coupling_patch_history_restore_pending = False
-        self._coupling_patch_history_snapshot_pending = False
         if self._contact_torsion_enabled:
             validate_torsion_step(self)
             if self._device_torsion is not None:

@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.sdf_planar_recovery import allocate_mesh_recovery
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
@@ -91,6 +92,46 @@ class TestSteelLargeWorldSleeping(unittest.TestCase):
 
 
 class TestSteelSubsteps(unittest.TestCase):
+    @unittest.skipUnless(
+        wp.get_cuda_device_count()
+        and wp.is_conditional_graph_supported()
+        and hasattr(wp.utils, "array_scan_temp_storage_size"),
+        "Requires conditional graphs with scan scratch storage",
+    )
+    def test_coupled_history_replay(self):
+        """The row-reuse branch must save the incoming patch history for coupling restarts."""
+        m = split_platforms(0.199)
+        m.rigid_contact_max = 32768
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=m.rigid_contact_max)
+        contacts = pipe.contacts()
+        a, z = m.state(), m.state()
+        pipe.collide(a, contacts)
+        # An empty recovery table selects the second captured branch on replay.
+        contacts._mesh_recovery_contacts = allocate_mesh_recovery(2, m.device)
+        solver = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            propagation_color_order="compact",
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            propagation_constraint_max=131072,
+            articulation_constraint_max=32,
+            propagation_cached_response=False,
+            substeps=2,
+            iterations=2,
+            friction_anchor_beta=0.04,
+        )
+        solver.coupling_notify_iteration_restarts(True)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.coupling_notify_input_state_update(a, newton.StateFlags.BODY_Q)
+            solver.step(a, z, None, contacts, 1.0 / 240)
+        patches = solver._friction_patches
+        patches.previous_q.assign(a.body_q)
+        saved_q = patches._history_snapshot[1]
+        saved_q.zero_()
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(saved_q.numpy(), a.body_q.numpy())
+
     def test_substep_patch_history(self):
         """Reordering two independent contacts must not exchange their friction impulses."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
