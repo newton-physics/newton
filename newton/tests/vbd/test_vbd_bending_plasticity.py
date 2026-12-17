@@ -272,7 +272,9 @@ def _bending_plasticity_coupled_reset(test, device):
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
     model.vbd.edge_bending_yield_angle.assign(np.array([0.2, 0.4, 0.2], dtype=np.float32))
-    particles = list(range(8))
+    # Only the shared endpoint of the first hinge is assigned. The other vertices
+    # stay fixed in the shell view, even after a parent mass and flags refresh.
+    particles = [2, 4, 5, 6, 7]
     solver = SolverCoupledProxy(
         model,
         coupling=SolverCoupledProxy.Config(
@@ -292,6 +294,9 @@ def _bending_plasticity_coupled_reset(test, device):
     )
     # Parent model edits must leave the shell solver's original per-edge thresholds intact.
     model.vbd.edge_bending_yield_angle.fill_(math.inf)
+    model.particle_mass[0:2].fill_(1.0)
+    model.particle_inv_mass[0:2].fill_(1.0)
+    model.particle_flags[0:1].fill_(0)
     solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
     a, b = model.state(), model.state()
     a.particle_q.assign(
@@ -334,6 +339,43 @@ def _bending_plasticity_coupled_reset(test, device):
             solver.reset(b, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
         wp.capture_launch(reset_capture.graph)
         np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), [0.0, -0.5, 0.6], atol=1.0e-6)
+
+
+def _bending_plasticity_split_ownership(test, device):
+    """Reject only yielding elements shared by distinct particle owners."""
+    builder = _plastic_hinge_builder(yield_strain=0.02)
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+
+    def coupled(bending):
+        return SolverCoupled(
+            model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="shell",
+                    particles=[0, 2, 3],
+                    solver=lambda view: SolverVBD(view, iterations=1, particle_enable_bending_plasticity=bending),
+                ),
+                SolverCoupled.Entry(name="other", particles=[1], solver=lambda view: SolverXPBD(view, iterations=0)),
+            ],
+        )
+
+    with test.subTest(element="triangle"), test.assertRaisesRegex(ValueError, "triangle 1.*multiple"):
+        coupled(False)
+    model.vbd.tri_membrane_yield_strain[1:2].fill_(math.inf)
+    with test.subTest(element="hinge"), test.assertRaisesRegex(ValueError, "hinge 0.*multiple"):
+        coupled(True)
+    coupled(False)
+    model.vbd.edge_bending_yield_angle.fill_(math.inf)
+    solver = coupled(True)
+    state, other = model.state(), model.state()
+    state.particle_q.assign(_plastic_hinge_points(1.0) * np.array([1.2, 1.0, 1.0]))
+    state.vbd.edge_plastic_angle.fill_(0.4)
+    solver.step(state, other, None, None, 0.01)
+    np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [0.4], atol=1.0e-6)
+    metrics = other.vbd.tri_membrane_plastic_metric.numpy()
+    test.assertGreater(float(metrics[0, 0] + metrics[0, 2]), 2.3)
+    np.testing.assert_array_equal(metrics[1], (1.0, 0.0, 1.0))
 
 
 def _bending_plasticity_coupled_missing_history(test, device):
@@ -388,11 +430,11 @@ def _bending_plasticity_admm_restart(test, device):
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
 
-    def advance(iterations, in_place):
+    def advance(iterations, in_place, particles):
         entry = SolverCoupledADMM.Entry(
             name="shell",
             solver=lambda view: SolverVBD(view, iterations=4, particle_enable_bending_plasticity=True),
-            particles=list(range(model.particle_count)),
+            particles=particles,
             in_place=in_place,
         )
         solver = SolverCoupledADMM(model, entries=[entry], coupling=SolverCoupledADMM.Config(iterations=iterations))
@@ -404,12 +446,12 @@ def _bending_plasticity_admm_restart(test, device):
         return other
 
     # Without an interface force, every ADMM iteration solves the same physical step.
-    reference = advance(1, False)
+    reference = advance(1, False, [0, 1, 2, 3])
     angles = reference.vbd.edge_plastic_angle.numpy()
     metrics = reference.vbd.tri_membrane_plastic_metric.numpy()
     test.assertGreater(float(angles[0]), 0.1)
     test.assertGreater(float(np.max(np.abs(metrics - (1.05, 0.0, 1.0)))), 0.01)
-    actual = advance(3, True)
+    actual = advance(3, True, [1, 2])
     np.testing.assert_allclose(actual.vbd.edge_plastic_angle.numpy(), angles, atol=1.0e-6)
     np.testing.assert_allclose(actual.vbd.tri_membrane_plastic_metric.numpy(), metrics, atol=2.0e-6)
     np.testing.assert_allclose(actual.particle_q.numpy(), reference.particle_q.numpy(), atol=2.0e-6)
@@ -461,6 +503,7 @@ for _plasticity_test in (
     _bending_plasticity_springback,
     _bending_plasticity_angle_branch,
     _bending_plasticity_coupled_reset,
+    _bending_plasticity_split_ownership,
     _bending_plasticity_coupled_missing_history,
     _bending_plasticity_admm_restart,
     _bending_plasticity_reset_worlds,

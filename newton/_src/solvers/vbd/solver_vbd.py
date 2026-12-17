@@ -2629,6 +2629,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         active = np.isfinite(values)
         if not np.any(active):
             return
+        split = getattr(model, "_triangle_state_split", None)
+        if split is not None and split.size:
+            yielding = split[active[split]]
+            if yielding.size:
+                raise ValueError(
+                    f"VBD membrane plasticity: triangle {yielding[0]} spans multiple solver entries. "
+                    "Assign its particles to one entry or set the yield strain to infinity."
+                )
         material = model.tri_materials.numpy()[active, :2]
         bulk = material[:, 0] + material[:, 1]
         if not np.all(np.isfinite(material) & (material >= 0.0)) or not np.all(np.isfinite(bulk) & (bulk > 0.0)):
@@ -2655,8 +2663,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             raise ValueError(
                 "Bending plasticity requires SolverVBD.register_custom_attributes(builder) before finalizing the model."
             )
-        if not np.all(angles.numpy() >= 0.0):
+        values = angles.numpy()
+        if not np.all(values >= 0.0):
             raise ValueError("model.vbd.edge_bending_yield_angle must contain nonnegative angles or infinity")
+        split = getattr(model, "_edge_state_split", None)
+        if split is not None and split.size:
+            yielding = split[np.isfinite(values[split])]
+            if yielding.size:
+                raise ValueError(
+                    f"VBD bending plasticity: hinge {yielding[0]} spans multiple solver entries. "
+                    "Assign its particles to one entry or set the yield angle to infinity."
+                )
         if model.requires_grad:
             raise ValueError("VBD bending plasticity does not support automatic differentiation")
         self._bending_yield_angles = wp.clone(angles)

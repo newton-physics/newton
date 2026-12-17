@@ -301,6 +301,25 @@ the particles only (one-way coupling). Attachments are not supported in this
 mode. For two-way coupling through proxies, including contact forces reported
 back to the source body, see :doc:`Coupled Solvers </concepts/coupling>`.
 
+.. _vbd-coupled-plasticity:
+
+**Plastic history in coupled solvers.** A VBD entry updates and resets a
+triangle's membrane history or a hinge's bending history when it owns at
+least one vertex and all other vertices are either its own or unassigned.
+For example, a clamped sheet can leave fixed rim vertices unassigned.
+Elements with no assigned vertices retain their parent history.
+
+When an enabled plasticity mode has a finite yield threshold, construction
+fails if the VBD entry shares a triangle (membrane) or interior hinge
+(bending) with another particle owner. Assign those vertices to one entry
+or set the corresponding threshold to ``+inf``. Proxy copies do not confer
+ownership.
+
+Ownership follows the entry particle lists. Changing masses or activity
+flags and calling ``notify_model_changed()`` does not transfer history or
+assign a previously unassigned vertex. Include vertices that may move in
+the entry from the start, even if they are initially fixed.
+
 Contact Handling
 ~~~~~~~~~~~~~~~~
 
@@ -421,8 +440,8 @@ previous history. The update does not support differentiation.
 ``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. With membrane
 plasticity enabled, position resets restore identity for selected worlds.
 Velocity-only resets preserve the metric.
-For coupled solvers, a triangle belongs to the entry that owns all three of its
-particles. Triangles with no owning entry retain their parent state history.
+See :ref:`vbd-coupled-plasticity` for history ownership at fixed boundaries
+and across solver entries.
 
 .. _vbd-step-objective:
 

@@ -423,6 +423,9 @@ class SolverEntry:
     attribute_owned_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]]
     in_place: bool
     mesh_state_attributes: tuple[str, ...] = ()
+    mesh_history_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]] = field(
+        default_factory=dict
+    )
     state_0: State | None = None
     state_1: State | None = None
     state_tmp: State | None = None
@@ -806,6 +809,45 @@ class SolverCoupled(SolverBase, CouplingInterface):
             local = [mapping[int(index)] for index in indices if mapping[int(index)] >= 0]
         return wp.array(local, dtype=int, device=self.model.device)
 
+    def _mesh_vertex_owners(self) -> dict[Model.AttributeFrequency, np.ndarray]:
+        """Map mesh corners to entry indices once, independent of masses, flags and proxy visibility."""
+        if not self._mesh_state_attributes:
+            return {}
+        model = self.model
+        owners = np.asarray(self._particle_owner, dtype=np.int32)
+        result = {}
+        for frequency in set(self._mesh_state_attributes.values()):
+            if not model._attribute_frequency_count(frequency):
+                continue
+            indices = model.tri_indices if frequency == model.AttributeFrequency.TRIANGLE else model.edge_indices
+            corners = indices.numpy()
+            # Distinguish absent boundary corners from real but unassigned particles (-1).
+            result[frequency] = np.where(corners < 0, -2, owners[np.maximum(corners, 0)])
+        return result
+
+    def _set_mesh_view_ownership(
+        self,
+        view: ModelView,
+        entry_index: int,
+        frequency: Model.AttributeFrequency,
+        owners: np.ndarray,
+        global_ids: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Set view-local history masks and return full and history ownership for reset and step."""
+        owners = owners[global_ids]
+        mine = owners == entry_index
+        touches = mine.any(axis=1) & (global_ids >= 0)
+        shared = touches & ((owners >= 0) & ~mine).any(axis=1)
+        # Unassigned vertices are fixed in the view. A wholly unassigned row stays with the parent.
+        owned = touches & ~shared
+        kind = "triangle" if frequency == Model.AttributeFrequency.TRIANGLE else "edge"
+        object.__setattr__(view, f"_{kind}_state_owned", wp.array(owned, dtype=wp.bool, device=self.model.device))
+        # Boundary edges with missing opposite corners cannot form bending hinges.
+        split = np.flatnonzero(shared & (owners != -2).all(axis=1))
+        object.__setattr__(view, f"_{kind}_state_split", split)
+        full = owned & (owners != -1).all(axis=1)
+        return full, owned
+
     def _build_entries(self) -> None:
         model = self.model
         device = model.device
@@ -817,6 +859,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         any_body_owner = any(owner >= 0 for owner in self._body_owner)
         any_particle_owner = any(owner >= 0 for owner in self._particle_owner)
         any_joint_owner = any(owner >= 0 for owner in self._joint_owner)
+        mesh_vertex_owners = self._mesh_vertex_owners()
 
         for idx, cfg in enumerate(self._entry_configs):
             self._solver_order.append(cfg.name)
@@ -915,9 +958,29 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 for frequency, projection in attribute_projections.items()
             }
             attribute_owned_rows = {}
+            mesh_history_rows = {}
             for frequency in self._reset_row_world:
                 projection = attribute_projections.get(frequency)
                 if projection is None:
+                    continue
+                if frequency in mesh_vertex_owners and projection.local_to_global:
+                    global_ids = np.asarray(projection.local_to_global, dtype=np.int32)
+                    full, owned = self._set_mesh_view_ownership(
+                        view, idx, frequency, mesh_vertex_owners[frequency], global_ids
+                    )
+                    # Keep full ownership for generic reset attributes. Reuse their
+                    # scatter indices when the history covers exactly the same rows.
+                    selections = [(full, attribute_owned_rows)]
+                    if not np.array_equal(full, owned):
+                        selections.append((owned, mesh_history_rows))
+                    for mask, rows in selections:
+                        local = np.flatnonzero(mask)
+                        if not local.size:
+                            continue
+                        rows[frequency] = (
+                            wp.array(local, dtype=int, device=device),
+                            wp.array(global_ids[local], dtype=int, device=device),
+                        )
                     continue
                 owned_pairs = []
                 for global_id in self._entry_owned_rows(cfg, frequency, joint_q_indices, joint_qd_indices):
@@ -925,17 +988,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         local_id = projection.global_to_local[global_id]
                         if local_id >= 0:
                             owned_pairs.append((local_id, global_id))
-                if frequency in (model.AttributeFrequency.TRIANGLE, model.AttributeFrequency.EDGE):
-                    local_count = len(projection.local_to_global)
-                    if local_count:
-                        owned = np.zeros(local_count, dtype=bool)
-                        owned[[local_id for local_id, _ in owned_pairs]] = True
-                        attr = (
-                            "_triangle_state_owned"
-                            if frequency == model.AttributeFrequency.TRIANGLE
-                            else "_edge_state_owned"
-                        )
-                        object.__setattr__(view, attr, wp.array(owned, dtype=wp.bool, device=device))
                 if not owned_pairs:
                     continue
                 attribute_owned_rows[frequency] = (
@@ -984,6 +1036,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 attribute_projections=attribute_projections,
                 attribute_local_to_global=attribute_local_to_global,
                 attribute_owned_rows=attribute_owned_rows,
+                mesh_history_rows=mesh_history_rows,
                 in_place=bool(cfg.in_place),
                 mesh_state_attributes=getattr(solver, "_coupling_mesh_state_attributes", ()),
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
@@ -1042,19 +1095,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
             return [int(index) for index in cfg.bodies]
         if frequency == model_frequency.PARTICLE:
             return [int(index) for index in cfg.particles]
-        if frequency == model_frequency.TRIANGLE:
-            if len(cfg.particles) == 0 or self.model.tri_count == 0:
-                return []
-            owned = np.zeros(self.model.particle_count, dtype=bool)
-            owned[list(cfg.particles)] = True
-            return np.flatnonzero(owned[self.model.tri_indices.numpy()].all(axis=1)).tolist()
-        if frequency == model_frequency.EDGE:
-            if len(cfg.particles) == 0 or self.model.edge_count == 0:
-                return []
-            edges = self.model.edge_indices.numpy()
-            owned = np.zeros(self.model.particle_count, dtype=bool)
-            owned[list(cfg.particles)] = True
-            return np.flatnonzero(((edges < 0) | owned[np.maximum(edges, 0)]).all(axis=1)).tolist()
         if frequency == model_frequency.JOINT:
             return [int(index) for index in cfg.joints]
         if frequency == model_frequency.SHAPE:
@@ -3164,9 +3204,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         world_mask: wp.array[wp.bool],
         src: wp.array[Any],
         dst: wp.array[Any],
+        *,
+        mesh_history: bool = False,
     ) -> None:
         """Copy selected entry-owned rows into a parent state."""
         owned_rows = entry.attribute_owned_rows.get(frequency)
+        if mesh_history:
+            owned_rows = entry.mesh_history_rows.get(frequency, owned_rows)
         row_world = self._reset_row_world.get(frequency)
         if owned_rows is None or row_world is None:
             return
@@ -3372,7 +3416,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 dst = _nested_attribute_value(state_out, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
                     self._launch_reset_owned_scatter(
-                        entry, self._mesh_state_attributes[name], self._full_reset_world_mask, src, dst
+                        entry,
+                        self._mesh_state_attributes[name],
+                        self._full_reset_world_mask,
+                        src,
+                        dst,
+                        mesh_history=True,
                     )
             if entry.body_indices.shape[0] > 0 and entry.state_1.body_q is not None and state_out.body_q is not None:
                 wp.launch(
@@ -3455,7 +3504,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 dst = _nested_attribute_value(state_out, name)
                 if not isinstance(src, wp.array) or not isinstance(dst, wp.array):
                     continue
-                self._launch_reset_owned_scatter(entry, frequency, world_mask, src, dst)
+                self._launch_reset_owned_scatter(
+                    entry, frequency, world_mask, src, dst, mesh_history=name in entry.mesh_state_attributes
+                )
 
     # ------------------------------------------------------------------
     # Generic proxy implementation
