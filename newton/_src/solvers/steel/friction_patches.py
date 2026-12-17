@@ -11,26 +11,30 @@ diagonal friction couple on symmetric narrow footprints. Isotropic footprints
 retain a canonical farthest pair because they have no unique axis; a pair off the
 centroid (three contacts on a cylinder's rim) moves onto the line through it.
 
-For a body held by contacts alone (no joint other than a free joint) against
-static geometry, with a friction budget, the shares follow the region's center
-of pressure, the point where its normal resultant acts, estimated as the
-projection of the body's center of mass. The estimate neglects the load
-transfer of friction acting below the center of mass (about mu h at
+For a body held by contacts alone (no joint other than a free joint) whose only
+support is one region of static geometry, with a friction budget, the shares
+follow the region's center of pressure, the point where its normal resultant
+acts, estimated as the projection of the body's center of mass. The estimate
+neglects the load transfer of friction acting below the center of mass (about mu h at
 saturation, h its height) and of loads resting on the body.
 They split the budget by the lever rule along the span, clamped to [0, 1], and
 the locations move across the span onto the estimate, so a pure slide's
 friction resultant acts there instead of at the locations' midpoint. Loads
 centered within ``_SHARE_TOLERANCE`` keep equal shares and unmoved locations,
 and so does a center of mass outside the members' extent along and across the
-span. Articulation links and rod segments (whose joints carry load) and
-regions between two moving bodies (grasps, stacks) have no such estimate and
-keep equal shares.
+span. Articulation links and rod segments (whose joints carry load), regions
+between two moving bodies (grasps, stacks) and bodies on two or more static
+regions (a plate across two tables, where the center of mass locates only their
+combined resultant) have no such estimate and keep equal shares. Neither the
+centering nor the move applies when the two anchors' sampled surface velocities
+differ (a turning surface): the rows read those samples at the contacts.
 
 Each location bounds its tangential impulse by a disk of its share of the
 region's Coulomb budget, so the region's limit surface is the sum of two disks.
 A pure slide holds mu N in any direction. With equal shares a pure twist about
 the centroid holds mu N d, d half the span between the locations, which is the
-twist of all the load at the footprint's extremes: 1.5 (disk), 1.85 (square),
+twist of all the load at the footprint's extremes: 1.5 (disk with anchors on a
+diameter; about 1.30 for a cylinder's three rim contacts on a plane), 1.85 (square),
 1.69 (2:1 plate) to 1.98 (10:1 bar) times that of uniform pressure; unequal
 shares hold 2 mu N d times the smaller share. Combined slide and twist is an
 ellipse along the span and a diamond across it.
@@ -667,6 +671,10 @@ _CENTERING_TOLERANCE = wp.constant(1.0e-4)
 """Offset of an isotropic footprint's farthest pair from the centroid, relative to the region radius, beyond which its
 anchors are moved onto the line through the centroid."""
 
+_SURFACE_VELOCITY_TOLERANCE = wp.constant(1.0e-4)
+"""Tangential difference of two anchors' sampled surface velocities, relative to the faster sample, beyond which the
+anchors stay on their contacts."""
+
 
 @wp.kernel(enable_backward=False)
 def _list_flood_pairs(
@@ -753,6 +761,37 @@ def _flood_regions(
     )
 
 
+@wp.kernel(enable_backward=False)
+def _count_static_supports(
+    count: wp.array[int],
+    split_bodies: wp.array[int],
+    frame: _PatchFrame,
+    support_count: wp.array[int],
+):
+    """Count, per contact-held body, its sorted pairs with static geometry that hold an eligible contact."""
+    start = wp.tid()
+    end = wp.min(count[0], frame.center.shape[0])
+    if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
+        return
+    key = frame.keys[start]
+    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+        return
+    body = frame.body_a[frame.indices[start]]
+    other = frame.body_b[frame.indices[start]]
+    if body < 0:
+        body = other
+    elif other >= 0:
+        return
+    if body < 0 or body >= split_bodies.shape[0] or split_bodies[body] == 0:
+        return
+    for j in range(start, end):
+        if frame.keys[j] != key:
+            return
+        if frame.eligible[frame.indices[j]] != 0:
+            wp.atomic_add(support_count, body, 1)
+            return
+
+
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
 # branch saves when a batch of small worlds floods every pair here.
@@ -763,6 +802,7 @@ def _build(
     previous_q: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
     split_bodies: wp.array[int],
+    static_supports: wp.array[int],
     shape_transform: wp.array[wp.transform],
     shape_radius: wp.array[float],
     frozen_bodies: wp.array[int],
@@ -1037,7 +1077,11 @@ def _build(
                 offset = 0.5 * (location0 + location1) - centroid
                 offset -= normal * wp.dot(offset, normal)
                 tolerance = _CENTERING_TOLERANCE * frame.radius[seed]
-                if wp.length_sq(offset) > tolerance * tolerance and wp.length_sq(axis) > 0.0:
+                if (
+                    wp.length_sq(offset) > tolerance * tolerance
+                    and wp.length_sq(axis) > 0.0
+                    and not _surface_velocity_varies(contact_surface_velocity, first, second, normal)
+                ):
                     axis = wp.normalize(axis)
                     location0 = (
                         centroid
@@ -1056,12 +1100,12 @@ def _build(
         share1 = share0
         body_a = frame.body_a[first]
         body_b = frame.body_b[first]
-        # Only a body held by contacts alone (no joint but a free one) against static geometry, with a friction
+        # Only a body held by contacts alone (no joint but a free one) on a single static region, with a friction
         # budget. There the projected center of mass estimates the center of pressure (neglecting friction load
         # transfer), and every device computes it alike. Joint loads move it away from there (an articulation link, a
-        # rod segment), and so do loads from a second moving body (a grasp, a stack); the solved normal impulses of
-        # redundant contacts do not fix it either: their split is the solver's and differs with summation order.
-        # All those regions keep equal shares and their anchors.
+        # rod segment), and so do loads from a second moving body (a grasp, a stack); on two static regions it locates
+        # only their combined resultant. The solved normal impulses of redundant contacts do not fix it either: their
+        # split is the solver's and differs with summation order. All those regions keep equal shares and their anchors.
         if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
             pressure_body = body_a
             if pressure_body < 0:
@@ -1072,8 +1116,14 @@ def _build(
                 or frame.mu[seed][0] + frame.mu[seed][1] <= 0.0
             ):
                 pressure_body = -1
-            elif split_bodies[pressure_body] == 0:
+            elif split_bodies[pressure_body] == 0 or static_supports[pressure_body] != 1:
                 pressure_body = -1
+            else:
+                # The body's only static pair must hold no eligible contact outside this region.
+                for j in range(start, stop):
+                    c = frame.indices[j]
+                    if frame.owner[c] != seed and frame.eligible[c] != 0:
+                        pressure_body = -1
             middle = 0.5 * (location0 + location1)
             normal = frame.normal[seed]
             span = location1 - location0
@@ -1106,7 +1156,9 @@ def _build(
                     if wp.abs(along) > _SHARE_TOLERANCE:
                         share1 = wp.clamp(0.5 + along, 0.0, 1.0)
                         share0 = 1.0 - share1
-                    if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq:
+                    if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq and not _surface_velocity_varies(
+                        contact_surface_velocity, first, second, normal
+                    ):
                         location0 = location0 + aside * across
                         location1 = location1 + aside * across
         for aidx in range(anchors):
@@ -1295,6 +1347,21 @@ def _pair_frozen(frozen_bodies: wp.array[int], frame: _PatchFrame, index: int):
     a = frame.body_a[frame.indices[index]]
     b = frame.body_b[frame.indices[index]]
     return (a >= 0 and frozen_bodies[a] != 0) or (b >= 0 and frozen_bodies[b] != 0)
+
+
+@wp.func
+def _surface_velocity_varies(
+    contact_surface_velocity: wp.array[wp.vec3], first: int, second: int, normal: wp.vec3
+) -> bool:
+    """Whether two contacts' sampled surface velocities differ tangentially beyond ``_SURFACE_VELOCITY_TOLERANCE``."""
+    if not contact_surface_velocity:
+        return False
+    v0 = contact_surface_velocity[first]
+    v1 = contact_surface_velocity[second]
+    difference = v1 - v0
+    difference -= normal * wp.dot(difference, normal)
+    scale = wp.max(wp.length_sq(v0), wp.length_sq(v1))
+    return wp.length_sq(difference) > _SURFACE_VELOCITY_TOLERANCE * _SURFACE_VELOCITY_TOLERANCE * scale
 
 
 @wp.func
@@ -1644,6 +1711,7 @@ class _FrictionPatchState:
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_body_com = wp.zeros(0, dtype=wp.vec3, device=device)
         self._split_bodies = self._contact_held_bodies(model, device)
+        self._static_supports = wp.zeros(self._split_bodies.shape[0], dtype=int, device=device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
 
     @staticmethod
@@ -1848,6 +1916,14 @@ class _FrictionPatchState:
         body_com = getattr(model, "body_com", None)
         if body_com is None:
             body_com = self._no_body_com
+        if self._split_bodies.shape[0] > 0:
+            self._static_supports.zero_()
+            wp.launch(
+                _count_static_supports,
+                dim=self.capacity,
+                inputs=[contacts.rigid_contact_count, self._split_bodies, self.current, self._static_supports],
+                device=model.device,
+            )
         wp.launch(
             _build,
             dim=self.capacity,
@@ -1857,6 +1933,7 @@ class _FrictionPatchState:
                 self.previous_q,
                 body_com,
                 self._split_bodies,
+                self._static_supports,
                 model.shape_transform,
                 model.shape_collision_radius,
                 frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,

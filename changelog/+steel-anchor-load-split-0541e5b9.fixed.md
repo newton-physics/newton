@@ -1,1 +1,1 @@
-Split a Steel friction patch's Coulomb budget against static geometry between its two anchors at the region's center of pressure, so that a body sliding without spin no longer turns and an end-loaded body holds on a slope up to its friction angle.
+Split a Steel friction patch's Coulomb budget between its two anchors at the region's center of pressure when a body rests on a single region of static geometry, so that a body sliding without spin no longer turns and an end-loaded body holds on a slope up to its friction angle.
