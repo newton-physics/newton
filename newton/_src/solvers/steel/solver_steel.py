@@ -9241,7 +9241,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
-        self._stage7_update_kinematics(state_out)
+        # Between substeps sharing contact rows, the next tree traversal reconstructs
+        # every active pose from the joint state. Local D6 rows also read body velocities.
+        if not keep_rows or self._tree_plan is None or self._local_joints is not None:
+            self._stage7_update_kinematics(state_out)
         if self._local_joints is not None and not keep_rows:
             self._local_joints.publish(model, state_out)
         if self._runtime_slots:

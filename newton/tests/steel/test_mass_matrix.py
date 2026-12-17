@@ -298,6 +298,13 @@ def test_substep_factors(test, device):
         test.assertEqual(factor.call_count, 40)
     np.testing.assert_allclose(result, reference, rtol=0.0, atol=2.0e-6)
 
+    if model.device.is_cuda:
+        tree = SolverSteel(model, parallel_tree=True, **options)
+        with patch.object(tree, "_stage7_update_kinematics", wraps=tree._stage7_update_kinematics) as publish:
+            result = _run_star(model, tree, 40, contacts=True)
+            test.assertEqual(publish.call_count, 40)
+        np.testing.assert_allclose(result, reference, rtol=0.0, atol=2.0e-6)
+
 
 def test_diagonal_mass_rows_match_dense_and_sparse_factors(test, device):
     """Match the dense loop kernels bitwise, and the sparse factors, with contact and limit rows."""
