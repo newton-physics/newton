@@ -13214,10 +13214,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mixed_tree_caps = ()
         self._mixed_impulse_arts = None
         refresh_arts = None
-        if self._local_joints is not None:
+        # In a single world, small groups of different tree sizes can leave most
+        # of the GPU idle. Reuse the local joint batches for uncached native
+        # trees. Cached response extraction needs the original size groups.
+        batch_native = (
+            self._world_count == 1
+            and not self._propagation_cached_response
+            and not self._ordered_rows
+            and not generic
+            and len(self._propagation_tree_sizes) > 1
+        )
+        if self._local_joints is not None or batch_native:
             # Factor, response and sweep kernels read each tree's joint range.
             # Use one batch per arithmetic path with room for its longest tree.
-            # Cached responses require size-specific batches and exclude local D6.
             batches = {}
             for size in sorted(self._propagation_tree_sizes, key=self._propagation_max_joints.get, reverse=True):
                 if self._propagation_native_tree[size]:
@@ -13244,7 +13253,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # Warm starts and contact sweeps can share the mixed D6 kernel.
                 # Factor and response kernels still require separate batches.
                 self._mixed_impulse_arts = mixed_tree_batch(trees, kinds, model.device)
-            self._local_joints.batch_trees(keys, model.device, kinds)
+            if self._local_joints is not None:
+                self._local_joints.batch_trees(keys, model.device, kinds)
 
             if len(batches) > 1:
                 # The twist refresh reads actual DOF ranges. Both native groups

@@ -215,6 +215,25 @@ def test_native_tree_kernels_match_generic(test, device):
                 np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
 
 
+def test_uncached_tree_batches(test, device):
+    """Different chain lengths share a sweep with a floating base and match the generic response."""
+    builder = newton.ModelBuilder()
+    _chain(builder, -2.0, 2, 0.2)
+    _chain(builder, -1.0, 3, 0.3)
+    _floating_base(builder, 1.0)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    results = []
+    for tree_kernel in ("auto", "generic"):
+        with kernel_overrides({"propagation_tree_kernel": tree_kernel}):
+            solver = SolverSteel(model, propagation_cached_response=False, **_response("colored"))
+        state, _ = _step(model, solver)
+        results.append(state.joint_qd.numpy())
+        if tree_kernel == "auto":
+            test.assertEqual(len(solver._propagation_refresh_arts), 1)
+    np.testing.assert_allclose(results[0], results[1], rtol=1.0e-4, atol=1.0e-5)
+
+
 def test_propagation_row_overflow_is_flagged_and_reset(test, device):
     """Flag a world whose propagation rows exceed their capacity until that world is reset."""
     builder = newton.ModelBuilder()
@@ -528,6 +547,7 @@ devices = get_cuda_test_devices()
 for _name in (
     "test_contact_effective_mass_matches_dense_response",
     "test_native_tree_kernels_match_generic",
+    "test_uncached_tree_batches",
     "test_propagation_row_overflow_is_flagged_and_reset",
     "test_captured_steps_match_eager",
     "test_global_kinematic_floor_moves_articulated_bodies",
