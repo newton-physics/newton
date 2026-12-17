@@ -10878,7 +10878,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 catalog.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh.name)
             source = catalog.compile()
             source_geoms = {int(mesh): geom for geom, mesh in enumerate(source.geom_dataid)}
-            # put_model also derives the mesh fields MjModel lacks (hill-climb sizes).
+            # put_model also derives mesh fields that MjModel lacks.
             catalog_model = self._mujoco_warp.put_model(source)
             for field in fields(self.mjw_model):
                 if field.name.startswith(("mesh_", "nmesh")) or field.name == "npolygonmax":
