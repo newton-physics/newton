@@ -1,1 +1,1 @@
-Include MuJoCo joint actuator armature, from MJCF or USD, in `SolverSteel` dynamics as MuJoCo does: `armature * gear[0]**2` on every DOF of the actuated joint, ball joints included. Armature on a FREE joint actuator, or a negative or non-finite actuator armature, raises `ValueError`.
+Include MuJoCo joint actuator armature, from MJCF or USD, in `SolverSteel` dynamics as MuJoCo does: `armature * gear[0]**2` on the actuated DOF, and on all three DOFs of a ball joint. Armature on a FREE joint actuator, or a negative or non-finite actuator armature, raises `ValueError`.

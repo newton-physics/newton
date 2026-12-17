@@ -1792,8 +1792,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``BODY_PROPERTIES`` notification makes that DOF dynamic.
       :attr:`~newton.Model.joint_armature` is applied. At construction, the solver also adds the
       armature of MuJoCo joint actuators (``model.mujoco``, from MJCF or USD) as MuJoCo does,
-      ``armature * gear[0]**2`` on every DOF of the actuated joint; on a FREE joint it raises
-      :class:`ValueError`. Positive passive
+      ``armature * gear[0]**2`` on the actuated DOF, and on all three DOFs of a ball joint; on a FREE
+      joint it raises :class:`ValueError`. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
       integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
       drive mode. Passive damping is independent of drive targets and effort limits.
@@ -4017,8 +4017,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _reflected_actuator_armature(self) -> np.ndarray | None:
         """Return each DOF's armature from MuJoCo joint actuators, or ``None`` when no actuator has armature.
 
-        As in MuJoCo, a joint actuator adds ``armature * gear[0]**2`` to every DOF of its joint, the three of
-        a ball joint included. Joint-target rows count only when their DOF's mode drives them, as
+        As in MuJoCo, a joint actuator adds ``armature * gear[0]**2`` to its DOF, and to all three DOFs of a
+        ball joint. Joint-target rows count only when their DOF's mode drives them, as
         :class:`~newton.solvers.SolverMuJoCo` emits them.
         """
         model = self.model
