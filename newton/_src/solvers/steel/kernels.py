@@ -6798,6 +6798,7 @@ def snapshot_row_warmstart(
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
     has_contacts: int,
+    constraint_count: wp.array[int],
     # outputs
     prev_impulses: wp.array2d[float],
     prev_row_type: wp.array2d[int],
@@ -6805,6 +6806,14 @@ def snapshot_row_warmstart(
 ):
     """Save one row family's impulses and row layout; a step without contacts carries nothing."""
     world, row = wp.tid()
+    if constraint_count:
+        count = constraint_count[world]
+        # Only stored contact slots can seed a normal. The gather also probes
+        # its next two rows for tangents, even when the last normal stood alone.
+        if row >= count:
+            if row - count < 2:
+                prev_row_type[world, row] = -1
+            return
     prev_impulses[world, row] = impulses[world, row]
     if has_contacts != 0:
         prev_row_type[world, row] = row_type[world, row]

@@ -9757,6 +9757,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._ws_prev_impulses,
                 self._ws_prev_row_type,
                 self._ws_prev_row_parent,
+                None,
             )
         ]
         if self._has_mf_rows:
@@ -9768,6 +9769,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._ws_prev_mf_impulses,
                     self._ws_prev_mf_row_type,
                     self._ws_prev_mf_row_parent,
+                    None,
                 )
             )
         if self._propagation_active:
@@ -9779,13 +9781,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._ws_prev_propagation_impulses,
                     self._ws_prev_propagation_row_type,
                     self._ws_prev_propagation_row_parent,
+                    self._propagation_constraint_count,
                 )
             )
-        for impulses, row_type, row_parent, prev_impulses, prev_type, prev_parent in families:
+        for impulses, row_type, row_parent, prev_impulses, prev_type, prev_parent, count in families:
             wp.launch(
                 snapshot_row_warmstart,
                 dim=impulses.shape,
-                inputs=[impulses, row_type, row_parent, has_contacts],
+                inputs=[impulses, row_type, row_parent, has_contacts, count],
                 outputs=[prev_impulses, prev_type, prev_parent],
                 device=model.device,
             )
