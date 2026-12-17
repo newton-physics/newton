@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import unittest
 
 import numpy as np
@@ -216,6 +217,94 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
         builder.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(0.05, num_latitudes=32, num_longitudes=32))
         pipeline = newton.CollisionPipeline(builder.finalize())
         test.assertEqual(pipeline.narrow_phase.tile_size_mesh_mesh, 128)
+
+
+def _collide_fields(pipeline, state, contacts, *, graph=False):
+    if graph:
+        pipeline.collide(state, contacts)
+        with wp.ScopedCapture() as capture:
+            pipeline.collide(state, contacts)
+        contacts.rigid_contact_count.zero_()
+        wp.capture_launch(capture.graph)
+    else:
+        pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    fields = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
+    return count, [getattr(contacts, f"rigid_contact_{f}").numpy()[:count] for f in fields]
+
+
+def test_mesh_sdf_waves_match_fused_kernel(test, device):
+    """Mesh-SDF waves give the fused kernel's contacts, in one wave or many and with flat recovery."""
+    with wp.ScopedDevice(device):
+        slab = newton.Mesh.create_box(0.5, 0.5, 0.025, compute_inertia=False)
+        box = newton.Mesh.create_box(0.05, 0.05, 0.05)
+        for mesh in (slab, box):
+            mesh.build_sdf(max_resolution=32)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for _ in range(4):
+            world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            world.rigid_gap = 0.005
+            world.add_shape_mesh(-1, mesh=slab, xform=wp.transform(wp.vec3(0.0, 0.0, -0.025), wp.quat_identity()))
+            for i in range(8):
+                pos = wp.vec3((i % 2) * 0.1 - 0.05, ((i // 2) % 2) * 0.1 - 0.05, 0.048 + (i // 4) * 0.098)
+                rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.1 * i)
+                world.add_shape_mesh(world.add_body(xform=wp.transform(pos, rot)), mesh=box)
+            builder.add_world(world)
+        stack = builder.finalize()
+
+        # A closed probe across a thin slab's midplane, where the stored distance is flat.
+        thin = newton.Mesh.create_box(0.0009765625, 0.03125, 0.03125, duplicate_vertices=False)
+        probe = newton.Mesh(
+            np.array(
+                [
+                    [0.0, 0.0078125, 0.00390625],
+                    [0.0, 0.01171875, 0.00390625],
+                    [0.0, 0.0078125, 0.01171875],
+                    [0.00390625, 0.0078125, 0.00390625],
+                ],
+                dtype=np.float32,
+            ),
+            np.array([0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], dtype=np.int32),
+            compute_inertia=False,
+        )
+        for mesh in (thin, probe):
+            mesh.build_sdf(
+                target_voxel_size=0.000244140625, narrow_band_range=(-0.001953125, 0.001953125), margin=0.001953125
+            )
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(density=0.0, margin=0.0, gap=0.00025)
+        builder.add_shape_mesh(-1, mesh=thin, cfg=cfg)
+        builder.add_shape_mesh(builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3))), mesh=probe, cfg=cfg)
+        flat = builder.finalize()
+
+        for name, model in (("stack", stack), ("flat", flat)):
+            state = model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            fused = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            expected_count, expected = _collide_fields(fused, state, fused.contacts())
+            test.assertGreater(expected_count, 0)
+            # Default list; one chunk per wave; no flat list. Reduction in the search kernel and in its own kernel.
+            cases = [(None, None), (256, None), (256, 0)]
+            for (capacity, flat_capacity), split, graph in itertools.product(cases, (False, True), (False, True)):
+                with test.subTest(scene=name, capacity=capacity, flat_capacity=flat_capacity, split=split, graph=graph):
+                    pipeline = newton.CollisionPipeline(
+                        model,
+                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                        mesh_sdf_waves=True,
+                        mesh_sdf_wave_capacity=capacity,
+                    )
+                    narrow = pipeline.narrow_phase
+                    test.assertTrue(narrow._mesh_sdf_waves)
+                    narrow._mesh_sdf_wave_split_contacts = split
+                    if flat_capacity is not None:
+                        narrow._mesh_sdf_wave.flat_capacity = flat_capacity
+                    count, arrays = _collide_fields(pipeline, state, pipeline.contacts(), graph=graph)
+                    test.assertEqual(count, expected_count)
+                    for values, expected_values in zip(arrays, expected, strict=True):
+                        np.testing.assert_array_equal(values, expected_values)
+            if name == "flat":
+                # Only mesh-based recovery turns these normals to the slab face.
+                np.testing.assert_allclose(np.abs(expected[4][:, 0]), 1.0, atol=2.0e-5)
 
 
 @wp.kernel(enable_backward=False)
@@ -1258,6 +1347,12 @@ add_function_test(
 
 
 add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_waves_match_fused_kernel",
+    test_mesh_sdf_waves_match_fused_kernel,
+    devices=get_cuda_test_devices(),
+)
 add_function_test(
     TestSDFContact,
     "test_mesh_mesh_warp_blocks_match_wide_blocks",

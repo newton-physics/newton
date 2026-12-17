@@ -62,6 +62,7 @@ from ..geometry.contact_reduction_global import (
     EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER,
     HASHTABLE_WARN_LOAD_PERCENT,
     GlobalContactReducer,
+    GlobalContactReducerData,
     GroupReductionConfig,
     create_export_group_contacts_kernel,
     create_export_marked_contacts_kernel,
@@ -86,11 +87,19 @@ from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_MAX_EDGES,
+    MESH_SDF_WAVE_CHUNK_EDGES,
+    MeshSdfWaveData,
     _mesh_bounds_overlap,
     _mesh_sweep_may_contact,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
+    create_mesh_sdf_wave_contact_kernel,
+    create_mesh_sdf_wave_cull_kernel,
+    create_mesh_sdf_wave_search_kernel,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
+    mesh_sdf_wave_advance,
+    mesh_sdf_wave_chunk_counts,
+    mesh_sdf_wave_start,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -133,6 +142,10 @@ _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
 # The planar-recovery prepass runs at low occupancy (241 registers per thread),
 # so it needs many threads per SM to hide its memory latency.
 _PLANAR_RECOVERY_THREADS_PER_SM = 256
+# Keeps the fixed cost of a mesh-SDF wave (~60 us of tail and launches) near 5%.
+_MESH_SDF_WAVE_EDGES_PER_SM = 40960
+_MESH_SDF_WAVE_CULL_WARPS_PER_SM = 64
+_MESH_SDF_WAVE_SEARCH_THREADS_PER_SM = 2048
 
 
 @wp.func
@@ -3295,6 +3308,8 @@ class NarrowPhase:
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
         _mesh_sdf_max_edges: int | None = None,
+        mesh_sdf_waves: bool = False,
+        mesh_sdf_wave_capacity: int | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -3388,6 +3403,11 @@ class NarrowPhase:
                 gaps and exact speculative-contact data. Defaults to False.
             contact_writer_supports_speculative: Whether a custom contact writer performs exact speculative-contact
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
+            mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
+                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
+                are no heightfields.
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` sizes it to the
+                device, capped by what the mesh pairs can produce.
         """
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
@@ -3647,7 +3667,31 @@ class NarrowPhase:
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
             self.mesh_mesh_contacts_kernel_precomputed = mesh_kernel(True, False if split_flat else None)
             self._flat_mesh_kernels = (mesh_kernel(False, True), mesh_kernel(True, True)) if split_flat else ()
+            self._mesh_sdf_waves = mesh_sdf_waves and split_flat and not has_heightfields
+            if self._mesh_sdf_waves:
+                # One search-and-reduce kernel spills or misses the instruction cache before Blackwell (sm_120).
+                split_contacts = device_obj.arch < 120
+                self._mesh_sdf_wave_kernels = tuple(
+                    (
+                        create_mesh_sdf_wave_cull_kernel(precomputed, self.mesh_sdf_identity_scale_only),
+                        *(
+                            create_mesh_sdf_wave_search_kernel(
+                                speculative, precomputed, self.mesh_sdf_identity_scale_only, deterministic, split
+                            )
+                            for split in (False, True)
+                        ),
+                        *(
+                            create_mesh_sdf_wave_contact_kernel(
+                                speculative, precomputed, self.mesh_sdf_identity_scale_only, deterministic, flat_pass
+                            )
+                            for flat_pass in (False, True)
+                        ),
+                    )
+                    for precomputed in (False, True)
+                )
+                self._mesh_sdf_wave_split_contacts = split_contacts
         else:
+            self._mesh_sdf_waves = False
             self.mesh_plane_contacts_kernel = None
             self.mesh_mesh_contacts_kernel = None
             self.mesh_mesh_contacts_kernel_precomputed = None
@@ -3924,6 +3968,11 @@ class NarrowPhase:
             mesh_mesh_scan_size = self.max_mesh_mesh_pairs + 1
             self.mesh_mesh_block_offsets = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
             self.mesh_mesh_block_counts = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
+            self._mesh_sdf_wave = None
+            if self._mesh_sdf_waves:
+                self._mesh_sdf_wave = self._allocate_mesh_sdf_wave(
+                    device_obj, mesh_sdf_wave_capacity, _mesh_sdf_max_edges
+                )
             # Mesh-plane
             self.num_mesh_plane_blocks = target_blocks
             self.mesh_plane_target_blocks = target_blocks
@@ -3939,6 +3988,88 @@ class NarrowPhase:
             self.mesh_plane_target_blocks = self.num_tile_blocks
             self.mesh_plane_block_offsets = None
             self.mesh_plane_block_counts = None
+
+    def _allocate_mesh_sdf_wave(self, device, capacity: int | None, max_mesh_edges: int | None) -> MeshSdfWaveData:
+        if capacity is None:
+            capacity = _MESH_SDF_WAVE_EDGES_PER_SM * device.sm_count
+            if max_mesh_edges is not None:
+                capacity = min(capacity, self.max_mesh_mesh_pairs * 2 * max_mesh_edges)
+        # A wave that cannot hold one chunk never advances.
+        capacity = max(int(capacity), MESH_SDF_WAVE_CHUNK_EDGES)
+        wave = MeshSdfWaveData()
+        wave.chunk_offsets = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
+        wave.resume = wp.zeros(_MESH_SDF_WAVE_CULL_WARPS_PER_SM * device.sm_count, dtype=wp.int32, device=device)
+        wave.edge = wp.zeros(capacity, dtype=wp.vec2i, device=device)
+        wave.midpoint_sdf = wp.zeros(capacity, dtype=float, device=device)
+        wave.capacity = capacity
+        wave.count = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.fill_limit = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.active = wp.zeros(1, dtype=wp.int32, device=device)
+        # Flat contacts are rare; overflow is marked in place and found by a scan.
+        wave.hits = wp.zeros(capacity, dtype=wp.int32, device=device)
+        wave.hit_count = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.hit_t = wp.zeros(capacity, dtype=float, device=device)
+        wave.flat_capacity = max(1, capacity // 16)
+        wave.flat = wp.zeros(wave.flat_capacity, dtype=wp.int32, device=device)
+        wave.flat_count = wp.zeros(1, dtype=wp.int32, device=device)
+        self._mesh_sdf_wave_chunk_counts = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
+        return wave
+
+    def _launch_mesh_sdf_waves(
+        self,
+        precomputed: bool,
+        search_inputs: list,
+        cull_inputs: list,
+        shape_edge_range: wp.array,
+        reducer_data: GlobalContactReducerData,
+        recovery: MeshRecoveryData,
+        device,
+    ):
+        wave = self._mesh_sdf_wave
+        cull_k, fused_search_k, split_search_k, contact_k, flat_k = self._mesh_sdf_wave_kernels[int(precomputed)]
+        split = self._mesh_sdf_wave_split_contacts
+        sm_count = wp.get_device(device).sm_count
+        pairs = [self.shape_pairs_mesh_mesh, self.shape_pairs_mesh_mesh_count]
+        wp.launch(
+            mesh_sdf_wave_chunk_counts,
+            dim=self.max_mesh_mesh_pairs + 1,
+            inputs=[*pairs, shape_edge_range, recovery, self._mesh_sdf_wave_chunk_counts],
+            device=device,
+            record_tape=False,
+        )
+        wp.utils.array_scan(self._mesh_sdf_wave_chunk_counts, wave.chunk_offsets, inclusive=False)
+        wp.launch(
+            mesh_sdf_wave_start, dim=wave.resume.shape[0], inputs=[*pairs, wave], device=device, record_tape=False
+        )
+        search_threads = _MESH_SDF_WAVE_SEARCH_THREADS_PER_SM * sm_count
+        flat_threads = 32 * sm_count
+
+        def run_wave():
+            wp.launch_tiled(
+                cull_k,
+                dim=(wave.resume.shape[0],),
+                inputs=[*cull_inputs, wave],
+                device=device,
+                block_dim=32,
+                record_tape=False,
+            )
+            kernels = (
+                [(split_search_k, search_threads), (contact_k, search_threads)]
+                if split
+                else [(fused_search_k, search_threads)]
+            )
+            for kernel, threads in [*kernels, (flat_k, flat_threads)]:
+                wp.launch(
+                    kernel,
+                    dim=threads,
+                    inputs=[*search_inputs, wave, reducer_data, threads],
+                    device=device,
+                    block_dim=128,
+                    record_tape=False,
+                )
+            wp.launch(mesh_sdf_wave_advance, dim=1, inputs=[wave], device=device, record_tape=False)
+
+        wp.capture_while(wave.active, run_wave)
 
     def _launch_generic_convex(
         self,
@@ -4796,7 +4927,54 @@ class NarrowPhase:
                     if has_precomputed_edge_data
                     else self.mesh_mesh_contacts_kernel
                 )
-                if self.reduce_contacts and self.mesh_mesh_block_offsets is not None:
+                if self._mesh_sdf_waves:
+                    self._launch_mesh_sdf_waves(
+                        has_precomputed_edge_data,
+                        search_inputs=[
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            texture_sdf_data,
+                            shape_sdf_index,
+                            shape_mesh_properties,
+                            mesh_boundary_flags,
+                            shape_mesh_boundary_start,
+                            shape_gap,
+                            shape_base_gap,
+                            shape_linear_velocity,
+                            shape_angular_velocity,
+                            collision_update_dt,
+                            max_speculative_extension,
+                            shape_collision_aabb_lower,
+                            shape_collision_aabb_upper,
+                            shape_voxel_resolution,
+                            self.shape_pairs_mesh_mesh,
+                            heightfield_elevations,
+                            mesh_edge_indices,
+                            mesh_edge_centers,
+                            mesh_edge_halves,
+                            shape_edge_range,
+                        ],
+                        cull_inputs=[
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            texture_sdf_data,
+                            shape_sdf_index,
+                            shape_gap,
+                            shape_base_gap,
+                            self.shape_pairs_mesh_mesh,
+                            self.shape_pairs_mesh_mesh_count,
+                            mesh_edge_indices,
+                            mesh_edge_centers,
+                            shape_edge_range,
+                        ],
+                        shape_edge_range=shape_edge_range,
+                        reducer_data=reducer_data,
+                        recovery=mesh_recovery,
+                        device=device,
+                    )
+                elif self.reduce_contacts and self.mesh_mesh_block_offsets is not None:
                     # Mesh-mesh contacts → buffer + inline hashtable registration
                     compute_mesh_mesh_block_offsets_scan(
                         shape_pairs_mesh_mesh=self.shape_pairs_mesh_mesh,

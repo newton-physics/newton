@@ -2135,6 +2135,8 @@ class CollisionPipeline:
         speculative_contact_gap_max: float | None = None,
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
+        mesh_sdf_waves: bool = False,
+        mesh_sdf_wave_capacity: int | None = None,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -2369,6 +2371,12 @@ class CollisionPipeline:
                 default :attr:`~newton.Model.rigid_contact_max` and
                 :attr:`~newton.Model.soft_contact_max`. Pass ``False`` for a private
                 pipeline, such as a solver's internal one. Defaults to ``True``.
+            mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list
+                instead of one fused kernel; faster when many mesh edges are near other shapes.
+                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
+                are no heightfields. Ignored when ``narrow_phase`` is provided. Defaults to ``False``.
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` (default) sizes
+                the list to the device.
 
         .. experimental::
 
@@ -2961,6 +2969,8 @@ class CollisionPipeline:
                 speculative=self._speculative_enabled,
                 contact_writer_supports_speculative=self._speculative_enabled,
                 _group_reduction=group_reduction,
+                mesh_sdf_waves=mesh_sdf_waves,
+                mesh_sdf_wave_capacity=mesh_sdf_wave_capacity,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
 
