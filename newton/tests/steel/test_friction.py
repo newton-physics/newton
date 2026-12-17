@@ -1145,11 +1145,14 @@ def _disk_minimizer(tangent_block, velocity, radius):
     return basis @ (rotated / (eigenvalues + hi))
 
 
-def _bisection_reference(block, desaxce):
-    """The normal impulse whose disk-minimizing tangent pair zeroes the normal velocity, in float64."""
+def _bisection_reference(block, desaxce, bias_slip=None):
+    """The normal impulse whose disk-minimizing tangent pair zeroes the normal velocity, in float64.
+
+    The de Saxce bias takes the slip the solve starts from, ``bias_slip``, by default the slip at zero impulse.
+    """
     u_n, u_t, (g_nn, *g_nt), (g_11, g_12, g_22), mu = block[0], np.array(block[1:3]), block[3:6], block[6:9], block[9]
     g_nt, tangent_block = np.array(g_nt), np.array([[g_11, g_12], [g_12, g_22]])
-    target = mu * np.linalg.norm(u_t) if desaxce else 0.0
+    target = mu * np.linalg.norm(u_t if bias_slip is None else bias_slip) if desaxce else 0.0
 
     def solve(normal):
         tangent = _disk_minimizer(tangent_block, u_t + g_nt * normal, mu * normal)
@@ -1444,17 +1447,24 @@ _WEAK_TANGENT_BLOCKS = {
 def test_bisection_keeps_friction_on_weak_tangent_slip(test, device):
     """Oppose slip above rounding however weakly the tangent directions respond, on both routes and on every sweep.
 
-    The colored route starts from the unbiased load its contact row solves. On a singular tangent block it keeps that
-    load and takes that load's disk pair. A later "bisection" sweep starts from the result, which it must keep; the de
-    Saxce bias follows the slip the impulses leave, so a later "bisection_desaxce" sweep can move the result.
+    The colored route starts from the unbiased load its contact row solves, and its de Saxce bias from the slip that
+    load leaves. On a singular tangent block it keeps that load and takes that load's disk pair. A later "bisection"
+    sweep starts from the result, which it must keep; a later "bisection_desaxce" sweep can move it, since the bias
+    follows the slip the impulses leave.
     """
     for mode in ("bisection", "bisection_desaxce"):
         for name, block in _WEAK_TANGENT_BLOCKS.items():
-            expected = _bisection_reference(block, mode == "bisection_desaxce")
-            colored = _bisection_reference(block, False) if _singular_tangent_block(block) else expected
+            desaxce = mode == "bisection_desaxce"
+            expected = _bisection_reference(block, desaxce)
+            row_seeded = _after_contact_row(block, 0.0, 0.0)
+            colored = (
+                _bisection_reference(block, False)
+                if _singular_tangent_block(block)
+                else _bisection_reference(block, desaxce, bias_slip=row_seeded[1:3])
+            )
             routes = [
                 ("serial", _mf_block, block, expected),
-                ("colored", _colored_block, _after_contact_row(block, 0.0, 0.0), colored),
+                ("colored", _colored_block, row_seeded, colored),
             ]
             if mode == "bisection":
                 routes += [
