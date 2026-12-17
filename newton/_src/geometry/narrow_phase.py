@@ -1594,9 +1594,12 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     # queries of a pair scan its hull vertices across all lanes.
     if warp_shared:
         warp_support = create_warp_cooperative_support(support_func)
-        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True)
+        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True, roll_sides=True)
         warp_solve_mpr = create_solve_mpr(
-            warp_support, _support_funcs=warp_support_funcs, depth_certificate=create_solve_box_penetration
+            warp_support,
+            _support_funcs=warp_support_funcs,
+            depth_certificate=create_solve_box_penetration,
+            _roll_sides=True,
         )
         warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
     else:
