@@ -510,8 +510,9 @@ def parse_usd(
             Defaults to False.
 
             .. deprecated:: 1.10
-                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Set each
-                geom margin to its old value minus the geom gap instead; contact pair margins are unaffected.
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                unauthored margins are unaffected.
         legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
             articulation is handled as in earlier releases: a joint to a body ignored by
             a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -673,8 +674,9 @@ def parse_usd(
 
     if legacy_margin_gap:
         warn_deprecation(
-            "legacy_margin_gap=True is deprecated. In files authored against MuJoCo 3.8 or earlier, set each "
-            "geom margin to its old value minus the geom gap instead; contact pair margins are unaffected."
+            "legacy_margin_gap=True is deprecated. In USD files authored against MuJoCo 3.8 or earlier, subtract "
+            "mjc:gap from each mjc:margin that sets the shape margin instead; newton:contactMargin and unauthored "
+            "margins are unaffected."
         )
 
     # Early validation of base joint parameters
