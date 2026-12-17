@@ -2090,6 +2090,9 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
 
     robot_folder = "robotiq_2f85"
     num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (5.7e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
     fk_enabled = True
     backfill_model = True
     # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
@@ -2106,6 +2109,9 @@ class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
 
     robot_folder = "robotiq_2f85_v4"
     num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (7.6e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
     fk_enabled = True
     backfill_model = True
     # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
