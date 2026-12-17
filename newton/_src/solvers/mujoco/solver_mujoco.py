@@ -78,7 +78,6 @@ from .enums import (
     _ActuatorDynamicsType,
     _ActuatorGainType,
     _geom_types,
-    _joint_dof_count,
     _transmission_types,
 )
 from .equality import (
@@ -10765,7 +10764,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 eq_data[..., 11] = 0.0
                 self.mjw_model.eq_data.assign(eq_data)
                 self.mj_model.eq_data[:, 11] = 0.0
-            self._resolve_native_joint_parameters(spec)
             self._resolve_joint_springdamper(spec)
             self._resolve_joint_target_damping(spec, joint_target_position_rows)
             if not self.use_mujoco_cpu:
@@ -12462,62 +12460,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mj_model.tendon_solref_fri[:] = self.mjw_model.tendon_solref_fri.numpy()[0]
             self.mj_model.tendon_solimp_fri[:] = self.mjw_model.tendon_solimp_fri.numpy()[0]
             self.mj_model.tendon_actfrcrange[:] = self.mjw_model.tendon_actfrcrange.numpy()[0]
-
-    def _resolve_native_joint_parameters(self, spec: MjSpec) -> None:
-        from .mjcf_finalize import _spring_gains  # noqa: PLC0415
-
-        model, native = self.model, self.mj_model
-        spring_attr = getattr(getattr(model, "mujoco", None), "native_joint_springdamper", None)
-        if spring_attr is None:
-            return
-        springs = spring_attr.numpy()
-        if not np.any(np.all(springs > 0, axis=1)):
-            return
-        types = model.mujoco.native_joint_type.numpy()
-        mapping = self.mjc_jnt_to_newton_dof.numpy()
-        rows = [
-            (world, joint, int(dof))
-            for world in range(1 if self.use_mujoco_cpu else len(mapping))
-            for joint, dof in enumerate(mapping[world])
-            if dof >= 0 and types[dof] == native.jnt_type[joint] and np.all(springs[dof] > 0)
-        ]
-        if not rows:
-            return
-
-        # Kinematic locking changes constraint weights, but spring gains use physical inertia.
-        locked = self._kinematic_weld_eq is not None
-        try:
-            if locked:
-                self._set_const_0(lock_kinematic=False)
-            # CPU numpy views would be overwritten when restoring the lock.
-            weights = (
-                native.dof_invweight0[None] if self.use_mujoco_cpu else self.mjw_model.dof_invweight0.numpy()
-            ).copy()
-        finally:
-            if locked:
-                self._set_const_0()
-                self._notify_connect_constraints_changed(False, False)
-
-        stiffness, damping = model.joint_stiffness.numpy(), model.joint_damping.numpy()
-        baseline = model.mujoco.native_joint_gain_baseline.numpy()
-        for world, joint, dof in rows:
-            width = _joint_dof_count(native.jnt_type[joint])
-            adr = native.jnt_dofadr[joint]
-            ke, kd = _spring_gains(springs[dof], weights[world, adr : adr + width])
-            span = slice(dof, dof + width)
-            stiffness[span] = np.where(stiffness[span] == baseline[span, 0], ke, stiffness[span])
-            damping[span] = np.where(damping[span] == baseline[span, 1], kd, damping[span])
-            springs[dof] = 0
-            if world == 0:
-                spec.joints[joint].springdamper[:] = 0
-                spec.joints[joint].stiffness[0] = stiffness[dof]
-                spec.joints[joint].damping[0] = damping[dof]
-        model.joint_stiffness.assign(stiffness)
-        model.joint_damping.assign(damping)
-        spring_attr.assign(springs)
-        self.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        native.jnt_stiffness[:] = self.mjw_model.jnt_stiffness.numpy()[0]
-        native.dof_damping[:] = self.mjw_model.dof_damping.numpy()[0]
 
     def _resolve_joint_springdamper(self, spec: Any) -> None:
         """Consume imported time constants [s] and damping ratios into per-world core gains."""

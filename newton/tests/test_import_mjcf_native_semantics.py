@@ -284,8 +284,8 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 np.testing.assert_allclose(model.joint_target_kd.numpy()[-2:], expected, rtol=3e-5)
                 np.testing.assert_allclose(model.joint_q.numpy(), initial_q)
 
-    def test_passive_spring_finalization(self):
-        """Resolve scalar, ball, and free spring inertia per world without losing overrides."""
+    def test_passive_spring_resolution(self):
+        """Resolve scalar, ball, and free spring inertia per world through dof_springdamper."""
         import mujoco
 
         payload = '<body pos="0 0 1"><geom size=".1" mass="2"/></body>'
@@ -306,30 +306,15 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 expected_ke = np.repeat(reference.jnt_stiffness, width)
                 expected_kd = reference.dof_damping
                 model = builder.finalize()
-                np.testing.assert_allclose(
-                    model.joint_stiffness.numpy(), np.r_[expected_ke, expected_ke * 2], rtol=3e-5
-                )
-                np.testing.assert_allclose(model.joint_damping.numpy(), np.r_[expected_kd, expected_kd * 2], rtol=3e-5)
-                for dof in range(width):
-                    builder.joint_stiffness[dof] = 0
-                    builder.joint_damping[width + dof] = 7
-                model = builder.finalize()
-                np.testing.assert_allclose(
-                    model.joint_stiffness.numpy(), np.r_[np.zeros(width), expected_ke * 2], rtol=3e-5
-                )
-                np.testing.assert_allclose(
-                    model.joint_damping.numpy(), np.r_[expected_kd, np.full(width, 7)], rtol=3e-5
-                )
-                np.testing.assert_array_equal(model.mujoco.native_joint_springdamper.numpy(), 0)
-                before = [a.numpy().copy() for a in (model.joint_stiffness, model.joint_damping, model.joint_target_kd)]
+                np.testing.assert_allclose(model.mujoco.dof_springdamper.numpy(), [[timeconst, 0.7]] * 2 * width)
                 solver = SolverMuJoCo(model, disable_contacts=True)
-                for array, expected in zip(
-                    (model.joint_stiffness, model.joint_damping, model.joint_target_kd), before, strict=True
-                ):
-                    np.testing.assert_array_equal(array.numpy(), expected)
-                np.testing.assert_allclose(solver.mjw_model.dof_damping.numpy(), before[1].reshape(2, width), rtol=3e-5)
+                ke, kd = np.r_[expected_ke, expected_ke * 2], np.r_[expected_kd, expected_kd * 2]
+                np.testing.assert_allclose(model.joint_stiffness.numpy(), ke, rtol=3e-5)
+                np.testing.assert_allclose(model.joint_damping.numpy(), kd, rtol=3e-5)
+                np.testing.assert_array_equal(model.mujoco.dof_springdamper.numpy(), 0)
+                np.testing.assert_allclose(solver.mjw_model.dof_damping.numpy(), kd.reshape(2, width), rtol=3e-5)
                 np.testing.assert_allclose(
-                    solver.mjw_model.jnt_stiffness.numpy(), before[0].reshape(2, width)[:, :1], rtol=3e-5
+                    solver.mjw_model.jnt_stiffness.numpy(), ke.reshape(2, width)[:, :1], rtol=3e-5
                 )
 
         source = xml.format(kind="free", timeconst=0.2, payload=payload).replace(
@@ -341,7 +326,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
         for cpu in (False, True):
             with self.subTest(free_armature=True, cpu=cpu):
                 model = builder.finalize()
-                np.testing.assert_allclose(model.mujoco.native_joint_springdamper.numpy()[0], [0.2, 0.7])
+                np.testing.assert_allclose(model.mujoco.dof_springdamper.numpy()[0], [0.2, 0.7])
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
                 np.testing.assert_allclose(model.joint_stiffness.numpy(), reference.jnt_stiffness[0], rtol=3e-5)
                 np.testing.assert_allclose(model.joint_damping.numpy(), reference.dof_damping, rtol=3e-5)
@@ -463,11 +448,11 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
         with self.assertWarns(newton.NewtonDeprecationWarning):
             SolverMuJoCo(model, use_mujoco_cpu=True, separate_worlds=True, disable_contacts=True)
         self.assertGreater(model.joint_stiffness.numpy()[0], stiffness[0])
-        self.assertEqual(model.joint_stiffness.numpy()[1], stiffness[1])
-        self.assertEqual(model.joint_damping.numpy()[1], damping[1])
+        np.testing.assert_allclose(model.joint_stiffness.numpy()[1], stiffness[1], rtol=3e-5)
+        np.testing.assert_allclose(model.joint_damping.numpy()[1], damping[1], rtol=3e-5)
 
     def test_native_spring_fallback_worlds(self):
-        """Resolve each world's native inertia once and preserve independent gain edits."""
+        """Resolve each world's native inertia once."""
         import mujoco
 
         xml = """<mujoco><worldbody><body><joint name="j" springdamper="{timeconst} .7"/>
@@ -475,37 +460,33 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
             <tendon><fixed armature="{armature}"><joint joint="j" coef="1"/></fixed></tendon></mujoco>"""
         for cpu in (False, True):
             for first_armature in (0.0, 0.2):
-                for override in (False, True):
-                    with self.subTest(cpu=cpu, first_armature=first_armature, override=override):
-                        asset = newton.ModelBuilder()
-                        asset.add_mjcf(xml.format(timeconst=0.2, mass=1, armature=first_armature), importer="native")
-                        builder = newton.ModelBuilder()
-                        builder.replicate(asset, 2, separate_worlds=not cpu)
-                        builder.body_mass[1] *= 2
-                        builder.body_inertia[1] = wp.mat33(np.asarray(builder.body_inertia[1]).reshape(3, 3) * 2)
-                        builder.custom_attributes["mujoco:tendon_armature"].values[1] = 0.6
-                        builder.custom_attributes["mujoco:native_joint_springdamper"].values[1] = (0.3, 0.7)
-                        references = [
-                            mujoco.MjModel.from_xml_string(xml.format(timeconst=t, mass=m, armature=a))
-                            for t, m, a in ((0.2, 1, first_armature), (0.3, 2, 0.6))
-                        ]
-                        ke = np.array([m.jnt_stiffness[0] for m in references])
-                        kd = np.array([m.dof_damping[0] for m in references])
-                        if override:
-                            builder.joint_stiffness[0] = ke[0] = 0
-                            builder.joint_damping[1] = kd[1] = 7
-                        model = builder.finalize()
-                        solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
-                        np.testing.assert_allclose(model.joint_stiffness.numpy(), ke, rtol=3e-5)
-                        np.testing.assert_allclose(model.joint_damping.numpy(), kd, rtol=3e-5)
-                        np.testing.assert_allclose(solver.mjw_model.jnt_stiffness.numpy().reshape(-1), ke, rtol=3e-5)
-                        np.testing.assert_allclose(solver.mjw_model.dof_damping.numpy().reshape(-1), kd, rtol=3e-5)
-                        np.testing.assert_array_equal(model.mujoco.native_joint_springdamper.numpy(), 0)
-                        model.joint_stiffness.zero_()
-                        model.joint_damping.zero_()
-                        rebuilt = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
-                        np.testing.assert_array_equal(rebuilt.mjw_model.jnt_stiffness.numpy(), 0)
-                        np.testing.assert_array_equal(rebuilt.mjw_model.dof_damping.numpy(), 0)
+                with self.subTest(cpu=cpu, first_armature=first_armature):
+                    asset = newton.ModelBuilder()
+                    asset.add_mjcf(xml.format(timeconst=0.2, mass=1, armature=first_armature), importer="native")
+                    builder = newton.ModelBuilder()
+                    builder.replicate(asset, 2, separate_worlds=not cpu)
+                    builder.body_mass[1] *= 2
+                    builder.body_inertia[1] = wp.mat33(np.asarray(builder.body_inertia[1]).reshape(3, 3) * 2)
+                    builder.custom_attributes["mujoco:tendon_armature"].values[1] = 0.6
+                    builder.custom_attributes["mujoco:dof_springdamper"].values[1] = (0.3, 0.7)
+                    references = [
+                        mujoco.MjModel.from_xml_string(xml.format(timeconst=t, mass=m, armature=a))
+                        for t, m, a in ((0.2, 1, first_armature), (0.3, 2, 0.6))
+                    ]
+                    ke = np.array([m.jnt_stiffness[0] for m in references])
+                    kd = np.array([m.dof_damping[0] for m in references])
+                    model = builder.finalize()
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                    np.testing.assert_allclose(model.joint_stiffness.numpy(), ke, rtol=3e-5)
+                    np.testing.assert_allclose(model.joint_damping.numpy(), kd, rtol=3e-5)
+                    np.testing.assert_allclose(solver.mjw_model.jnt_stiffness.numpy().reshape(-1), ke, rtol=3e-5)
+                    np.testing.assert_allclose(solver.mjw_model.dof_damping.numpy().reshape(-1), kd, rtol=3e-5)
+                    np.testing.assert_array_equal(model.mujoco.dof_springdamper.numpy(), 0)
+                    model.joint_stiffness.zero_()
+                    model.joint_damping.zero_()
+                    rebuilt = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                    np.testing.assert_array_equal(rebuilt.mjw_model.jnt_stiffness.numpy(), 0)
+                    np.testing.assert_array_equal(rebuilt.mjw_model.dof_damping.numpy(), 0)
 
     def test_native_spring_fallback_physical_inertia(self):
         """Free and ball springs use physical inertia even when a root is kinematic."""
@@ -555,7 +536,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                     np.testing.assert_allclose(
                         solver.mjw_model.dof_damping.numpy().reshape(-1), np.r_[kd, kd * 2], rtol=3e-5
                     )
-                    np.testing.assert_array_equal(model.mujoco.native_joint_springdamper.numpy(), 0)
+                    np.testing.assert_array_equal(model.mujoco.dof_springdamper.numpy(), 0)
 
     def test_native_spring_fallback_preserves_loop_anchors(self):
         """Restore independent loop endpoints after resolving springs with a locked root."""
@@ -577,7 +558,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 builder = newton.ModelBuilder()
                 builder.replicate(asset, 2, separate_worlds=not cpu)
                 model = builder.finalize()
-                self.assertTrue(np.any(model.mujoco.native_joint_springdamper.numpy() > 0))
+                self.assertTrue(np.any(model.mujoco.dof_springdamper.numpy() > 0))
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
                 connect = solver.mj_model.eq_type == SolverMuJoCo.EqType.CONNECT
                 expected = np.tile([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], (2, 1))

@@ -11,8 +11,8 @@ import warp as wp
 from ...core.types import MAXVAL
 from ...sim import JointType, ModelBuilder
 from ...sim.model import Model
-from .constants import FLOAT64_EPS, MJ_MINVAL
-from .enums import CtrlSource, TrnType, _ActuatorDynamicsType, _joint_dof_count, _JointType
+from .constants import FLOAT64_EPS
+from .enums import CtrlSource, TrnType, _ActuatorDynamicsType, _joint_dof_count
 from .reference import build_ref_q, compute_body_poses_at_qref
 
 
@@ -38,7 +38,7 @@ def _native_inertia_exclusions(model: Model) -> set[int]:
     return excluded
 
 
-def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.ndarray) -> np.ndarray:
+def _reference_inverse_weights(model: Model, dofs: np.ndarray) -> np.ndarray:
     from ...sim.articulation import _iter_mass_matrix_blocks, eval_fk  # noqa: PLC0415
     from ...sim.state import State  # noqa: PLC0415
 
@@ -61,21 +61,6 @@ def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.n
     state.body_q = wp.empty(model.body_count, dtype=wp.transform, device=model.device)
     state.body_qd = wp.empty(model.body_count, dtype=wp.spatial_vector, device=model.device)
     eval_fk(model, state.joint_q, model.joint_qd, state)
-    origin_rows = {}
-    if len(free_joints):
-        poses, coms = state.body_q.numpy(), model.body_com.numpy()
-        parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
-        anchors = model.joint_X_p.numpy()
-        for joint in free_joints:
-            parent = wp.transform(*anchors[joint])
-            if parents[joint] >= 0:
-                parent = wp.transform(*poses[parents[joint]]) * parent
-            offset = wp.transform_vector(wp.transform(*poses[children[joint]]), wp.vec3(coms[children[joint]]))
-            x, y, z = wp.transform_vector(wp.transform_inverse(parent), offset)
-            # MuJoCo's free-joint translation is at the body origin; Newton's is at its COM.
-            cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-            for axis in range(3):
-                origin_rows[int(starts[joint]) + axis] = (int(starts[joint]) + 3, cross[axis])
     articulation_starts = model.articulation_start.numpy()
     for indices, matrices in _iter_mass_matrix_blocks(model, state, list(pending)):
         counts = np.array([len(pending[a]) for a in indices])
@@ -85,11 +70,6 @@ def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.n
         offsets = starts[articulation_starts[indices]]
         rhs = np.zeros((len(indices), matrices.shape[1], int(counts.max())))
         rhs[rows, requested - offsets[rows], columns] = 1
-        if origin_rows:
-            for row, column, dof in zip(rows, columns, requested, strict=True):
-                if dof in origin_rows:
-                    angular, cross = origin_rows[dof]
-                    rhs[row, angular - offsets[row] : angular - offsets[row] + 3, column] += cross
         try:
             factors = np.linalg.cholesky(matrices.astype(np.float64))
         except np.linalg.LinAlgError:
@@ -113,42 +93,15 @@ def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.n
     return weights
 
 
-def _spring_gains(
-    springdamper: np.ndarray, inverse_weights: np.ndarray
-) -> tuple[float | np.ndarray, float | np.ndarray]:
-    inertia = inverse_weights.shape[-1] / np.maximum(MJ_MINVAL, np.sum(inverse_weights, axis=-1))
-    timeconst, ratio = np.asarray(springdamper, dtype=np.float64).T
-    return (
-        inertia / np.maximum(MJ_MINVAL, timeconst * timeconst * ratio * ratio),
-        2 * inertia / np.maximum(MJ_MINVAL, timeconst),
-    )
-
-
 def _finalize_native_core_parameters(builder: ModelBuilder, model: Model) -> None:
     from ...sim.enums import JointTargetMode  # noqa: PLC0415
 
     attrs = model.mujoco
-    starts = model.joint_qd_start.numpy()
     native_types = attrs.native_joint_type.numpy()
-    springs = attrs.native_joint_springdamper.numpy()
-    baseline = attrs.native_joint_gain_baseline.numpy()
-    stiffness, damping = model.joint_stiffness.numpy(), model.joint_damping.numpy()
     ke, kd = model.joint_target_ke.numpy(), model.joint_target_kd.numpy()
     modes = model.joint_target_mode.numpy()
-    spring_groups = []
     target_groups = []
     requested = np.zeros(model.joint_dof_count, dtype=bool)
-    spring_dofs = np.flatnonzero(np.all(springs > 0, axis=1))
-    for kind in np.unique(native_types[spring_dofs]):
-        rows = spring_dofs[native_types[spring_dofs] == kind]
-        axes = rows[:, None] + np.arange(_joint_dof_count(kind))
-        auto_ke = stiffness[axes] == baseline[axes, 0]
-        auto_kd = damping[axes] == baseline[axes, 1]
-        spring_groups.append((rows, axes, auto_ke, auto_kd))
-        automatic = np.any(auto_ke | auto_kd, axis=1)
-        requested[axes[automatic]] = True
-    free_dofs = spring_dofs[(native_types[spring_dofs] == _JointType.FREE) & requested[spring_dofs]]
-    free_joints = np.searchsorted(starts, free_dofs, side="right") - 1
     bias = None
     overrides = attrs.native_target_kd_override.numpy()
     if model.custom_frequency_counts.get("mujoco:actuator", 0):
@@ -167,16 +120,7 @@ def _finalize_native_core_parameters(builder: ModelBuilder, model: Model) -> Non
             overrides[axes] = ~automatic
             target_groups.append((rows, axes, automatic))
             requested[axes[automatic]] = True
-    weights = _reference_inverse_weights(model, np.flatnonzero(requested), free_joints)
-    for rows, axes, auto_ke, auto_kd in spring_groups:
-        automatic = np.any(auto_ke | auto_kd, axis=1)
-        springs[rows[~automatic]] = 0
-        resolved = automatic & np.all(np.isfinite(weights[axes]), axis=1)
-        resolved_rows, resolved_axes = rows[resolved], axes[resolved]
-        resolved_ke, resolved_kd = _spring_gains(springs[resolved_rows], weights[resolved_axes])
-        stiffness[resolved_axes] = np.where(auto_ke[resolved], resolved_ke[:, None], stiffness[resolved_axes])
-        damping[resolved_axes] = np.where(auto_kd[resolved], resolved_kd[:, None], damping[resolved_axes])
-        springs[resolved_rows] = 0
+    weights = _reference_inverse_weights(model, np.flatnonzero(requested))
     for rows, axes, automatic in target_groups:
         valid = np.isfinite(weights[axes]) & np.isfinite(ke[axes]) & (ke[axes] >= 0)
         kd[axes[automatic]] = 0
@@ -186,10 +130,7 @@ def _finalize_native_core_parameters(builder: ModelBuilder, model: Model) -> Non
         kd[resolved] = 2 * bias[rows[row], 2] * np.sqrt(ke[resolved] * inertia)
         consumed = np.all(~automatic | valid, axis=1)
         bias[rows[consumed], 2] = -kd[axes[consumed, 0]]
-    model.joint_stiffness.assign(stiffness)
-    model.joint_damping.assign(damping)
     model.joint_target_kd.assign(kd)
-    attrs.native_joint_springdamper.assign(springs)
     attrs.native_target_kd_override.assign(overrides)
     if bias is not None:
         attrs.actuator_biasprm.assign(bias)

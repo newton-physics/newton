@@ -311,7 +311,6 @@ def _apply_native_joint_parameters(model: Model, spec: mujoco.MjSpec, dof_to_joi
         joint = spec.joints[int(index)]
         if int(joint.type) != int(fields["type"][dof]):
             continue
-        joint.springdamper[:] = fields["springdamper"][dof]
         joint.stiffness[:] = [stiffness[dof], *fields["stiffnesspoly"][dof]]
         joint.damping[:] = [damping[dof], *fields["dampingpoly"][dof]]
         joint.armature, joint.frictionloss = float(armature[dof]), float(friction[dof])

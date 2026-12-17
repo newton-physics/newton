@@ -130,11 +130,11 @@ builder. Automatic parameters resolve against the assembled model:
      - Parameters
    * - Builder finalization
      - Inherited control/activation ranges, fixed-tendon spring lengths,
-       automatic weld poses, and supported passive ``springdamper`` and
-       joint-target ``dampratio`` gains.
+       automatic weld poses, and supported joint-target ``dampratio`` gains.
    * - ``SolverMuJoCo`` construction
      - Muscle placeholders, automatic actuator length ranges, spatial-tendon
-       spring lengths, and gains requiring MuJoCo-specific inertia resolution.
+       spring lengths, joint ``springdamper`` gains, and gains requiring
+       MuJoCo-specific inertia resolution.
 
 Fixed-tendon lengths use assembled ``joint_rest_q`` plus ``dof_ref``; weld poses
 use the reference configuration, including anchors and converted loop-joint
@@ -145,8 +145,8 @@ lengths, and poses survive solver rebuilding.
 Fixed-tendon lengths, including signed lengths equal to ``-1``, stay fixed during
 constant refreshes; rebuild after editing them. See :ref:`gain resolution <mujoco-imported-gains>`
 for gain overrides, deferred cases, and behavior after inertia changes.
-Editing either imported passive spring coefficient before finalization,
-including to zero, overrides that coefficient.
+Joint ``springdamper`` pairs are stored in ``mujoco:dof_springdamper`` and
+resolve as for legacy imports (see :ref:`mujoco-joint-spring-migration`).
 
 MuJoCo-only parameters live in typed ``mujoco`` custom attributes whose references
 survive composition. Explicit zero remains distinct from automatic values, and
@@ -1038,24 +1038,19 @@ Assigning the same value leaves it automatic. Ball targets track overrides per
 axis. Finalization leaves the builder unchanged, so it can be copied, composed,
 and finalized again.
 
-Resolution runs after the initial body variant has been selected and shares one
-batched mass-matrix calculation between passive springs and target damping.
+Resolution runs after the initial body variant has been selected and uses one
+batched mass-matrix calculation.
 Actuator or tendon armature excludes only its owning articulation; unassigned
 ownership conservatively excludes the whole model. Free-joint armature also
 defers its owning articulation because MuJoCo applies it at the body origin. Those cases, unsupported
 topology, and singular or numerically ill-conditioned inertia retain deferred
 resolution through ``SolverMuJoCo``. Resolved articulations do not have their core
-coefficients rewritten by solver construction. Deferred passive springs resolve
-once from each simulated world's physical inverse inertia after its properties
-are published to MuJoCo, preserving independent stiffness and damping overrides.
-Kinematic constraint locking does not contribute to their effective inertia.
-The CPU backend resolves only the world it simulates; unrepresented worlds retain
-their placeholders. Legacy MJCF joint targets resolve
+coefficients rewritten by solver construction. Legacy MJCF joint targets resolve
 at solver construction, initializing zero damping entries and preserving nonzero
 overrides. Native imports track explicit overrides, including zeros, across both
 resolution paths.
 
-Once resolved, spring and target gains are concrete coefficients: later inertia
+Once resolved, target gains are concrete coefficients: later inertia
 edits, including body-variant changes, do not recompute them. Set the core gains
 explicitly, or edit and finalize the builder again. With ``SolverMuJoCo``, notify
 :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` after model gain edits.

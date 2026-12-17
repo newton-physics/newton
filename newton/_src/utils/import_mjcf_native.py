@@ -303,26 +303,17 @@ def _import_joint_parameters(
     gains = (builder.default_joint_cfg.limit_ke, builder.default_joint_cfg.limit_kd)
     count = _joint_dof_count(model.jnt_type[native_joint])
     source_dof = int(model.jnt_dofadr[native_joint])
-    automatic_spring = np.all(source_joint.springdamper > 0)
-    if automatic_spring:
-        builder._add_model_finalizer(_finalize_native_core_parameters)
     for k in range(count):
         builder.joint_damping[dof + k] = float(model.dof_damping[source_dof + k])
         builder.joint_stiffness[dof + k] = float(model.jnt_stiffness[native_joint])
         builder.joint_armature[dof + k] = float(model.dof_armature[source_dof + k]) * armature_scale
         builder.joint_friction[dof + k] = float(model.dof_frictionloss[source_dof + k])
-        if automatic_spring:
-            builder.custom_attributes["mujoco:native_joint_gain_baseline"].values[dof + k] = (
-                builder.joint_stiffness[dof + k],
-                builder.joint_damping[dof + k],
-            )
         if model.jnt_type[native_joint] != mujoco.mjtJoint.mjJNT_FREE:
             builder.joint_limit_ke[dof + k] = gains[0]
             builder.joint_limit_kd[dof + k] = gains[1]
     joint_values = _attributes(
         builder,
         native_joint_type=int(model.jnt_type[native_joint]),
-        native_joint_springdamper=source_joint.springdamper,
         native_joint_limited=int(source_joint.limited),
         native_joint_actfrcrange=model.jnt_actfrcrange[native_joint],
         native_joint_actfrclimited=int(source_joint.actfrclimited),
@@ -339,6 +330,7 @@ def _import_joint_parameters(
 
     dof_values = _attributes(
         builder,
+        dof_springdamper=source_joint.springdamper,
         jnt_actgravcomp=bool(model.jnt_actgravcomp[native_joint]),
         limit_margin=model.jnt_margin[native_joint],
         solreflimit=model.jnt_solref[native_joint] if limit_mode == SOLREF_MODE_RAW else (0.0, 0.0),

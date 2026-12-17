@@ -14,7 +14,6 @@ from ...sim.model import Model
 
 _NATIVE_JOINT_FIELDS = {
     "type": wp.int32,
-    "springdamper": wp.vec2,
     "limited": wp.int32,
     "actfrcrange": wp.vec2,
     "actfrclimited": wp.int32,
@@ -122,7 +121,6 @@ def _register_native_attributes(builder: ModelBuilder) -> None:
         ("native_actuator_target_gear", "mujoco:actuator", wp.float32, 1.0, None),
         ("native_actuator_inheritrange_bounds", "mujoco:actuator", wp.vec2, (0.0, 0.0), None),
         ("native_joint_range", Model.AttributeFrequency.JOINT_DOF, wp.vec2, (0.0, 0.0), None),
-        ("native_joint_gain_baseline", Model.AttributeFrequency.JOINT_DOF, wp.vec2, (-1.0, -1.0), None),
         ("native_joint_effort_baseline", Model.AttributeFrequency.JOINT_DOF, wp.float32, -1.0, None),
         ("native_joint_effort_limited", Model.AttributeFrequency.JOINT_DOF, wp.bool, False, None),
         ("native_target_kd_override", Model.AttributeFrequency.JOINT_DOF, wp.bool, False, None),
