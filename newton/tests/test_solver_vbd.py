@@ -8855,6 +8855,12 @@ def test_rigid_soft_dat_scale_aware_epsilon_prevents_fp32_gap_collapse(test, dev
     test.assertEqual(scaled_gap, initial_gap, "halting must retain the original one-ULP separation")
 
 
+@wp.kernel
+def _reduce_truncations(values: wp.array[float], result: wp.array[float]):
+    i = wp.tid()
+    particle_vbd_kernels._min_truncation_fraction(result, i // 4, values[i])
+
+
 def test_planar_truncation_uses_endpoint_signs(test, device):
     """Small normal motion still truncates when the proposed endpoint changes side."""
     s0 = 3.797968e-6
@@ -8877,6 +8883,14 @@ def test_planar_truncation_uses_endpoint_signs(test, device):
         rtol=0.0,
         atol=1.0e-6,
     )
+
+    # Check bitwise ties, the smallest positive fraction and ignored candidates.
+    tiny = np.nextafter(np.float32(0.0), np.float32(1.0))
+    values = wp.array([-0.0, 0.0, 0.5, 1.0, 0.5, 1.0, tiny, 0.25, np.nan, np.inf, 1.0, 1.0], dtype=float, device=device)
+    result = wp.ones(3, dtype=float, device=device)
+    wp.launch(_reduce_truncations, dim=values.size, inputs=[values], outputs=[result], device=device)
+    expected = np.array([0.0, tiny, 1.0], dtype=np.float32)
+    np.testing.assert_array_equal(result.numpy().view(np.uint32), expected.view(np.uint32))
 
 
 @wp.kernel
@@ -9122,6 +9136,99 @@ def test_soft_self_dat_truncates_complete_primitive_pairs(test, device):
             edge_edge_pair=(0, 1),
         )
         np.testing.assert_array_equal(actual, np.ones(4))
+
+
+def test_ordered_self_contact_assembly(test, device):
+    """Match scatter for resting and sliding layers regardless of candidate order."""
+    builder = newton.ModelBuilder()
+    for layer in range(2):
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.012 * layer, 0.014 * layer, 0.005 * layer),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.2 * layer, 0.0, -0.1 * layer),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.04,
+            cell_y=0.04,
+            mass=0.1,
+        )
+    builder.color()
+    model = builder.finalize(device=device)
+    model.soft_contact_kd = 10.0
+    model.soft_contact_mu = 0.4
+    solver = newton.solvers.SolverVBD(
+        model,
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.025,
+        particle_self_contact_gap=0.01,
+        particle_rest_shape_contact_exclusion_radius=0.0,
+        particle_topological_contact_filter_threshold=0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    state = model.state()
+    solver._collision_detection_penetration_free(state)
+    info = solver.trimesh_collision_info
+    args = [
+        model.tri_indices,
+        model.edge_indices,
+        info,
+        solver.particle_self_contact_margin,
+        model.soft_contact_ke,
+        model.soft_contact_kd,
+        model.soft_contact_mu,
+        solver.friction_epsilon,
+        solver._self_contact_edge_edge_parallel_epsilon,
+    ]
+    dt = 0.001
+    pos = state.particle_q
+    # The upper layer slides tangentially and closes the gap, exercising friction and damping.
+    prev = wp.array(pos.numpy() - dt * state.particle_qd.numpy(), dtype=wp.vec3, device=device)
+    outputs = [solver.particle_forces, solver.particle_hessians]
+
+    def assemble(anchor, *, gather):
+        for out in outputs:
+            out.zero_()
+        for color, group in enumerate(model.particle_color_groups):
+            if gather:
+                solver._self_contact_gather.accumulate(group, dt, anchor, pos, solver.particle_adjacency, args, outputs)
+            else:
+                wp.launch(
+                    particle_vbd_kernels.accumulate_self_contact_force_and_hessian,
+                    dim=solver.particle_self_contact_evaluation_kernel_launch_size,
+                    inputs=[dt, color, anchor, pos, model.particle_colors, *args],
+                    outputs=outputs,
+                    device=device,
+                )
+        return [out.numpy().copy() for out in outputs]
+
+    def check_assembly(anchor):
+        reference = assemble(anchor, gather=False)
+        result = assemble(anchor, gather=True)
+        for actual, expected in zip(result, reference, strict=True):
+            scale = np.max(np.abs(expected))
+            test.assertGreater(scale, 0.0)
+            np.testing.assert_allclose(actual, expected, atol=2.0e-6 * scale, rtol=0.0)
+        return result
+
+    resting = check_assembly(pos)
+    sliding = check_assembly(prev)
+    test.assertFalse(np.array_equal(resting[0], sliding[0]))
+
+    # Reverse each detector row in place without changing the contact set.
+    for name in ("vertex_colliding_triangles", "edge_colliding_edges"):
+        pairs = getattr(info, name)
+        rows = pairs.numpy().reshape(-1, 2)
+        offsets = getattr(info, name + "_offsets").numpy()
+        counts = getattr(info, name + "_count").numpy()
+        sizes = getattr(info, name + "_buffer_sizes").numpy()
+        test.assertGreater(counts.max(), 1)
+        for base, count in zip(offsets[: len(counts)], np.minimum(counts, sizes), strict=True):
+            rows[base : base + count] = rows[base : base + count][::-1]
+        pairs.assign(rows.reshape(-1))
+    solver._self_contact_gather.refresh()
+    for anchor, baseline in ((pos, resting), (prev, sliding)):
+        for actual, expected in zip(assemble(anchor, gather=True), baseline, strict=True):
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
 def test_soft_self_dat_touching_pair_separates(test, device):
@@ -10285,6 +10392,12 @@ add_function_test(
     TestVBDRigidDAT,
     "test_soft_self_dat_truncates_complete_primitive_pairs",
     test_soft_self_dat_truncates_complete_primitive_pairs,
+    devices=devices,
+)
+add_function_test(
+    TestVBDRigidDAT,
+    "test_ordered_self_contact_assembly",
+    test_ordered_self_contact_assembly,
     devices=devices,
 )
 add_function_test(
