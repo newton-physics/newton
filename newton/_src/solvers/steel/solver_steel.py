@@ -1530,15 +1530,22 @@ def _estimate_cholesky_shared_memory(n_dofs: int) -> int:
     return 3 * matrix_bytes + vector_bytes
 
 
-def _estimate_hinv_jt_shared_memory(n_dofs: int, constraint_count: int, *, tile_threads: int) -> int:
+def _estimate_hinv_jt_shared_memory(
+    n_dofs: int, constraint_count: int, *, tile_threads: int, compute_diag: bool
+) -> int:
     """Estimate the complete tiled H-inverse shared-memory footprint [B]."""
     footprint = _align_shared_memory(4 * n_dofs * n_dofs)
-    footprint += 3 * _align_shared_memory(4 * n_dofs * constraint_count)
-    return footprint + 4 * tile_threads
+    row_tile = _align_shared_memory(4 * n_dofs * constraint_count)
+    footprint += 3 * row_tile + 4 * tile_threads
+    if compute_diag:
+        # tile_map materializes J * Y. The row reduction also stages its output and warp partials.
+        footprint += row_tile + _align_shared_memory(4 * constraint_count)
+        footprint += _align_shared_memory(4 * (tile_threads // 32 + 1))
+    return footprint
 
 
 def _select_hinv_jt_chunk_size(
-    n_dofs: int, max_constraints: int, max_shared_memory: int, tile_threads: int
+    n_dofs: int, max_constraints: int, max_shared_memory: int, tile_threads: int, *, compute_diag: bool = False
 ) -> int | None:
     """Select a validated H-inverse chunk from articulation and device resources.
 
@@ -1555,7 +1562,10 @@ def _select_hinv_jt_chunk_size(
         if chunk_size in tried:
             continue
         tried.add(chunk_size)
-        if _estimate_hinv_jt_shared_memory(n_dofs, chunk_size, tile_threads=tile_threads) <= max_shared_memory:
+        if (
+            _estimate_hinv_jt_shared_memory(n_dofs, chunk_size, tile_threads=tile_threads, compute_diag=compute_diag)
+            <= max_shared_memory
+        ):
             return chunk_size
     return None
 
@@ -1581,6 +1591,7 @@ class _SteelExecutionPlan:
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
+        compute_diag: bool = False,
     ) -> "_SteelExecutionPlan":
         """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
 
@@ -1612,10 +1623,14 @@ class _SteelExecutionPlan:
             requested = hinv_jt_kernel == "tiled" or (hinv_jt_kernel == "auto" and size > small_dof_threshold)
             if not requested:
                 continue
-            chunk_size = _select_hinv_jt_chunk_size(size, max_constraints, max_shared_memory, tile_threads)
+            chunk_size = _select_hinv_jt_chunk_size(
+                size, max_constraints, max_shared_memory, tile_threads, compute_diag=compute_diag
+            )
             if chunk_size is None:
                 if hinv_jt_kernel == "tiled":
-                    required = _estimate_hinv_jt_shared_memory(size, 1, tile_threads=tile_threads)
+                    required = _estimate_hinv_jt_shared_memory(
+                        size, 1, tile_threads=tile_threads, compute_diag=compute_diag
+                    )
                     raise ValueError(
                         f"hinv_jt_kernel='tiled' requires at least {required} "
                         f"bytes of shared memory for DOF size {size}, but the device exposes "
@@ -3451,16 +3466,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
         self._setup_crba_topology_schedules(model)
-        self._execution_plan = _SteelExecutionPlan.build(
-            self._size_groups,
-            max_constraints=self._articulation_constraint_max,
-            max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
-            cholesky_kernel=self._cholesky_kernel,
-            hinv_jt_kernel=self._hinv_jt_kernel,
-            small_dof_threshold=self._small_dof_threshold,
-            tile_threads=self._tile_threads,
-            diagonal_mass_sizes=self._diagonal_mass_sizes,
-        )
         # Sparse rows store factor-coordinate responses and never read world-gathered J/Y.
         self._jy_world_aliased = self._sparse_mass_matrix_size is None and self._detect_jy_world_identity()
         # Matrix-free tiled H^-1 J^T writes the world-gathered response directly unless the
@@ -3472,11 +3477,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             not self._jy_world_aliased and not self._preelim_active and not self._sparse_diagonal_contact_solve
         )
         self._hinv_jt_tiled_writes_group = not self._hinv_jt_writes_world
-        self._hinv_jt_diag_sizes = frozenset(
-            size for size in self._size_groups if self._execution_plan.use_tiled_hinv_jt(size)
+        compute_diag = self._hinv_jt_writes_world and self._sparse_mass_matrix_size is None
+        self._execution_plan = _SteelExecutionPlan.build(
+            self._size_groups,
+            max_constraints=self._articulation_constraint_max,
+            max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
+            cholesky_kernel=self._cholesky_kernel,
+            hinv_jt_kernel=self._hinv_jt_kernel,
+            small_dof_threshold=self._small_dof_threshold,
+            tile_threads=self._tile_threads,
+            diagonal_mass_sizes=self._diagonal_mass_sizes,
+            compute_diag=compute_diag,
         )
-        if not self._hinv_jt_writes_world or self._preelim_active or self._sparse_mass_matrix_size is not None:
-            self._hinv_jt_diag_sizes = frozenset()
+        self._hinv_jt_diag_sizes = self._execution_plan.hinv_jt_tiled_sizes if compute_diag else frozenset()
         self._setup_local_solves(model)
         self._setup_paired_response(model)
 
@@ -8400,17 +8413,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     freeze_drive_rows=freeze_drive_rows,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
+            # Integration can overwrite the input velocity. Reuse the consumed position-solve
+            # snapshot for the final acceleration and free-root transport on in-place steps.
+            start_qd = state_in.joint_qd
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._v_out_snap, start_qd)
+                start_qd = self._v_out_snap
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
-                inputs=[state_in.joint_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
+                inputs=[start_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
                 outputs=[self._v_out, state_aug._joint_qdd],
                 device=model.device,
             )
             if computed_parent_f is not None:
                 # Measure the wrench from the final velocity, transport-corrected as _integrate does.
-                self._remove_free_root_transport(state_in, state_aug)
+                self._remove_free_root_transport(start_qd, state_aug)
             if self._free_root_joint_count:
                 # The integrator damped the position-solve velocity; damp the published one alike.
                 wp.launch(
@@ -8640,7 +8659,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
-        self._remove_free_root_transport(state_in, state_aug)
+        self._remove_free_root_transport(state_in.joint_qd, state_aug)
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -8666,7 +8685,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-    def _remove_free_root_transport(self, state_in: State, state_aug: State) -> None:
+    def _remove_free_root_transport(self, start_qd: wp.array[float], state_aug: State) -> None:
         """Remove the integrator's free-root transport term from ``joint_qdd``."""
         if not self._free_root_joint_count:
             return
@@ -8678,7 +8697,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._free_root_joint_indices,
                 model.joint_qd_start,
                 self._kinematic_joint_mask,
-                state_in.joint_qd,
+                start_qd,
                 self._dynamics_joint_active,
             ],
             outputs=[state_aug._joint_qdd],
@@ -16598,6 +16617,15 @@ def _get_pgs_solve_local_owned_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(template)
 
 
+# Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
+# rounding floor.
+_MOMENTUM_FLOOR_EPSILONS = 1
+# Keep the exact eager update when a warp can cover the rows or every row's response.
+_MOMENTUM_WARP_WIDTH = 32
+# Bound the number of sweeps for which the extrapolated velocity can drift from the stored impulses.
+_MOMENTUM_REBUILD_INTERVAL = 32
+
+
 @cache
 @cache
 def _get_pgs_solve_mf_gs_kernel(
@@ -17178,13 +17206,16 @@ def _get_pgs_solve_mf_gs_kernel(
         if skip_local_internal_worlds
         else ""
     )
-    momentum_init = momentum_sweep = ""
+    momentum_init = momentum_sweep = momentum_exit = ""
     if nesterov_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their impulse histories in per-world scratch; velocity history is per lane.
         momentum_init = f"""
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
+    bool affine_pending = false;
+    bool rebuild_each_sweep = false;
+    bool eager_rebuild = true;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", 2 * (M_D + M_MF))}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -17228,62 +17259,126 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
+        # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
+        # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
+        # Only the rows the rebuild sums count, so stateless velocity-limit rows are left out.
+        summed_row = f"(s_meta_dense[i] & {type_mask}) != {vlim_type}" if stateless_velocity_limits else "true"
+        if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            momentum_init += f"""
+    int affine_rows = 0;
+    for (int i = lane; i < m_dense; i += 32) affine_rows += {summed_row};
+    for (int o = 16; o; o >>= 1) affine_rows += __shfl_xor_sync(MASK, affine_rows, o);"""
+            count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
+            dense_consume += f"""
+                if (iter == 0 && affine_rows > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild
+                    && {summed_row}) {{
+                    int support = 0;
+{count_response}
+                    for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
+                    eager_rebuild = support <= {_MOMENTUM_WARP_WIDTH};
+                }}"""
         # Stateless velocity-limit rows store only their last correction; the rebuild skips them.
         rebuild_skip = (
-            f"\n                    if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;"
+            f"\n                        if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;"
             if stateless_velocity_limits
             else ""
         )
+        # The retained dense matrix and entry impulses determine the whole velocity
+        # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
+        dense_rebuild = f"""
+                for (int d = lane; d < {D}; d += 32) {{
+                    const int dof = world_dof_indices.data[dof_map_base + d];
+                    if (dof < 0) continue;
+                    double v = v_out.data[dof];
+                    for (int i = 0; i < m_dense; ++i) {{{rebuild_skip}
+                        const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
+                        v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                    }}
+                    const float rebuilt = (float)v;
+                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    s_v[d] = rebuilt;
+                }}
+                __syncwarp();
+                affine_pending = false;"""
+        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != rebuilt;\n                    ")
+        dense_rebuild = dense_rebuild.replace("{track}", "")
+        # A stationary sweep ends the solve only if its velocity is also the rebuilt one. If the rebuild moved it,
+        # the sweep stalled on its own rounding, so every remaining sweep starts from a rebuilt velocity.
+        momentum_exit = f"""
+            bool rebuild_moved = false;
+            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
+            }}
+            if (__any_sync(MASK, rebuild_moved)) {{
+                rebuild_each_sweep = true;
+                continue;
+            }}"""
         # Releasable free-body velocity-limit rows, after the contact rows, are extrapolated too.
         mf_moved_end = "mf_contact_end" if stateless_velocity_limits else "m_mf"
         momentum_sweep = f"""
-        {update}
-        // The retained dense matrix and entry impulses determine the whole velocity
-        // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-        const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-        if (beta != 0.0f && dense_affine) {{
-            for (int d = lane; d < {D}; d += 32) {{
-                const int dof = world_dof_indices.data[dof_map_base + d];
-                if (dof < 0) continue;
-                double v = v_out.data[dof];
-                for (int i = 0; i < m_dense; ++i) {{{rebuild_skip}
-                    const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
-                    v += Y_world.data[jy_world_base + i * {D} + d] * e;
+        {{
+            // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
+            // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
+            // most one sweep's rounding away from the impulses.
+            if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
+                float scale = 0.0f, change = 0.0f;
+                for (int d = lane; d < {D}; d += 32) {{
+                    scale = fmaxf(scale, fabsf(s_v[d]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
                 }}
-                s_v[d] = (float)v;
-            }}
-            __syncwarp();
-        }} else if (beta != 0.0f && __any_sync(MASK, reapply_impulses)) {{
-            // Advance the mixed velocity from its stored row increments when rounding
-            // erased an increment or exceeded the last projected correction.
-            for (int d = lane; d < {D}; d += 32) {{
-                float v = previous_velocity[d / 32];
-                for (int i = 0; i < m_dense; ++i) {{
-                    const float e = mom_e_d[i];
-                    if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                for (int o = 16; o; o >>= 1) {{
+                    scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
+                    change = fmaxf(change, __shfl_xor_sync(MASK, change, o));
                 }}
-                s_v[d] = v;
+                rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
             }}
-            __syncwarp();
-            // Load a warp of free rows and visit its nonzero increments in row order.
-            // The same lane writes each twist component, including on coincident endpoints.
-            for (int base = 0; base < {mf_moved_end}; base += 32) {{
-                const int i = base + lane;
-                const float e = i < {mf_moved_end} ? mom_e_m[i] : 0.0f;
-                const int pair = i < {mf_moved_end} ? mf_meta.data[off_meta + 4 * i] : -1;
-                unsigned active = __ballot_sync(MASK, e != 0.0f);
-                while (active) {{
-                    const int source = __ffs(active) - 1;
-                    const float change = __shfl_sync(MASK, e, source);
-                    const int endpoints = __shfl_sync(MASK, pair, source);
-                    const int a = endpoints >> 16, b = static_cast<short>(endpoints);
-                    const int k = mf6_base + 6 * (base + source) + lane;
-                    if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
-                    if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
-                    active &= active - 1;
+            {update}
+            // Short and sparse systems keep the eager cadence. For wide responses, periodic residual replacement
+            // bounds drift even when no single projected increment triggers the roundoff check.
+            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+            bool rebuild, reapply;
+            if (eager_rebuild) {{
+                rebuild = beta != 0.0f && dense_affine;
+                reapply = !rebuild && beta != 0.0f && __any_sync(MASK, reapply_impulses);
+            }} else {{
+                reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+                const bool refresh = reapply || iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
+            }}
+            if (rebuild) {{{dense_rebuild}
+            }} else if (reapply) {{
+                // Advance the mixed velocity from its stored row increments when rounding
+                // erased an increment or exceeded the last projected correction.
+                for (int d = lane; d < {D}; d += 32) {{
+                    float v = previous_velocity[d / 32];
+                    for (int i = 0; i < m_dense; ++i) {{
+                        const float e = mom_e_d[i];
+                        if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                    }}
+                    s_v[d] = v;
                 }}
+                __syncwarp();
+                // Load a warp of free rows and visit its nonzero increments in row order.
+                // The same lane writes each twist component, including on coincident endpoints.
+                for (int base = 0; base < {mf_moved_end}; base += 32) {{
+                    const int i = base + lane;
+                    const float e = i < {mf_moved_end} ? mom_e_m[i] : 0.0f;
+                    const int pair = i < {mf_moved_end} ? mf_meta.data[off_meta + 4 * i] : -1;
+                    unsigned active = __ballot_sync(MASK, e != 0.0f);
+                    while (active) {{
+                        const int source = __ffs(active) - 1;
+                        const float change = __shfl_sync(MASK, e, source);
+                        const int endpoints = __shfl_sync(MASK, pair, source);
+                        const int a = endpoints >> 16, b = static_cast<short>(endpoints);
+                        const int k = mf6_base + 6 * (base + source) + lane;
+                        if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
+                        if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
+                        active &= active - 1;
+                    }}
+                }}
+                __syncwarp();
             }}
-            __syncwarp();
         }}"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -17519,7 +17614,9 @@ def _get_pgs_solve_mf_gs_kernel(
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
+            break;
+        }}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{
