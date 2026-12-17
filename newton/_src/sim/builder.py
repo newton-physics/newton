@@ -118,11 +118,7 @@ from .graph_coloring import (
 )
 from .joint_mimic import _SUPPORTED_JOINT_TYPES
 from .model import Model, _pack_shape_pair_codes
-from .rod import (
-    ROD_MATERIAL_ATTRIBUTES,
-    Rod,
-    _normalize_rod_material,
-)
+from .rod import Rod
 from .shape_contact_pairs import _ShapeContactPairs
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 
@@ -2498,14 +2494,8 @@ class ModelBuilder:
         """Per-world joint-constraint starts accumulated for :attr:`Model.joint_constraint_world_start`."""
 
         # rod materials (experimental)
-        self.rod_material_relaxation_time: list[wp.vec4] = []
-        """Relaxation times [s] accumulated for :attr:`Model.rod_material_relaxation_time`."""
-        self.rod_material_bend_relaxation_ratio: list[wp.vec4] = []
-        """Bend stiffness ratios accumulated for :attr:`Model.rod_material_bend_relaxation_ratio`."""
-        self.rod_material_twist_relaxation_ratio: list[wp.vec4] = []
-        """Twist stiffness ratios accumulated for :attr:`Model.rod_material_twist_relaxation_ratio`."""
-        self.rod_material_stretch_relaxation_ratio: list[wp.vec4] = []
-        """Axial stiffness ratios accumulated for :attr:`Model.rod_material_stretch_relaxation_ratio`."""
+        self.rod_material_label: list[str] = []
+        """Experimental labels accumulated for :attr:`Model.rod_material_label`."""
         self._joint_rod_bindings: dict[int, int] = {}
         """Rod material index of each bound joint, kept sparse until :meth:`finalize`."""
 
@@ -2604,7 +2594,7 @@ class ModelBuilder:
     @property
     def rod_material_count(self) -> int:
         """Number of experimental rod material rows in the builder."""
-        return len(self.rod_material_relaxation_time)
+        return len(self.rod_material_label)
 
     @property
     def tendon_count(self) -> int:
@@ -5705,7 +5695,7 @@ class ModelBuilder:
                 * - ``"path_deformable_visual_map"``
                   - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
                 * - ``"path_cable_attrs"``
-                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. It also holds authored rod relaxation coefficients as four-float tuples keyed by USD property name without the namespace. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. It also holds registered rod material properties keyed by USD property name without the ``newton:`` prefix. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
                 * - ``"path_cloth_attrs"``
                   - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
                 * - ``"path_soft_attrs"``
@@ -8264,52 +8254,45 @@ class ModelBuilder:
     def add_rod_material(
         self,
         *,
-        relaxation_time: Vec4 | None = None,
-        bend_relaxation_ratio: Vec4 | None = None,
-        twist_relaxation_ratio: Vec4 | None = None,
-        stretch_relaxation_ratio: Vec4 | None = None,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
-        """Add a shared rod material for stress relaxation and return its index.
+        """Add a shared rod material and return its index.
 
-        Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`. Coefficients
-        reside in the model's ``rod_material_*`` arrays. Each joint stores its index in
-        :attr:`Model.joint_rod_material_id` (-1 for unassigned joints). Each relaxation ratio
-        scales the equilibrium stiffness of its mode. Omitted coefficients default to zero.
-        Call :meth:`SolverVBD.register_custom_attributes() <newton.solvers.SolverVBD.register_custom_attributes>`
-        before finalizing a model with active relaxation.
+        Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`.
+        Each bound joint stores the index in :attr:`Model.joint_rod_material`.
+        Register solver-specific material attributes before adding the material.
 
         .. experimental::
 
-            This method, the ``rod_material_*`` arrays, and :attr:`Model.joint_rod_material_id`
-            may change without prior notice.
+            Rod materials and their joint bindings may change without prior notice.
 
         Args:
-            relaxation_time: Relaxation time [s] per branch. Zero disables that branch.
-            bend_relaxation_ratio: Branch stiffness divided by the joint equilibrium bending stiffness.
-            twist_relaxation_ratio: Branch stiffness divided by the joint equilibrium torsional stiffness.
-            stretch_relaxation_ratio: Branch stiffness divided by the joint equilibrium axial stiffness.
+            label: Optional material label. Defaults to ``rod_material_<index>``.
+            custom_attributes: Values for registered :attr:`Model.AttributeFrequency.ROD_MATERIAL`
+                attributes. See :ref:`custom_attributes`.
 
         Returns:
-            Index of this material in the builder.
+            Index of the material in the builder.
 
         Raises:
-            ValueError: If an input does not contain exactly four finite, nonnegative values
-                in the float32 range, or a positive value rounds to zero in float32.
+            AttributeError: If a custom attribute has not been registered.
+            ValueError: If a custom attribute has the wrong frequency.
         """
-        coefficients = _normalize_rod_material(
-            {
-                "relaxation_time": relaxation_time,
-                "bend_relaxation_ratio": bend_relaxation_ratio,
-                "twist_relaxation_ratio": twist_relaxation_ratio,
-                "stretch_relaxation_ratio": stretch_relaxation_ratio,
-            }
-        )
         material = self.rod_material_count
-        for name in ROD_MATERIAL_ATTRIBUTES:
-            value = coefficients.get(name)
-            if value is None:
-                value = wp.vec4()
-            getattr(self, f"rod_material_{name}").append(value)
+        if custom_attributes:
+            frequency = Model.AttributeFrequency.ROD_MATERIAL
+            # Check the whole row before writing any overrides at the new index.
+            for key in custom_attributes:
+                spec = self.custom_attributes.get(key)
+                if spec is None:
+                    raise AttributeError(
+                        f"Custom attribute '{key}' is not defined. Register it before adding a material."
+                    )
+                if spec.frequency != frequency:
+                    raise ValueError(f"Custom attribute '{key}' must have ROD_MATERIAL frequency.")
+            self._process_custom_attributes(material, custom_attributes, frequency)
+        self.rod_material_label.append(label or f"rod_material_{material}")
         return material
 
     def add_joint_rod(
@@ -17663,14 +17646,16 @@ class ModelBuilder:
                 m.body_colors = wp.array(body_colors, dtype=int)
                 m.body_color_groups = [wp.array(group, dtype=int) for group in self.body_color_groups]
 
-            # joints
+            # rod materials
+            m.rod_material_label = list(self.rod_material_label)
             m.rod_material_count = self.rod_material_count
             if m.rod_material_count:
-                _set_arrays(Model.AttributeFrequency.ROD_MATERIAL)
                 material_ids = np.full(self.joint_count, -1, dtype=np.int32)
                 for joint, material in self._joint_rod_bindings.items():
                     material_ids[joint] = material
-                m.joint_rod_material_id = wp.array(material_ids, dtype=wp.int32)
+                m.joint_rod_material = wp.array(material_ids, dtype=wp.int32)
+
+            # joints
             m._has_rod_joints = JointType.ROD in self.joint_type  # pyright: ignore[reportPrivateUsage]
             joint_parent_np = np.asarray(self.joint_parent, dtype=np.int32)
             joint_child_np = np.asarray(self.joint_child, dtype=np.int32)
@@ -18414,10 +18399,6 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_limit_ke": wp.float32,
     "joint_limit_kd": wp.float32,
     "joint_world": wp.int32,
-    "rod_material_relaxation_time": wp.vec4,
-    "rod_material_bend_relaxation_ratio": wp.vec4,
-    "rod_material_twist_relaxation_ratio": wp.vec4,
-    "rod_material_stretch_relaxation_ratio": wp.vec4,
     "articulation_world": wp.int32,
 }
 """Builder attributes retained as NumPy arrays between replication and finalization, and the Warp dtypes

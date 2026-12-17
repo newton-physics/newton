@@ -37,7 +37,7 @@ from ...sim import (
 )
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
 from ...sim.joint_mimic import has_supported_joint_mimics
-from ...sim.rod import _rod_material_response_active
+from ...usd.utils import get_applied_api_schemas
 from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
@@ -150,12 +150,12 @@ _DEPRECATED_RIGID_COMPLIANT_ALM_UNSET: Any = _RigidCompliantAlmUnset()
 _PARTICLE_CONTACT_GATHER_BLOCK_DIM = 128
 
 # One component per branch, in the order used to pack the solver's material rows.
-_ROD_MATERIAL_RELAXATION_FIELDS = (
-    "relaxation_time",
-    "bend_relaxation_ratio",
-    "twist_relaxation_ratio",
-    "stretch_relaxation_ratio",
-)
+_ROD_MATERIAL_RELAXATION_FIELDS = {
+    "rod_material_relaxation_time": "newton:vbd:rod:relaxationTime",
+    "rod_material_bend_relaxation_ratio": "newton:vbd:rod:bendRelaxationRatio",
+    "rod_material_twist_relaxation_ratio": "newton:vbd:rod:twistRelaxationRatio",
+    "rod_material_stretch_relaxation_ratio": "newton:vbd:rod:stretchRelaxationRatio",
+}
 
 
 _ROD_HISTORY_NOT_RESERVED = (
@@ -169,31 +169,108 @@ def _ignore_imported_rod_history(_value, _context) -> None:
     return None
 
 
-class _RodHistoryAttribute(ModelBuilder.CustomAttribute):
-    """VBD's own declaration of rod State history; it keeps imported values out."""
+class _RodRelaxationAttribute(ModelBuilder.CustomAttribute):
+    """Marks the material and history attributes reserved for VBD rod relaxation."""
 
 
 class _RodHistorySpec(Model.AttributeSpec):
     """Joint history allocated by VBD for an active material."""
 
 
+def _rod_material_response_active(
+    stiffness: np.ndarray,
+    dofs: np.ndarray,
+    mode: str,
+    enabled: np.ndarray,
+) -> bool:
+    """Only zero stiffness disables an enabled axis. External integrators may distinguish bend X and Y."""
+    selected = dofs[enabled]
+    axes = {"stretch": (2,), "bend": (3, 4), "twist": (5,)}[mode]
+    return any(np.any(stiffness[selected + axis] != 0.0) for axis in axes)
+
+
+def _rod_relaxation_column(builder: ModelBuilder, name: str) -> np.ndarray:
+    """Validate authored rows before narrowing them to float32."""
+    attribute = builder.custom_attributes[f"vbd:{name}"]
+    if not isinstance(attribute, _RodRelaxationAttribute):
+        raise ValueError(f"Custom attribute '{attribute.key}' is reserved for VBD rod relaxation.")
+
+    def checked(values):
+        array = np.asarray(values)
+        if array.shape != (len(values), 4):
+            raise ValueError(f"{name} must contain four branch values per material.")
+        if array.dtype.kind not in "iuf" or not np.all(
+            np.isfinite(array) & (array >= 0.0) & (array <= np.finfo(np.float32).max)
+        ):
+            raise ValueError(f"{name} must contain finite, nonnegative float32 values.")
+        packed = array.astype(np.float32, copy=False)
+        if np.any((array > 0.0) & (packed == 0.0)):
+            raise ValueError(f"{name} must not round a positive branch value to zero in float32.")
+        return packed
+
+    column = np.broadcast_to(checked([attribute.default]), (builder.rod_material_count, 4)).copy()
+    rows = attribute.values
+    if rows:
+        column[list(rows)] = checked(list(rows.values()))
+    return column
+
+
 def _rod_relaxation_needs_history(builder: ModelBuilder) -> bool:
-    """Check bound branches on the CPU before allocating either State template."""
-    bindings = builder._joint_rod_bindings  # pyright: ignore[reportPrivateUsage]
-    if not bindings:
+    """Only active branches on bound rods need per-joint State storage."""
+    if not builder.rod_material_count:
         return False
-    branches = np.asarray(builder.rod_material_relaxation_time) > 0.0
-    if not np.any(branches):
+    columns = {name: _rod_relaxation_column(builder, name) for name in _ROD_MATERIAL_RELAXATION_FIELDS}
+    bindings = builder._joint_rod_bindings  # pyright: ignore[reportPrivateUsage]
+    branches = columns["rod_material_relaxation_time"] > 0.0
+    if not bindings or not np.any(branches):
         return False
     material_ids = np.fromiter(bindings.values(), dtype=np.intp, count=len(bindings))
     dofs = np.fromiter((builder.joint_qd_start[joint] for joint in bindings), dtype=np.intp, count=len(bindings))
     equilibrium = np.asarray(builder.joint_target_ke, dtype=np.float32)
     for mode in ("bend", "twist", "stretch"):
-        ratio = np.asarray(getattr(builder, f"rod_material_{mode}_relaxation_ratio"))
+        ratio = columns[f"rod_material_{mode}_relaxation_ratio"]
         enabled = np.any(branches & (ratio > 0.0), axis=1)
         if _rod_material_response_active(equilibrium, dofs, mode, enabled[material_ids]):
             return True
     return False
+
+
+def _read_rod_relaxation(value, context):
+    """Import only authored float4 defaults on VBD curve materials."""
+    from pxr import Gf, Sdf, Usd
+
+    material = context["prim"]
+    name = context["attr"].usd_attribute_name
+    prop = material.GetAttribute(name)
+    if value is None or prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() != Usd.ResolveInfoSourceDefault:
+        return None
+    apis = get_applied_api_schemas(material)
+    if "NewtonVbdCurvesMaterialAPI" not in apis:
+        return None
+    if "PhysicsCurvesDeformableMaterialAPI" not in apis:
+        logger.warning("%s: ignoring %s. Apply PhysicsCurvesDeformableMaterialAPI.", material.GetPath(), name)
+        return None
+    # GetTypeName() reports the schema type even when a weaker layer supplied a different type.
+    authored_type = next(
+        (spec.typeName for spec in prop.GetPropertyStack() if isinstance(spec.default, type(value))), None
+    )
+    if authored_type != Sdf.ValueTypeNames.Float4 or not isinstance(value, Gf.Vec4f):
+        logger.warning(
+            "%s: invalid %s (expected float4, got %s); treating it as unauthored.",
+            material.GetPath(),
+            name,
+            authored_type,
+        )
+        return None
+    if not all(0 <= x <= np.finfo(np.float32).max for x in value):
+        logger.warning(
+            "%s: invalid %s %s (expected four finite values >= 0); treating it as unauthored.",
+            material.GetPath(),
+            name,
+            value,
+        )
+        return None
+    return wp.vec4(*value)
 
 
 def _finalize_rod_history(builder: ModelBuilder, model: Model, attribute: ModelBuilder.CustomAttribute) -> None:
@@ -203,7 +280,7 @@ def _finalize_rod_history(builder: ModelBuilder, model: Model, attribute: ModelB
     fields = (attribute, builder.custom_attributes["vbd:relaxation_twist_reference"])
     for spec in fields:
         # A merged builder can carry file-authored rows from before VBD registration.
-        if any(spec._value_state()):  # pyright: ignore[reportPrivateUsage]
+        if spec.values:
             raise ValueError(
                 f"Remove per-joint builder values for '{spec.key}'. Register VBD on the importing builder before "
                 f"loading a file, or set model.vbd.{spec.name} after finalize() for an active relaxation material."
@@ -211,7 +288,7 @@ def _finalize_rod_history(builder: ModelBuilder, model: Model, attribute: ModelB
     if not _rod_relaxation_needs_history(builder):
         return
     for spec in fields:
-        if not isinstance(spec, _RodHistoryAttribute):
+        if not isinstance(spec, _RodRelaxationAttribute):
             raise ValueError(f"Custom attribute '{spec.key}' is reserved for VBD rod history.")
         array = spec.build_array(model.joint_count, model.device, model.requires_grad)
         model.add_attribute(spec.name, array, spec.frequency, spec.assignment, spec.namespace)
@@ -841,8 +918,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
               ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau``. Register them with
               ``SolverVBD.register_custom_attributes`` before building the model. Dahl friction is
               enabled only when positive Dahl parameters are authored.
-            - The experimental :meth:`~newton.ModelBuilder.add_rod_material` accepts up to four Maxwell
-              branches for bend, twist and stretch relaxation. Relaxation requires VBD to integrate
+            - Experimental stress relaxation uses VBD custom attributes on shared rod materials.
+              Register them before adding materials. Relaxation requires VBD to integrate
               the rigid bodies.
 
         """
@@ -2227,9 +2304,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         model = self.model
         if not model.rod_material_count or not model.joint_count:
             return None
-        indices = self._to_numpy(model.joint_rod_material_id)
+        indices = self._to_numpy(model.joint_rod_material)
         if np.any(indices < -1) or np.any(indices >= model.rod_material_count):
-            raise ValueError("joint_rod_material_id must be -1 or refer to an existing rod material.")
+            raise ValueError("joint_rod_material must be -1 or refer to an existing rod material.")
         joints = np.flatnonzero(indices >= 0)
         if not joints.size:
             return None
@@ -2245,15 +2322,25 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         An active branch is an error when an external solver integrates the rigid bodies.
         """
         model = self.model
+        if not model.rod_material_count:
+            return None
+        attributes = getattr(model, "vbd", None)
+        registered = [hasattr(attributes, name) for name in _ROD_MATERIAL_RELAXATION_FIELDS]
+        if not any(registered):
+            return None
+        if not all(registered):
+            raise ValueError(
+                "Call SolverVBD.register_custom_attributes(builder) before adding rod relaxation materials."
+            )
         bindings = self._rod_material_bindings()
         if bindings is None:
             return None
         bound, indices = bindings
         fields = _ROD_MATERIAL_RELAXATION_FIELDS
-        table = np.stack([self._to_numpy(getattr(model, f"rod_material_{name}")) for name in fields], axis=1)
+        table = np.stack([self._to_numpy(getattr(attributes, name)) for name in fields], axis=1)
         for column, name in enumerate(fields):
             if not np.all(np.isfinite(table[:, column])) or np.any(table[:, column] < 0.0):
-                raise ValueError(f"model.rod_material_{name} values must be finite and >= 0.")
+                raise ValueError(f"model.vbd.{name} values must be finite and >= 0.")
         active = (table[:, :1] > 0.0) & (table[:, 1:] > 0.0)
         if not active.any(axis=(1, 2))[indices].any():
             return None
@@ -2649,23 +2736,27 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         entirely when no joint enables it at construction, so reconstruct the
         solver after making them positive.
 
-        Experimental rod material coefficients are authored with
-        :meth:`~newton.ModelBuilder.add_rod_material` or on a cable's bound USD material and need
-        no registration here. Call this method before finalizing a model that will use VBD
-        stress relaxation. Apply later edits of material coefficients and joint bindings with
+        Register before calling :meth:`~newton.ModelBuilder.add_rod_material` or importing USD
+        to use experimental rod relaxation. On each material, ``vbd:rod_material_relaxation_time``
+        gives four branch times in seconds. ``vbd:rod_material_bend_relaxation_ratio``,
+        ``vbd:rod_material_twist_relaxation_ratio`` and ``vbd:rod_material_stretch_relaxation_ratio``
+        give each branch's added stiffness relative to that mode's equilibrium stiffness.
+        Each input takes four finite, nonnegative float32 values. Positive values must not
+        round to zero. A zero time disables a branch. A zero ratio disables it for that mode.
+        Apply material and binding edits with
         ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
         See :ref:`vbd-cable-relaxation` for the history layout, initialization and twist limits.
 
         Args:
             builder: Model builder to register attributes on.
         """
-        history_fields = (("relaxation_history", wp.mat44d), ("relaxation_twist_reference", wp.float32))
-        for name, _ in history_fields:
+        history_fields = {"relaxation_history": wp.mat44d, "relaxation_twist_reference": wp.float32}
+        for name in (*history_fields, *_ROD_MATERIAL_RELAXATION_FIELDS):
             existing = builder.custom_attributes.get(f"vbd:{name}")
-            if existing is not None and not isinstance(existing, _RodHistoryAttribute):
-                raise ValueError(f"Custom attribute '{existing.key}' is reserved for VBD rod history.")
-        for name, dtype in history_fields:
-            attribute = _RodHistoryAttribute(
+            if existing is not None and not isinstance(existing, _RodRelaxationAttribute):
+                raise ValueError(f"Custom attribute '{existing.key}' is reserved for VBD rod relaxation.")
+        for name, dtype in history_fields.items():
+            attribute = _RodRelaxationAttribute(
                 name=name,
                 namespace="vbd",
                 dtype=dtype,
@@ -2677,6 +2768,21 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
             builder.add_custom_attribute(attribute)
             builder._add_custom_attribute_model_finalizer(attribute.key, _finalize_rod_history)
+
+        for name, usd_name in _ROD_MATERIAL_RELAXATION_FIELDS.items():
+            builder.add_custom_attribute(
+                _RodRelaxationAttribute(
+                    name=name,
+                    namespace="vbd",
+                    dtype=wp.vec4,
+                    frequency=Model.AttributeFrequency.ROD_MATERIAL,
+                    assignment=Model.AttributeAssignment.MODEL,
+                    default=wp.vec4(0.0),
+                    notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                    usd_attribute_name=usd_name,
+                    usd_value_transformer=_read_rod_relaxation,
+                )
+            )
 
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(

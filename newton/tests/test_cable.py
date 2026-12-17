@@ -6008,7 +6008,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     bodies, joints = builder.add_rod(
         rod=graph,
-        rod_material_id=builder.add_rod_material(bend_relaxation_ratio=(1.0, 0.0, 0.0, 0.0)),
+        rod_material_id=builder.add_rod_material(),
         stretch_stiffness=11.0,
         shear_stiffness=12.0,
         bend_stiffness=22.0,
@@ -6017,7 +6017,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     test.assertEqual(len(bodies), 3)
     test.assertEqual(len(joints), 2)
     model = builder.finalize(device="cpu")
-    np.testing.assert_array_equal(model.joint_rod_material_id.numpy()[joints], 0)
+    np.testing.assert_array_equal(model.joint_rod_material.numpy()[joints], 0)
     for joint in joints:
         dof_start = builder.joint_qd_start[joint]
         np.testing.assert_allclose(
@@ -7054,18 +7054,14 @@ class TestCable(unittest.TestCase):
     def test_rod_material_sharing(self):
         """Share a material across rod joints, remap replica indices, and preserve unassigned roots."""
         builder = newton.ModelBuilder()
-        tau = (0.5, 0.0, 0.0, 0.0)
-        with self.assertRaisesRegex(ValueError, "bend_relaxation_ratio must contain four branch values"):
-            builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(1.0,))
-        with self.assertRaisesRegex(ValueError, "relaxation_time"):
-            builder.add_rod_material(relaxation_time=np.array([0.5 + 1j, 0.0, 0.0, 0.0]))
-        # On platforms with extended precision, even conversion to float64 can erase these values.
-        tiny = np.finfo(np.longdouble).tiny
-        with self.assertRaisesRegex(ValueError, "relaxation_time.*nonnegative"):
-            builder.add_rod_material(relaxation_time=(-tiny, 0.0, 0.0, 0.0))
-        with self.assertRaisesRegex(ValueError, "relaxation_time.*round.*zero"):
-            builder.add_rod_material(relaxation_time=(tiny, 0.0, 0.0, 0.0))
-        material = builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0))
+        builder.add_custom_attribute(
+            builder.CustomAttribute(
+                name="grade", namespace="user", frequency=newton.Model.AttributeFrequency.ROD_MATERIAL, dtype=wp.int32
+            )
+        )
+        with self.assertRaisesRegex(AttributeError, "missing"):
+            builder.add_rod_material(custom_attributes={"user:grade": 7, "missing": 1})
+        material = builder.add_rod_material(label="braid", custom_attributes={"user:grade": 3})
         self.assertEqual(material, 0)
         rod = newton.Rod.create_straight(
             start=(0.0, 0.0, 0.0), direction=(1.0, 0.0, 0.0), length=0.5, segment_count=3, radius=0.01
@@ -7080,26 +7076,24 @@ class TestCable(unittest.TestCase):
         plain.add_articulation([plain.add_joint_rod(-1, link)])
         plain_model = plain.finalize(device="cpu")
         self.assertEqual(plain_model.rod_material_count, 0)
-        for name in ("joint_rod_material_id", "rod_material_relaxation_time"):
-            self.assertIsNone(getattr(plain_model, name))
+        self.assertIsNone(plain_model.joint_rod_material)
         _, joints = builder.add_rod(rod=rod, rod_material_id=material, bend_stiffness=1.0)
         batch = newton.ModelBuilder()
+        batch.add_rod_material()
+        batch.add_builder(builder, label_prefix="template")
         batch.replicate(builder, 2)
         batch.color()
         model = batch.finalize(device="cpu")
-        ids = model.joint_rod_material_id.numpy().reshape(2, -1)
-        np.testing.assert_array_equal(ids[:, joints], ((0, 0), (1, 1)))
-        np.testing.assert_array_equal(ids[:, 0], (-1, -1))
-        np.testing.assert_array_equal(model.rod_material_relaxation_time.numpy(), (tau, tau))
+        ids = model.joint_rod_material.numpy().reshape(3, -1)
+        np.testing.assert_array_equal(ids[:, joints], ((1, 1), (2, 2), (3, 3)))
+        np.testing.assert_array_equal(ids[:, 0], -1)
+        self.assertEqual(model.rod_material_label, ["rod_material_0", "template/braid", "braid", "braid"])
+        np.testing.assert_array_equal(model.user.grade.numpy(), [0, 3, 3, 3])
         self.assertNotIn("vbd:relaxation_history", model.attribute_specs)
-        with self.assertRaisesRegex(ValueError, "SolverVBD.register_custom_attributes"):
-            newton.solvers.SolverVBD(model)
-        newton.solvers.SolverVBD.register_custom_attributes(batch)
-        vbd_model = batch.finalize(device="cpu")
-        self.assertEqual(len(vbd_model.state().vbd.relaxation_history), vbd_model.joint_count)
+        newton.solvers.SolverVBD(model)
         # Coupling needs material projection even for an unused row.
         plain.add_rod_material()
-        for candidate in (vbd_model, plain.finalize(device="cpu")):
+        for candidate in (model, plain.finalize(device="cpu")):
             entry = newton.solvers.experimental.coupled.SolverCoupled.Entry(
                 name="rod",
                 solver=newton.solvers.SolverVBD,
@@ -7109,36 +7103,10 @@ class TestCable(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shared rod materials"):
                 newton.solvers.experimental.coupled.SolverCoupled(candidate, entries=[entry])
 
-        # This foreign default compares equal to VBD's scalar zero but builds a 2-D array.
-        builder.add_custom_attribute(
-            newton.ModelBuilder.CustomAttribute(
-                name="relaxation_twist_reference",
-                namespace="vbd",
-                dtype=wp.float32,
-                frequency=newton.Model.AttributeFrequency.JOINT,
-                assignment=newton.Model.AttributeAssignment.STATE,
-                default=np.zeros(1, dtype=np.float32),
-            )
-        )
-        builder.color()
-        with self.assertRaisesRegex(ValueError, "SolverVBD.register_custom_attributes"):
-            newton.solvers.SolverVBD(builder.finalize(device="cpu"))
-        with self.assertRaisesRegex(ValueError, "reserved for VBD rod history"):
-            newton.solvers.SolverVBD.register_custom_attributes(builder)
-        builder.add_builder(batch)
-        with self.assertRaisesRegex(ValueError, "reserved for VBD rod history"):
-            builder.finalize(device="cpu")
-
-        # A registered destination rejects history rows copied from another builder.
-        builder.custom_attributes["vbd:relaxation_twist_reference"].values[joints[0]] = 0.25
-        batch.add_builder(builder)
-        with self.assertRaisesRegex(ValueError, r"model\.vbd\.relaxation_twist_reference"):
-            batch.finalize(device="cpu")
-
     def test_rod_material_binding_after_collapse(self):
         """Remap the rod material binding when a fixed joint collapses."""
         builder = newton.ModelBuilder()
-        material = builder.add_rod_material(relaxation_time=(0.25, 0.0, 0.0, 0.0))
+        material = builder.add_rod_material()
         parent = builder.add_link()
         fixed = builder.add_joint_fixed(-1, parent)
         joint = builder.add_joint_rod(parent, builder.add_link(), rod_material_id=material)
@@ -7146,8 +7114,8 @@ class TestCable(unittest.TestCase):
         builder.collapse_fixed_joints()
         model = builder.finalize(device="cpu")
         self.assertEqual(model.joint_count, 1)
-        self.assertEqual(model.joint_rod_material_id.numpy()[0], material)
-        self.assertEqual(model.rod_material_relaxation_time.numpy()[material, 0], 0.25)
+        self.assertEqual(model.joint_rod_material.numpy()[0], material)
+        self.assertEqual(model.rod_material_label, ["rod_material_0"])
 
     def test_rod_density_mass_under_refinement(self):
         """Preserve a straight rod's aggregate mass and inertia under subdivision."""

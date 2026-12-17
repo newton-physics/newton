@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
@@ -15,83 +14,9 @@ import warp as wp
 from ..core.types import Quat, Vec3, axis_to_vec3
 from ..math import quat_between_vectors_robust
 
-if TYPE_CHECKING:
-    from .model import Model
-
 # Follow OpenUSD's solid-circular-section fallback: shear rigidity = kGA,
 # where k ~= 0.9. Newton uses k = 0.9.
 _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION = 0.9
-
-# These solver-independent coefficients are authored on a curve's bound physics material.
-ROD_MATERIAL_ATTRIBUTES = {
-    "relaxation_time": "newton:curvesRelaxationTime",
-    "bend_relaxation_ratio": "newton:curvesBendRelaxationRatio",
-    "twist_relaxation_ratio": "newton:curvesTwistRelaxationRatio",
-    "stretch_relaxation_ratio": "newton:curvesStretchRelaxationRatio",
-}
-
-
-def _rod_material_response_active(
-    stiffness: np.ndarray,
-    dofs: np.ndarray,
-    mode: str,
-    enabled: np.ndarray,
-) -> bool:
-    """Only zero stiffness disables an enabled axis. External integrators may distinguish bend X and Y."""
-    selected = dofs[enabled]
-    axes = {"stretch": (2,), "bend": (3, 4), "twist": (5,)}[mode]
-    return any(np.any(stiffness[selected + axis] != 0.0) for axis in axes)
-
-
-def _rod_material_features(model: Model, rod_joints: np.ndarray, qd_start: np.ndarray | None = None) -> list[str]:
-    """Describe the material responses an integrator would need for these rod joints."""
-    if not model.rod_material_count or not rod_joints.size:
-        return []
-    indices = model.joint_rod_material_id.numpy()[rod_joints]
-    if np.any((indices < -1) | (indices >= model.rod_material_count)):
-        return ["rod joints with an invalid material index"]
-    bound = indices >= 0
-    if not bound.any():
-        return []
-
-    indices = indices[bound]
-    branches = model.rod_material_relaxation_time.numpy() > 0.0
-    if not branches.any(axis=1)[indices].any():
-        return []
-    if qd_start is None:
-        qd_start = model.joint_qd_start.numpy()
-    dofs = qd_start[rod_joints[bound]]
-    equilibrium = model.joint_target_ke.numpy()
-    for mode in ("stretch", "bend", "twist"):
-        ratio = getattr(model, f"rod_material_{mode}_relaxation_ratio").numpy()
-        enabled = np.any(branches & (ratio > 0.0), axis=1)
-        if _rod_material_response_active(equilibrium, dofs, mode, enabled[indices]):
-            return ["rod joints with stress relaxation"]
-    return []
-
-
-def _normalize_rod_material(values: dict) -> dict:
-    """Validate a material before its table row or any rod joint is created."""
-    return {name: _normalize_rod_material_value(name, value) for name, value in values.items() if value is not None}
-
-
-def _normalize_rod_material_value(name: str, value) -> wp.vec4:
-    """Validate and convert the four branch values for one relaxation coefficient."""
-    try:
-        array = np.asarray(value)
-        if array.dtype.kind not in "iuf":
-            raise ValueError
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{name} must contain finite, nonnegative float32 values") from exc
-    if array.shape != (4,):
-        raise ValueError(f"{name} must contain four branch values")
-    if not np.all(np.isfinite(array) & (array >= 0.0) & (array <= np.finfo(np.float32).max)):
-        raise ValueError(f"{name} must contain finite, nonnegative float32 values")
-    # Zero disables a branch, so a positive input must survive conversion.
-    packed = array.astype(np.float32)
-    if np.any((array > 0.0) & (packed == 0.0)):
-        raise ValueError(f"{name} must not round a positive branch value to zero in float32")
-    return wp.vec4(*packed)
 
 
 def _validate_nonnegative_float(name: str, value: float) -> float:

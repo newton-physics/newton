@@ -8,13 +8,11 @@ from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any
 
-import numpy as np
 import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
-from ...sim import BodyFlags, Contacts, Control, JointType, Model, ModelBuilder, ModelFlags, State
-from ...sim.rod import _rod_material_features
+from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
 from . import contact as contact_kernels
 from . import kernels as style3d_kernels
@@ -483,8 +481,7 @@ class SolverStyle3D(SolverBase):
                 a configuration is combined with legacy keyword options.
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
-            ValueError: If ``dynamics`` contains unsupported flags or affine dynamics
-                advance a body on an enabled rod joint with active stress relaxation.
+            ValueError: If ``dynamics`` contains unsupported flags.
         """
 
         legacy_options = {
@@ -529,16 +526,6 @@ class SolverStyle3D(SolverBase):
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
         self._particle_count = model.particle_count if enable_deformable else 0
         self._affine_body_count = model.body_count if enable_affine_body else 0
-        self._rod_material_flags = 0
-        if self._affine_body_count and model.rod_material_count and model._has_rod_joints:  # pyright: ignore[reportPrivateUsage]
-            self._rod_material_flags = (
-                ModelFlags.JOINT_PROPERTIES
-                | ModelFlags.JOINT_DOF_PROPERTIES
-                | ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-                | ModelFlags.BODY_PROPERTIES
-                | ModelFlags.BODY_INERTIAL_PROPERTIES
-            )
-            self._validate_rod_materials()
         self._dof_block_count = self._particle_count + self._affine_body_count * 4
         # The affine contact law also applies to world-attached shapes in a body-free model.
         self._contact = Contact(model, self._particle_count) if enable_affine_body and self._dof_block_count else None
@@ -582,28 +569,6 @@ class SolverStyle3D(SolverBase):
         self._drag_pos = wp.zeros(1, dtype=wp.vec3, device=self.device)
         self._drag_index = wp.array([-1], dtype=int, device=self.device)
         self._drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
-
-    def _validate_rod_materials(self) -> None:
-        """Reject rod material responses on bodies advanced by affine dynamics."""
-        model = self.model
-        dynamic = ((model.body_flags.numpy() & BodyFlags.DYNAMIC) != 0) & (model.body_mass.numpy() > 0.0)
-        dynamic = np.append(dynamic, False)  # Joint endpoint -1 is the static world.
-        moving_endpoint = dynamic[model.joint_parent.numpy()] | dynamic[model.joint_child.numpy()]
-        rods = np.flatnonzero(
-            (model.joint_type.numpy() == JointType.ROD) & model.joint_enabled.numpy() & moving_endpoint
-        )
-        features = _rod_material_features(model, rods)
-        if features:
-            raise ValueError("SolverStyle3D affine body dynamics do not support " + ", ".join(features) + ".")
-
-    @override
-    def notify_model_changed(self, flags: ModelFlags | int) -> None:
-        if flags & self._rod_material_flags:
-            self._validate_rod_materials()
-
-    @override
-    def _non_graphable_model_flags(self) -> int:
-        return self._rod_material_flags
 
     @override
     def step(

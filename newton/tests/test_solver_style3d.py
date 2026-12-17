@@ -727,30 +727,6 @@ def test_dynamics_with_empty_ranges(test, device):
                 np.testing.assert_allclose(vz, expected_vz, atol=1e-5)
 
 
-def test_affine_rod_material_support(test, device):
-    """Reject active material on integrated rods and accept rods used as prescribed colliders."""
-    solver_type = newton.solvers.SolverStyle3D
-    builder = newton.ModelBuilder()
-    material = builder.add_rod_material(relaxation_time=(0.5, 0.0, 0.0, 0.0))
-    rod = newton.Rod.create_straight(
-        start=wp.vec3(0.0), direction=wp.vec3(1.0, 0.0, 0.0), length=0.2, segment_count=2, radius=0.01
-    )
-    builder.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=1.0e3)
-    model = builder.finalize(device=device)
-    affine = solver_type(model, dynamics=solver_type.Dynamics.AFFINE_BODY)
-    model.rod_material_stretch_relaxation_ratio.fill_(wp.vec4(2.0, 0.0, 0.0, 0.0))
-    flags = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-    with test.assertRaisesRegex(ValueError, "rod joints with stress relaxation"):
-        affine.notify_model_changed(flags)
-    with test.assertRaisesRegex(ValueError, "rod joints with stress relaxation"):
-        solver_type(model, dynamics=solver_type.Dynamics.ALL)
-
-    cloth = solver_type(model, dynamics=solver_type.Dynamics.DEFORMABLE)
-    test.assertTrue(cloth.is_notify_model_changed_graphable(flags))
-    model.body_flags.fill_(int(newton.BodyFlags.KINEMATIC))
-    affine.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
-
-
 @wp.kernel
 def _advance_affine_coordinates(x: wp.array[wp.vec3], x_inertia: wp.array[wp.vec3], v: wp.array[wp.vec3], dt: float):
     coordinate = wp.tid()
@@ -1887,13 +1863,6 @@ add_function_test(
     TestSolverStyle3D,
     "test_dynamics_with_empty_ranges",
     test_dynamics_with_empty_ranges,
-    devices=devices,
-    check_output=False,
-)
-add_function_test(
-    TestSolverStyle3D,
-    "test_affine_rod_material_support",
-    test_affine_rod_material_support,
     devices=devices,
     check_output=False,
 )

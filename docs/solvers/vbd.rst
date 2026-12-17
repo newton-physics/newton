@@ -185,12 +185,16 @@ backward Euler multiplies each branch's stress by
 with the shortest relaxation time you want to resolve. Ordinary row damping
 and Dahl hysteresis act independently.
 
-Create a shared material with :meth:`~newton.ModelBuilder.add_rod_material`.
-Matching slots in ``relaxation_time`` [s] and the bend, twist and stretch
-ratios define up to four branches. For each mode with positive equilibrium
-stiffness :math:`k`, set the ratio to :math:`k_b / k`. Ratios can exceed one.
+Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+adding materials or importing USD. The experimental
+:meth:`~newton.ModelBuilder.add_rod_material` method takes four VBD custom
+attributes. Matching slots in ``vbd:rod_material_relaxation_time`` (seconds)
+and ``vbd:rod_material_{bend,twist,stretch}_relaxation_ratio`` define up to
+four branches. For each mode with positive equilibrium stiffness :math:`k`,
+set the ratio to :math:`k_b / k`. Ratios can exceed one.
 Changing :math:`k` scales the branch stiffness with it. For Prony coefficients
-:math:`g_i` given as fractions of the instantaneous stiffness, use
+:math:`g_i` given as fractions of the instantaneous stiffness with
+:math:`\sum_j g_j < 1`, use
 :math:`g_i / (1 - \sum_j g_j)`.
 
 A mode with zero equilibrium stiffness has no relaxation. A weak equilibrium
@@ -213,8 +217,11 @@ a relaxation time of 0.5 s:
    builder = newton.ModelBuilder()
    newton.solvers.SolverVBD.register_custom_attributes(builder)
    material = builder.add_rod_material(
-       relaxation_time=(0.5, 0.0, 0.0, 0.0),
-       bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0),
+       label="cable",
+       custom_attributes={
+           "vbd:rod_material_relaxation_time": (0.5, 0.0, 0.0, 0.0),
+           "vbd:rod_material_bend_relaxation_ratio": (2.0, 0.0, 0.0, 0.0),
+       },
    )
    rod = newton.Rod.create_straight(
        start=wp.vec3(0.0, 0.0, 1.0),
@@ -230,9 +237,9 @@ a relaxation time of 0.5 s:
    state_in, state_out = model.state(), model.state()
    solver.step(state_in, state_out, None, None, 1.0 / 240.0)
 
-The flat arrays on the model store one row per material. For example,
-``model.rod_material_relaxation_time[material]`` holds its four time scales.
-``model.joint_rod_material_id`` selects a material for each joint (-1 for none).
+The VBD arrays store one row per material. For example,
+``model.vbd.rod_material_relaxation_time[material]`` holds its four time scales.
+``model.joint_rod_material`` selects a material for each joint (-1 for none).
 Joints that share a material keep independent histories.
 :meth:`~newton.ModelBuilder.add_joint_rod` also accepts ``rod_material_id``.
 
@@ -243,21 +250,21 @@ time:
 .. code-block:: usda
 
    def Material "CableMaterial" (
-       prepend apiSchemas = ["PhysicsCurvesDeformableMaterialAPI", "NewtonCurvesDeformableMaterialAPI"]
+       prepend apiSchemas = ["PhysicsCurvesDeformableMaterialAPI", "NewtonVbdCurvesMaterialAPI"]
    )
    {
-       uniform float4 newton:curvesRelaxationTime = (0.5, 0, 0, 0)
-       uniform float4 newton:curvesBendRelaxationRatio = (2, 0, 0, 0)
+       uniform float4 newton:vbd:rod:relaxationTime = (0.5, 0, 0, 0)
+       uniform float4 newton:vbd:rod:bendRelaxationRatio = (2, 0, 0, 0)
    }
 
-Apply both material APIs. Use ``newton:curvesTwistRelaxationRatio`` or
-``newton:curvesStretchRelaxationRatio`` for twist or axial stretch.
+Apply both material APIs. Use ``newton:vbd:rod:twistRelaxationRatio`` or
+``newton:vbd:rod:stretchRelaxationRatio`` for twist or axial stretch.
 With a ``newton-usd-schemas`` release that does not define these properties,
-declare the relaxation properties as ``custom float4``. If all coefficients are
-zero, the importer keeps the authored values in the cable metadata without
-creating a material row. A welded cable uses the first curve's material in
-sorted prim-path order. The importer logs a warning if relaxation coefficients
-differ across the welded curves.
+declare the relaxation properties as ``custom float4``. With the standard zero
+defaults, all-zero coefficients stay in the cable metadata without creating a
+material row. A welded cable uses the first curve's material in
+sorted prim-path order. The importer warns if registered material attributes
+differ across welded curves.
 
 **Live edits and CUDA graphs.** After editing an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
@@ -274,7 +281,7 @@ When replaying a standalone CUDA graph with an odd number
 of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
 the final substep so the next replay reads the current history.
 
-**State history and restarts.** Register VBD attributes before finalizing the builder.
+**State history and restarts.**
 A bound branch reserves the two experimental State attributes when it has a
 positive relaxation time and a positive ratio on a mode with positive equilibrium stiffness.
 ``state.vbd.relaxation_history[joint][branch, component]`` (``wp.mat44d``) stores

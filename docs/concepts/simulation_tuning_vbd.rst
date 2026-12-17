@@ -1329,8 +1329,8 @@ before the next step:
 - :attr:`ModelFlags.JOINT_DOF_PROPERTIES` for rod gains in
   ``model.joint_target_ke`` or ``model.joint_target_kd``.
 - :attr:`ModelFlags.JOINT_DOF_FORCE_PROPERTIES` for rod material coefficients in
-  ``model.rod_material_*`` or joint material indices in
-  ``model.joint_rod_material_id``.
+  ``model.vbd.rod_material_*`` or joint material indices in
+  ``model.joint_rod_material``.
 - :attr:`ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES` for rod rest
   rotations in ``model.joint_rest_q``.
 - :attr:`ModelFlags.JOINT_PROPERTIES` after toggling ``model.joint_enabled``.

@@ -123,7 +123,7 @@ rod joint properties that Kamino supports.
 
 Only :class:`~newton.solvers.SolverVBD` supports rod stress relaxation. The
 experimental :meth:`~newton.ModelBuilder.add_rod_material` method can share
-relaxation coefficients across rods. Relaxation ratios scale each joint's
+VBD custom attributes across rods. Relaxation ratios scale each joint's
 equilibrium stiffness directly. See :ref:`vbd-cable-relaxation`.
 
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial

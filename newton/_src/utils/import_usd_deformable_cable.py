@@ -20,15 +20,12 @@ from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import warp as wp
 
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
-from ..sim.rod import (
-    _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION,
-    ROD_MATERIAL_ATTRIBUTES,
-    Rod,
-    _normalize_rod_material_value,
-)
+from ..sim.model import Model
+from ..sim.rod import _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION, Rod
 from ..usd import utils as usd
 from ..usd._resolution_policy import _resolve_shape_contact, _resolve_shape_friction_mode
 from ..usd.schema_resolver import PrimType
@@ -635,89 +632,102 @@ def _apply_local_rod_material_gains(
 
 @dataclass(slots=True)
 class _CableRodMaterial:
-    coefficients: dict[str, wp.vec4]
+    label: str
+    overrides: dict[str, Any]
+    metadata: dict[str, Any]
     index: int | None = None
 
     def bind(self, builder: ModelBuilder, joints: list[int]) -> None:
-        """Create a shared material row only when at least one rod joint uses it."""
-        if not joints:
+        """Share a row across all joints using this material in one import."""
+        if not joints or not self.overrides:
             return
         if self.index is None:
-            coefficients = _nonzero_rod_coefficients(self)
-            if not coefficients:
-                return
-            self.index = builder.add_rod_material(**coefficients)
+            self.index = builder.add_rod_material(label=self.label, custom_attributes=self.overrides)
         builder._bind_rod_material(self.index, joints)
-
-
-def _nonzero_rod_coefficients(material: _CableRodMaterial | None) -> dict[str, wp.vec4]:
-    """Omitted vectors default to zero. Keep explicit zeros only in the authored metadata."""
-    if material is None:
-        return {}
-    return {key: value for key, value in material.coefficients.items() if any(value)}
 
 
 def _cable_material_metadata(
     material: dict[str, float] | None, rod_material: _CableRodMaterial | None
-) -> dict[str, float | tuple[float, ...]]:
-    """Return the curve's authored material values by USD property name, without the namespace."""
-    metadata: dict[str, float | tuple[float, ...]] = dict(material or {})
+) -> dict[str, Any]:
+    metadata = dict(material or {})
     if rod_material is not None:
-        for key, value in rod_material.coefficients.items():
-            name = ROD_MATERIAL_ATTRIBUTES[key].removeprefix("newton:")
-            metadata[name] = tuple(value)
+        for name, value in rod_material.metadata.items():
+            key = name.removeprefix("newton:")
+            # A structural property such as curvesStretchStiffness keeps its key and value.
+            metadata.setdefault(name if key in metadata or key in rod_material.metadata else key, value)
     return metadata
 
 
-def _read_rod_material(material: Usd.Prim) -> _CableRodMaterial | None:
-    """Read authored default-time coefficients once per bound material."""
-    from pxr import Sdf, Usd
-
-    apis = usd.get_applied_api_schemas(material)
-    if "NewtonCurvesDeformableMaterialAPI" not in apis:
-        return None
-    values = {}
-    for key, name in ROD_MATERIAL_ATTRIBUTES.items():
-        prop = material.GetAttribute(name)
-        # Schema fallbacks, blocked properties, and time samples alone do not select a material.
-        if not prop or prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() != Usd.ResolveInfoSourceDefault:
+def _rod_materials_match(builder: ModelBuilder, left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare welded rows at storage precision. An unbound curve reads no defaults."""
+    if not left or not right:
+        return not left and not right
+    for key in left.keys() | right.keys():
+        attr = builder.custom_attributes[key]
+        a, b = left.get(key, attr.default), right.get(key, attr.default)
+        if a is b:
             continue
-        if "PhysicsCurvesDeformableMaterialAPI" not in apis:
-            logger.warning(
-                "%s: ignoring rod material coefficients. Apply PhysicsCurvesDeformableMaterialAPI.", material.GetPath()
-            )
-            return None
-        if (value := prop.Get()) is None:
+        if attr.dtype is str or (type(a) is type(b) is attr.dtype and wp.types.type_is_composite(attr.dtype)):
+            if a != b:
+                return False
             continue
-        # GetTypeName() reports the schema type. Skip metadata and animation blocks to find the resolved default's type.
-        authored_type = next(
-            (spec.typeName for spec in prop.GetPropertyStack() if isinstance(spec.default, type(value))), None
-        )
-        # As for the stiffness and damping of the same material, an invalid value counts as unauthored.
-        if authored_type != Sdf.ValueTypeNames.Float4:
-            logger.warning(
-                "%s: invalid %s (expected float4, got %s); treating it as unauthored.",
-                material.GetPath(),
-                name,
-                authored_type,
-            )
-            continue
+        # Pack separately to preserve default broadcasting and normalize flat or nested matrices.
         try:
-            values[key] = _normalize_rod_material_value(key, value)
-        except ValueError:
-            logger.warning(
-                "%s: invalid %s %s (expected four finite values >= 0); treating it as unauthored.",
-                material.GetPath(),
-                name,
-                value,
+            a, b = (
+                replace(attr, values={0: row[key]} if key in row else {}).build_array(1, device="cpu").numpy()
+                for row in (left, right)
             )
-    return _CableRodMaterial(values) if values else None
+        except (RuntimeError, TypeError, ValueError, OverflowError):
+            # Only the selected row must be storable. finalize() will validate it.
+            return False
+        if not np.array_equal(a, b):
+            return False
+    return True
+
+
+def _read_rod_material(
+    prim: Usd.Prim, builder: ModelBuilder, attributes: list[ModelBuilder.CustomAttribute]
+) -> _CableRodMaterial:
+    """Keep zero defaults in metadata without creating an otherwise empty material row."""
+    from pxr import Usd
+
+    metadata = {}
+    overrides = {}
+    for attr in attributes:
+        name = attr.usd_attribute_name
+        prop = prim.GetAttribute(name) if name and name != "*" else None
+        if name != "*" and (
+            not prop or prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() != Usd.ResolveInfoSourceDefault
+        ):
+            continue
+        if prop is None or attr.usd_value_transformer is not None:
+            value = usd.get_custom_attribute_values(prim, [attr], context={"builder": builder}).get(attr.key)
+        else:
+            # The shared converter unpacks strings.
+            value = prop.Get()
+            if attr.dtype is not str:
+                value = usd.value_to_warp(value, attr.dtype)
+            elif not isinstance(value, str):
+                raise TypeError(f"{prop.GetPath()} must be a string.")
+
+        value = getattr(value, "value", value)
+        if value is None:
+            continue
+        metadata[attr.key if name == "*" else name] = tuple(value) if isinstance(value, wp.vec4) else value
+        # No row means no material response, even when a registered default is nonzero.
+        if np.count_nonzero(value) or np.count_nonzero(getattr(attr.default, "value", attr.default)):
+            overrides[attr.key] = value
+    return _CableRodMaterial(str(prim.GetPath()), overrides, metadata)
 
 
 def _get_cable_rod_material(ctx: _DeformableImportContext, prim: Usd.Prim) -> _CableRodMaterial | None:
-    """Resolve relaxation coefficients once per bound physics material in this import."""
-    for name in ROD_MATERIAL_ATTRIBUTES.values():
-        if (prop := prim.GetAttribute(name)) and prop.HasAuthoredValue():
+    """Resolve registered rod material attributes once per bound material in this import."""
+    attributes = ctx.builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.ROD_MATERIAL])
+    if not attributes:
+        return None
+    for attr in attributes:
+        name = attr.usd_attribute_name
+        if name and name != "*" and (prop := prim.GetAttribute(name)) and prop.HasAuthoredValue():
             logger.warning(
                 "%s: rod material property '%s' is ignored. Author it on the bound physics material.",
                 prim.GetPath(),
@@ -728,7 +738,7 @@ def _get_cable_rod_material(ctx: _DeformableImportContext, prim: Usd.Prim) -> _C
         return None
     path = str(bound.GetPath())
     if path not in ctx.rod_materials:
-        ctx.rod_materials[path] = _read_rod_material(bound)
+        ctx.rod_materials[path] = _read_rod_material(bound, ctx.builder, attributes)
     return ctx.rod_materials[path]
 
 
@@ -1169,6 +1179,19 @@ def _deformable_prepare_cable_topology(
                     )
                 )
         rod.rest_quaternions = rest_quaternions
+        rod_materials = [_get_cable_rod_material(ctx, curve_recs[p].prim) for p in comp_paths]
+        representative = rod_materials[0]
+        overrides = representative.overrides if representative else {}
+        for material in rod_materials[1:]:
+            other = material.overrides if material else {}
+            if _rod_materials_match(builder, overrides, other):
+                continue
+            logger.warning(
+                "cable graph '%s': welded curves have differing rod material attributes; using '%s' for the whole component.",
+                cid,
+                comp_paths[0],
+            )
+            break
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
@@ -1216,15 +1239,6 @@ def _deformable_prepare_cable_topology(
             graph_joint_radii,
             linear_unit,
         )
-        rod_materials = [_get_cable_rod_material(ctx, curve_recs[p].prim) for p in comp_paths]
-        representative = rod_materials[0]
-        coefficients = _nonzero_rod_coefficients(representative)
-        if any(_nonzero_rod_coefficients(material) != coefficients for material in rod_materials[1:]):
-            logger.warning(
-                "cable graph '%s': welded curves have differing relaxation coefficients; using '%s' for the whole component.",
-                cid,
-                comp_paths[0],
-            )
         if representative is not None:
             representative.bind(builder, graph_joint_ids)
 
@@ -1412,7 +1426,6 @@ def _deformable_import_cable(
         # after rod construction.
         cable_mat = usd._get_curve_deformable_material(prim, deformable_read)
         _warn_legacy_curve_material(path, cable_mat)
-        rod_material = _get_cable_rod_material(ctx, prim)
         fallback_radius = _cable_radius_from_material(cable_mat, linear_unit)
         vertex_counts_int = [int(count) for count in vertex_counts]
         authored_segment_count = sum(count if closed else max(0, count - 1) for count in vertex_counts_int)
@@ -1455,6 +1468,7 @@ def _deformable_import_cable(
         )
         self_collision = _authored_cable_self_collision(ctx, prim)
 
+        rod_material = None
         cable_joint_start = builder.joint_count
         cable_bodies: list[int] = []
         cable_joints: list[int] = []
@@ -1531,6 +1545,8 @@ def _deformable_import_cable(
                 radius=curve_radii[0],
                 closed=closed,
             )
+            if not cable_bodies:
+                rod_material = _get_cable_rod_material(ctx, prim)
             if articulation_root is None:
                 # One deformable object per USD prim is recorded below; a multi-curve prim spans
                 # several add_rod calls, so per-call recording would split it.

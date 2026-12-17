@@ -10882,12 +10882,8 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "tendon_compliance",
             "tendon_damping",
             "tendon_segment_material_length",
-            # MuJoCo does not consume rod material bindings or coefficients.
-            "joint_rod_material_id",
-            "rod_material_relaxation_time",
-            "rod_material_bend_relaxation_ratio",
-            "rod_material_twist_relaxation_ratio",
-            "rod_material_stretch_relaxation_ratio",
+            # MuJoCo does not consume rod material bindings.
+            "joint_rod_material",
         }
     )
 

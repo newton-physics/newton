@@ -91,7 +91,11 @@ class Example:
         if not args.no_visco:
             newton.solvers.SolverVBD.register_custom_attributes(builder)
             material = builder.add_rod_material(
-                relaxation_time=times, bend_relaxation_ratio=ratios, twist_relaxation_ratio=ratios
+                custom_attributes={
+                    "vbd:rod_material_relaxation_time": times,
+                    "vbd:rod_material_bend_relaxation_ratio": ratios,
+                    "vbd:rod_material_twist_relaxation_ratio": ratios,
+                }
             )
         gold = self._add_cable(builder, "equilibrium", -0.10, wp.vec3(*self.CASE_COLORS[0]), k)
         blue = self._add_cable(builder, "relaxing", 0.0, wp.vec3(*self.CASE_COLORS[1]), k, material=material)

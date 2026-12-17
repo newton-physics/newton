@@ -350,40 +350,6 @@ class TestSolverKaminoRods(NewtonTestCase):
         with self.assertRaisesRegex(ValueError, "joint_armature"):
             SolverKamino(model, config=_make_config("lox"))
 
-    def test_rod_material_compatibility(self):
-        """Reject active rod relaxation at construction and after material reassignment."""
-        builder = newton.ModelBuilder()
-        branch = (1.0, 0.0, 0.0, 0.0)
-        inactive = builder.add_rod_material(
-            relaxation_time=branch,
-            stretch_relaxation_ratio=(0.0, 1.0, 0.0, 0.0),
-            twist_relaxation_ratio=branch,
-        )
-        bend = builder.add_rod_material(relaxation_time=branch, bend_relaxation_ratio=branch)
-        ratio = builder.add_rod_material(relaxation_time=branch, stretch_relaxation_ratio=branch)
-        rod = newton.Rod.create_straight(
-            start=(0.0, 0.0, 0.0), direction=(0.0, 0.0, 1.0), length=1.0, segment_count=2, radius=0.01
-        )
-        _, joints = builder.add_rod(rod=rod, rod_material_id=inactive, bend_stiffness=1.0, twist_stiffness=0.0)
-        model = builder.finalize(device=self.default_device)
-        config = _make_config("lox")
-        solver = SolverKamino(model, config=config)
-
-        indices = model.joint_rod_material_id.numpy()
-        indices[joints] = ratio
-        model.joint_rod_material_id.assign(indices)
-        with self.assertRaisesRegex(ValueError, "stress relaxation"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-
-        # Kamino constrains bend X and Y separately. Stiffness on Y alone enables the bend ratio.
-        indices[joints] = bend
-        model.joint_rod_material_id.assign(indices)
-        stiffness = model.joint_target_ke.numpy().copy()
-        stiffness[model.joint_qd_start.numpy()[joints] + 3] = 0.0
-        model.joint_target_ke.assign(stiffness)
-        with self.assertRaisesRegex(ValueError, "stress relaxation"):
-            SolverKamino(model, config=config)
-
     def test_twist_damping_crosses_both_principal_branches(self):
         """Damp twist velocities that cross the principal angle branch in both directions."""
         cases = [

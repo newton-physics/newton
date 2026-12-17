@@ -782,7 +782,7 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
-        "joint_rod_material_id": AttributeSpec(
+        "joint_rod_material": AttributeSpec(
             AttributeFrequency.JOINT,
             references=AttributeFrequency.ROD_MATERIAL,
             default=-1,
@@ -866,18 +866,7 @@ class Model:
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         # rod materials
-        "rod_material_relaxation_time": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_bend_relaxation_ratio": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_twist_relaxation_ratio": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_stretch_relaxation_ratio": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
+        "rod_material_label": AttributeSpec(AttributeFrequency.ROD_MATERIAL),
         # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
@@ -1694,7 +1683,7 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
-        self.joint_rod_material_id: wp.array[wp.int32] | None = None
+        self.joint_rod_material: wp.array[wp.int32] | None = None
         """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
         ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
@@ -1848,16 +1837,10 @@ class Model:
         """Number of experimental rod material rows.
 
         :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
-        Rows carry no world index. When zero, the material columns and ``joint_rod_material_id`` are ``None``.
+        Rows carry no world index.
         """
-        self.rod_material_relaxation_time: wp.array[wp.vec4] | None = None
-        """Experimental relaxation time [s] per branch, shape [rod_material_count, 4], float."""
-        self.rod_material_bend_relaxation_ratio: wp.array[wp.vec4] | None = None
-        """Experimental branch stiffness relative to equilibrium bend stiffness, shape [rod_material_count, 4], float."""
-        self.rod_material_twist_relaxation_ratio: wp.array[wp.vec4] | None = None
-        """Experimental branch stiffness relative to equilibrium twist stiffness, shape [rod_material_count, 4], float."""
-        self.rod_material_stretch_relaxation_ratio: wp.array[wp.vec4] | None = None
-        """Experimental branch stiffness relative to equilibrium axial stiffness, shape [rod_material_count, 4], float."""
+        self.rod_material_label: list[str] = []
+        """Experimental material labels, shape [rod_material_count], str."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.

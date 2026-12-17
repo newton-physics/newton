@@ -540,8 +540,6 @@ of each time step. LOX additionally adds the rotational stiffness of the rod ten
 acting at each segment's lever arm, which keeps light segments under high tension
 stable at large time steps. Rod joints require zero armature, joint damping, and joint
 friction, unbounded joint limits, no target mode, and ``use_fk_solver=False``.
-Kamino raises :class:`ValueError` for rods with active stress relaxation.
-Use :class:`~newton.solvers.SolverVBD` for these rods.
 
 Inspecting terminal status
 --------------------------

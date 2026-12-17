@@ -38,7 +38,6 @@ from ...sim.collide import (
     _estimate_rigid_contacts_per_pair_world,
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
-from ...sim.rod import _rod_material_features
 from ...sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pair_override
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
@@ -1802,8 +1801,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         - springs
         - triangles, edges, tetrahedra
         - muscles
-        - distance joints, and rod joints with the FK solver, or with armature, joint damping,
-          joint friction, finite limits, target modes, or stress relaxation
+        - distance joints, and rod joints with the FK solver, or with
+          armature, joint damping, joint friction, finite limits, or target modes
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:
@@ -1883,7 +1882,7 @@ class SolverKamino(SolverBase, CouplingInterface):
 
     @staticmethod
     def _find_unsupported_rod_joint_properties(model: Model, rod_joints: np.ndarray) -> list[str]:
-        """Finds the joint DoF properties and rod material responses that Kamino does not model.
+        """Finds the joint DoF properties that Kamino does not model on rod joints.
 
         Rod DoFs carry only the stiffness and damping of the rod strains, so they require zero
         armature, joint damping, and joint friction, unbounded limits, and no target mode.
@@ -1901,8 +1900,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             unsupported.append("rod joints with finite joint limits")
         if np.any(model.joint_target_mode.numpy()[rod_dofs] != int(JointTargetMode.NONE)):
             unsupported.append("rod joints with a target mode other than JointTargetMode.NONE")
-
-        unsupported.extend(_rod_material_features(model, rod_joints, qd_start))
         return unsupported
 
     @staticmethod

@@ -302,15 +302,11 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
-    With both material APIs, the importer reads experimental
-    :ref:`rod relaxation <vbd-cable-relaxation>` properties at USD default time.
-    If your ``newton-usd-schemas`` release lacks these properties, author
-    the relaxation times and the bend, twist and stretch ratios as ``custom float4`` values.
-    The importer logs and skips these properties if the base API is missing. An invalid
-    component causes the importer to log and skip the entire ``float4``. Other properties
-    still apply. Import needs no solver registration. To simulate relaxation with VBD,
-    call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before finalizing
-    the model.
+    For experimental :ref:`rod relaxation <vbd-cable-relaxation>`, apply
+    ``NewtonVbdCurvesMaterialAPI`` alongside ``PhysicsCurvesDeformableMaterialAPI``
+    and call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+    importing. VBD reads the four ``float4`` properties at USD default time.
+    It warns and skips an invalid property or a missing base API.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -629,8 +625,13 @@ and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
 body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping
-and relaxation properties, even when another curve represents its welded graph. Keys omit
-the USD namespace. For example, ``curvesRelaxationTime`` holds a four-float tuple.
+and registered rod material properties, even when another curve represents its welded graph.
+For named rod material properties, only authored default-time values reach the
+converter. Wildcard converters receive ``None`` and the material prim in context.
+Keys omit the ``newton:`` prefix unless the shorter name is already in use.
+Structural properties take precedence over custom properties with identical keys.
+For example, ``vbd:rod:relaxationTime`` holds a four-float tuple. The importer skips
+a shared row if all authored values and their registered defaults are zero.
 A cloth entry also keeps moduli its isotropic membrane cannot express. This lets another solver
 rebuild the supported state without re-parsing the stage.
 A cable entry carries a ``graph_component`` identifier only when the curve was welded into a rod
