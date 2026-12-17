@@ -2378,7 +2378,7 @@ class CollisionPipeline:
                 :func:`warp.is_conditional_graph_supported`; outside a graph, each wave synchronizes
                 with the host. Contacts equal the fused kernel's only with ``deterministic``.
                 Defaults to ``False``.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, at least 256. ``None``
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, 256 to 2**30. ``None``
                 (default) sizes the list to the device.
 
         .. experimental::

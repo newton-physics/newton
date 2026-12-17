@@ -146,6 +146,7 @@ _PLANAR_RECOVERY_THREADS_PER_SM = 256
 _MESH_SDF_WAVE_EDGES_PER_SM = 40960
 _MESH_SDF_WAVE_CULL_WARPS_PER_SM = 64
 _MESH_SDF_WAVE_SEARCH_THREADS_PER_SM = 2048
+_MESH_SDF_WAVE_MAX_CAPACITY = 2**30
 
 
 @wp.func
@@ -3407,7 +3408,7 @@ class NarrowPhase:
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
                 are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`;
                 outside a graph, each wave synchronizes with the host.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, at least 256. ``None`` sizes
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, 256 to 2**30. ``None`` sizes
                 it to the device, capped by what the mesh pairs can produce.
         """
         self.max_candidate_pairs = max_candidate_pairs
@@ -3416,10 +3417,14 @@ class NarrowPhase:
             raise ValueError("max_mesh_mesh_pairs must be non-negative or None")
         if max_mesh_plane_pairs is not None and max_mesh_plane_pairs < 0:
             raise ValueError("max_mesh_plane_pairs must be non-negative or None")
-        # A wave that cannot hold one chunk never advances.
-        if mesh_sdf_wave_capacity is not None and mesh_sdf_wave_capacity < MESH_SDF_WAVE_CHUNK_EDGES:
+        # A wave that cannot hold one chunk never advances; the int32 list counter must also fit
+        # the chunks reserved past the capacity.
+        if mesh_sdf_wave_capacity is not None and not (
+            MESH_SDF_WAVE_CHUNK_EDGES <= mesh_sdf_wave_capacity <= _MESH_SDF_WAVE_MAX_CAPACITY
+        ):
             raise ValueError(
-                f"mesh_sdf_wave_capacity must be at least {MESH_SDF_WAVE_CHUNK_EDGES}, got {mesh_sdf_wave_capacity}"
+                f"mesh_sdf_wave_capacity must be between {MESH_SDF_WAVE_CHUNK_EDGES} and "
+                f"{_MESH_SDF_WAVE_MAX_CAPACITY}, got {mesh_sdf_wave_capacity}"
             )
         self.max_mesh_mesh_pairs = min(
             max_candidate_pairs,
