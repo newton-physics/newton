@@ -1521,11 +1521,20 @@ class TestImportMjcfNative(unittest.TestCase):
             <actuator><motor joint="j" group="2"/></actuator></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(xml, importer="native")
+        for source in (xml.replace('gravity="disable" ', ""), xml):
+            builder.begin_world()
+            builder.add_mjcf(source, importer="native")
+            builder.end_world()
+        model = builder.finalize()
         with self.assertWarnsRegex(newton.NewtonWarning, "does not support actuator group disabling"):
-            solver = SolverMuJoCo(builder.finalize())
+            solver = SolverMuJoCo(model)
         self.assertEqual(solver.mj_model.opt.enableflags, reference.opt.enableflags)
-        self.assertEqual(solver.mj_model.opt.disableflags & reference.opt.disableflags, reference.opt.disableflags)
+        # Disabled gravity stays local to its world instead of disabling it model-wide.
+        gravity_bit = int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+        self.assertEqual(solver.mj_model.opt.disableflags & gravity_bit, 0)
+        np.testing.assert_allclose(model.gravity.numpy()[:2], [[0.0, 0.0, -9.81], [0.0, 0.0, 0.0]], atol=1e-5)
+        disabled = reference.opt.disableflags & ~gravity_bit
+        self.assertEqual(solver.mj_model.opt.disableflags & disabled, disabled)
         for field in ("disableactuator", "o_margin", "o_solref", "o_solimp", "o_friction"):
             np.testing.assert_allclose(getattr(solver.mj_model.opt, field), getattr(reference.opt, field))
         omitted = newton.ModelBuilder()

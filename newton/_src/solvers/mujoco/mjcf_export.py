@@ -259,7 +259,10 @@ def _apply_native_element_parameters(model, spec, shapes, actuator_indices):
             )
             value = spec.option.enableflags | (value & ~mask)
         elif name == "disableflags":
-            mask = sum(int(getattr(mujoco.mjtDisableBit, f"mjDSBL_{flag.upper()}")) for flag in _DISABLE_FLAGS)
+            # Gravity is per world in Newton; import already zeroed it where disabled.
+            mask = int(mujoco.mjtDisableBit.mjDSBL_GRAVITY) | sum(
+                int(getattr(mujoco.mjtDisableBit, f"mjDSBL_{flag.upper()}")) for flag in _DISABLE_FLAGS
+            )
             value = spec.option.disableflags | (value & ~mask)
         setattr(spec.option, name, value)
     for name in _NATIVE_LENGTHRANGE_FIELDS:
