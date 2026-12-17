@@ -4357,7 +4357,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 t.solimp_friction = tendon_solimp_friction_np[i].tolist()
             if tendon_springlength_np is not None:
                 val = tendon_springlength_np[i]
-                has_automatic_length_computation = val[0] == -1.0 and (native_fixed is None or not native_fixed[i])
+                # Only the exact (-1, -1) pair is automatic; MuJoCo keeps an explicit (-1, b) range.
+                has_automatic_length_computation = (
+                    val[0] == -1.0 and val[1] == -1.0 and (native_fixed is None or not native_fixed[i])
+                )
                 has_dead_zone = val[1] >= val[0]
                 if has_automatic_length_computation:
                     t.springlength[0] = -1.0

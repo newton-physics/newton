@@ -1489,16 +1489,16 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
         np.testing.assert_allclose(model.mujoco.tendon_coef.numpy(), [2, 1, 1, 4, 1, 4, 2, 1, 1])
 
     def test_tendon_springlength_sentinels(self):
-        """Recompute automatic tendon rest lengths while retaining explicit zero."""
+        """Recompute automatic tendon rest lengths while retaining explicit zero and -1 bounds."""
         import mujoco
 
-        for springlength in ("-1", "0", "6", ".2 .4"):
-            with self.subTest(springlength=springlength):
+        for springlength, importer in product(("-1", "0", "6", ".2 .4", "-1 .4"), ("legacy", "native")):
+            with self.subTest(springlength=springlength, importer=importer):
                 xml = f'''<mujoco><worldbody><site name="anchor"/><body><joint name="j" type="slide"/>
                     <geom size=".1"/><site name="tip" pos="0 0 1"/></body></worldbody>
                     <tendon><spatial springlength="{springlength}"><site site="anchor"/><site site="tip"/></spatial></tendon></mujoco>'''
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(xml, importer="native")
+                builder.add_mjcf(xml, importer=importer)
                 tip = next(i for i, name in enumerate(builder.shape_label) if name.endswith("/tip"))
                 builder.shape_transform[tip] = wp.transform((0, 0, 2), wp.quat_identity())
                 solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
