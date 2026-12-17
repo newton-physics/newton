@@ -1897,7 +1897,8 @@ stay kinematic.
 With ``kinematic_switchable_roots=False``, only roots that are kinematic in
 some world at solver creation get a weld, so the compiled MuJoCo model has no
 unused welds. To start such a root dynamic, mark it kinematic before creating
-the solver and switch it right after:
+the solver and switch it right after. Pass ``kinematic_root_mode="weld"``:
+under ``"mocap"`` the root would be a mocap body that cannot become dynamic.
 
 .. testcode:: mujoco-kinematic-switching
 
@@ -1907,7 +1908,7 @@ the solver and switch it right after:
    crate = builder.add_body(is_kinematic=True)
    builder.add_shape_box(crate, hx=0.1, hy=0.1, hz=0.1)
    model = builder.finalize()
-   solver = SolverMuJoCo(model, kinematic_switchable_roots=False)
+   solver = SolverMuJoCo(model, kinematic_switchable_roots=False, kinematic_root_mode="weld")
 
    model.body_flags.fill_(int(newton.BodyFlags.DYNAMIC))
    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
