@@ -1564,18 +1564,70 @@ class TestSteelLargeWorld(unittest.TestCase):
         split = run(131072, order="split", deterministic=wp.DeterministicMode.NOT_GUARANTEED, **options)
         np.testing.assert_array_equal(split, ordered)
 
-    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
-    def test_split_contact_pairs(self):
-        """Several contacts per box share one mass split on the moving platform."""
+    @staticmethod
+    def _split_platforms(height):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         for j in range(64):
             x = float(j * 3)
             base = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
             b.add_shape_box(base, hx=1.0, hy=1.0, hz=0.1)
             for i in range(16):
-                p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, 0.199)
+                p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, height)
                 b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
-        m = b.finalize(device="cuda:0")
+        return b.finalize(device="cuda:0")
+
+    @unittest.skipUnless(
+        wp.get_cuda_device_count() and wp.is_conditional_graph_supported(), "Requires conditional graphs"
+    )
+    def test_split_substep_replay(self):
+        """A closing speculative pair needs its spring again. Rotation forces a full rebuild for this step only."""
+        m = self._split_platforms(0.2001)
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")
+        contacts = pipe.contacts()
+        a, z, ref = m.state(), m.state(), m.state()
+        solver = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            propagation_color_order="split",
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            propagation_constraint_max=131072,
+            articulation_constraint_max=32,
+            substeps=4,
+            iterations=10,
+            velocity_iterations=1,
+            contact_hertz=240.0,
+            contact_warmstart=True,
+            friction_anchor_beta=0.04,
+        )
+        pipe.collide(a, contacts)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.step(a, z, None, contacts, 1.0 / 120)
+        velocity = a.joint_qd.numpy().reshape(-1, 17, 6)
+        velocity[:, 1:, 2] = -0.1
+        for spin in (0.0, 12.0, 0.0):
+            velocity[:, 1:, 5] = spin
+            a.joint_qd.assign(velocity.ravel())
+            newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+            solver.reset(a)
+            solver.step(a, ref, None, contacts, 1.0 / 120)
+            solver.reset(a)
+            wp.capture_launch(capture.graph)
+            solver.check_constraint_capacity()
+            self.assertEqual(solver._split_rebuild.numpy()[0], int(spin != 0.0))
+            self.assertLess(z.body_qd.numpy()[0, 2], -0.001)
+            np.testing.assert_allclose(z.body_q.numpy(), ref.body_q.numpy(), atol=2e-6)
+            # Scale angular error to a linear speed at one box half-extent.
+            delta = z.body_qd.numpy() - ref.body_qd.numpy()
+            delta[:, 3:] *= 0.1
+            # Atomic accumulation can change the last few bits of an impact.
+            self.assertLess(np.linalg.norm(delta), 5e-4 * np.linalg.norm(ref.body_qd.numpy()[:, :3]))
+            np.testing.assert_allclose(delta, 0.0, atol=1e-4)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_split_contact_pairs(self):
+        """Several contacts per box share one mass split on the moving platform."""
+        m = self._split_platforms(0.199)
 
         def check(anchor_beta):
             pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")

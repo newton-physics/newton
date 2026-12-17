@@ -78,6 +78,16 @@ Deterministic solves, articulated response, standalone joints, island
 scheduling, compliance and temporal iterations retain compact ordering.
 Both options use the ordinary contact order outside grouped CUDA scheduling.
 
+With ``split`` ordering, multiple substeps, ``contact_hertz``, friction
+anchors and warm starts, a conditional CUDA graph can reuse the first
+substep's contact Jacobians and mass response. Each substep measures
+the gap at the current contact points. If any contacting body rotates
+by more than about 0.01 radians, follows prescribed motion or has a
+contact with positive restitution, Steel rebuilds the response for the
+rest of the step. Sleeping, shared normal anchors and surface velocity
+buffers disable reuse. Eager execution always rebuilds the response,
+so results can differ slightly from graph replay.
+
 For a large stack of compound bodies, try the experimental
 ``parallel_contact_rows=True`` with ``solve_mode="colored"``,
 ``articulated_contact_response="propagation"`` and ``contact_hertz``.

@@ -39,6 +39,7 @@ from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..constraint_schedule import (
     WorldRowSchedule,
+    can_capture_condition,
     get_constraint_coloring_kernel,
     launch_color_passes,
     wide_color_blocks,
@@ -233,6 +234,7 @@ from .kernels import (
     refresh_masked_body_inertia,
     refresh_propagation_free_body_qd_from_vout,
     refresh_propagation_tree_body_qd_for_size,
+    refresh_split_contacts,
     remove_free_root_transport_from_qdd,
     reset_row_warmstart,
     restore_body_velocities,
@@ -3217,7 +3219,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 round. This can shorten long sweeps in dense stacks but changes
                 convergence. Experimental ``"split"`` runs nine compact colors, then solves
                 remaining pairs concurrently with each body's mass divided among its
-                remaining pairs. This can reduce convergence and uses atomic velocity
+                remaining pairs. For frequency-based contacts with patch anchors and
+                warm starts, conditional CUDA graphs can reuse the first substep's
+                response while updating contact gaps. This can change convergence
+                relative to eager execution. Split ordering uses atomic velocity
                 updates. It falls back to compact ordering for deterministic solves,
                 articulated response, local joints, compliance or temporal iterations.
                 Outside grouped CUDA scheduling both behave like ``"contact"``.
@@ -8894,7 +8899,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Patch displacement spans the entire contact sample. Apply its correction
         # once over that interval, including motion of conveyor surfaces.
         patch_steps = self._substeps if keep_rows or reuse_rows else 1
-        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, reuse_rows, patch_steps)
+        # Only a conditional graph can choose a full rebuild without a host read.
+        cache_input = None
+        if (
+            reuse_rows
+            and self._split_spring is not None
+            and self._sleeping is None
+            and contacts.rigid_contact_surface_velocity is None
+            and can_capture_condition(model.device)
+        ):
+            cache_input = batch_input
+        self._stage4_build_rows(
+            state_in, state_aug, control, contacts, dt, reuse_rows, patch_steps, defer_contacts=cache_input is not None
+        )
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
                 _warn_preeliminated_closure_reactions,
@@ -8906,7 +8923,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
-        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows)
+        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows, cache_input)
 
         # Stage 7: convert the solved velocity to accelerations, integrate and publish.
         self._profile_stage("integrate")
@@ -9584,6 +9601,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dt: float,
         control: Control,
         reuse_rows=False,
+        cache_input: State | None = None,
     ) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
@@ -9854,7 +9872,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
-            def solve_propagation():
+            def prepare():
+                if cache_input is not None:
+                    self._refresh_propagation_rows(state_in, state_aug, contacts)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt, reuse_rows)
                 if self._local_joints is not None:
@@ -9876,6 +9896,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._propagation_J_a,
                             self._propagation_J_b,
                             self._cfm,
+                            self._contact_w,
+                            self._split_spring,
                         ],
                         outputs=[
                             self._propagation_MiJt_a,
@@ -9885,6 +9907,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
+                    if cache_input is not None:
+                        self._launch_friction_setup(grouped=True)
+
+            def solve_propagation():
+                if cache_input is not None:
+                    self._refresh_split_response(cache_input, state_in, contacts, dt, prepare)
+                else:
+                    if self._split_spring is not None:
+                        self._split_rebuild.zero_()
+                    prepare()
                 launch = functools.partial(
                     self._launch_propagation_solve,
                     self._rhs,
@@ -11487,6 +11519,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         dt: float,
         reuse_rows=False,
         patch_steps=1,
+        *,
+        defer_contacts=False,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -11878,15 +11912,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._sparse_diagonal_row_dof.fill_(-1)
 
         if reuse_rows:
-            self._propagation_build_rows(
-                state_in,
-                state_aug,
-                contacts,
-                min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP),
-                None,
-                reuse_rows=True,
-                patch_steps=patch_steps,
-            )
+            if not defer_contacts:
+                self._refresh_propagation_rows(state_in, state_aug, contacts)
             if not self._contact_warmstart:
                 self._propagation_impulses.zero_()
         elif contacts is not None and contacts.rigid_contact_max > 0:
@@ -13265,6 +13292,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compact_color_limit = None
         self._wide_color_passes = ()
         self._split_tail = None
+        self._split_spring = None
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
         if not self._propagation_active:
@@ -13455,6 +13483,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._split_tail.first = head
                     self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
                     self._split_tail.before = wp.empty_like(self._propagation_body_qd)
+                    if (
+                        self._friction_anchors_enabled
+                        and self._substeps > 1
+                        and self._contact_warmstart
+                        and self._contact_hertz is not None
+                        and not self._contact_shared_anchor
+                        and not self._parallel_contact_rows
+                    ):
+                        self._split_spring = wp.empty(rows, dtype=float, device=model.device)
+                        self._split_rebuild = wp.zeros(1, dtype=int, device=model.device)
                 variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
                 passes = wide_color_blocks(
                     bodies,
@@ -13546,6 +13584,63 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_body_impulses.zero_()
         self._propagation_body_count.zero_()
         self._propagation_body_seen.zero_()
+
+    def _refresh_propagation_rows(self, state_in, state_aug, contacts):
+        """Update the same contact slots after the first substep."""
+        self._propagation_build_rows(
+            state_in,
+            state_aug,
+            contacts,
+            min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP),
+            None,
+            reuse_rows=True,
+            patch_steps=self._substeps,
+        )
+
+    def _refresh_split_response(self, cache_input, state_in, contacts, dt, rebuild):
+        """Reuse the first substep's linearization until any contact requires a rebuild."""
+
+        def reuse():
+            self._propagation_refresh_twists(force=True)
+            self._apply_propagation_warmstart_velocity(cached_split=True)
+
+        wp.launch(
+            refresh_split_contacts,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                contacts.rigid_contact_count,
+                self._contact_path,
+                self._contact_slot,
+                contacts.rigid_contact_point0,
+                contacts.rigid_contact_point1,
+                contacts.rigid_contact_normal,
+                contacts.rigid_contact_margin0,
+                contacts.rigid_contact_margin1,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                self.model.shape_body,
+                self._shape_restitution,
+                cache_input.body_q,
+                state_in.body_q,
+                self._propagation_body_a,
+                self._propagation_body_b,
+                self._propagation_row_max_depenetration_velocity,
+                self._split_tail.first,
+                self._color_world_offsets,
+                self._color_world_row_order,
+                self._split_spring,
+                self._contact_w,
+                self._contact_beta,
+                self._contact_speculative_scale,
+                dt,
+            ],
+            outputs=[self._propagation_phi, self._propagation_rhs, self._propagation_row_w, self._split_rebuild],
+            device=self.model.device,
+        )
+        # Latch the decision through the remaining substeps. Both branches leave
+        # the tangent setup ready for the sweep.
+        wp.capture_if(self._split_rebuild, on_true=rebuild, on_false=reuse)
+        self._color_unit_meta_stale = False
 
     def _propagation_build_rows(
         self,
@@ -14108,11 +14203,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         A step whose articulations all sleep keeps their frozen state, so skipping ``solve`` there
         leaves the same outputs as an eager step. The sleeping update sets the flag this reads.
         """
-        device = self.model.device
-        # capture_if builds a conditional node only in a capture Warp started; under another framework's
-        # capture it would read the flag back on the host, so the solve runs unconditionally there.
-        warp_capture = device.is_cuda and device.captures.get(device.stream) is not None
-        if not (self._sleep_skips_dynamics and warp_capture and wp.is_conditional_graph_supported()):
+        if not (self._sleep_skips_dynamics and can_capture_condition(self.model.device)):
             solve()
             return
         wp.capture_if(self._propagation_dynamics_active, on_true=solve)
@@ -14409,7 +14500,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _apply_propagation_warmstart_velocity(self) -> None:
+    def _apply_propagation_warmstart_velocity(self, *, cached_split=False) -> None:
         """Install the velocity of the seeded propagation impulses into the twists and ``v_out``."""
         self._snapshot_propagation_cache_twists()
         bodies = [self._propagation_constraint_count, self._propagation_body_a, self._propagation_body_b]
@@ -14418,7 +14509,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         # from keeping the individual rows parallel during the warm start.
         if self._split_tail is not None and self._friction_anchors_enabled:
             kernel, dim = warmstart_free_pairs, (self._grid_coloring.capacity, 6)
-            inputs = [*bodies, *response, self._color_world_offsets, self._color_world_row_order]
+            inputs = [
+                *bodies,
+                *response,
+                self._color_world_offsets,
+                self._color_world_row_order,
+                self._split_tail.first,
+                self._split_tail.degree if cached_split else None,
+            ]
             outputs = [self._propagation_body_qd]
         else:
             if self._ordered_rows:

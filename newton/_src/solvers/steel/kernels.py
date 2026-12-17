@@ -9137,6 +9137,69 @@ def _split_weight(weight: float, diagonal: float, original: float):
 
 
 @wp.kernel(enable_backward=False)
+def refresh_split_contacts(
+    count: wp.array[int],
+    path: wp.array[int],
+    slots: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    normal: wp.array[wp.vec3],
+    margin0: wp.array[float],
+    margin1: wp.array[float],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    bodies: wp.array[int],
+    restitution: wp.array[float],
+    initial: wp.array[wp.transform],
+    current: wp.array[wp.transform],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    bounds: wp.array2d[float],
+    first: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    spring: wp.array[float],
+    weight: float,
+    beta: float,
+    speculative: float,
+    dt: float,
+    gaps: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+    rebuild: wp.array[int],
+):
+    """Reuse the linearized free-body response, measuring separation at the current witnesses."""
+    c = wp.tid()
+    if c >= count[0] or path[c] != 2 or slots[c] < 0:
+        return
+    row = slots[c]
+    sa = shape0[c]
+    sb = shape1[c]
+    a, b = _contact_bodies(sa, sb, bodies)
+    # A prescribed endpoint changes its target. Impacts need fresh incident velocities.
+    if a != body_a[0, row] or b != body_b[0, row] or mixed_contact_restitution(sa, sb, restitution) > 0.0:
+        wp.atomic_max(rebuild, 0, 1)
+        return
+    # Limit the change of a rotating lever to 1% of its length.
+    for side in range(2):
+        body = wp.where(side == 0, a, b)
+        if body >= 0:
+            dq = wp.transform_get_rotation(current[body]) - wp.transform_get_rotation(initial[body])
+            if wp.dot(dq, dq) > 0.005 * 0.005:
+                wp.atomic_max(rebuild, 0, 1)
+                return
+    n = -normal[c]
+    pa, pb = _contact_points_world(c, a, b, n, point0, point1, margin0, margin1, current)
+    gap = wp.dot(n, pa - pb)
+    gaps[0, row] = gap
+    rhs[0, row] = contact_normal_bias(gap, beta, speculative, dt, bounds, 0, row)
+    w = weight
+    if offsets[first] < offsets[offsets.shape[0] - 1] and row >= starts[offsets[first]]:
+        w = spring[row]
+    weights[0, row] = wp.where(gap > 0.0, 1.0, w)
+
+
+@wp.kernel(enable_backward=False)
 def split_contact_tail(
     first: int,
     offsets: wp.array[int],
@@ -9148,6 +9211,8 @@ def split_contact_tail(
     ja: wp.array3d[float],
     jb: wp.array3d[float],
     cfm: float,
+    weight: float,
+    spring: wp.array[float],
     ma: wp.array3d[float],
     mb: wp.array3d[float],
     eff: wp.array2d[float],
@@ -9172,9 +9237,14 @@ def split_contact_tail(
             mb[0, row, k] *= float(degree[b])
             d += jb[0, row, k] * mb[0, row, k]
     if d > 0.0 and eff[0, row] > 0.0:
-        if weights.shape[1] > 1 and weights[0, row] < 1.0:
-            weights[0, row] = _split_weight(weights[0, row], d, 1.0 / eff[0, row])
+        if spring or (weights.shape[1] > 1 and weights[0, row] < 1.0):
+            weight = _split_weight(weight, d, 1.0 / eff[0, row])
+            if weights[0, row] < 1.0:
+                weights[0, row] = weight
         eff[0, row] = 1.0 / d
+    if spring:
+        # A speculative contact can close before the next collision sample.
+        spring[row] = weight
 
 
 @wp.kernel
@@ -9480,6 +9550,8 @@ def warmstart_free_pairs(
     impulses: wp.array2d[float],
     offsets: wp.array[int],
     starts: wp.array[int],
+    first_split: int,
+    degree: wp.array[int],
     velocity: wp.array2d[float],
 ):
     """Accumulate each grouped pair once per twist component before splitting mass."""
@@ -9501,6 +9573,12 @@ def warmstart_free_pairs(
         impulse = impulses[0, row]
         va += ma[0, row, k] * impulse
         vb += mb[0, row, k] * impulse
+    # The cached response already includes the split. Warm starts use physical mass.
+    if degree and pair >= offsets[first_split]:
+        if a >= 0:
+            va /= float(degree[a])
+        if b >= 0:
+            vb /= float(degree[b])
     if a >= 0:
         wp.atomic_add(velocity, a, k, va)
     if b >= 0:

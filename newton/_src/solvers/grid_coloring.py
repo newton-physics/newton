@@ -8,6 +8,7 @@ import functools
 import warp as wp
 
 from ..geometry.utils import WARP_DETERMINISM_OFF, _scan_scratch_size, scan_with_total
+from .constraint_schedule import can_capture_condition
 from .islands import island_root, reset_islands, union_islands
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -390,10 +391,6 @@ class GridColoring:
             self.islands.jobs = self.values
             self.islands.ends = self.scratch_values
 
-    def _conditional(self):
-        device = self.counts.device
-        return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
-
     def count_tail_degrees(self, first, offsets, left, right, degree):
         """Count incident jobs per writable endpoint after the first colors, once per grouped pair."""
         if self.islands is not None:
@@ -413,7 +410,7 @@ class GridColoring:
         launches any further grid passes up to the selected cutoff, then a
         single block for the remaining colors and serial overflow.
         """
-        if self.islands is None and first < 64 < self.colors and self._conditional():
+        if self.islands is None and first < 64 < self.colors and can_capture_condition(self.counts.device):
             counts = self.histogram if compact else self.counts
 
             def extend():
@@ -534,7 +531,7 @@ class GridColoring:
         # A small number of colors handles most pair graphs. Skip the remaining
         # launches on device when the queue empties. Outside a Warp capture,
         # capture_if would instead synchronize the host.
-        if rounds > 16 and self._conditional():
+        if rounds > 16 and can_capture_condition(self.counts.device):
             match_range(0, 16)
             start = 16
             while start < rounds:

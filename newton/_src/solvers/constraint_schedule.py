@@ -112,6 +112,11 @@ def wide_color_blocks(
     return (blocks * 8,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
 
 
+def can_capture_condition(device: wp.Device) -> bool:
+    """Whether capture_if can branch on the GPU without reading the flag on the host."""
+    return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
+
+
 def launch_color_passes(passes, launch, *, grid=None, compact_limit: int | None = None) -> None:
     """Dispatch solver-supplied work in color order.
 
