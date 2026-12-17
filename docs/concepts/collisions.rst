@@ -771,14 +771,17 @@ Broad Phase and Shape Compatibility
      - All-pairs AABB broad phase. O(N²), suited to small worlds (<100 shapes per world).
    * - **SAP**
      - Sweep-and-prune AABB broad phase. O(N log N), better for larger scenes with spatial coherence.
+   * - **TREE**
+     - Bounding volume hierarchy rebuilt on every collision update. Can speed up broad-phase queries
+       in worlds with thousands of shapes, such as piles. Experimental.
    * - **EXPLICIT**
      - Uses precomputed shape pairs (default). Combines static pair efficiency with advanced contact algorithms.
 
 :meth:`ModelBuilder.finalize` computes :attr:`Model.shape_contact_pair_count`
 without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
-access, normally when creating an explicit collision pipeline. SAP and NxN do
-not request this array. Hydroelastic setup uses the pipeline's explicit pairs
+access, normally when creating an explicit collision pipeline. SAP, tree, and
+NxN do not request this array. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
 pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
@@ -796,10 +799,11 @@ capture to initialize its storage.
 
 Explicit construction uses bounded temporary buffers and reuses equivalent
 worlds. Its final storage still scales with the number of compatible pairs,
-which can be quadratic in shapes per world. For large scenes, SAP avoids that
-array; its runtime candidate buffer is controlled separately by
-``CollisionPipeline(shape_pairs_max=...)``. Choose that capacity to accommodate
-the scene's overlapping candidates.
+which can be quadratic in shapes per world. SAP and the implicit tree avoid
+that array. Their separate runtime candidate buffer defaults to the worst-case
+pair count, with eight bytes per candidate. For large scenes, pass a
+workload-specific ``shape_pairs_max`` to ``CollisionPipeline`` and choose a capacity
+that covers the largest expected number of overlapping candidates.
 
 Explicit broad-phase setup warns when the configured list contains more than
 100 million pairs and the busiest world contributes at least 20,000 pairs,
@@ -830,6 +834,9 @@ consider SAP for large worlds.
 
     # SAP for larger scenes
     pipeline = CollisionPipeline(model, broad_phase="sap")
+
+    # Tree for large worlds. This tiny example uses the default pair capacity.
+    pipeline = CollisionPipeline(model, broad_phase="tree")
 
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
@@ -1885,7 +1892,17 @@ Soft contacts are generated automatically when particles are present. They use a
     particles = contacts.soft_contact_particle.numpy()[:n_soft]
     shapes = contacts.soft_contact_shape.numpy()[:n_soft]
 
-With full-surface deformable-rigid mesh contacts enabled, detection retains
+Full-surface deformable-rigid contacts query rigid meshes with the back-end
+selected by ``rigid_soft_full_surface_mesh_backend``. With ``"sdf"``, a mesh that
+carries a volume SDF reports one contact per deformable vertex, edge, and face
+from that SDF, as analytic shapes do; these contacts carry no rigid feature and
+:class:`~solvers.SolverVBD` applies all of them. They ignore per-vertex mesh
+surface velocities (``Mesh.mesh.velocities``), which ``"bvh"`` and per-particle
+mesh contacts apply to friction and normal contact damping; the motion of the
+shape's body is still applied. A mesh without a volume SDF
+keeps the default ``"bvh"`` contacts, which the rest of this section describes.
+
+With the ``"bvh"`` mesh back-end, detection retains
 the returned feature pairs, including endpoint contacts. :class:`~solvers.SolverVBD`
 selects force contributions inside each consuming kernel using its current particle
 and body positions, including during CUDA graph replay. Selection can change
@@ -1915,7 +1932,8 @@ Full-surface mesh contact costs
 
 Full-surface contact catches rigid features that can pass between deformable
 vertices, which is useful for coarse cloth. On finely tessellated or complex
-rigid meshes, however, retaining nearby feature pairs can produce many more
+rigid meshes, however, retaining nearby feature pairs (the ``"bvh"`` mesh
+back-end) can produce many more
 records than particle-only contacts or SDF minimization. This increases contact
 storage and can substantially increase both collision detection and VBD solve
 time. Larger contact bands also admit more pairs. Profile the intended scene;
@@ -2674,30 +2692,43 @@ See :doc:`custom_attributes` and :doc:`usd_parsing` for details.
 Deterministic Contact Ordering
 ------------------------------
 
-GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass
-``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
-(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
-Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``:
+GPU threads can write the same contacts in a different order on each run.
+This can change the order in which a solver sums their forces. To order both
+rigid and rigid-soft contacts, enable ``RUN_TO_RUN`` on
+:class:`~newton.CollisionPipeline`. Omitting ``deterministic`` inherits
+``wp.config.deterministic``.
 
 .. code-block:: python
 
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-This enables two mechanisms:
+For **rigid-soft contacts**, the pipeline scans the active particle, edge and
+face candidates in a fixed order. This requires storage per candidate even
+when ``soft_contact_max`` is small. Mesh queries can produce multiple contacts
+per candidate, so the pipeline sorts their records by feature type, shape and
+feature IDs before evaluating geometry. Size ``soft_contact_max`` to hold all
+contacts. If mesh contacts overflow the buffer, the retained subset can vary
+between runs.
+
+To use the rigid-soft scan inside ``wp.capture_if()`` or ``wp.capture_while()``,
+allocate the contact buffer with ``pipeline.contacts()`` before capture and
+use Warp 1.20 or later. Warp 1.19 allocates temporary scan storage inside the
+call, which conditional CUDA graph bodies do not support.
+
+The standalone :class:`~newton.geometry.NarrowPhase` handles only rigid
+contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
 
 1. **Fingerprint tiebreaking** — each contact carries a geometry-derived
    fingerprint (triangle/edge index) that is used as a deterministic tiebreaker
    in the ``atomic_max`` contact reduction, so the reduction winner is
    independent of thread scheduling.
-2. **Radix sort** — after the narrow phase, all contact arrays are reordered by
+2. **Radix sort** — after the narrow phase, rigid contact arrays are reordered by
    a 64-bit key encoding ``(shape_a, shape_b, sub_key)`` via a radix sort +
    gather pass.
 
-The overhead is small: fingerprint storage per contact, modified packing in
-the reduction, and one radix sort + gather pass per frame.  The sort is
-fully CUDA-graph-capturable.
+Rigid contact ordering requires fingerprint storage per contact, modified
+packing in the reduction, and a radix sort and gather pass per frame.
+The sort supports CUDA graph capture.
 
 The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
@@ -3075,6 +3106,12 @@ All broad phase classes expose a ``launch`` method that writes candidate pairs
    * - :class:`~geometry.BroadPhaseExplicit`
      - Tests precomputed ``shape_pairs`` against AABBs. No constructor arguments.
 
+The experimental ``"tree"`` pipeline mode rebuilds a bounding volume hierarchy on every collision update.
+
+With speculative contacts enabled, the implicit tree can report more candidate
+pairs than SAP. SAP limits the displacement projected onto its sort axis, while
+the tree uses the full swept AABB to find candidates.
+
 When :class:`~CollisionPipeline` uses the ``"explicit"`` broad-phase mode, the
 explicit pair array is fixed for the lifetime of the pipeline. Its initial pair
 count and shape types determine internal buffer sizes and narrow-phase
@@ -3197,7 +3234,7 @@ See Also
 - :meth:`~CollisionPipeline.contacts` - Create a compatible contacts buffer
 - :meth:`~CollisionPipeline.collide` - Run collision detection
 - :class:`~CollisionPipeline` - Collision pipeline with configurable broad phase
-- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, or ``"explicit"``
+- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, ``"tree"``, or ``"explicit"``
 - :class:`~Contacts` - Contact data container
 - :class:`~GeoType` - Shape geometry types
 - :class:`~ModelBuilder.ShapeConfig` - Shape configuration options
@@ -3206,7 +3243,8 @@ See Also
 - :meth:`~Mesh.build_sdf` - Precompute SDF for a mesh
 - :meth:`~ModelBuilder.approximate_meshes` - Replace mesh collision shapes with simpler geometry
 - :meth:`~ModelBuilder.replicate` - Stamp out multi-world copies of a template builder
-- :class:`~geometry.BroadPhaseAllPairs`, :class:`~geometry.BroadPhaseSAP`, :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
+- :class:`~geometry.BroadPhaseAllPairs`, :class:`~geometry.BroadPhaseSAP`,
+  :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
 - :class:`~geometry.NarrowPhase` - Narrow phase contact generation
 
 **Model attributes:**
