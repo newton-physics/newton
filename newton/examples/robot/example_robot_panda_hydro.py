@@ -298,8 +298,8 @@ class Example:
         self.bodies_per_world = builder.body_count
 
         scene = newton.ModelBuilder()
-        scene.replicate(builder, self.world_count)
         scene.add_ground_plane(cfg=shape_cfg)
+        scene.replicate(builder, self.world_count)
 
         self.model = scene.finalize()
 
@@ -320,7 +320,9 @@ class Example:
             reduce_contacts=True,
             broad_phase="explicit",
             sdf_hydroelastic_config=sdf_hydroelastic_config,
-            deterministic=self.deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN
+            if self.deterministic
+            else wp.DeterministicMode.NOT_GUARANTEED,
         )
         self.contacts = self.collision_pipeline.contacts()
 

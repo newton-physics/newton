@@ -8,7 +8,7 @@ Vertex-face, face-vertex, and edge-edge pairs describe the same surface-distance
 problem at every deformable resolution. Detection reports every feature pair
 within the contact band, so solvers keep the pairs they need for penetration
 prevention. Detection records immutable feature IDs; a separate differentiable
-pass evaluates the final contacts. No intermediate contact pool is required.
+pass evaluates the final contacts. Only deterministic ordering needs intermediate feature storage.
 
 Incident-feature cones identify redundant representations of one surface patch.
 :func:`mesh_contact_valid` exposes the per-record test to solver kernels.
@@ -28,6 +28,11 @@ from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_c
 from .soft_contacts_sdf import _shape_frames
 from .tri_mesh_collision import TriMeshCollisionDetector
 from .types import GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..sim.contacts import Contacts
@@ -53,7 +58,7 @@ for (int level = 0; level < depth; ++level) {
 }
 return root;
 """)
-def _mesh_query_partition(mesh_id: wp.uint64, lane: int, depth: int) -> int:
+def _mesh_query_partition(mesh_id: wp.handle, lane: int, depth: int) -> int:
     """Partition the existing mesh BVH; -2 marks an unused shallow-tree lane."""
     ...
 
@@ -83,7 +88,7 @@ return wp::vec2i(sign, recovery_face);
 #endif
 """)
 def _mesh_partition_sign(
-    mesh_id: wp.uint64, point: wp.vec3, radius: float, recovery_radius: float, lanes: int, parity: bool
+    mesh_id: wp.handle, point: wp.vec3, radius: float, recovery_radius: float, lanes: int, parity: bool
 ) -> wp.vec2i:
     """Share the resolved sign and optional recovery face within a CUDA query group.
 
@@ -117,7 +122,7 @@ def _segment_triangle_hit(p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.
 
 
 @wp.func
-def _is_inside(mesh: wp.uint64, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int) -> bool:
+def _is_inside(mesh: wp.handle, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int) -> bool:
     """Whether a world point lies inside the mesh, excluding an exact surface hit."""
     local = wp.cw_div(wp.transform_point(X_sw, point), scale)
     query = mesh_query_point_sign(mesh, local, 1.0e6, sign_method)
@@ -145,7 +150,7 @@ def _crossing_owner(
 
 @wp.func
 def _cone_valid(
-    mesh: wp.uint64, scale: wp.vec3, point: wp.vec3, diff: wp.vec3, span: wp.vec3i, neighbors: wp.array[int]
+    mesh: wp.handle, scale: wp.vec3, point: wp.vec3, diff: wp.vec3, span: wp.vec3i, neighbors: wp.array[int]
 ):
     # Outward separation must not point into any incident feature. The allowance
     # bounds position-subtraction roundoff, rather than imposing a world-unit gap.
@@ -165,7 +170,7 @@ def _cone_valid(
 
 @wp.func
 def _face_valid(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     scale: wp.vec3,
     point: wp.vec3,
     diff: wp.vec3,
@@ -547,7 +552,7 @@ def _oriented_contact_normal(diff: wp.vec3, d: float, reference: wp.vec3):
 
 
 @wp.func
-def _face_vertex_velocity(mesh: wp.uint64, index: wp.int32):
+def _face_vertex_velocity(mesh: wp.handle, index: wp.int32):
 
     face = index / 3
     corner = index - face * 3
@@ -558,7 +563,7 @@ def _face_vertex_velocity(mesh: wp.uint64, index: wp.int32):
 
 @wp.func
 def _feature_mesh_sign(
-    mesh: wp.uint64, X_sw: wp.transform, scale: wp.vec3, soft: wp.vec3, sign_method: int, feature_distance: float
+    mesh: wp.handle, X_sw: wp.transform, scale: wp.vec3, soft: wp.vec3, sign_method: int, feature_distance: float
 ):
     """Sign a soft feature point: -1 inside, 1 outside, 2 on the surface, 0 without a surface.
 
@@ -598,7 +603,7 @@ def _detect_mesh_vertex_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_lower: wp.array[wp.vec3],
     shape_upper: wp.array[wp.vec3],
@@ -698,11 +703,11 @@ def _detect_mesh_face_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
     shape_margin: wp.array[float],
-    bvh_tris_id: wp.uint64,
+    bvh_tris_id: wp.handle,
     bvh_tris_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     gap: float,
@@ -809,11 +814,11 @@ def _detect_mesh_edge_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
     shape_margin: wp.array[float],
-    bvh_edges_id: wp.uint64,
+    bvh_edges_id: wp.handle,
     bvh_edges_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     gap: float,
@@ -924,10 +929,10 @@ def _detect_mesh_edge_penetrations(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
-    bvh_edges_id: wp.uint64,
+    bvh_edges_id: wp.handle,
     bvh_edges_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     contact_max: wp.int32,
@@ -1032,7 +1037,7 @@ def _detect_mesh_edge_penetrations(
 
 @wp.func
 def _nearest_surface_contact(
-    mesh: wp.uint64, X_bs: wp.transform, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int
+    mesh: wp.handle, X_bs: wp.transform, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int
 ):
     """Body-frame position and velocity of the mesh surface point nearest to a world point.
 
@@ -1060,7 +1065,7 @@ def _evaluate_mesh_contacts(
     shape_transform: wp.array[wp.transform],
     shape_body: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     params: wp.array[float],
     rigid_vertex_table: wp.array[wp.vec2i],
@@ -1212,8 +1217,97 @@ def _evaluate_mesh_contacts(
     soft_contact_normal[tid] = normal
 
 
-def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts, gap: float, data):
-    """Append mesh contacts directly to final slots and evaluate their geometry."""
+@wp.kernel(enable_backward=False)
+def _mesh_sort_keys(
+    begin: wp.array[int],
+    count: wp.array[int],
+    features: wp.array[wp.vec3i],
+    shapes: wp.array[int],
+    major: bool,
+    keys: wp.array[wp.int64],
+    order: wp.array[int],
+):
+    i = wp.tid()
+    if not major:
+        order[i] = i
+    row = order[i]
+    # Sort inactive entries to the end. The mesh block can start anywhere
+    # in the contact buffer and its extent is known only on the device.
+    key = wp.int64(0x7FFFFFFFFFFFFFFF)
+    if row >= begin[0] and row < count[0]:
+        feature = features[row]
+        if major:
+            key = (wp.int64(feature[0]) << wp.int64(32)) | wp.int64(shapes[row])
+        else:
+            key = (wp.int64(feature[1]) << wp.int64(32)) | wp.int64(feature[2])
+    keys[i] = key
+
+
+@wp.kernel(enable_backward=False)
+def _gather_mesh_features(
+    begin: wp.array[int],
+    count: wp.array[int],
+    order: wp.array[int],
+    features: wp.array[wp.vec3i],
+    shapes: wp.array[int],
+    params: wp.array[float],
+    sorted_features: wp.array[wp.vec3i],
+    sorted_shapes: wp.array[int],
+    sorted_params: wp.array[float],
+):
+    i = wp.tid()
+    if i < begin[0] or i >= count[0]:
+        return
+    src = order[i - begin[0]]
+    sorted_features[i] = features[src]
+    sorted_shapes[i] = shapes[src]
+    # Only depth probes write a parameter. Other slots can contain an old probe.
+    depth = (features[src][0] & _MESH_FEATURE_FAMILY_MASK) == _MESH_FEATURE_EE_DEPTH
+    sorted_params[i] = params[src] if depth else 0.0
+
+
+class MeshContactSorter:
+    """Order mesh features before differentiable geometry evaluation."""
+
+    def __init__(self, capacity: int, device: wp.Device):
+        self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
+        self.order = wp.empty(2 * capacity, dtype=int, device=device)
+        self.features = wp.empty(capacity, dtype=wp.vec3i, device=device)
+        self.shapes = wp.empty(capacity, dtype=int, device=device)
+        self.params = wp.zeros(capacity, dtype=float, device=device)
+
+    def sort(self, contacts: Contacts):
+        # Each feature pair emits at most one row per family and shape.
+        # Two stable passes keep full-width IDs and avoid a host count read.
+        capacity = contacts.soft_contact_max
+        bounds = [contacts._soft_contact_mesh_state, contacts.soft_contact_count]
+        for major in (False, True):
+            wp.launch(
+                _mesh_sort_keys,
+                dim=capacity,
+                inputs=[*bounds, self.features, self.shapes, major, self.keys, self.order],
+                device=contacts.device,
+                record_tape=False,
+            )
+            wp.utils.radix_sort_pairs(self.keys, self.order, capacity)
+        wp.launch(
+            _gather_mesh_features,
+            dim=capacity,
+            inputs=[*bounds, self.order, self.features, self.shapes, self.params],
+            outputs=[
+                contacts._soft_contact_mesh_features,
+                contacts.soft_contact_shape,
+                contacts._soft_contact_mesh_params,
+            ],
+            device=contacts.device,
+            record_tape=False,
+        )
+
+
+def launch_soft_mesh_contacts(
+    *, model: Model, state: State, contacts: Contacts, gap: float, data, sorter: MeshContactSorter | None = None
+):
+    """Append mesh contacts and evaluate geometry in final slot order."""
     device = model.device
     vt_pairs = data.vertex_pairs
     rigid_vertex_table, _vertex_normals, rigid_edge_table, _edge_normals = data.rigid_features
@@ -1242,6 +1336,10 @@ def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts,
     features = contacts._soft_contact_mesh_features
     params = contacts._soft_contact_mesh_params
     contact_shapes = contacts.soft_contact_shape
+    if sorter is not None:
+        if contacts.soft_contact_max != sorter.features.size:
+            raise ValueError("Deterministic mesh contacts require the pipeline's soft_contact_max.")
+        features, contact_shapes, params = sorter.features, sorter.shapes, sorter.params
     n_vt = int(vt_pairs.shape[0])
     n_tv = int(rigid_vertex_table.shape[0])
     n_ee = int(rigid_edge_table.shape[0])
@@ -1376,6 +1474,8 @@ def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts,
     )
     if contact_max == 0:
         return
+    if sorter is not None:
+        sorter.sort(contacts)
     _launch_evaluate_mesh_contacts(model, state, contacts, data)
 
 
@@ -1445,7 +1545,7 @@ def mesh_contact_valid(
     shape_transform: wp.array[wp.transform],
     shape_body: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     rigid_vertex_table: wp.array[wp.vec2i],
     rigid_edge_table: wp.array[wp.vec3i],
     face_offsets: wp.array[int],
@@ -1536,7 +1636,7 @@ class _SoftContactFilterData:
     shape_transform: wp.array[wp.transform]
     shape_body: wp.array[wp.int32]
     shape_scale: wp.array[wp.vec3]
-    shape_source_ptr: wp.array[wp.uint64]
+    shape_source_ptr: wp.array[wp.handle]
     rigid_vertex_table: wp.array[wp.vec2i]
     rigid_edge_table: wp.array[wp.vec3i]
     face_offsets: wp.array[int]
@@ -1645,8 +1745,11 @@ class MeshContactData:
 
     @property
     def edge_edge_parallel_epsilon(self) -> float:
-        """Angular tolerance for choosing an edge cross product as a reference normal."""
-        return self.detector.edge_edge_parallel_epsilon if self.detector is not None else 1.0e-5
+        """Keep the legacy sine threshold for a shared detector with an explicit positive cutoff."""
+        if self.detector is not None and self.detector.edge_edge_parallel_epsilon > 0.0:
+            return self.detector.edge_edge_parallel_epsilon
+        # A zero squared-length cutoff must not disable the angular guard.
+        return 1.0e-5
 
     def __init__(
         self,

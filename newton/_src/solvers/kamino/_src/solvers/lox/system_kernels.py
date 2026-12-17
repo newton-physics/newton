@@ -10,8 +10,6 @@ the row order of the factorization once it is known. The consensus body weights 
 ``M = diag(m I_3, I_world)``, referenced at the body's center of mass.
 """
 
-from __future__ import annotations
-
 from functools import cache
 from typing import Any
 
@@ -49,7 +47,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -100,6 +98,16 @@ class ProjectionWeights:
     """Twist response ``W^-1 J^T`` of each box row on its bodies A and B."""
     contact_response: wp.array2d[mat36f]
     """Transposed twist response ``J W^-1`` of each contact on its bodies A and B."""
+    contact_world: wp.array[wp.int32]
+    """World of each contact row, with a proximal target."""
+    contact_proximal_target: wp.array[wp.vec3f]
+    """Proximal target of each contact for the first splitting iterations, or ``None``."""
+    iteration_count: wp.array[wp.int32]
+    """Splitting iterations performed so far by each world, with a proximal target."""
+    proximal_iterations: wp.int32
+    """Number of first splitting iterations whose local contact solves pull toward the proximal target."""
+    proximal_weight: wp.float32
+    """Fraction ``r / (1 + r)`` of the regularized local diagonal that forms the proximal weight ``R``."""
 
 
 @wp.func

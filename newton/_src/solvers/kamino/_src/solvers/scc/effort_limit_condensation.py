@@ -9,8 +9,6 @@ the original bounds and projection law before replacing the original solve.
 Rejected worlds retain their original inputs for ordinary PGS.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
@@ -25,7 +23,14 @@ from .projections import (
 from .sparse_kernels import COMPACT_SCHUR_PGS_BLOCK_DIM, make_compact_schur_pgs_kernel
 from .types import SCCConfigStruct, SCCStatus
 
-wp.set_module_options({"enable_backward": False, "enable_mathdx_solver": False, "enable_mathdx_gemm": False})
+wp.set_module_options(
+    {
+        "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+        "enable_backward": False,
+        "enable_mathdx_solver": False,
+        "enable_mathdx_gemm": False,
+    }
+)
 
 
 @wp.struct

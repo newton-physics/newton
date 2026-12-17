@@ -3,10 +3,13 @@
 
 """Loop closures, mimic joints, pre-elimination, springs, free roots and resets of SolverSteel."""
 
+import contextlib
 import functools
 import inspect
+import itertools
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -14,6 +17,7 @@ import warp as wp
 import newton
 from newton._src.core.types import MAXVAL
 from newton._src.solvers.steel import kernels as steel_kernels
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -30,6 +34,7 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _build_two_revolute_chain,
     _loop_anchor_gap,
+    _tree,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
@@ -132,6 +137,108 @@ def test_loop_closure_is_enforced(test, device):
     test.assertLess(gap, 2.0e-3, f"loop anchor gap {gap * 1e3:.2f} mm: four-bar not closed")
 
 
+def test_open_closure_at_a_singular_pose_closes(test, device):
+    """Close a loop authored 1.9 m open along the axis of a straight chain, which the tree cannot move to first order."""
+    model = _tree(device, 7, loop=True)
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            peak = 0.0
+            for _ in range(120):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                peak = max(peak, float(np.abs(state_0.body_qd.numpy()).max()))
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()).all())
+            test.assertLess(peak, 100.0)
+            test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
+
+
+def test_far_open_hinge_closure_closes(test, device):
+    """Close a REVOLUTE loop authored 1.9 m open, whose point and hinge rows saturate by different amounts."""
+    model = _tree(device, 7, loop=True, loop_hinge=True, loop_anchor=(0.1656, 0.0, -0.0928))
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination, baumgarte=0.2)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            for _ in range(240):
+                solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
+
+
+def _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform):
+    """Two revolute links hanging from the world, with a BALL or REVOLUTE closure from the world to the second."""
+    b = newton.ModelBuilder()
+    links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+    joints = [
+        b.add_joint_revolute(
+            -1 if i == 0 else links[0],
+            link,
+            axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
+            parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
+            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        )
+        for i, link in enumerate(links)
+    ]
+    b.add_articulation(joints)
+    if closure == "ball":
+        b.add_joint_ball(-1, links[1], parent_xform=parent_xform, child_xform=child_xform)
+    else:
+        b.add_joint_revolute(-1, links[1], axis=(0.0, 0.0, 1.0), parent_xform=parent_xform, child_xform=child_xform)
+    return b.finalize(device=device)
+
+
+def test_nan_world_anchor_reaches_the_state(test, device):
+    """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
+
+    A BALL closure's NaN anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches
+    only its hinge rows.
+    """
+    nan = float("nan")
+    ident = wp.quat_identity()
+    anchors = {
+        "ball": (wp.transform((nan, 0.0, 1.2), ident), wp.transform((0.0, 0.0, -0.1), ident)),
+        "revolute": (wp.transform((0.0, 0.0, 1.2), ident), wp.transform((0.0, 0.0, -0.1), wp.quat(nan, 0.0, 0.0, 1.0))),
+    }
+    for closure, (parent_xform, child_xform) in anchors.items():
+        with test.subTest(closure=closure):
+            model = _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform)
+            solver = SolverSteel(model)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
+
+
+def test_nan_closure_jacobian_leaves_the_row_inert(test, device):
+    """Leave a world-parent closure row inert when a NaN anchor makes its Jacobian non-finite, as a degenerate row.
+
+    A NaN child anchor position (BALL) reaches the point rows' lever arms, and a NaN parent anchor rotation (REVOLUTE)
+    the hinge rows' directions; both rows are dropped, so the state stays finite.
+    """
+    nan = float("nan")
+    ident = wp.quat_identity()
+    anchors = {
+        "ball": (wp.transform((0.0, 0.0, 1.2), ident), wp.transform((nan, 0.0, -0.1), ident)),
+        "revolute": (wp.transform((0.0, 0.0, 1.2), wp.quat(nan, 0.0, 0.0, 1.0)), wp.transform((0.0, 0.0, -0.1), ident)),
+    }
+    for closure, (parent_xform, child_xform) in anchors.items():
+        with test.subTest(closure=closure):
+            model = _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform)
+            solver = SolverSteel(model)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertTrue(np.isfinite(state_1.body_qd.numpy()).all())
+
+
 def test_rocker_follows_crank(test, device):
     """Move the undriven rocker coherently with the driven crank through the loop."""
     _, _, state = _run(device, steps=720, crank_target=0.6)
@@ -198,7 +305,7 @@ def test_connect_ownership_survives_interleaved_articulation(test, device):
 def check_standalone_world_root_is_not_loop_joint(test, device, **solver_kwargs):
     """An unrelated unowned world-root joint is not a closure."""
     b, standalone_joint = _build_standalone_world_root()
-    model = b.finalize(device=device)
+    model = b.finalize(device=device, skip_validation_joints=True)
     test.assertEqual(model.joint_articulation.numpy().tolist(), [0, -1])
     test.assertEqual(standalone_joint, 1)
     solver = SolverSteel(model, **solver_kwargs)
@@ -373,6 +480,38 @@ def test_world_parent_closure_holds_hanging_load(test, device):
     test.assertLess(np.linalg.norm(bq[load, :3] - (np.array([0.0, 0.0, 1.0]) + _REL_P)), 3.0e-3)
     for gap in _anchor_gaps(model, state_0, joints):
         test.assertLess(gap, 3.0e-3)
+
+
+def test_world_parent_closure_holds_distance_root(test, device):
+    """Keep a world closure shut while a root DISTANCE joint pulls its anchor back from past its bound."""
+    cap, start = 0.005, 0.02
+    child_anchor = np.array([0.0, 0.0, -0.2])
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = b.add_link(mass=1.0, com=wp.vec3(0.05, 0.0, -0.1), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    b.add_articulation([b.add_joint_distance(-1, body, max_distance=cap)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        closure = b.add_joint_ball(
+            -1,
+            body,
+            parent_xform=wp.transform(wp.vec3(*(child_anchor + np.array([0.0, start, 0.0]))), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(*child_anchor), wp.quat_identity()),
+        )
+    # The anchor starts past the bound with the closure shut.
+    b.joint_q[0:3] = [0.0, start, 0.0]
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    gaps = []
+    for _ in range(120):
+        solver.step(state_0, state_1, control, None, 1.0 / 480.0)
+        state_0, state_1 = state_1, state_0
+        gaps.extend(_anchor_gaps(model, state_0, [closure]))
+    test.assertTrue(np.isfinite(gaps).all())
+    test.assertLess(max(gaps), 3.0e-3)
+    test.assertAlmostEqual(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])), cap, delta=1.0e-4)
 
 
 def test_model_edits_release_and_reanchor_closures(test, device):
@@ -1130,8 +1269,18 @@ for _name in (
 
 
 for _name in (
+    "test_open_closure_at_a_singular_pose_closes",
+    "test_far_open_hinge_closure_closes",
+    "test_nan_world_anchor_reaches_the_state",
+    "test_nan_closure_jacobian_leaves_the_row_inert",
+):
+    add_function_test(TestSteelConnect, _name, globals()[_name], devices=get_test_devices())
+
+
+for _name in (
     "test_kinematic_parent_closure_carries_load",
     "test_world_parent_closure_holds_hanging_load",
+    "test_world_parent_closure_holds_distance_root",
     "test_model_edits_release_and_reanchor_closures",
     "test_disabled_loop_joint_starts_released",
     "test_kinematic_parent_turning_dynamic_is_rejected",
@@ -1195,8 +1344,9 @@ class TestPreeliminationKernels(unittest.TestCase):
         # A world anchor and one rotational child DOF with a 2 mm lever arm.
         wp.launch(
             steel_kernels.populate_connect_J_for_size,
-            dim=1,
+            dim=steel_kernels.CONNECT_MAX_ROWS,
             inputs=[
+                arr([0]),
                 arr([0]),
                 arr([0]),
                 arr([0]),
@@ -1219,7 +1369,13 @@ class TestPreeliminationKernels(unittest.TestCase):
                 arr([-1]),
                 arr([0, 1]),
                 arr([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], wp.spatial_vector),
-                wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
+                wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                wp.zeros(1, dtype=wp.vec3, device=device),  # joint pivot: the hinge at the origin
+                arr([int(newton.JointType.REVOLUTE)]),  # joint_type
+                arr([0]),  # articulation_start
+                arr([0]),  # joint_child
+                arr([0]),  # body_to_articulation
             ],
             outputs=[
                 J,
@@ -1230,6 +1386,7 @@ class TestPreeliminationKernels(unittest.TestCase):
                 target,
                 inv_norm,
                 wp.zeros(1, dtype=int, device=device),
+                wp.zeros((1, 2), dtype=wp.vec3, device=device),
             ],
             device=device,
         )
@@ -1345,11 +1502,9 @@ def _run_four_bar(device, steps: int = 720, crank_target: float = 0.6, iteration
 def _build_overcapacity_mixed_bilateral_model(device):
     """Build one articulation with three connect rows and six mimic rows."""
     builder = _build_four_bar()
-    # Six rows on one follower need the deprecated API; joint-owned mimics allow one per joint.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for index in range(6):
-            builder.add_constraint_mimic(joint0=1, joint1=0, coef0=0.0, coef1=1.0, label=f"mimic_{index}")
+    # Six rows on one follower need joint equalities; joint-owned mimics allow one per joint.
+    for _ in range(6):
+        newton.solvers.mujoco.add_equality_joint(builder, 1, 0)
     return builder.finalize(device=device)
 
 
@@ -1771,8 +1926,8 @@ def _run_model(model, leader_target: float, steps: int, **solver_kwargs):
     return solver, state_0.joint_q.numpy()
 
 
-def _run_chain(device, coef0: float, coef1: float, leader_target: float, steps: int = 600, legacy: bool = False):
-    builder, _, _ = _build_two_revolute_chain(coef0, coef1, legacy=legacy)
+def _run_chain(device, coef0: float, coef1: float, leader_target: float, steps: int = 600, equality: bool = False):
+    builder, _, _ = _build_two_revolute_chain(coef0, coef1, equality=equality)
     return _run_model(builder.finalize(device=device), leader_target, steps)
 
 
@@ -1809,18 +1964,7 @@ def check_scalar_and_d6_mimic_coordinate_maps(test, device, **solver_kwargs):
             ):
                 expected = np.arange(int(start.numpy()[joint]), int(start.numpy()[joint]) + dimensions)
                 np.testing.assert_array_equal(getattr(solver, f"_mimic_{suffix}").numpy(), expected)
-            np.testing.assert_array_equal(solver._mimic_legacy.numpy(), np.full(dimensions, -1))
-
-
-def check_invalid_legacy_mimic_keeps_precedence(test, device, **solver_kwargs):
-    """A legacy mimic replaces the joint-owned mimic of its follower, also when it is rejected."""
-    builder, leader, follower = _build_mimic_layout(newton.JointType.BALL)
-    with test.assertWarns(DeprecationWarning):
-        builder.add_constraint_mimic(joint0=follower, joint1=leader)
-    model = builder.finalize(device=device)
-    # The legacy entry is checked instead of the joint-owned BALL mimic it replaces.
-    with test.assertRaisesRegex(NotImplementedError, "must couple REVOLUTE or PRISMATIC"):
-        SolverSteel(model, **solver_kwargs)
+            np.testing.assert_array_equal(solver._mimic_equality.numpy(), np.full(dimensions, -1))
 
 
 def test_reject_quaternion_mimics_at_construction(test, device):
@@ -1833,22 +1977,15 @@ def test_scalar_and_d6_mimic_coordinate_maps(test, device):
     check_scalar_and_d6_mimic_coordinate_maps(test, device, solve_mode="serial")
 
 
-def test_invalid_legacy_mimic_keeps_precedence(test, device):
-    """Validate a legacy mimic entry in place of the joint-owned mimic it replaces."""
-    check_invalid_legacy_mimic_keeps_precedence(test, device, solve_mode="serial")
-
-
 def test_cross_articulation_mimic_is_rejected(test, device):
-    """Reject a mimic between two articulations instead of ignoring it."""
+    """Reject a joint equality between two articulations instead of ignoring it."""
     template, j_leader, j_follower = _build_two_revolute_chain(0.0, 1.0)
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     builder.add_builder(template)
     builder.add_builder(template)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        # The follower of the second copy mimics the leader of the first copy.
-        builder.add_constraint_mimic(joint0=j_follower + 2, joint1=j_leader, coef0=0.0, coef1=1.0)
-    with test.assertRaisesRegex(NotImplementedError, "different articulations"):
+    # The follower of the second copy follows the leader of the first copy.
+    newton.solvers.mujoco.add_equality_joint(builder, j_follower + 2, j_leader)
+    with test.assertRaisesRegex(NotImplementedError, "of one articulation"):
         SolverSteel(builder.finalize(device=device))
 
 
@@ -1859,27 +1996,20 @@ def test_identity_mimic_tracks_leader(test, device):
     test.assertAlmostEqual(q[1], q[0], delta=0.02)
 
 
-def test_legacy_constraint_mimic_tracks_leader(test, device):
-    """Couple the follower through the deprecated mimic constraints."""
-    _, q = _run_chain(device, coef0=0.1, coef1=-0.5, leader_target=0.6, legacy=True)
+def test_joint_equality_tracks_leader(test, device):
+    """Couple the follower through a MuJoCo joint equality row."""
+    _, q = _run_chain(device, coef0=0.1, coef1=-0.5, leader_target=0.6, equality=True)
     test.assertAlmostEqual(q[1], 0.1 - 0.5 * q[0], delta=0.02)
 
 
-def test_legacy_constraint_overrides_joint_mimic(test, device):
-    """Replace the follower's joint-owned mimic with a legacy constraint on it, as in SolverMuJoCo."""
-    builder, j_leader, j_follower = _build_two_revolute_chain(coef0=0.0, coef1=1.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        builder.add_constraint_mimic(joint0=j_follower, joint1=j_leader, coef0=0.1, coef1=-0.5)
-    solver, q = _run_model(builder.finalize(device=device), leader_target=0.6, steps=600)
-    test.assertEqual(solver._mimic_count, 1)
-    test.assertEqual(solver._mimic_legacy.numpy().tolist(), [0])
-    test.assertAlmostEqual(q[1], 0.1 - 0.5 * q[0], delta=0.02)
+def _has_mimic_row(solver) -> bool:
+    row_types = solver._row_type.numpy()
+    counts = solver._constraint_count.numpy()
+    return any(PGS_CONSTRAINT_TYPE_MIMIC in row_types[w, : counts[w]] for w in range(row_types.shape[0]))
 
 
-def test_runtime_coefficient_change(test, device):
-    """Read joint-owned coefficients every step, also from a captured graph."""
-    builder, _, follower = _build_two_revolute_chain(0.0, 1.0)
+def _check_runtime_coefficient_change(test, device, equality: bool):
+    builder, _, follower = _build_two_revolute_chain(0.0, 1.0, equality=equality)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, iterations=16, baumgarte=0.1)
     state_0, state_1 = model.state(), model.state()
@@ -1901,23 +2031,44 @@ def test_runtime_coefficient_change(test, device):
     q = state_0.joint_q.numpy()
     test.assertAlmostEqual(q[1], q[0], delta=0.02)
 
-    coeffs = model.joint_mimic_coeffs.numpy()
-    coeffs[follower] = (0.1, -0.5)
-    model.joint_mimic_coeffs.assign(coeffs)
+    if equality:
+        coeffs = model.mujoco.equality_constraint_polycoef.numpy()
+        coeffs[0, :2] = (0.1, -0.5)
+        model.mujoco.equality_constraint_polycoef.assign(coeffs)
+    else:
+        coeffs = model.joint_mimic_coeffs.numpy()
+        coeffs[follower] = (0.1, -0.5)
+        model.joint_mimic_coeffs.assign(coeffs)
     for _ in range(150):
         wp.capture_launch(capture.graph)
     q = state_0.joint_q.numpy()
     test.assertTrue(np.isfinite(q).all())
     test.assertAlmostEqual(q[1], 0.1 - 0.5 * q[0], delta=0.02)
+    if not equality:
+        return
+
+    model.mujoco.equality_constraint_enabled.fill_(False)
+    wp.capture_launch(capture.graph)
+    test.assertFalse(_has_mimic_row(solver))
+
+    # A replaced array takes effect with an eager notification.
+    model.mujoco.equality_constraint_enabled = wp.ones(1, dtype=wp.bool, device=device)
+    solver.notify_model_changed(newton.ModelFlags.CONSTRAINT_PROPERTIES)
+    solver.step(state_0, state_1, control, None, DT)
+    test.assertTrue(_has_mimic_row(solver))
+
+
+def test_runtime_coefficient_change(test, device):
+    """Read mimic coefficients and equality enabled flags every step, also from a captured graph."""
+    for equality in (False, True):
+        with test.subTest(equality=equality):
+            _check_runtime_coefficient_change(test, device, equality)
 
 
 def test_mimic_row_is_assembled(test, device):
     """Assemble a mimic row that carries the coupling."""
     solver, _ = _run_chain(device, coef0=0.0, coef1=1.0, leader_target=0.5, steps=10)
-    row_types = solver._row_type.numpy()
-    counts = solver._constraint_count.numpy()
-    rows = [int(t) for w in range(row_types.shape[0]) for t in row_types[w, : counts[w]]]
-    test.assertIn(PGS_CONSTRAINT_TYPE_MIMIC, rows)
+    test.assertTrue(_has_mimic_row(solver))
 
 
 def test_replicated_mimics_have_articulation_local_ranges(test, device):
@@ -1931,9 +2082,8 @@ def test_replicated_mimics_have_articulation_local_ranges(test, device):
 
 
 def test_disabled_mimic_is_ignored(test, device):
-    """Leave the follower joint uncoupled under a disabled legacy mimic constraint."""
-    builder, _, _ = _build_two_revolute_chain(0.0, 1.0, legacy=True)
-    builder.constraint_mimic_enabled[0] = False
+    """Leave the follower joint uncoupled under a disabled joint equality row."""
+    builder, _, _ = _build_two_revolute_chain(0.0, 1.0, equality=True, enabled=False)
     _, q = _run_model(builder.finalize(device=device), leader_target=0.5, steps=600)
     test.assertAlmostEqual(q[0], 0.5, delta=0.05)
     # The undriven follower swings freely; it must not sit at the leader angle.
@@ -1952,10 +2102,8 @@ def test_mimic_row_overflow_is_reported(test, device):
     test.assertEqual(int(solver._mimic_slot.numpy()[0]), 0)
     test.assertFalse(bool(solver.constraint_overflow.numpy()[0]))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        # A second, consistent row on the other joint (identity coupling in both directions).
-        builder.add_constraint_mimic(joint0=0, joint1=1, coef0=0.0, coef1=1.0)
+    # A second, consistent row on the other joint (identity coupling in both directions).
+    newton.solvers.mujoco.add_equality_joint(builder, 0, 1)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, **options)
     state_0, state_1 = model.state(), model.state()
@@ -1977,7 +2125,6 @@ class TestSteelMimic(unittest.TestCase):
 for _name in (
     "test_reject_quaternion_mimics_at_construction",
     "test_scalar_and_d6_mimic_coordinate_maps",
-    "test_invalid_legacy_mimic_keeps_precedence",
     "test_cross_articulation_mimic_is_rejected",
 ):
     add_function_test(TestSteelMimicLayout, _name, globals()[_name], devices=cuda_devices)
@@ -1985,8 +2132,7 @@ for _name in (
 
 for _name in (
     "test_identity_mimic_tracks_leader",
-    "test_legacy_constraint_mimic_tracks_leader",
-    "test_legacy_constraint_overrides_joint_mimic",
+    "test_joint_equality_tracks_leader",
     "test_runtime_coefficient_change",
     "test_mimic_row_is_assembled",
     "test_replicated_mimics_have_articulation_local_ranges",
@@ -2269,7 +2415,7 @@ def test_captured_spring_notifications_apply_in_place_edits(test, device):
 
 
 def test_springs_skip_unsupported_joint_types(test, device, solve_mode="serial"):
-    """Keep stiffness only on tree PRISMATIC, REVOLUTE and D6 DOFs, across construction and notifications."""
+    """Keep stiffness only on tree PRISMATIC, REVOLUTE and D6 DOFs and warn about the rest, across construction and notifications."""
     builder, loop_joint = _build_square_loop("revolute")
     inertia = wp.mat33(np.eye(3) * 0.01)
     links = [
@@ -2285,20 +2431,41 @@ def test_springs_skip_unsupported_joint_types(test, device, solve_mode="serial")
         builder.add_joint_revolute(parent=links[1], child=links[2], parent_xform=hinge, axis=newton.Axis.Z),
     ]
     builder.add_articulation(joints)
+    # A REVOLUTE joint in no articulation, whose child is in none either, is not simulated.
+    unowned_link = builder.add_link(
+        xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), mass=0.5, inertia=inertia
+    )
+    builder.add_joint_revolute(parent=-1, child=unowned_link, axis=newton.Axis.Z)
     builder.joint_stiffness = [5.0] * builder.joint_dof_count
-    model = builder.finalize(device=device)
-    # The square's four tree hinges and the finger hinge carry springs; the loop, FREE and BALL joints do not.
+    model = builder.finalize(device=device, skip_validation_joints=True)
+    # The square's four tree hinges and the finger hinge carry springs; the loop, FREE, BALL and unowned joints do not.
     qd_start = model.joint_qd_start.numpy()
     sprung = np.zeros(model.joint_dof_count, dtype=bool)
     sprung[qd_start[joints[2]]] = True
     sprung[: qd_start[loop_joint]] = True
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", newton.NewtonWarning)
-        solver = SolverSteel(model, solve_mode=solve_mode)
-        np.testing.assert_array_equal(solver._passive_spring_stiffness.numpy(), np.where(sprung, 5.0, 0.0))
-        model.joint_stiffness.fill_(7.0)
-        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+    def warnings_of(call, *patterns):
+        """Run ``call`` and assert it emits exactly one NewtonWarning per pattern, in order."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = call()
+        test.assertEqual([w.category for w in caught], [newton.NewtonWarning] * len(patterns), caught)
+        for w, pattern in zip(caught, patterns, strict=True):
+            test.assertRegex(str(w.message), pattern)
+        return result
+
+    # The REVOLUTE loop warns about its own inputs; the FREE, BALL and unowned joints' 10 DOFs warn here.
+    expected = ("loop-closing REVOLUTE joint .* spring stiffness", "stiffness on 10 DOF")
+    solver = warnings_of(lambda: SolverSteel(model, solve_mode=solve_mode), *expected)
+    np.testing.assert_array_equal(solver._passive_spring_stiffness.numpy(), np.where(sprung, 5.0, 0.0))
+    model.joint_stiffness.fill_(7.0)
+    warnings_of(lambda: solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES), *expected)
     np.testing.assert_array_equal(solver._passive_spring_stiffness.numpy(), np.where(sprung, 7.0, 0.0))
+
+    builder, _ = _build_square_loop("ball")
+    builder.joint_stiffness = [5.0] * builder.joint_dof_count
+    model = builder.finalize(device=device)
+    warnings_of(lambda: SolverSteel(model, solve_mode=solve_mode), "stiffness on 3 DOF")
 
 
 def test_registration_adds_no_spring_attributes(test, device):
@@ -2940,7 +3107,8 @@ def test_compact_root_metadata_includes_standalone_joint(test, device, solve_mod
     nested = builder.add_joint_free(child, parent=root_a)
     joint_b = builder.add_joint_free(root_b)
     builder.add_articulation([joint_a, nested])
-    solver = SolverSteel(builder.finalize(device=device), solve_mode=solve_mode)
+    # joint_b is deliberately outside every articulation.
+    solver = SolverSteel(builder.finalize(device=device, skip_validation_joints=True), solve_mode=solve_mode)
     np.testing.assert_array_equal(solver._free_root_joint_indices.numpy(), (joint_a, joint_b))
 
 
@@ -3507,13 +3675,286 @@ def test_free_and_distance_roots_use_com_twists(test, device, **solver_kwargs):
             model = builder.finalize(device=device)
             joint_qd = np.array((*V_COM, 0.4, -0.6, 1.1))
             state = _fk_state(model, model.joint_q.numpy(), joint_qd)
-            origin, v_s, a_s, motion = _stage1_motion(SolverSteel(model, **solver_kwargs), model, state)
+            solver = SolverSteel(model, enable_joint_limits=False, **solver_kwargs)
+            origin, v_s, a_s, motion = _stage1_motion(solver, model, state)
 
             com_world = wp.transform_point(wp.transform(*state.body_q.numpy()[0]), wp.vec3(*COM_LOCAL))
             np.testing.assert_allclose(origin, com_world, rtol=0.0, atol=1e-5)
             np.testing.assert_allclose(motion, np.eye(6), rtol=0.0, atol=0.0)
             np.testing.assert_allclose(v_s[0], joint_qd, rtol=0.0, atol=1e-6)
             np.testing.assert_allclose(a_s[0], 0.0, rtol=0.0, atol=1e-6)
+
+
+# Torque-free spin about a non-principal axis plus a drift, for the FREE joints that are not their articulation's root.
+OMEGA_non_root_free = (3.0, 2.0, 1.0)
+
+
+V_non_root_free = (0.5, -0.2, 0.1)
+
+
+INERTIA_non_root_free = np.diag((0.1, 0.2, 0.3))
+
+
+def _build_non_root_free(device, layout, kind="free"):
+    """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
+
+    ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``),
+    whose second revolute link branches the tree. Every layout is branched, so ``parallel_tree`` gets a tree plan.
+    The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
+    world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
+    """
+    builder = _new_builder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(*INERTIA_non_root_free.flatten())
+
+    def link(x, y):
+        return builder.add_link(
+            xform=wp.transform((x, y, 1.0), wp.quat_identity()), mass=1.3, com=wp.vec3(*COM_LOCAL), inertia=inertia
+        )
+
+    root = link(1.5, 0.0)
+    if layout == "after_fixed_root":
+        joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((1.5, 0.0, 1.0), wp.quat_identity()))]
+    else:
+        joints = [builder.add_joint_free(root)]
+    parent, anchor = -1, wp.transform_identity()
+    if layout == "below_moving_link":
+        parent = link(1.5, 0.5)
+        tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3)
+        joints.append(
+            builder.add_joint_revolute(
+                root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
+            )
+        )
+        branch = link(1.5, -0.5)
+        joints.append(
+            builder.add_joint_revolute(
+                root, branch, axis=newton.Axis.X, parent_xform=wp.transform((0.0, -0.5, 0.0), wp.quat_identity())
+            )
+        )
+        anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+    body = link(0.0, 0.0)
+    joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    model.steel.rigid_body_angular_damping.zero_()
+    model.steel.rigid_body_linear_damping.zero_()
+
+    joint_qd = model.joint_qd.numpy()
+    if layout != "after_fixed_root":
+        joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
+    if layout == "below_moving_link":
+        joint_qd[6:8] = (1.5, -0.8)
+    model.joint_qd.assign(joint_qd)
+    # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    body_qd = state.body_qd.numpy()
+    body_qd[body] = (*V_non_root_free, *OMEGA_non_root_free)
+    state.body_qd.assign(body_qd)
+    newton.eval_ik(model, state, model.joint_q, model.joint_qd)
+    return model, body
+
+
+def _rigid_body_invariants(model, state, body):
+    """COM position, COM velocity, angular momentum about the COM and kinetic energy of ``body``, in world."""
+    pose = wp.transform(*state.body_q.numpy()[body])
+    rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(pose)), dtype=np.float64).reshape(3, 3)
+    com = np.asarray(wp.transform_point(pose, wp.vec3(*model.body_com.numpy()[body])), dtype=np.float64)
+    twist = state.body_qd.numpy()[body].astype(np.float64)
+    inertia = rotation @ model.body_inertia.numpy()[body].astype(np.float64) @ rotation.T
+    mass = float(model.body_mass.numpy()[body])
+    momentum = inertia @ twist[3:]
+    energy = 0.5 * mass * twist[:3] @ twist[:3] + 0.5 * twist[3:] @ momentum
+    return com, twist[:3], momentum, energy
+
+
+def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
+    """Reference every FREE and DISTANCE joint's twist at its child COM, not only the articulation root's.
+
+    The forward pass must reproduce eval_fk's body twists at the solve origin, and each such joint's motion
+    subspace, moved to its child COM, must be the parent anchor's axes.
+    """
+    for kind, layout in itertools.product(
+        ("free", "distance"), ("after_fixed_root", "second_free_root", "below_moving_link")
+    ):
+        with test.subTest(kind=kind, layout=layout):
+            model, body = _build_non_root_free(device, layout, kind)
+            state = _fk_state(model, model.joint_q.numpy(), model.joint_qd.numpy())
+            origin, v_s, _, motion = _stage1_motion(SolverSteel(model, **solver_kwargs), model, state)
+            np.testing.assert_allclose(v_s, _spatial_velocity_at(model, state, origin), rtol=0.0, atol=1e-5)
+
+            joint = int(np.flatnonzero(model.joint_child.numpy() == body)[0])
+            parent = int(model.joint_parent.numpy()[joint])
+            anchor = wp.transform(*model.joint_X_p.numpy()[joint])
+            if parent >= 0:
+                anchor = wp.transform(*state.body_q.numpy()[parent]) * anchor
+            rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(anchor))).reshape(3, 3)
+            com = _rigid_body_invariants(model, state, body)[0]
+            start = int(model.joint_qd_start.numpy()[joint])
+            columns = motion[start : start + 6].astype(np.float64)
+            at_com = columns.copy()
+            at_com[:, :3] += np.cross(columns[:, 3:], com - origin)
+            expected = np.zeros((6, 6))
+            expected[:3, :3] = rotation.T
+            expected[3:, 3:] = rotation.T
+            np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
+
+
+def _non_root_free_drift(test, device, layout, dt, duration, **solver_kwargs):
+    """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
+
+    Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
+    momentum and kinetic energy stay constant, whatever its articulation's other bodies do. The drifts are the
+    COM velocity, COM position, angular momentum and energy errors, each relative to its own initial scale.
+    """
+    model, body = _build_non_root_free(device, layout)
+    solver = SolverSteel(model, **solver_kwargs)
+    test.assertEqual(solver._tree_plan is not None, solver_kwargs.get("parallel_tree", False))
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    com_0, velocity_0, momentum_0, energy_0 = _rigid_body_invariants(model, state_0, body)
+    steps = round(duration / dt)
+    for _ in range(steps):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+    com, velocity, momentum, energy = _rigid_body_invariants(model, state_0, body)
+    speed = np.linalg.norm(velocity_0)
+    return np.array(
+        (
+            np.linalg.norm(velocity - velocity_0) / speed,
+            np.linalg.norm(com - com_0 - velocity_0 * steps * dt) / (speed * steps * dt),
+            np.linalg.norm(momentum - momentum_0) / np.linalg.norm(momentum_0),
+            abs(energy / energy_0 - 1.0),
+        )
+    )
+
+
+def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
+    """Converge a torque-free body on a non-root FREE joint to its exact rigid-body motion as the step shrinks.
+
+    The integrator is first order, so quartering the step must cut every drift about fourfold (or leave it at
+    float32 roundoff). A twist read at the articulation origin instead adds a step-independent acceleration,
+    ``-(alpha x r + omega x (omega x r))`` for the lever ``r`` from that origin to the body's COM.
+    """
+    for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
+        with test.subTest(layout=layout):
+            coarse = _non_root_free_drift(test, device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(test, device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
+
+
+def _build_jointless_parent_loop(device, world_parent=False, worlds=2):
+    """Build a hanging parallelogram whose second pivot is a massless link without a joint; return the model.
+
+    The root link hangs from the world and carries the coupler and a side branch; the follower hangs from the
+    jointless link, whose body index lies inside the articulation's bodies, and a BALL closure joins the coupler
+    to it. With ``world_parent`` the follower hangs from the world at the link's pose instead, and the link is
+    left out. Each world is a copy spaced 2 m along x.
+    """
+    template = newton.ModelBuilder()
+    inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.03)
+    pivot_xform = wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity())
+    root = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+    pivot = -1 if world_parent else template.add_link(mass=0.0, xform=pivot_xform)
+    coupler = template.add_link(mass=0.5, inertia=inertia, com=wp.vec3(0.2, 0.0, 0.0))
+    branch = template.add_link(mass=0.3, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.1))
+    follower = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+
+    def revolute(parent, child, parent_xform):
+        return template.add_joint_revolute(parent, child, axis=newton.Axis.Y, parent_xform=parent_xform)
+
+    def offset(x, z):
+        return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
+
+    template.add_articulation(
+        [
+            revolute(-1, root, offset(0.0, 1.0)),
+            revolute(root, coupler, offset(0.0, -0.4)),
+            revolute(root, branch, offset(0.0, -0.1)),
+            revolute(pivot, follower, pivot_xform if world_parent else wp.transform_identity()),
+        ]
+    )
+    template.add_joint_ball(coupler, follower, parent_xform=offset(0.4, 0.0), child_xform=offset(0.0, -0.4))
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.2, 0.3, model.joint_coord_count, dtype=np.float32))
+    return model
+
+
+@contextlib.contextmanager
+def _nan_filled_empty_arrays():
+    """Fill every float array that ``wp.empty`` and ``wp.empty_like`` return with NaN, so unwritten entries show."""
+    empty, empty_like = wp.empty, wp.empty_like
+
+    def poison(array):
+        if getattr(array.dtype, "_wp_scalar_type_", array.dtype) in (wp.float16, wp.float32, wp.float64):
+            array.fill_(float("nan"))
+        return array
+
+    with (
+        mock.patch.object(wp, "empty", lambda *args, **kwargs: poison(empty(*args, **kwargs))),
+        mock.patch.object(wp, "empty_like", lambda *args, **kwargs: poison(empty_like(*args, **kwargs))),
+    ):
+        yield
+
+
+def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **solver_kwargs):
+    """Step a link hanging from a link without a joint like the same link hanging from the world at its pose.
+
+    No articulation joint places the jointless link, so the solver must not read uninitialized memory for its
+    velocity or acceleration: the solver allocates its buffers while ``wp.empty`` returns NaN-filled arrays.
+    The jointless link is given a nonzero input velocity, which no child may inherit. The trajectories match
+    exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose and input velocity.
+    """
+    steps = 50
+    results = []
+    for world_parent in (False, True):
+        model = _build_jointless_parent_loop(device, world_parent=world_parent)
+        with _nan_filled_empty_arrays():
+            solver = SolverSteel(model, iterations=8, **solver_kwargs)
+        test.assertTrue(solver._connect_count)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        if not world_parent:
+            link_qd = np.array([1.0, 0.0, 0.5, 0.3, -0.2, 0.4], dtype=np.float32)
+            body_qd = state_0.body_qd.numpy().reshape(2, -1, 6)
+            body_qd[:, 1] = link_qd
+            for state in (state_0, state_1):
+                state.body_qd.assign(body_qd.reshape(-1, 6))
+        control = model.control()
+
+        def step(solver=solver, state_0=state_0, state_1=state_1, control=control):
+            solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+            # Copy back instead of swapping so a captured graph's pointers stay valid.
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                wp.copy(getattr(state_0, name), getattr(state_1, name))
+
+        if capture:
+            # The capture records the first step without running it; every replay reads the solver's buffers.
+            with wp.ScopedCapture(device) as recorded:
+                step()
+            for _ in range(steps):
+                wp.capture_launch(recorded.graph)
+        else:
+            for _ in range(steps):
+                step()
+        body_q, body_qd = state_0.body_q.numpy().reshape(2, -1, 7), state_0.body_qd.numpy().reshape(2, -1, 6)
+        if not world_parent:
+            initial = model.body_q.numpy().reshape(2, -1, 7)
+            np.testing.assert_array_equal(body_q[:, 1], initial[:, 1])
+            np.testing.assert_array_equal(body_qd[:, 1], np.broadcast_to(link_qd, body_qd[:, 1].shape))
+            # Drop the jointless link, so both models list the same moving bodies.
+            body_q, body_qd = np.delete(body_q, 1, axis=1), np.delete(body_qd, 1, axis=1)
+        results.append((state_0.joint_q.numpy(), state_0.joint_qd.numpy(), body_q, body_qd))
+    # The parallel tree may plan only one of the two models, which reorders its body pose and velocity sums.
+    body_atol = 1e-6 if solver_kwargs.get("parallel_tree") else 0.0
+    for name, jointless, world in zip(("joint_q", "joint_qd", "body_q", "body_qd"), *results, strict=True):
+        test.assertTrue(np.all(np.isfinite(jointless)), name)
+        atol = body_atol if name.startswith("body") else 0.0
+        np.testing.assert_allclose(jointless, world, rtol=0.0, atol=atol, err_msg=name)
 
 
 class TestSteelJointMotion(unittest.TestCase):
@@ -3525,8 +3966,44 @@ for _name, _func in (
     ("test_translated_d6_motion_matches_fk", test_translated_d6_motion_matches_fk),
     ("test_translated_d6_spin_holds_position", test_translated_d6_spin_holds_position),
     ("test_free_and_distance_roots_use_com_twists", test_free_and_distance_roots_use_com_twists),
+    ("test_non_root_free_joints_use_com_twists", test_non_root_free_joints_use_com_twists),
+    ("test_non_root_free_joint_conserves_momentum", test_non_root_free_joint_conserves_momentum),
 ):
     add_function_test(TestSteelJointMotion, _name, _func, devices=get_test_devices(), solve_mode="serial")
+add_function_test(
+    TestSteelJointMotion,
+    "test_non_root_free_joint_conserves_momentum_parallel_tree",
+    test_non_root_free_joint_conserves_momentum,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_parallel_tree",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_captured",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    capture=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_reuse_kinematics",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    reuse_kinematics=True,
+)
 add_function_test(
     TestSteelJointMotion,
     "test_translated_d6_spin_holds_position_propagation",
@@ -4153,7 +4630,579 @@ def test_revolute_loop_from_fixed_root_matches_world_parent(test, device):
             joint = add_loop_joint()
         return _run_closure(b, joint, device, steps=50, solve_mode="serial")[2]
 
+    # Both closures measure their gap from the articulation's reference point (the fixed root's joint_X_p).
     np.testing.assert_allclose(run(parent=0), run(parent=-1), atol=1.0e-6)
+
+
+def _build_closure_ladder(device, offsets, units=4, world_closure=False):
+    """A hinged spine whose links each carry two two-link leaf chains, closed tip to tip by loop joints.
+
+    Each unit's tips are closed to each other (REVOLUTE on even units, BALL on odd ones), and the left tips of
+    neighbouring units by BALL closures. One fixed-base copy per entry of ``offsets`` [m]. The planar layout leaves
+    several closure rows nearly degenerate (``|J|`` around ``1e-4`` before normalization). ``world_closure`` also
+    pins the last unit's right tip to the world with a BALL closure, at an anchor that ``offsets`` move exactly.
+    """
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    tips = _add_closure_ladder(template, units)
+    if world_closure:
+        # The right tip of the last unit rests at (-0.2, 0, 1.9 - 0.3 * (units - 1)); its anchor 0.2 m along x sits on
+        # the spine axis, at a point float32 holds exactly after any of the test offsets.
+        tip_z = 1.9 - 0.3 * (units - 1)
+        template.add_joint_ball(
+            -1,
+            tips[-1][1],
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, round(tip_z * 64.0) / 64.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, len(offsets), xforms=[wp.transform(wp.vec3(*o), wp.quat_identity()) for o in offsets])
+    return builder.finalize(device=device)
+
+
+def _add_closure_ladder(template, units):
+    """Add one closure ladder (see :func:`_build_closure_ladder`) to ``template``; return each unit's two tip bodies."""
+    joints, tips, parent = [], [], -1
+    for u in range(units):
+        spine = template.add_link(mass=1.0 + 0.1 * u, inertia=wp.mat33(np.eye(3) * 0.01))
+        offset = wp.vec3(0.0, 0.0, 2.0) if u == 0 else wp.vec3(0.0, 0.0, -0.3)
+        joints.append(
+            template.add_joint_revolute(
+                parent,
+                spine,
+                axis=wp.vec3(1.0, 0.0, 0.0),
+                parent_xform=wp.transform(offset, wp.quat_identity()),
+                target_ke=20.0,
+                target_kd=1.0,
+                armature=0.002,
+            )
+        )
+        pair = []
+        for side in (1.0, -1.0):
+            prev = spine
+            for i in range(2):
+                link = template.add_link(mass=0.3 + 0.05 * i, inertia=wp.mat33(np.eye(3) * 0.003))
+                joints.append(
+                    template.add_joint_revolute(
+                        prev,
+                        link,
+                        axis=wp.vec3(0.0, 1.0, 0.0) if i else wp.vec3(0.0, 0.0, 1.0),
+                        parent_xform=wp.transform(wp.vec3(0.1 * side, 0.0, -0.05), wp.quat_identity()),
+                        target_ke=5.0,
+                        target_kd=0.2,
+                        armature=0.001,
+                    )
+                )
+                prev = link
+            pair.append(prev)
+        tips.append(pair)
+        parent = spine
+    template.add_articulation(joints)
+    # Anchors that coincide in the rest pose: the tips sit 0.2 m either side of 0.1 m below their spine link.
+    xa = wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity())
+    xb = wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity())
+    xn = wp.transform(wp.vec3(-0.2, 0.0, 0.3), wp.quat_identity())
+    for u, (left, right) in enumerate(tips):
+        if u % 2:
+            template.add_joint_ball(left, right, parent_xform=xa, child_xform=xb)
+        else:
+            template.add_joint_revolute(left, right, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=xa, child_xform=xb)
+        if u + 1 < units:
+            template.add_joint_ball(left, tips[u + 1][0], parent_xform=xa, child_xform=xn)
+    return tips
+
+
+def _float64_closure_gaps(model, joint_q):
+    """Every loop joint's anchor gap [m] from float64 forward kinematics of revolute trees."""
+
+    def tf(x):
+        m = np.eye(4)
+        m[:3, :3] = np.asarray(wp.quat_to_matrix(wp.quat(*x[3:])), dtype=np.float64).reshape(3, 3)
+        m[:3, 3] = x[:3]
+        return m
+
+    def rot(axis, angle):
+        a = axis / np.linalg.norm(axis)
+        k = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+        m = np.eye(4)
+        m[:3, :3] = np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * k @ k
+        return m
+
+    X_p = model.joint_X_p.numpy().astype(np.float64)
+    X_c = model.joint_X_c.numpy().astype(np.float64)
+    parent, child = model.joint_parent.numpy(), model.joint_child.numpy()
+    art, jtype = model.joint_articulation.numpy(), model.joint_type.numpy()
+    q_start, qd_start, axis = model.joint_q_start.numpy(), model.joint_qd_start.numpy(), model.joint_axis.numpy()
+    q = np.asarray(joint_q, dtype=np.float64)
+    body = {}
+    for j in range(model.joint_count):
+        if art[j] < 0:
+            continue
+        assert jtype[j] == newton.JointType.REVOLUTE
+        X_wp = body[parent[j]] if parent[j] >= 0 else np.eye(4)
+        jt = rot(axis[qd_start[j]].astype(np.float64), q[q_start[j]])
+        body[child[j]] = X_wp @ tf(X_p[j]) @ jt @ np.linalg.inv(tf(X_c[j]))
+    gaps = []
+    body[-1] = np.eye(4)
+    for j in range(model.joint_count):
+        if art[j] < 0:
+            a = (body[parent[j]] @ tf(X_p[j]))[:3, 3]
+            b = (body[child[j]] @ tf(X_c[j]))[:3, 3]
+            gaps.append(np.linalg.norm(a - b))
+    return np.array(gaps)
+
+
+def test_closure_rows_are_translation_invariant(test, device):
+    """The closure ladder steps alike at the origin and 256 m away: closure gaps, row gaps and velocities.
+
+    World 1 is world 0 translated, and every step both start from world 0's state. The rows take the closure gap and
+    lever arms from root-relative body poses. From world poses, world 1's gaps carried about 1e-5 m of float32 rounding,
+    which the ladder's nearly degenerate (normalized) rows amplified: normalized gaps then differed by up to 0.14,
+    velocities by several times their size and closure gaps by about 0.15 mm.
+    """
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (256.0, 256.0, 0.0)])
+    solver = SolverSteel(
+        model, iterations=8, update_mass_matrix_interval=1, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
+    state, out = model.state(), model.state()
+    n_coords, n_dofs = model.joint_coord_count // 2, model.joint_dof_count // 2
+    qd = np.random.default_rng(3).uniform(-0.5, 0.5, n_dofs).astype(np.float32)
+    state.joint_qd.assign(np.concatenate([qd, qd]))
+    control = model.control()
+    for _ in range(6):
+        q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+        q[n_coords:], v[n_dofs:] = (
+            q[:n_coords],
+            v[:n_dofs],
+        )  # fixed-base trees: the joint coordinates do not see the translation
+        state.joint_q.assign(q)
+        state.joint_qd.assign(v)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        solver.step(state, out, control, None, 1.0 / 120.0)
+        rows = int(solver._constraint_count.numpy()[0])
+        closure = solver._row_type.numpy()[0, :rows] == PGS_CONSTRAINT_TYPE_CONNECT
+        phi = solver._phi.numpy()[:, :rows]
+        np.testing.assert_allclose(phi[1][closure], phi[0][closure], rtol=0.0, atol=2.0e-3)
+        qd_out = out.joint_qd.numpy()
+        np.testing.assert_allclose(
+            qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
+        )
+        gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
+        state.assign(out)
+
+
+def test_world_parent_closure_rows_are_translation_invariant(test, device):
+    """A closure to the world steps alike at the origin and far from it.
+
+    The ladder's last tip is pinned to a world anchor that the world offset moves exactly. Its rows measure the gap
+    and lever arms from the articulation's reference point, the fixed root's ``joint_X_p``, so the world anchor and
+    the tip both lose the offset before any rounding. From world poses, the tip's position 256 m out carried up to
+    3e-5 m of float32 rounding (one ulp of 256 m) into the closure gap, several times the gap the closure holds.
+    """
+    offset = (256.0, 256.0, 0.0)
+    model = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), offset], world_closure=True)
+    solver = SolverSteel(
+        model, iterations=8, update_mass_matrix_interval=1, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
+    state, out = model.state(), model.state()
+    n_coords, n_dofs = model.joint_coord_count // 2, model.joint_dof_count // 2
+    qd = np.random.default_rng(5).uniform(-0.5, 0.5, n_dofs).astype(np.float32)
+    state.joint_qd.assign(np.concatenate([qd, qd]))
+    control = model.control()
+    world_closures = np.flatnonzero(solver._connect_body_p_np < 0)
+    test.assertEqual(len(world_closures), 2)
+    largest_gap = 0.0
+    for _ in range(6):
+        q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+        q[n_coords:], v[n_dofs:] = q[:n_coords], v[:n_dofs]
+        state.joint_q.assign(q)
+        state.joint_qd.assign(v)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        solver.step(state, out, control, None, 1.0 / 120.0)
+        slots = solver._connect_slot.numpy()[world_closures]
+        inv_norm = solver._connect_row_inv_norm.numpy()[world_closures, :3]
+        phi = solver._phi.numpy()
+        # The rows store the gap divided by |J|; |J| itself carries the world position's rounding, so compare the gap.
+        # An inert row stores phi = inv_norm = 0; it must be inert in both copies, and only active rows are compared.
+        active = inv_norm[0] > 0.0
+        np.testing.assert_array_equal(inv_norm[1] > 0.0, active)
+        gap = [phi[w, slots[w] : slots[w] + 3][active] / inv_norm[w][active] for w in range(2)]
+        largest_gap = max(largest_gap, float(np.abs(gap[0]).max()))
+        np.testing.assert_allclose(gap[1], gap[0], rtol=0.0, atol=1.0e-6)
+        qd_out = out.joint_qd.numpy()
+        np.testing.assert_allclose(
+            qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
+        )
+        gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
+        state.assign(out)
+    test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
+
+
+def test_second_root_closure_rows_are_translation_invariant(test, device):
+    """A closure between the subtrees of two world roots of one articulation steps alike far from the origin.
+
+    The articulation has two hinged roots, each carrying one link, and a BALL closure joins the two links. The second
+    root's subtree is measured from the articulation's reference point through its exact ``joint_X_p``, as the first
+    is, so the far copy's closure rows match the near copy's to rounding of the small offsets. Measured from the first
+    root body's FK position instead, which rounds the 256 m offset, the far copy's closure gap was off by up to 8e-6 m
+    within the six steps.
+    """
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    joints, tips = [], []
+    for side, tip_axis in ((-1.0, wp.vec3(0.0, 1.0, 0.0)), (1.0, wp.vec3(0.0, 0.0, 1.0))):
+        # Each root link's origin sits 0.3 m below its hinge, so its FK position rounds the world offset. The hinges
+        # sit where float32 holds the offset copy exactly, so the far copy is an exact translation.
+        root = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        joints.append(
+            template.add_joint_revolute(
+                -1,
+                root,
+                axis=wp.vec3(1.0, 0.0, 0.0),
+                parent_xform=wp.transform(wp.vec3(0.0, 0.25 * side, 2.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()),
+                target_ke=20.0,
+                target_kd=1.0,
+                armature=0.002,
+            )
+        )
+        tip = template.add_link(mass=0.3, inertia=wp.mat33(np.eye(3) * 0.003))
+        joints.append(
+            template.add_joint_revolute(
+                root,
+                tip,
+                axis=tip_axis,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.3), wp.quat_identity()),
+                target_ke=5.0,
+                target_kd=0.2,
+                armature=0.001,
+            )
+        )
+        tips.append(tip)
+    template.add_articulation(joints)
+    # Both anchors sit at (0, 0, 1.3) in the rest pose.
+    template.add_joint_ball(
+        tips[0],
+        tips[1],
+        parent_xform=wp.transform(wp.vec3(0.0, 0.25, -0.1), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, -0.25, -0.1), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    offsets = [(0.0, 0.0, 0.0), (256.0, 256.0, 0.0)]
+    builder.replicate(template, len(offsets), xforms=[wp.transform(wp.vec3(*o), wp.quat_identity()) for o in offsets])
+    model = builder.finalize(device=device)
+    test.assertEqual(int(model.joint_parent.numpy()[2]), -1)  # the second root joint
+    test.assertEqual(int(model.joint_articulation.numpy()[2]), int(model.joint_articulation.numpy()[0]))
+
+    solver = SolverSteel(model, iterations=8, update_mass_matrix_interval=1)
+    state, out = model.state(), model.state()
+    n_coords, n_dofs = model.joint_coord_count // 2, model.joint_dof_count // 2
+    qd = np.random.default_rng(7).uniform(-2.0, 2.0, n_dofs).astype(np.float32)
+    state.joint_qd.assign(np.concatenate([qd, qd]))
+    control = model.control()
+    largest_gap = 0.0
+    for _ in range(6):
+        q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+        q[n_coords:], v[n_dofs:] = q[:n_coords], v[:n_dofs]
+        state.joint_q.assign(q)
+        state.joint_qd.assign(v)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        solver.step(state, out, control, None, 1.0 / 120.0)
+        slots = solver._connect_slot.numpy()
+        inv_norm = solver._connect_row_inv_norm.numpy()[:, :3]
+        phi = solver._phi.numpy()
+        active = inv_norm[0] > 0.0
+        np.testing.assert_array_equal(inv_norm[1] > 0.0, active)
+        gap = [phi[w, slots[w] : slots[w] + 3][active] / inv_norm[w][active] for w in range(2)]
+        largest_gap = max(largest_gap, float(np.abs(gap[0]).max()))
+        np.testing.assert_allclose(gap[1], gap[0], rtol=0.0, atol=2.0e-7)
+        qd_out = out.joint_qd.numpy()
+        np.testing.assert_allclose(
+            qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
+        )
+        gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
+        state.assign(out)
+    test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
+
+
+def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
+    """Two closure ladders of different sizes step bitwise alike with every serial launch block size.
+
+    The connect rows are built by one thread per row, and the serial kernels (forward kinematics, loop Cholesky and
+    triangular solves, row builders) size their blocks from the thread and SM counts. A thread's arithmetic does not
+    depend on either, so BALL, REVOLUTE and FIXED closures in two articulation size groups give the same trajectory for
+    every block size.
+    """
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    _add_closure_ladder(template, units=3)
+    tips = _add_closure_ladder(template, units=2)
+    # A weld between the small ladder's two unit tips, whose anchors coincide in the rest pose.
+    template.add_joint_fixed(
+        tips[0][1],
+        tips[1][1],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 3, spacing=(1.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+
+    def run(block_dim):
+        with kernel_overrides({} if block_dim is None else {"serial_kernel_block_dim": block_dim}):
+            solver = SolverSteel(
+                model,
+                iterations=8,
+                update_mass_matrix_interval=1,
+                articulation_constraint_max=64,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+        test.assertEqual(sorted(solver._connect_rows.numpy().tolist()).count(6), 3)
+        test.assertEqual(len(solver._connect_sizes), 2)
+        state, out = model.state(), model.state()
+        state.joint_qd.assign(np.random.default_rng(5).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        control = model.control()
+        for step in range(6):
+            solver.step(state, out, control, None, 1.0 / 120.0)
+            state, out = out, state
+            if step == 0:
+                # Every closure of both size groups, the welds' six rows included, wrote its rows. A correctly built
+                # row may be inert, so check the row types rather than the Jacobians.
+                slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
+                row_type = solver._row_type.numpy()
+                for k, rows in enumerate(solver._connect_rows.numpy()):
+                    test.assertGreaterEqual(slots[k], 0)
+                    np.testing.assert_array_equal(
+                        row_type[worlds[k], slots[k] : slots[k] + rows], PGS_CONSTRAINT_TYPE_CONNECT
+                    )
+        return state.joint_q.numpy(), state.joint_qd.numpy()
+
+    reference = run(None)
+    test.assertTrue(np.all(np.isfinite(reference[1])))
+    for block_dim in (8, 64, 256):
+        with test.subTest(block_dim=block_dim):
+            q, qd = run(block_dim)
+            np.testing.assert_array_equal(q, reference[0])
+            np.testing.assert_array_equal(qd, reference[1])
+
+
+def _first_step_closure_gaps(model, joint_q=None):
+    """Step once; return each closure's three point-row gaps [m] (zero for an inert row) and their ``inv_norm``.
+
+    A closure whose largest normalized error exceeds ``CONNECT_PHI_MAX`` returns its saturated gaps.
+    """
+    return _first_step_closure_rows(model, joint_q)[:2]
+
+
+def _first_step_closure_rows(model, joint_q=None):
+    """Step once; return :func:`_first_step_closure_gaps` and each closure's three normalized point rows of ``J``."""
+    solver = SolverSteel(model, iterations=1)
+    state, out = model.state(), model.state()
+    if joint_q is not None:
+        state.joint_q.assign(np.asarray(joint_q, dtype=np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver.step(state, out, model.control(), None, 1.0 / 240.0)
+    slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
+    inv_norm = solver._connect_row_inv_norm.numpy()[:, :3]
+    phi = np.stack([solver._phi.numpy()[worlds[k], slots[k] : slots[k] + 3] for k in range(len(slots))])
+    gaps = np.divide(phi, inv_norm, out=np.zeros_like(phi), where=inv_norm > 0.0)
+    group_idx = solver._art_group_idx.numpy()
+    rows = []
+    for k, art in enumerate(solver._connect_art.numpy()):
+        size = next(size for size, arts in solver._group_to_art.items() if art in arts.numpy())
+        rows.append(solver._J_by_size[size].numpy()[group_idx[art], slots[k] : slots[k] + 3, :size])
+    return gaps, inv_norm, np.stack(rows)
+
+
+def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
+    """Closure rows keep offsets below float32 spacing at the articulation's world position.
+
+    Each mechanism is built at the origin and far out, where its small offset is below the float32 spacing of the
+    world position, and its closure anchors coincide, so every row must report zero gap, and a row that cannot move
+    the anchors must be inert, in both placements:
+
+    - a PRISMATIC root to the world translated by ``q = 1e-5`` m at x = 256 m: the root's reference point rounds
+      ``256 + q``, which the rows must keep;
+    - two root hinges under a link without a joint at x = 4096 m, the second 0.2 mm along x: composing that offset
+      with the link's world position rounds it away;
+    - a hinge 0.2 mm from a fixed root at x = 4096 m with the closure's child anchor on its axis: the hinge's motion
+      subspace sits at the rounded world position, so the rows take its pivot from the relative poses;
+    - a FREE child 2**-13 m from a fixed root at x = 4096 m, closed at its COM: its rotation columns must turn the
+      anchor about the COM from the relative poses, so the rows match the origin placement;
+    - a kinematic parent of another articulation, both roots PRISMATIC at x = 4096 m translated by 2**-13 m: the
+      parent's anchor takes its own articulation's relative pose.
+
+    Every mechanism's point rows must also match between the two placements.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+
+    def prismatic_root(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        link = builder.add_link(mass=1.0, inertia=inertia)
+        joints = [
+            builder.add_joint_prismatic(
+                -1, root, axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            ),
+            builder.add_joint_fixed(root, link),
+        ]
+        builder.add_articulation(joints)
+        builder.add_joint_ball(
+            -1,
+            link,
+            parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform((-1.0e-5, 0.0, 0.0), wp.quat_identity()),
+        )
+        return builder.finalize(device=device), [1.0e-5]
+
+    def roots_under_a_jointless_link(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        carrier = builder.add_link(mass=0.0, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+        joints, links = [], []
+        for offset in (0.0, 2.0e-4):
+            links.append(builder.add_link(mass=1.0, inertia=inertia))
+            joints.append(
+                builder.add_joint_revolute(
+                    carrier,
+                    links[-1],
+                    axis=(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()),
+                )
+            )
+        builder.add_articulation(joints)
+        builder.add_joint_ball(
+            links[0],
+            links[1],
+            parent_xform=wp.transform((2.0e-4, 0.0, 0.1), wp.quat_identity()),
+            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        )
+        return builder.finalize(device=device), None
+
+    def anchor_on_a_hinge_axis(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        link = builder.add_link(mass=1.0, inertia=inertia)
+        joints = [
+            builder.add_joint_fixed(-1, root, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+            builder.add_joint_revolute(
+                root, link, axis=(0.0, 0.0, 1.0), parent_xform=wp.transform((2.0e-4, 0.0, 0.0), wp.quat_identity())
+            ),
+        ]
+        builder.add_articulation(joints)
+        # The world anchor sits 1 mm off the hinge axis along y, which turning the hinge cannot close.
+        builder.add_joint_ball(-1, link, parent_xform=wp.transform((x + 2.0e-4, 1.0e-3, 0.0), wp.quat_identity()))
+        return builder.finalize(device=device), None
+
+    def closure_at_a_free_child_com(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        child = builder.add_link(mass=1.0, inertia=inertia)
+        offset = wp.transform((2.0**-13, 0.0, 0.0), wp.quat_identity())
+        joints = [
+            builder.add_joint_fixed(-1, root, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+            builder.add_joint_free(child, parent=root, parent_xform=offset),
+        ]
+        builder.add_articulation(joints)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            builder.add_joint_ball(root, child, parent_xform=offset)
+        return builder.finalize(device=device), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+    def kinematic_parent_of_another_articulation(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        bodies = []
+        for kinematic in (True, False):
+            bodies.append(builder.add_link(mass=1.0, inertia=inertia, is_kinematic=kinematic))
+            joint = builder.add_joint_prismatic(
+                -1, bodies[-1], axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            )
+            builder.add_articulation([joint])
+        builder.add_joint_ball(bodies[0], bodies[1])
+        return builder.finalize(device=device), [2.0**-13, 2.0**-13]
+
+    for name, build, far in (
+        ("prismatic root", prismatic_root, 256.0),
+        ("roots under a jointless link", roots_under_a_jointless_link, 4096.0),
+        ("anchor on a hinge axis", anchor_on_a_hinge_axis, 4096.0),
+        ("closure at a FREE child's COM", closure_at_a_free_child_com, 4096.0),
+        ("kinematic parent of another articulation", kinematic_parent_of_another_articulation, 4096.0),
+    ):
+        active, rows = [], []
+        for x in (0.0, far):
+            gaps, inv_norm, J = _first_step_closure_rows(*build(x))
+            active.append(inv_norm > 0.0)
+            rows.append(J)
+            with test.subTest(mechanism=name, x=x):
+                if name == "anchor on a hinge axis":
+                    np.testing.assert_array_equal(inv_norm, 0.0)
+                else:
+                    # The mechanism moves its anchors along x, so that row stays live.
+                    test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+                    np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
+        with test.subTest(mechanism=name):
+            np.testing.assert_array_equal(active[1], active[0])
+            np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
+
+
+def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):
+    """A joint listed before the joint that places its parent still gets its parent's root-relative pose.
+
+    The leaf's prismatic joint comes before the fixed joint that places its parent 1 m along x, and a world closure
+    holds the leaf where forward kinematics puts it, so the first step must see no gap and leave the leaf at rest.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=inertia)
+    parent = builder.add_link(mass=1.0, inertia=inertia)
+    leaf = builder.add_link(xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia)
+    joints = [
+        builder.add_joint_fixed(-1, root),
+        builder.add_joint_prismatic(parent, leaf, axis=(1.0, 0.0, 0.0)),
+        builder.add_joint_fixed(root, parent, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())),
+    ]
+    builder.add_articulation(joints)
+    builder.add_joint_ball(-1, leaf, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+    model = builder.finalize(device=device)
+    gaps, inv_norm = _first_step_closure_gaps(model)
+    test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+    np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-6)
+    solver = SolverSteel(model, iterations=16)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver.step(state, out, model.control(), None, 1.0 / 240.0)
+    np.testing.assert_allclose(out.joint_qd.numpy(), 0.0, atol=1.0e-5)
+
+
+def test_closure_rows_follow_a_root_joint_listed_after_its_child(test, device):
+    """An articulation whose first stored joint is not its root still composes its relative poses from the root.
+
+    The stored order is B -> C (x-prismatic), world -> A at x, then A -> B 0.25 m along x; a ball closes B's anchor
+    0.25 m along x to C's origin, where forward kinematics puts it. The rows must see no gap at the origin or at
+    2**24 m.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    offset = wp.transform((0.25, 0.0, 0.0), wp.quat_identity())
+    for x in (0.0, 2.0**24):
+        with test.subTest(x=x):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            a = builder.add_link(mass=1.0, inertia=inertia)
+            b = builder.add_link(mass=1.0, inertia=inertia)
+            c = builder.add_link(mass=1.0, inertia=inertia)
+            joints = [
+                builder.add_joint_prismatic(b, c, axis=(1.0, 0.0, 0.0), parent_xform=offset),
+                builder.add_joint_fixed(-1, a, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+                builder.add_joint_fixed(a, b, parent_xform=offset),
+            ]
+            builder.add_articulation(joints)
+            # The closure intentionally parallels the prismatic joint.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+                builder.add_joint_ball(b, c, parent_xform=offset)
+            model = builder.finalize(device=device)
+            gaps, inv_norm = _first_step_closure_gaps(model)
+            test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+            np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-6)
 
 
 class TestSteelRevoluteLoop(unittest.TestCase):
@@ -4172,6 +5221,13 @@ for _name in (
     "test_revolute_loop_dof_gets_no_drive_or_velocity_limit_rows",
     "test_revolute_loop_realigns_to_the_nearer_axis_direction",
     "test_revolute_loop_from_fixed_root_matches_world_parent",
+    "test_closure_rows_are_translation_invariant",
+    "test_world_parent_closure_rows_are_translation_invariant",
+    "test_second_root_closure_rows_are_translation_invariant",
+    "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_closure_rows_follow_a_joint_listed_before_its_parent",
+    "test_closure_rows_follow_a_root_joint_listed_after_its_child",
+    "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
 

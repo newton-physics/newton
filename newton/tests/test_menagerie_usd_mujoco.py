@@ -1173,6 +1173,9 @@ class TestMenagerieUSD(TestMenagerieBase):
         "geom_",
         # Broadphase collision data depends on geom ordering
         "nxn_",
+        # Constraint-row sparsity bound (mujoco_warp >= 4.1): derived from the
+        # collision filtering, which USD import encodes differently.
+        "max_efc_J_rownnz",
         # Contact pairs not imported from USD
         "npair",
         "pair_",
@@ -1845,7 +1848,6 @@ class TestMenagerieUSD_ApptronikApollo(TestMenagerieUSD):
     robot_xml = "apptronik_apollo.xml"
     usd_asset_folder = "apptronik_apollo"
     usd_scene_file = "usd_structured/apptronik_apollo.usda"
-    allow_standalone_world_roots = True
 
     num_steps = 20
     fk_enabled = True
