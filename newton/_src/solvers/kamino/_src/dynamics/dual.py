@@ -1350,6 +1350,8 @@ class DualProblem:
         compute_h: bool = False,
         sparse: bool = True,
         decouple_joint_dynamics: bool = False,
+        *,
+        deterministic: wp.DeterministicMode = wp.DeterministicMode.NOT_GUARANTEED,
     ):
         """
         Constructs a dual problem interface container.
@@ -1377,6 +1379,7 @@ class DualProblem:
                 rows of each joint DoF that also has a joint dynamics row (armature, damping, or
                 implicit PD) from that row by a change of variables, see :class:`DynamicJointDecoupling`.
                 Defaults to `False`.
+            deterministic: Execution mode for sparse Delassus products.
         """
         # Ensure Jacobians are given if model is provided.
         if model is not None and jacobians is None:
@@ -1399,6 +1402,7 @@ class DualProblem:
 
         self._sparse: bool = sparse
         """Flag to indicate whether the dual uses a sparse data representation."""
+        self._product_mode = deterministic
 
         self._decouple_joint_dynamics: bool = decouple_joint_dynamics
         """Flag to indicate whether joint friction and effort rows are decoupled from joint dynamics rows."""
@@ -1566,6 +1570,7 @@ class DualProblem:
                 jacobians=jacobians,
                 solver=solver,
                 solver_kwargs=solver_kwargs,
+                deterministic=self._product_mode,
             )
             # Assign identity regularization, to be modified by solver
             self._delassus.set_regularization(

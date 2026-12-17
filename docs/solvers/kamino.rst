@@ -70,7 +70,7 @@ SCC is best suited to performance-sensitive rigid mechanisms with relatively
 few active contacts; PADMM remains the safer and more broadly validated choice.
 Set ``sparse_jacobian=False`` for fully dense SCC, or set
 ``sparse_dynamics=True`` to use sparse dynamics with the Conjugate Residual
-solver.
+solver. SCC does not support ``"CRF"``.
 
 Python SCC configurations default to ``"LLTBRCM"`` for the bilateral joint
 solve. Select ``"LDL"`` explicitly to use the block-sparse factorization of the reordered matrix
@@ -540,10 +540,17 @@ in :ref:`determinism`. Supply contacts from a
    solver = newton.solvers.SolverKamino(model, config=config)
    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
-LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
-them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
-warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+``RUN_TO_RUN`` supports:
+
+* **PADMM:** Dense dynamics with dense or sparse Jacobians; no ``"CRF"``.
+* **SCC:** Dense or sparse dynamics.
+* **LOX:** Sliding or spatial friction.
+
+With ``"LLTBRCM"``, leave ``rcm_max_bfs_iters`` unset in ``dynamics.linear_solver_kwargs``
+(PADMM) or ``scc.bilateral_solver_kwargs`` (SCC).
+
+If a configuration does not support ``RUN_TO_RUN``, an explicit request raises
+:class:`ValueError`; an inherited request warns and runs ``NOT_GUARANTEED``.
 Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
 and selects ``RUN_TO_RUN`` before checking configuration support.
 
