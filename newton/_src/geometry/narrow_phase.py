@@ -4296,12 +4296,17 @@ class NarrowPhase:
                 plus the LUT resolution. The block start is also set for verified hulls
                 without acceleration. The final entry packs resolution in its low 16 bits
                 and strict hull validity in bit 16. Zero resolution disables acceleration.
+                For triangle meshes, bit 17 marks the presence of coplanar edge masks.
+                Without these masks, seam resolution is disabled.
             support_lut: Optional packed octahedral-direction lookup tables whose entries
                 select seed vertices for convex support walks.
             support_vertex_offsets: Optional packed CSR offsets delimiting each convex
                 vertex's entries in ``support_neighbors``. They index past the hull's
                 edge records.
-            support_neighbors: Optional packed per-hull blocks. A verified hull's block
+            support_neighbors: Optional packed topology blocks. For triangle meshes with bit 17
+                set, the block starts at ``shape_support_data[shape][2]`` and stores one mask
+                per triangle in source order. Bits 0, 1, and 2 mark coplanar neighbors
+                across edges AB, BC, and CA, respectively. A verified hull's block
                 starts with its edge count and one ``(a, b, c1, c2)`` vertex record per
                 edge, whose faces ``cross(b - a, c1 - a)`` and ``cross(c2 - a, b - a)``
                 point outward; exact box-hull depth certificates read these records.
@@ -5247,12 +5252,17 @@ class NarrowPhase:
                 plus the LUT resolution. The block start is also set for verified hulls
                 without acceleration. The final entry packs resolution in its low 16 bits
                 and strict hull validity in bit 16. Zero resolution disables acceleration.
+                For triangle meshes, bit 17 marks the presence of coplanar edge masks.
+                Without these masks, seam resolution is disabled.
             support_lut: Optional packed octahedral-direction lookup tables whose entries
                 select seed vertices for convex support walks.
             support_vertex_offsets: Optional packed CSR offsets delimiting each convex
                 vertex's entries in ``support_neighbors``. They index past the hull's
                 edge records.
-            support_neighbors: Optional packed per-hull blocks. A verified hull's block
+            support_neighbors: Optional packed topology blocks. For triangle meshes with bit 17
+                set, the block starts at ``shape_support_data[shape][2]`` and stores one mask
+                per triangle in source order. Bits 0, 1, and 2 mark coplanar neighbors
+                across edges AB, BC, and CA, respectively. A verified hull's block
                 starts with its edge count and one ``(a, b, c1, c2)`` vertex record per
                 edge, whose faces ``cross(b - a, c1 - a)`` and ``cross(c2 - a, b - a)``
                 point outward; exact box-hull depth certificates read these records.

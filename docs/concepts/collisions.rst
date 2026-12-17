@@ -2912,6 +2912,8 @@ spinning body. If either transported witness lies farther than
 ``contact_matching_pos_threshold`` from its fresh contact point, replay keeps
 the fresh geometry. It also keeps fresh geometry when the gap along the fresh
 normal, after subtracting both contact margins, exceeds that same threshold.
+Lowering this threshold also narrows the matching radius and the allowed
+witness drift, so contacts can lose their friction history sooner.
 The retained geometry becomes the saved history for the next frame.
 A contact is reported as broken when neither matching rule accepts a previous
 contact or the normal threshold fails. One-to-one matching can also reject a

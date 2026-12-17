@@ -540,8 +540,8 @@ def trim_all_in_place(
                     closest = wp.min(wp.abs(separation_lo), wp.abs(separation_hi))
                 # Sharp edges part as fast as their lines. A rounded side
                 # only curves away, by offset^2 / (2 radius), so its tangent-
-                # plane witnesses stay within EPS of its surface; the true gap
-                # between the features grows even more slowly.
+                # plane error grows by at most EPS from the closest point.
+                # The true gap between the features grows even more slowly.
                 width = closest + EPS
                 if other_radius > 0.0:
                     width = wp.sqrt(closest * closest + 2.0 * other_radius * EPS)
