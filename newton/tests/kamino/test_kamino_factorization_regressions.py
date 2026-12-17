@@ -198,14 +198,32 @@ class TestKaminoFactorRowStart(NewtonTestCase):
                     inputs=[*inputs, reference],
                     device=device,
                 )
+                # Alternate compact worlds with ones whose Schur matrix exceeds response capacity.
+                stride = np.asarray(dimensions, dtype=np.int32) + 1
+                nu = stride.copy()
+                nu[::2] -= 1
+                problem_dim = wp.array(nu + dimensions, dtype=wp.int32, device=device)
+                response_stride = wp.array(stride, dtype=wp.int32, device=device)
+                scan_inputs = [*inputs, candidate, pattern_offsets, pattern, block_size, problem_dim, response_stride]
                 wp.launch(
                     _find_bilateral_factor_row_start_rcm,
                     dim=(len(dimensions), max(dimensions)),
-                    inputs=[*inputs, candidate, pattern_offsets, pattern, block_size],
+                    inputs=[*scan_inputs, False],
                     device=device,
                 )
                 np.testing.assert_array_equal(reference.numpy(), expected)
                 np.testing.assert_array_equal(candidate.numpy(), expected)
+                candidate.fill_(-77)
+                wp.launch(
+                    _find_bilateral_factor_row_start_rcm,
+                    dim=(len(dimensions), max(dimensions)),
+                    inputs=[*scan_inputs, True],
+                    device=device,
+                )
+                fallback_only = np.asarray(expected)
+                for world in range(0, len(dimensions), 2):
+                    fallback_only[vio[world] : vio[world] + dimensions[world]] = -77
+                np.testing.assert_array_equal(candidate.numpy(), fallback_only)
 
 
 class TestKaminoFactorTileReuse(NewtonTestCase):
