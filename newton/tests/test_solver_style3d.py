@@ -17,7 +17,7 @@ from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_ne
 from newton._src.solvers.style3d.collision import Collision
 from newton._src.solvers.style3d.collision import kernels as collision_kernels
 from newton._src.solvers.style3d.linear_solver import PcgSolver
-from newton.tests.unittest_utils import add_function_test, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_test_devices, has_module
 
 
 def _assert_pd_matrix(test, model, solver):
@@ -140,6 +140,48 @@ def test_constructor_precomputes_fixed_pd_matrix(test, device):
         actual = current_solver._dx.numpy()
         np.testing.assert_array_equal(actual[:particle_count], 0.0)
         np.testing.assert_array_equal(actual[particle_count:], 7.0)
+
+
+def test_broad_phase_capture(test, device):
+    """Join all three cloth queries and reproduce eager candidates on graph replay."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=(0.0, 0.0, 0.0),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.004,
+        cell_y=0.004,
+        mass=0.1,
+    )
+    model = builder.finalize(device=device)
+    collision = Collision(model)
+    candidates = (collision.broad_phase_vf, collision.broad_phase_ee, collision.broad_phase_ef)
+    results = [wp.empty_like(buf) for buf in candidates]
+    for buf in candidates:
+        buf.fill_(-1)
+    collision.frame_begin(model.particle_q, model.particle_qd, 0.01)
+    expected = [buf.numpy() for buf in candidates]
+    for buf in candidates:
+        buf.fill_(-1)
+
+    has_tasks = has_module("warp.tasks")
+    with wp.ScopedCapture(device=device) as capture:
+        collision.frame_begin(model.particle_q, model.particle_qd, 0.01)
+        if has_tasks:
+            dependencies = wp.capture_get_dependencies(device=device)
+        for dst, src in zip(results, candidates, strict=True):
+            wp.copy(dst, src)
+
+    wp.capture_launch(capture.graph)
+    for actual, reference in zip(results, expected, strict=True):
+        test.assertGreater(reference[0].sum(), 0)
+        np.testing.assert_array_equal(actual.numpy(), reference)
+    if has_tasks:
+        test.assertEqual(len(dependencies), 3)
 
 
 def test_config_constructor_options(test, device):
@@ -1979,6 +2021,15 @@ def test_affine_body_state_conversion(test, device):
 
 
 devices = get_test_devices()
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_broad_phase_capture",
+    test_broad_phase_capture,
+    devices=[device for device in devices if device.is_cuda],
+    check_output=False,
+)
 
 
 add_function_test(
