@@ -3302,6 +3302,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
             notify_flags |= _sync_free_root_joint_state(entry, entry.state_0)
             self._notify_input_state_update(entry, notify_flags, iteration_restart=True)
 
+    def _distribute_mesh_state(self, state_in: State, entry: SolverEntry) -> None:
+        """Gather the entry's active mesh history from the parent step input."""
+        for name in entry.mesh_state_attributes:
+            src = _nested_attribute_value(state_in, name)
+            dst = _nested_attribute_value(entry.state_0, name)
+            if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                self._launch_reset_view_kernel(
+                    _copy_reset_view_rows_kernel,
+                    entry,
+                    self._mesh_state_attributes[name],
+                    self._full_reset_world_mask,
+                    True,
+                    src,
+                    dst,
+                )
+
     def _distribute_state(
         self,
         state_in: State,
@@ -3313,19 +3329,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
-            for name in entry.mesh_state_attributes:
-                src = _nested_attribute_value(state_in, name)
-                dst = _nested_attribute_value(entry.state_0, name)
-                if isinstance(src, wp.array) and isinstance(dst, wp.array):
-                    self._launch_reset_view_kernel(
-                        _copy_reset_view_rows_kernel,
-                        entry,
-                        self._mesh_state_attributes[name],
-                        self._full_reset_world_mask,
-                        True,
-                        src,
-                        dst,
-                    )
+            if entry.mesh_state_attributes:
+                self._distribute_mesh_state(state_in, entry)
             self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:

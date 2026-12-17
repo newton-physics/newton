@@ -11,7 +11,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverVBD, SolverXPBD
-from newton.solvers.experimental.coupled import SolverCoupledProxy
+from newton.solvers.experimental.coupled import SolverCoupledADMM, SolverCoupledProxy
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 devices = get_test_devices()
@@ -322,6 +322,41 @@ def _bending_plasticity_coupled_reset(test, device):
         np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), [0.0, -0.5, 0.6], atol=1.0e-6)
 
 
+def _bending_plasticity_admm_restart(test, device):
+    """Keep membrane and bending history independent of ADMM restarts on an isolated shell."""
+    builder = _plastic_hinge_builder(yield_strain=0.02)
+    builder.particle_mass[1] = 1.0
+    builder.edge_bending_properties[0] = (100.0, 0.0)
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+
+    def advance(iterations, in_place):
+        entry = SolverCoupledADMM.Entry(
+            name="shell",
+            solver=lambda view: SolverVBD(view, iterations=4, particle_enable_bending_plasticity=True),
+            particles=list(range(model.particle_count)),
+            in_place=in_place,
+        )
+        solver = SolverCoupledADMM(model, entries=[entry], coupling=SolverCoupledADMM.Config(iterations=iterations))
+        state, other = model.state(), model.state()
+        state.vbd.edge_plastic_angle.fill_(0.1)
+        state.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.05, 0.0, 1.0))
+        state.particle_f[1:2].fill_(wp.vec3(0.0, 0.0, -80.0))
+        solver.step(state, other, None, None, 0.1)
+        return other
+
+    # Without an interface force, every ADMM iteration solves the same physical step.
+    reference = advance(1, False)
+    angles = reference.vbd.edge_plastic_angle.numpy()
+    metrics = reference.vbd.tri_membrane_plastic_metric.numpy()
+    test.assertGreater(float(angles[0]), 0.1)
+    test.assertGreater(float(np.max(np.abs(metrics - (1.05, 0.0, 1.0)))), 0.01)
+    actual = advance(3, True)
+    np.testing.assert_allclose(actual.vbd.edge_plastic_angle.numpy(), angles, atol=1.0e-6)
+    np.testing.assert_allclose(actual.vbd.tri_membrane_plastic_metric.numpy(), metrics, atol=2.0e-6)
+    np.testing.assert_allclose(actual.particle_q.numpy(), reference.particle_q.numpy(), atol=2.0e-6)
+
+
 def _bending_plasticity_reset_worlds(test, device):
     """Reset selected worlds' creases with particle positions and preserve other worlds."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -372,6 +407,7 @@ for _plasticity_test in (
     _bending_plasticity_springback,
     _bending_plasticity_angle_branch,
     _bending_plasticity_coupled_reset,
+    _bending_plasticity_admm_restart,
     _bending_plasticity_reset_worlds,
 ):
     add_function_test(
