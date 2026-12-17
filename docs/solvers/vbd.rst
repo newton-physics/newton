@@ -230,8 +230,15 @@ Shell bending plasticity
 
 :class:`~newton.solvers.SolverVBD` supports an optional, rate-independent,
 perfectly plastic bending law for triangle-mesh shells. The default solver
-remains elastic. Register the VBD attributes before finalizing the model,
-author per-edge yield angles in radians, and enable the mode at construction:
+remains elastic.
+
+.. note::
+   Bending plasticity is currently configured only in Python. The USD
+   importer does not read the per-edge yield angles or the activation flag.
+
+Register the VBD attributes on :class:`~newton.ModelBuilder` before finalizing
+the model, set per-edge yield angles in radians, and enable bending plasticity
+in the solver constructor:
 
 .. code-block:: python
 
@@ -407,6 +414,11 @@ Membrane plasticity
 
 .. experimental::
    The membrane plasticity attributes and constitutive model may change.
+
+.. note::
+   Currently, membrane yield strains and plastic stretch bounds can only be
+   authored through :class:`~newton.ModelBuilder` in Python. The USD importer
+   does not read these parameters.
 
 VBD can retain in-plane deformation by evolving a triangle's plastic reference
 metric. Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
