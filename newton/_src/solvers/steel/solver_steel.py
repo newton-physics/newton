@@ -3372,6 +3372,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._has_prescribed_response = bool(np.any(self._model_plan.prescribed_articulation != 0))
         resolved_damping = self._resolve_joint_target_dampratio()
+        self._dampratio_pending_dofs = np.zeros(model.joint_dof_count, dtype=bool)
         # A body variant row can take a surface-velocity mesh after construction.
         self._has_surface_velocity = any(
             properties is not None and bool(np.any(properties.numpy() & int(MeshProperties.SURFACE_VELOCITY)))
@@ -4204,11 +4205,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         if flags & ModelFlags.BODY_PROPERTIES:
             was_kinematic = self._kinematic_dof_mask_host
             self._update_kinematic_state()
-            became_dynamic = (was_kinematic != 0) & (self._kinematic_dof_mask_host == 0)
-            resolved_damping = self._resolve_joint_target_dampratio(became_dynamic) if became_dynamic.any() else None
-            if resolved_damping is not None:
-                self.model.joint_target_kd.assign(resolved_damping[0])
-                self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
+            # DOFs that became dynamic stay pending until a resolution succeeds, so a corrected retry resolves them.
+            self._dampratio_pending_dofs |= (was_kinematic != 0) & (self._kinematic_dof_mask_host == 0)
+            self._dampratio_pending_dofs &= self._kinematic_dof_mask_host == 0
+            if self._dampratio_pending_dofs.any():
+                resolved_damping = self._resolve_joint_target_dampratio(self._dampratio_pending_dofs)
+                if resolved_damping is not None:
+                    self.model.joint_target_kd.assign(resolved_damping[0])
+                    self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
+                self._dampratio_pending_dofs[:] = False
         if flags & (ModelFlags.BODY_PROPERTIES | dof_inertial):
             self._update_effective_armature()
             self._mass_update_requested.fill_(1)
