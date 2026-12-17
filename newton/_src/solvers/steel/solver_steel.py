@@ -6404,6 +6404,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.articulation_count, dtype=wp.int32, device=model.device
             )
             self._joint_limit_sizes = frozenset()
+            self._free_root_limit_sizes = frozenset()
             self._joint_limit_q_index = None
             self._joint_limit_q_index_host = np.zeros(0, dtype=np.int32)
             return
@@ -6460,6 +6461,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             limit_q_index[dof : dof + axis_count] = np.arange(coord, coord + axis_count, dtype=np.int32)
         self._joint_limit_q_index = wp.array(limit_q_index, dtype=wp.int32, device=model.device)
         self._joint_limit_q_index_host = limit_q_index
+        # A size group may mix fixed and floating bases. Skip the first six
+        # coordinates only when every tree starts with a FREE joint.
+        self._free_root_limit_sizes = frozenset(
+            size
+            for size in self._joint_limit_sizes
+            if np.all(joint_type[articulation_start[group_to_art[size]]] == int(JointType.FREE))
+        )
 
     def _setup_limit_rows(self, model: Model) -> None:
         """Select row layout before allocating grouped and world Jacobians."""
@@ -6502,6 +6510,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     str(getattr(model.device, "arch", "")),
                     warps_per_block=_JOINT_LIMIT_WARPS_PER_BLOCK,
                     limit_width=self._limit_width,
+                    first_dof=6 if self._limit_width and size in self._free_root_limit_sizes else 0,
                 )
                 for size in self._joint_limit_sizes
             }
@@ -15464,15 +15473,15 @@ def _get_composite_inertia_warp_kernel(device_arch: str, warps_per_block: int) -
 
 @cache
 def _get_joint_limit_warp_kernel(
-    size: int, device_arch: str, warps_per_block: int, limit_width: int = 0
+    size: int, device_arch: str, warps_per_block: int, limit_width: int = 0, first_dof: int = 0
 ) -> "wp.Kernel":
     """Build a deterministic one-warp-per-articulation joint-limit row builder."""
     owner = "world" if limit_width else "group_idx"
     base = offset64(f"{owner} * max_constraints + slot", limit_width or size)
     _ = device_arch
-    # Each active lane owns a signed basis vector. Solve both triangular
-    # systems locally. Read the selected coordinate from the output so dynamic
-    # indexing does not force the unrolled solution vector into local memory.
+    # Each signed basis vector starts with first_dof zeros. Forward substitution
+    # preserves them, but the backward solve must still update the root response.
+    # Read the diagonal from the output to avoid dynamic indexing of the local vector.
     solve = ""
     if limit_width and size <= _FUSED_LIMIT_MAX_DOFS:
         solve = f"""
@@ -15480,15 +15489,15 @@ def _get_joint_limit_warp_kernel(
                 float y[{size}];
                 const float sign = side == 0 ? 1.0f : -1.0f;
                 #pragma unroll
-                for (int i = 0; i < {size}; ++i) {{
+                for (int i = {first_dof}; i < {size}; ++i) {{
                     float v = i == local_dof ? sign : 0.0f;
-                    for (int k = 0; k < i; ++k) v -= L[i * {size} + k] * y[k];
+                    for (int k = {first_dof}; k < i; ++k) v -= L[i * {size} + k] * y[k];
                     const float d = L[i * {size} + i];
                     y[i] = d == 0.0f ? 0.0f : v / d;
                 }}
                 #pragma unroll
                 for (int i = {size} - 1; i >= 0; --i) {{
-                    float v = y[i];
+                    float v = i < {first_dof} ? 0.0f : y[i];
                     for (int k = i + 1; k < {size}; ++k) v -= L[k * {size} + i] * y[k];
                     const float d = L[i * {size} + i];
                     y[i] = d == 0.0f ? 0.0f : v / d;
@@ -15506,7 +15515,7 @@ def _get_joint_limit_warp_kernel(
     const int articulation = group_to_art.data[group_idx];
     const int world = art_to_world.data[articulation];
     const int dof_start = articulation_dof_start.data[articulation];
-    for (int base = 0; base < {2 * size}; base += 32) {{
+    for (int base = {2 * first_dof}; base < {2 * size}; base += 32) {{
         const int candidate = base + lane;
         const int local_dof = candidate >> 1;
         const int side = candidate & 1;
@@ -15635,7 +15644,7 @@ def _get_joint_limit_warp_kernel(
             axes,
         )
 
-    name = f"build_joint_limit_rows_warp_{size}_{warps_per_block}_{limit_width}"
+    name = f"build_joint_limit_rows_warp_{size}_{warps_per_block}_{limit_width}_{first_dof}"
     joint_limit_warp_template.__name__ = name
     joint_limit_warp_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
