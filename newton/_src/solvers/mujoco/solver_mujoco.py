@@ -443,7 +443,7 @@ def _has_mass_and_inertia(
     inertia = body_inertia[:n].reshape(world_count, template_bodies, 3, 3)
     has_mass = mass > FLOAT64_EPS
     positive = np.zeros_like(has_mass)
-    # Only massive bodies' inertias matter, and replicated worlds share them: decompose each distinct one once.
+    # Only massive bodies' inertias matter, and replicated worlds share them: reuse world 0's check where they match.
     shared = has_mass & np.all(inertia == inertia[:1], axis=(2, 3))
     columns = np.flatnonzero(shared.any(axis=0))
     if columns.size:
