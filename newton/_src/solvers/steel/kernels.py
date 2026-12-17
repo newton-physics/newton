@@ -4828,7 +4828,8 @@ def saturate_connect_phi(
 ):
     """Scale each closure's finite normalized errors together so the largest is at most ``CONNECT_PHI_MAX``.
 
-    Runs after :func:`populate_connect_J_for_size` has written every row of the closure. One thread per closure.
+    Runs after :func:`populate_connect_J_for_size` has written every row of the closure, and after
+    :func:`rebasis_connect_rows_for_size` has normalized them under ``closure_row_basis="eig"``. One thread per closure.
     """
     k = wp.tid()
     base_slot = connect_slot[k]
