@@ -860,7 +860,11 @@ class TestSteelLargeWorld(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 b = newton.ModelBuilder()
-                for i in range(8):
+                # The first local weld suspends an independent free root from the world.
+                b.add_shape_sphere(b.add_body(), radius=0.1)
+                with self.assertWarnsRegex(newton.NewtonWarning, "FREE joint parallel"):
+                    b.add_joint_d6(-1, 0, collision_filter_parent=False)
+                for i in range(1, 8):
                     b.add_shape_sphere(b.add_body(), radius=0.1)
                     b.add_joint_d6(i - 1, i, collision_filter_parent=False)
                 m = b.finalize(device=device)
@@ -1400,7 +1404,8 @@ class TestSteelLargeWorld(unittest.TestCase):
             [b.add_joint_revolute(-1, a, axis=newton.Axis.Z), b.add_joint_revolute(a, c, axis=newton.Axis.Z)]
         )
         tilt = wp.transform(wp.vec3(), wp.quat(1.0e-7, 1.0e-7, 0.0, 1.0))
-        b.add_joint_revolute(a, c, axis=newton.Axis.Z, parent_xform=tilt)
+        with self.assertWarnsRegex(newton.NewtonWarning, "Parallel joints"):
+            b.add_joint_revolute(a, c, axis=newton.Axis.Z, parent_xform=tilt)
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
@@ -1466,7 +1471,8 @@ class TestSteelLargeWorld(unittest.TestCase):
         b.add_articulation(
             [b.add_joint_revolute(-1, a, axis=(0.0, 0.0, 1.0)), b.add_joint_revolute(a, c, axis=(0.0, 0.0, 1.0))]
         )
-        b.add_joint_d6(a, c, linear_axes=[], angular_axes=[])
+        with self.assertWarnsRegex(newton.NewtonWarning, "Parallel joints"):
+            b.add_joint_d6(a, c, linear_axes=[], angular_axes=[])
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
