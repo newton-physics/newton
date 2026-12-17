@@ -524,11 +524,7 @@ def ray_intersect_cone(
     ba = pb - pa
     oa = ray_origin - pa
     ob = ray_origin - pb
-    m0 = wp.dot(ba, ba)
-    m1 = wp.dot(oa, ba)
     m2 = wp.dot(ray_direction, ba)
-    m3 = wp.dot(ray_direction, oa)
-    m5 = wp.dot(oa, oa)
     m9 = wp.dot(ob, ba)
 
     min_t = 1.0e10
@@ -540,7 +536,18 @@ def ray_intersect_cone(
         if t >= 0.0 and wp.dot(temp_ob, temp_ob) < (rb * rb):
             min_t = t
 
-    # body
+    # body, in units of the cone size: the discriminant scales with its tenth
+    # power, which leaves the float32 range for very small and very large cones
+    scale = wp.max(radius, wp.abs(half_height))
+    ba /= scale
+    oa /= scale
+    m0 = wp.dot(ba, ba)
+    m1 = wp.dot(oa, ba)
+    m2 = wp.dot(ray_direction, ba)
+    m3 = wp.dot(ray_direction, oa)
+    m5 = wp.dot(oa, oa)
+    ra /= scale
+    rb /= scale
     rr = ra - rb
     hy = m0 + rr * rr
     k2 = m0 * m0 - m2 * m2 * hy
@@ -556,12 +563,12 @@ def ray_intersect_cone(
             t1 = q / k2
             y1 = m1 + t1 * m2
             if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
-                min_t = wp.min(min_t, t1)
+                min_t = wp.min(min_t, t1 * scale)
         if q != 0.0:
             t2 = k0 / q
             y2 = m1 + t2 * m2
             if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:
-                min_t = wp.min(min_t, t2)
+                min_t = wp.min(min_t, t2 * scale)
 
     if min_t < 1.0e9:
         t_hit = min_t

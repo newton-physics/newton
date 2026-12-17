@@ -261,18 +261,20 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
                 np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
 
     # The quadratic coefficients scale with a high power of the cone size, so
-    # valid ones are far below 1e-15 on sub-millimeter cones.
+    # they can leave the float32 range on very small and very large cones.
     generator = wp.normalize(wp.vec3(1.0, 0.0, 2.0))
-    small_cases = [
+    scaled_cases = [
         # (name, scale, origin / scale, direction, expected / scale, expected normal)
         ("small_hit_body", 2.0**-11, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
         ("small_inside_exit_body", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, body_normal),
         ("small_inside_exit_parallel", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), generator, np.sqrt(5.0) / 4.0, body_normal),
         ("tiny_hit_body", 2.0**-14, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
         ("tiny_inside_exit_body", 2.0**-14, wp.vec3(-0.25, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.75, body_normal),
+        ("underflow_inside_exit_body", 2.0**-16, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, body_normal),
+        ("large_hit_body", 2.0**14, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
     ]
 
-    for name, scale, origin, direction, expected, normal in small_cases:
+    for name, scale, origin, direction, expected, normal in scaled_cases:
         with test.subTest(name):
             wp.launch(
                 kernel_test_geom,
