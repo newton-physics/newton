@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -166,8 +167,9 @@ def _warning_args(allow_deprecation_warnings):
     return [] if allow_deprecation_warnings else newton.tests.unittest_utils.get_strict_warning_args()
 
 
-def _run_example_subprocess(module, argv, timeout, *, allow_deprecation_warnings=False):
+def _run_example_subprocess(module, argv, timeout, *, allow_deprecation_warnings=False, extra_env=None):
     env = os.environ.copy()
+    env.update(extra_env or {})
     env.pop("PYTHONWARNINGS", None)
     if wp.config.kernel_cache_dir is not None:
         env["WARP_CACHE_PATH"] = os.path.dirname(wp.config.kernel_cache_dir)
@@ -195,8 +197,13 @@ def add_example_test(
     allow_output_regexes: list[_OutputRegexSpec] | None = None,
     *,
     variants: list[dict[str, Any]] | None = None,
+    sandbox: Callable[[str], dict[str, str]] | None = None,
 ):
-    """Register an example, optionally sharing a subprocess across argument variants."""
+    """Register an example, optionally sharing a subprocess across argument variants.
+
+    *sandbox* prepares a temporary directory for the example and returns the environment variables
+    the example runs with, e.g. to install packages into it.
+    """
     if variants is None:
         variants = [
             {
@@ -269,6 +276,12 @@ def add_example_test(
         if not cases:
             return
 
+        extra_env = None
+        if sandbox is not None:
+            sandbox_dir = tempfile.TemporaryDirectory()
+            test.addCleanup(sandbox_dir.cleanup)
+            extra_env = sandbox(sandbox_dir.name)
+
         module = f"newton.examples.{name}"
         if len(cases) == 1:
             case = cases[0]
@@ -278,6 +291,7 @@ def add_example_test(
                     case["argv"],
                     case["timeout"],
                     allow_deprecation_warnings=case["allow_deprecation_warnings"],
+                    extra_env=extra_env,
                 )
             ]
         else:
@@ -296,7 +310,10 @@ def add_example_test(
                         stream,
                     )
                 batch = _run_example_subprocess(
-                    "newton.tests.example_batch", [manifest, output], sum(case["timeout"] for case in cases)
+                    "newton.tests.example_batch",
+                    [manifest, output],
+                    sum(case["timeout"] for case in cases),
+                    extra_env=extra_env,
                 )
                 _check_example_result(test, batch, is_cuda=is_cuda)
                 with open(output, encoding="utf-8") as stream:
@@ -1652,6 +1669,33 @@ add_example_test(
     devices=cuda_test_devices,
     test_options={"requires": ("git", "pxr.Usd", "PIL"), "num-frames": 100},
     use_viewer=True,
+)
+
+
+class TestActuatorExamples(unittest.TestCase):
+    pass
+
+
+def _install_custom_actuator(directory: str) -> dict[str, str]:
+    """Install the example's actuator package into *directory*, as ``pip install`` from SimReady would."""
+    package_dir = os.path.join(os.path.dirname(newton.examples.__file__), "actuators", "custom_actuator_package")
+    dist_info = os.path.join(directory, "custom_actuator-0.1.0.dist-info")
+    os.makedirs(dist_info)
+    with open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8") as stream:
+        stream.write("Metadata-Version: 2.1\nName: custom-actuator\nVersion: 0.1.0\n")
+    with open(os.path.join(dist_info, "entry_points.txt"), "w", encoding="utf-8") as stream:
+        stream.write("[newton.actuators]\ncustom_actuator = custom_actuator:register\n")
+    python_path = [directory, package_dir, os.environ.get("PYTHONPATH", "")]
+    return {"PYTHONPATH": os.pathsep.join(path for path in python_path if path)}
+
+
+add_example_test(
+    TestActuatorExamples,
+    name="actuators.example_actuators_oem_package",
+    devices=test_devices,
+    test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 300},
+    use_viewer=True,
+    sandbox=_install_custom_actuator,
 )
 
 

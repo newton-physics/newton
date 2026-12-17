@@ -6377,6 +6377,71 @@ def Xform "World"
         self.assertIn("NewtonFooAPI", messages[0])
 
     @requires("pxr.Usd")
+    def test_installed_actuator_package_is_discovered(self):
+        """An installed package's entry point registers its USD plugin and components; a failing one warns."""
+        import importlib  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        from pxr import Plug
+
+        from newton._src.actuators import usd_parser  # noqa: PLC0415
+        from newton._src.usd._plugins import register_actuator_usd_plugins  # noqa: PLC0415
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        package = os.path.join(root, "newton_test_oem")
+        os.makedirs(package)
+        with open(os.path.join(package, "__init__.py"), "w") as f:
+            f.write(
+                "from newton.actuators import ActuatorControlPD, ComponentKind, register_actuator_component\n"
+                "def register():\n"
+                "    register_actuator_component('NewtonTestOemControlAPI', ActuatorControlPD, ComponentKind.CONTROL)\n"
+                "def broken():\n"
+                "    raise RuntimeError('broken package')\n"
+            )
+        with open(os.path.join(package, "plugInfo.json"), "w") as f:
+            json.dump({"Plugins": [{"Info": {}, "Name": "newtonTestOem", "Root": ".", "Type": "resource"}]}, f)
+        dist_info = os.path.join(root, "newton_test_oem-0.1.dist-info")
+        os.makedirs(dist_info)
+        with open(os.path.join(dist_info, "METADATA"), "w") as f:
+            f.write("Metadata-Version: 2.1\nName: newton-test-oem\nVersion: 0.1\n")
+        with open(os.path.join(dist_info, "entry_points.txt"), "w") as f:
+            f.write("[newton.actuators]\noem = newton_test_oem:register\nbroken = newton_test_oem:broken\n")
+        sys.path.insert(0, root)
+        self.addCleanup(sys.path.remove, root)
+        self.addCleanup(sys.modules.pop, "newton_test_oem", None)
+        importlib.invalidate_caches()
+        self.addCleanup(usd_parser._SCHEMA_REGISTRY.pop, "NewtonTestOemControlAPI", None)
+
+        register_actuator_usd_plugins()
+        self.assertIsNotNone(Plug.Registry().GetPluginWithName("newtonTestOem"))
+        self.assertNotIn("newton_test_oem", sys.modules)
+
+        self.addCleanup(usd_parser._actuator_plugins.update, dict(usd_parser._actuator_plugins))
+        usd_parser._actuator_plugins["loaded"] = False
+        with self.assertLogs(usd_parser.logger, "ERROR") as logs:
+            schemas = newton.actuators.get_actuator_schemas(kind=newton.actuators.ComponentKind.CONTROL)
+        self.assertIn("broken package", logs.output[0])
+        self.assertIn("NewtonTestOemControlAPI", schemas)
+
+    @requires("pxr.Usd")
+    def test_usd_required_package_missing(self):
+        """An actuator with an unknown schema names the package its asset requires and how to install it."""
+        from pxr import UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdPhysics.RevoluteJoint.Define(stage, "/Joint")
+        prim = stage.DefinePrim("/Actuator", "NewtonActuator")
+        prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
+        prim.AddAppliedSchema("TestMissingOemControlAPI")
+        prim.SetCustomDataByKey("newton:requires", "newton-test-missing-oem>=1.0")
+        with patch.dict(os.environ, {"NEWTON_ACTUATOR_PACKAGE_INDEX": "https://index.example/simple"}):
+            with self.assertRaisesRegex(
+                ValueError, r"pip install --index-url https://index.example/simple 'newton-test-missing-oem>=1.0'"
+            ):
+                parse_actuator_prim(prim)
+
+    @requires("pxr.Usd")
     def test_usd_registered_sensor_joint_relationship(self):
         """A registered sensor reads its joint parameter from the USD relationship of the same name."""
         from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415

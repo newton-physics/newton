@@ -9,6 +9,10 @@ except ImportError as exc:
 else:
     _newton_usd_schemas_import_error = None
 
+    from ._plugins import register_actuator_usd_plugins
+
+    register_actuator_usd_plugins()
+
 from .utils import (
     get_attribute,
     get_attributes_in_namespace,

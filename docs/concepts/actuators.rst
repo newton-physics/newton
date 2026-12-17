@@ -1323,6 +1323,77 @@ buffer and writes bounded effort to a destination buffer). A duty clamp uses
 the same base and declares ``input_space = OutputSpace.DUTY``; its
 :meth:`~ClampingBase.modify_forces` also receives the supply voltage.
 
+Actuator packages
+~~~~~~~~~~~~~~~~~
+
+An actuator vendor ships custom components and their USD schemas as a Python
+package, so that users only install it to simulate USD assets that apply the
+schemas, e.g. assets from SimReady. The package contains:
+
+* The components, e.g. a subclass of :class:`ActuatorControlBase`.
+* A codeless USD schema plugin: ``plugInfo.json`` and ``generatedSchema.usda``
+  in the directory of the package's top-level module. Each schema is a
+  single-apply API schema for ``NewtonActuator`` prims that includes the
+  matching base, e.g. ``NewtonActuatorControlBaseAPI`` for a control. Its
+  attributes may use the vendor's own namespace: the parser passes
+  ``custom:kpVel`` to the component as ``kp_vel``.
+* A function without arguments that calls :func:`register_actuator_component`
+  for each schema.
+* An entry point in the ``newton.actuators`` group that names this function:
+
+  .. code-block:: toml
+
+     [project.entry-points."newton.actuators"]
+     custom_actuator = "custom_actuator:register"
+
+On ``import newton``, Newton registers the USD schema plugin of each installed
+package with USD, which must happen before the first stage is opened. Before it
+parses the first actuator prim, or when an application registers a component,
+Newton calls each registration function, so registrations of the application
+take precedence. A package that fails to load is skipped and logged.
+
+A vendor publishes its calibrated actuators as a USD asset separate from any
+robot. Each actuator prim names the package it needs in its ``customData`` and
+has no target:
+
+.. code-block:: usda
+
+   def NewtonActuator "ServoX200" (
+       prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
+       customData = {
+           dictionary newton = {
+               string requires = "custom-actuator>=0.1"
+           }
+       }
+   )
+   {
+       float custom:kpPos = 20.0
+       float newton:maxEffort = 12.0
+   }
+
+A robot attaches it to a joint with an actuator prim that references it and
+targets the joint. Local opinions override the referenced values:
+
+.. code-block:: usda
+
+   def NewtonActuator "ShoulderActuator" (
+       prepend references = @custom_servos.usda@</ServoX200>
+   )
+   {
+       rel newton:targets = </World/Arm/Shoulder>
+   }
+
+If an applied schema is unknown and the required package is not installed,
+or if an installed package does not match the required version, the import
+raises an error with the ``pip install`` command that fixes it. Newton takes
+the package index of that command from the environment variable
+``NEWTON_ACTUATOR_PACKAGE_INDEX``, e.g. SimReady's trusted index, and never
+from the asset. Requirements with a direct URL are rejected.
+
+The example ``python -m newton.examples actuators_oem_package`` contains such a
+package for a fictional vendor, with a cascaded servo control, and attaches its
+servos to a robot asset.
+
 See Also
 --------
 
