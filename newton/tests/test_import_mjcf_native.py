@@ -1665,7 +1665,12 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder.add_mjcf(xml, importer="native")
                 model = builder.finalize()
                 self.assertEqual(model.mujoco.native_option_enableflags.numpy()[0], reference.opt.enableflags)
-                self.assertEqual(model.mujoco.native_option_disableflags.numpy()[0], reference.opt.disableflags)
+                # multiccd has its own flag attribute; the raw mask keeps only flags without one.
+                self.assertEqual(
+                    model.mujoco.native_option_disableflags.numpy()[0],
+                    reference.opt.disableflags & ~int(mujoco.mjtDisableBit.mjDSBL_MULTICCD),
+                )
+                self.assertFalse(model.mujoco.flag_multiccd.numpy()[0])
                 for use_cpu in (False, True):
                     with self.subTest(use_mujoco_cpu=use_cpu):
                         with self.assertRaisesRegex(NotImplementedError, name.upper()):
