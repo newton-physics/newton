@@ -1700,6 +1700,9 @@ class TestSteelLargeWorld(unittest.TestCase):
             ):
                 np.add.at(expected, bodies.numpy()[0, :n], impulses * jacobian.numpy()[0, :n, :3])
             np.testing.assert_allclose(momentum.reshape(-1, 3), expected, rtol=rtol, atol=2e-5)
+            # Omitting the buffer skips the row build. No previous pair may still act.
+            solver.step(a, z, None, None, 1.0 / 120)
+            np.testing.assert_array_equal(z.body_qd.numpy(), 0.0)
 
         for beta in (0.04, 0.0):
             with self.subTest(friction_anchor_beta=beta):

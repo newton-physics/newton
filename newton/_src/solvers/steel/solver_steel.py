@@ -12277,6 +12277,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=1, dt=dt)
+        elif self._split_tail is not None:
+            # Without a contact buffer the row build above never replaces the schedule.
+            self._split_jobs.zero_()
 
         if (
             not reuse_rows
@@ -13498,6 +13501,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     head = 9
                     self._split_tail = _SplitTail()
                     self._split_tail.first = head
+                    # Each regular color owns at least one distinct body per pair,
+                    # plus at most one grouped pair with two fixed endpoints.
+                    width = min(model.body_count + 1, self._grid_coloring.capacity)
+                    self._split_jobs = wp.empty((head, width), dtype=wp.vec4i, device=model.device)
+                    self._split_colors = tuple(self._split_jobs[i] for i in range(head))
                     self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
                     self._split_tail.before = wp.empty_like(self._propagation_body_qd)
                     if (
@@ -13834,6 +13842,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_constraint_count],
             device=model.device,
         )
+        if self._split_tail is not None:
+            wp.launch(
+                _pack_split_colors,
+                dim=self._split_jobs.shape,
+                inputs=[
+                    self._color_world_offsets,
+                    self._color_world_row_order,
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                ],
+                outputs=[self._split_jobs],
+                device=model.device,
+            )
         if self._propagation_world_bodies is not None:
             self._build_propagation_body_map_ordered(partitioned=bool(self._propagation_cached_kernels))
             if self._propagation_cached_kernels:
@@ -14879,7 +14901,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             def launch(entry, color):
                 kernel, tiles, threads, schedule = entry
                 if schedule is None:
-                    schedule = color
+                    schedule = self._split_colors[color] if self._split_tail is not None else color
                 elif self._split_tail is not None:
                     wp.copy(schedule.before, self._propagation_body_qd)
                 wp.launch_tiled(
@@ -21178,6 +21200,29 @@ def _parallel_pair_rows(lanes: int) -> str:
     """
 
 
+@wp.kernel(enable_backward=False)
+def _pack_split_colors(
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    jobs: wp.array2d[wp.vec4i],
+):
+    """Resolve the row range and endpoints once for all sweeps over this coloring."""
+    color, i = wp.tid()
+    pair = offsets[color] + i
+    job = wp.vec4i(0)
+    if pair < offsets[color + 1]:
+        first = starts[pair]
+        end = wp.min(count[0], body_a.shape[1])
+        if first >= 0 and first < end:
+            if pair + 1 < offsets[offsets.shape[0] - 1]:
+                end = wp.min(end, starts[pair + 1])
+            job = wp.vec4i(first, end, body_a[0, first], body_b[0, first])
+    jobs[color, i] = job
+
+
 @wp.struct
 class _SplitTail:
     first: int
@@ -21294,24 +21339,32 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     skip_sibling = "++rr;" if (blocks_per_world > 1 or grouped) and friction_mode == "fixed_normal" else ""
     # Normal and tangent rows share their endpoints. Grouped work extends this
     # invariant across the whole run and keeps all four vectors in registers.
+    direct = free_pairs and not split_tail
     pair_load = pair_store = row_load = ""
     row_end = "m"
     stop_unit = f"if (rr > 0 && row_type != {friction_type}) break;"
     if grouped:
         row_end = "pair_end"
         stop_unit = ""
-        pair_load = """
+        pair_load = (
+            "const int pair_end = job.y;"
+            if direct
+            else """
             if (start_slot >= m) continue;
             const int pair_end = w + 1 < n_units ? min(m, world_row_order.data[world_base + w + 1]) : m;
         """
+        )
     for side in ("a", "b"):
         if grouped:
             # Split pairs read a common snapshot. Only the velocity change
             # contributes to free bodies, which have no tree impulse pass.
             velocity = "schedule.before" if split_tail else "propagation_body_qd"
             impulse = "0.f" if free_pairs or split_tail else f"propagation_body_impulses.data[b{side} * 6 + k]"
+            endpoint = "job.z" if side == "a" else "job.w"
+            if not direct:
+                endpoint = f"propagation_body_{side}.data[world_base + start_slot]"
             pair_load += f"""
-            const int b{side} = propagation_body_{side}.data[world_base + start_slot];
+            const int b{side} = {endpoint};
             alignas(8) float v{side}[6], p{side}[6];
             if (b{side} >= 0) {{
                 #pragma unroll
@@ -21655,7 +21708,21 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 """
 
     schedule_type = _SplitTail if split_tail else IslandColors if island_tail else int
-    if island_tail:
+    if direct:
+        schedule_type = wp.array[wp.vec4i]
+        snippet = f"""
+#if defined(__CUDA_ARCH__)
+    const int world_base = 0;
+    const int t = threadIdx.x;
+    for (int w = {lane_offset}; w < schedule.shape[0]; w += {B * blocks_per_world}) {{
+        const int4 job = __ldg((const int4*)schedule.data + w);
+        const int start_slot = job.x;
+        if (job.y <= start_slot) continue;
+{body}
+    }}
+#endif
+"""
+    elif island_tail:
 
         def solve_jobs(lanes, rows):
             return f"""
