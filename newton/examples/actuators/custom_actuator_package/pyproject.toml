@@ -7,7 +7,7 @@ name = "custom-actuator"
 version = "0.1.0"
 description = "Actuator models of a fictional actuator vendor for Newton"
 requires-python = ">=3.10"
-dependencies = ["newton[importers]"]
+dependencies = ["newton[importers]>=1.10.0.dev0"]
 
 # Newton calls custom_actuator.register() before it imports its first actuator from USD, and
 # registers the USD schemas in custom_actuator/plugInfo.json on `import newton`.

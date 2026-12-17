@@ -1336,7 +1336,9 @@ schemas, e.g. assets from SimReady. The package contains:
   single-apply API schema for ``NewtonActuator`` prims that includes the
   matching base, e.g. ``NewtonActuatorControlBaseAPI`` for a control. Its
   attributes may use the vendor's own namespace: the parser passes
-  ``custom:kpVel`` to the component as ``kp_vel``.
+  ``custom:kpVel`` to the component as ``kp_vel``. The schema names use the
+  vendor's own prefix, e.g. ``CustomCascadeControlAPI``; the ``Newton`` prefix
+  is reserved for Newton's schemas.
 * A function without arguments that calls :func:`register_actuator_component`
   for each schema.
 * An entry point in the ``newton.actuators`` group that names this function:

@@ -65,8 +65,12 @@ class CustomCascadeControl(ActuatorControlBase):
         def reset(self, mask: wp.array[wp.bool] | None = None) -> None:
             if mask is None:
                 self.integral.zero_()
-            else:
-                wp.launch(_masked_zero, dim=len(mask), inputs=[self.integral, mask], device=self.integral.device)
+                return
+            if mask.dtype is not wp.bool or mask.ndim != 1 or len(mask) != len(self.integral):
+                raise ValueError(f"Reset mask must be a Boolean array of length {len(self.integral)}")
+            if mask.device != self.integral.device:
+                raise ValueError(f"Reset mask must be on device {self.integral.device}")
+            wp.launch(_masked_zero, dim=len(mask), inputs=[self.integral, mask], device=self.integral.device)
 
     SHARED_PARAMS: ClassVar[set[str]] = {"output_space"}
 

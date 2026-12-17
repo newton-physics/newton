@@ -317,8 +317,8 @@ def _check_requirements(prim, unknown_schemas: list[str]) -> None:
             problems.append(problem)
     if unknown_schemas and requirements and not problems:
         raise ValueError(
-            f"Actuator prim '{prim.GetPath()}' applies {unknown_schemas}, which no loaded package provides, although "
-            f"the required packages {requirements} are installed; see the logged errors of the actuator packages"
+            f"Actuator prim '{prim.GetPath()}' applies {unknown_schemas}, which neither Newton nor a loaded package provides, "
+            f"although the required packages {requirements} are installed; see the logged errors of the actuator packages"
         )
     if problems:
         unknown = f" applies {unknown_schemas}, which no loaded package provides, and" if unknown_schemas else ""
@@ -440,6 +440,10 @@ _BASE_SCHEMAS = {
     "NewtonActuatorClampingBaseAPI",
     "NewtonActuatorMotorBaseAPI",
 }
+
+_NEWTON_SCHEMAS = {
+    value for name, value in vars(SchemaNames).items() if not name.startswith("_") and isinstance(value, str)
+} | _BASE_SCHEMAS
 
 _POWER_SUPPLY_REGISTRY: dict[str, type[PowerSupplyBase]] = {
     SchemaNames.DC_SOURCE: PowerSupplyDCSource,
@@ -637,11 +641,7 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
 
     _check_requirements(
         prim,
-        [
-            schema
-            for schema in applied_schemas
-            if schema not in _SCHEMA_REGISTRY and schema not in _BASE_SCHEMAS and not schema.startswith("Newton")
-        ],
+        [schema for schema in applied_schemas if schema not in _SCHEMA_REGISTRY and schema not in _NEWTON_SCHEMAS],
     )
 
     control_class = None
@@ -741,7 +741,7 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             component_specs.append((cls, kwargs))
 
     _check_unread_attributes(
-        prim, [schema for schema in detected if not schema.startswith("Newton") and not _is_registered_schema(schema)]
+        prim, [schema for schema in detected if schema not in _NEWTON_SCHEMAS and not _is_registered_schema(schema)]
     )
 
     if control_class is None:
