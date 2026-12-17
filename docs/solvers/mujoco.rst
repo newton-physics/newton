@@ -728,6 +728,10 @@ like the actuator pair: the solver keeps each target while its
 from the kept targets and the notified gains. Code that reads MuJoCo's
 actuator arrays (``nu``, ``ctrl``, ``actuator_force``) sees one row per such
 axis, and a model written with ``save_to_mjcf`` takes that force as ``ctrl``.
+On MuJoCo Warp, ``ctrl`` is float32, so the velocity force is rounded together
+with ``kp * (target_q + ref)`` and is lost when it is smaller than about
+``6e-8 * kp * |target_q + ref|``, which the actuator pair kept. Native MuJoCo
+(``use_mujoco_cpu=True``) combines the targets in double precision.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
