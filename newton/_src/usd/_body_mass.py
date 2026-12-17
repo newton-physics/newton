@@ -129,6 +129,10 @@ class MassInputCollider:
     """
     prim_scale: Vec3 = (1.0, 1.0, 1.0)
     """Scale of the collider prim frame, applied to the collider's authored center of mass."""
+    mesh_inertia: str | None = None
+    """MuJoCo mesh inertia mode (``"legacy"``, ``"exact"``, ``"convex"``, or ``"shell"``), or ``None`` for Newton's default."""
+    mesh_inertia_maxhullvert: int = 0
+    """Hull vertex limit for ``mesh_inertia`` (0 means no limit)."""
 
     @classmethod
     def from_shape(
@@ -142,6 +146,8 @@ class MassInputCollider:
         mass_api: MassAPIValues | None = None,
         prim_xform: Transform | None = None,
         prim_scale: Vec3 = (1.0, 1.0, 1.0),
+        mesh_inertia: str | None = None,
+        mesh_inertia_maxhullvert: int = 0,
     ) -> MassInputCollider:
         """Capture the geometry of a builder shape.
 
@@ -154,6 +160,8 @@ class MassInputCollider:
             mass_api: The collider's mass schema values.
             prim_xform: Collider prim transform in the body frame. Defaults to the shape transform.
             prim_scale: Scale of the collider prim frame.
+            mesh_inertia: Optional MuJoCo mesh inertia mode (``"legacy"``, ``"exact"``, ``"convex"``, or ``"shell"``).
+            mesh_inertia_maxhullvert: Hull vertex limit for ``mesh_inertia`` (0 means no limit).
 
         Returns:
             The collider's mass inputs.
@@ -176,6 +184,8 @@ class MassInputCollider:
             mass_api=mass_api,
             prim_xform=prim_xform,
             prim_scale=prim_scale,
+            mesh_inertia=mesh_inertia,
+            mesh_inertia_maxhullvert=mesh_inertia_maxhullvert,
         )
 
 
@@ -344,12 +354,88 @@ class _UnitGeometry:
 
     def __init__(self):
         self._cache: dict[tuple, tuple[float, np.ndarray, np.ndarray]] = {}
+        self._orientation_checked: set[int] = set()
+
+    def _get_mjc_mesh_inertia(self, collider: MassInputCollider) -> tuple[float, np.ndarray, np.ndarray]:
+        """Compute post-scale unit-density mass properties for a MuJoCo ``mesh_inertia`` mode."""
+        from ..utils import import_mjcf  # noqa: PLC0415
+
+        mode = collider.mesh_inertia
+        assert mode is not None and isinstance(collider.src, Mesh)
+        hullvert = int(collider.mesh_inertia_maxhullvert)
+        mesh = collider.src
+        scale_np = np.asarray(collider.scale, dtype=np.float64)
+
+        if mode == "exact" and len(mesh.indices) >= 3:
+            if id(mesh) not in self._orientation_checked:
+                self._orientation_checked.add(id(mesh))
+                hull_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+                faces = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
+                if import_mjcf._has_inconsistent_orientation(hull_vertices, faces):
+                    logger.warning(
+                        "USD mesh %r has faces with inconsistent orientation, which MuJoCo rejects for "
+                        'mjc:inertia="exact"; Newton uses its exact signed volume anyway.',
+                        collider.label,
+                    )
+            if mesh.has_inertia and mesh.mass > 0.0 and mesh.is_solid:
+                volume, com, inertia = compute_inertia_shape(collider.type, collider.scale, mesh, 1.0, True, 0.0)
+                if float(volume) >= import_mjcf._MJ_MINVAL:
+                    return (
+                        float(volume),
+                        np.array(com, dtype=np.float64),
+                        np.array(inertia, dtype=np.float64).reshape(3, 3),
+                    )
+
+        hull_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        faces = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
+        scaled_vertices = hull_vertices * scale_np
+        if len(faces) == 0:
+            faces = import_mjcf._mesh_hull_faces(scaled_vertices, hullvert, hull_vertices)
+        elif scale_np[0] * scale_np[1] * scale_np[2] < 0.0:
+            faces = faces[:, [0, 2, 1]]
+
+        properties = (
+            None
+            if faces is None
+            else import_mjcf._mesh_mass_properties(scaled_vertices, faces, mode, hullvert, hull_vertices)
+        )
+        if properties is None:
+            logger.warning(
+                'USD mesh %r has too little surface area or volume for mjc:inertia="%s" and adds no mass; '
+                "MuJoCo rejects it.%s",
+                collider.label,
+                mode,
+                "" if mode == "shell" else ' Use mjc:inertia="shell" to give a surface mesh mass.',
+            )
+            return 0.0, np.zeros(3, dtype=np.float64), np.zeros((3, 3), dtype=np.float64)
+        return (
+            float(properties[0]),
+            np.asarray(properties[1], dtype=np.float64),
+            np.asarray(properties[2], dtype=np.float64).reshape(3, 3),
+        )
 
     def get(self, collider: MassInputCollider, *, solid: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
         """Return the unit-density volume, center of mass, and inertia in the shape frame.
 
         With ``solid``, hollow geometry is integrated as solid geometry instead.
         """
+        use_mjc_mesh = (
+            collider.type == GeoType.MESH and collider.mesh_inertia is not None and isinstance(collider.src, Mesh)
+        )
+        if use_mjc_mesh:
+            key = (
+                int(collider.type),
+                tuple(float(s) for s in collider.scale),
+                id(collider.src),
+                collider.mesh_inertia,
+                int(collider.mesh_inertia_maxhullvert),
+            )
+            cached = self._cache.get(key)
+            if cached is None:
+                cached = self._get_mjc_mesh_inertia(collider)
+                self._cache[key] = cached
+            return cached
+
         is_solid = True if solid else bool(collider.is_solid)
         key = (
             int(collider.type),
@@ -415,13 +501,23 @@ def _resolve_colliders(
 
         # Only a fully specified collider can bypass geometry. A shell with authored mass
         # but no volume uses the solid geometry for whichever quantities are missing.
+        # MuJoCo mesh_inertia modes define their own integration (including zero-thickness shell).
         if values.mass is None or not values.has_inertia or values.center_of_mass is None:
-            use_solid = values.mass is not None and not collider.is_solid and collider.thickness == 0.0
+            is_mjc_mesh = collider.type == GeoType.MESH and collider.mesh_inertia is not None
+            use_solid = (
+                not is_mjc_mesh and values.mass is not None and not collider.is_solid and collider.thickness == 0.0
+            )
             geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=use_solid)
-            if geometry_volume <= 0.0 and values.mass is not None and not collider.is_solid and not use_solid:
+            if (
+                geometry_volume <= 0.0
+                and not is_mjc_mesh
+                and values.mass is not None
+                and not collider.is_solid
+                and not use_solid
+            ):
                 geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=True)
             if geometry_volume <= 0.0:
-                if strict:
+                if strict and not is_mjc_mesh:
                     warnings.warn(
                         f"Skipping collider {collider.label} in mass aggregation: "
                         "unable to derive positive unit-density mass.",
@@ -592,6 +688,17 @@ def resolve_mass_properties(
             raise ValueError(
                 f"Collider {collider.label}: shell thickness must be finite and >= 0 (got {collider.thickness})."
             )
+        if collider.mesh_inertia is not None:
+            if collider.mesh_inertia not in ("legacy", "exact", "convex", "shell"):
+                raise ValueError(
+                    f"Collider {collider.label}: unsupported mesh_inertia {collider.mesh_inertia!r}; "
+                    "expected one of ['convex', 'exact', 'legacy', 'shell']."
+                )
+            if collider.mesh_inertia_maxhullvert < 0:
+                raise ValueError(
+                    f"Collider {collider.label}: mesh_inertia_maxhullvert must be >= 0 "
+                    f"(got {collider.mesh_inertia_maxhullvert})."
+                )
     resolver = _MassApiResolver()
     body_values = [resolver.resolve(body.mass_api, body.label) for body in bodies]
 
