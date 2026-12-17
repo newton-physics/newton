@@ -238,7 +238,6 @@ from .kernels import (
     remove_free_root_transport_from_qdd,
     reset_row_warmstart,
     restore_body_velocities,
-    rotate_mf_body_Hinv_to_free_root_anchor,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
     scale_shape_friction,
@@ -3877,6 +3876,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._allocate_paired_response_buffers(model)
         self._allocate_world_buffers(model)
         self._allocate_mf_buffers(model)
+        # Propagation owns all free contacts. Only noncompact velocity limits
+        # can still produce separate free-body rows in that case.
+        self._has_mf_rows = self._has_free_rigid_bodies and (
+            not self._propagation_active or self._rigid_velocity_limit_slot is not None
+        )
         self._allocate_sparse_diagonal_buffers(model)
         # Contact rows keep row_parent for their friction/patch load linkage; torsion keeps
         # its own group membership.
@@ -9441,7 +9445,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._contact_torsion_enabled:
             prepare_torsion_velocity_pass(self, dt)
-        if self._has_free_rigid_bodies:
+        if self._has_mf_rows:
             wp.launch(
                 compute_mf_velocity_rhs,
                 dim=self._world_count * self._free_body_constraint_max,
@@ -9521,7 +9525,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._ws_prev_row_parent,
             )
         ]
-        if self._has_free_rigid_bodies:
+        if self._has_mf_rows:
             families.append(
                 (
                     self._mf_impulses,
@@ -9706,6 +9710,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._has_free_rigid_bodies:
             self._mf_pgs_setup(state_aug, dt)
+        if self._has_mf_rows:
             wp.launch(
                 compute_mf_world_dof_offsets,
                 dim=self._world_count * self._free_body_constraint_max,
@@ -9730,7 +9735,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
-        if self._contact_warmstart and has_contacts:
+        if (
+            self._contact_warmstart
+            and has_contacts
+            and (not self._propagation_active or self._has_dense_contact_candidates)
+        ):
             self._gather_warmstart(contacts, route=0, dt=dt)
         if (
             self._friction_anchors_enabled
@@ -9857,7 +9866,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[self._v_out],
                     device=model.device,
                 )
-            if self._has_free_rigid_bodies:
+            if self._has_mf_rows:
                 self._apply_mf_warmstart_velocity()
         if self._preelim_active:
             # After the warm-start installs, so a carried contact impulse cannot reopen the projection.
@@ -12681,8 +12690,26 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def _mf_pgs_setup(self, state_aug: State, dt: float):
-        """Compute free-body inverse inertias, row responses, effective masses and right-hand sides."""
+        """Build the inverse inertia shared with propagation, then prepare any separate free-body rows."""
         model = self.model
+        wp.launch(
+            compute_mf_body_Hinv,
+            dim=self._free_rigid_body_count,
+            inputs=[
+                self._free_rigid_body_indices,
+                state_aug._body_I_s,
+                self._is_free_rigid,
+                self._body_to_articulation,
+                model.body_flags,
+                self._articulation_dof_start,
+                self._joint_armature_device,
+                self._free_root_anchor,
+            ],
+            outputs=[self._mf_body_Hinv],
+            device=model.device,
+        )
+        if not self._has_mf_rows:
+            return
         # Rows are built in world axes; express them in each free body's FREE-joint anchor frame.
         wp.launch(
             rotate_mf_rows_to_free_root_anchor,
@@ -12696,36 +12723,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_body_b,
             ],
             outputs=[self._mf_J_a, self._mf_J_b],
-            device=model.device,
-        )
-        wp.launch(
-            compute_mf_body_Hinv,
-            dim=self._free_rigid_body_count,
-            inputs=[
-                self._free_rigid_body_indices,
-                state_aug._body_I_s,
-                self._is_free_rigid,
-                self._body_to_articulation,
-                model.body_flags,
-                self._articulation_dof_start,
-                self._joint_armature_device,
-            ],
-            outputs=[self._mf_body_Hinv],
-            device=model.device,
-        )
-        wp.launch(
-            rotate_mf_body_Hinv_to_free_root_anchor,
-            dim=self._free_rigid_body_count,
-            inputs=[
-                self._free_rigid_body_indices,
-                state_aug._body_I_s,
-                self._body_to_articulation,
-                model.body_flags,
-                self._articulation_dof_start,
-                self._joint_armature_device,
-                self._free_root_anchor,
-            ],
-            outputs=[self._mf_body_Hinv],
             device=model.device,
         )
         self._mf_rhs.zero_()
