@@ -34,6 +34,7 @@ class _Block:
     diagonal_scale: wp.spatial_vector
     bias: wp.spatial_vector
     coord: wp.spatial_vector
+    speed_limit: wp.spatial_vector
     drive: wp.spatial_vector
     softness: wp.spatial_vector
     preload: wp.spatial_vector
@@ -159,6 +160,8 @@ def _prepare(
     rest: wp.array[float],
     coords_start: wp.array[int],
     previous_q: wp.array[float],
+    speed_limit: wp.array[float],
+    activation_fraction: float,
     armature: wp.array[float],
     twists: wp.array[wp.spatial_vector],
     decay: float,
@@ -213,7 +216,15 @@ def _prepare(
     if m == 1:
         # A hinge's error lies in its swing, independent of free twist.
         axis = ang[0]
-        swing = wp.cross(axis, wp.quat_rotate(relative, axis))
+        rotated = wp.quat_rotate(relative, axis)
+        swing = wp.cross(axis, rotated)
+        sine = wp.length(swing)
+        cosine = wp.dot(axis, rotated)
+        if sine > 0.0:
+            swing *= wp.atan2(sine, cosine) / sine
+        elif cosine < 0.0:
+            # At a half turn either locked axis gives a valid shortest swing.
+            swing = wp.pi * ang[1]
         coords = ang * swing
         twist = 2.0 * wp.atan2(wp.dot(vector, axis), wp.abs(relative[3]))
         coords[0] = _nearest_turn(twist, previous_q[coords_start[j] + n])
@@ -283,6 +294,11 @@ def _prepare(
         drive[r] = dt * (ke[dof] * error + kd[dof] * rate[dof])
         softness[r] = dt * (dt * ke[dof] + kd[dof])
         initial = wp.dot(ja[r], initial_a) + wp.dot(jb[r], initial_b)
+        # Gate once on the relative speed before any drive or constraint impulses.
+        if speed_limit:
+            bound = speed_limit[dof]
+            if bound > 0.0 and wp.isfinite(bound) and wp.abs(initial) >= activation_fraction * bound:
+                block.speed_limit[r] = bound
         displacement = rest[coords_start[j] + r - count] - q[r]
         preload[r] = armature[dof] * initial + dt * (force[dof] + stiffness[dof] * displacement)
         resistance[r] = armature[dof] + dt * (dt * stiffness[dof] + damping[dof])
@@ -554,9 +570,8 @@ def _get_solve_kernel(min_locked: int, closures: bool = False):
         motor: wp.array[wp.spatial_vector],
         reactions: wp.array[_AxisImpulses],
         friction: wp.array[float],
-        speed_limit: wp.array[float],
         use_friction: bool,
-        use_speed_limit: bool,
+        activation_gap: float,
         limits: bool,
         dt: float,
         beta: float,
@@ -636,8 +651,8 @@ def _get_solve_kernel(min_locked: int, closures: bool = False):
                         vb += b.rb[r] * change_drag
                         speed += change_drag / inv
                         delta[r] += change_drag
-                    if use_speed_limit and inv > 0.0:
-                        bound = wp.max(speed_limit[axis], 0.0)
+                    if b.speed_limit[r] > 0.0 and inv > 0.0:
+                        bound = b.speed_limit[r]
                         unconstrained = speed - reaction.speed[r] / inv
                         correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
                         reaction.speed[r] += correction
@@ -651,9 +666,11 @@ def _get_solve_kernel(min_locked: int, closures: bool = False):
                         gain = wp.where(biased, beta, 0.0)
                         vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
                         vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
-                        updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(
-                            0.0, previous[r] + (vmax - speed) * inv
-                        )
+                        updated = float(0.0)
+                        if b.coord[r] <= lower[axis] + activation_gap:
+                            updated = wp.max(0.0, previous[r] + (vmin - speed) * inv)
+                        if b.coord[r] >= upper[axis] - activation_gap:
+                            updated += wp.min(0.0, previous[r] + (vmax - speed) * inv)
                         step = updated - previous[r]
                         previous[r] = updated
                         va += b.ra[r] * step
@@ -1030,6 +1047,14 @@ class LocalD6:
                 device=model.device,
             )
 
+    @staticmethod
+    def validate_control(control):
+        """Validate the arrays used by every free axis before launching any kernels."""
+        if control is not None:
+            for field in ("joint_target_q", "joint_target_qd", "joint_f"):
+                if getattr(control, field) is None:
+                    raise ValueError(f"Steel local joints require control.{field}. Use model.control() or pass None.")
+
     def prepare(self, s, state, control, dt, reuse_rows):
         m = s.model
         self.dt = dt
@@ -1065,6 +1090,8 @@ class LocalD6:
                 m.joint_rest_q,
                 m.joint_q_start,
                 state.joint_q,
+                m.joint_velocity_limit if s._enable_joint_velocity_limits else None,
+                s._velocity_limit_activation_fraction,
                 m.joint_armature,
                 state.body_qd,
                 s.local_d6_warmstart_decay,
@@ -1237,9 +1264,8 @@ class LocalD6:
                     self.motor,
                     self.reactions,
                     m.joint_friction,
-                    m.joint_velocity_limit,
                     s._enable_joint_friction,
-                    s._enable_joint_velocity_limits,
+                    s._joint_limit_activation_gap,
                     s._enable_joint_limits,
                     self.dt,
                     s._baumgarte,

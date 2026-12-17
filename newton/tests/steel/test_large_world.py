@@ -606,6 +606,23 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(velocities[1, 5], 0.0)
         self.assertAlmostEqual(velocities[0, 5], 0.0)
 
+        # The cross product vanishes at a half turn about a locked axis.
+        state = m.state()
+        q = state.joint_q.numpy().copy()
+        q[10:14] = (1.0, 0.0, 0.0, 0.0)
+        state.joint_q.assign(q)
+        solver.step(state, out, None, None, 0.01)
+        z = wp.vec3(0.0, 0.0, 1.0)
+        poses = out.body_q.numpy()
+        axes = [wp.quat_rotate(wp.quat(*poses[i, 3:]), z) for i in (a, c)]
+        self.assertGreater(wp.dot(*axes), -0.999)
+
+        for field in ("joint_target_q", "joint_target_qd", "joint_f"):
+            control = m.control()
+            setattr(control, field, None)
+            with self.assertRaisesRegex(ValueError, field):
+                solver.step(state, out, control, None, 0.01)
+
     def test_local_joint_islands(self):
         """Joints sharing a link see prior impulses even when the tree walk is deferred."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -1322,6 +1339,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_allclose(z.body_qd.numpy()[:6], 0.0, atol=1e-6)
 
     def test_local_slider_stops(self):
+        """Check local velocity and position stop activation, then release the slider."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         a = b.add_body()
         c = b.add_body()
@@ -1330,16 +1348,25 @@ class TestSteelLargeWorld(unittest.TestCase):
         axis = b.JointDofConfig(axis=(1.0, 0.0, 0.0), limit_lower=-0.002, limit_upper=0.002, velocity_limit=0.15)
         slider = b.add_joint_d6(a, c, linear_axes=[axis])
         m = b.finalize(device="cpu")
-        solver = SolverSteel(
-            m,
-            local_d6=True,
-            articulated_contact_response="propagation",
-            enable_joint_velocity_limits=True,
-            enable_joint_limits=True,
-        )
+        options = {
+            "local_d6": True,
+            "articulated_contact_response": "propagation",
+            "enable_joint_velocity_limits": True,
+            "enable_joint_limits": True,
+        }
         ctrl = m.control()
         ctrl.joint_f.numpy()[-1] = 50.0
         first, second = m.state(), m.state()
+        # Starting at rest excludes the speed stop even if the motor crosses its threshold.
+        # At zero gap the position stop is also inactive until the slider reaches it.
+        for fraction, gap, expected in ((0.5, np.inf, 0.002), (np.inf, 0.0, 0.01)):
+            with self.subTest(fraction=fraction, gap=gap):
+                gated = SolverSteel(
+                    m, velocity_limit_activation_fraction=fraction, joint_limit_activation_gap=gap, **options
+                )
+                gated.step(first, second, ctrl, None, 0.01)
+                self.assertAlmostEqual(second.joint_q.numpy()[-1], expected, places=6)
+        solver = SolverSteel(m, **options)
         for expected in (0.0015, 0.002, 0.002):
             solver.step(first, second, ctrl, None, 0.01)
             self.assertAlmostEqual(second.joint_q.numpy()[-1], expected, places=6)

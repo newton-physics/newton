@@ -8715,6 +8715,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``body_qd``. Parent wrenches go to ``observables.body_parent_f`` when
                 :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested.
             control: Control input; ``None`` uses the model's default control.
+                For local joints, an explicit control must provide ``joint_target_q``,
+                ``joint_target_qd`` and ``joint_f``.
             contacts: Rigid contacts from :class:`~newton.CollisionPipeline`, or ``None``.
                 Pass ``None`` when the solver owns the pipeline.
                 The buffer must not hold more contacts than ``model.rigid_contact_max``
@@ -8728,6 +8730,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
+        if self._local_joints is not None:
+            self._local_joints.validate_control(control)
         if self._collision_pipeline is not None:
             contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
