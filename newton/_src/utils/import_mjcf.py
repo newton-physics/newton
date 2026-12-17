@@ -2860,7 +2860,7 @@ def parse_mjcf(
                 found.append((child, node_xform, node_defaults))
             elif child.tag == "frame":
                 frame_class = child.get("childclass") or node_class
-                frame_defaults = resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
+                frame_defaults = resolve_class_defaults(frame_class, node_defaults)
                 local = wp.transform(parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib))
                 stack.append(
                     (iter(child), local if node_xform is None else node_xform * local, frame_defaults, frame_class)
