@@ -1,1 +1,1 @@
-Add FAQ entries on building models, runtime parameter changes, contacts, drives, multiple worlds, and deformables, and a task-based "Choosing a Solver" guide to the solver overview.
+Add FAQ entries on building models, runtime parameter changes, contacts, drives, multiple worlds, and deformables, a task-based "Choosing a Solver" guide to the solver overview, and a VBD tuning entry for rigid objects passing through cloth.

@@ -542,6 +542,6 @@ triangle. Create the :class:`~newton.CollisionPipeline` with
 ``enable_rigid_soft_full_surface_contact=True`` to add contacts against cloth
 edges and faces; the option belongs to the collision pipeline, not to
 :class:`~newton.solvers.SolverVBD`, and only VBD consumes these contacts. If
-objects still cross the cloth between collision detections, also pass
-``rigid_soft_enable_dat=True`` to :class:`~newton.solvers.SolverVBD`. See
-:ref:`full-surface-mesh-contact-costs` and :ref:`vbd-contact-handling`.
+objects still cross the cloth between collision detections, pass the pipeline
+to :class:`~newton.solvers.SolverVBD` as ``collision_pipeline`` and set
+``rigid_soft_enable_dat=True``. See :ref:`vbd-fail-rigid-through-soft`.
