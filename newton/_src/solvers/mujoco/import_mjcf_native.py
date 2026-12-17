@@ -1213,8 +1213,7 @@ def parse_mjcf(
 
     prefix = "" if spec.modelname == "MuJoCo Model" else spec.modelname
     start_shape = builder.shape_count
-    domain_attr = builder.custom_attributes["mujoco:collision_mask_domain"]
-    domain = max(domain_attr.values.values(), default=-1) + 1
+    domain = start_shape
     bodies = [parent_body]
     joints = {}
     joint_ids = {}
