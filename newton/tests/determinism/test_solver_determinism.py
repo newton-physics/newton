@@ -1028,7 +1028,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 model,
                 particle_enable_self_contact=True,
                 particle_enable_tile_solve=False,
-                particle_adaptive_initialization=True,
+                particle_contact_initialization=True,
                 particle_vertex_contact_buffer_size=64,
                 particle_edge_contact_buffer_size=64,
                 deterministic=DETERMINISTIC_MODE,
@@ -1052,7 +1052,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 model,
                 particle_enable_self_contact=False,
                 particle_enable_tile_solve=False,
-                particle_adaptive_initialization=True,
+                particle_contact_initialization=True,
             )
             options = wp.get_module_options(module=particle_vbd_kernels)
             self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)

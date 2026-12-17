@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Test the adaptive initial guess of the VBD particle iteration."""
+"""Test the contact-based initial guess of the VBD particle iteration."""
 
 import unittest
 
@@ -54,7 +54,7 @@ def _advance(solver, pipeline, contacts, state_in, state_out, steps):
     return state_in, state_out
 
 
-def test_adaptive_initialization_keeps_free_fall_exact(test, device):
+def test_contact_initialization_keeps_free_fall_exact(test, device):
     """Predict a prescribed push, then recover full free fall when the same contact buffer empties."""
     # Start at zero height: float32 positions near 1 m would round the step-to-step velocities.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
@@ -64,7 +64,7 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
     builder.color()
     model = builder.finalize(device=device)
     solver = newton.solvers.SolverVBD(
-        model, iterations=2, particle_adaptive_initialization=True, integrate_with_external_rigid_solver=True
+        model, iterations=2, particle_contact_initialization=True, integrate_with_external_rigid_solver=True
     )
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
     contacts = pipeline.contacts()
@@ -94,7 +94,7 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
     np.testing.assert_allclose(z, -drop, rtol=1.0e-4)
 
 
-def test_adaptive_initialization_follows_kinematic_body(test, device):
+def test_contact_initialization_follows_kinematic_body(test, device):
     """Predict the push of a kinematic box that VBD moves, but leave a two-way dynamic box to the solve."""
     for kinematic in (True, False):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
@@ -103,7 +103,7 @@ def test_adaptive_initialization_follows_kinematic_body(test, device):
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.01)
         builder.color()
         model = builder.finalize(device=device)
-        solver = newton.solvers.SolverVBD(model, iterations=2, particle_adaptive_initialization=True)
+        solver = newton.solvers.SolverVBD(model, iterations=2, particle_contact_initialization=True)
         pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
         contacts = pipeline.contacts()
 
@@ -123,10 +123,10 @@ def test_adaptive_initialization_follows_kinematic_body(test, device):
             test.assertAlmostEqual(lowest, -_GRAVITY * _DT * _DT, delta=1.0e-9)
 
 
-def test_adaptive_initialization_releases_resting_sheet(test, device):
+def test_contact_initialization_releases_resting_sheet(test, device):
     """A lightly iterated sheet settles, then gets the full gravity kick immediately on release."""
     model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device)
-    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_contact_initialization=True)
     state_in, state_out = _advance(solver, pipeline, contacts, state_in, state_out, steps=200)
     for _ in range(12):
         pipeline.collide(state_in, contacts)
@@ -153,7 +153,7 @@ def test_adaptive_initialization_releases_resting_sheet(test, device):
     np.testing.assert_allclose(state_out.particle_qd.numpy()[:, 2], -_DT * _GRAVITY, atol=1.0e-5)
 
 
-def test_adaptive_initialization_supports_overhang(test, device):
+def test_contact_initialization_supports_overhang(test, device):
     """Friction must carry tension from the unsupported half of a sheet over a table edge."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     nx, ny, cell = 32, 8, 0.01
@@ -183,7 +183,7 @@ def test_adaptive_initialization_supports_overhang(test, device):
     builder.color()
     model = builder.finalize(device=device)
     model.soft_contact_mu = 0.8
-    solver = newton.solvers.SolverVBD(model, iterations=5, particle_adaptive_initialization=True)
+    solver = newton.solvers.SolverVBD(model, iterations=5, particle_contact_initialization=True)
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
     contacts = pipeline.contacts()
     state_in, state_out = model.state(), model.state()
@@ -197,7 +197,7 @@ def test_adaptive_initialization_supports_overhang(test, device):
     test.assertLess(abs((q[supported_end, 0] - x[supported_end]).mean()), cell)
 
 
-def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
+def test_contact_initialization_preserves_self_contact_momentum(test, device):
     """Internal contact can separate two compressed layers without supporting their weight."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0, cells=2)
@@ -208,7 +208,7 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
         model,
         iterations=1,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
-        particle_adaptive_initialization=True,
+        particle_contact_initialization=True,
         particle_enable_self_contact=True,
         particle_self_contact_margin=0.003,
         particle_self_contact_gap=0.002,
@@ -231,7 +231,7 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
     np.testing.assert_allclose(solver.inertia.numpy()[:, 2] - x[:, 2], free, atol=1.0e-9)
 
 
-def test_adaptive_initialization_keeps_overflowed_edge_pairs(test, device):
+def test_contact_initialization_keeps_overflowed_edge_pairs(test, device):
     """Each stored self-contact candidate gets one predictor row, even when an edge list overflows."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0, cells=8)
@@ -251,7 +251,7 @@ def test_adaptive_initialization_keeps_overflowed_edge_pairs(test, device):
     solver = newton.solvers.SolverVBD(
         model,
         iterations=1,
-        particle_adaptive_initialization=True,
+        particle_contact_initialization=True,
         particle_enable_self_contact=True,
         particle_self_contact_margin=0.003,
         particle_self_contact_gap=0.002,
@@ -281,13 +281,13 @@ def test_adaptive_initialization_keeps_overflowed_edge_pairs(test, device):
     test.assertEqual(int(predictor.buffer.count.numpy()[0]), int(vertex_counts.sum()) + len(unique))
 
 
-def test_adaptive_initialization_replays_release_in_graph(test, device):
+def test_contact_initialization_replays_release_in_graph(test, device):
     """Replay the same graph with the plane present, then with an empty contact list."""
     model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device, cells=16)
     solver = newton.solvers.SolverVBD(model, iterations=5)
     pipeline.collide(state_in, contacts)
     solver.step(state_in, state_out, None, contacts, _DT)
-    solver.particle_adaptive_initialization = True
+    solver.particle_contact_initialization = True
     # An allocation recorded in the graph is invalid for an eager step
     # before replay, even with Warp's stream-ordered memory pool.
     with test.assertRaisesRegex(RuntimeError, "before graph capture"):
@@ -305,12 +305,12 @@ def test_adaptive_initialization_replays_release_in_graph(test, device):
     q, qd = wp.clone(state_in.particle_q), wp.clone(state_in.particle_qd)
     pipeline.collide(state_in, contacts)
     # Compare the 17x17 sheet's resting speed from the same settled state.
-    solver.particle_adaptive_initialization = False
+    solver.particle_contact_initialization = False
     solver.step(state_in, state_out, None, contacts, _DT)
     reference_speed = np.linalg.norm(state_out.particle_qd.numpy()[:, 2])
     state_in.particle_q.assign(q)
     state_in.particle_qd.assign(qd)
-    solver.particle_adaptive_initialization = True
+    solver.particle_contact_initialization = True
     with wp.ScopedCapture(device=device) as capture:
         solver.step(state_in, state_out, None, contacts, _DT)
     for supported in (True, False):
@@ -330,7 +330,7 @@ def test_adaptive_initialization_replays_release_in_graph(test, device):
         np.testing.assert_allclose(state_out.particle_qd.numpy()[:, 2], expected_vz, atol=1.0e-5)
 
 
-def test_adaptive_initialization_resolves_friction_creep(test, device):
+def test_contact_initialization_resolves_friction_creep(test, device):
     """A sheet on an incline creeps at the speed of the regularized friction law with five iterations.
 
     Below the friction limit, the smoothed Coulomb friction of VBD gives a tangential force
@@ -338,7 +338,7 @@ def test_adaptive_initialization_resolves_friction_creep(test, device):
     ``theta`` therefore creeps at ``friction_epsilon (1 - sqrt(1 - tan(theta) / mu))``. The inertial
     initial guess starts every step ``dt^2 g`` inside the support; with five iterations the friction
     resists lifting the sheet back and the creep comes out about three times too slow (0.86 mm/s
-    instead of 2.62 mm/s). The adaptive guess starts the resting sheet at rest and resolves the law.
+    instead of 2.62 mm/s). The contact prediction starts the resting sheet at rest and resolves the law.
     The incline is modelled by tilting gravity over a level ground plane.
     """
     theta = np.radians(20.0)
@@ -351,7 +351,7 @@ def test_adaptive_initialization_resolves_friction_creep(test, device):
     model = builder.finalize(device=device)
     model.soft_contact_mu = mu
     solver = newton.solvers.SolverVBD(
-        model, iterations=5, friction_epsilon=friction_epsilon, particle_adaptive_initialization=True
+        model, iterations=5, friction_epsilon=friction_epsilon, particle_contact_initialization=True
     )
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
     contacts = pipeline.contacts()
@@ -373,26 +373,26 @@ def test_adaptive_initialization_resolves_friction_creep(test, device):
     np.testing.assert_allclose(x_end[:, 1] - x_start[:, 1], 0.0, atol=1.0e-6)
 
 
-class TestVBDAdaptiveInitialization(NewtonTestCase):
+class TestVBDContactInitialization(NewtonTestCase):
     def setUp(self):
         self.allowOutputRegex(r"^Module .* load on device .*\n?", stream="stdout")
 
 
 for fn in (
-    test_adaptive_initialization_keeps_free_fall_exact,
-    test_adaptive_initialization_follows_kinematic_body,
-    test_adaptive_initialization_releases_resting_sheet,
-    test_adaptive_initialization_supports_overhang,
-    test_adaptive_initialization_preserves_self_contact_momentum,
-    test_adaptive_initialization_keeps_overflowed_edge_pairs,
-    test_adaptive_initialization_resolves_friction_creep,
+    test_contact_initialization_keeps_free_fall_exact,
+    test_contact_initialization_follows_kinematic_body,
+    test_contact_initialization_releases_resting_sheet,
+    test_contact_initialization_supports_overhang,
+    test_contact_initialization_preserves_self_contact_momentum,
+    test_contact_initialization_keeps_overflowed_edge_pairs,
+    test_contact_initialization_resolves_friction_creep,
 ):
-    add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_test_devices())
+    add_function_test(TestVBDContactInitialization, fn.__name__, fn, devices=get_test_devices())
 
 add_function_test(
-    TestVBDAdaptiveInitialization,
-    "test_adaptive_initialization_replays_release_in_graph",
-    test_adaptive_initialization_replays_release_in_graph,
+    TestVBDContactInitialization,
+    "test_contact_initialization_replays_release_in_graph",
+    test_contact_initialization_replays_release_in_graph,
     devices=get_cuda_test_devices(),
 )
 

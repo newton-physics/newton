@@ -392,7 +392,7 @@ For a particle resting on an incline this guess penetrates the surface.
 At low iteration counts, correcting the penetration against friction can
 distort the steady sliding speed.
 
-With ``particle_adaptive_initialization=True``, the solver predicts an
+With ``particle_contact_initialization=True``, the solver predicts an
 initial displacement from current self-contact pairs and contacts with
 static and kinematic shapes. With ``integrate_with_external_rigid_solver=True``,
 the predictor also uses the motion of dynamic bodies prescribed by the
