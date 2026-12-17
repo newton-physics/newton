@@ -633,6 +633,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._shape_owner = self._build_owner_map(model.shape_count, [e.shapes for e in self._entry_configs])
 
         self._build_entries()
+        self._required_mesh_state = {
+            name: (
+                model._attribute_frequency_count(self._mesh_state_attributes[name]),
+                _nested_attribute_value(entry.state_0, name).dtype,
+            )
+            for entry in self._entries.values()
+            for name in entry.mesh_state_attributes
+        }
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -2999,6 +3007,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             state_in: Parent-model state to distribute into entry-local states.
             dt: Time step metadata forwarded to coupling input-state hooks.
         """
+        self._validate_mesh_state(state_in, "state_in")
         self._distribute_state(state_in, dt=dt)
         self._entry_output_state_valid = False
 
@@ -3029,6 +3038,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if state is None:
             raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._validate_mesh_state(state, "state")
 
         output_state_was_valid = self._entry_output_state_valid
         reset_world_mask = self._full_reset_world_mask if world_mask is None else world_mask
@@ -3067,6 +3077,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        if self._required_mesh_state:
+            self._validate_mesh_state(state_in, "state_in")
+            if state_out is not state_in:
+                self._validate_mesh_state(state_out, "state_out")
         self._distribute_state(state_in, dt=dt)
         self._active_observables = observables
         try:
@@ -3301,6 +3315,21 @@ class SolverCoupled(SolverBase, CouplingInterface):
             notify_flags = self._input_state_copy_flags(state_in, entry.state_0)
             notify_flags |= _sync_free_root_joint_state(entry, entry.state_0)
             self._notify_input_state_update(entry, notify_flags, iteration_restart=True)
+
+    def _validate_mesh_state(self, state: State, label: str) -> None:
+        """Check active parent histories before modifying any reusable entry buffers."""
+        for name, (count, dtype) in self._required_mesh_state.items():
+            value = _nested_attribute_value(state, name)
+            if (
+                not isinstance(value, wp.array)
+                or value.shape != (count,)
+                or value.dtype != dtype
+                or value.device != self.model.device
+            ):
+                raise ValueError(
+                    f"{label} requires mesh history '{name}' with shape ({count},) and dtype {dtype.__name__} "
+                    f"on {self.model.device}."
+                )
 
     def _distribute_mesh_state(self, state_in: State, entry: SolverEntry) -> None:
         """Gather the entry's active mesh history from the parent step input."""

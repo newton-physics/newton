@@ -11,7 +11,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverVBD, SolverXPBD
-from newton.solvers.experimental.coupled import SolverCoupledADMM, SolverCoupledProxy
+from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledADMM, SolverCoupledProxy
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 devices = get_test_devices()
@@ -322,6 +322,50 @@ def _bending_plasticity_coupled_reset(test, device):
         np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), [0.0, -0.5, 0.6], atol=1.0e-6)
 
 
+def _bending_plasticity_coupled_missing_history(test, device):
+    """Reject missing parent histories before a reused entry can consume stale plasticity."""
+    builder = _plastic_hinge_builder(yield_strain=0.02)
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    entry = SolverCoupled.Entry(
+        name="shell",
+        solver=lambda view: SolverVBD(view, iterations=1, particle_enable_bending_plasticity=True),
+        particles=list(range(model.particle_count)),
+    )
+    solver = SolverCoupled(model, entries=[entry])
+    state, other = model.state(), model.state()
+    state.particle_q.assign(_plastic_hinge_points(1.0))
+    state.vbd.edge_plastic_angle.fill_(0.9)
+    state.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.01, 0.0, 1.0))
+    solver.step(state, other, None, None, 0.01)
+
+    for name in ("edge_plastic_angle", "tri_membrane_plastic_metric"):
+        broken = model.state()
+        broken.particle_q.assign(_plastic_hinge_points(0.5))
+        setattr(broken.vbd, name, None)
+        for action, operation, args in (
+            ("input", solver.step, (broken, other, None, None, 0.01)),
+            ("output", solver.step, (state, broken, None, None, 0.01)),
+            ("sync", solver.sync_entry_states, (broken,)),
+            ("reset", solver.reset, (broken,)),
+        ):
+            with test.subTest(history=name, action=action):
+                with test.assertRaisesRegex(ValueError, name):
+                    operation(*args)
+                np.testing.assert_array_equal(broken.particle_q.numpy(), _plastic_hinge_points(0.5))
+                np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [0.9], atol=1.0e-6)
+
+    for size, dtype in ((0, wp.float32), (model.edge_count, wp.int32)):
+        broken = model.state()
+        broken.vbd.edge_plastic_angle = wp.zeros(size, dtype=dtype, device=device)
+        with test.assertRaisesRegex(ValueError, "edge_plastic_angle"):
+            solver.step(broken, other, None, None, 0.01)
+
+    state.vbd.edge_plastic_angle.zero_()
+    solver.step(state, other, None, None, 0.01)
+    np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
+
+
 def _bending_plasticity_admm_restart(test, device):
     """Keep membrane and bending history independent of ADMM restarts on an isolated shell."""
     builder = _plastic_hinge_builder(yield_strain=0.02)
@@ -407,6 +451,7 @@ for _plasticity_test in (
     _bending_plasticity_springback,
     _bending_plasticity_angle_branch,
     _bending_plasticity_coupled_reset,
+    _bending_plasticity_coupled_missing_history,
     _bending_plasticity_admm_restart,
     _bending_plasticity_reset_worlds,
 ):
