@@ -1,0 +1,1 @@
+Fix a slowdown of up to 2.5x in `CollisionPipeline.collide()` on CUDA for penetrating convex hulls, such as robots in raw IK poses, introduced in 1.8. Pairs with a convex hull of at least 32 vertices are solved by a whole warp when the queue is short; long queues and scenes without such hulls keep one pair per thread.

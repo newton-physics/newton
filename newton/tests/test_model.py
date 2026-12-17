@@ -1581,15 +1581,19 @@ class TestModelMesh(unittest.TestCase):
 
     @requires("scipy")
     def test_mesh_approximation_empty_convex_decomposition_reaches_bounding_box_fallback(self):
-        """Reach the bounding-box fallback when an empty decomposition is followed by a hull failure."""
+        """Recover an oriented box when a failed remesh can still be bounded by an unrestricted hull."""
 
-        mesh = newton.Mesh.create_box(
+        box = newton.Mesh.create_box(
             1.0,
+            2.0,
+            3.0,
             duplicate_vertices=False,
             compute_normals=False,
             compute_uvs=False,
             compute_inertia=False,
         )
+        pose = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi / 4.0))
+        mesh = newton.Mesh(transform_points(box.vertices, pose), box.indices, compute_inertia=False)
         for method in ("coacd", "vhacd"):
             with self.subTest(method=method):
                 builder = ModelBuilder()
@@ -1609,6 +1613,7 @@ class TestModelMesh(unittest.TestCase):
                 self.assertEqual(remeshed, {shape})
                 self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
                 self.assertIsNone(builder.shape_source[shape])
+                np.testing.assert_allclose(np.sort(builder.shape_scale[shape]), [1.0, 2.0, 3.0], rtol=1e-5)
 
     @requires("scipy")
     def test_mesh_approximation_ignores_non_mesh_shapes(self):
@@ -1628,21 +1633,38 @@ class TestModelMesh(unittest.TestCase):
         self.assertEqual(builder.shape_type[box_prim], newton.GeoType.BOX)
         self.assertEqual(builder.shape_type[mesh_shape], newton.GeoType.BOX)
 
-    @requires("scipy")
-    def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
-        builder = ModelBuilder()
+    def test_mesh_approximation_falls_back_to_bounding_box_without_scipy(self):
+        """Bound the scaled vertices when both remeshing and the oriented fit lack a backend."""
         box = newton.Mesh.create_box(
             1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
         )
-        shape = builder.add_shape_mesh(body=-1, mesh=box)
+        builder = ModelBuilder()
         with (
-            mock.patch("newton._src.sim.builder.remesh_mesh", side_effect=RuntimeError("qhull failed")),
-            warnings.catch_warnings(),
+            patch_sys_module("scipy.spatial", None),
+            patch_sys_module("fast_simplification", None),
+            patch_sys_module("alphashape", None),
         ):
-            warnings.simplefilter("ignore")
-            builder.approximate_meshes(method="convex_hull", shape_indices=[shape])
-        self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
-        self.assertIsNone(builder.shape_source[shape])
+            shape = builder.add_shape_mesh(body=-1, mesh=box)
+            with self.assertRaises(ModuleNotFoundError):
+                builder.approximate_meshes("bounding_box", shape_indices=[shape])
+
+            for method in ("convex_hull", "quadratic", "alphashape"):
+                with self.subTest(method=method):
+                    shape = builder.add_shape_mesh(body=-1, mesh=box, scale=(2.0, 3.0, 4.0))
+                    with self.assertRaisesRegex(RuntimeError, method):
+                        builder.approximate_meshes(method, shape_indices=[shape], raise_on_failure=True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        remeshed = builder.approximate_meshes(method, shape_indices=[shape])
+                    self.assertEqual([w.category for w in caught], [newton.NewtonWarning] * 2)
+                    self.assertIn("Falling back to bounding_box", str(caught[0].message))
+                    self.assertRegex(str(caught[1].message), r"convex hull.*scipy\.spatial.*axis-aligned box")
+                    self.assertEqual(caught[1].filename, __file__)
+                    self.assertEqual(remeshed, {shape})
+                    self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
+                    self.assertIsNone(builder.shape_source[shape])
+                    np.testing.assert_allclose(builder.shape_scale[shape], [2.0, 3.0, 4.0])
+                    np.testing.assert_allclose(builder.shape_transform[shape], wp.transform_identity())
 
     def test_mesh_approximation_convex_decomposition_preserves_visual_properties(self):
         builder = ModelBuilder()
@@ -3063,11 +3085,13 @@ class TestModelJoints(unittest.TestCase):
             np.array(expected_joint_q),
             tol=1.0e-6,
         )
+        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
 
         model = builder.finalize()
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         assert_np_equal(state.body_q.numpy()[child], np.array(child_body_xform), tol=1.0e-5)
+        assert_np_equal(model.control().joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
 
     def test_joint_target_q_qd_shape_with_free_and_ball_joints(self):
         """Match position targets to coordinates and velocity targets to DOFs.
@@ -4057,8 +4081,6 @@ class TestModelJoints(unittest.TestCase):
         parent = builder.add_link()
         child = builder.add_link()
 
-        # World-root joints are intentionally allowed without articulation
-        # metadata, so use a non-root joint to exercise orphan validation.
         builder.add_joint_revolute(parent=parent, child=child, label="orphan_joint")
 
         # finalize() should raise ValueError about orphan joints
@@ -4068,16 +4090,29 @@ class TestModelJoints(unittest.TestCase):
         self.assertIn("not belonging to any articulation", str(context.exception))
         self.assertIn("orphan_joint", str(context.exception))
 
-    def test_articulation_validation_allows_standalone_world_root(self):
-        """Test that a standalone world-root joint does not require an articulation."""
+    def test_articulation_validation_rejects_standalone_world_root(self):
+        """Test that a world-root joint outside any articulation is rejected."""
         builder = ModelBuilder()
         body = builder.add_link()
-        joint = builder.add_joint_fixed(parent=-1, child=body, label="standalone_root")
+        builder.add_joint_fixed(parent=-1, child=body, label="standalone_root")
 
-        model = builder.finalize()
+        with self.assertRaises(ValueError) as context:
+            builder.finalize()
 
-        self.assertEqual(model.articulation_count, 0)
-        self.assertEqual(model.joint_articulation.numpy()[joint], -1)
+        self.assertIn("not belonging to any articulation", str(context.exception))
+        self.assertIn("standalone_root", str(context.exception))
+
+    def test_articulation_validation_world_chain_rejected(self):
+        """A two-link chain to world without an articulation is rejected."""
+        builder = newton.ModelBuilder()
+        link_a = builder.add_link()
+        link_b = builder.add_link()
+        builder.add_joint_revolute(parent=-1, child=link_a, label="root_joint")
+        builder.add_joint_revolute(parent=link_a, child=link_b, label="elbow_joint")
+
+        with self.assertRaises(ValueError) as context:
+            builder.finalize()
+        self.assertIn("not belonging to any articulation", str(context.exception))
 
     def test_articulation_validation_multiple_orphan_joints(self):
         """Test error message shows multiple orphan joints."""
@@ -4360,7 +4395,9 @@ class TestModelJoints(unittest.TestCase):
                     builder.add_articulation([reference])
                 if membership == "follower":
                     builder.add_articulation([follower])
-                model = builder.finalize(device="cpu")
+                # Joints outside articulations are rejected by default; this test only
+                # checks that mimic metadata survives finalize.
+                model = builder.finalize(device="cpu", skip_validation_joints=True)
                 np.testing.assert_array_equal(model.joint_mimic_joint.numpy(), [-1, reference])
 
     def test_joint_mimic_validates_dimensions(self):
