@@ -1531,15 +1531,22 @@ def _estimate_cholesky_shared_memory(n_dofs: int) -> int:
     return 3 * matrix_bytes + vector_bytes
 
 
-def _estimate_hinv_jt_shared_memory(n_dofs: int, constraint_count: int, *, tile_threads: int) -> int:
+def _estimate_hinv_jt_shared_memory(
+    n_dofs: int, constraint_count: int, *, tile_threads: int, compute_diag: bool
+) -> int:
     """Estimate the complete tiled H-inverse shared-memory footprint [B]."""
     footprint = _align_shared_memory(4 * n_dofs * n_dofs)
-    footprint += 3 * _align_shared_memory(4 * n_dofs * constraint_count)
-    return footprint + 4 * tile_threads
+    row_tile = _align_shared_memory(4 * n_dofs * constraint_count)
+    footprint += 3 * row_tile + 4 * tile_threads
+    if compute_diag:
+        # tile_map materializes J * Y. The row reduction also stages its output and warp partials.
+        footprint += row_tile + _align_shared_memory(4 * constraint_count)
+        footprint += _align_shared_memory(4 * (tile_threads // 32 + 1))
+    return footprint
 
 
 def _select_hinv_jt_chunk_size(
-    n_dofs: int, max_constraints: int, max_shared_memory: int, tile_threads: int
+    n_dofs: int, max_constraints: int, max_shared_memory: int, tile_threads: int, *, compute_diag: bool = False
 ) -> int | None:
     """Select a validated H-inverse chunk from articulation and device resources.
 
@@ -1556,7 +1563,10 @@ def _select_hinv_jt_chunk_size(
         if chunk_size in tried:
             continue
         tried.add(chunk_size)
-        if _estimate_hinv_jt_shared_memory(n_dofs, chunk_size, tile_threads=tile_threads) <= max_shared_memory:
+        if (
+            _estimate_hinv_jt_shared_memory(n_dofs, chunk_size, tile_threads=tile_threads, compute_diag=compute_diag)
+            <= max_shared_memory
+        ):
             return chunk_size
     return None
 
@@ -1582,6 +1592,7 @@ class _SteelExecutionPlan:
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
+        compute_diag: bool = False,
     ) -> "_SteelExecutionPlan":
         """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
 
@@ -1613,10 +1624,14 @@ class _SteelExecutionPlan:
             requested = hinv_jt_kernel == "tiled" or (hinv_jt_kernel == "auto" and size > small_dof_threshold)
             if not requested:
                 continue
-            chunk_size = _select_hinv_jt_chunk_size(size, max_constraints, max_shared_memory, tile_threads)
+            chunk_size = _select_hinv_jt_chunk_size(
+                size, max_constraints, max_shared_memory, tile_threads, compute_diag=compute_diag
+            )
             if chunk_size is None:
                 if hinv_jt_kernel == "tiled":
-                    required = _estimate_hinv_jt_shared_memory(size, 1, tile_threads=tile_threads)
+                    required = _estimate_hinv_jt_shared_memory(
+                        size, 1, tile_threads=tile_threads, compute_diag=compute_diag
+                    )
                     raise ValueError(
                         f"hinv_jt_kernel='tiled' requires at least {required} "
                         f"bytes of shared memory for DOF size {size}, but the device exposes "
@@ -1772,6 +1787,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
       does, from the joint-space inertia at MuJoCo's ``qpos0`` with kinematic DOFs held fixed.
+      Gains on BALL and FREE DOFs are resolved for :class:`~newton.solvers.SolverMuJoCo` and not
+      applied by SolverSteel. A ratio left pending on a kinematic DOF is resolved when a
+      ``BODY_PROPERTIES`` notification makes that DOF dynamic.
       :attr:`~newton.Model.joint_armature` is applied. At construction, the solver also reflects
       imported MJCF joint actuator armature through the squared gear ratio on PRISMATIC,
       REVOLUTE and individual D6 axes. Positive passive
@@ -3355,7 +3373,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._model_plan.prescribed_articulation, dtype=wp.int32, device=model.device
         )
         self._has_prescribed_response = bool(np.any(self._model_plan.prescribed_articulation != 0))
-        self._initialize_joint_actuators()
+        reflected_armature = self._reflected_actuator_armature()
+        self._actuator_armature = None
+        if reflected_armature is not None:
+            runtime_armature = reflected_armature.copy()
+            joint_type = model.joint_type.numpy()
+            joint_qd_start = model.joint_qd_start.numpy()
+            for joint in np.flatnonzero(joint_type == JointType.BALL):
+                runtime_armature[joint_qd_start[joint] : joint_qd_start[joint + 1]] = 0.0
+            if np.any(runtime_armature):
+                self._actuator_armature = wp.array(runtime_armature, dtype=float, device=model.device)
+        resolved_damping = self._resolve_joint_target_dampratio(reflected_armature)
         # A body variant row can take a surface-velocity mesh after construction.
         self._has_surface_velocity = any(
             properties is not None and bool(np.any(properties.numpy() & int(MeshProperties.SURFACE_VELOCITY)))
@@ -3436,16 +3464,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
         self._setup_crba_topology_schedules(model)
-        self._execution_plan = _SteelExecutionPlan.build(
-            self._size_groups,
-            max_constraints=self._articulation_constraint_max,
-            max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
-            cholesky_kernel=self._cholesky_kernel,
-            hinv_jt_kernel=self._hinv_jt_kernel,
-            small_dof_threshold=self._small_dof_threshold,
-            tile_threads=self._tile_threads,
-            diagonal_mass_sizes=self._diagonal_mass_sizes,
-        )
         # Sparse rows store factor-coordinate responses and never read world-gathered J/Y.
         self._jy_world_aliased = self._sparse_mass_matrix_size is None and self._detect_jy_world_identity()
         # Matrix-free tiled H^-1 J^T writes the world-gathered response directly unless the
@@ -3457,11 +3475,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             not self._jy_world_aliased and not self._preelim_active and not self._sparse_diagonal_contact_solve
         )
         self._hinv_jt_tiled_writes_group = not self._hinv_jt_writes_world
-        self._hinv_jt_diag_sizes = frozenset(
-            size for size in self._size_groups if self._execution_plan.use_tiled_hinv_jt(size)
+        compute_diag = self._hinv_jt_writes_world and self._sparse_mass_matrix_size is None
+        self._execution_plan = _SteelExecutionPlan.build(
+            self._size_groups,
+            max_constraints=self._articulation_constraint_max,
+            max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
+            cholesky_kernel=self._cholesky_kernel,
+            hinv_jt_kernel=self._hinv_jt_kernel,
+            small_dof_threshold=self._small_dof_threshold,
+            tile_threads=self._tile_threads,
+            diagonal_mass_sizes=self._diagonal_mass_sizes,
+            compute_diag=compute_diag,
         )
-        if not self._hinv_jt_writes_world or self._preelim_active or self._sparse_mass_matrix_size is not None:
-            self._hinv_jt_diag_sizes = frozenset()
+        self._hinv_jt_diag_sizes = self._execution_plan.hinv_jt_tiled_sizes if compute_diag else frozenset()
         self._setup_local_solves(model)
         self._setup_paired_response(model)
 
@@ -3691,6 +3717,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._status_snapshot_event = None
         self._status_snapshot_checked = False
         self._status_readback_stream = None
+        # Publish last, so a constructor that raises leaves the model unchanged.
+        if resolved_damping is not None:
+            model.joint_target_kd.assign(resolved_damping[0])
+            model.mujoco.actuator_biasprm.assign(resolved_damping[1])
 
     def _refresh_shape_materials(self) -> None:
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""
@@ -3868,125 +3898,69 @@ class SolverSteel(SolverBase, CouplingInterface):
         """The model's per-shape torsion radius [m], or ``None`` when it is not registered."""
         return self._namespaced_attribute("min_torsional_patch_radius")
 
-    def _initialize_joint_actuators(self) -> None:
-        """Collect reflected armature and resolve imported MJCF ``dampratio`` drives.
+    def _resolve_joint_target_dampratio(
+        self, reflected_armature: np.ndarray | None, dynamic_dofs: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return ``(joint_target_kd, actuator_biasprm)`` with imported MJCF ``dampratio`` drives resolved, or ``None``.
 
         The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
         each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
-        inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``, with kinematic
+        inverse joint-space inertia (including joint and ``reflected_armature``) at MuJoCo's ``qpos0``, with kinematic
         DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -kd``) lets a later solver
-        keep these gains and respect subsequent ``joint_target_kd`` edits.
+        keep these gains and respect subsequent ``joint_target_kd`` edits. ``dynamic_dofs`` limits the drives
+        resolved to those on the masked DOFs. The model is left unchanged; the caller publishes the result.
         """
         model = self.model
         attrs = getattr(model, "mujoco", None)
         row_count = int(model.custom_frequency_counts.get("mujoco:actuator", 0))
-        self._actuator_armature = None
         biasprm_array = getattr(attrs, "actuator_biasprm", None)
         if row_count == 0 or biasprm_array is None:
-            return
-        biasprm = biasprm_array.numpy()
-        actuator_armature = getattr(attrs, "actuator_armature", None)
-        armature = actuator_armature.numpy() if actuator_armature is not None else None
-        has_armature = armature is not None and np.any(armature != 0.0)
-        if not has_armature and not np.any(biasprm[:, 2] > 0.0):
-            return
-
-        from ..mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
+            return None
+        biasprm = biasprm_array.numpy().copy()
+        if not np.any(biasprm[:, 2] > 0.0):
+            return None
 
         gainprm = attrs.actuator_gainprm.numpy()
-        ctrl_source = attrs.ctrl_source.numpy()
-        trntype = attrs.actuator_trntype.numpy()
-        trnid = attrs.actuator_trnid.numpy()
-        ctrl_type = attrs.ctrl_type.numpy() if getattr(attrs, "ctrl_type", None) is not None else None
         joint_qd_start = model.joint_qd_start.numpy()
-        # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row.
-        targets: dict[tuple[int, bool], int] = {}
-        for row in np.flatnonzero(
-            (ctrl_source == SolverMuJoCo.CtrlSource.JOINT_TARGET) & (trntype == SolverMuJoCo.TrnType.JOINT)
-        ):
-            dof = int(trnid[row, 0])
-            if 0 <= dof < model.joint_dof_count:
-                velocity = ctrl_type is not None and ctrl_type[row] == SolverMuJoCo.CtrlType.VELOCITY
-                targets[dof, velocity] = row
+        mode = model.joint_target_mode.numpy()
+        ke = model.joint_target_ke.numpy().astype(np.float64)
+        kd = model.joint_target_kd.numpy().copy()
+        kinematic = self._kinematic_dof_mask_host
 
         drives: list[tuple[int, int, float]] = []
-        for (dof, velocity), row in targets.items():
+        for (dof, velocity), row in self._joint_target_rows().items():
+            if dynamic_dofs is not None and not dynamic_dofs[dof]:
+                continue
             ratio = float(biasprm[row, 2])
             kp = float(gainprm[row, 0])
             # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
             if not velocity and ratio > 0.0 and abs(kp + float(biasprm[row, 1])) <= 1e-12 * max(1.0, abs(kp)):
                 drives.append((row, dof, ratio))
-        if not drives and not has_armature:
-            return
-
-        joint_type = model.joint_type.numpy()
-        joint_articulation = model.joint_articulation.numpy()
-        articulation_start = model.articulation_start.numpy()
-        if drives:
-            # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
-            # A free root's pose does not change the inertia its descendants' DOFs see.
-            joint_q_start = model.joint_q_start.numpy()
-            q0 = model.joint_q.numpy().copy()
-            for joint in range(model.joint_count):
-                if joint_type[joint] in (JointType.FREE, JointType.DISTANCE):
-                    continue
-                q = slice(int(joint_q_start[joint]), int(joint_q_start[joint + 1]))
-                q0[q] = (0.0, 0.0, 0.0, 1.0) if joint_type[joint] == JointType.BALL else 0.0
-            state = model.state()
-            eval_fk(model, wp.array(q0, dtype=float, device=model.device), model.joint_qd, state)
-            mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
-
-        # Use the same joint transmission rows for the reference inertia and the step.
-        # Keep this contribution separate so joint armature edits and other solvers see the original model.
-        if has_armature:
-            reflected = np.zeros(model.joint_dof_count, dtype=np.float64)
-            gear_array = getattr(attrs, "actuator_gear", None)
-            gear = gear_array.numpy()[:, 0] if gear_array is not None else None
-            active_target_rows = set(targets.values())
-            joint_transmission = (trntype == SolverMuJoCo.TrnType.JOINT) | (
-                trntype == SolverMuJoCo.TrnType.JOINT_IN_PARENT
-            )
-            for row in np.flatnonzero((armature != 0.0) & joint_transmission):
-                dof = int(trnid[row, 0])
-                if not 0 <= dof < model.joint_dof_count or (
-                    ctrl_source[row] == SolverMuJoCo.CtrlSource.JOINT_TARGET and row not in active_target_rows
-                ):
-                    continue
-                joint = int(np.searchsorted(joint_qd_start, dof, side="right")) - 1
-                art = int(joint_articulation[joint])
-                if art < 0:
-                    continue
-                end = (
-                    int(joint_qd_start[joint + 1]) if joint_type[joint] in (JointType.BALL, JointType.FREE) else dof + 1
-                )
-                # The importer folds scalar joint-target gear into armature and sets its gear to one.
-                inertia = float(armature[row]) * (float(gear[row]) ** 2 if gear is not None else 1.0)
-                if joint_type[joint] in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.D6):
-                    reflected[dof] += inertia
-                if drives:
-                    indices = np.arange(dof, end) - joint_qd_start[articulation_start[art]]
-                    mass_matrix[art, indices, indices] += inertia
-            if np.any(reflected):
-                self._actuator_armature = wp.array(reflected, dtype=float, device=model.device)
-
         if not drives:
-            return
-        tree_end = self._model_plan.articulation_joint_end
-        joint_label = list(getattr(model, "joint_label", None) or ())
-        mode = model.joint_target_mode.numpy()
-        ke = model.joint_target_ke.numpy().astype(np.float64)
-        kd = model.joint_target_kd.numpy()
-        kinematic = self._kinematic_dof_mask_host
+            return None
 
+        articulation_start = model.articulation_start.numpy()
+        tree_end = self._model_plan.articulation_joint_end
+        joint_articulation = model.joint_articulation.numpy()
+        joint_label = list(getattr(model, "joint_label", None) or ())
+        # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
+        # A free root's pose does not change the inertia its descendants' DOFs see.
+        joint_type = model.joint_type.numpy()
+        joint_q_start = model.joint_q_start.numpy()
+        q0 = model.joint_q.numpy().copy()
+        for joint in range(model.joint_count):
+            if joint_type[joint] in (JointType.FREE, JointType.DISTANCE):
+                continue
+            q = slice(int(joint_q_start[joint]), int(joint_q_start[joint + 1]))
+            q0[q] = (0.0, 0.0, 0.0, 1.0) if joint_type[joint] == JointType.BALL else 0.0
+        # The mass matrix reads the motion subspace from state.joint_q, so FK and inertia both use qpos0.
+        state = model.state()
+        state.joint_q.assign(q0)
+        eval_fk(model, state.joint_q, model.joint_qd, state)
+        mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
         # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
-
-        # On CPU numpy() aliases the model. Stage both outputs until every drive has validated
-        # so a singular articulation cannot consume an earlier world's damping ratio.
-        if model.device.is_cpu:
-            kd = kd.copy()
-            biasprm = biasprm.copy()
         for row, base_dof, ratio in drives:
             joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
             name = joint_label[joint] if joint < len(joint_label) else f"joint {joint}"
@@ -4000,6 +3974,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 w = np.full(dof_count, np.inf)
                 if dynamic.shape[0]:
                     h = mass_matrix[art][np.ix_(dynamic, dynamic)]
+                    # eval_mass_matrix includes joint armature; actuator armature on any joint joins it here.
+                    if reflected_armature is not None:
+                        h[np.diag_indices_from(h)] += reflected_armature[dof_start + dynamic]
                     try:
                         factor = np.linalg.cholesky(h)
                     except np.linalg.LinAlgError:
@@ -4024,13 +4001,88 @@ class SolverSteel(SolverBase, CouplingInterface):
                         f"SolverSteel: dampratio on {name} is undefined, because its articulation's "
                         "joint-space inertia at its reference pose is singular (a DOF that moves no mass or armature)"
                     )
-                kd[dof] = 2.0 * ratio * np.sqrt(ke[dof] / weight)
+                stiffness = float(ke[dof])
+                if stiffness < 0.0:
+                    raise ValueError(f"SolverSteel: dampratio on {name} needs joint_target_ke >= 0, got {stiffness}")
+                damping = 2.0 * ratio * math.sqrt(stiffness / weight)
+                if not damping <= float(np.finfo(np.float32).max):
+                    raise ValueError(f"SolverSteel: dampratio on {name} gives damping {damping}, outside float32")
+                kd[dof] = damping
             # Consume the placeholder where SolverMuJoCo would resolve it, so both solvers agree.
             if not kinematic[base_dof] and mode[base_dof] == int(JointTargetMode.POSITION):
                 biasprm[row, 2] = -float(kd[base_dof])
+        return kd, biasprm
 
-        model.joint_target_kd.assign(kd)
-        biasprm_array.assign(biasprm)
+    def _reflected_actuator_armature(self) -> np.ndarray | None:
+        """Return each DOF's armature from MuJoCo joint actuators, or ``None`` when no actuator has armature.
+
+        As in MuJoCo, a joint actuator adds ``armature * gear[0]**2`` to every DOF of its joint, the three of
+        a ball joint included. Joint-target rows count only when their DOF's mode drives them, as
+        :class:`~newton.solvers.SolverMuJoCo` emits them.
+        """
+        model = self.model
+        attrs = getattr(model, "mujoco", None)
+        armature_array = getattr(attrs, "actuator_armature", None)
+        if armature_array is None or int(model.custom_frequency_counts.get("mujoco:actuator", 0)) == 0:
+            return None
+        armature = armature_array.numpy()
+        if not np.any(armature != 0.0):
+            return None
+
+        from ..mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
+
+        trntype = attrs.actuator_trntype.numpy()
+        ctrl_source = attrs.ctrl_source.numpy()
+        gear_array = getattr(attrs, "actuator_gear", None)
+        gear = gear_array.numpy()[:, 0] if gear_array is not None else np.ones(armature.shape[0])
+        joint_qd_start = model.joint_qd_start.numpy()
+        joint_type = model.joint_type.numpy()
+        mode = model.joint_target_mode.numpy()
+        active_target_rows = {
+            row
+            for (dof, velocity), row in self._joint_target_rows().items()
+            if mode[dof]
+            in (JointTargetMode.POSITION_VELOCITY, JointTargetMode.VELOCITY if velocity else JointTargetMode.POSITION)
+        }
+        rows = np.flatnonzero(
+            (armature != 0.0)
+            & ((trntype == SolverMuJoCo.TrnType.JOINT) | (trntype == SolverMuJoCo.TrnType.JOINT_IN_PARENT))
+        )
+        row_dofs = attrs.actuator_trnid.numpy()[rows, 0]
+        reflected = np.zeros(model.joint_dof_count, dtype=np.float64)
+        for row, dof in zip(rows.tolist(), row_dofs.tolist(), strict=True):
+            if not 0 <= dof < model.joint_dof_count or (
+                ctrl_source[row] == SolverMuJoCo.CtrlSource.JOINT_TARGET and row not in active_target_rows
+            ):
+                continue
+            # The MJCF importer already folds scalar joint-target gear into armature and sets its gear to one.
+            inertia = float(armature[row]) * float(gear[row]) ** 2
+            joint = int(np.searchsorted(joint_qd_start, dof, side="right")) - 1
+            if inertia != 0.0 and joint_type[joint] == JointType.FREE:
+                # MuJoCo applies it in its own free joint coordinates, which Newton's do not match.
+                raise ValueError(f"SolverSteel: armature of MuJoCo actuator {row} on a FREE joint is not supported")
+            end = int(joint_qd_start[joint + 1]) if joint_type[joint] == JointType.BALL else dof + 1
+            reflected[dof:end] += inertia
+        return reflected if np.any(reflected) else None
+
+    def _joint_target_rows(self) -> dict[tuple[int, bool], int]:
+        """Map each ``(dof, is_velocity)`` to the joint-target actuator row SolverMuJoCo rebuilds it from (the last)."""
+        from ..mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
+
+        attrs = self.model.mujoco
+        ctrl_source = attrs.ctrl_source.numpy()
+        trntype = attrs.actuator_trntype.numpy()
+        trnid = attrs.actuator_trnid.numpy()
+        ctrl_type = attrs.ctrl_type.numpy() if getattr(attrs, "ctrl_type", None) is not None else None
+        targets: dict[tuple[int, bool], int] = {}
+        for row in np.flatnonzero(
+            (ctrl_source == SolverMuJoCo.CtrlSource.JOINT_TARGET) & (trntype == SolverMuJoCo.TrnType.JOINT)
+        ):
+            dof = int(trnid[row, 0])
+            if 0 <= dof < self.model.joint_dof_count:
+                velocity = ctrl_type is not None and ctrl_type[row] == SolverMuJoCo.CtrlType.VELOCITY
+                targets[dof, velocity] = row
+        return targets
 
     def _update_kinematic_state(self) -> None:
         """Refresh cached kinematic flags from the host copy of ``body_flags``."""
@@ -4104,7 +4156,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         transforms, is read every step; with ``reuse_kinematics`` on, a gravity change reaches the
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
-        again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
+        again; reconstruct the solver in that case. Body notifications resolve imported ``dampratio`` drives
+        left pending on DOFs that became dynamic, as construction does, and re-read the rigid-body velocity
         limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
         solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
@@ -4178,7 +4231,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The carried kinematics and inverse-dynamics terms read these properties.
             self._fk_id_valid.zero_()
         if flags & ModelFlags.BODY_PROPERTIES:
+            was_kinematic = self._kinematic_dof_mask_host
             self._update_kinematic_state()
+            became_dynamic = (was_kinematic != 0) & (self._kinematic_dof_mask_host == 0)
+            resolved_damping = None
+            if became_dynamic.any():
+                reflected = None if self._actuator_armature is None else self._actuator_armature.numpy()
+                resolved_damping = self._resolve_joint_target_dampratio(reflected, became_dynamic)
+            if resolved_damping is not None:
+                self.model.joint_target_kd.assign(resolved_damping[0])
+                self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
         if flags & (ModelFlags.BODY_PROPERTIES | dof_inertial):
             self._update_effective_armature()
             self._mass_update_requested.fill_(1)
@@ -8547,17 +8609,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     freeze_drive_rows=freeze_drive_rows,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
+            # Integration can overwrite the input velocity. Reuse the consumed position-solve
+            # snapshot for the final acceleration and free-root transport on in-place steps.
+            start_qd = state_in.joint_qd
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._v_out_snap, start_qd)
+                start_qd = self._v_out_snap
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
-                inputs=[state_in.joint_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
+                inputs=[start_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
                 outputs=[self._v_out, state_aug._joint_qdd],
                 device=model.device,
             )
             if computed_parent_f is not None:
                 # Measure the wrench from the final velocity, transport-corrected as _integrate does.
-                self._remove_free_root_transport(state_in, state_aug)
+                self._remove_free_root_transport(start_qd, state_aug)
             if self._free_root_joint_count:
                 # The integrator damped the position-solve velocity; damp the published one alike.
                 wp.launch(
@@ -8787,7 +8855,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
-        self._remove_free_root_transport(state_in, state_aug)
+        self._remove_free_root_transport(state_in.joint_qd, state_aug)
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -8813,7 +8881,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-    def _remove_free_root_transport(self, state_in: State, state_aug: State) -> None:
+    def _remove_free_root_transport(self, start_qd: wp.array[float], state_aug: State) -> None:
         """Remove the integrator's free-root transport term from ``joint_qdd``."""
         if not self._free_root_joint_count:
             return
@@ -8825,7 +8893,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._free_root_joint_indices,
                 model.joint_qd_start,
                 self._kinematic_joint_mask,
-                state_in.joint_qd,
+                start_qd,
                 self._dynamics_joint_active,
             ],
             outputs=[state_aug._joint_qdd],
@@ -16734,6 +16802,15 @@ def _get_pgs_solve_local_owned_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(template)
 
 
+# Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
+# rounding floor.
+_MOMENTUM_FLOOR_EPSILONS = 1
+# Keep the exact eager update when a warp can cover the rows or every row's response.
+_MOMENTUM_WARP_WIDTH = 32
+# Bound the number of sweeps for which the extrapolated velocity can drift from the stored impulses.
+_MOMENTUM_REBUILD_INTERVAL = 32
+
+
 @cache
 @cache
 def _get_pgs_solve_mf_gs_kernel(
@@ -17279,13 +17356,16 @@ def _get_pgs_solve_mf_gs_kernel(
         if skip_local_internal_worlds
         else ""
     )
-    momentum_init = momentum_sweep = ""
+    momentum_init = momentum_sweep = momentum_exit = ""
     if nesterov_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their impulse histories in per-world scratch; velocity history is per lane.
         momentum_init = f"""
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
+    bool affine_pending = false;
+    bool rebuild_each_sweep = false;
+    bool eager_rebuild = true;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", 2 * (M_D + M_MF))}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -17327,55 +17407,118 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
+        # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
+        # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
+        # Only the rows the rebuild sums count, so stateless velocity-limit rows are left out.
+        if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            momentum_init += f"""
+    int affine_rows = 0;
+    for (int i = lane; i < m_dense; i += 32) affine_rows += (s_meta_dense[i] & {type_mask}) != {vlim_type};
+    for (int o = 16; o; o >>= 1) affine_rows += __shfl_xor_sync(MASK, affine_rows, o);"""
+            count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
+            dense_consume += f"""
+                if (iter == 0 && affine_rows > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild
+                    && (s_meta_dense[i] & {type_mask}) != {vlim_type}) {{
+                    int support = 0;
+{count_response}
+                    for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
+                    eager_rebuild = support <= {_MOMENTUM_WARP_WIDTH};
+                }}"""
+        # The retained dense matrix and entry impulses determine the whole velocity
+        # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
+        dense_rebuild = f"""
+                for (int d = lane; d < {D}; d += 32) {{
+                    const int dof = world_dof_indices.data[dof_map_base + d];
+                    if (dof < 0) continue;
+                    double v = v_out.data[dof];
+                    for (int i = 0; i < m_dense; ++i) {{
+                        if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;
+                        const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
+                        v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                    }}
+                    const float rebuilt = (float)v;
+                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    s_v[d] = rebuilt;
+                }}
+                __syncwarp();
+                affine_pending = false;"""
+        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != rebuilt;\n                    ")
+        dense_rebuild = dense_rebuild.replace("{track}", "")
+        # A stationary sweep ends the solve only if its velocity is also the rebuilt one. If the rebuild moved it,
+        # the sweep stalled on its own rounding, so every remaining sweep starts from a rebuilt velocity.
+        momentum_exit = f"""
+            bool rebuild_moved = false;
+            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
+            }}
+            if (__any_sync(MASK, rebuild_moved)) {{
+                rebuild_each_sweep = true;
+                continue;
+            }}"""
         momentum_sweep = f"""
-        {update}
-        // The retained dense matrix and entry impulses determine the whole velocity
-        // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-        const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-        if (beta != 0.0f && dense_affine) {{
-            for (int d = lane; d < {D}; d += 32) {{
-                const int dof = world_dof_indices.data[dof_map_base + d];
-                if (dof < 0) continue;
-                double v = v_out.data[dof];
-                for (int i = 0; i < m_dense; ++i) {{
-                    if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;
-                    const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
-                    v += Y_world.data[jy_world_base + i * {D} + d] * e;
+        {{
+            // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
+            // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
+            // most one sweep's rounding away from the impulses.
+            if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
+                float scale = 0.0f, change = 0.0f;
+                for (int d = lane; d < {D}; d += 32) {{
+                    scale = fmaxf(scale, fabsf(s_v[d]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
                 }}
-                s_v[d] = (float)v;
-            }}
-            __syncwarp();
-        }} else if (beta != 0.0f && __any_sync(MASK, reapply_impulses)) {{
-            // Advance the mixed velocity from its stored row increments when rounding
-            // erased an increment or exceeded the last projected correction.
-            for (int d = lane; d < {D}; d += 32) {{
-                float v = previous_velocity[d / 32];
-                for (int i = 0; i < m_dense; ++i) {{
-                    const float e = mom_e_d[i];
-                    if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                for (int o = 16; o; o >>= 1) {{
+                    scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
+                    change = fmaxf(change, __shfl_xor_sync(MASK, change, o));
                 }}
-                s_v[d] = v;
+                rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
             }}
-            __syncwarp();
-            // Load a warp of free rows and visit its nonzero increments in row order.
-            // The same lane writes each twist component, including on coincident endpoints.
-            for (int base = 0; base < mf_contact_end; base += 32) {{
-                const int i = base + lane;
-                const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
-                const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
-                unsigned active = __ballot_sync(MASK, e != 0.0f);
-                while (active) {{
-                    const int source = __ffs(active) - 1;
-                    const float change = __shfl_sync(MASK, e, source);
-                    const int endpoints = __shfl_sync(MASK, pair, source);
-                    const int a = endpoints >> 16, b = static_cast<short>(endpoints);
-                    const int k = mf6_base + 6 * (base + source) + lane;
-                    if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
-                    if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
-                    active &= active - 1;
+            {update}
+            // Short and sparse systems keep the eager cadence. For wide responses, periodic residual replacement
+            // bounds drift even when no single projected increment triggers the roundoff check.
+            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+            bool rebuild, reapply;
+            if (eager_rebuild) {{
+                rebuild = beta != 0.0f && dense_affine;
+                reapply = !rebuild && beta != 0.0f && __any_sync(MASK, reapply_impulses);
+            }} else {{
+                reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+                const bool refresh = reapply || iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
+            }}
+            if (rebuild) {{{dense_rebuild}
+            }} else if (reapply) {{
+                // Advance the mixed velocity from its stored row increments when rounding
+                // erased an increment or exceeded the last projected correction.
+                for (int d = lane; d < {D}; d += 32) {{
+                    float v = previous_velocity[d / 32];
+                    for (int i = 0; i < m_dense; ++i) {{
+                        const float e = mom_e_d[i];
+                        if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                    }}
+                    s_v[d] = v;
                 }}
+                __syncwarp();
+                // Load a warp of free rows and visit its nonzero increments in row order.
+                // The same lane writes each twist component, including on coincident endpoints.
+                for (int base = 0; base < mf_contact_end; base += 32) {{
+                    const int i = base + lane;
+                    const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
+                    const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
+                    unsigned active = __ballot_sync(MASK, e != 0.0f);
+                    while (active) {{
+                        const int source = __ffs(active) - 1;
+                        const float change = __shfl_sync(MASK, e, source);
+                        const int endpoints = __shfl_sync(MASK, pair, source);
+                        const int a = endpoints >> 16, b = static_cast<short>(endpoints);
+                        const int k = mf6_base + 6 * (base + source) + lane;
+                        if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
+                        if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
+                        active &= active - 1;
+                    }}
+                }}
+                __syncwarp();
             }}
-            __syncwarp();
         }}"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -17613,7 +17756,9 @@ def _get_pgs_solve_mf_gs_kernel(
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
+            break;
+        }}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{

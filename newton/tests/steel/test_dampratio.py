@@ -153,10 +153,77 @@ def test_shared_target_damping_is_independent_of_solver_order(test, device):
 
 
 def test_hinges_combined_into_one_joint_keep_their_own_ratio(test, device):
-    model = _model(_COMBINED, device)
-    test.assertEqual(model.joint_count, 1)
-    SolverSteel(model)
-    np.testing.assert_allclose(model.joint_target_kd.numpy(), _native_kv(_COMBINED), rtol=1e-5)
+    """Resolve a combined hinge pair at its reference pose, also when it starts away from it."""
+    for start in ((0.0, 0.0), (0.9, -0.6)):
+        with test.subTest(start=start):
+            robot = newton.ModelBuilder()
+            robot.add_mjcf(_COMBINED)
+            robot.joint_q[:] = start
+            model = robot.finalize(device=device)
+            test.assertEqual(model.joint_count, 1)
+            SolverSteel(model)
+            np.testing.assert_allclose(model.joint_target_kd.numpy(), _native_kv(_COMBINED), rtol=1e-5)
+
+
+def test_ball_actuator_armature_matches_native_compile(test, device):
+    """Reflect ball joint actuator armature onto all three DOFs through gear[0], as MuJoCo does."""
+    hinge = """<body name="arm" pos="0.2 0 0"><joint name="j" type="hinge" axis="0 1 0"/>
+    <geom type="box" size="0.2 0.05 0.03" pos="0.2 0 0" mass="0.7"/></body>"""
+    for joint, gear in (
+        ('<joint name="r" type="ball"/>', "1 0 0"),
+        ('<joint name="r" type="ball"/>', "0 1 0"),
+        ('<joint name="r" type="ball"/>', "2 0 1"),
+        ('<freejoint name="r"/>', "0 0 0 1 0 0"),
+    ):
+        with test.subTest(joint=joint, gear=gear):
+            xml = f"""<mujoco><worldbody><body name="root" pos="0 0 1">{joint}
+            <geom type="box" size="0.1 0.15 0.2" pos="0.05 0 0" mass="1"/>{hinge}</body></worldbody>
+            <actuator><position joint="j" kp="60" dampratio="0.8"/><motor joint="r" gear="{gear}" armature="2"/>
+            </actuator></mujoco>"""
+            model = _model(xml, device)
+            SolverSteel(model)
+            np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], _native_kv(xml)[0], rtol=1e-5)
+    # MuJoCo applies free joint armature in its own free joint coordinates.
+    model = _model(xml.replace('gear="0 0 0 1 0 0"', 'gear="1 0 0 0 0 0"'), device)
+    with test.assertRaisesRegex(ValueError, "FREE joint"):
+        SolverSteel(model)
+    np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
+
+
+def test_inactive_joint_target_armature_is_ignored(test, device):
+    """Leave out armature of a joint-target row whose DOF's mode does not drive it, as SolverMuJoCo does."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = _CHAIN.replace('kp="30" dampratio="0.5" gear="2"', 'kp="30" kv="4" armature="5"')
+    models = []
+    for _ in range(2):
+        model = _model(xml, device)
+        mode = model.joint_target_mode.numpy()
+        mode[1] = int(newton.JointTargetMode.NONE)
+        model.joint_target_mode.assign(mode)
+        models.append(model)
+    SolverSteel(models[0])
+    SolverMuJoCo(models[1], disable_contacts=True)
+    no_armature = _native_kv(xml.replace('armature="5"', ""))[0]
+    np.testing.assert_allclose(models[0].joint_target_kd.numpy()[0], no_armature, rtol=1e-5)
+    np.testing.assert_allclose(models[0].joint_target_kd.numpy()[0], models[1].joint_target_kd.numpy()[0], rtol=1e-5)
+
+
+def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
+    """A drive pending on a kinematic DOF resolves when a body notification makes the DOF dynamic."""
+    model = _model(_FLOATING, device)
+    flags = model.body_flags.numpy()
+    flags[1] |= int(newton.BodyFlags.KINEMATIC)
+    model.body_flags.assign(flags)
+    solver = SolverSteel(model)
+    test.assertEqual(float(model.joint_target_kd.numpy()[-1]), 0.0)
+    test.assertGreater(float(model.mujoco.actuator_biasprm.numpy()[0, 2]), 0.0)
+    flags[1] &= ~int(newton.BodyFlags.KINEMATIC)
+    model.body_flags.assign(flags)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    expected = _native_kv(_FLOATING)[0]
+    np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], expected, rtol=1e-5)
+    np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -expected, rtol=1e-5)
 
 
 def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
@@ -242,6 +309,30 @@ def test_massless_joint_is_rejected(test, device):
     np.testing.assert_allclose(model.joint_target_kd.numpy(), 2.0 * np.sqrt(10.0), rtol=1e-6)
 
 
+def test_failed_construction_leaves_the_model_unchanged(test, device):
+    """Reject out-of-range gains, and publish resolved gains only when construction succeeds."""
+    original_bias = _model(_FLOATING, device).mujoco.actuator_biasprm.numpy()
+    for message, edit, options in (
+        ("quiet time", None, {"enable_sleeping": True, "sleep_quiet_time": 0.0}),
+        ("joint_target_ke >= 0", "ke", {}),
+        ("outside float32", "ratio", {}),
+    ):
+        with test.subTest(message=message):
+            model = _model(_FLOATING, device)
+            if edit == "ke":
+                ke = model.joint_target_ke.numpy()
+                ke[-1] = -100.0
+                model.joint_target_ke.assign(ke)
+            bias = original_bias.copy()
+            if edit == "ratio":
+                bias[0, 2] = 3.0e38
+                model.mujoco.actuator_biasprm.assign(bias)
+            with test.assertRaisesRegex(ValueError, message):
+                SolverSteel(model, **options)
+            np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
+            np.testing.assert_array_equal(model.mujoco.actuator_biasprm.numpy(), bias)
+
+
 @requires(*MUJOCO_MODULES)
 class TestSteelDampratio(unittest.TestCase):
     pass
@@ -271,6 +362,13 @@ for _name, _func in (
         test_shared_target_damping_is_independent_of_solver_order,
     ),
     ("test_authored_damping_wins", test_authored_damping_wins),
+    (
+        "test_ball_actuator_armature_matches_native_compile",
+        test_ball_actuator_armature_matches_native_compile,
+    ),
+    ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
+    ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
+    ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
 ):
     add_function_test(TestSteelDampratio, _name, _func, devices=get_test_devices())
