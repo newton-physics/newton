@@ -2373,15 +2373,6 @@ class CollisionPipeline:
                 broad_phase_instance = broad_phase
 
         shape_count = model.shape_count
-        # A variant row can take a surface-velocity mesh after construction.
-        mesh_properties = (
-            getattr(model, "_shape_mesh_properties", None),
-            getattr(model, "_variant_shape_geometry", {}).get("_shape_mesh_properties"),
-        )
-        self._rigid_contact_surface_velocity = any(
-            properties is not None and np.any(properties.numpy() & int(MeshProperties.SURFACE_VELOCITY))
-            for properties in mesh_properties
-        )
         device = model.device
         using_expert_components = broad_phase_instance is not None or narrow_phase is not None
 
@@ -2498,6 +2489,7 @@ class CollisionPipeline:
             )
 
         shape_types = None
+        route_mask = None
         if needs_routing and getattr(model, "shape_type", None) is not None:
             shape_types = model.shape_type.numpy()
             route_mask = _shape_collide_mask(model, len(shape_types))
@@ -2511,6 +2503,20 @@ class CollisionPipeline:
                 # Particle contacts read every shape. An empty list still needs a thread to reset counters.
                 if narrow_phase is None and model.particle_count == 0 and 0 < np.count_nonzero(listed) < shape_count:
                     self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
+
+        # A variant row can take a surface-velocity mesh after construction.
+        mesh_properties = (
+            getattr(model, "_shape_mesh_properties", None),
+            getattr(model, "_variant_shape_geometry", {}).get("_shape_mesh_properties"),
+        )
+        self._rigid_contact_surface_velocity = any(
+            properties is not None
+            and np.any(
+                properties.numpy() & int(MeshProperties.SURFACE_VELOCITY),
+                where=True if route_mask is None or variant_options is not None else route_mask,
+            )
+            for properties in mesh_properties
+        )
 
         if narrow_phase is not None:
             if deterministic and not narrow_phase.deterministic:

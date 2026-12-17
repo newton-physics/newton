@@ -16446,6 +16446,7 @@ class ModelBuilder:
 
             # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
+            shape_mesh_properties = np.zeros(n_shapes, dtype=np.int32)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
             gaussians = []
@@ -16454,6 +16455,10 @@ class ModelBuilder:
             for shape_idx, geo in enumerate(generated_shape_sources):
                 if not geo:
                     continue
+
+                # Explicit pairs can select meshes even when both collision flags are off.
+                if isinstance(geo, Mesh) and geo.enable_surface_velocity:
+                    shape_mesh_properties[shape_idx] = int(MeshProperties.SURFACE_VELOCITY)
 
                 # Replicated builders reuse geometry objects across worlds. Use
                 # identity for that fast path, but retain content hashes so distinct
@@ -16519,7 +16524,6 @@ class ModelBuilder:
             # Mesh properties consumed by the collision kernels: watertightness
             # is checked once per unique collidable mesh (content-keyed like
             # finalized_geos above); visual-only shapes are skipped.
-            shape_mesh_properties = np.zeros(n_shapes, dtype=np.int32)
             mesh_properties_by_geo_hash: dict[int, int] = {}
             collidable_mesh_indices = np.flatnonzero(
                 ((shape_type_arr == GeoType.MESH) | (shape_type_arr == GeoType.CONVEX_MESH))
@@ -16545,10 +16549,8 @@ class ModelBuilder:
                         if mesh_properties is None:
                             mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
                             mesh_properties_by_geo_hash[geo_hash] = mesh_properties
-                        if geo.enable_surface_velocity:
-                            mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
                         group_mesh_properties[group] = mesh_properties
-                shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
+                shape_mesh_properties[collidable_mesh_indices] |= group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
             m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)

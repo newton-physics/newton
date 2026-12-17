@@ -1582,7 +1582,7 @@ def test_model_mesh_properties_track_watertight(test, device):
 
 
 def test_model_mesh_properties_shared_source(test, device):
-    """Preserve shared surface velocities on collidable meshes and hulls without flagging other shapes."""
+    """Preserve surface velocity metadata independently of collision flags and watertightness."""
     closed_vertices, closed_faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     open_vertices, open_faces = _make_open_square()
     # The box has no duplicate vertices, so its convex hulls collide against this same mesh object.
@@ -1603,13 +1603,14 @@ def test_model_mesh_properties_shared_source(test, device):
     mesh_properties = model._shape_mesh_properties.numpy()
     moving_properties = MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY
     np.testing.assert_array_equal(mesh_properties[[mesh_first, hull_first, hull_again, mesh_again]], moving_properties)
-    np.testing.assert_array_equal(mesh_properties[[sphere, visual_shape, open_shape]], 0)
+    test.assertEqual(mesh_properties[visual_shape], MeshProperties.SURFACE_VELOCITY)
+    np.testing.assert_array_equal(mesh_properties[[sphere, open_shape]], 0)
 
 
 def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     vertices, faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
 
-    mesh = _CountingMesh(vertices, faces, compute_inertia=False)
+    mesh = _CountingMesh(vertices, faces, compute_inertia=False, enable_surface_velocity=True)
     cfg = newton.ModelBuilder.ShapeConfig(
         density=0.0,
         has_shape_collision=False,
@@ -1624,6 +1625,7 @@ def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     mesh_properties = model._shape_mesh_properties.numpy()
     test.assertFalse(int(mesh_properties[shape]) & MeshProperties.WATERTIGHT)
     test.assertEqual(mesh.watertight_query_count, 0)
+    test.assertIsNone(CollisionPipeline(model).contacts().rigid_contact_surface_velocity)
 
 
 def test_resolve_mesh_sign_method_from_properties(test, device):
@@ -4411,6 +4413,8 @@ def test_rigid_mesh_contacts_export_surface_velocity(test, device, convex=False)
     builder = newton.ModelBuilder()
     add_mesh = builder.add_shape_convex_hull if convex else builder.add_shape_mesh
     mesh_shape = add_mesh(body=-1, xform=mesh_xform, mesh=mesh, scale=mesh_scale)
+    disabled_cfg = builder.ShapeConfig(has_shape_collision=False, has_particle_collision=False)
+    disabled_shape = add_mesh(body=-1, xform=mesh_xform, mesh=mesh, scale=mesh_scale, cfg=disabled_cfg)
     sphere_body = builder.add_body(xform=wp.transform(wp.vec3(*contact_point_world[:2], 0.09), wp.quat_identity()))
     sphere_shape = builder.add_shape_sphere(
         body=sphere_body,
@@ -4419,24 +4423,27 @@ def test_rigid_mesh_contacts_export_surface_velocity(test, device, convex=False)
     model = builder.finalize(device=device)
     mesh.mesh.velocities.assign(velocity_local)
 
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
-    contacts = pipeline.contacts()
-    pipeline.collide(model.state(), contacts)
+    pairs = wp.array([(disabled_shape, sphere_shape)], dtype=wp.vec2i, device=device)
+    for mode, selected, filtered in (("nxn", mesh_shape, None), ("explicit", disabled_shape, pairs)):
+        pipeline = newton.CollisionPipeline(model, broad_phase=mode, shape_pairs_filtered=filtered)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
 
-    count = int(contacts.rigid_contact_count.numpy()[0])
-    test.assertGreater(count, 0)
-    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
-    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
-    point0 = contacts.rigid_contact_point0.numpy()[:count]
-    point1 = contacts.rigid_contact_point1.numpy()[:count]
-    test.assertIsNotNone(contacts.rigid_contact_surface_velocity)
-    contact_velocity = contacts.rigid_contact_surface_velocity.numpy()[:count]
-    for i in range(count):
-        mesh_point = point1[i] if shape1[i] == mesh_shape else point0[i]
-        expected_mesh_velocity = mesh_point - np.array([0.4, -0.3, 0.0], dtype=np.float32)
-        expected = expected_mesh_velocity if shape1[i] == mesh_shape else -expected_mesh_velocity
-        test.assertIn(sphere_shape, (shape0[i], shape1[i]))
-        np.testing.assert_allclose(contact_velocity[i], expected, atol=1.0e-6)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+        shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+        point0 = contacts.rigid_contact_point0.numpy()[:count]
+        point1 = contacts.rigid_contact_point1.numpy()[:count]
+        test.assertIsNotNone(contacts.rigid_contact_surface_velocity)
+        contact_velocity = contacts.rigid_contact_surface_velocity.numpy()[:count]
+        for i in range(count):
+            mesh_point = point1[i] if shape1[i] == selected else point0[i]
+            expected_mesh_velocity = mesh_point - np.array([0.4, -0.3, 0.0], dtype=np.float32)
+            expected = expected_mesh_velocity if shape1[i] == selected else -expected_mesh_velocity
+            test.assertIn(sphere_shape, (shape0[i], shape1[i]))
+            test.assertIn(selected, (shape0[i], shape1[i]))
+            np.testing.assert_allclose(contact_velocity[i], expected, atol=1.0e-6)
 
 
 add_function_test(
