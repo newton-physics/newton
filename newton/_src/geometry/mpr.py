@@ -141,8 +141,7 @@ def create_support_map_function(support_func: Any, use_precomputed_center: bool 
         v = Vert()
         point_a = wp.vec3(0.0)
         if wp.static(roll_sides):
-            # One call site for both shapes halves the inlined copies of a large support function;
-            # the runtime trip count keeps the loop from being unrolled.
+            # One call site for both shapes halves the inlined support copies; a runtime trip count keeps it rolled.
             sides = int(2)
             for side in range(sides):
                 geom = geom_a
