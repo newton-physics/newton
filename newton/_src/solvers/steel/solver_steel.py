@@ -8956,8 +8956,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Positions follow the position solve; the velocity-only iterations then refine
             # the velocity without the position bias.
             wp.copy(self._v_out_snap, self._v_out)
-            self._compute_velocity_pass_rhs(dt)
-            self._pack_mf_meta(self._mf_rhs_unbiased)
+            if self._dense_row_sizes or self._has_mf_rows:
+                self._compute_velocity_pass_rhs(dt)
+                self._pack_mf_meta(self._mf_rhs_unbiased)
             freeze_drive_rows = self._velocity_drive_mode == "freeze"
             if self._propagation_active:
                 self._compute_propagation_velocity_pass_rhs(dt / self._temporal_steps)
@@ -9618,17 +9619,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_contact_streams[contacts] = stream
         return stream
 
-    def _solve_matrix_free(
-        self,
-        state_in: State,
-        state_aug: State,
-        contacts: Contacts | None,
-        dt: float,
-        control: Control,
-        reuse_rows=False,
-        cache_input: State | None = None,
-    ) -> None:
-        """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
+    def _prepare_world_rows(self, dt: float) -> None:
+        """Build the dense response and initialize its impulses before warm starting."""
         model = self.model
         if self._limit_width:
             for size in self._separate_limit_sizes:
@@ -9729,6 +9721,28 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._rhs],
             device=model.device,
         )
+        wp.launch(
+            prepare_world_impulses,
+            dim=(self._world_count, lanes),
+            inputs=[lanes, self._constraint_count, self._articulation_constraint_max, int(self._contact_warmstart)],
+            outputs=[self._impulses],
+            device=model.device,
+        )
+
+    def _solve_matrix_free(
+        self,
+        state_in: State,
+        state_aug: State,
+        contacts: Contacts | None,
+        dt: float,
+        control: Control,
+        reuse_rows=False,
+        cache_input: State | None = None,
+    ) -> None:
+        """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
+        model = self.model
+        if self._dense_row_sizes:
+            self._prepare_world_rows(dt)
         if self._has_free_rigid_bodies and self._split_angular_inertia is None:
             self._mf_pgs_setup(state_aug, dt)
         if self._has_mf_rows:
@@ -9747,14 +9761,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        # Stages 5 and 6: projected Gauss-Seidel in impulse space, starting from v_hat.
-        wp.launch(
-            prepare_world_impulses,
-            dim=(self._world_count, lanes),
-            inputs=[lanes, self._constraint_count, self._articulation_constraint_max, int(self._contact_warmstart)],
-            outputs=[self._impulses],
-            device=model.device,
-        )
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         if (
             self._contact_warmstart
@@ -9847,7 +9853,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._rhs],
                 device=model.device,
             )
-        elif not self._limit_width:
+        elif self._dense_row_sizes and not self._limit_width:
             wp.launch(
                 apply_world_contact_restitution,
                 dim=self._world_count * self._articulation_constraint_max,
@@ -9873,7 +9879,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The solve updates the velocity from impulse deltas, so the seeded impulses'
             # velocity must be installed before the first sweep.
             # Limits start cold. Only contact rows can have a carried impulse.
-            if self._max_world_dofs > 0 and not self._limit_width:
+            if self._dense_row_sizes and self._max_world_dofs > 0 and not self._limit_width:
                 wp.launch(
                     apply_world_impulses_to_velocity,
                     dim=self._world_count * self._max_world_dofs,
@@ -9898,7 +9904,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._propagation_active:
                 self._propagation_setup(state_in, state_aug, dt)
             _contact_compliance.prepare_rows(self, contacts, dt)
-        self._pack_mf_meta(self._mf_rhs)
+        if self._dense_row_sizes or self._has_mf_rows:
+            self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
