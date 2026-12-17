@@ -13459,10 +13459,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_split_max_depth = max(int(np.diff(self._propagation_starts.numpy()).max(initial=1)), 1)
             # Articulated-body factorization and scratch of the tree passes.
             self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-            self._propagation_tree_Ia = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+            # Native trees overwrite every link's inertia with its response in parent-first order.
+            # Generic trees only write responses for links with contacts and need separate scratch.
+            if self._generic_max_joints:
+                self._propagation_tree_Ia = wp.zeros_like(self._propagation_body_response)
+                self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+            else:
+                self._propagation_tree_Ia = self._propagation_body_response
             self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
             self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
-            self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
             self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
             self._tree_basis = None
             if self._generic_max_joints and not self._compact_free and self._local_joints is None:
@@ -14335,8 +14340,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_joint_split,
                     ],
                     outputs=[
-                        self._propagation_tree_Ia,
-                        self._propagation_tree_body_delta,
                         self._propagation_body_response,
                         self._propagation_body_response_split,
                     ],
@@ -22683,16 +22686,10 @@ def _get_factor_propagation_tree_revolute_kernel(
 ) -> "wp.Kernel":
     """Build a one-warp propagation tree factor kernel for 0/1-DOF joint trees.
 
-    ``has_free_root`` compiles a special case for articulations whose FIRST
-    joint is a multi-DOF world-rooted joint (dof_count <= 6, e.g. a floating
-    base) while every remaining joint stays 0/1-DOF. The root joint's U rows,
-    joint-space block D (factored by row and inverted by column in the
-    warp), and the U D^-1 U^T reduction of
-    the child's articulated inertia replicate the generic per-DOF math of the
-    serial ``factor_propagation_tree_for_size`` kernel. The root has no
-    parent, so it never reduces into a parent inertia. Eligibility (root
-    joint first, topological joint order) is verified host-side at solver
-    build time.
+    With ``has_free_root``, the first joint is world-rooted with up to six
+    DOFs. The warp factors its joint-space block by row and inverts it by
+    column. Only U and the inverse are needed at the root, since it has no
+    parent to receive a reduced inertia.
     """
     snippet = """
 #if defined(__CUDA_ARCH__)
@@ -22784,7 +22781,6 @@ def _get_factor_propagation_tree_revolute_kernel(
                 reduced -= axis_u[row] * inv_d * axis_u[col];
             }
             inertia[elem] = reduced;
-            propagation_tree_Ia.data[child * 36 + elem] = reduced;
         }
         __syncwarp(mask);
 
@@ -22909,21 +22905,6 @@ def _get_factor_propagation_tree_revolute_kernel(
                 propagation_tree_D_inv.data[joint * 36 + a * 6 + b] = s_Dinv_root[a * 6 + b];
             }
             __syncwarp(mask);
-            // Ia(child) -= U D^-1 U^T; the root has no parent to reduce into.
-            for (int elem = lane; elem < 36; elem += 32) {
-                const int row = elem / 6;
-                const int col = elem - row * 6;
-                float reduced = propagation_tree_Ia.data[child * 36 + elem];
-                for (int a = 0; a < dc; ++a) {
-                    const float U_ar = root_u[a * 6 + row];
-                    for (int b = 0; b < dc; ++b) {
-                        reduced -= U_ar * s_Dinv_root[a * 6 + b]
-                            * root_u[b * 6 + col];
-                    }
-                }
-                propagation_tree_Ia.data[child * 36 + elem] = reduced;
-            }
-            __syncwarp(mask);
             continue;
         }
 """
@@ -23004,11 +22985,8 @@ def _get_propagation_tree_body_response_revolute_kernel(
 ) -> "wp.Kernel":
     """Build a one-warp body response kernel for 0/1-DOF joint trees.
 
-    Writes the per-link 6x6 COM response for EVERY link of the articulation
-    (overwriting ``propagation_tree_Ia`` in joint order so each link can reuse
-    its parent's already-computed response), and the split response that weights
-    each joint's term by ``propagation_joint_split`` (each link reuses its parent's
-    split response the same way).
+    Each link reads its parent's full and split COM responses before writing
+    its own. The split response weights each joint by ``propagation_joint_split``.
 
     ``has_free_root`` compiles a special case for articulations whose FIRST
     joint is a multi-DOF world-rooted joint (dof_count <= 6): the root link's
@@ -23072,7 +23050,7 @@ def _get_propagation_tree_body_response_revolute_kernel(
                     float exact = 0.0f;
                     float split = 0.0f;
                     for (int c = 0; c < 6; ++c) {
-                        exact += propagation_tree_Ia.data[parent * 36 + r * 6 + c] * pp[c];
+                        exact += propagation_body_response.data[parent * 36 + r * 6 + c] * pp[c];
                         split += propagation_body_response_split.data[parent * 36 + r * 6 + c] * pp[c];
                     }
                     parent_delta[r] = exact;
@@ -23107,7 +23085,6 @@ def _get_propagation_tree_body_response_revolute_kernel(
                     value += axis * correction;
                     split_value += axis * split_correction;
                 }
-                propagation_tree_Ia.data[idx] = value;
                 propagation_body_response.data[idx] = value;
                 propagation_body_response_split.data[idx] = split_value;
             }
@@ -23139,7 +23116,6 @@ def _get_propagation_tree_body_response_revolute_kernel(
                 }
                 for (int row = 0; row < 6; ++row) {
                     const int idx = root_child * 36 + row * 6 + col;
-                    propagation_tree_Ia.data[idx] = value[row];
                     propagation_body_response.data[idx] = value[row];
                     propagation_body_response_split.data[idx] = root_weight * value[row];
                 }
@@ -23166,8 +23142,6 @@ def _get_propagation_tree_body_response_revolute_kernel(
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         propagation_joint_split: wp.array[int],
-        propagation_tree_Ia: wp.array3d[float],
-        propagation_tree_body_delta: wp.array2d[float],
         propagation_body_response: wp.array3d[float],
         propagation_body_response_split: wp.array3d[float],
     ): ...
@@ -23184,8 +23158,6 @@ def _get_propagation_tree_body_response_revolute_kernel(
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         propagation_joint_split: wp.array[int],
-        propagation_tree_Ia: wp.array3d[float],
-        propagation_tree_body_delta: wp.array2d[float],
         propagation_body_response: wp.array3d[float],
         propagation_body_response_split: wp.array3d[float],
     ):
@@ -23203,8 +23175,6 @@ def _get_propagation_tree_body_response_revolute_kernel(
             propagation_tree_U,
             propagation_tree_D_inv,
             propagation_joint_split,
-            propagation_tree_Ia,
-            propagation_tree_body_delta,
             propagation_body_response,
             propagation_body_response_split,
         )

@@ -325,6 +325,8 @@ class TestSteelSubsteps(unittest.TestCase):
         )
         self.assertEqual(solver._max_world_dofs, 1)
         self.assertEqual(solver._propagation_body_response.ptr, solver._mf_body_Hinv.ptr)
+        self.assertEqual(solver._propagation_tree_Ia.ptr, solver._propagation_body_response.ptr)
+        self.assertIsNone(getattr(solver, "_propagation_tree_pA", None))
         self.assertNotEqual(solver._propagation_body_response_split.ptr, solver._propagation_body_response.ptr)
         a, z = m.state(), m.state()
         solver.step(a, z, None, None, 0.01)
