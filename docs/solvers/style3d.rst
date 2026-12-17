@@ -143,9 +143,13 @@ all :class:`~newton.JointTargetMode` values, independently for each DOF:
    * - ``EFFORT``
      - Zero feedback; supply generalized effort through ``control.joint_f``.
 
-Gains come from ``model.joint_target_ke`` and ``model.joint_target_kd``.
-They retain their physical force/torque units and are independent of
-``Config.joint_stiffness_ratio``, which scales structural and limit penalties.
+``model.joint_target_ke`` sets the proportional gain :math:`k_p`, measured
+in N/m for linear axes and N·m/rad for angular axes.
+``model.joint_target_kd`` sets the derivative gain :math:`k_d`, measured
+in N·s/m for linear axes and N·m·s/rad for angular axes.
+Both gains are independent of ``Config.joint_stiffness_ratio``, which scales
+structural and limit penalties.
+
 Position targets are clamped to the DOF's limits. ``model.joint_effort_limit``
 clips the total target feedback effort symmetrically. ``control.joint_f`` is
 added independently in every mode, including ``NONE`` and ``EFFORT``; this

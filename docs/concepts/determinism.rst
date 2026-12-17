@@ -214,9 +214,9 @@ Some combinations currently hit record-buffer limits:
 ``3 * (candidate_buffer_rows - 1) + 2`` records per thread per output array
 (currently 95). In :attr:`~solvers.SolverStyle3D.Dynamics.DEFORMABLE` mode,
 the particle-shape contact kernel needs one record per thread per output array
-and launches ``shape_count * particle_count``
-threads. Each record holds an 8-byte key and a value: 12 bytes for a force or
-36 bytes for a Hessian. Both output buffers together therefore require about
+and launches ``min(shape_count * particle_count, soft_contact_max)`` threads.
+Each record holds an 8-byte key and either a 12-byte force or a 36-byte
+Hessian. Both output buffers together therefore require about
 ``64 * threads * records_per_thread`` bytes per launch, plus sorting workspace
 and minimum allocation sizes.
 
@@ -240,7 +240,7 @@ In practice:
   determinism on; depending on the scene, eager stepping can be faster.
 - Size the :class:`CollisionPipeline` contact buffers (``rigid_contact_max``,
   ``soft_contact_max``) just above the peak contact count of the densest
-  expected frame, not far beyond it. Contact kernels launch over the whole
+  expected frame, not far beyond it. Contact kernels can launch over the whole
   buffer, so under graph replay their record buffers grow with it, but a frame
   that exceeds the capacity drops contacts; watch for the
   ``Contact buffer overflowed`` and ``Mesh soft-contact capacity exceeded``
