@@ -610,7 +610,7 @@ class _SleepState:
                 state_out.body_qd,
                 self.linear_threshold,
                 self.angular_threshold,
-                self.solver.sleep_motion_threshold**2,
+                self.solver._sleep_motion_threshold_sq,
                 self.quiet_age,
                 self.quiet_pose,
                 state_in.body_q,

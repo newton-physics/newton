@@ -525,6 +525,40 @@ class TestSteelLargeWorld(unittest.TestCase):
                 self.assertAlmostEqual(z.body_qd.numpy()[0, 2], 0.5, delta=2e-6)
                 self.assertAlmostEqual(z.body_q.numpy()[0, 2], 0.105 - dt / 4, delta=1e-6)
 
+                # Both loads reach the plane on sweep two. The full predictor would bounce
+                # early at 240 m/s², and the preceding speed would bounce late at 80 m/s².
+                for acceleration in (240.0, 80.0):
+                    with self.subTest(acceleration=acceleration):
+                        load = a.body_f.numpy().copy()
+                        load[body, 2] = -acceleration * m.body_mass.numpy()[body]
+                        a.body_f.assign(load)
+                        solver.reset(a)
+                        solver.step(a, z, None, contacts, dt)
+                        dv = acceleration * dt / 4
+                        self.assertAlmostEqual(z.body_qd.numpy()[body, 2], 0.5 - 2 * dv, delta=2e-6)
+                        self.assertAlmostEqual(z.body_q.numpy()[body, 2], 0.105 + (0.5 - 4 * dv) * dt / 4, delta=1e-6)
+
+    def test_substep_contact_gates(self):
+        """Admit a reported sphere as it approaches the plane between collision samples."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        b.add_ground_plane()
+        body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.125), wp.quat_identity()))
+        b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(gap=0.04))
+        m = b.finalize(device="cpu")
+        a, z = m.state(), m.state()
+        a.joint_qd.assign([0.0, 0.0, -1.0, 0.0, 0.0, 0.0])
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        pipe = newton.CollisionPipeline(m)
+        contacts = pipe.contacts()
+        pipe.collide(a, contacts)
+        self.assertEqual(contacts.rigid_contact_count.numpy()[0], 1)
+        for gate in ("contact_gap_gate", "contact_friction_gap_max"):
+            with self.subTest(gate=gate):
+                solver = SolverSteel(m, articulated_contact_response="propagation", substeps=4, **{gate: 0.012})
+                solver.step(a, z, None, contacts, 0.04)
+                self.assertGreaterEqual(z.body_q.numpy()[0, 2], 0.09999)
+                self.assertEqual(solver._propagation_constraint_count.numpy()[0], 3)
+
     def test_frequency_response(self):
         """Match the unsplit frequency law across different masses and timesteps."""
         b = newton.ModelBuilder()
@@ -537,7 +571,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipe = newton.CollisionPipeline(m)
         contacts = pipe.contacts()
         pipe.collide(a, contacts)
-        for ratio in (-0.1, np.inf, np.nan):
+        for ratio in (-0.1, np.inf, np.nan, 1e308):
             with self.assertRaisesRegex(ValueError, "contact_damping_ratio"):
                 SolverSteel(m, contact_hertz=20.0, contact_damping_ratio=ratio)
         with self.assertRaisesRegex(ValueError, "contact_hertz"):
@@ -1704,6 +1738,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             solver.reset(a)
             solver.step(a, ref, None, contacts, 1.0 / 120)
             solver.reset(a)
+            solver._split_rebuild.fill_(int(spin == 0.0))
             wp.capture_launch(capture.graph)
             solver.check_constraint_capacity()
             self.assertEqual(solver._split_rebuild.numpy()[0], int(spin != 0.0))

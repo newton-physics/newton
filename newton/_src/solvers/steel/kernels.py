@@ -8258,39 +8258,21 @@ def _solve_factor_row(
     n_dofs: int,
 ):
     """Solve one row using the articulation's Cholesky factor and the given row storage."""
-    # ----------------------------------------------------------------
-    # Forward substitution: L * z = j
-    # L is lower triangular, so solve from top to bottom
-    # ----------------------------------------------------------------
+    # Y_group holds the forward solution until the backward pass overwrites it.
     for i in range(n_dofs):
-        # z[i] = (j[i] - sum_{k<i} L[i,k] * z[k]) / L[i,i]
         val = J_group[owner, c, i]
-
         for k in range(i):
-            # z[k] is stored in Y_group temporarily
             val -= L_group[idx, i, k] * Y_group[owner, c, k]
-
         L_ii = L_group[idx, i, i]
         if L_ii != 0.0:
             Y_group[owner, c, i] = val / L_ii
         else:
             Y_group[owner, c, i] = 0.0
-
-    # ----------------------------------------------------------------
-    # Backward substitution: L^T * y = z
-    # L^T is upper triangular, so solve from bottom to top
-    # z is currently stored in Y_group, we overwrite with y
-    # ----------------------------------------------------------------
     for i_rev in range(n_dofs):
         i = n_dofs - 1 - i_rev
-
-        # y[i] = (z[i] - sum_{k>i} L[k,i] * y[k]) / L[i,i]
-        # Note: L^T[i,k] = L[k,i], so we read L[k,i] for k > i
-        val = Y_group[owner, c, i]  # This is z[i] from forward pass
-
+        val = Y_group[owner, c, i]
         for k in range(i + 1, n_dofs):
             val -= L_group[idx, k, i] * Y_group[owner, c, k]
-
         L_ii = L_group[idx, i, i]
         if L_ii != 0.0:
             Y_group[owner, c, i] = val / L_ii
@@ -9638,7 +9620,6 @@ def advance_temporal_contacts(
     beta: float,
     speculative: float,
     gaps: wp.array2d[float],
-    rebound_speed: wp.array2d[float],
     rebound: wp.array2d[float],
     rhs: wp.array2d[float],
     weights: wp.array2d[float],
@@ -9657,27 +9638,51 @@ def advance_temporal_contacts(
         return
     target = targets[w, i]
     gap = gaps[w, i]
-    bounce = rebound_speed[w, i]
-    speed = float(0.0)
-    if step > 0 or bounce > 0.0:
-        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
     if step == 0:
         spring[w, i] = weights[w, i]
     else:
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
         gap += dt * speed
         gaps[w, i] = gap
     rebound[w, i] = 0.0
-    if bounce > 0.0 and contact_restitution_fires(gap, speed, dt):
-        rebound_speed[w, i] = 0.0
-        rebound[w, i] = -bounce
-        weights[w, i] = 1.0
-        rhs[w, i] = -bounce - target
-    elif gap > 0.0:
+    if gap > 0.0:
         rhs[w, i] = speculative * gap / dt - target
         weights[w, i] = 1.0
     else:
         rhs[w, i] = wp.max(beta * gap / dt, -bounds[w, i]) - target
         weights[w, i] = spring[w, i]
+
+
+@wp.kernel(enable_backward=False)
+def apply_temporal_restitution(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    dt: float,
+    gaps: wp.array2d[float],
+    rebound_speed: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Test impact after distributing the current load, retaining the step-start rebound speed."""
+    w, i = wp.tid()
+    if i >= counts[w] or types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    bounce = rebound_speed[w, i]
+    if bounce > 0.0:
+        target = targets[w, i]
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+        if contact_restitution_fires(gaps[w, i], speed, dt):
+            rebound_speed[w, i] = 0.0
+            rebound[w, i] = -bounce
+            weights[w, i] = 1.0
+            rhs[w, i] = -bounce - target
 
 
 @wp.kernel(enable_backward=False)

@@ -179,7 +179,7 @@ def test_invalid_options(test, device):
             SolverSteel(model, enable_sleeping=True, friction_anchor_beta=0.0, **kwargs)
     with test.assertRaisesRegex(ValueError, "requires enable_sleeping"):
         SolverSteel(model, sleep_motion_threshold=0.001)
-    for threshold in (-1.0, np.nan, np.inf):
+    for threshold in (-1.0, np.nan, np.inf, 1e200, 1e-30):
         with test.assertRaisesRegex(ValueError, "sleep_motion_threshold"):
             SolverSteel(model, enable_sleeping=True, sleep_motion_threshold=threshold)
     SolverSteel(model, velocity_iterations=1, friction_anchor_beta=0.0)
@@ -219,13 +219,20 @@ def test_owned_pipeline(test, device):
     with test.assertRaisesRegex(ValueError, "must be None"):
         owned.step(*other, control, contacts, DT)
     with patch.object(pipeline, "collide", wraps=pipeline.collide) as collide:
+        with test.assertRaisesRegex(ValueError, "distinct"):
+            owned.step(other[0], other[0], control, None, DT)
+        frequency = SolverSteel(model, collision_pipeline=pipeline, contact_hertz=20.0, substeps=2)
+        with test.assertRaisesRegex(ValueError, "timestep"):
+            frequency.step(*other, control, None, 0.0)
+        collide.assert_not_called()
         for _ in range(3):
             pipeline.collide(states[0], contacts, dt=DT)
             external.step(*states, control, contacts, DT)
+            before = collide.call_count
             owned.step(*other, control, None, DT)
+            test.assertEqual(collide.call_count - before, 1)
             states.reverse()
             other.reverse()
-        test.assertEqual(collide.call_count, 6)
         test.assertGreater(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
         np.testing.assert_array_equal(other[0].body_q.numpy(), states[0].body_q.numpy())
         np.testing.assert_array_equal(other[0].body_qd.numpy(), states[0].body_qd.numpy())

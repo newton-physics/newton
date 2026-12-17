@@ -172,6 +172,8 @@ substep's solved impulses when warm starting is enabled.
 For articulated self-contact use ``propagation_same_articulation_rows=True``.
 Mixed dense contacts, compliance, torsion, cached tree responses, double
 buffering and mesh recovery use the regular preparation on every substep.
+An active ``contact_gap_gate`` or finite ``contact_friction_gap_max`` also
+requires rebuilding the rows because a contact can cross the gate between substeps.
 
 The mass update interval counts integration substeps. For example,
 ``substeps=4, update_mass_matrix_interval=4`` factors the mass matrix

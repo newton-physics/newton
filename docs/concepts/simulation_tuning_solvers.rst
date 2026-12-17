@@ -439,15 +439,15 @@ repository examples spend tuning effort, not a shared solver API.
        turning on a slippery floor, so raise it only where such motion does not
        matter.
 
-       For vibrating stacks, try ``sleep_motion_threshold=0.0002`` with
+       For vibrating stacks, try ``enable_sleeping=True``, ``sleep_motion_threshold=0.0002`` and
        ``sleep_quiet_time=0.2``. For bodies with positive inverse mass this
        replaces the speed test with a displacement test. At each step the
        solver measures how far the material of each body has moved from its
        pose at the start of the quiet interval. Translation and rotation
        contribute to a single mass-weighted root-mean-square distance.
-       Reaching 0.2 mm anywhere in the interval restarts the island's timer.
+       A displacement of at least 0.2 mm at a step end restarts the island's timer.
        Smaller oscillations can settle while a slow, steady drift that covers
-       0.2 mm within the interval keeps the island awake.
+       0.2 mm at a sampled step end keeps the island awake.
 
        ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
@@ -479,9 +479,10 @@ repository examples spend tuning effort, not a shared solver API.
        processes nine compact colors in sequence, then solves all remaining pairs
        concurrently. Each body divides its mass among those pairs. Check drift and
        settling at the target iteration count, especially on high stacks. The
-       parallel tail uses atomic velocity updates. Deterministic solves, articulated
-       response, standalone joints, island scheduling, compliance and temporal
-       iterations fall back to compact ordering.
+       parallel tail uses atomic velocity updates. With grouped CUDA scheduling,
+       deterministic solves, articulated response, standalone joints, island
+       scheduling, compliance and temporal iterations fall back to compact ordering.
+       Without grouped CUDA scheduling, both orders use contact order.
        Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with

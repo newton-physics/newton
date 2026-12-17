@@ -128,6 +128,7 @@ from .kernels import (
     apply_free_root_velocity_corrections,
     apply_mf_warmstart_impulses,
     apply_sparse_diagonal_contact_restitution,
+    apply_temporal_restitution,
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
     assign_world_contact_slots,
@@ -3481,6 +3482,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_w = float(np.float32(1.0 / (1.0 + self._contact_regularization)))
         self._contact_hertz = _optional_finite_non_negative("contact_hertz", contact_hertz)
         self._contact_damping_ratio = _finite_non_negative("contact_damping_ratio", contact_damping_ratio)
+        if self._contact_damping_ratio > np.finfo(np.float32).max.item():
+            raise ValueError("contact_damping_ratio must fit in float32")
         if self._contact_hertz is None and self._contact_damping_ratio != 1.0:
             raise ValueError("contact_damping_ratio requires contact_hertz")
         if self._contact_hertz is not None:
@@ -4072,6 +4075,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._sleep_linear_threshold = float(sleep_linear_threshold)
         self._sleep_angular_threshold = float(sleep_angular_threshold)
         self._sleep_motion_threshold = _finite_non_negative("sleep_motion_threshold", sleep_motion_threshold)
+        with np.errstate(over="ignore", under="ignore"):
+            squared = np.float32(self._sleep_motion_threshold * self._sleep_motion_threshold)
+        if self._sleep_motion_threshold and not 0.0 < squared < np.inf:
+            raise ValueError("sleep_motion_threshold squared must be finite and positive in float32")
+        self._sleep_motion_threshold_sq = float(squared)
         if self._sleep_motion_threshold and not self._enable_sleeping:
             raise ValueError("sleep_motion_threshold requires enable_sleeping")
         self._sleep_quiet_time = float(sleep_quiet_time)
@@ -8730,6 +8738,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
+        if self._substeps > 1 and (
+            state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr)
+        ):
+            raise ValueError("substeps > 1 requires distinct input and output states")
         if self._local_joints is not None:
             self._local_joints.validate_control(control)
         if self._collision_pipeline is not None:
@@ -8746,20 +8758,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
                 'with contact matching; create the CollisionPipeline with contact_matching="latest".'
             )
-        if self._collision_pipeline is not None:
-            frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
-            if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
-                self._run_rigid_collision(state_in, dt)
-            elif frequency != SolverBase.CollisionFrequencyType.NONE:
-                raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
         body_parent_f = (
             observables.body_parent_f
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
         try:
-            if self._substeps > 1:
-                dt = dt / self._substeps
+            outer_dt = dt
+            dt = dt / self._substeps
             if self._contact_hertz is not None:
                 self._contact_beta, self._contact_w = _frequency_weights(
                     self._contact_hertz,
@@ -8770,6 +8776,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_damping_ratio,
                     self._substeps * self._temporal_steps,
                 )
+            if self._collision_pipeline is not None:
+                frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
+                if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
+                    self._run_rigid_collision(state_in, outer_dt)
+                elif frequency != SolverBase.CollisionFrequencyType.NONE:
+                    raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
             else:
@@ -8802,13 +8814,13 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _advance_substeps(self, state_in, state_out, control, contacts, dt, body_parent_f):
         """Ping-pong through one private state. Keep external loads constant over the step."""
-        if state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr):
-            raise ValueError("substeps > 1 requires distinct input and output states")
         # Reuse only when every contact uses the propagation path. Dense joint rows,
         # including limits that become active mid-step, are always rebuilt.
         reuse = (
             self._propagation_active
             and not self._has_dense_contact_candidates
+            and self._contact_gap_gate is None
+            and self._friction_every_contact
             and not self._contact_compliance
             and not self._contact_torsion_enabled
             and not self._propagation_cached_kernels
@@ -9190,7 +9202,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             parents,
                             mu,
                             impulses,
-                            dt,
+                            dt * patch_steps,
                         ],
                         device=model.device,
                     )
@@ -14766,18 +14778,21 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _begin_temporal_sweep(self, initial: wp.array, dt: float, iteration: int) -> None:
         """Reuse the prepared Jacobians and the preceding sweep's contact impulses."""
         model = self.model
+        rows = [
+            self._propagation_constraint_count,
+            self._propagation_body_a,
+            self._propagation_body_b,
+            self._propagation_J_a,
+            self._propagation_J_b,
+            self._propagation_body_qd,
+            self._propagation_row_type,
+            self._propagation_target_velocity,
+        ]
         wp.launch(
             advance_temporal_contacts,
             dim=self._propagation_impulses.shape,
             inputs=[
-                self._propagation_constraint_count,
-                self._propagation_body_a,
-                self._propagation_body_b,
-                self._propagation_J_a,
-                self._propagation_J_b,
-                self._propagation_body_qd,
-                self._propagation_row_type,
-                self._propagation_target_velocity,
+                *rows,
                 self._propagation_row_max_depenetration_velocity,
                 self._propagation_impulses,
                 iteration,
@@ -14785,7 +14800,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_beta,
                 self._contact_speculative_scale,
                 self._propagation_phi,
-                self._propagation_row_rebound_velocity,
                 self._propagation_restitution_bias,
                 self._propagation_rhs,
                 self._propagation_row_w,
@@ -14814,6 +14828,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                     1.0 / self._temporal_steps - float(iteration == 0),
                     self._propagation_body_qd,
                     self._v_out,
+                ],
+                device=model.device,
+            )
+        if self._enable_restitution:
+            wp.launch(
+                apply_temporal_restitution,
+                dim=self._propagation_impulses.shape,
+                inputs=[
+                    *rows,
+                    dt,
+                    self._propagation_phi,
+                    self._propagation_row_rebound_velocity,
+                    self._propagation_restitution_bias,
+                    self._propagation_rhs,
+                    self._propagation_row_w,
                 ],
                 device=model.device,
             )
