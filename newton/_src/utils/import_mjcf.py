@@ -3477,8 +3477,9 @@ def parse_mjcf(
                 _parse_cameras_impl(defaults, body_name, link, cameras, label_prefix=body_label_path)
 
         if not infer_body_inertia_from_geoms and not ignore_inertial_definitions and has_inertial_definition:
+            # MuJoCo keeps the last <inertial> when the body and its frames hold several.
             inertial, inertial_frame_xform, inertial_defaults = next(
-                entry for entry in body_frame_children if entry[0].tag == "inertial"
+                entry for entry in reversed(body_frame_children) if entry[0].tag == "inertial"
             )
             if "inertial" in inertial_defaults:
                 inertial_attrib = merge_attrib(inertial_defaults["inertial"], inertial.attrib)
