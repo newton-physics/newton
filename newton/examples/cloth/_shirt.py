@@ -106,7 +106,7 @@ def create_cloth_solver(model):
     solver = newton.solvers.SolverVBD(
         model,
         iterations=8,
-        particle_adaptive_initialization=True,
+        particle_contact_initialization=True,
         particle_self_contact_relative_truncation=True,
         rigid_body_contact_buffer_size=4096,
         # The folded garment can put more than 5,000 face and edge

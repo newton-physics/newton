@@ -412,7 +412,7 @@ For a particle resting on an incline this guess penetrates the surface.
 At low iteration counts, correcting the penetration against friction can
 distort the steady sliding speed.
 
-With ``particle_adaptive_initialization=True``, the solver predicts an
+With ``particle_contact_initialization=True``, the solver predicts an
 initial displacement from current self-contact pairs and contacts with
 static and kinematic shapes. With ``integrate_with_external_rigid_solver=True``,
 the predictor also uses the motion of dynamic bodies prescribed by the
@@ -420,24 +420,46 @@ input and output poses. Each row uses its signed gap, contact normal,
 inverse masses, local stiffness and the regularized Coulomb friction law.
 For example, a single particle of mass :math:`m` with predicted normal
 displacement :math:`u` toward a stationary plane (negative for approach)
-and gap :math:`g` receives a correction
-:math:`\max(0, -(g+u)/(1 + m/(k h^2)))` for quadratic stiffness :math:`k`.
+and signed gap :math:`g` has an implicit normal correction of
+:math:`\max(0, -(g+u)/(1 + m/(k h^2)))` for quadratic stiffness :math:`k`,
+capped at :math:`\max(0, -u)` as described below.
 For a barrier, the predictor uses the local gradient and curvature.
 Self-contact rows distribute opposite impulses to the two features.
 
+At a rigid support, tension in a draped sheet can balance an existing
+compression. The predictor cannot see that tension. To avoid unloading
+the contact prematurely, it limits the normal correction to
+:math:`\max(0, -u)` in the surface frame. This can stop approach while
+preserving separating motion. The friction limit uses the normal load
+at the resulting gap. The full VBD solve determines how much compression
+is released. With few iterations, load transmitted through the cloth can
+still cause excess slip, especially at an edge. Cloth can also stay on
+an opening gripper for longer than in a converged solve. In the Franka
+cloth example with five iterations, one release took about 3 s instead of
+about 0.6 s. Compare the slip and the release with a higher iteration count
+when tuning a drape or grasp.
+
 The predictor performs four relaxed Jacobi sweeps, or 32 with self-contact
-to propagate support between layers. Its scratch space scales with the
-contact buffer capacities. The full VBD iterations handle elasticity,
+to propagate support between layers. It stores 80 bytes for each
+self-contact candidate slot and each soft-contact slot. With self-contact
+this is about ten times the detector's candidate storage, for example
+about 75 MB for a 65×65 grid with the default buffer sizes. The full VBD iterations handle elasticity,
 springs, attachments, damping and two-way rigid dynamics. The inertial
 target and objective are unchanged. No support estimate carries over
 between steps. Without a contact or with zero iterations, particles start
 at the inertial target. The usual DAT limits still apply.
 
-The extra sweeps can be costly for small scenes without graph capture.
-In a five-iteration cloth benchmark on a shared NVIDIA L40, enabling the
-predictor added about 7–14% to step time with CUDA graphs. On a 32×32
-grid with self-contact and eager execution it added about 29%. Measure
-with your own contact workload before enabling the option.
+For CUDA graphs, enable the option in the constructor or run an uncaptured
+step after enabling it. If the contact buffers grow, run an uncaptured step
+with the new capacity before capture. The solver raises ``RuntimeError`` if
+it would need to allocate predictor storage during capture.
+
+The extra sweeps can be costly for small scenes. In five-iteration cloth
+benchmarks on an NVIDIA L40 with CUDA graphs, enabling the predictor
+added about 12–15% to the step time of a sheet on the ground and about
+22–29% with self-contact. Without graph capture, a 32×32 grid with
+self-contact took about 29% longer. Measure with your own contact
+workload before enabling the option.
 
 The real call tree, with the control flow written out:
 

@@ -180,7 +180,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
-       ``particle_adaptive_initialization``,
+       ``particle_contact_initialization``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
        ``particle_self_contact_gap``,
        ``particle_vertex_contact_buffer_size``,
@@ -271,7 +271,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
        ``solve_mode="colored"`` require CUDA.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
-       default). Joint friction (:attr:`~newton.Model.joint_friction`, for
+       default; the default warns at construction when a simulated DOF has a
+       finite limit, and ``enable_joint_limits=False`` silences it). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
        ``enable_joint_friction=True`` (off by default). A positive per-DOF
        ``steel:joint_friction_load_coefficient`` adds the joint friction law of

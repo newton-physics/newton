@@ -7,7 +7,7 @@ This experimental manipulation sequence uses two AgileX PiPER arms with stock
 parallel grippers and the Franka example's unisex_shirt.usd laid front-down on a flat table.
 The current cell uses the original garment at half its authored width and length.
 Newton IK generates joint targets. VBD evolves the arms and garment together
-with adaptive particle initialization, self-contact and full-surface contact
+with contact-based particle initialization, self-contact and full-surface contact
 between cloth and rigid bodies. The grippers hold the cloth by friction alone.
 The controller checks for opposing loads before lifting an edge and monitors
 both plies during transport. After a missed grasp, the arms can retry from

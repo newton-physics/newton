@@ -15,8 +15,14 @@ import warp as wp
 
 import newton
 import newton.tests.unittest_utils
+from newton._src.solvers.kamino._src.dynamics import delassus, dual, wrenches
+from newton._src.solvers.kamino._src.kinematics import jacobians, limits
+from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
+from newton._src.solvers.style3d import contact as style3d_contact_kernels
+from newton._src.solvers.style3d import kernels as style3d_kernels
+from newton._src.solvers.style3d.collision import kernels as style3d_collision_kernels
 from newton._src.solvers.vbd import contact_predictor, particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
@@ -152,6 +158,164 @@ def _check_particle_determinism(device, solver_name):
 
 def test_particle_determinism(test, device, solver_name):
     _run_isolated(test, "_check_particle_determinism", str(device), solver_name)
+
+
+def _build_style3d_contact_scene(device, dynamics):
+    """Exercise self-contact and particle-shape contact on separate cloth patches."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    for height in (0.0, 0.004):
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=(0.0, 0.0, height),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+    # Keep the collider patch away from the layered sheets so their responses
+    # independently prove that both contact paths ran.
+    body_contact_start = builder.particle_count
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=(1.0, 0.0, 0.002),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        particle_radius=0.005,
+    )
+    # Two overlapping colliders generate competing updates to each particle.
+    # In ALL mode they also exchange forces with the cloth and a static support.
+    body = -1
+    if dynamics == newton.solvers.SolverStyle3D.Dynamics.ALL:
+        body = builder.add_body()
+        builder.add_shape_box(
+            body=-1, xform=wp.transform((1.05, 0.05, -0.151), wp.quat_identity()), hx=0.15, hy=0.15, hz=0.05
+        )
+    for height in (-0.05, -0.052):
+        builder.add_shape_box(
+            body=body, xform=wp.transform((1.05, 0.05, height), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05
+        )
+    return builder.finalize(device=device), body_contact_start
+
+
+def _assert_style3d_deterministic_options(solver):
+    expected_records = 3 * (solver.collision.broad_phase_ef.shape[0] - 1) + 2
+    for module, record_bound in (
+        (style3d_kernels, 0),
+        (style3d_contact_kernels, 0),
+        (style3d_collision_kernels.eval_body_contact_kernel.module, 0),
+        (style3d_collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.solve_untangling_kernel.module, expected_records),
+    ):
+        options = wp.get_module_options(module=module)
+        if options["deterministic"] != DETERMINISTIC_MODE:
+            raise AssertionError(f"Style3D module {module} runs with {options['deterministic']!r}")
+        if options["deterministic_max_records"] != record_bound:
+            raise AssertionError(f"Style3D module {module} has record bound {options['deterministic_max_records']}")
+
+
+def _run_style3d_contact_rollout(device, use_graph, dynamics):
+    model, body_contact_start = _build_style3d_contact_scene(device, dynamics)
+    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+    solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics, deterministic=DETERMINISTIC_MODE)
+    default_solver = newton.solvers.SolverStyle3D(
+        model, config=config, dynamics=dynamics, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+    )
+    pipeline = newton.CollisionPipeline(model, deterministic=DETERMINISTIC_MODE)
+    contacts = pipeline.contacts()
+    control = model.control()
+    state_in, state_out = model.state(), model.state()
+    default_state_in, default_state_out = model.state(), model.state()
+    fields = ("particle_q", "particle_qd")
+    if model.body_count:
+        fields += ("body_q", "body_qd")
+
+    def default_step():
+        nonlocal default_state_in, default_state_out
+        pipeline.collide(default_state_in, contacts)
+        default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
+        default_state_in, default_state_out = default_state_out, default_state_in
+
+    def deterministic_step():
+        nonlocal state_in, state_out
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+        state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options(solver)
+
+    def assert_contact_response():
+        hessians = solver.collision.contact_hessian_diags.numpy()
+        if not np.any(hessians[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact Hessian")
+        if solver._contact is not None:
+            soft_tangents = solver._contact._soft_tangents.numpy()
+            contact_hessians = soft_tangents["hessian"][soft_tangents["active"] != 0]
+            if not np.any((soft_tangents["active"] != 0) & (soft_tangents["body"] >= 0)):
+                raise AssertionError("the collider patch produced no coupled particle-body contact")
+            if not np.any(solver._contact._tangents.numpy()["active"]):
+                raise AssertionError("the collider body produced no rigid contact")
+            if np.array_equal(state_in.body_q.numpy(), model.body_q.numpy()):
+                raise AssertionError("the collider body produced no contact response")
+        else:
+            contact_hessians = hessians[body_contact_start:]
+        if int(contacts.soft_contact_count.numpy()[0]) == 0 or not np.any(contact_hessians):
+            raise AssertionError("the collider patch produced no particle-shape contact Hessian")
+        positions = state_in.particle_q.numpy()
+        initial_positions = model.particle_q.numpy()
+        if np.array_equal(positions[:body_contact_start], initial_positions[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact response")
+        if not np.any(positions[body_contact_start:, 2] > initial_positions[body_contact_start:, 2]):
+            raise AssertionError("the collider patch produced no upward contact response")
+
+    if use_graph:
+        # Exercise eager overflow checks before capture, with a default-mode step
+        # between the two deterministic steps to verify option restoration.
+        default_step()
+        deterministic_step()
+        assert_contact_response()
+
+        default_step()
+        with wp.ScopedCapture() as capture:
+            # Keep the same input buffer at the start of every graph replay.
+            for _ in range(2):
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+                state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options(solver)
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        return _snapshot(state_in, fields)
+
+    for step_index in range(3):
+        default_step()
+        deterministic_step()
+        if step_index == 0:
+            assert_contact_response()
+    return _snapshot(state_in, fields)
+
+
+def _check_style3d_contact_determinism(device, use_graph, dynamics_name):
+    dynamics = newton.solvers.SolverStyle3D.Dynamics[dynamics_name]
+    with wp.ScopedDevice(device):
+        first = _run_style3d_contact_rollout(device, use_graph, dynamics)
+        second = _run_style3d_contact_rollout(device, use_graph, dynamics)
+    _assert_snapshots_equal(first, second)
+
+
+def test_style3d_contact_determinism(test, device, use_graph, dynamics_name):
+    """Repeat cloth and rigid contact bitwise with eager steps and CUDA graph replay."""
+    if use_graph and not wp.get_device(device).is_cuda:
+        test.skipTest("CUDA graph capture requires a CUDA device")
+    _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph, dynamics_name)
 
 
 def _build_branching_articulation(device):
@@ -462,8 +626,117 @@ def test_rigid_pile_determinism(test, device, solver_name, use_graph):
     _run_isolated(test, "_check_rigid_pile_determinism", str(device), solver_name, use_graph)
 
 
+def _build_kamino_scene(device):
+    """Per world: two stacked boxes on the ground and a hinged chain that swings into its joint limits."""
+    world = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0)
+    for k in range(2):
+        body = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.25 + 0.5 * k), wp.quat_identity()))
+        world.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=cfg)
+        world.add_articulation([world.add_joint_free(parent=-1, child=body)])
+    joints, parent = [], -1
+    for k in range(3):
+        body = world.add_link(xform=wp.transform(wp.vec3(2.25 + 0.5 * k, 0.0, 0.6), wp.quat_identity()))
+        world.add_shape_box(body, hx=0.22, hy=0.05, hz=0.05, cfg=cfg)
+        anchor = wp.vec3(2.0, 0.0, 0.6) if k == 0 else wp.vec3(0.25, 0.0, 0.0)
+        joints.append(
+            world.add_joint_revolute(
+                parent=parent,
+                child=body,
+                axis=newton.Axis.Y,
+                parent_xform=wp.transform(anchor, wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.25, 0.0, 0.0), wp.quat_identity()),
+                limit_lower=-0.4,
+                limit_upper=0.4,
+            )
+        )
+        parent = body
+    world.add_articulation(joints)
+
+    scene = newton.ModelBuilder()
+    scene.add_ground_plane()
+    for w in range(16):
+        scene.add_world(world, xform=wp.transform(wp.vec3(6.0 * w, 0.0, 0.0), wp.quat_identity()))
+    return scene.finalize(device=device)
+
+
+def _run_kamino_rollout(device, sparse_jacobian, capture_first_step):
+    model = _build_kamino_scene(device)
+    config = newton.solvers.SolverKamino.Config.from_model(model)
+    config.sparse_jacobian = sparse_jacobian
+    config.deterministic = DETERMINISTIC_MODE
+    solver = newton.solvers.SolverKamino(model, config=config)
+    pipeline = newton.CollisionPipeline(
+        model, rigid_contact_max=64 * model.world_count, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    control.joint_f.assign(np.where(np.arange(model.joint_dof_count) % 15 >= 12, 0.5, 0.0).astype(np.float32))
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    def step_pair():
+        for state_in, state_out in ((state_0, state_1), (state_1, state_0)):
+            state_in.clear_forces()
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, 1.0 / 600.0)
+
+    if capture_first_step:
+        # The first step runs inside the capture, so solver setup must not read back from the device there.
+        with wp.ScopedCapture(device=device) as capture:
+            step_pair()
+        for _ in range(74):
+            wp.capture_launch(capture.graph)
+    else:
+        for _ in range(75):
+            step_pair()
+
+    snapshot = _snapshot(state_0, ("body_q", "body_qd"))
+    for field, values in snapshot.items():
+        if not np.isfinite(values).all():
+            raise AssertionError(f"Kamino rollout produced non-finite {field}")
+    for kind, counts in (
+        ("contacts", solver._contacts_kamino.world_active_contacts.numpy()),
+        ("limits", solver._solver_kamino._limits.world_active_limits.numpy()),
+    ):
+        if counts.min() < 2:
+            raise AssertionError(f"Kamino rollout must exercise several {kind} per world, got {counts.min()}")
+    return snapshot
+
+
+def _check_kamino_determinism(device, sparse_jacobian, capture_first_step):
+    with wp.ScopedDevice(device):
+        first = _run_kamino_rollout(device, sparse_jacobian, capture_first_step)
+        second = _run_kamino_rollout(device, sparse_jacobian, capture_first_step)
+    _assert_snapshots_equal(first, second)
+
+
+def test_kamino_determinism(test, device, sparse_jacobian, capture_first_step):
+    _run_isolated(test, "_check_kamino_determinism", str(device), sparse_jacobian, capture_first_step)
+
+
+def _linear_solver(linear_solver_type, **kwargs):
+    return ConstrainedDynamicsConfig(linear_solver_type=linear_solver_type, linear_solver_kwargs=kwargs)
+
+
 class TestSolverDeterminism(unittest.TestCase):
-    pass
+    def test_kamino_rejects_unsupported_deterministic_configs(self):
+        """Reject unsupported determinism configurations at construction and after mutation."""
+        for name, options in (
+            ("scc solver", {"dynamics_solver": "scc"}),
+            ("lox solver", {"dynamics_solver": "lox"}),
+            ("padmm with sparse dynamics", {"sparse_jacobian": True, "sparse_dynamics": True}),
+            ("CRF linear solver", {"dynamics": _linear_solver("CRF")}),
+            ("LLTBRCM with rcm_max_bfs_iters", {"dynamics": _linear_solver("LLTBRCM", rcm_max_bfs_iters=2)}),
+        ):
+            with self.subTest(name):
+                config_type = newton.solvers.SolverKamino.Config
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    config_type(deterministic=DETERMINISTIC_MODE, **options)
+                config = config_type(**options)
+                config.deterministic = DETERMINISTIC_MODE
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    config.validate()
 
 
 def _emit_warning_for_policy_test(category_name, message):
@@ -606,12 +879,19 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             xpbd_tendon_kernels,
             contact_predictor,
             particle_vbd_kernels,
+            particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module,
             semi_implicit_particle_kernels,
             vbd_coupling_kernels,
+            jacobians,
+            limits,
+            wrenches,
+            dual,
+            delassus,
         )
         self._saved_config = wp.config.deterministic
         self._saved_options = {
             module: {
+                "fast_math": wp.get_module_options(module=module)["fast_math"],
                 "deterministic": wp.get_module_options(module=module)["deterministic"],
                 "deterministic_max_records": wp.get_module_options(module=module)["deterministic_max_records"],
             }
@@ -700,14 +980,55 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                     self.assertEqual(options["deterministic"], DETERMINISTIC_MODE)
                     self.assertEqual(options["deterministic_max_records"], 0)
 
+    def test_kamino_selects_deterministic_mode(self):
+        """Resolve config modes and global defaults while preserving sparse Jacobian support."""
+        solver_type = newton.solvers.SolverKamino
+        model = _build_kamino_scene("cpu")
+        config = solver_type.Config.from_model(model, deterministic=DETERMINISTIC_MODE, sparse_jacobian=True)
+        solver = solver_type(model, config=config)
+        self.assertEqual(solver.deterministic, DETERMINISTIC_MODE)
+        wp.config.deterministic = DETERMINISTIC_MODE
+        disabled = solver_type(model, config=solver_type.Config(deterministic=wp.DeterministicMode.NOT_GUARANTEED))
+        self.assertEqual(disabled.deterministic, wp.DeterministicMode.NOT_GUARANTEED)
+        inherited = solver_type.Config()
+        self.assertEqual(solver_type(model, config=inherited).deterministic, DETERMINISTIC_MODE)
+        self.assertIsNone(inherited.deterministic, "resolving the mode must not modify the caller's config")
+        solver._apply_module_options()
+        for module in (jacobians, limits, wrenches, dual, delassus):
+            self.assertEqual(wp.get_module_options(module=module)["deterministic"], DETERMINISTIC_MODE)
+        self.assertEqual(wp.get_module_options(module=limits)["deterministic_max_records"], 6)
+        with self.assertRaisesRegex(TypeError, "warp.DeterministicMode"):
+            solver_type.Config(deterministic=True)
+        with self.assertRaisesRegex(ValueError, "GPU_TO_GPU"):
+            solver_type.Config(deterministic=wp.DeterministicMode.GPU_TO_GPU)
+        for options in (
+            {"dynamics_solver": "scc"},
+            {"dynamics_solver": "lox"},
+            {"sparse_jacobian": True, "sparse_dynamics": True},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    solver_type.Config(deterministic=DETERMINISTIC_MODE, **options)
+                unsupported = solver_type.Config(**options)
+                wp.config.deterministic = DETERMINISTIC_MODE
+                # Checked on the config, without building a solver.
+                requested = unsupported._requested_deterministic_mode()
+                with self.assertWarnsRegex(newton.NewtonWarning, "runs NOT_GUARANTEED"):
+                    mode = solver_type._supported_deterministic_mode(unsupported, requested, True)
+                self.assertEqual(mode, wp.DeterministicMode.NOT_GUARANTEED)
+        wp.config.deterministic = wp.DeterministicMode.GPU_TO_GPU
+        with self.assertWarnsRegex(newton.NewtonWarning, "runs RUN_TO_RUN"):
+            self.assertEqual(solver_type.Config()._requested_deterministic_mode(), DETERMINISTIC_MODE)
+
     def test_vbd_resets_inherited_module_options(self):
+        """Keep the bounded minimum independent of the particle sum recording budget."""
         with wp.ScopedDevice("cpu"):
             model = _build_soft_body("cpu")
             newton.solvers.SolverVBD(
                 model,
                 particle_enable_self_contact=True,
                 particle_enable_tile_solve=False,
-                particle_adaptive_initialization=True,
+                particle_contact_initialization=True,
                 particle_vertex_contact_buffer_size=64,
                 particle_edge_contact_buffer_size=64,
                 deterministic=DETERMINISTIC_MODE,
@@ -717,7 +1038,11 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             records_per_buffer = (64 + particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE - 1) // (
                 particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE
             )
-            self.assertEqual(options["deterministic_max_records"], 8 * records_per_buffer)
+            self.assertEqual(options["deterministic_max_records"], 6 * records_per_buffer)
+            minimum = particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module
+            min_options = wp.get_module_options(module=minimum)
+            self.assertEqual(min_options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(min_options["fast_math"], options["fast_math"])
             options = wp.get_module_options(module=contact_predictor)
             self.assertEqual(options["deterministic"], DETERMINISTIC_MODE)
             self.assertEqual(options["deterministic_max_records"], 64)
@@ -727,7 +1052,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 model,
                 particle_enable_self_contact=False,
                 particle_enable_tile_solve=False,
-                particle_adaptive_initialization=True,
+                particle_contact_initialization=True,
             )
             options = wp.get_module_options(module=particle_vbd_kernels)
             self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
@@ -797,6 +1122,18 @@ for solver_name in ("xpbd", "semi_implicit", "featherstone"):
             check_output=False,
         )
 
+for dynamics_name in ("DEFORMABLE", "ALL"):
+    for use_graph in (False, True):
+        add_function_test(
+            TestSolverDeterminism,
+            f"test_style3d_contact_determinism_{dynamics_name.lower()}{'_graph' if use_graph else ''}",
+            test_style3d_contact_determinism,
+            devices=devices,
+            use_graph=use_graph,
+            dynamics_name=dynamics_name,
+            check_output=False,
+        )
+
 for gather_name in ("wrench", "xpbd_delta"):
     add_function_test(
         TestSolverDeterminism,
@@ -826,6 +1163,21 @@ for solver_name in ("featherstone", "mujoco"):
         solver_name=solver_name,
         check_output=False,
         requires=("mujoco", "mujoco_warp") if solver_name == "mujoco" else (),
+    )
+
+for name, sparse_jacobian, capture_first_step in (
+    ("dense_jacobian", False, False),
+    ("sparse_jacobian", True, False),
+    ("dense_jacobian_graph", False, True),
+):
+    add_function_test(
+        TestSolverDeterminism,
+        f"test_kamino_determinism_{name}",
+        test_kamino_determinism,
+        devices=devices,
+        sparse_jacobian=sparse_jacobian,
+        capture_first_step=capture_first_step,
+        check_output=False,
     )
 
 add_function_test(

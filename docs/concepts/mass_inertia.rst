@@ -175,8 +175,9 @@ The common pattern across formats is:
 
 For format-specific details, see:
 
-- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
-  ``ComputeMassProperties`` callback, and collider density priority.
+- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade and
+  collider density priority, and :func:`newton.usd.resolve_mass_properties`, which
+  applies them.
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
   where ``<inertial>`` fully overrides geom-derived mass (via
   ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
@@ -377,6 +378,15 @@ is positive.  For the full inertia tensor expressions, see
    * - Heightfield
      - Always 0
      - Regardless of density.
+
+A :class:`~newton.Mesh` computes its cached mass properties
+(:attr:`~newton.Mesh.mass`, :attr:`~newton.Mesh.com` and
+:attr:`~newton.Mesh.inertia`) once, at construction. Assigning or editing
+:attr:`~newton.Mesh.vertices` or :attr:`~newton.Mesh.indices` afterwards does
+not refresh them, so importers and collision proxies can attach mass
+properties that differ from the geometry. After a geometry edit, call
+:meth:`~newton.Mesh.compute_mass_properties` to recompute them from the new
+geometry, as you would call :meth:`~newton.Mesh.build_sdf` to rebuild an SDF.
 
 Hollow shapes (``ShapeConfig.is_solid=False``) compute shell inertia by
 subtracting the inner volume's contribution, using
