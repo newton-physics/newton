@@ -115,15 +115,24 @@ def test_stationary_contact_reuse(test, device):
         buffers = [cached.contacts(), cached.contacts()]
         pose = state.body_q.numpy().copy()
         velocity = state.body_qd.numpy().copy()
-        for step, expected in enumerate((0, 3, 2, 2, 3, 0, 2, 2, 3)):
+        for step, expected in enumerate((0, 2, 2, 2, 0, 0, 2, 2, 3)):
             if step == 5:
                 for pipeline in (fresh, cached):
                     pipeline.reset_contact_matching()
-            pose[0, 2] = 0.5 if step == 2 else 0.1
+            pose[0, 2] = {1: 0.09, 2: 0.5}.get(step, 0.1)
             velocity[1, 0] = float(step == 6)
             state.body_q.assign(pose)
             state.body_qd.assign(velocity)
+            if step == 1:
+                # A failed call at a different pose must not make the old manifold reusable.
+                with test.assertRaisesRegex(ValueError, "without contact_matching"):
+                    cached.collide(state, newton.CollisionPipeline(model, rigid_contact_max=32).contacts())
             out = buffers[step % 2]
+            if step == 4:
+                with mock.patch.object(cached._contact_sorter, "sort_full", side_effect=RuntimeError("sort failed")):
+                    with test.assertRaisesRegex(RuntimeError, "sort failed"):
+                        cached.collide(state, out)
+                test.assertEqual(cached._stationary_contacts.count.numpy()[0], 0)
             n = _collide_once(fresh, state, ref)
             test.assertEqual(_collide_once(cached, state, out), n)
             count = int(cached.broad_phase_pair_count.numpy()[0])

@@ -3645,6 +3645,19 @@ class CollisionPipeline:
                 this call. Ignored when speculative contacts are disabled. See
                 :ref:`Speculative contacts <speculative-contacts>`.
         """
+        if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
+            raise ValueError(
+                "CollisionPipeline has contact_matching enabled but the "
+                "Contacts buffer was created without contact_matching. "
+                "Use pipeline.contacts() to create a compatible buffer."
+            )
+
+        if self.contact_report and contacts.rigid_contact_new_indices is None:
+            raise ValueError(
+                "CollisionPipeline has contact_report enabled but the Contacts "
+                "buffer was created without contact_report=True. "
+                "Use pipeline.contacts() to create a compatible buffer."
+            )
         if contacts.rigid_contact_body_pair_reduced != self._reduces_body_pairs:
             raise ValueError(
                 "body-pair-reduced Contacts buffers and pipelines with body_pair_reduction must be used together; "
@@ -3889,9 +3902,14 @@ class CollisionPipeline:
             narrow_phase_extension_kwargs.update(body_q=state.body_q, shape_body=model.shape_body)
         pairs = self.broad_phase_shape_pairs
         if self._stationary_contacts is not None:
-            self._stationary_contacts.prepare(
-                self._contact_sorter, state, model.shape_type, pairs, self.broad_phase_pair_count, writer_data
-            )
+            # Preparing the replay advances pose history. Only a completed sort can
+            # publish matching geometry for those poses, including after a failed call.
+            try:
+                self._stationary_contacts.prepare(
+                    self._contact_sorter, state, model.shape_type, pairs, self.broad_phase_pair_count, writer_data
+                )
+            finally:
+                self._stationary_contacts.count.zero_()
             pairs = self._stationary_contacts.pairs
         launch_narrow_phase(
             candidate_pair=pairs,
@@ -3941,13 +3959,6 @@ class CollisionPipeline:
                 inputs=[self.narrow_phase.group_contact_reducer.group_fallback, contacts._body_pair_reduction_fallback],
                 device=self.device,
                 record_tape=False,
-            )
-
-        if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
-            raise ValueError(
-                "CollisionPipeline has contact_matching enabled but the "
-                "Contacts buffer was created without contact_matching. "
-                "Use pipeline.contacts() to create a compatible buffer."
             )
 
         if self.deterministic and self._contact_sorter is not None:
@@ -4055,12 +4066,6 @@ class CollisionPipeline:
         # overwrites _prev_count and the report needs the old value.
         if self._contact_matcher is not None:
             if self._contact_matcher.has_report:
-                if contacts.rigid_contact_new_indices is None:
-                    raise ValueError(
-                        "CollisionPipeline has contact_report enabled but the Contacts "
-                        "buffer was created without contact_report=True. "
-                        "Use pipeline.contacts() to create a compatible buffer."
-                    )
                 self._contact_matcher.build_report(
                     contacts.rigid_contact_match_index,
                     contacts.rigid_contact_count,
