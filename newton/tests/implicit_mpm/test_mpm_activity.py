@@ -32,11 +32,12 @@ def test_sleeping(test, device):
 
     def step():
         sleeping.pre_step(state, dt, wake=wake)
-        step_flags.assign(model.particle_flags)
-        step_mass.assign(model.particle_mass)
         solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        step_flags.assign(solver._mpm_model.particle_flags)
+        step_mass.assign(model.particle_mass)
         solver.step(state, state, None, None, dt)
         sleeping.post_step(state)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
 
     solver.step(reference, reference, None, None, dt)
     solver.reset(state)
@@ -73,6 +74,7 @@ def test_sleeping(test, device):
     np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 0])
     np.testing.assert_array_equal(step_mass.numpy(), [1, 0, 1])
     np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(solver._mpm_model.particle_flags.numpy(), [1, 1, 1])
     np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 1, 1])
     np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
     for a, values in zip(fields, before, strict=True):

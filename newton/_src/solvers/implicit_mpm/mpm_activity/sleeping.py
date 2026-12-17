@@ -201,9 +201,20 @@ class ParticleSleeping:
     For a rebuildable sparse grid with a bounded initial active set, construct
     the solver between :meth:`pre_step` and :meth:`post_step` so it sees the mask.
 
-    Before each step call :meth:`pre_step`, notify the solver
-    with ``ModelFlags.PARTICLE_PROPERTIES``, then call :meth:`post_step` after
-    stepping. Keep these operations together during graph capture.
+    Notify the solver after applying the sleep mask and again after restoring
+    the model, including after bounded sparse-grid setup.
+
+    .. code-block:: python
+
+        sleeping.pre_step(state, dt, wake=wake_mask)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        solver.step(state, state, None, None, dt)
+        sleeping.post_step(state)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+    Extract the surface before :meth:`post_step` to use the solve mask or after
+    the second notification to include the restored bed. Both exclude collider
+    particles. Capture the notifications with the step and any extraction.
 
     Args:
         model: Model whose particle arrays the helper owns.
@@ -317,7 +328,7 @@ class ParticleSleeping:
         )
 
     def post_step(self, state: newton.State) -> None:
-        """Restore support state and model properties so sleeping particles stay visible between steps."""
+        """Restore support state and model properties. Notify the solver of ``ModelFlags.PARTICLE_PROPERTIES`` next."""
         wp.launch(
             _restore_support,
             self._model.particle_count,
