@@ -253,16 +253,17 @@ elastic springback. Scale angles with the rest mesh's dual widths to model
 a fixed yield curvature.
 
 The solver fixes ``particle_enable_bending_plasticity`` at construction.
-When enabled, it wraps angular differences across the branch cut and reads
-``model.vbd.edge_bending_yield_angle`` at each plastic update, even if all
-angles started at ``+inf``. Edit the existing array with ``assign()`` or
-``fill_()`` between steps. The next step sees the new values without
-``notify_model_changed()`` or CUDA graph recapture.
+When enabled, it copies ``model.vbd.edge_bending_yield_angle`` and rejects
+negative or NaN values. Editing the model array with ``assign()`` or ``fill_()``
+leaves existing solvers unchanged, even after ``notify_model_changed()``.
+To apply edits, rebuild the solver (the outer solver for coupled simulations)
+and recapture any CUDA graph that runs its step.
 
-Setting an angle to ``+inf`` (the default) freezes the edge's plastic offset.
-An existing crease still affects the elastic response. Restoring a finite,
-nonnegative angle allows yielding to resume. The solver rejects negative and
-NaN thresholds at construction. At runtime these values freeze the offset.
+With bending plasticity enabled, angular differences wrap across the branch
+cut even when all yield angles are ``+inf`` (the default). An infinite angle
+freezes the edge's plastic offset. An existing crease still affects the
+elastic response. Reuse the simulation state across solver reconstruction
+to retain creases when changing yield angles.
 
 After each timestep, excess bending is retained in
 ``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original

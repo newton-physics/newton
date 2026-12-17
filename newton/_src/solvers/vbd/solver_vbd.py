@@ -567,17 +567,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_enable_bending_plasticity: Enable rate-independent, perfectly plastic
                 dihedral bending. Disabled by default. Register attributes with
                 :meth:`register_custom_attributes` before finalizing the model, then author
-                ``model.vbd.edge_bending_yield_angle`` [rad] per edge. In-place edits to this
-                array take effect on the next step, including CUDA graph replay. Infinity freezes
-                the current plastic offset. Zero allows bending without elastic springback. Negative or NaN thresholds
-                raise at construction. If written at runtime, they freeze the affected edge's
-                history until a valid threshold is restored. Plastic offsets live
-                in ``state.vbd.edge_plastic_angle`` [rad], leaving ``model.edge_rest_angle``
+                ``model.vbd.edge_bending_yield_angle`` [rad] per edge. The solver copies yield
+                angles at construction and rejects negative or NaN values. Infinity freezes
+                the current plastic offset. Zero allows bending without elastic springback.
+                Plastic offsets live in ``state.vbd.edge_plastic_angle`` [rad], leaving ``model.edge_rest_angle``
                 unchanged. The return map runs once after each solved timestep. Yield angles
                 must be scaled with the rest mesh's dual widths to represent a fixed yield
                 curvature. This mode wraps dihedral residuals across the angle branch cut
                 and can be used with or without membrane plasticity. It does not support
-                automatic differentiation. Rebuild the solver to change this mode.
+                automatic differentiation. Rebuild the solver to change this mode or the
+                yield angles and recapture any CUDA graph that runs its step.
             particle_topological_contact_filter_threshold: Maximum topological distance (measured in rings) under which candidate
                 self-contacts are discarded. Set to a higher value to tolerate contacts between more closely connected mesh
                 elements. Only used when `particle_enable_self_contact` is `True`. Note that setting this to a value larger than 3 will
@@ -2498,7 +2497,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         Edge yield angles are material inputs indexed by generated bending hinges.
         Set them in radians and enable ``particle_enable_bending_plasticity=True``
-        to track plastic offsets in the simulation state.
+        to track plastic offsets in the simulation state. The solver copies yield
+        angles at construction. Rebuild it after editing the model array.
         Registering them does not enable plasticity or change elastic defaults.
 
         Args:
@@ -2642,6 +2642,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             raise ValueError("model.vbd.edge_bending_yield_angle must contain nonnegative angles or infinity")
         if model.requires_grad:
             raise ValueError("VBD bending plasticity does not support automatic differentiation")
+        self._bending_yield_angles = wp.clone(angles)
         self._edge_rest_angles = wp.empty_like(model.edge_rest_angle)
         self._bending_owned = getattr(model, "_edge_state_owned", None)
 
@@ -3135,7 +3136,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         state_out.particle_q,
                         self.model.edge_indices,
                         self.model.edge_bending_properties,
-                        self.model.vbd.edge_bending_yield_angle,
+                        self._bending_yield_angles,
                         self._edge_rest_angles,
                         self._bending_owned,
                         angle_in,

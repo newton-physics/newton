@@ -95,39 +95,37 @@ def _bending_plasticity_loading(test, device):
     solver.step(a, b, None, None, 1.0 / 240.0)
     np.testing.assert_array_equal(b.vbd.edge_plastic_angle.numpy(), retained)
 
-    # Runtime edits must preserve creases until a valid finite threshold resumes yielding.
-    for threshold, expected in ((-0.2, -0.8), (math.nan, -0.8), (math.inf, -0.8), (0.2, -0.2)):
-        with test.subTest(runtime_threshold=threshold):
-            model.vbd.edge_bending_yield_angle.fill_(threshold)
-            _step_plastic_hinge(solver, a, b, 0.0)
-            test.assertAlmostEqual(float(b.vbd.edge_plastic_angle.numpy()[0]), expected, delta=1.0e-6)
-            a, b = b, a
-
 
 def _bending_plasticity_parameter_lifetime(test, device):
-    """Read edits to an initially infinite threshold even when replaying the same graph."""
-    builder = _plastic_hinge_builder(yield_angle=math.inf)
+    """Apply edits only on reconstruction and retain the crease in the existing state."""
+    builder = _plastic_hinge_builder(yield_angle=0.2)
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
     solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
     state = model.state()
     dt = 1.0 / 240.0
-    state.particle_q.assign(_plastic_hinge_points(1.0))
     solver.step(state, state, None, None, dt)
-    np.testing.assert_array_equal(state.vbd.edge_plastic_angle.numpy(), [0.0])
     if device.is_cuda:
         with wp.ScopedCapture(device=device) as capture:
             solver.step(state, state, None, None, dt)
 
-    for threshold, angle, expected in ((0.2, 1.0, 0.8), (math.inf, 0.0, 0.8), (0.3, 0.0, 0.3)):
-        with test.subTest(threshold=threshold):
-            model.vbd.edge_bending_yield_angle.assign(np.array([threshold], dtype=np.float32))
-            state.particle_q.assign(_plastic_hinge_points(angle))
-            if device.is_cuda:
-                wp.capture_launch(capture.graph)
-            else:
-                solver.step(state, state, None, None, dt)
-            np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [expected], atol=1.0e-6)
+    model.vbd.edge_bending_yield_angle.fill_(math.inf)
+    state.particle_q.assign(_plastic_hinge_points(1.0))
+    if device.is_cuda:
+        wp.capture_launch(capture.graph)
+    else:
+        solver.step(state, state, None, None, dt)
+    np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
+
+    frozen = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    model.vbd.edge_bending_yield_angle.assign(np.array([0.3], dtype=np.float32))
+    state.particle_q.assign(_plastic_hinge_points(0.0))
+    frozen.step(state, state, None, None, dt)
+    np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
+
+    rebuilt = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    rebuilt.step(state, state, None, None, dt)
+    np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.3], atol=1.0e-6)
 
 
 def _bending_plasticity_with_membrane(test, device):
@@ -279,6 +277,9 @@ def _bending_plasticity_coupled_reset(test, device):
             SolverCoupledProxy.Entry(name="proxy", solver=lambda view: SolverXPBD(view, iterations=0)),
         ],
     )
+    # Parent model edits must leave the shell solver's original per-edge thresholds intact.
+    model.vbd.edge_bending_yield_angle.fill_(math.inf)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
     a, b = model.state(), model.state()
     a.particle_q.assign(
         np.vstack(
@@ -428,10 +429,6 @@ def _bending_plasticity_reset_worlds(test, device):
         with wp.ScopedCapture(device=device) as capture:
             solver.step(state, other, None, None, 1.0 / 240.0)
             solver.step(other, state, None, None, 1.0 / 240.0)
-        model.vbd.edge_bending_yield_angle.assign(np.array([-0.2, math.inf, 0.2], dtype=np.float32))
-        wp.capture_launch(capture.graph)
-        np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.0, 0.0, 0.8], atol=1.0e-6)
-        model.vbd.edge_bending_yield_angle.fill_(0.2)
         wp.capture_launch(capture.graph)
         np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.8, 0.8, 0.8], atol=1.0e-6)
         with wp.ScopedCapture(device=device) as reset_capture:
