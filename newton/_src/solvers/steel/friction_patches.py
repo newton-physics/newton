@@ -184,6 +184,7 @@ def _prepare(
     shape_mu_rolling: wp.array[float],
     free_rigid_route_body: wp.array[wp.int32],
     recovery_phi: wp.array[float],
+    stride: wp.int64,
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
@@ -251,7 +252,7 @@ def _prepare(
         sa = sb
         sb = t
         n = -n
-    frame.keys[c] = (wp.int64(ka) << wp.int64(32)) | wp.int64(kb)
+    frame.keys[c] = wp.int64(ka) * stride + wp.int64(kb)
     frame.body_a[c] = a
     frame.body_b[c] = b
     frame.shape_a[c] = sa
@@ -1685,6 +1686,8 @@ class _FrictionPatchState:
         coefficients [m] and a per-body flag of the bodies whose contacts take the free-rigid route. Such
         contacts then share a patch only if their pair coefficients match.
         """
+        # Endpoint IDs start at one and include static shapes and a missing-shape sentinel.
+        stride = state.body_q.shape[0] + model.shape_body.shape[0] + 2
         wp.launch(
             _prepare,
             dim=self.capacity,
@@ -1710,12 +1713,16 @@ class _FrictionPatchState:
                 angular_mu[1] if angular_mu is not None else model.shape_gap,
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
                 recovery_phi,
+                stride,
                 self.current,
                 self.view,
             ],
             device=model.device,
         )
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity)
+        # Include the exclusive bound so all-ones padding sorts after every valid pair.
+        wp.utils.radix_sort_pairs(
+            self.current.keys, self.current.indices, self.capacity, end_bit=(stride**2).bit_length()
+        )
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,
