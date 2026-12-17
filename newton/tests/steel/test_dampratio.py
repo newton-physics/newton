@@ -294,6 +294,13 @@ def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
     test.assertGreater(float(model.mujoco.actuator_biasprm.numpy()[0, 2]), 0.0)
     flags[1] &= ~int(newton.BodyFlags.KINEMATIC)
     model.body_flags.assign(flags)
+    # A failed resolution keeps the DOF pending, so the corrected retry resolves it.
+    ke = model.joint_target_ke.numpy().copy()
+    model.joint_target_ke.assign(-ke)
+    with test.assertRaisesRegex(ValueError, "joint_target_ke >= 0"):
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    test.assertEqual(float(model.joint_target_kd.numpy()[-1]), 0.0)
+    model.joint_target_ke.assign(ke)
     solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
     expected = _native_kv(_FLOATING)[0]
     np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], expected, rtol=1e-5)
