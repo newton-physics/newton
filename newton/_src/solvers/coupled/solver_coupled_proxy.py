@@ -25,7 +25,7 @@ from .proxy_utils import (
     sync_proxy_particles_kernel,
     sync_proxy_states_kernel,
 )
-from .solver_coupled import SolverCoupled, _add_mapped_body_forces_kernel
+from .solver_coupled import SolverCoupled
 
 if TYPE_CHECKING:
     from ...sim import Contacts, Control, Model, State
@@ -151,6 +151,17 @@ def _copy_indexed_float_kernel(
     dst_index = dst_indices[i]
     if src_index >= 0 and dst_index >= 0:
         dst[dst_index] = src[src_index]
+
+
+@wp.kernel(enable_backward=False)
+def _add_proxy_body_forces_kernel(
+    proxy_ids_global: wp.array[int],
+    src_ids: wp.array[int],
+    coupling_forces: wp.array[wp.spatial_vector],
+    body_forces: wp.array[wp.spatial_vector],
+):
+    i = wp.tid()
+    wp.atomic_add(body_forces, src_ids[i], coupling_forces[proxy_ids_global[i]])
 
 
 @wp.kernel(enable_backward=False)
@@ -338,7 +349,7 @@ class SolverCoupledProxy(SolverCoupled):
         entry_joint_sets = {entry.name: {int(i) for i in entry.joints} for entry in entries}
 
         self._proxy_mappings = self._build_proxy_mappings(model, coupling, entry_body_sets)
-        self._proxy_body_forces: dict[tuple[str, str], wp.array] = {}
+        self._proxy_body_forces: dict[tuple[str, str], wp.array[wp.spatial_vector]] = {}
         self._proxy_particle_mappings = self._build_proxy_particle_mappings(
             model,
             coupling,
@@ -1039,7 +1050,7 @@ class SolverCoupledProxy(SolverCoupled):
         config = self._proxy_collision_configs.get((source, destination))
         return None if config is None else config.contacts
 
-    def get_proxy_body_forces(self, source: str, destination: str) -> wp.array | None:
+    def get_proxy_body_forces(self, source: str, destination: str) -> wp.array[wp.spatial_vector] | None:
         """Return the feedback wrenches of one proxy direction on its source bodies.
 
         The wrenches are those the destination solver's last step produced on the proxy bodies, after
@@ -1051,9 +1062,9 @@ class SolverCoupledProxy(SolverCoupled):
 
         Returns:
             Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index and
-            zero for bodies without a proxy in this direction. The array is reused and overwritten by the
-            next call for the same direction. ``None`` if the direction has no body proxies or has not been
-            stepped yet.
+            zero for bodies without a proxy in this direction and before the first step. The array is reused
+            and overwritten by the next call for the same direction. ``None`` if the direction has no body
+            proxies.
         """
         mappings = [
             mapping
@@ -1069,9 +1080,10 @@ class SolverCoupledProxy(SolverCoupled):
         forces.zero_()
         for mapping in mappings:
             wp.launch(
-                _add_mapped_body_forces_kernel,
-                dim=forces.shape[0],
-                inputs=[mapping.source_local_to_proxy_global, mapping.coupling_forces, forces],
+                _add_proxy_body_forces_kernel,
+                dim=mapping.src_ids.shape[0],
+                inputs=[mapping.proxy_ids_global, mapping.src_ids, mapping.coupling_forces],
+                outputs=[forces],
                 device=self.model.device,
             )
         return forces
