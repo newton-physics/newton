@@ -3095,9 +3095,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._distribute_reset_state(state, reset_world_mask)
         for entry in self._entries.values():
             entry.solver.reset(entry.state_0, world_mask=world_mask, flags=flags)
-            self._sync_entry_reset_state(entry, reset_world_mask, flags)
 
         self._reconcile_reset_state(state, reset_world_mask, flags)
+        for entry in self._entries.values():
+            # Only the merged parent has both the owners' resets and the
+            # original unassigned rows. Refresh partial views before mirroring
+            # their input to the output buffer.
+            if (
+                reset_positions
+                and self._required_mesh_state
+                and entry.particle_indices.size < self.model.particle_count
+            ):
+                self._distribute_mesh_state(state, entry, reset_world_mask=reset_world_mask)
+            self._sync_entry_reset_state(entry, reset_world_mask, flags)
+
         self._reset_coupling_state(state, world_mask=world_mask, flags=flags)
         if world_mask is None:
             self._clear_entry_contact_buffers()
@@ -3392,9 +3403,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
             if state.particle_q is not None and state.particle_q.requires_grad:
                 raise ValueError(f"Active mesh history does not support differentiation of {label}.particle_q.")
 
-    def _distribute_mesh_state(self, state_in: State, entry: SolverEntry) -> None:
-        """Gather the entry's active mesh history from the parent step input."""
-        for name in entry.mesh_state_attributes:
+    def _distribute_mesh_state(
+        self, state_in: State, entry: SolverEntry, *, reset_world_mask: wp.array[wp.bool] | None = None
+    ) -> None:
+        """Gather active history for a step or refresh selected rows in all views after reset."""
+        # A proxy can expose another entry's history even if its own solver never reads it.
+        names = entry.mesh_state_attributes if reset_world_mask is None else self._required_mesh_state
+        world_mask = self._full_reset_world_mask if reset_world_mask is None else reset_world_mask
+        for name in names:
             src = _nested_attribute_value(state_in, name)
             dst = _nested_attribute_value(entry.state_0, name)
             if isinstance(src, wp.array) and isinstance(dst, wp.array):
@@ -3402,7 +3418,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     _copy_reset_view_rows_kernel,
                     entry,
                     self._mesh_state_attributes[name],
-                    self._full_reset_world_mask,
+                    world_mask,
                     True,
                     src,
                     dst,

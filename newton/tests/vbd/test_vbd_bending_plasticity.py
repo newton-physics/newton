@@ -333,17 +333,48 @@ def _bending_plasticity_coupled_reset(test, device):
                 solver.reset(b, world_mask=mask, flags=flags)
                 np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), history, atol=1.0e-6)
                 np.testing.assert_array_equal(b.vbd.tri_membrane_plastic_metric.numpy(), metrics)
+
+    # The proxy must see the owner's reset immediately in both buffers.
+    # Its unselected rows still belong to the previous local state.
+    proxy_states = [solver.entry_state("proxy", phase).vbd for phase in ("input", "output")]
+    for local in proxy_states:
+        local.edge_plastic_angle.fill_(0.25)
+        local.tri_membrane_plastic_metric.fill_(wp.vec3(1.5, 0.0, 1.0))
+
+    def check_proxy_reset():
+        for local in proxy_states:
+            np.testing.assert_array_equal(local.edge_plastic_angle.numpy(), [0.0, 0.25, 0.25])
+            np.testing.assert_array_equal(
+                local.tri_membrane_plastic_metric.numpy(), [(1.0, 0.0, 1.0)] * 2 + [(1.5, 0.0, 1.0)] * 4
+            )
+
     b.vbd.edge_plastic_angle.assign(np.array([0.8, -0.5, 0.6], dtype=np.float32))
     solver.reset(b, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
     np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), [0.0, -0.5, 0.6], atol=1.0e-6)
     np.testing.assert_array_equal(b.vbd.tri_membrane_plastic_metric.numpy()[:2], [(1.0, 0.0, 1.0)] * 2)
     np.testing.assert_array_equal(b.vbd.tri_membrane_plastic_metric.numpy()[2:], metrics[2:])
+    check_proxy_reset()
     if device.is_cuda:
         b.vbd.edge_plastic_angle.assign(np.array([0.8, -0.5, 0.6], dtype=np.float32))
+        b.vbd.tri_membrane_plastic_metric.assign(metrics)
         with wp.ScopedCapture(device=device) as reset_capture:
             solver.reset(b, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
         wp.capture_launch(reset_capture.graph)
         np.testing.assert_allclose(b.vbd.edge_plastic_angle.numpy(), [0.0, -0.5, 0.6], atol=1.0e-6)
+        check_proxy_reset()
+
+    # The last hinge has no owner. Resetting VBD must retain its parent history.
+    b.vbd.tri_membrane_plastic_metric[4:6].fill_(wp.vec3(1.25, 0.0, 1.0))
+    solver.reset(b)
+    np.testing.assert_array_equal(b.vbd.edge_plastic_angle.numpy(), np.array([0.0, 0.0, 0.6], dtype=np.float32))
+    np.testing.assert_array_equal(b.vbd.tri_membrane_plastic_metric.numpy()[4:], [(1.25, 0.0, 1.0)] * 2)
+    for name in solver.entry_names():
+        for phase in ("input", "output"):
+            local = solver.entry_state(name, phase).vbd
+            np.testing.assert_array_equal(local.edge_plastic_angle.numpy(), b.vbd.edge_plastic_angle.numpy())
+            np.testing.assert_array_equal(
+                local.tri_membrane_plastic_metric.numpy(), b.vbd.tri_membrane_plastic_metric.numpy()
+            )
 
 
 def _bending_plasticity_split_ownership(test, device):
