@@ -709,8 +709,36 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
     return impulses.numpy()[0, :3]
 
 
+@wp.func_native(
+    "#if defined(__CUDA_ARCH__)\n"
+    + FRICTION_PAIR_CUDA
+    + """
+    const float* b = block.data;
+    const float2 pair = rank_one_pair_candidate(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], 1.0f);
+    out.data[0] = pair.x;
+    out.data[1] = pair.y;
+#endif
+"""
+)
+def _colored_pair_native(block: wp.array[float], out: wp.array[float]): ...
+
+
+@wp.kernel
+def _colored_pair_kernel(block: wp.array[float], out: wp.array[float]):
+    _colored_pair_native(block, out)
+
+
+def _colored_pair(device, tangent_mass, residual, old, radius):
+    """Solve one friction pair with the colored sweep's ``rank_one_pair_candidate``."""
+    block = np.array([tangent_mass[0, 0], tangent_mass[0, 1], tangent_mass[1, 1], *residual, *old, radius])
+    out = wp.zeros(2, dtype=float, device=device)
+    wp.launch(_colored_pair_kernel, dim=1, inputs=[wp.array(block, dtype=float, device=device), out], device=device)
+    return out.numpy()
+
+
 def test_unequal_tangent_masses(test, device):
-    """Solve sticking and sliding blocks with rotated, unequal tangent masses in one sweep."""
+    """Solve sticking and sliding blocks with rotated, unequal tangent masses in one sweep, and their friction
+    pairs on the colored sweep."""
     for angle, small_eigenvalue in (
         (0.0, 1.0),
         (0.37, 1.0),
@@ -753,6 +781,17 @@ def test_unequal_tangent_masses(test, device):
                     test.assertLessEqual(float(np.linalg.norm(actual[1:])), 0.300001)
                 else:
                     np.testing.assert_allclose(actual, [1.0, *expected], atol=1.0e-6)
+                # The colored sweep solves the pair on the disk of the normal impulse from the same velocities.
+                pair = _colored_pair(device, tangent_mass, tangent_mass @ initial[1:] + rhs[1:3], initial[1:], 0.3)
+                if small_eigenvalue <= 1.0e-6 * 7.0 and regime in ("sticking", "fixed", "weak_sliding"):
+                    # A rank-one pair whose slip off its axis is within the gate's tolerance takes the clamped axis
+                    # impulse. It can drop impulse across the axis, which moves the velocity by at most that tolerance.
+                    test.assertLessEqual(float(np.linalg.norm(pair)), 0.300001)
+                    np.testing.assert_allclose(
+                        tangent_mass @ pair, tangent_mass @ actual[1:], rtol=0.0, atol=1.0e-5 * 7.0 * 0.3
+                    )
+                else:
+                    np.testing.assert_allclose(pair, actual[1:], atol=1.0e-6)
 
 
 def test_sliding_direction(test, device):
