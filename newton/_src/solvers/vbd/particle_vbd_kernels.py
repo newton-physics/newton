@@ -395,15 +395,13 @@ def _evaluate_membrane_from_vertices(
     # 2018, §3.4 (eq. 13): mu_NH = mu_Lamé, lambda_NH = lambda_Lamé + mu_Lamé.
     mu_nh = mu
     lmbd_nh = lmbd + mu
-    lmbd_safe = wp.sign(lmbd_nh) * wp.max(wp.abs(lmbd_nh), 1.0e-6)
-    alpha = 1.0 + mu_nh / lmbd_safe
 
     # Area derivatives in the same cross-product form avoid cancellation too.
     g0 = wp.cross(f1, normal)
     g1 = wp.cross(normal, f0)
 
-    # First Piola-Kirchhoff stress: P = mu*F + lambda*(J_s - alpha)*[g0, g1]
-    s = lmbd_nh * (J_s - alpha)
+    # Expand lambda_NH * (J_s - alpha) to keep zero rest stress without dividing by stiffness.
+    s = lmbd_nh * (J_s - 1.0) - mu_nh
     P_col0 = mu_nh * f0 + s * g0
     P_col1 = mu_nh * f1 + s * g1
 

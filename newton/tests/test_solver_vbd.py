@@ -1008,13 +1008,15 @@ def _eval_membrane_force_hessian_kernel(
     tri_indices: wp.array2d[int],
     tri_poses: wp.array[wp.mat22],
     tri_areas: wp.array[float],
+    materials: wp.array[wp.vec2],
     forces: wp.array[wp.vec3],
     hessians: wp.array[wp.mat33],
 ):
     """Evaluate every corner of the membrane regression triangles."""
     face, corner = wp.tid()
+    mu, lmbd = materials[face][0], materials[face][1]
     force, hessian = evaluate_neo_hookean_membrane_force_hessian(
-        face, corner, pos, pos, tri_indices, tri_poses[face], tri_areas[face], 1.0e4, 1.0e4, 0.0, 1.0 / 600.0
+        face, corner, pos, pos, tri_indices, tri_poses[face], tri_areas[face], mu, lmbd, 0.0, 1.0 / 600.0
     )
     forces[3 * face + corner] = force
     hessians[3 * face + corner] = hessian
@@ -3720,6 +3722,11 @@ def _membrane_area_handles_stretched_triangles(test, device):
             [[0, 0, 0], [1, 2, 3], [2, 4, 6]],
             [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
             [[0, 0, 0], [1, 0, 0], [2, 1.0e-12, 0]],
+            # Check zero rest stress and the energy gradient under compression at low stiffness.
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+            [[0, 0, 0], [0.8, 0, 0], [0, 1, 0]],
+            # At high stiffness ratios, 1 + mu / (lambda + mu) rounds to one in float32.
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
         ],
         dtype=np.float32,
     )
@@ -3728,6 +3735,9 @@ def _membrane_area_handles_stretched_triangles(test, device):
     tri_poses_np[0] *= np.float32(50.00004959106445)
     tri_areas_np = np.full(count, 0.5, dtype=np.float32)
     tri_areas_np[0] = np.float32(0.0001999996165977791)
+    materials = np.full((count, 2), 1.0e4, dtype=np.float32)
+    materials[-3:-1] = (2.0e-7, 2.0e-7)
+    materials[-1] = (1.0, 1.0e8)
     with wp.ScopedDevice(device):
         forces = wp.zeros(3 * count, dtype=wp.vec3)
         hessians = wp.zeros(3 * count, dtype=wp.mat33)
@@ -3739,6 +3749,7 @@ def _membrane_area_handles_stretched_triangles(test, device):
                 wp.array(np.arange(3 * count, dtype=np.int32).reshape(-1, 3), dtype=int),
                 wp.array(tri_poses_np, dtype=wp.mat22),
                 wp.array(tri_areas_np, dtype=float),
+                wp.array(materials, dtype=wp.vec2),
             ],
             outputs=[forces, hessians],
         )
@@ -3754,8 +3765,9 @@ def _membrane_area_handles_stretched_triangles(test, device):
         area_vector_np = np.cross(f0, f1)
         area_ratio = max(np.linalg.norm(area_vector_np), 1.0e-10)
         normal_np = area_vector_np / area_ratio
-        mu, lmbd = 1.0e4, 2.0e4  # Lamé -> stable Neo-Hookean parameters.
-        s = lmbd * (area_ratio - 1.5)
+        mu, lam = materials[face].astype(np.float64)
+        lmbd = lam + mu  # Lamé -> stable Neo-Hookean parameters.
+        s = lmbd * (area_ratio - (1.0 + mu / lmbd))
         coefficients_np = np.array([[-1, -1], [1, 0], [0, 1]]) @ pose_np
         for corner, (a, b) in enumerate(coefficients_np):
             with test.subTest(face=face, corner=corner):
@@ -3777,9 +3789,10 @@ def _membrane_area_handles_stretched_triangles(test, device):
                     (forces_np[face, corner], force_np),
                     (hessians_np[face, corner], hessian_np),
                 ):
+                    # Scale the original absolute floor with mu so it cannot hide forces in soft materials.
                     test.assertLessEqual(
                         np.linalg.norm(actual_np - expected_np),
-                        3.0e-4 * max(np.linalg.norm(expected_np), 1.0),
+                        3.0e-4 * max(np.linalg.norm(expected_np), 1.0e-4 * mu),
                     )
                 eigenvalues_np = np.linalg.eigvalsh(hessians_np[face, corner].astype(np.float64))
                 test.assertGreaterEqual(eigenvalues_np.min(), -1.0e-6 * max(eigenvalues_np.max(), 1.0))
