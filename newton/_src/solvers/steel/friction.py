@@ -232,6 +232,28 @@ FRICTION_PAIR_CUDA = """
         friction_pair_setup(a, c, d, scale, largest, smallest, vx, vy);
         return friction_pair_solve(scale, largest, smallest, vx, vy, r0, r1, old0, old1, radius, omega);
     };
+    // friction_pair_solve, except that a rank-one pair (a link with one tangential mobility) whose residual off its
+    // axis is at rounding level takes the clamped axis impulse: the disk solve would spend the budget on that slip.
+    const auto rank_one_pair_solve = [&](
+        float scale, float largest, float smallest, float vx, float vy,
+        float r0, float r1, float old0, float old1, float radius, float omega) {
+        const float axis_tt = scale * largest;
+        if (radius > 0.0f && largest > 0.0f && smallest <= 1.0e-6f * largest
+            && fabsf(vx*r1 - vy*r0) <= 1.0e-5f * (fabsf(vx*r0 + vy*r1) + axis_tt * radius)) {
+            const float axis = vx * (old0 - r0 / axis_tt) + vy * (old1 - r1 / axis_tt);
+            const float clamped = fminf(fmaxf(axis, -radius), radius);
+            return make_float2(old0 + omega*(vx*clamped - old0), old1 + omega*(vy*clamped - old1));
+        }
+        return friction_pair_solve(scale, largest, smallest, vx, vy, r0, r1, old0, old1, radius, omega);
+    };
+    const auto rank_one_pair_candidate = [&](
+        float a, float c, float d, float r0, float r1,
+        float old0, float old1, float radius, float omega) {
+        if (radius <= 0.0f) return make_float2(0.0f, 0.0f);
+        float scale, largest, smallest, vx, vy;
+        friction_pair_setup(a, c, d, scale, largest, smallest, vx, vy);
+        return rank_one_pair_solve(scale, largest, smallest, vx, vy, r0, r1, old0, old1, radius, omega);
+    };
 """
 
 
@@ -251,7 +273,7 @@ _COUPLED_CONTACT_HEAD = """
         // Rounding leaves a locked tangent a tiny response, so the test is relative to the trace.
         const auto fixed_normal_pair = [&]() {
             const float radius = fmaxf(mu * old_lambda_n, 0.0f);
-            const float2 pair = friction_pair_candidate(
+            const float2 pair = rank_one_pair_candidate(
                 G_t1t1, G_t1t2, G_t2t2, u_t1, u_t2, old_lambda_t1, old_lambda_t2, radius, 1.0f);
             const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
             const float scale = mag > radius ? radius / mag : 1.0f;

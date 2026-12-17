@@ -3068,6 +3068,70 @@ def test_colored_locked_tangent_keeps_friction(test, device):
             test.assertFalse(overflow.any())
 
 
+def _hinged_rod(device, mu, interference, yaw):
+    """A link on a revolute joint, pivot 0.3 m up, whose sphere tip touches the ground 0.1 m ahead.
+
+    The joint axis is +Y yawed by ``yaw`` about +Z. Statics give ``0.1 N + 0.3 T = 0.1 m g``, so friction locks
+    the rod for ``mu >= 1/3``.
+    """
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg.mu = mu
+    builder.add_ground_plane()
+    pivot = wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw))
+    link = builder.add_link(xform=pivot)
+    radius = 0.02
+    tip = wp.transform(wp.vec3(0.1, 0.0, radius - 0.3 - interference), wp.quat_identity())
+    builder.add_shape_sphere(link, xform=tip, radius=radius)
+    builder.add_articulation([builder.add_joint_revolute(-1, link, axis=newton.Axis.Y, parent_xform=pivot)])
+    return builder.finalize(device=device)
+
+
+def test_colored_rank_one_contact_keeps_friction_on_its_axis(test, device):
+    """Report no friction across the heading of a resting hinged rod yawed off the contact tangents.
+
+    The rod's tangent block has rank one, and rounding leaves its residual a tiny slip off the axis. Every mode
+    runs on the colored sweep, and fixed_normal on every colored variant, since each solves its own pair.
+    """
+    yaw = 1.0
+    heading = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    model = _hinged_rod(device, mu=0.5, interference=0.0, yaw=yaw)
+    weight = float(model.body_mass.numpy()[0]) * G
+    cases = [(mode, None) for mode in MODES] + [("fixed_normal", variant) for variant in COLORED_VARIANTS]
+    for mode, variant in cases:
+        with test.subTest(mode=mode, variant=variant):
+            if variant == "staged" and not _colored_staging_supported(device.arch, 1, 1):
+                continue
+            with kernel_overrides(COLORED_VARIANTS[variant][0] if variant else {}):
+                solver = SolverSteel(
+                    model, friction_mode=mode, friction_anchor_beta=0.0, **_response_options("colored")
+                )
+            if variant:
+                select_colored_variant(test, solver, variant)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            observables = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            control = model.control()
+            forces = []
+            for step in range(60):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, DT, observables=observables)
+                state_0, state_1 = state_1, state_0
+                if step >= 45:
+                    # CONTACT_F holds the force on each contact's shape 0.
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+                    sign = np.where(model.shape_body.numpy()[shape0] == 0, 1.0, -1.0)
+                    forces.append((sign[:, None] * observables.contact_f.numpy()[:count, :3]).sum(axis=0))
+            force = np.mean(forces, axis=0) / weight
+            across = force[:2] - (force @ heading) * heading[:2]
+            test.assertAlmostEqual(float(force[2]), 1.0, delta=0.05)
+            test.assertLess(float(np.linalg.norm(across)), 1.0e-3)
+            # Torque balance about the pivot.
+            test.assertAlmostEqual(float(force @ heading), (1.0 - float(force[2])) / 3.0, delta=0.01)
+
+
 def test_colored_sliding_sphere_rolls_as_on_immediate(test, device):
     """Slide a sphere launched without spin until it rolls at 5/7 of its speed, as on immediate."""
     for mode in _COUPLED_MODES:
@@ -3173,6 +3237,7 @@ class TestSteelColoredFrictionMode(unittest.TestCase):
 for _fn in (
     test_colored_incline_tracks_immediate,
     test_colored_locked_tangent_keeps_friction,
+    test_colored_rank_one_contact_keeps_friction_on_its_axis,
     test_colored_sliding_sphere_rolls_as_on_immediate,
     test_coulomb_newton_keeps_frictionless_contacts_frictionless,
     test_every_colored_variant_agrees,

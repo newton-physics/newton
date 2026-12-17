@@ -1,0 +1,1 @@
+Fix `SolverSteel` with `solve_mode="colored"` applying the full Coulomb limit across the locked direction of a contact on a link with one tangential mobility, such as a resting hinged link whose axis is yawed off the contact tangents, in every `friction_mode`.
