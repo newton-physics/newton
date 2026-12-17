@@ -5501,6 +5501,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_type,
                         model.articulation_start,
                         model.joint_child,
+                        self._body_to_articulation,
                     ],
                     outputs=[
                         self._J_by_size[size],

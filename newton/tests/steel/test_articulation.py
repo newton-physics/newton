@@ -1375,6 +1375,7 @@ class TestPreeliminationKernels(unittest.TestCase):
                 arr([int(newton.JointType.REVOLUTE)]),  # joint_type
                 arr([0]),  # articulation_start
                 arr([0]),  # joint_child
+                arr([0]),  # body_to_articulation
             ],
             outputs=[
                 J,
@@ -4985,7 +4986,15 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
 
 
 def _first_step_closure_gaps(model, joint_q=None):
-    """Step once; return each closure's three point-row gaps [m] (zero for an inert row) and their ``inv_norm``."""
+    """Step once; return each closure's three point-row gaps [m] (zero for an inert row) and their ``inv_norm``.
+
+    A closure whose largest normalized error exceeds ``CONNECT_PHI_MAX`` returns its saturated gaps.
+    """
+    return _first_step_closure_rows(model, joint_q)[:2]
+
+
+def _first_step_closure_rows(model, joint_q=None):
+    """Step once; return :func:`_first_step_closure_gaps` and each closure's three normalized point rows of ``J``."""
     solver = SolverSteel(model, iterations=1)
     state, out = model.state(), model.state()
     if joint_q is not None:
@@ -4996,7 +5005,12 @@ def _first_step_closure_gaps(model, joint_q=None):
     inv_norm = solver._connect_row_inv_norm.numpy()[:, :3]
     phi = np.stack([solver._phi.numpy()[worlds[k], slots[k] : slots[k] + 3] for k in range(len(slots))])
     gaps = np.divide(phi, inv_norm, out=np.zeros_like(phi), where=inv_norm > 0.0)
-    return gaps, inv_norm
+    group_idx = solver._art_group_idx.numpy()
+    rows = []
+    for k, art in enumerate(solver._connect_art.numpy()):
+        size = next(size for size, arts in solver._group_to_art.items() if art in arts.numpy())
+        rows.append(solver._J_by_size[size].numpy()[group_idx[art], slots[k] : slots[k] + 3, :size])
+    return gaps, inv_norm, np.stack(rows)
 
 
 def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
@@ -5011,7 +5025,13 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
     - two root hinges under a link without a joint at x = 4096 m, the second 0.2 mm along x: composing that offset
       with the link's world position rounds it away;
     - a hinge 0.2 mm from a fixed root at x = 4096 m with the closure's child anchor on its axis: the hinge's motion
-      subspace sits at the rounded world position, so the rows take its pivot from the relative poses.
+      subspace sits at the rounded world position, so the rows take its pivot from the relative poses;
+    - a FREE child 2**-13 m from a fixed root at x = 4096 m, closed at its COM: its rotation columns must turn the
+      anchor about the COM from the relative poses, so the rows match the origin placement;
+    - a kinematic parent of another articulation, both roots PRISMATIC at x = 4096 m translated by 2**-13 m: the
+      parent's anchor takes its own articulation's relative pose.
+
+    Every mechanism's point rows must also match between the two placements.
     """
     inertia = wp.mat33(np.eye(3) * 0.01)
 
@@ -5072,15 +5092,45 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
         builder.add_joint_ball(-1, link, parent_xform=wp.transform((x + 2.0e-4, 1.0e-3, 0.0), wp.quat_identity()))
         return builder.finalize(device=device), None
 
+    def closure_at_a_free_child_com(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        child = builder.add_link(mass=1.0, inertia=inertia)
+        offset = wp.transform((2.0**-13, 0.0, 0.0), wp.quat_identity())
+        joints = [
+            builder.add_joint_fixed(-1, root, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+            builder.add_joint_free(child, parent=root, parent_xform=offset),
+        ]
+        builder.add_articulation(joints)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            builder.add_joint_ball(root, child, parent_xform=offset)
+        return builder.finalize(device=device), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+    def kinematic_parent_of_another_articulation(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        bodies = []
+        for kinematic in (True, False):
+            bodies.append(builder.add_link(mass=1.0, inertia=inertia, is_kinematic=kinematic))
+            joint = builder.add_joint_prismatic(
+                -1, bodies[-1], axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            )
+            builder.add_articulation([joint])
+        builder.add_joint_ball(bodies[0], bodies[1])
+        return builder.finalize(device=device), [2.0**-13, 2.0**-13]
+
     for name, build, far in (
         ("prismatic root", prismatic_root, 256.0),
         ("roots under a jointless link", roots_under_a_jointless_link, 4096.0),
         ("anchor on a hinge axis", anchor_on_a_hinge_axis, 4096.0),
+        ("closure at a FREE child's COM", closure_at_a_free_child_com, 4096.0),
+        ("kinematic parent of another articulation", kinematic_parent_of_another_articulation, 4096.0),
     ):
-        active = []
+        active, rows = [], []
         for x in (0.0, far):
-            gaps, inv_norm = _first_step_closure_gaps(*build(x))
+            gaps, inv_norm, J = _first_step_closure_rows(*build(x))
             active.append(inv_norm > 0.0)
+            rows.append(J)
             with test.subTest(mechanism=name, x=x):
                 if name == "anchor on a hinge axis":
                     np.testing.assert_array_equal(inv_norm, 0.0)
@@ -5090,6 +5140,7 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
                     np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
         with test.subTest(mechanism=name):
             np.testing.assert_array_equal(active[1], active[0])
+            np.testing.assert_allclose(rows[1], rows[0], rtol=0.0, atol=1.0e-6)
 
 
 def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):

@@ -596,6 +596,7 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
                     wp.zeros(1, dtype=wp.int32, device=device),  # articulation_start
                     wp.zeros(1, dtype=wp.int32, device=device),  # joint_child
+                    wp.zeros(2, dtype=wp.int32, device=device),  # body_to_articulation
                 ],
                 outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint, lever_arms],
                 device=device,
@@ -695,11 +696,12 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     ints(qd_start),
                     wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * n_dofs, dtype=wp.spatial_vector, device=device),
                     wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
-                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # articulation_ref_t
                     wp.zeros(2, dtype=wp.vec3, device=device),  # joint pivots: both hinges at the origin
                     ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
                     ints([0]),  # articulation_start
                     ints([0]),  # joint_child
+                    ints([1 if prescribed else 0, 0]),  # body_to_articulation
                 ],
                 outputs=[
                     J,
@@ -809,6 +811,7 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
             ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
             zero,  # articulation_start
             zero,  # joint_child
+            ints([0, 0]),  # body_to_articulation
         ],
         outputs=[
             J,

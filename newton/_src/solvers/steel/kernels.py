@@ -4113,25 +4113,25 @@ def _walk_has_free_dof(
 
 @wp.func
 def _closure_anchor_parts(
-    art: int,
     body: int,
-    in_articulation: bool,
     anchor: wp.vec3,
     body_q: wp.array[wp.transform],
+    body_to_articulation: wp.array[int],
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
 ):
     """Split a closure anchor's world position [m] into a reference point and a small offset.
 
-    A body of articulation ``art`` (``in_articulation``) takes the articulation's reference and
-    its root-relative position (:func:`eval_body_relative_poses`); the world (``body < 0``) takes
-    the anchor itself; any other body takes its ``body_q`` position. The offset is the rest.
+    A body of an articulation takes that articulation's reference and its root-relative position
+    (:func:`eval_body_relative_poses`); the world (``body < 0``) takes the anchor itself; a body
+    outside every articulation takes its ``body_q`` position. The offset is the rest.
     """
     if body < 0:
         return anchor, wp.vec3(0.0, 0.0, 0.0)
     X = body_q[body]
     offset = wp.quat_rotate(wp.transform_get_rotation(X), anchor)
-    if in_articulation:
+    art = body_to_articulation[body]
+    if art >= 0:
         return articulation_ref_t[art], body_rel_t[body] + offset
     return wp.transform_get_translation(X), offset
 
@@ -4140,18 +4140,42 @@ def _closure_anchor_parts(
 def _closure_dof_point_velocity(S: wp.spatial_vector, joint_type: int, pivot: wp.vec3, point: wp.vec3) -> wp.vec3:
     """Velocity [m/s per unit qd] of ``point`` from one DOF with motion subspace ``S``.
 
-    ``point`` and ``pivot`` (the joint's rotation center) are relative to the articulation origin.
-    A rotation DOF turns ``point`` about ``pivot`` taken from root-relative poses: ``S`` places its
-    axis at the world position rounded to float32, which far from the origin would not match a
-    root-relative ``point``. FREE and DISTANCE twists are referenced at the origin itself.
+    ``point`` and ``pivot`` (the joint's rotation center: the child COM for FREE and DISTANCE) are
+    relative to the articulation origin. A rotation DOF turns ``point`` about ``pivot`` taken from
+    root-relative poses: ``S`` places its axis at the world position rounded to float32, which far
+    from the origin would not match a root-relative ``point``.
     """
     lin = wp.vec3(S[0], S[1], S[2])
     ang = wp.vec3(S[3], S[4], S[5])
     if (
-        joint_type == JointType.REVOLUTE or joint_type == JointType.BALL or joint_type == JointType.D6
+        joint_type == JointType.REVOLUTE
+        or joint_type == JointType.BALL
+        or joint_type == JointType.D6
+        or joint_type == JointType.FREE
+        or joint_type == JointType.DISTANCE
     ) and wp.length_sq(ang) > 0.0:
         return wp.cross(ang, point - pivot)
     return lin + wp.cross(ang, point)
+
+
+@wp.func
+def _closure_dof_pivot(
+    joint: int,
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_pivot_rel_t: wp.array[wp.vec3],
+    body_rel_t: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    origin: wp.vec3,
+) -> wp.vec3:
+    """Rotation center [m] of ``joint``'s DOFs relative to the articulation origin, from root-relative poses."""
+    type = joint_type[joint]
+    if type == JointType.FREE or type == JointType.DISTANCE:
+        # A FREE/DISTANCE twist turns about the child COM (see ``compute_link_kinematics``).
+        child = joint_child[joint]
+        return body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(body_q[child]), body_com[child]) - origin
+    return joint_pivot_rel_t[joint] - origin
 
 
 CONNECT_MAX_ROWS = 6
@@ -4189,6 +4213,7 @@ def populate_connect_J_for_size(
     joint_type: wp.array[int],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    body_to_articulation: wp.array[int],
     # outputs
     J_group: wp.array3d[float],
     world_row_type: wp.array2d[int],
@@ -4242,15 +4267,15 @@ def populate_connect_J_for_size(
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.
-    Each anchor is a reference plus a small offset: a body of the closure's articulation takes
-    the articulation reference and its root-relative position ``body_rel_t``; the world anchor
-    of a world-parent closure is its own reference; a body outside the articulation takes its
-    ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
+    Each anchor is a reference plus a small offset: a body of an articulation (the closure's, or
+    a kinematic parent's) takes that articulation's reference and its root-relative position
+    ``body_rel_t``; the world anchor of a world-parent closure is its own reference; a body
+    outside every articulation takes its ``body_q`` position. The large parts are subtracted first, which is exact for nearby points,
     and only then the offsets are added. The world poses of an articulation far from the origin
     carry the float32 rounding of its position, which the gap of two nearby anchors would
     inherit and the normalization above would amplify. A rotation DOF turns the anchors about its
-    joint's pivot from the same relative poses (``joint_pivot_rel_t``), so an anchor on a hinge
-    axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
+    joint's pivot from the same relative poses (``joint_pivot_rel_t``, or the child COM for FREE
+    and DISTANCE joints), so an anchor on a hinge axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
     each body's COM, for the force report.
     """
     tid = wp.tid()
@@ -4282,16 +4307,20 @@ def populate_connect_J_for_size(
         lever = wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), anchor_p - body_com[body_p])
         v_a = wp.spatial_top(twist) + wp.cross(wp.spatial_bottom(twist), lever)
     # Each anchor as a large reference part plus a small offset, measured in the frame of the
-    # articulation's reference point. The child is always in the articulation, the parent
-    # unless it is prescribed (see ``SolverSteel._build_connect_plan``).
+    # articulation's reference point.
     frame_t = articulation_ref_t[art]
     root = joint_child[articulation_start[art]]
     origin = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     big_a, small_a = _closure_anchor_parts(
-        art, body_p, not prescribed, anchor_p, body_q, body_rel_t, articulation_ref_t
+        body_p, anchor_p, body_q, body_to_articulation, body_rel_t, articulation_ref_t
     )
     big_b, small_b = _closure_anchor_parts(
-        art, body_c, True, wp.transform_get_translation(joint_X_c[joint]), body_q, body_rel_t, articulation_ref_t
+        body_c,
+        wp.transform_get_translation(joint_X_c[joint]),
+        body_q,
+        body_to_articulation,
+        body_rel_t,
+        articulation_ref_t,
     )
     rel_a = (big_a - frame_t) + small_a - origin
     rel_b = (big_b - frame_t) + small_b - origin
@@ -4328,14 +4357,18 @@ def populate_connect_J_for_size(
         else:
             curr = body_to_joint[body_p]
             while curr != -1:
-                pivot = joint_pivot_rel_t[curr] - origin
+                pivot = _closure_dof_pivot(
+                    curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+                )
                 for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
                     v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_a)
                     J_group[group_idx, slot, d - dof_start] += wp.dot(e, v)
                 curr = joint_ancestor[curr]
         curr = body_to_joint[body_c]
         while curr != -1:
-            pivot = joint_pivot_rel_t[curr] - origin
+            pivot = _closure_dof_pivot(
+                curr, joint_type, joint_child, joint_pivot_rel_t, body_rel_t, body_q, body_com, origin
+            )
             for d in range(joint_qd_start[curr], joint_qd_start[curr + 1]):
                 v = _closure_dof_point_velocity(joint_S_s[d], joint_type[curr], pivot, rel_b)
                 J_group[group_idx, slot, d - dof_start] -= wp.dot(e, v)
