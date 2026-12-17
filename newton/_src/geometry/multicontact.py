@@ -831,6 +831,19 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         return point
 
     @wp.func
+    def reproduces_witness(
+        center_error: wp.vec3,
+        depth_error: float,
+        length_sq: float,
+    ) -> bool:
+        """Check whether a contact reproduces the deepest center and depth.
+
+        Both tolerances are relative to ``length_sq``, the squared length of
+        the support edge being compared.
+        """
+        return wp.length_sq(center_error) <= 1.0e-8 * length_sq and depth_error * depth_error <= 1.0e-10 * length_sq
+
+    @wp.func
     def edge_spans_witness(
         start: wp.vec2,
         end: wp.vec2,
@@ -858,7 +871,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         point_b = body_projector_project(projector_b, point, normal)
         center_error = 0.5 * (point_a + point_b) - deepest_center
         depth_error = wp.dot(point_b - point_a, normal) - deepest_depth
-        return wp.length_sq(center_error) <= 1.0e-8 * length_sq and depth_error * depth_error <= 1.0e-10 * length_sq
+        return reproduces_witness(center_error, depth_error, length_sq)
 
     @wp.func
     def extract_4_point_contact_manifolds(
@@ -945,6 +958,12 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
+            # Scale the witness tolerances by the longest clipped edge.
+            edge_length_sq = float(0.0)
+            for i in range(loop_count):
+                edge = m_b[int(result[(i + 1) % loop_count])] - m_b[int(result[i])]
+                edge_length_sq = wp.max(edge_length_sq, wp.length_sq(edge))
+
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
             penetrating_mask = int(0)
@@ -958,6 +977,13 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # A clipped vertex at the deepest witness already writes its
+                # contact, for example the deepest corner of a tilted edge.
+                if reproduces_witness(
+                    contact_point_local - center_local, signed_distance - deepest_depth, edge_length_sq
+                ):
+                    redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -980,6 +1006,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 and should_include_deepest_contact(normal_dot)
                 and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
                 and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+                and not redundant
             ):
                 for i in range(loop_count):
                     j = (i + 1) % loop_count

@@ -379,6 +379,44 @@ def test_convex_contact_tilted_edge(test, device):
                 test.assertGreater(np.diff(np.sort(depths)[:2])[0], 1.0e-5)
 
 
+def test_convex_contact_tilted_edge_corner_witness(test, device):
+    """Omit the deepest witness when it lands on a clipped corner of a tilted box edge."""
+    # Poses from https://github.com/newton-physics/newton/issues/6124.
+    half = 0.9196429 / 2.0
+    for reduce_contacts in (True, False):
+        for y in (0.001, 0.003):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            cfg = builder.ShapeConfig(density=1000.0, mu=0.3, gap=0.1, margin=0.0)
+            support = builder.add_body(
+                xform=wp.transform(wp.vec3(0.0, 0.0, -2.0 * half), wp.quat_identity()), is_kinematic=True
+            )
+            builder.add_shape_box(
+                support,
+                hx=1.209,
+                hy=0.6045,
+                hz=half,
+                xform=wp.transform(wp.vec3(0.0, 0.0, half), wp.quat_identity()),
+                cfg=cfg,
+            )
+            rotation = np.array((0.4, y, 0.0, 1.0))
+            rotation /= np.linalg.norm(rotation)
+            cube = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.002), wp.quat(*rotation.tolist())))
+            builder.add_shape_box(cube, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+            model = builder.finalize(device=device)
+            state = model.state()
+            pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            points = np.hstack(
+                (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
+            )
+            with test.subTest(reduce_contacts=reduce_contacts, y=y):
+                # Both corners of the tilted edge penetrate and each is written once.
+                test.assertEqual(count, 2)
+                test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
+
+
 def test_convex_contact_sampled_line(test, device):
     """Keep the deepest contact when sampled endpoints lie below the supporting plane."""
     vertices = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 0.001], [0, -0.1, -0.1], [0, 0.1, -0.1]], dtype=np.float32)
@@ -594,6 +632,7 @@ for function in (
     test_convex_contact_bounded_refinement,
     test_convex_contact_sampled_line,
     test_convex_contact_tilted_edge,
+    test_convex_contact_tilted_edge_corner_witness,
     test_convex_contact_near_planar_face,
     test_convex_contact_witness_margin,
 ):
