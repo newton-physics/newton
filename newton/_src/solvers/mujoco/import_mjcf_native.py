@@ -91,6 +91,7 @@ def _transform(pos: np.ndarray, quat: np.ndarray) -> wp.transform:
 def _scale_spec(spec: mujoco.MjSpec, scale: float) -> None:
     import mujoco
 
+    spec.compiler.boundinertia *= scale**2
     for body in spec.bodies:
         body.pos[:] *= scale
         body.ipos[:] *= scale

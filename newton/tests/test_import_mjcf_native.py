@@ -1143,6 +1143,14 @@ class TestImportMjcfNative(unittest.TestCase):
         self.assertAlmostEqual(builder.body_mass[0], 3)
         self.assertEqual(builder.custom_attributes["mujoco:iterations"].values[0], 17)
         self.assertAlmostEqual(builder.custom_attributes["mujoco:tolerance"].values[-1], 0.0002)
+        bounded = newton.ModelBuilder()
+        bounded.add_mjcf(
+            '<mujoco><compiler boundinertia="0.1"/><worldbody><body><freejoint/>'
+            '<inertial pos="0 0 0" mass="1" diaginertia="1e-6 1e-6 1e-6"/></body></worldbody></mujoco>',
+            scale=0.1,
+            importer="native",
+        )
+        np.testing.assert_allclose(np.diag(np.asarray(bounded.body_inertia[0]).reshape(3, 3)), [1e-3] * 3, rtol=1e-6)
 
     def test_scaled_scalar_equalities(self):
         """Scale joint and tendon polynomials and preserve one-ended equality rows."""
