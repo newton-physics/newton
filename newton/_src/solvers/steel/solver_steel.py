@@ -114,7 +114,6 @@ from .kernels import (
     accumulate_sparse_diagonal_response_diag,
     accumulate_temporal_velocity,
     accumulate_torsion_wrenches_from_impulses,
-    adaptive_contact_reach,
     advance_temporal_contacts,
     advance_world_contact_counters,
     allocate_connect_slots,
@@ -555,12 +554,6 @@ def _finite_non_negative(name: str, value) -> float:
 def _optional_finite_non_negative(name: str, value) -> float | None:
     """Return ``None`` unchanged, otherwise :func:`_finite_non_negative`."""
     return None if value is None else _finite_non_negative(name, value)
-
-
-def _gap_gate(name: str, value) -> float | Literal["adaptive"] | None:
-    if isinstance(value, str) and value == "adaptive":
-        return "adaptive"
-    return _optional_finite_non_negative(name, value)
 
 
 def _velocity_drive_mode(name: str, value) -> str:
@@ -2355,7 +2348,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     enable_restitution = _ConstructionOption()
     restitution_velocity_threshold = _StepOption(_finite_non_negative)
     contact_speculative_scale = _StepOption(_finite_non_negative)
-    contact_gap_gate = _StepOption(_gap_gate)
+    contact_gap_gate = _StepOption(_optional_finite_non_negative)
     contact_friction_scale = _ConstructionOption()
     contact_friction_position_iterations = _ConstructionOption()
     contact_friction_gap_max = _FrictionGapOption()
@@ -2376,7 +2369,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_cached_response_body_max = _ConstructionOption()
     propagation_color_order = _ConstructionOption()
     parallel_contact_rows = _ConstructionOption()
-    reduce_contact_patches = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
@@ -2582,7 +2574,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_restitution: bool = True,
         restitution_velocity_threshold: float = 0.5,
         contact_speculative_scale: float = 1.0,
-        contact_gap_gate: float | Literal["adaptive"] | None = None,
+        contact_gap_gate: float | None = None,
         contact_friction_scale: float = 1.0,
         contact_friction_position_iterations: int = -1,
         contact_friction_gap_max: float | None = None,
@@ -2605,7 +2597,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         parallel_contact_rows: bool = False,
-        reduce_contact_patches: bool = False,
         drive_stiffness_theta: float = 1.0,
     ):
         """Create a Steel solver for a finalized model.
@@ -3016,9 +3007,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 keeps every contact. :attr:`~newton.ModelBuilder.ShapeConfig.gap` decides which
                 contacts the pipeline reports (also to sensors and other solvers); this gate only
                 decides which of them this solver solves. Numeric distances must be finite
-                and non-negative. Experimental ``"adaptive"`` estimates a gap each step from
-                free-body motion in each world. It can miss secondary impacts. See the
-                Steel guide for eligibility and limitations.
+                and non-negative.
             contact_friction_scale: Non-negative factor applied to every shape's friction
                 coefficient (:attr:`~newton.Model.shape_material_mu`) in the solver's copy of
                 the materials, refreshed at construction and by :meth:`notify_model_changed`
@@ -3225,13 +3214,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             propagation_cached_response_body_max: Capacity of the cached responses in
                 contact-active bodies of cache-eligible articulations per world; free bodies
                 do not count. At least 1.
-            reduce_contact_patches: Experimental reduction of propagation rows within large
-                friction patches. For two-anchor patches with at least 16 contacts, retain both
-                friction anchors, the deepest eligible contact, the extremes along six
-                tangent directions and every third patch member in contact order.
-                Contacts outside the friction footprint keep their rows. This preserves
-                collision matching but changes compliance, contact forces and tipping
-                behavior. Requires patch friction and propagation without contact torsion.
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
                 frequency-based contacts and patch friction. Solve up to eight rows per
                 pair in parallel from the same velocities for pairs with at least 64 rows
@@ -3604,15 +3586,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"propagation_color_order must be 'contact', 'longest_first', 'compact' or 'split', got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
-        self._reduce_contact_patches = bool(reduce_contact_patches)
-        if self._reduce_contact_patches and (
-            articulated_contact_response != "propagation"
-            or not self._friction_anchors_enabled
-            or self._contact_torsion_enabled
-        ):
-            raise ValueError(
-                "reduce_contact_patches requires propagation with patch friction and without contact torsion"
-            )
         self._parallel_contact_rows = bool(parallel_contact_rows)
         if self._parallel_contact_rows and (
             solve_mode != "colored"
@@ -4230,7 +4203,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     @property
     def _contact_gap_limit(self) -> float:
         """Largest gap [m] of a contact with rows, as the kernels read it."""
-        return self._contact_gap_gate if isinstance(self._contact_gap_gate, float) else float("inf")
+        return float("inf") if self._contact_gap_gate is None else self._contact_gap_gate
 
     @property
     def _friction_every_contact(self) -> bool:
@@ -7611,7 +7584,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def _allocate_common_buffers(self, model):
-        self._contact_reach = None
         if model.joint_count:
             self._mass_update_mask = wp.zeros((model.articulation_count,), dtype=wp.int32, device=model.device)
             self._v_hat = wp.zeros_like(model.joint_qd)
@@ -7740,7 +7712,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts, dtype=wp.vec2, device=device),
-            reduce_normals=self._reduce_contact_patches,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.
@@ -11657,45 +11628,6 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             self._reserve_rows(self._articulation_world_index, self._slot_counter, launch_drives)
 
-    def _adaptive_contact_reach(self, state: State, dt: float) -> wp.array | None:
-        """Keep all rows when a free-motion estimate cannot describe the scene."""
-        model = self.model
-        if (
-            self._contact_gap_gate != "adaptive"
-            or not model.shape_count
-            or not model.body_count
-            or self._free_rigid_body_count != model.body_count
-            or self._local_joints is not None
-            or self._has_contact_target_velocity
-            or self._contact_warmstart
-            or self._friction_anchors_enabled
-            or self._contact_compliance
-            or self._contact_speculative_scale <= 0.0
-        ):
-            return None
-        if self._contact_reach is None:
-            self._contact_reach = wp.empty(self._world_count + model.shape_count, dtype=float, device=model.device)
-        self._contact_reach[: self._world_count].zero_()
-        wp.launch(
-            adaptive_contact_reach,
-            dim=model.shape_count,
-            inputs=[
-                model.shape_body,
-                model.shape_transform,
-                model.shape_collision_radius,
-                model.body_com,
-                self._body_to_articulation,
-                self._art_to_world,
-                self._articulation_dof_start,
-                state.body_qd,
-                self._v_hat,
-                2.0 * dt / min(1.0, self._contact_speculative_scale),
-            ],
-            outputs=[self._contact_reach],
-            device=model.device,
-        )
-        return self._contact_reach
-
     def _stage4_build_rows(
         self,
         state_in: State,
@@ -12150,15 +12082,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     recovery_phi=recovery_phi,
                     dt=dt * patch_steps,
                 )
-            reach = self._adaptive_contact_reach(state_in, dt) if recovery is None else None
             self._compact_color_limit = None
-            if self._grid_coloring is not None and self._grid_coloring.group_pairs:
-                # Dense stacks can fill the whole parallel prefix even after
-                # compaction. The adaptive gap gate usually leaves fewer colors.
-                if self._propagation_color_order in ("compact", "split"):
-                    self._compact_color_limit = len(self._wide_color_passes) - 1
-                elif reach is not None:
-                    self._compact_color_limit = 12
+            if (
+                self._grid_coloring is not None
+                and self._grid_coloring.group_pairs
+                and self._propagation_color_order in ("compact", "split")
+            ):
+                self._compact_color_limit = len(self._wide_color_passes) - 1
             wp.launch(
                 allocate_world_contact_slots,
                 dim=contact_build_threads,
@@ -12189,7 +12119,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._propagation_max_constraints,
                     self._articulation_model_world,
                     self._contact_gap_limit,
-                    reach,
                     self._friction_gap,
                     self._friction_patches.view,
                     int(self._free_rigid_angular_rows),

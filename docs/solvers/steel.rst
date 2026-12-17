@@ -121,23 +121,6 @@ under load and sliding speeds on moving surfaces before enabling it in
 production. Smaller scenes and schedules without grouped pairs retain
 their ordinary sweep.
 
-For compound bodies with many coplanar contacts, the experimental
-``reduce_contact_patches=True`` option reduces the number of normal rows
-in the propagation solve. It requires patch friction without contact
-torsion. The collision pipeline keeps all contact points, so sticky
-matching remains available. Omitted rows contribute no impulse.
-
-For a patch with two anchors and at least 16 contacts, Steel keeps the
-anchors, the deepest eligible contact and the extreme eligible contacts
-along six directions in the tangent plane. To support distributed loads,
-it also keeps every third patch member in contact order, starting with
-the first. Changing contact order can therefore change which rows survive.
-Contacts outside the friction footprint retain their rows. Smaller patches
-retain all rows. The reduced footprint can miss a supporting corner and
-change compliance, drift and tilt. Check these quantities under
-representative loads before enabling reduction. The default keeps all
-normal rows.
-
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 
@@ -262,20 +245,6 @@ Steel reuses rows across substeps, a gap that closes during the step can
 delay friction until Steel rebuilds the rows. Check sliding and settling
 at the intended step size. The default ``None`` applies no distance limit
 to friction.
-
-For large piles of free bodies with point friction (``friction_anchor_beta=0.0``),
-``contact_gap_gate="adaptive"`` can reduce work when collision detection reports
-many separated pairs. Each step Steel estimates surface travel from current
-and force-predicted linear and angular velocities. It doubles the sum of both
-shapes' travel and an allowance of twice the fastest translation in their
-world. Smaller positive speculative scales increase this distance. Contacts
-outside it reserve no solver rows. Sensors still see every reported contact.
-
-This estimate can miss secondary impacts, particularly with large mass ratios.
-Filtering can also change row ordering. Leave the default ``None`` to retain
-all contacts. The adaptive mode retains all contacts for mixed articulations,
-standalone joints, prescribed motion, surface velocities, warm starts, friction
-patches, compliance, mesh recovery or a zero speculative scale.
 
 Standalone and temporary joints
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
