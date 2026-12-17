@@ -884,7 +884,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         wp.copy(out, self.mjw_data.solver_niter, count=self.mjw_data.nworld)
 
     def _require_solver_residual_support(self) -> None:
-        """Raise if the options changed after allocation so that the residual is no longer supported."""
+        """Raise if the options changed after allocation so that the residual is no longer supported.
+
+        Called from :meth:`step` before the backend advances its data.
+        """
         if not self._supports_solver_residual():
             raise ValueError(
                 "SOLVER_RESIDUAL is unsupported for the current solver options (integrator other than Euler or "
@@ -899,7 +902,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_solver_residual_cpu(self, observables: SolverBase.Observables) -> None:
         """Write the residual of :meth:`_update_solver_residual` for MuJoCo's C backend (host evaluation)."""
-        self._require_solver_residual_support()
         m, d = self.mj_model, self.mj_data
         value = 0.0
         if m.nv > 0:
@@ -921,7 +923,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Evaluated on the ``qacc`` returned by the constraint solve. MuJoCo Warp's implicit integrators advance
         with a separate array, so integration does not alter it.
         """
-        self._require_solver_residual_support()
         data, model = self.mjw_data, self.mjw_model
         self._allocate_solver_residual_scratch()
         # Report each MuJoCo world in the entry of the Newton world it simulates; a single
@@ -5772,8 +5773,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 the body state also writes the joint state. Native MuJoCo
                 (``use_mujoco_cpu=True``) reads and writes the joint and particle
                 state on every step.
+
+        Raises:
+            ValueError: If ``SOLVER_RESIDUAL`` is requested but the solver options changed after allocation
+                so that it is no longer supported. The step does not advance the simulation in that case.
         """
         self.validate_observables(observables, contacts)
+        if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
+            # Check before the backend advances its data, so a rejected step leaves the solver untouched.
+            self._require_solver_residual_support()
         in_flags, out_flags = int(state_in_flags), int(state_out_flags)
         read_joints = bool(in_flags & _JOINT_STATE_FLAGS)
         read_particles = bool(in_flags & _PARTICLE_STATE_FLAGS)

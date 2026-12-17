@@ -248,8 +248,8 @@ observable requires the Euler or implicitfast integrator, and on MuJoCo Warp the
 and no ``enable_sleeping``: the step in which a tree falls asleep zeroes its acceleration after the solve, so the
 value would be wrong for that step. It also requires ``noslip_iterations=0``: noslip rebuilds the acceleration from
 the updated constraint forces, so the expression then measures force balance and not convergence of the solve. It is
-unsupported in those configurations. Changing those options after allocating the observables makes the next step that updates the residual raise
-:class:`ValueError`. The C
+unsupported in those configurations. Changing those options after allocating the observables makes the next step that requests the residual raise
+:class:`ValueError` before it advances the simulation. The C
 backend simulates a single world and evaluates the value on the host after each step.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block

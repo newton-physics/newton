@@ -76,6 +76,11 @@ def _make_solver(model: newton.Model, **kwargs) -> SolverMuJoCo:
     return SolverMuJoCo(model, **options)
 
 
+def _sim_time(solver: SolverMuJoCo) -> float:
+    """Simulation time of the native MuJoCo data (first world on MuJoCo Warp)."""
+    return float(solver.mj_data.time) if solver.use_mujoco_cpu else float(solver.mjw_data.time.numpy()[0])
+
+
 def _first_step_residual(model: newton.Model, solver: SolverMuJoCo) -> np.ndarray:
     observables = solver.observables({RESIDUAL})
     state_in, state_out = model.state(), model.state()
@@ -184,14 +189,22 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
         self.assertIn(RESIDUAL, _make_solver(model, solver="newton").supported_observables)
 
     def test_step_rejects_options_changed_after_allocation(self):
-        """Raise at step time if noslip is enabled after the residual was allocated."""
-        model = _build_model()
-        solver = _make_solver(model, use_mujoco_cpu=True)
-        observables = solver.observables({RESIDUAL})
-        solver.mj_model.opt.noslip_iterations = 1
-        state_in, state_out = model.state(), model.state()
-        with self.assertRaisesRegex(ValueError, "noslip_iterations"):
-            solver.step(state_in, state_out, model.control(), None, DT, observables=observables)
+        """Raise before advancing if noslip is enabled after the residual was allocated, so a retry takes one step."""
+        for use_cpu in (True, False):
+            with self.subTest(use_mujoco_cpu=use_cpu):
+                model = _build_model()
+                solver = _make_solver(model, use_mujoco_cpu=use_cpu)
+                observables = solver.observables({RESIDUAL})
+                opt = solver.mj_model.opt if use_cpu else solver.mjw_model.opt
+                state_in, state_out, control = model.state(), model.state(), model.control()
+
+                opt.noslip_iterations = 1
+                with self.assertRaisesRegex(ValueError, "noslip_iterations"):
+                    solver.step(state_in, state_out, control, None, DT, observables=observables)
+                self.assertEqual(_sim_time(solver), 0.0)  # nothing advanced
+                opt.noslip_iterations = 0
+                solver.step(state_in, state_out, control, None, DT, observables=observables)
+                self.assertAlmostEqual(_sim_time(solver), DT, places=5)
 
     def test_no_scratch_on_cpu_backend(self):
         """Do not allocate the MuJoCo Warp scratch array on the C backend."""
