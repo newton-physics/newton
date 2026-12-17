@@ -6437,7 +6437,8 @@ def Xform "World"
         prim.SetCustomDataByKey("newton:requires", "newton-test-missing-oem>=1.0")
         with patch.dict(os.environ, {"NEWTON_ACTUATOR_PACKAGE_INDEX": "https://index.example/simple"}):
             with self.assertRaisesRegex(
-                ValueError, r"pip install --index-url https://index.example/simple 'newton-test-missing-oem>=1.0'"
+                ValueError,
+                r"pip install --index-url \"\$NEWTON_ACTUATOR_PACKAGE_INDEX\" 'newton-test-missing-oem>=1.0'",
             ):
                 parse_actuator_prim(prim)
 

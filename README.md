@@ -347,6 +347,7 @@ python -m newton.examples --describe robot_omniwheel
   </tr>
   <tr>
     <td align="center" width="33%">
+      <code>pip install newton/examples/actuators/custom_actuator_package</code><br>
       <code>python -m newton.examples actuators_oem_package</code>
     </td>
     <td align="center" width="33%">

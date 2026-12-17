@@ -3,7 +3,7 @@
     doc = "Servo catalog of a fictional vendor: calibrated actuators, attached to a robot joint by reference."
 )
 
-def NewtonActuator "ServoX200" (
+def NewtonActuator "ServoL" (
     prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
     customData = {
         dictionary newton = {
@@ -13,13 +13,29 @@ def NewtonActuator "ServoX200" (
 )
 {
     float custom:kpPos = 20.0
-    float custom:kpVel = 15.0
-    float custom:kiVel = 100.0
-    float custom:integralMax = 0.05
-    float newton:maxEffort = 12.0
+    float custom:kpVel = 400.0
+    float custom:kiVel = 4000.0
+    float custom:integralMax = 0.2
+    float newton:maxEffort = 330.0
 }
 
-def NewtonActuator "ServoX50" (
+def NewtonActuator "ServoM" (
+    prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
+    customData = {
+        dictionary newton = {
+            string requires = "custom-actuator>=0.1"
+        }
+    }
+)
+{
+    float custom:kpPos = 20.0
+    float custom:kpVel = 150.0
+    float custom:kiVel = 1500.0
+    float custom:integralMax = 0.2
+    float newton:maxEffort = 150.0
+}
+
+def NewtonActuator "ServoS" (
     prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
     customData = {
         dictionary newton = {
@@ -31,6 +47,6 @@ def NewtonActuator "ServoX50" (
     float custom:kpPos = 20.0
     float custom:kpVel = 3.0
     float custom:kiVel = 30.0
-    float custom:integralMax = 0.05
-    float newton:maxEffort = 4.0
+    float custom:integralMax = 0.2
+    float newton:maxEffort = 56.0
 }

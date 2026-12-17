@@ -310,10 +310,16 @@ def _get_requirements(prim) -> list[str]:
 def _check_requirements(prim, unknown_schemas: list[str]) -> None:
     """Raise if a package the prim requires is outdated, or missing while some of its schemas are unknown."""
     problems = []
-    for requirement in _get_requirements(prim):
+    requirements = _get_requirements(prim)
+    for requirement in requirements:
         installed, problem = check_requirement(requirement)
         if problem is not None and (installed or unknown_schemas):
             problems.append(problem)
+    if unknown_schemas and requirements and not problems:
+        raise ValueError(
+            f"Actuator prim '{prim.GetPath()}' applies {unknown_schemas}, which no loaded package provides, although "
+            f"the required packages {requirements} are installed; see the logged errors of the actuator packages"
+        )
     if problems:
         unknown = f" applies {unknown_schemas}, which no loaded package provides, and" if unknown_schemas else ""
         raise ValueError(f"Actuator prim '{prim.GetPath()}'{unknown} " + "; ".join(problems))
@@ -456,9 +462,12 @@ def _load_actuator_plugins() -> None:
             return
         _actuator_plugins["loaded"] = True
         for entry_point in actuator_entry_points():
+            registry = dict(_SCHEMA_REGISTRY)
             try:
                 entry_point.load()()
             except Exception as exc:
+                _SCHEMA_REGISTRY.clear()
+                _SCHEMA_REGISTRY.update(registry)
                 logger.error(
                     "Failed to load actuator package %r of entry point %r in group %r: %s",
                     entry_point.value,

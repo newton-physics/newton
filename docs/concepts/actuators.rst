@@ -1358,7 +1358,7 @@ has no target:
 
 .. code-block:: usda
 
-   def NewtonActuator "ServoX200" (
+   def NewtonActuator "ServoL" (
        prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
        customData = {
            dictionary newton = {
@@ -1368,7 +1368,7 @@ has no target:
    )
    {
        float custom:kpPos = 20.0
-       float newton:maxEffort = 12.0
+       float newton:maxEffort = 330.0
    }
 
 A robot attaches it to a joint with an actuator prim that references it and
@@ -1377,7 +1377,7 @@ targets the joint. Local opinions override the referenced values:
 .. code-block:: usda
 
    def NewtonActuator "ShoulderActuator" (
-       prepend references = @custom_servos.usda@</ServoX200>
+       prepend references = @custom_servos.usda@</ServoL>
    )
    {
        rel newton:targets = </World/Arm/Shoulder>
@@ -1385,10 +1385,22 @@ targets the joint. Local opinions override the referenced values:
 
 If an applied schema is unknown and the required package is not installed,
 or if an installed package does not match the required version, the import
-raises an error with the ``pip install`` command that fixes it. Newton takes
-the package index of that command from the environment variable
-``NEWTON_ACTUATOR_PACKAGE_INDEX``, e.g. SimReady's trusted index, and never
-from the asset. Requirements with a direct URL are rejected.
+raises an error with the ``pip install`` command that fixes it. If the
+environment variable ``NEWTON_ACTUATOR_PACKAGE_INDEX`` names a package index,
+e.g. SimReady's trusted index, the command installs from it; the index never
+comes from the asset. If a required package is installed but fails to provide
+the schemas the prim applies, the import raises an error as well. Requirements
+with a direct URL are rejected.
+
+For a user, the workflow is:
+
+1. Download the robot and the vendor's actuator assets, e.g. from SimReady, and
+   attach the actuators to the robot's joints as shown above.
+2. Import the robot with :meth:`ModelBuilder.add_usd`. If the required package
+   is missing, the error names the ``pip install`` command, e.g.
+   ``pip install --index-url "$NEWTON_ACTUATOR_PACKAGE_INDEX" 'custom-actuator>=0.1'``.
+3. Run that command once, then import the robot again. Newton finds the package
+   by itself; the user never imports it.
 
 The example ``python -m newton.examples actuators_oem_package`` contains such a
 package for a fictional vendor, with a cascaded servo control, and attaches its

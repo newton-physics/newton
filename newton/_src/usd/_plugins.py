@@ -19,7 +19,8 @@ registers the package's components, e.g. with :func:`newton.actuators.register_a
 
 ACTUATOR_PACKAGE_INDEX_ENV = "NEWTON_ACTUATOR_PACKAGE_INDEX"
 """Environment variable with the URL of the trusted package index of actuator packages, e.g. SimReady's.
-Messages about missing packages name it in the ``pip install`` command."""
+Messages about missing packages refer to it in the ``pip install`` command by name, as its value
+may contain credentials."""
 
 
 def actuator_entry_points() -> tuple[EntryPoint, ...]:
@@ -86,7 +87,8 @@ def check_requirement(requirement: str) -> tuple[bool, str | None]:
     if parsed.marker is not None and not parsed.marker.evaluate():
         return True, None
     index = os.environ.get(ACTUATOR_PACKAGE_INDEX_ENV)
-    command = shlex.join(["pip", "install", *(["--index-url", index] if index else []), requirement])
+    index_option = f'--index-url "${ACTUATOR_PACKAGE_INDEX_ENV}" ' if index else ""
+    command = f"pip install {index_option}{shlex.quote(requirement)}"
     try:
         installed = version(parsed.name)
     except PackageNotFoundError:

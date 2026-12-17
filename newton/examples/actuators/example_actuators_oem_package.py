@@ -24,15 +24,17 @@ The vendor also publishes the calibrated servos as the USD asset ``custom_servos
 any robot. Each servo applies ``CustomCascadeControlAPI`` together with Newton's
 ``NewtonMaxEffortClampingAPI`` and names the package in ``customData`` ``newton:requires``:
 without it, Newton reports the ``pip install`` command. The user attaches a servo to a joint of
-their own robot, here ``two_link_arm.usda``, by adding an actuator prim that references the
-servo and targets the joint. The code of this example is exactly what the user writes.
+their own robot, here a UR10, by adding an actuator prim that references the servo and targets
+the joint. The servos come in three sizes, ``ServoL``, ``ServoM`` and ``ServoS``, like the
+joints of the UR10. The user also replaces the robot's own joint drives with the servos and
+sets each joint's armature to the reflected rotor inertia of its servo. The code of this
+example is exactly what the user writes.
 
-The arm tracks sinusoidal shoulder and elbow trajectories against gravity. The red point is the
-target position of the hand.
+The UR10 tracks sinusoidal trajectories of all six joints against gravity.
 
 Success criteria:
-- Both joints follow their targets with an error below 0.02 rad after the first second.
-- The arm stays in its vertical plane.
+- All joints follow their targets with an error below 0.02 rad after the first second.
+- The robot stays above the ground.
 
 Runs (the first command stands in for the install from SimReady):
 - `pip install newton/examples/actuators/custom_actuator_package`
@@ -45,11 +47,20 @@ import warp as wp
 import newton
 import newton.examples
 
-AMPLITUDE = wp.constant(wp.vec2(0.6, 0.8))
-FREQUENCY = wp.constant(wp.vec2(0.5, 0.7))
-OFFSET = wp.constant(wp.vec2(-0.3, 0.6))
-LINK_LENGTH = 0.4
-SHOULDER_HEIGHT = 1.0
+HOME = wp.constant(wp.types.vector(6, float)(0.0, -1.2, 1.5, -1.9, -1.57, 0.0))
+AMPLITUDE = wp.constant(wp.types.vector(6, float)(0.8, 0.4, 0.5, 0.6, 0.6, 1.0))
+FREQUENCY = wp.constant(wp.types.vector(6, float)(0.2, 0.25, 0.3, 0.35, 0.4, 0.45))
+
+# Joints of the UR10 and the servo the user attaches to each, with the servo's reflected rotor
+# inertia from its datasheet.
+SERVOS = {
+    "base_link/shoulder_pan_joint": ("ServoL", 0.3),
+    "shoulder_link/shoulder_lift_joint": ("ServoL", 0.3),
+    "upper_arm_link/elbow_joint": ("ServoM", 0.2),
+    "forearm_link/wrist_1_joint": ("ServoS", 0.05),
+    "wrist_1_link/wrist_2_joint": ("ServoS", 0.05),
+    "wrist_2_link/wrist_3_joint": ("ServoS", 0.05),
+}
 
 
 @wp.kernel
@@ -58,19 +69,17 @@ def set_targets(
     dt: float,
     target_q: wp.array[float],
     target_qd: wp.array[float],
-    hand: wp.array[wp.vec3],
 ):
+    i = wp.tid()
     t = sim_time[0]
-    q = wp.vec2()
-    for i in range(2):
-        w = 2.0 * wp.pi * FREQUENCY[i]
-        q[i] = OFFSET[i] + AMPLITUDE[i] * wp.sin(w * t)
-        target_q[i] = q[i]
-        target_qd[i] = AMPLITUDE[i] * w * wp.cos(w * t)
-    x = LINK_LENGTH * (wp.cos(q[0]) + wp.cos(q[0] + q[1]))
-    z = SHOULDER_HEIGHT - LINK_LENGTH * (wp.sin(q[0]) + wp.sin(q[0] + q[1]))
-    hand[0] = wp.vec3(x, 0.0, z)
-    sim_time[0] = t + dt
+    w = 2.0 * wp.pi * FREQUENCY[i]
+    target_q[i] = HOME[i] + AMPLITUDE[i] * wp.sin(w * t)
+    target_qd[i] = AMPLITUDE[i] * w * wp.cos(w * t)
+
+
+@wp.kernel
+def advance_time(sim_time: wp.array[float], dt: float):
+    sim_time[0] = sim_time[0] + dt
 
 
 class Example:
@@ -82,17 +91,36 @@ class Example:
         self.sim_time = 0.0
         self.viewer = viewer
 
-        from pxr import Usd  # noqa: PLC0415
+        from pxr import Sdf, Usd, UsdPhysics  # noqa: PLC0415
 
-        stage = Usd.Stage.Open(newton.examples.get_asset("two_link_arm.usda"))
+        # The user's robot and the vendor's servo catalog, both downloaded USD assets.
+        robot = newton.utils.download_asset("universal_robots_ur10")
+        stage = Usd.Stage.Open(str(robot / "usd" / "ur10_instanceable.usda"))
         servos = newton.examples.get_asset("custom_servos.usda")
-        for joint, servo in (("Shoulder", "ServoX200"), ("Elbow", "ServoX50")):
-            actuator = stage.DefinePrim(f"/World/Arm/{joint}Actuator")
-            actuator.GetReferences().AddReference(servos, f"/{servo}")
-            actuator.CreateRelationship("newton:targets").SetTargets([f"/World/Arm/{joint}"])
 
+        for joint_path, (servo, armature) in SERVOS.items():
+            joint = stage.GetPrimAtPath(f"/ur10/{joint_path}")
+            joint.RemoveAPI(UsdPhysics.DriveAPI, "angular")
+            joint.CreateAttribute("newton:armature", Sdf.ValueTypeNames.Float).Set(armature)
+            name = joint.GetName().removesuffix("_joint")
+            actuator = stage.DefinePrim(f"/ur10/{name}_actuator")
+            actuator.GetReferences().AddReference(servos, f"/{servo}")
+            actuator.CreateRelationship("newton:targets").SetTargets([joint.GetPath()])
+
+        height = 1.2
         builder = newton.ModelBuilder()
-        builder.add_usd(stage)
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(
+            stage,
+            xform=wp.transform(wp.vec3(0.0, 0.0, height)),
+            enable_self_collisions=False,
+            hide_collision_shapes=True,
+        )
+        builder.add_shape_cylinder(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, height / 2)), half_height=height / 2, radius=0.08
+        )
+        builder.add_ground_plane()
+        builder.joint_q[:6] = [0.0, -1.2, 1.5, -1.9, -1.57, 0.0]
         self.model = builder.finalize()
 
         self.solver = newton.solvers.SolverMuJoCo(self.model)
@@ -104,12 +132,10 @@ class Example:
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
         self.device_time = wp.zeros(1, dtype=float)
-        self.hand_target = wp.zeros(1, dtype=wp.vec3)
-        self.hand_color = wp.array([wp.vec3(1.0, 0.1, 0.1)], dtype=wp.vec3)
         self.max_error = 0.0
 
         self.viewer.set_model(self.model)
-        self.viewer.set_camera(pos=wp.vec3(0.3, -1.4, 0.9), pitch=0.0, yaw=90.0)
+        self.viewer.set_camera(pos=wp.vec3(2.6, -2.6, 2.4), pitch=-15.0, yaw=135.0)
 
         self.graph = None
         if wp.get_device().is_cuda:
@@ -121,10 +147,11 @@ class Example:
         for _ in range(self.sim_substeps):
             wp.launch(
                 set_targets,
-                dim=1,
+                dim=6,
                 inputs=[self.device_time, self.sim_dt],
-                outputs=[self.control.joint_target_q, self.control.joint_target_qd, self.hand_target],
+                outputs=[self.control.joint_target_q, self.control.joint_target_qd],
             )
+            wp.launch(advance_time, dim=1, inputs=[self.device_time, self.sim_dt])
             self.control.joint_f.zero_()
             for actuator, act_state, next_act_state in zip(
                 self.model.actuators, self.act_states, self.next_act_states, strict=True
@@ -153,14 +180,13 @@ class Example:
         newton.examples.test_body_state(
             self.model,
             self.state_0,
-            "arm stays in its vertical plane",
-            lambda q, qd: abs(q[1]) < 1e-3,
+            "robot stays above the ground",
+            lambda q, qd: q[2] > 0.0,
         )
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_points("/hand_target", self.hand_target, 0.03, self.hand_color)
         self.viewer.end_frame()
 
 
