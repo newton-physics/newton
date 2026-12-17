@@ -21033,7 +21033,12 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
 
 
 def _tangent_projection(
-    *, staged: bool = False, parallel: bool = False, cooperative: bool = False, cached: bool = False
+    *,
+    staged: bool = False,
+    parallel: bool = False,
+    cooperative: bool = False,
+    cached: bool = False,
+    patches: bool = False,
 ) -> str:
     """Project a fixed-normal tangent pair using the sweep's velocity storage."""
     sibling = "off + 1" if parallel else "world_base + (parent_idx + 2)"
@@ -21082,7 +21087,7 @@ def _tangent_projection(
         source += f"""
         const float* fp = unit_friction_setup.data + (parent_idx / 3) * {PROPAGATION_UNIT_FRICTION_SETUP};
         float2 pair = friction_pair_solve(fp[0], fp[1], fp[2], fp[3], fp[4],
-            residual, sibling_residual, old_impulse, other, radius, omega);
+            residual, sibling_residual, old_impulse, other, radius, omega, {"true" if patches else "false"});
         """
     else:
         source += f"""
@@ -21294,7 +21299,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
 
     global_pair = (
-        _tangent_projection(cached=free_pairs)
+        _tangent_projection(cached=free_pairs, patches=friction_patches)
         + """
                         if (ba >= 0) {
                             for (int k = 0; k < 6; ++k) {
