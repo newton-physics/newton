@@ -1157,13 +1157,24 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
     # Shrinking this long, thin pair makes Warp snap both planes together.
     slender = np.array([(0, 0, 0), (128, 0, 0), (0, 0.01, 0.001)] * 2, dtype=np.float32)
     slender[3:, 2] += 2.0e-6
-    # Translation in FP32 can round either of these gaps to zero even
-    # when the plane tests are well separated in the second case.
-    flat = np.array([(-1, 1, 0), (1, -1, 0), (-1, -1, 0), (0, 0, 0), (1, 1, 0), (1, 0, 0)], dtype=np.float32)
-    edge = np.array([(-1, -1, 0), (1, -1, 0), (-1, 1, 0), (0, 0, -1), (0, 0, 1), (1, 0, 1)], dtype=np.float32)
-    touching = flat.copy()
-    flat[3, :2] = 2.0**-24
-    edge[3:5, 0] = 2.0**-25
+    # Both pairs touch at the origin. Scaling by 64/5 or 64/10 rounds
+    # the vertex or edge off the other triangle, even in FP64.
+    flat = np.array([(1, -1, 0), (-3, 3, 0), (-3, -1, 0), (0, 0, 0), (2, 0, 0), (0, 1, 0)], dtype=np.float32)
+    edge = np.array([(-1, -1, 0), (1, -1, 0), (-1, 1, 0), (0, 0, -8), (0, 0, 2), (1, 0, 1)], dtype=np.float32)
+    # The two diagonals cross at x = y = 1024/1025. Comparing rounded
+    # interval endpoints can lose this touch even with exact scaling.
+    diagonal = np.array(
+        [(0, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 2.0**-12), (1, 0, 1), (1, 1, -(2.0**-22))], dtype=np.float32
+    )
+    # Distinct vertex indices coincide at (-1, 0, 1).
+    coincident = np.array(
+        [(-1, 0, 1), (1, -1, 0), (0, 1, 1), (-2, 0, 2.0**-21), (-1, 0, 1), (1, 1, -1)], dtype=np.float32
+    )
+    # Translation in FP32 can round either of these gaps to zero.
+    flat_gap = flat.copy()
+    flat_gap[3, :2] = 2.0**-24
+    edge_gap = edge.copy()
+    edge_gap[3:5, 0] = 2.0**-25
     for name, points, expected, scales in (
         ("disjoint", vertices, [0, 0], (1.0, 0.001)),
         ("parallel", parallel, [0, 0], (1.0, 0.001)),
@@ -1173,9 +1184,12 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
         ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
         ("tilted", tilted, [0, 0], (1.0,)),
         ("slender", slender, [0, 0], (1.0,)),
-        ("touching", touching, [1, 1], (1.0,)),
-        ("flat gap", flat, [0, 0], (1.0,)),
-        ("edge gap", edge, [0, 0], (1.0,)),
+        ("flat touch", flat, [1, 1], (1.0,)),
+        ("edge touch", edge, [1, 1], (1.0,)),
+        ("diagonal touch", diagonal, [1, 1], (1.0,)),
+        ("coincident vertices", coincident, [1, 1], (1.0,)),
+        ("flat gap", flat_gap, [0, 0], (1.0,)),
+        ("edge gap", edge_gap, [0, 0], (1.0,)),
     ):
         for scale in scales:
             with test.subTest(pair=name, scale=scale):

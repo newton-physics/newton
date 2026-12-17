@@ -1507,6 +1507,55 @@ def _triangle_separates(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.ve
     )
 
 
+@wp.func
+def _triangle_plane_sides(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d):
+    n = wp.cross(b - a, c - a)
+    return wp.vec3d(wp.dot(n, p - a), wp.dot(n, q - a), wp.dot(n, r - a))
+
+
+@wp.func
+def _interval_outside_edge(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, side: wp.float64):
+    # AB and CA cross the opposite plane in opposite directions. These
+    # signed volumes test whether both crossings lie outside edge PQ.
+    ab = wp.dot(wp.cross(b - a, p - a), q - a)
+    ca = wp.dot(wp.cross(a - c, p - c), q - c)
+    return ab * side > wp.float64(0.0) and ca * side < wp.float64(0.0)
+
+
+@wp.func
+def _triangles_intersect(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d, span: wp.float64
+):
+    abc = _triangle_plane_sides(p, q, r, a, b, c)
+    pqr = _triangle_plane_sides(a, b, c, p, q, r)
+    # Only use strict signs clear of both Warp's plane tolerance and the
+    # cubic roundoff bound from _triangle_separates, here in FP64.
+    guard = wp.max(wp.float64(1.0e-6), wp.float64(32.0 * 2.220446049250313e-16) * span * span * span)
+    if wp.min(wp.min(wp.abs(abc)), wp.min(wp.abs(pqr))) <= guard:
+        # Distinct indices can share a position even after adjacency filtering.
+        if a == p or a == q or a == r or b == p or b == q or b == r or c == p or c == q or c == r:
+            return True
+        return wp.intersect_tri_tri(a, b, c, p, q, r) != 0
+    if wp.min(abc) * wp.max(abc) > wp.float64(0.0) or wp.min(pqr) * wp.max(pqr) > wp.float64(0.0):
+        return False
+
+    # Both triangles straddle the opposite plane. Rotate ABC so AB and
+    # CA cross PQR, then test the resulting segment against PQR's edges.
+    # Rounding two equal endpoints independently can lose an edge touch.
+    side = abc[0]
+    if abc[0] * abc[1] > wp.float64(0.0):
+        a, b, c = c, a, b
+        side = abc[2]
+    elif abc[0] * abc[2] > wp.float64(0.0):
+        a, b, c = b, c, a
+        side = abc[1]
+    return not (
+        _interval_outside_edge(a, b, c, p, q, side)
+        or _interval_outside_edge(a, b, c, q, r, side)
+        or _interval_outside_edge(a, b, c, r, p, side)
+    )
+
+
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
     bvh_id: wp.handle,
@@ -1560,9 +1609,6 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        # Warp zeros unnormalized plane evaluations below 1e-6. Growing
-        # the span to 64 puts this below 4e-12 of the cubed span. Never
-        # shrink a large pair, which would loosen the tolerance.
         other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
         origin = wp.min(lower, other_lower)
         extent = wp.max(upper, other_upper) - origin
@@ -1575,16 +1621,24 @@ def triangle_triangle_collision_detection_kernel(
         if _triangle_separates(v1, v2, v3, u1, u2, u3, span) or _triangle_separates(u1, u2, u3, v1, v2, v3, span):
             continue
 
+        # Warp zeros plane evaluations below 1e-6. A span of at least 64
+        # keeps this below 4e-12 of the cubed span. Doubling preserves
+        # exact touches that rounding by an arbitrary scale can separate.
+        scale = wp.float64(1.0)
+        while span < 64.0:
+            span *= 2.0
+            scale *= wp.float64(2.0)
+
         # Promote before translation so a sub-ULP gap survives the shift.
         origin64 = wp.vec3d(origin)
-        scale = wp.max(wp.float64(1.0), wp.float64(64.0) / wp.float64(span))
-        if wp.intersect_tri_tri(
+        if _triangles_intersect(
             (wp.vec3d(v1) - origin64) * scale,
             (wp.vec3d(v2) - origin64) * scale,
             (wp.vec3d(v3) - origin64) * scale,
             (wp.vec3d(u1) - origin64) * scale,
             (wp.vec3d(u2) - origin64) * scale,
             (wp.vec3d(u3) - origin64) * scale,
+            wp.float64(span),
         ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
