@@ -9072,7 +9072,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
-                self._friction_patches.store(patch_input)
+                self._friction_patches.store(patch_input, contacts.rigid_contact_count)
             else:
                 self._friction_patches.previous.valid.zero_()
         if self._contact_warmstart and not keep_rows:

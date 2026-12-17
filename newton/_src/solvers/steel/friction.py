@@ -155,7 +155,7 @@ FRICTION_PAIR_CUDA = """
     };
     const auto friction_pair_solve = [](
         float scale, float largest, float smallest, float vx, float vy,
-        float r0, float r1, float old0, float old1, float radius, float omega, bool reuse_radius = false) {
+        float r0, float r1, float old0, float old1, float radius, float omega, bool fast_newton = false) {
         if (radius <= 0.0f) return make_float2(0.0f, 0.0f);
         float r0_rotated = (vx*r0 + vy*r1) / scale;
         float r1_rotated = (-vy*r0 + vx*r1) / scale;
@@ -186,14 +186,16 @@ FRICTION_PAIR_CUDA = """
             float hi = sqrtf(b0*b0 + b1*b1) / radius;
             if (hi > 0.0f) {
                 lo = fmaxf(fmaxf(hi-largest, fabsf(b1)/radius-smallest), 0.0f);
-                // The split sweep reuses the radius reciprocal in the Newton proposals.
+                // Only split patch sweeps use approximate division inside Newton iterations.
+                // Keep the convergence test and the bisection fallback at full precision.
+                const auto divide = [=](float a, float b) { return fast_newton ? __fdividef(a, b) : a / b; };
                 // Subtract first to retain the residual near the friction boundary.
-                const float inv_radius = reuse_radius ? 1.0f / radius : 0.0f;
+                const float inv_radius = fast_newton ? 1.0f / radius : 0.0f;
                 float alpha = lo;
                 bool converged = false;
                 for (int iteration = 0; iteration < 8; ++iteration) {
-                    float inv0 = 1.0f / (largest+alpha);
-                    float inv1 = smallest+alpha > 0.0f ? 1.0f / (smallest+alpha) : 0.0f;
+                    float inv0 = divide(1.0f, largest+alpha);
+                    float inv1 = smallest+alpha > 0.0f ? divide(1.0f, smallest+alpha) : 0.0f;
                     float tx = old_x - (r0_rotated + alpha*old_x)*inv0;
                     float ty = old_y - (r1_rotated + alpha*old_y)*inv1;
                     float norm = sqrtf(tx*tx + ty*ty);
@@ -206,8 +208,8 @@ FRICTION_PAIR_CUDA = """
                     else hi = alpha;
                     float slope = tx*tx*inv0 + ty*ty*inv1;
                     float candidate = alpha;
-                    const float error = reuse_radius ? (norm-radius)*inv_radius : norm/radius-1.0f;
-                    if (slope > 0.0f) candidate = alpha + error*norm*norm/slope;
+                    const float error = fast_newton ? (norm-radius)*inv_radius : norm/radius-1.0f;
+                    if (slope > 0.0f) candidate = alpha + divide(error*norm*norm, slope);
                     alpha = 0.5f * (lo+hi);
                     if (candidate > lo && candidate < hi) alpha = candidate;
                 }
