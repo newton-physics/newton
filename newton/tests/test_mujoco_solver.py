@@ -3062,7 +3062,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         # A massless body's inertia still reaches MuJoCo Warp, so it must be finite.
         model = build(2)
         body_inertia = model.body_inertia.numpy()
-        body_inertia[2] = np.inf
+        body_inertia[2, 0, 1] = body_inertia[2, 1, 0] = np.inf
         model.body_inertia.assign(body_inertia)
         with self.assertRaisesRegex(ValueError, r"Bodies \[2\] have a non-finite inertia"):
             SolverMuJoCo(model, disable_contacts=True)
