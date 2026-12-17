@@ -3361,14 +3361,11 @@ def accumulate_connect_wrenches_from_impulses(
     body_p = connect_body_p[k]
     body_c = connect_body_c[k]
     joint = connect_joint[k]
-    p_a = wp.transform_get_translation(joint_X_p[joint])
-    if body_p >= 0:
-        p_a = wp.transform_point(body_q[body_p], p_a)
-    p_b = wp.transform_point(body_q[body_c], wp.transform_get_translation(joint_X_c[joint]))
-    if connect_at_midpoint[k] != 0:
-        p_a = 0.5 * (p_a + p_b)
-        p_b = p_a
     parent_in_articulation = body_p >= 0 and body_to_articulation[body_p] == connect_art[k]
+    # A parent outside the articulation is prescribed, so its rows keep its own world anchor.
+    p_a = wp.transform_get_translation(joint_X_p[joint])
+    if body_p >= 0 and not parent_in_articulation:
+        p_a = wp.transform_point(body_q[body_p], p_a)
     origin = articulation_origin[connect_art[k]]
     arm_a = wp.vec3(0.0)
     if parent_in_articulation:
