@@ -3245,10 +3245,11 @@ class TestModelJoints(unittest.TestCase):
                     builder.add_joint_fixed(parent=p, child=c, label="fix")
                     with self.assertWarnsRegex(UserWarning, "undefined semantics"):
                         builder.add_joint_ball(parent=p, child=c, label="ball")
-                keep = ["fix"] if order == "fixed_kept_first" else []
-                # "fix" parallels the child's free joint, so it is a FIXED loop-closing joint.
-                with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('fix'\)"):
-                    builder.collapse_fixed_joints(joints_to_keep=keep)
+                if order == "fixed_kept_first":
+                    builder.collapse_fixed_joints(joints_to_keep=["fix"])
+                else:
+                    with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('fix'\)"):
+                        builder.collapse_fixed_joints()
                 model = builder.finalize(device="cpu")
                 self.assertEqual(model.body_label, ["parent", "child"])
                 for label in ("fix", "ball"):
@@ -3896,9 +3897,9 @@ class TestModelJoints(unittest.TestCase):
 
     def test_collapse_preserves_standalone_world_joint(self):
         """Enter the hinge chain through its standalone free joint before either closing weld."""
-        for weld_to_world in (False, True):
+        for weld_to_world, keep in ((False, False), (True, False), (True, True)):
             for labels in (["root", "link", "tip"], ["tip", "link", "root"]):
-                with self.subTest(weld_to_world=weld_to_world, labels=labels):
+                with self.subTest(weld_to_world=weld_to_world, keep=keep, labels=labels):
                     builder = ModelBuilder()
                     inertia = wp.mat33(np.eye(3))
                     bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
@@ -3908,15 +3909,52 @@ class TestModelJoints(unittest.TestCase):
                         [builder.add_joint_revolute(root, link), builder.add_joint_revolute(link, tip)]
                     )
                     parent, child = (-1, tip) if weld_to_world else (tip, root)
-                    builder.add_joint_fixed(parent, child, label="weld")
+                    weld = builder.add_joint_fixed(parent, child, label="weld")
 
-                    with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
-                        builder.collapse_fixed_joints()
+                    if keep:
+                        result = builder.collapse_fixed_joints(joints_to_keep=["weld"])
+                        self.assertEqual(builder.joint_label[result["joint_remap"][weld]], "weld")
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
+                            builder.collapse_fixed_joints()
                     model = builder.finalize(device="cpu")
 
                     self.assertEqual(model.body_label, labels)
-                    np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, root, link])
-                    np.testing.assert_array_equal(model.joint_child.numpy(), [root, link, tip])
+                    expected = [(-1, root), (root, link), (link, tip)]
+                    if keep:
+                        expected.append((parent, child))
+                    np.testing.assert_array_equal(
+                        np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy())), expected
+                    )
+
+    def test_collapse_enters_closed_chain_through_deferred_joint(self):
+        """A deferred ball joint connects the base to a chain with no ordinary traversal root."""
+        for parent, child, keep in (("base", "root", False), ("root", "base", True), ("base", "link", False)):
+            with self.subTest(parent=parent, child=child, keep=keep):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                # Put the tip first so that body order alone cannot identify the root.
+                labels = ["base", "tip", "link", "root"]
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                base, root, link, tip = bodies["base"], bodies["root"], bodies["link"], bodies["tip"]
+                builder.add_articulation([builder.add_joint_free(base)])
+                builder.add_articulation(
+                    [builder.add_joint_revolute(root, link), builder.add_joint_revolute(link, tip)]
+                )
+                builder.add_joint_ball(bodies[parent], bodies[child])
+                weld = builder.add_joint_fixed(tip, root, label="weld")
+
+                result = builder.collapse_fixed_joints(joints_to_keep=[weld] if keep else [])
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                self.assertEqual(weld in result["joint_remap"], keep)
+                expected = [(-1, base), (root, link), (link, tip), (bodies[parent], bodies[child])]
+                if keep:
+                    expected.append((tip, root))
+                np.testing.assert_array_equal(
+                    np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy())), expected
+                )
 
     def test_collapse_preserves_loop_to_articulation_root(self):
         """A standalone world joint can support a loop child that only parents articulated joints."""

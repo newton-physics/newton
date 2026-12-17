@@ -8922,8 +8922,9 @@ class ModelBuilder:
                 the collapse process.
 
         Note:
-            A fixed body is retained when merging it would give a non-fixed
-            loop-closing joint identical endpoints or the world as its child.
+            Collapse keeps a body frame when a surviving loop joint would
+            otherwise have identical endpoints or the world as its child.
+            Use ``joints_to_keep`` to preserve a fixed loop closure.
 
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
@@ -8934,6 +8935,14 @@ class ModelBuilder:
         if self._body_variants:
             raise NotImplementedError("collapse_fixed_joints() does not support bodies with variants.")
         joints_to_keep = set(joints_to_keep or ())
+        kept_fixed = set()
+        if joints_to_keep:
+            kept_fixed = {
+                j
+                for j in range(self.joint_count)
+                if self.joint_type[j] == JointType.FIXED
+                and (j in joints_to_keep or self.joint_label[j] in joints_to_keep)
+            }
 
         articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
         articulated_parents = {self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
@@ -8965,6 +8974,7 @@ class ModelBuilder:
             for j in range(self.joint_count)
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
+            and j not in kept_fixed
             and j not in equality_joints
             and (self.joint_child[j] in articulated_children or self.joint_child[j] in standalone_roots)
         ]
@@ -9011,7 +9021,7 @@ class ModelBuilder:
         joint_data = {}
         deferred_loops = []
         loop_neighbors: dict[int, set[int]] = {}
-        world_welds = set()
+        bodies_requiring_body_frame = standalone_roots.copy()
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
@@ -9074,33 +9084,30 @@ class ModelBuilder:
                     }
                 )
 
-            # Following a loop before the child's articulation reaches it can displace
-            # the tree joint. Resolve both endpoints after the tree has been collapsed.
-            if (
-                self.joint_articulation[i] < 0
-                and child in articulated_bodies
-                and self.joint_type[i] != JointType.FIXED
-                and not (parent == -1 and child in standalone_roots)
-            ):
-                deferred_loops.append(data)
+            # A standalone world joint can enter an articulation at its root,
+            # but must not displace an articulated joint at the chain's tip.
+            standalone = self.joint_articulation[i] < 0
+            if parent == -1:
+                defer = standalone and child in articulated_children
+            else:
+                defer = standalone and child in articulated_bodies and self.joint_type[i] != JointType.FIXED
+
+            if i in kept_fixed or (defer and self.joint_type[i] != JointType.FIXED):
+                bodies_requiring_body_frame.add(child)
                 loop_neighbors.setdefault(parent, set()).add(child)
                 loop_neighbors.setdefault(child, set()).add(parent)
+
+            if defer:
+                deferred_loops.append(data)
             else:
-                if parent == -1 and child in articulated_children and self.joint_articulation[i] < 0:
-                    world_welds.add(child)
                 body_children[parent].append(child)
                 joint_data.setdefault((parent, child), []).append(data)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
-        # Prefer existing tree paths, then standalone roots, then world welds
-        # that would otherwise reach the tip of a chain before its root.
-        if standalone_roots:
-            body_children[-1].sort(key=lambda body: (body in world_welds, body in standalone_roots))
 
         # Preserve body frames still required by constraints when collapsing into world.
-        bodies_requiring_body_frame = standalone_roots | {joint["child"] for joint in deferred_loops}
         for body1, body2 in zip(
             self._eq_list("equality_constraint_body1"),
             self._eq_list("equality_constraint_body2"),
@@ -9132,7 +9139,9 @@ class ModelBuilder:
             # Loop-closing joints: the child was already visited via another path (or the
             # pair has parallel joints). Retain them without re-processing the child body.
             for loop_joint in joints_for_pair:
-                if loop_joint["type"] == JointType.FIXED or loop_joint["original_id"] in retained_loop_joint_ids:
+                if loop_joint["type"] == JointType.FIXED and loop_joint["original_id"] not in kept_fixed:
+                    continue
+                if loop_joint["original_id"] in retained_loop_joint_ids:
                     continue
                 retained_loop_joint_ids.add(loop_joint["original_id"])
                 loop_joint["parent_xform"] = incoming_xform * loop_joint["parent_xform"]
@@ -9167,7 +9176,7 @@ class ModelBuilder:
                 )
 
             # Don't merge fixed joints listed in joints_to_keep list
-            joint_in_keep_list = joint["label"] in joints_to_keep or joint["original_id"] in joints_to_keep
+            joint_in_keep_list = joint["original_id"] in kept_fixed
 
             if should_skip_merge and joint["type"] == JointType.FIXED:
                 if verbose:
@@ -9310,11 +9319,14 @@ class ModelBuilder:
         # (e.g. when no PhysicsArticulationRootAPI exists but joints are present).
         children_in_joints = {c for p, cs in body_children.items() if p >= 0 for c in cs}
 
-        for body_id in range(self.body_count):
+        # Visit ordinary roots first. A back weld can give every body in a
+        # disconnected component an incoming edge. In that case prefer the
+        # articulation root, then cover any remaining cycle. Either endpoint
+        # of a deferred joint can belong to such a component.
+        remaining = [body for body in range(self.body_count) if not visited[body]]
+        remaining.sort(key=lambda body: (body in children_in_joints, body in articulated_children))
+        for body_id in remaining:
             if visited[body_id]:
-                continue
-            if body_id in children_in_joints:
-                # Not a root — will be visited when its parent root is processed.
                 continue
             # This body is a root of a disconnected subtree (or an isolated body).
             new_id = len(retained_bodies)
