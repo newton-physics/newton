@@ -528,3 +528,16 @@ soft bodies, use attachments or kinematic particles (see
 absolute, so damping values tuned for older releases, where damping scaled with
 stiffness, need to be converted: multiply the old value by the paired stiffness or
 penalty coefficient.
+
+Rigid objects pass through my cloth with VBD. What should I check?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, rigid shapes collide only with the cloth's vertices, so an edge,
+corner, or thin rigid feature can pass between the vertices of a cloth
+triangle. Create the :class:`~newton.CollisionPipeline` with
+``enable_rigid_soft_full_surface_contact=True`` to add contacts against cloth
+edges and faces; the option belongs to the collision pipeline, not to
+:class:`~newton.solvers.SolverVBD`, and only VBD consumes these contacts. If
+objects still cross the cloth between collision detections, also pass
+``rigid_soft_enable_dat=True`` to :class:`~newton.solvers.SolverVBD`. See
+:ref:`full-surface-mesh-contact-costs` and :ref:`vbd-contact-handling`.
