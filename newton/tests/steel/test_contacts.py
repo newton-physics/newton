@@ -1715,7 +1715,16 @@ def test_sleeping_contact_f_keeps_the_torque(test, device):
     count = int(scene.contacts.rigid_contact_count.numpy()[0])
     match = scene.contacts.rigid_contact_match_index.numpy()[:count]
     test.assertTrue((match >= 0).all())
-    np.testing.assert_array_equal(scene.observables.contact_f.numpy()[:count], recorded[match])
+    published = scene.observables.contact_f.numpy()[:count].copy()
+    np.testing.assert_array_equal(published, recorded[match])
+    # The step must record the whole wrench, so the next step still carries the torque.
+    np.testing.assert_array_equal(history.numpy()[:count], published)
+    scene.step()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+    test.assertTrue((match >= 0).all())
+    np.testing.assert_array_equal(scene.observables.contact_f.numpy()[:count], published[match])
 
 
 def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
