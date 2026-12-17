@@ -1051,12 +1051,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
             They run in a fixed host loop when CUDA conditional graphs
             are unavailable.
-
-            The USD importer reads an explicitly authored ``"tgs"`` token
-            in ``newton:mpm:rheologySolvers``. The allowed tokens in
-            ``newton-usd-schemas`` 0.9.0 omit it, so schema-driven tools
-            may not offer this option. Use the Python configuration to
-            select TGS in that case.
         """
         warmstart_mode: Literal["none", "auto", "particles", "grid", "smoothed"] = "auto"
         """Warmstart mode to use for the rheology solver.
