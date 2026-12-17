@@ -113,6 +113,14 @@ can inherit ``model.vbd`` settings.
        go, and the radius cap of 0.5 x this x query radius.
      - Rarely; DAT damping with a query radius you cannot raise.
      - Values near 1 leave no safety for detection error.
+   * - ``particle_contact_initialization`` (False)
+     - Predict the initial displacement from current contact gaps, masses,
+       stiffnesses and friction.
+     - Resting layers jitter or a supported sheet slides too slowly at low
+       iteration counts. See :ref:`vbd-jitter-pipeline`.
+     - Adds four contact sweeps (32 with self-contact) and 80 bytes per
+       candidate slot. A drape can slip too far and a gripper can release
+       the cloth late.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
@@ -881,9 +889,20 @@ Work through these steps in order and stop at the first one that fixes it.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
-4. Increasing the iterations or the collision detection frequency also helps,
-   but both increase the computational cost. Only use them as the last resort.
-   Iterations: ``iterations``. Detection frequency: set the self-contact slot
+4. Increase ``iterations`` at the same time step to get a reference. For a
+   drape or a grasp, check how far the cloth slips and when it releases.
+   Only the full iterations transmit tension through the sheet and resolve
+   two-way contact with the gripper.
+
+   If resting layers still jitter at your original iteration count and
+   disabling friction reduces the jitter, compare
+   ``particle_contact_initialization=True`` at that count with spending
+   the same time on more iterations. Measure both frame time and motion
+   during a stationary interval. Check slip and release against the
+   reference before using the predictor for manipulation.
+   Raising ``friction_epsilon`` changes the friction law and may weaken a grasp.
+5. If the contact set changes during the solve, try more frequent collision
+   detection. This also increases the cost. Set the self-contact slot
    to the ``ITERATIONS`` schedule and give it a frequency,
 
    .. code-block:: python

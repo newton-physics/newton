@@ -44,7 +44,7 @@ from ..solver import SolverBase
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
-from . import particle_vbd_kernels, rigid_vbd_kernels, self_contact, vbd_coupling_kernels
+from . import contact_predictor, particle_vbd_kernels, rigid_vbd_kernels, self_contact, vbd_coupling_kernels
 from .joint_mimic_kernels import (
     JointMimicData,
     accumulate_joint_mimics,
@@ -73,6 +73,7 @@ from .particle_vbd_kernels import (
     update_velocity,
     vbd_apply_particle_kinematic_targets,
 )
+from .relative_truncation import RelativeTruncation
 from .rigid_vbd_kernels import (
     _NUM_CONTACT_THREADS_PER_BODY,
     CONTACT_HISTORY_NO_BUFFER,
@@ -466,7 +467,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         dat_conservative_bound_relaxation: float = 0.85,
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
+        particle_contact_initialization: bool = False,
         particle_enable_self_contact: bool = False,
+        particle_self_contact_relative_truncation: bool = False,
         particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
@@ -528,10 +531,26 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             integrate_with_external_rigid_solver: Indicator for coupled rigid body-cloth simulation. When set to `True`,
                 the solver assumes rigid bodies are integrated by an external solver (one-way coupling).
 
+            particle_contact_initialization: Start the particle iterations with a contact-only
+                prediction from the current gaps, masses, stiffnesses and friction. Supports particle
+                self-contact and contacts with static, kinematic or externally integrated shapes.
+                At rigid supports the predictor can stop approach and leaves rebound to the full solve.
+                With few iterations a load transmitted through cloth can still cause excess slip,
+                and cloth can stay on an opening gripper longer than in a converged solve.
+                Adds four Jacobi sweeps (32 with self-contact) and 80 bytes of scratch space per
+                self-contact candidate slot and soft-contact slot.
+                After enabling this option at runtime or increasing contact capacity, run an
+                uncaptured step with the intended contact buffers before capturing a CUDA graph.
+                The inertial target is unchanged. Zero iterations always use the inertial start.
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
+            particle_self_contact_relative_truncation: Bound motion relative to the common translation of
+                potentially interacting particle components. Also permits small rigid turns of isolated
+                components without contact candidates. Adds component reductions and, for multiple
+                components, a swept BVH refit per truncation. Requires particle self-contact and is
+                incompatible with rigid-soft DAT, which uses world-space division planes.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
@@ -966,8 +985,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # deterministic modes use the per-particle gather, which needs no atomics.
         self._particle_contact_use_gather = effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
         particle_deterministic_max_records = 0
+        self._predictor_max_records = 0
         coupling_deterministic_max_records = 0
         if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            # Warp assigns stable rows to the predictor's atomic counter and
+            # reduces up to four particle updates per projected contact.
+            self._predictor_max_records = 4
             if model.attachment_particle_body_count > 0:
                 attachment_particles = model.attachment_particle_body_particle.numpy()
                 attachment_records = int(np.bincount(attachment_particles, minlength=model.particle_count).max())
@@ -976,6 +999,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     attachment_records,
                 )
             if particle_enable_self_contact:
+                self._predictor_max_records = max(
+                    4, particle_vertex_contact_buffer_size, particle_edge_contact_buffer_size
+                )
                 edge_iterations = (
                     particle_edge_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
@@ -1005,6 +1031,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     "fast_math": enable_fast_math,
                 },
                 module=particle_vbd_kernels,
+            )
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "deterministic_max_records": self._predictor_max_records},
+                module=contact_predictor,
             )
         self._set_module_options(
             {
@@ -1073,6 +1103,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             enable_fast_math,
         )
 
+        self._relative_truncation = None
+        if particle_self_contact_relative_truncation:
+            if not particle_enable_self_contact or rigid_soft_enable_dat:
+                raise ValueError("Relative truncation requires particle self-contact with rigid-soft DAT disabled")
+            if model.particle_count:
+                self._relative_truncation = RelativeTruncation(model)
+
         # Routed tendon geometry and material state are shared with XPBD; VBD
         # evaluates their force and Hessian contributions natively.
         self._init_tendon_state(model)
@@ -1092,6 +1129,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             rigid_joint_linear_kd,
             rigid_joint_angular_kd,
         )
+
+        self.particle_contact_initialization = particle_contact_initialization
+        self._contact_predictor = None
+        if particle_contact_initialization and model.particle_count:
+            self._contact_predictor = contact_predictor.ContactPredictor(self)
 
         self._solve_rigid_body_kernel = create_solve_rigid_body(
             model.tendon_count > 0,
@@ -2755,8 +2797,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Raises:
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
-            RuntimeError: If required rigid contact-matching data is unavailable, or contact-history storage would
-                need to be allocated or grown during graph capture.
+            RuntimeError: If required rigid contact-matching data is unavailable, or contact history
+                or particle prediction buffers need to be allocated or grown during graph capture.
             ValueError: If ``solver_residual_history`` was allocated for a different ``iterations`` count.
         """
         if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
@@ -2778,6 +2820,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self._require_unreduced_contacts(contacts)
         self._validate_tendon_material_states(state_in, state_out)
+        # Check persistent storage before any captured work can resize contact
+        # buffers. A graph allocation is unavailable to an eager step before replay.
+        if self.particle_contact_initialization and self.iterations > 0 and self.model.particle_count:
+            if self._contact_predictor is None:
+                if self.device.is_capturing:
+                    raise RuntimeError(
+                        "Enable particle_contact_initialization in the SolverVBD constructor "
+                        "or run one uncaptured step before graph capture."
+                    )
+                self._contact_predictor = contact_predictor.ContactPredictor(self)
+            if contacts is not None:
+                self._contact_predictor.ensure_capacity(self, contacts.soft_contact_max)
         self._apply_module_options()
         update_rigid = self._update_rigid_history
         self._update_rigid_history = True
@@ -3490,6 +3544,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if rigid_dat_active:
             max_displacement = min(max_displacement, self._rigid_dat_particle_max_displacement)
 
+        if self._relative_truncation is not None:
+            self._relative_truncation.subtract(
+                self.pos_prev_collision_detection,
+                self.particle_displacements,
+                contacts,
+                self.trimesh_collision_info,
+                self._self_contact_query_radius,
+                max_displacement,
+            )
+
         self.truncation_ts.fill_(1.0)
 
         if self.particle_enable_self_contact:
@@ -3561,6 +3625,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
+        if self._relative_truncation is not None:
+            self._relative_truncation.restore(
+                self.pos_prev_collision_detection, self.particle_displacements, state.particle_q
+            )
+
         if rigid_dat_active and self.model.body_count > 0:
             wp.launch(
                 kernel=apply_body_truncation_ts,
@@ -3625,6 +3694,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             dim=self.model.particle_count,
             device=self.device,
         )
+
+        if (
+            self.particle_contact_initialization
+            and self.iterations > 0
+            and (self.particle_enable_self_contact or (contacts is not None and contacts.soft_contact_max))
+        ):
+            self._contact_predictor.predict(self, state_in, state_out, contacts, dt)
 
         self._penetration_free_truncation(state_in, contacts)
 
@@ -5417,3 +5493,5 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.collision_pipeline.refit_soft_self_contact_bvh(state.particle_q, rebuild=True)
             else:
                 self.trimesh_collision_detector.rebuild(state.particle_q)
+            if self._relative_truncation is not None:
+                self._relative_truncation.rebuild(state.particle_q)

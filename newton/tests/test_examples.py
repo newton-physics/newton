@@ -992,6 +992,19 @@ add_example_test(
 )
 add_example_test(
     TestClothExamples,
+    name="cloth.example_cloth_piper",
+    devices=cuda_test_devices,
+    test_options={
+        "requires": ("pxr.Usd", "trimesh", "scipy"),
+        "num-frames": 300,  # Run through both cuff lifts.
+        # Compiling the full-surface mesh contact kernels can take over
+        # ten minutes with a cold Warp cache.
+        "test_timeout": 1200,
+    },
+    use_viewer=True,
+)
+add_example_test(
+    TestClothExamples,
     name="cloth.example_cloth_twist",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 100},
