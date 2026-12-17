@@ -175,9 +175,11 @@ The common pattern across formats is:
 
 For format-specific details, see:
 
-- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade and
-  collider density priority, and :func:`newton.usd.resolve_mass_properties`, which
-  applies them.
+- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
+  collider density priority, MuJoCo ``mjc:inertia`` mesh mass modes (via
+  :class:`~newton.usd.SchemaResolverMjc` on meshes with ``MjcMeshCollisionAPI``,
+  ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``), and
+  :func:`newton.usd.resolve_mass_properties`, which applies them.
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
   where ``<inertial>`` fully overrides geom-derived mass (via
   ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
@@ -191,7 +193,9 @@ For format-specific details, see:
   volume for its mode, which MuJoCo rejects, adds no mass and logs a warning;
   use ``inertia="shell"`` to give flat or open surface meshes mass. An
   ``exact`` mesh whose faces have inconsistent orientation, which MuJoCo also
-  rejects, logs a warning and keeps its signed volume.
+  rejects, logs a warning and keeps its signed volume. Primitive geoms with
+  ``shellinertia="true"`` use MuJoCo's surface-shell mass properties, with
+  ``density`` as mass per area.
 - **URDF**: :meth:`~newton.ModelBuilder.add_urdf` — uses ``<inertial>``
   directly when present; falls back to collision geometry with default density
   otherwise.  By default visual shapes do not contribute mass; however,
@@ -378,6 +382,15 @@ is positive.  For the full inertia tensor expressions, see
    * - Heightfield
      - Always 0
      - Regardless of density.
+
+A :class:`~newton.Mesh` computes its cached mass properties
+(:attr:`~newton.Mesh.mass`, :attr:`~newton.Mesh.com` and
+:attr:`~newton.Mesh.inertia`) once, at construction. Assigning or editing
+:attr:`~newton.Mesh.vertices` or :attr:`~newton.Mesh.indices` afterwards does
+not refresh them, so importers and collision proxies can attach mass
+properties that differ from the geometry. After a geometry edit, call
+:meth:`~newton.Mesh.compute_mass_properties` to recompute them from the new
+geometry, as you would call :meth:`~newton.Mesh.build_sdf` to rebuild an SDF.
 
 Hollow shapes (``ShapeConfig.is_solid=False``) compute shell inertia by
 subtracting the inner volume's contribution, using
