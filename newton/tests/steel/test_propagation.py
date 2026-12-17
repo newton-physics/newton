@@ -3366,7 +3366,8 @@ def _shared_model_pass_outputs(solver, model):
     with patch.object(wp, "launch", wraps=wp.launch) as launch:
         _run_stage1(solver, state, following)
     launched = {
-        (call.kwargs["kernel"] if "kernel" in call.kwargs else call.args[0]).key for call in launch.call_args_list
+        (call.kwargs["kernel"] if "kernel" in call.kwargs else call.args[0]).func.__name__
+        for call in launch.call_args_list
     }
     out = {name: array.numpy().copy() for name, array in fields.items()}
     out["_body_ft_s"] = solver._body_ft_s.numpy().copy()
