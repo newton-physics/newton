@@ -50,9 +50,9 @@ _ROWS = 64
 def test_default_launch_settings(test, device):
     """Select the kernels and launch widths automatically, matching explicitly pinned defaults bitwise."""
     solver = SolverSteel(_build_contact_scene(device))
-    test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (64, "auto"))
     run = {"init": _set_box_velocities, "steps": 8}
-    explicit = {"tile_threads": 64, "serial_kernel_block_dim": 256}
+    explicit = {"tile_threads": 64, "serial_kernel_block_dim": "auto"}
     _assert_bitwise(
         test,
         _run(_build_contact_scene(device), **run),
@@ -70,20 +70,47 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
             nested = SolverSteel(model)
     default = SolverSteel(model)
     test.assertEqual((pinned._tile_threads, pinned._serial_kernel_block_dim), (32, 64))
-    test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, 256))
-    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, "auto"))
+    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
     test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
     """Leave matrix-free results unchanged by the serial block size."""
     run = {"init": _set_box_velocities, "steps": 8}
     default = _run(_build_contact_scene(device), **run)
-    for overrides in ({"serial_kernel_block_dim": 64}, {"serial_kernel_block_dim": 512}):
+    for overrides in (
+        {"serial_kernel_block_dim": 8},
+        {"serial_kernel_block_dim": 256},
+        {"serial_kernel_block_dim": 512},
+    ):
         with test.subTest(overrides=overrides):
             result = _run(_build_contact_scene(device), overrides=overrides, **run)
             _assert_bitwise(test, default, result, str(overrides))
+
+
+def test_serial_launch_block_dim_spreads_threads_over_the_sms(test, device):
+    """Grow the serial block size only once every SM holds two blocks of the larger size."""
+    from newton._src.solvers.steel.solver_steel import _serial_launch_block_dim  # noqa: PLC0415
+
+    sms = 188
+    for threads, expected in ((1, 8), (1024, 8), (6015, 8), (6016, 16), (12032, 32), (24064, 64), (10**7, 64)):
+        with test.subTest(threads=threads):
+            test.assertEqual(_serial_launch_block_dim(threads, sms), expected)
+    # 1024 threads make 128 blocks for the 188 SMs instead of the 4 blocks of 256.
+    test.assertEqual(-(-1024 // _serial_launch_block_dim(1024, sms)), 128)
+    # A solver's launches take the rule's size under "auto" and the pinned size otherwise.
+    model = _build_contact_scene(device)
+    auto = SolverSteel(model)
+    with kernel_overrides({"serial_kernel_block_dim": 256}):
+        pinned = SolverSteel(model)
+    for solver, expected in ((auto, (8, 64)), (pinned, (256, 256))):
+        solver._sm_count = sms
+        test.assertEqual((solver._serial_block_dim(1024), solver._serial_block_dim(24064)), expected)
 
 
 def test_kernel_overrides_validate_their_values(test, device):
@@ -93,6 +120,7 @@ def test_kernel_overrides_validate_their_values(test, device):
         ({"tile_threads": 48}, "tile_threads"),
         ({"serial_kernel_block_dim": 0}, "serial_kernel_block_dim"),
         ({"serial_kernel_block_dim": 48}, "serial_kernel_block_dim"),
+        ({"serial_kernel_block_dim": 2048}, "serial_kernel_block_dim"),
     ):
         with test.subTest(overrides=overrides), test.assertRaisesRegex(ValueError, pattern):
             with kernel_overrides(overrides):
@@ -162,6 +190,7 @@ for _fn in (
     test_default_launch_settings,
     test_kernel_overrides_are_scoped_to_construction,
     test_kernel_overrides_validate_their_values,
+    test_serial_launch_block_dim_spreads_threads_over_the_sms,
     test_profile_annotates_every_stage_without_changing_results,
     test_profile_closes_the_open_range_when_a_stage_raises,
 ):
@@ -707,6 +736,23 @@ class TestSteelLaunchConfig(unittest.TestCase):
             with self.subTest(n_dofs=n_dofs, max_constraints=max_constraints, shared_memory=shared_memory):
                 self.assertEqual(_select_hinv_jt_chunk_size(n_dofs, max_constraints, shared_memory, 64), expected)
 
+    def test_hinv_execution_plan_budgets_the_fused_diagonal(self):
+        """Keep the plain 32-row tile and shrink the fused tile to fit its product and reduction."""
+        for budget, expected_fused in ((101376, 16), (107776, 16), (108032, 32)):
+            for compute_diag, expected in ((False, 32), (True, expected_fused)):
+                with self.subTest(budget=budget, compute_diag=compute_diag):
+                    plan = _SteelExecutionPlan.build(
+                        [112],
+                        max_constraints=1024,
+                        max_shared_memory=budget,
+                        cholesky_kernel="auto",
+                        hinv_jt_kernel="auto",
+                        small_dof_threshold=12,
+                        tile_threads=64,
+                        compute_diag=compute_diag,
+                    )
+                    self.assertEqual(plan.hinv_jt_chunk_size(112), expected)
+
     def test_hinv_chunk_selection_accounts_for_tile_threads(self):
         """Include tile scratch space when selecting response chunks."""
         self.assertEqual(_select_hinv_jt_chunk_size(50, 384, 30000, 64), 32)
@@ -967,7 +1013,7 @@ def test_launch_widths_step_identically(test, device, solve_mode="serial"):
         serial_kernel_block_dim=64,
     ):
         solver, joint_q = _legged_trajectory(model, **options)
-    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (128, 64))
     size = solver._size_groups[0]
     test.assertIsNot(solver._cholesky_kernels_by_size[size], default._cholesky_kernels_by_size[size])
@@ -2392,6 +2438,282 @@ add_function_test(
     TestSteelMatrixFreeVelocityLimitPass,
     "test_velocity_limit_pass_visits_every_active_row",
     test_velocity_limit_pass_visits_every_active_row,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_momentum_early_exit_returns_a_converged_velocity(test, device):
+    """Stop a momentum solve only when the velocity it returns satisfies its bilateral rows.
+
+    A stationary sweep may still owe the dense velocity rebuild, which can move the velocity off the rows.
+    """
+    # The mass ratio makes plain sweeps slow.
+    inverse_mass = np.array([0.2, 25.0, 2.0])
+    v_in = np.array([25.0, 3.0, -12.0])
+    # Without free-body rows the dense rows determine the velocity; a free body falling onto the ground
+    # adds a contact row, which selects the mixed velocity update.
+    for free_body, deferred in ((False, False), (False, True), (True, False)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, 60, free_body, deferred=deferred)
+        with test.subTest(free_body=free_body, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 5.0e-5)
+            if free_body:
+                test.assertEqual(v[5], 0.0)
+            else:
+                # The returned velocity is the one this launch's impulses produce.
+                v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+                test.assertLess(np.abs(v[:3] - v_impulses).max(), 1.0e-5)
+
+
+def test_momentum_continues_from_a_rebuilt_velocity(test, device):
+    """Resume a momentum solve from a rebuilt velocity and settle well within the sweep budget.
+
+    In both chains a stationary sweep owes a rebuild that moves the velocity. The first stalls if the next sweep
+    extrapolates that repair; the second if later sweeps go on from velocities that were not rebuilt.
+    """
+    chains = (([1.0, 2.0, 1.0], [1.0, 2.0, 3.0]), ([1.0, 0.5, 1.0], [3.0, 2.0, 1.0]))
+    for (inverse_mass, v_in), deferred in itertools.product(chains, (False, True)):
+        v, impulses = _solve_momentum_chain(device, np.array(inverse_mass), np.array(v_in), 60, deferred=deferred)
+        # A solve that stops before its last sweep returns the same state for any larger budget.
+        v_short, impulses_short = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), 30, deferred=deferred
+        )
+        with test.subTest(inverse_mass=inverse_mass, v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 1.0e-6)
+            np.testing.assert_array_equal(v_short, v)
+            np.testing.assert_array_equal(impulses_short, impulses)
+
+
+def test_momentum_accuracy_holds_as_the_budget_grows(test, device):
+    """Keep a momentum solve that cycles on rounding at its accuracy however many sweeps it is given.
+
+    The chain never makes a stationary sweep, so the dense rebuild must keep its velocity on the impulses' own.
+    """
+    inverse_mass = np.array([2.0, 2.0, 0.5])
+    v_in = np.array([5.0, 0.0, 6.0])
+    for iterations, deferred in itertools.product((60, 150), (False, True)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, iterations, deferred=deferred)
+        with test.subTest(iterations=iterations, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 2.0e-6)
+            v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
+
+
+def test_momentum_solve_at_the_rounding_floor_keeps_its_budget(test, device):
+    """Keep sweeping a momentum solve that has reached the rounding floor until it is stationary or out of sweeps.
+
+    The skewed rows leave the floor again after reaching it; the free DOF, which no row touches, scales the floor.
+    """
+    skew = np.array([[1.0, 0.0], [np.cos(0.04), np.sin(0.04)]])
+    mimic = np.array([[1.0, -1.0, 0.0, 0.0], [0.0, -1.0, 1.0, 0.0]])
+    cases = (
+        (skew, [2.0, 0.5], [1.0, 2.0], 1024),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 0.0], 300),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 10.0], 300),
+    )
+    for (J, inverse_mass, v_in, iterations), deferred in itertools.product(cases, (False, True)):
+        v, impulses = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), iterations, J=J, deferred=deferred
+        )
+        with test.subTest(J=J.tolist(), v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(J @ v[: len(v_in)]).max(), 2.0e-5)
+            v_impulses = np.array(v_in) + (J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[: len(v_in)] - v_impulses).max(), 2.0e-6)
+
+
+def test_small_momentum_solve_stops_at_its_fixed_point(test, device):
+    """The three-slider drive reaches the same fixed point with idle DOFs or independent copies in its world."""
+    for drives, idle in ((1, 0), (1, 30), (17, 0)):
+        with test.subTest(drives=drives, idle=idle):
+            J = np.pad(np.kron(np.eye(drives), _CHAIN_J), ((0, 0), (0, idle)))
+            mass = np.pad(np.tile([2.0, 2.0, 0.5], drives), (0, idle), constant_values=1.0)
+            entry = np.pad(np.tile([5.0, 0.0, 6.0], drives), (0, idle))
+            v_short, impulses_short = _solve_momentum_chain(device, mass, entry, 30, J=J)
+            v, impulses = _solve_momentum_chain(device, mass, entry, 150, J=J)
+            np.testing.assert_array_equal(v, v_short)
+            np.testing.assert_array_equal(impulses, impulses_short)
+            test.assertEqual(np.abs(J @ v[: J.shape[1]]).max(), 0.0)
+
+
+def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
+    """Keep eight adjacent equalities accurate as a larger sweep budget approaches convergence."""
+    inverse_mass = np.array([0.25, 0.5, 0.25, 2, 4, 2, 16, 0.5, 8])
+    entry = np.array([10, -8, 6, -10, 9, 2, 4, 6, -7])
+    J = np.diff(np.eye(len(entry)), axis=0)
+    for deferred, iterations in itertools.product((False, True), (96, 256, 512)):
+        with test.subTest(deferred=deferred, iterations=iterations):
+            v, _ = _solve_momentum_chain(device, inverse_mass, entry, iterations, J=J, deferred=deferred)
+            test.assertLess(np.abs(J @ v[: len(entry)]).max(), 2.0e-5)
+
+
+def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
+    """A velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
+
+    The rebuild never sums velocity-limit rows, so a limit spanning the world does not make its response dense.
+    """
+    for drives in (16, 17):
+        J = np.kron(np.eye(drives), _CHAIN_J)
+        mass = np.tile([2.0, 2.0, 0.5], drives)
+        entry = np.tile([5.0, 0.0, 6.0], drives)
+        with test.subTest(drives=drives):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
+            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+            np.testing.assert_array_equal(v_limit, v)
+            np.testing.assert_array_equal(impulses_limit, impulses)
+
+
+# Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
+_CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
+# Padded (rows, dofs) capacities of the momentum sweep tests, so that they compile two kernels: one within a warp,
+# which keeps the eager rebuild at compile time, and one wide enough to defer it.
+_MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
+
+
+def _solve_momentum_chain(
+    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+):
+    """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
+
+    ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
+    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends one never-active limit row on all DOFs.
+    """
+    connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
+    chain_rows, n = J.shape
+    idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
+    rows = chain_rows + idle_dofs + int(velocity_limit is True)
+    used_dofs = n + 6 * free_body + idle_dofs
+    # Rows past the world's count are never visited, and padded DOFs map to no velocity.
+    row_capacity, dofs = next((r, d) for r, d in _MOMENTUM_CAPACITIES if rows <= r and used_dofs <= d)
+
+    def arr(value, dtype=float):
+        return wp.array(np.asarray(value), dtype=dtype, device=device)
+
+    def zeros(shape, dtype=float):
+        return wp.zeros(shape, dtype=dtype, device=device)
+
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        row_capacity,
+        1,
+        dofs,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=velocity_limit is not None,
+        shared_metadata=True,
+        nesterov_momentum=True,
+    )
+    world_J, world_Y = np.zeros((1, row_capacity, dofs)), np.zeros((1, row_capacity, dofs))
+    world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
+    if deferred:
+        block = np.eye(idle_dofs) + 1 / idle_dofs
+        idle = slice(used_dofs - idle_dofs, used_dofs)
+        block_rows = slice(chain_rows, chain_rows + idle_dofs)
+        world_J[0, block_rows, idle], world_Y[0, block_rows, idle] = block, block
+    row_types = np.full((1, row_capacity), connect, np.int32)
+    rhs = np.zeros((1, row_capacity), np.float32)
+    if velocity_limit is True:
+        world_J[0, rows - 1, :n], world_Y[0, rows - 1, :n] = 1.0, inverse_mass
+        row_types[0, rows - 1] = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        rhs[0, rows - 1] = 1.0e6
+    velocity = np.zeros(dofs)
+    velocity[:n] = v_in
+    dof_indices = np.full((1, dofs), -1, np.int32)
+    dof_indices[0, :used_dofs] = np.arange(used_dofs)
+    meta = np.zeros((1, 4), np.int32)
+    J_a, MiJt_a = np.zeros((1, 1, 6)), np.zeros((1, 1, 6))
+    if free_body:
+        velocity[5] = -1.0
+        J_a[0, 0, 2], MiJt_a[0, 0, 2] = 1.0, 0.5
+        meta[0] = (3 << 16) | 0xFFFF, np.float32(2.0).view(np.int32), 0, contact | (-1 << 8)
+    impulses = zeros((1, row_capacity))
+    v_out = arr(velocity.astype(np.float32))
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            arr([rows], int),
+            arr(dof_indices, int),
+            arr(rhs),
+            arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
+            impulses,
+            arr(world_J.astype(np.float32)),
+            arr(world_Y.astype(np.float32)),
+            arr(row_types, int),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            *(zeros((1, row_capacity)) for _ in range(5)),
+            arr([int(free_body)], int),
+            arr([int(free_body)], int),
+            arr(meta, int),
+            zeros((1, 1)),
+            arr(J_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            arr(MiJt_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            zeros((1, 1)),
+            arr(np.ones((1, row_capacity), np.float32)),
+            zeros((1, 1)),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            zeros((1, row_capacity)),
+            zeros((1, 1)),
+            zeros((1, 2 * (row_capacity + 1))),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return v_out.numpy().astype(np.float64), impulses.numpy()[0, :chain_rows].astype(np.float64)
+
+
+class TestSteelMatrixFreeMomentumExit(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_early_exit_returns_a_converged_velocity",
+    test_momentum_early_exit_returns_a_converged_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_continues_from_a_rebuilt_velocity",
+    test_momentum_continues_from_a_rebuilt_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_accuracy_holds_as_the_budget_grows",
+    test_momentum_accuracy_holds_as_the_budget_grows,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_solve_at_the_rounding_floor_keeps_its_budget",
+    test_momentum_solve_at_the_rounding_floor_keeps_its_budget,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_small_momentum_solve_stops_at_its_fixed_point",
+    test_small_momentum_solve_stops_at_its_fixed_point,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_chain_keeps_accuracy_at_intermediate_budgets",
+    test_momentum_chain_keeps_accuracy_at_intermediate_budgets,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve",
+    test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve,
     devices=get_cuda_test_devices(),
 )
 
