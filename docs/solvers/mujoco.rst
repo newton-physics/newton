@@ -1267,8 +1267,10 @@ restores Newton's pre-3.9 import translation of geom margins. For files
 authored against MuJoCo 3.8 or earlier, subtract the gap from each margin the
 option adjusts instead: MJCF geom margins set directly or through a default
 class, and USD ``mjc:margin`` values that set the shape margin (subtract
-``mjc:gap``). Geoms without a margin, ``newton:contactMargin`` values, and
-contact pair margins are unaffected.
+``mjc:gap``). Change a default-class margin in the class only if every geom
+that inherits it has the same gap; otherwise set the margin on each geom.
+Geoms without a margin, ``newton:contactMargin`` values, and contact pair
+margins are unaffected.
 
 **Multi-contact CCD.** Constructing
 :class:`~newton.solvers.SolverMuJoCo` with ``enable_multiccd=True``
