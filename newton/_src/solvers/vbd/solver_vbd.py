@@ -58,6 +58,7 @@ from .particle_vbd_kernels import (
     accumulate_body_particle_attachment_force_and_hessian,
     accumulate_self_contact_force_and_hessian,
     accumulate_spring_force_and_hessian,
+    accumulate_triangle_aerodynamic_forces,
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
     apply_truncation_ts,
@@ -323,6 +324,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
           with ``integrate_with_external_rigid_solver=True``.
 
         See :ref:`Particle-body attachments` for authoring and cross-solver behavior.
+
+    Triangle aerodynamics:
+        - Nonzero ``tri_drag`` and ``tri_lift`` coefficients (``Model.tri_materials`` columns 3 and 4)
+          apply the lift and drag model of :class:`~newton.solvers.SolverSemiImplicit`. The forces
+          are evaluated explicitly from the step-start positions and velocities and enter the
+          inertial target like ``State.particle_f``.
+        - The solver checks for nonzero coefficients at construction. Recreate it after setting
+          nonzero coefficients on a model whose coefficients were all zero.
 
     Buffer sizing:
         Body-body contact state is pre-allocated from ``model.rigid_contact_max`` when a
@@ -1282,6 +1291,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
         self.particle_displacements = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
         self.truncation_ts = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+
+        # Triangle lift and drag (``tri_materials`` columns 3 and 4) are evaluated once per step from the
+        # step-start state and applied like ``State.particle_f``. Skip the pass when every coefficient is zero.
+        self.particle_aerodynamic_forces = None
+        if self.model.tri_count > 0 and np.any(self.model.tri_materials.numpy()[:, 3:5] != 0.0):
+            self.particle_aerodynamic_forces = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
 
     def _init_rigid_system(
         self,
@@ -3606,6 +3621,21 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.pos_prev_collision_detection.assign(state_in.particle_q)
             self.particle_displacements.zero_()
 
+        if self.particle_aerodynamic_forces is not None:
+            self.particle_aerodynamic_forces.zero_()
+            wp.launch(
+                kernel=accumulate_triangle_aerodynamic_forces,
+                dim=model.tri_count,
+                inputs=[
+                    state_in.particle_q,
+                    state_in.particle_qd,
+                    model.tri_indices,
+                    model.tri_materials,
+                ],
+                outputs=[self.particle_aerodynamic_forces],
+                device=self.device,
+            )
+
         wp.launch(
             kernel=forward_step,
             inputs=[
@@ -3616,6 +3646,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 state_in.particle_qd,
                 self.model.particle_inv_mass,
                 state_in.particle_f,
+                self.particle_aerodynamic_forces,
                 self.model.particle_flags,
             ],
             outputs=[

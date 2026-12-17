@@ -1120,6 +1120,49 @@ def vbd_apply_particle_kinematic_targets(
 
 
 @wp.kernel
+def accumulate_triangle_aerodynamic_forces(
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    tri_indices: wp.array2d[wp.int32],
+    tri_materials: wp.array2d[float],
+    forces_out: wp.array[wp.vec3],
+):
+    """Accumulate the aerodynamic drag and lift of each triangle onto its three vertices.
+
+    Uses the same model as :class:`~newton.solvers.SolverSemiImplicit`: the drag is
+    ``k_drag * area * |n . v| * v`` and the lift is ``k_lift * area * (pi/2 - angle(n, v)) * |v|^2 * n``,
+    where ``v`` is the mean velocity of the triangle's vertices and ``n`` its current unit normal.
+    Both oppose the motion and are applied to every vertex of the triangle.
+    """
+    tri = wp.tid()
+
+    k_drag = tri_materials[tri, 3]
+    k_lift = tri_materials[tri, 4]
+    if k_drag == 0.0 and k_lift == 0.0:
+        return
+
+    i = tri_indices[tri, 0]
+    j = tri_indices[tri, 1]
+    k = tri_indices[tri, 2]
+
+    n = wp.cross(pos[j] - pos[i], pos[k] - pos[i])
+    area = wp.length(n) * 0.5
+    n = wp.normalize(n)
+
+    v_mid = (vel[i] + vel[j] + vel[k]) / 3.0
+    v_dir = wp.normalize(v_mid)
+
+    f_drag = v_mid * (k_drag * area * wp.abs(wp.dot(n, v_mid)))
+    angle_of_attack = wp.HALF_PI - wp.acos(wp.clamp(wp.dot(n, v_dir), -1.0, 1.0))
+    f_lift = n * (k_lift * area * angle_of_attack * wp.dot(v_mid, v_mid))
+
+    f = -(f_drag + f_lift)
+    wp.atomic_add(forces_out, i, f)
+    wp.atomic_add(forces_out, j, f)
+    wp.atomic_add(forces_out, k, f)
+
+
+@wp.kernel
 def forward_step(
     dt: float,
     gravity: wp.array[wp.vec3],
@@ -1128,6 +1171,7 @@ def forward_step(
     vel: wp.array[wp.vec3],
     inv_mass: wp.array[float],
     external_force: wp.array[wp.vec3],
+    aerodynamic_force: wp.array[wp.vec3],
     particle_flags: wp.array[wp.int32],
     inertia_out: wp.array[wp.vec3],
     displacements_out: wp.array[wp.vec3],
@@ -1142,7 +1186,10 @@ def forward_step(
         return
     world_idx = particle_world[particle]
     world_g = gravity[world_idx]
-    vel_new = vel[particle] + (world_g + external_force[particle] * inv_mass[particle]) * dt
+    force = external_force[particle]
+    if aerodynamic_force:
+        force = force + aerodynamic_force[particle]
+    vel_new = vel[particle] + (world_g + force * inv_mass[particle]) * dt
     inertia = pos[particle] + vel_new * dt
     inertia_out[particle] = inertia
     if displacements_out:
