@@ -1578,6 +1578,42 @@ def test_bisection_bounds_the_normal_force_on_a_hinged_rod(test, device):
                     test.assertAlmostEqual(friction, abs(normal - 1.0) / 3.0, delta=0.01 * normal)
 
 
+def test_bisection_holds_a_hinged_rod_on_the_immediate_response(test, device):
+    """Hold a hinged rod at rest on the immediate response, resting or locked, at any heading.
+
+    Its one-DoF link gives each contact a rank-one tangent block, whose rounding-level determinant the pair solve
+    must not invert.
+    """
+    for mode in ("bisection", "bisection_desaxce"):
+        for yaw in (0.0, 0.5, 1.0):
+            for mu, interference in ((0.5, 0.0), (1.0, 0.002)):
+                with test.subTest(mode=mode, yaw=yaw, mu=mu):
+                    model = _hinged_rod(device, mu=mu, interference=interference, yaw=yaw)
+                    weight = float(model.body_mass.numpy()[0]) * G
+                    solver = SolverSteel(
+                        model, friction_mode=mode, friction_anchor_beta=0.0, articulated_contact_response="immediate"
+                    )
+                    pipeline = newton.CollisionPipeline(model)
+                    contacts = pipeline.contacts()
+                    observables = solver.observables(
+                        {newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts
+                    )
+                    state_0, state_1, control = model.state(), model.state(), model.control()
+                    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                    normals = []
+                    for step in range(60):
+                        pipeline.collide(state_0, contacts)
+                        solver.step(state_0, state_1, control, contacts, DT, observables=observables)
+                        state_0, state_1 = state_1, state_0
+                        if step >= 45:
+                            count = int(contacts.rigid_contact_count.numpy()[0])
+                            normals.append(abs(float(observables.contact_f.numpy()[:count, 2].sum())))
+                    test.assertLess(abs(float(state_0.joint_q.numpy()[0])), 1.0e-3)
+                    if interference == 0.0:
+                        # Friction is zero at rest, so the contact carries the whole weight.
+                        test.assertAlmostEqual(float(np.mean(normals)) / weight, 1.0, delta=0.05)
+
+
 def test_bisection_reports_no_friction_without_tangential_mobility(test, device):
     """Report no friction on a slider pressed square onto a wall, on the dense rows and the colored sweep.
 
@@ -1682,6 +1718,7 @@ for _fn in (
     test_bisection_keeps_the_first_load_of_a_sticking_jam,
     test_bisection_finds_the_root_of_a_jam_whose_slip_turns,
     test_bisection_bounds_the_normal_force_on_a_hinged_rod,
+    test_bisection_holds_a_hinged_rod_on_the_immediate_response,
     test_bisection_reports_no_friction_without_tangential_mobility,
     test_coupled_modes_report_friction_from_a_sliding_wall,
 ):
