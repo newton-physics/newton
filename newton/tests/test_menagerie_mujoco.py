@@ -2042,6 +2042,7 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     robot_folder = "ufactory_xarm7"
     num_steps = 20
     fk_enabled = True
+    fk_tolerance = 5e-6  # float32 precision (max diff ~1.8e-6 in xquat on GPU)
     backfill_model = True
     # eq_data: SolverMuJoCo derives the gripper's CONNECT anchors on body2 from float32
     # body poses at the reference pose, while MuJoCo compiles them in double. The
