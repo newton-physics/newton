@@ -26,7 +26,7 @@ from .projections import (
 )
 from .types import SCCConfigStruct, SCCStatus
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 float32 = wp.float32
 int32 = wp.int32

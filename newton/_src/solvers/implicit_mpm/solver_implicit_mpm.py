@@ -4494,6 +4494,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "elastic_strains": particle_elastic_strain,
+                "young_modulus": mpm_model.material_parameters.young_modulus,
                 "particle_flags": mpm_model.material_particle_flags,
                 "inv_cell_volume": inv_cell_volume,
                 "dt": dt,
@@ -4512,6 +4513,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "elastic_strains": particle_elastic_strain,
+                "young_modulus": mpm_model.material_parameters.young_modulus,
                 "particle_flags": mpm_model.material_particle_flags,
                 "inv_cell_volume": inv_cell_volume,
                 "dt": dt,

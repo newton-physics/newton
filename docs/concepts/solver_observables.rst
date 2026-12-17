@@ -95,7 +95,8 @@ Standard observables
      - Contact spatial forces in the row layout of the step's contacts
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverVBD`,
-       :class:`~newton.solvers.SolverKamino`, and :class:`~newton.solvers.SolverSteel`
+       :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverSteel`,
+       and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
@@ -296,9 +297,9 @@ describe the contact storage layouts:
 * ``CONTACT``: the packed sum of both capacities, used by ``contact_f``. The soft
   segment begins at ``rigid_contact_max``, not at the live rigid contact count.
 
-Capacity determines allocation; live counts determine which slots can be read.
-Packed storage does not guarantee that a solver produces forces for both
-segments: only :ref:`SolverVBD <vbd_contact_forces>` writes the soft segment.
+Capacity determines allocation, and live counts determine which slots can be read.
+Only :ref:`SolverVBD <vbd_contact_forces>` and :ref:`SolverStyle3D <style3d-contact-forces>`
+can report forces in the soft segment of ``contact_f``.
 :class:`~newton.sensors.SensorContact` consumes only rigid-rigid forces, using
 ``rigid_contact_count`` and rigid shape endpoints.
 
@@ -349,11 +350,11 @@ consumer needs to transform the contact points back to world coordinates.
 VBD contact forces
 ^^^^^^^^^^^^^^^^^^
 
-Unlike the other solvers, :class:`~newton.solvers.SolverVBD` also fills the soft segment of
-``contact_f`` with contacts between particles and rigid shapes. It exports one wrench per contact
-record it solves -- body-body
-contacts, and rigid-soft particle, edge, and face records against rigid shapes -- through
-:attr:`~newton.solvers.SolverBase.Observables.contact_f`:
+Like :ref:`SolverStyle3D <style3d-contact-forces>`, :class:`~newton.solvers.SolverVBD`
+reports particle-shape contacts in the soft segment of ``contact_f``. VBD also
+reports contacts between rigid shapes and soft edges or faces in this segment.
+For each body-body or rigid-soft contact record it solves, VBD writes one wrench
+to :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
 
 1. Create the :class:`~newton.CollisionPipeline` and its contacts, then request
    ``SolverBase.ObservableKind.CONTACT_F`` with ``solver.observables(contacts=contacts, kinds=...)``. This allocates the entire
