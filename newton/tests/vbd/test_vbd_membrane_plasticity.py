@@ -442,10 +442,10 @@ def _film_indentation(test, device, *, plastic):
         builder.particle_mass[index] = 0.0
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    # At h = 1/960 s, doubling 80 sweeps changes the center trajectory by less than 0.001 mm.
+    # At h = 1/960 s, 36 sweeps keep the peak residual below the 1e-8 limit for both films.
     refinement = 8
     dt = 1.0 / (120.0 * refinement)
-    solver = newton.solvers.SolverVBD(model, iterations=80)
+    solver = newton.solvers.SolverVBD(model, iterations=36)
     observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
     state, other = model.state(), model.state()
     graphs = []
@@ -457,7 +457,8 @@ def _film_indentation(test, device, *, plastic):
                 solver.step(source, target, None, None, dt, observables=observables)
             graphs.append(capture.graph)
 
-    ramp, hold, unload, settle = (steps * refinement for steps in (40, 15, 45, 160))
+    # Allow one second after unloading for both films to meet the speed and depth stability checks.
+    ramp, hold, unload, settle = (steps * refinement for steps in (40, 15, 45, 120))
     end_hold = ramp + hold
     end_unload = end_hold + unload
     end = end_unload + settle
