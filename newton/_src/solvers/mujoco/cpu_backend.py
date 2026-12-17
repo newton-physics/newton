@@ -538,6 +538,14 @@ class MuJoCoCPUBackend:
         for name, value in zip(names, values, strict=True):
             self._host.write(getattr(self._mjw_data, name), value)
 
+    def pull_solver_iterations(self) -> None:
+        """Copy each world's constraint-solver iteration count, the most of any island, to the MuJoCo Warp data."""
+        self._recording(recordable=False)
+        niter = self.batch.bind("solver_niter")
+        # MuJoCo reports one count per island when islands are active, and a single entry otherwise.
+        islands = np.arange(niter.shape[1]) < np.maximum(self.batch.bind("nisland"), 1)[:, None]
+        self._host.write(self._mjw_data.solver_niter, np.where(islands, niter, 0).max(axis=1).astype(np.int32))
+
     def set_options(self, options: dict[str, np.ndarray]) -> None:
         """Set ``MjOption`` fields from one value per world, or a single value shared by all worlds."""
         self._recording(recordable=False)

@@ -532,6 +532,65 @@ class TestImportUrdfBasic(unittest.TestCase):
             (mesh,) = load_meshes_from_file(str(mesh_path), maxhullvert=64)
         np.testing.assert_allclose(mesh.color, (0.2, 0.4, 0.6), atol=1e-3)
 
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_transforms_winding_and_normals(self):
+        """Keep faces outward and normals exact under mirroring and nonuniform mesh scales."""
+        import trimesh
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sphere.obj"
+            trimesh.creation.icosphere(subdivisions=2).export(path)
+            for scale in ((1.0, 1.0, 1.0), (-1.0, 1.0, 1.0), (-1.0, -1.0, 1.0), (1.0, 1.0, 3.0), (-2.0, 1.0, 0.5)):
+                with self.subTest(scale=scale):
+                    (mesh,) = load_meshes_from_file(str(path), scale=scale, maxhullvert=64)
+                    points = np.asarray(mesh.vertices, dtype=np.float64)
+                    triangles = points[mesh.indices.reshape(-1, 3)]
+                    signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                    self.assertGreater(signed_volume.sum(), 0.0)
+                    # the scaled unit sphere is an ellipsoid with outward normal p / scale**2
+                    expected = points / np.square(scale)
+                    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                    cosines = np.einsum("ij,ij->i", np.asarray(mesh.normals, dtype=np.float64), expected)
+                    self.assertGreater(cosines.min(), np.cos(np.radians(2.0)))
+
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_extreme_magnitudes_keep_winding_and_normals(self):
+        """Detect mirroring and normalize normals without float32 underflow or overflow at extreme scales."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        for values in ((-1e-16, 1e-16, 1e-16), (1e-20, 1.0, 1.0), (-1e-20, 1.0, 1.0)):
+            scale = np.array(values, dtype=np.float32)
+            # stretch the source by 1 / |scale| so the scaled mesh is the unit sphere again; the authored
+            # normals stay those of the unit sphere, so near-axis rows reach ~1e20 before normalization
+            magnitude = np.abs(scale.astype(np.float64))
+            authored = np.array(sphere.vertex_normals)
+            loaded = trimesh.Trimesh(sphere.vertices / magnitude, sphere.faces, vertex_normals=authored, process=False)
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=0)
+                points = np.asarray(mesh.vertices, dtype=np.float64)
+                triangles = points[mesh.indices.reshape(-1, 3)]
+                signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                self.assertGreater(signed_volume.sum(), 0.0)
+                expected = authored / scale.astype(np.float64)
+                expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                np.testing.assert_allclose(np.asarray(mesh.normals, dtype=np.float64), expected, atol=1e-5)
+
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_recomputes_partially_invalid_normals(self):
+        """Recompute normals when a loaded normal is non-finite instead of zeroing that row."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        normals = np.array(sphere.vertex_normals)
+        normals[0] = np.nan
+        loaded = trimesh.Trimesh(sphere.vertices, sphere.faces, vertex_normals=normals, process=False)
+        for scale in ((1.0, 1.0, 1.0), (2.0, 1.0, 1.0)):
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=64)
+                lengths = np.linalg.norm(np.asarray(mesh.normals, dtype=np.float64), axis=1)
+                np.testing.assert_allclose(lengths, 1.0, atol=1e-5)
+
     @requires("trimesh", "collada")
     def test_empty_mesh_reports_filename(self):
         """Reject empty geometry before processing colors or material overrides."""

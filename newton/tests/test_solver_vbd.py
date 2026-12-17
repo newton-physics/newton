@@ -93,6 +93,7 @@ from newton.solvers.experimental.coupled import SolverCoupledProxy
 from newton.tests.unittest_utils import (
     add_function_test,
     configure_sdf_for_collision_shapes,
+    get_cuda_test_devices,
     get_test_devices,
     requires,
 )
@@ -8705,8 +8706,116 @@ def test_full_surface_rejected_for_vbd_proxy_particles(test, device):
         )
 
 
+def _mesh_sdf_backend_cube_scene(device, points, *, gravity):
+    """A static cube mesh of half extent 0.5 m with a volume SDF, plus one soft triangle."""
+    builder = newton.ModelBuilder(gravity=gravity)
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(0.5, 0.5, 0.5), cfg=cfg)
+    ids = [builder.add_particle(wp.vec3(*point), wp.vec3(0.0), 0.1, radius=0.0) for point in points]
+    builder.add_triangle(*ids)
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        builder.add_edge(-1, -1, ids[a], ids[b])
+    builder.color()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="nxn",
+        soft_contact_gap=0.02,
+        enable_rigid_soft_full_surface_contact=True,
+        rigid_soft_full_surface_mesh_backend="sdf",
+    )
+    return model, pipeline
+
+
+def _cube_signed_distance(points, half_extent=0.5):
+    """Exact signed distance [m] to an origin-centered cube."""
+    q = np.abs(np.asarray(points, dtype=np.float64)) - half_extent
+    return np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
+
+
+def test_mesh_sdf_backend_pushes_penetrating_triangle_out(test, device):
+    """Resolve deep mesh penetration with SDF mesh contacts.
+
+    ``deep`` places a triangle 0.15 m below the cube's top face, beyond the contact band.
+    ``pierced`` places one vertex inside near the +x face and two vertices outside above the
+    top face. In both, every step must reduce the penetration until it is within the contact
+    band. The triangle must then not sink deeper than the band again, and the particles that
+    started inside must finish no more than 0.02 m inward of the face they started nearest to.
+    """
+    # Points, then the particles and the axis checked at the end against their nearest face: the
+    # top face for the deep triangle, the +x face for the inside vertex of the pierced one.
+    cases = {
+        "deep": ([(-0.05, -0.04, 0.35), (0.06, -0.03, 0.35), (0.0, 0.07, 0.36)], slice(None), 2),
+        "pierced": ([(0.30, 0.0, 0.62), (0.44, 0.0, 0.30), (0.30, 0.25, 0.62)], 1, 0),
+    }
+    for name, (points, exit_particles, exit_axis) in cases.items():
+        with test.subTest(case=name):
+            model, pipeline = _mesh_sdf_backend_cube_scene(device, points, gravity=(0.0, 0.0, 0.0))
+            np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+            solver = newton.solvers.SolverVBD(model, iterations=10)
+            state_in, state_out = model.state(), model.state()
+            contacts = pipeline.contacts()
+            depth = [float(-_cube_signed_distance(points).min())]
+            for _ in range(60):
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, dt=1.0 / 600.0)
+                state_in, state_out = state_out, state_in
+                particle_q = state_in.particle_q.numpy()
+                test.assertTrue(np.isfinite(particle_q).all())
+                depth.append(float(-_cube_signed_distance(particle_q).min()))
+            depth = np.array(depth)
+            near_surface = int(np.argmax(depth < 0.02))
+            test.assertGreater(near_surface, 0, f"penetration must fall below the contact band: {depth}")
+            test.assertTrue(
+                np.all(np.diff(depth[: near_surface + 1]) < 0.0), f"deep penetration must decrease every step: {depth}"
+            )
+            test.assertLess(float(depth[near_surface:].max()), 0.02, f"the triangle must not sink back deeper: {depth}")
+            # An exterior position alone would also accept a triangle that crossed the cube.
+            test.assertGreater(
+                float(np.min(particle_q[exit_particles, exit_axis])),
+                0.5 - 0.02,
+                f"the particles must finish at their nearest face: {particle_q}",
+            )
+
+
+def test_mesh_sdf_backend_supports_resting_triangle(test, device):
+    """Keep a triangle that rests on a mesh under gravity from sinking into it."""
+    points = [(-0.2, -0.2, 0.502), (0.2, -0.2, 0.502), (0.0, 0.2, 0.502)]
+    model, pipeline = _mesh_sdf_backend_cube_scene(device, points, gravity=(0.0, 0.0, -9.81))
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    state_in, state_out = model.state(), model.state()
+    contacts = pipeline.contacts()
+    for _ in range(120):
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, dt=1.0 / 600.0)
+        state_in, state_out = state_out, state_in
+    particle_q = state_in.particle_q.numpy()
+    test.assertTrue(np.isfinite(particle_q).all())
+    test.assertGreater(float(_cube_signed_distance(particle_q).min()), -5.0e-3)
+    # A triangle that fell through the cube would also be outside it: require it at the top face.
+    np.testing.assert_allclose(particle_q[:, 2], 0.5, atol=5.0e-3)
+    # The triangle stays over the top face instead of sliding off.
+    test.assertLess(float(np.abs(particle_q[:, :2]).max()), 0.3)
+
+
 class TestVBDFullSurfaceContact(unittest.TestCase):
     pass
+
+
+# Volume SDFs are built with CUDA kernels and 3D textures.
+add_function_test(
+    TestVBDFullSurfaceContact,
+    "test_mesh_sdf_backend_pushes_penetrating_triangle_out",
+    test_mesh_sdf_backend_pushes_penetrating_triangle_out,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestVBDFullSurfaceContact,
+    "test_mesh_sdf_backend_supports_resting_triangle",
+    test_mesh_sdf_backend_supports_resting_triangle,
+    devices=get_cuda_test_devices(),
+)
 
 
 add_function_test(
@@ -8855,6 +8964,12 @@ def test_rigid_soft_dat_scale_aware_epsilon_prevents_fp32_gap_collapse(test, dev
     test.assertEqual(scaled_gap, initial_gap, "halting must retain the original one-ULP separation")
 
 
+@wp.kernel
+def _reduce_truncations(values: wp.array[float], result: wp.array[float]):
+    i = wp.tid()
+    particle_vbd_kernels._min_truncation_fraction(result, i // 4, values[i])
+
+
 def test_planar_truncation_uses_endpoint_signs(test, device):
     """Small normal motion still truncates when the proposed endpoint changes side."""
     s0 = 3.797968e-6
@@ -8877,6 +8992,14 @@ def test_planar_truncation_uses_endpoint_signs(test, device):
         rtol=0.0,
         atol=1.0e-6,
     )
+
+    # Check bitwise ties, the smallest positive fraction and ignored candidates.
+    tiny = np.nextafter(np.float32(0.0), np.float32(1.0))
+    values = wp.array([-0.0, 0.0, 0.5, 1.0, 0.5, 1.0, tiny, 0.25, np.nan, np.inf, 1.0, 1.0], dtype=float, device=device)
+    result = wp.ones(3, dtype=float, device=device)
+    wp.launch(_reduce_truncations, dim=values.size, inputs=[values], outputs=[result], device=device)
+    expected = np.array([0.0, tiny, 1.0], dtype=np.float32)
+    np.testing.assert_array_equal(result.numpy().view(np.uint32), expected.view(np.uint32))
 
 
 @wp.kernel
@@ -9122,6 +9245,99 @@ def test_soft_self_dat_truncates_complete_primitive_pairs(test, device):
             edge_edge_pair=(0, 1),
         )
         np.testing.assert_array_equal(actual, np.ones(4))
+
+
+def test_ordered_self_contact_assembly(test, device):
+    """Match scatter for resting and sliding layers regardless of candidate order."""
+    builder = newton.ModelBuilder()
+    for layer in range(2):
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.012 * layer, 0.014 * layer, 0.005 * layer),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.2 * layer, 0.0, -0.1 * layer),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.04,
+            cell_y=0.04,
+            mass=0.1,
+        )
+    builder.color()
+    model = builder.finalize(device=device)
+    model.soft_contact_kd = 10.0
+    model.soft_contact_mu = 0.4
+    solver = newton.solvers.SolverVBD(
+        model,
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.025,
+        particle_self_contact_gap=0.01,
+        particle_rest_shape_contact_exclusion_radius=0.0,
+        particle_topological_contact_filter_threshold=0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    state = model.state()
+    solver._collision_detection_penetration_free(state)
+    info = solver.trimesh_collision_info
+    args = [
+        model.tri_indices,
+        model.edge_indices,
+        info,
+        solver.particle_self_contact_margin,
+        model.soft_contact_ke,
+        model.soft_contact_kd,
+        model.soft_contact_mu,
+        solver.friction_epsilon,
+        solver._self_contact_edge_edge_parallel_epsilon,
+    ]
+    dt = 0.001
+    pos = state.particle_q
+    # The upper layer slides tangentially and closes the gap, exercising friction and damping.
+    prev = wp.array(pos.numpy() - dt * state.particle_qd.numpy(), dtype=wp.vec3, device=device)
+    outputs = [solver.particle_forces, solver.particle_hessians]
+
+    def assemble(anchor, *, gather):
+        for out in outputs:
+            out.zero_()
+        for color, group in enumerate(model.particle_color_groups):
+            if gather:
+                solver._self_contact_gather.accumulate(group, dt, anchor, pos, solver.particle_adjacency, args, outputs)
+            else:
+                wp.launch(
+                    particle_vbd_kernels.accumulate_self_contact_force_and_hessian,
+                    dim=solver.particle_self_contact_evaluation_kernel_launch_size,
+                    inputs=[dt, color, anchor, pos, model.particle_colors, *args],
+                    outputs=outputs,
+                    device=device,
+                )
+        return [out.numpy().copy() for out in outputs]
+
+    def check_assembly(anchor):
+        reference = assemble(anchor, gather=False)
+        result = assemble(anchor, gather=True)
+        for actual, expected in zip(result, reference, strict=True):
+            scale = np.max(np.abs(expected))
+            test.assertGreater(scale, 0.0)
+            np.testing.assert_allclose(actual, expected, atol=2.0e-6 * scale, rtol=0.0)
+        return result
+
+    resting = check_assembly(pos)
+    sliding = check_assembly(prev)
+    test.assertFalse(np.array_equal(resting[0], sliding[0]))
+
+    # Reverse each detector row in place without changing the contact set.
+    for name in ("vertex_colliding_triangles", "edge_colliding_edges"):
+        pairs = getattr(info, name)
+        rows = pairs.numpy().reshape(-1, 2)
+        offsets = getattr(info, name + "_offsets").numpy()
+        counts = getattr(info, name + "_count").numpy()
+        sizes = getattr(info, name + "_buffer_sizes").numpy()
+        test.assertGreater(counts.max(), 1)
+        for base, count in zip(offsets[: len(counts)], np.minimum(counts, sizes), strict=True):
+            rows[base : base + count] = rows[base : base + count][::-1]
+        pairs.assign(rows.reshape(-1))
+    solver._self_contact_gather.refresh()
+    for anchor, baseline in ((pos, resting), (prev, sliding)):
+        for actual, expected in zip(assemble(anchor, gather=True), baseline, strict=True):
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
 def test_soft_self_dat_touching_pair_separates(test, device):
@@ -10285,6 +10501,12 @@ add_function_test(
     TestVBDRigidDAT,
     "test_soft_self_dat_truncates_complete_primitive_pairs",
     test_soft_self_dat_truncates_complete_primitive_pairs,
+    devices=devices,
+)
+add_function_test(
+    TestVBDRigidDAT,
+    "test_ordered_self_contact_assembly",
+    test_ordered_self_contact_assembly,
     devices=devices,
 )
 add_function_test(
