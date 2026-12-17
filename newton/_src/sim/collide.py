@@ -39,6 +39,7 @@ from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
+from ..geometry.sdf_contact import MESH_SDF_CLUSTER_MIN_EDGES
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -2584,6 +2585,7 @@ class CollisionPipeline:
             mesh_sdf_identity_scale_only = False
             mesh_sdf_max_edges = None
             mesh_sdf_mean_edges = None
+            cluster_edge_centers = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
             if hasattr(model, "shape_type") and model.shape_type is not None:
@@ -2669,6 +2671,11 @@ class CollisionPipeline:
                     mesh_sdf_max_edges = int(edge_counts.max(initial=0))
                     if edge_counts.size:
                         mesh_sdf_mean_edges = float(edge_counts.mean())
+                        # Clusters pay off when a large environment is queried by small meshes.
+                        # Uniformly dense pairs rarely reject whole clusters. The extra
+                        # cluster logic also slows short chunks that bypass culling.
+                        if edge_counts.min() < MESH_SDF_CLUSTER_MIN_EDGES:
+                            cluster_edge_centers = model._mesh_edge_centers
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
                         has_texture_sdf = np.array(
@@ -2914,7 +2921,7 @@ class CollisionPipeline:
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
                 _mesh_sdf_max_edges=mesh_sdf_max_edges,
                 _mesh_sdf_mean_edges=mesh_sdf_mean_edges,
-                _mesh_edge_centers=model._mesh_edge_centers,
+                _mesh_edge_centers=cluster_edge_centers,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
