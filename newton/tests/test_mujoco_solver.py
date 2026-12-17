@@ -9859,33 +9859,44 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_body_plane_on_zero_dof_root(self):
-        """A plane stays attached to its fixed or kinematic mocap root."""
-        for mocap in ("", ' mocap="true"'):
-            with self.subTest(mocap=mocap):
+        """Keep a plane attached to a fixed root or a free kinematic mocap root."""
+        for is_kinematic in (False, True):
+            with self.subTest(is_kinematic=is_kinematic):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(
-                    f"""
-                    <mujoco>
-                      <worldbody>
-                        <body name="floor" pos="0 0 0.5"{mocap}>
-                          <geom type="plane" size="2 2 0.1"/>
-                        </body>
-                        <body name="ball" pos="0 0 0.9">
-                          <freejoint/>
-                          <geom type="sphere" size="0.1" mass="1.0"/>
-                        </body>
-                      </worldbody>
-                    </mujoco>
-                    """
-                )
+                if is_kinematic:
+                    floor = builder.add_link(xform=wp.transform(p=(0.0, 0.0, 0.5)), mass=0.0, is_kinematic=True)
+                    floor_joint = builder.add_joint_free(floor)
+                    builder.add_articulation([floor_joint])
+                    builder.add_shape_plane(body=floor, width=2.0, length=2.0)
+                    solver_options = {"kinematic_root_mode": "mocap", "kinematic_switchable_roots": False}
+                else:
+                    builder.add_mjcf(
+                        """
+                        <mujoco>
+                          <worldbody>
+                            <body name="floor" pos="0 0 0.5">
+                              <geom type="plane" size="2 2 0.1"/>
+                            </body>
+                          </worldbody>
+                        </mujoco>
+                        """
+                    )
+                    solver_options = {}
+                ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.9)), mass=1.0, label="ball")
+                builder.add_shape_sphere(body=ball, radius=0.1)
+
                 model = builder.finalize(device="cpu")
-                solver = SolverMuJoCo(model, use_mujoco_cpu=True)
-                self.assertGreater(int(solver.mj_model.geom_bodyid[0]), 0)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, **solver_options)
+                plane_body = int(solver.mj_model.geom_bodyid[0])
+                self.assertGreater(plane_body, 0)
+                self.assertEqual(int(solver.mj_model.body_jntnum[plane_body]), 0)
+                if is_kinematic:
+                    self.assertGreaterEqual(int(solver.mj_model.body_mocapid[plane_body]), 0)
                 state_in, state_out, control = model.state(), model.state(), model.control()
                 for _ in range(80):
                     solver.step(state_in, state_out, control, None, 0.005)
                     state_in, state_out = state_out, state_in
-                self.assertAlmostEqual(float(state_in.body_q.numpy()[1, 2]), 0.6, delta=0.02)
+                self.assertAlmostEqual(float(state_in.body_q.numpy()[ball, 2]), 0.6, delta=0.02)
 
     @requires(*MUJOCO_MODULES)
     def test_body_plane_nested_transforms_are_per_world(self):
