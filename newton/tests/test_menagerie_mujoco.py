@@ -345,9 +345,10 @@ DEFAULT_MODEL_SKIP_FIELDS: set[str] = {
     "body_conaffinity",
     "body_contype",
     "exclude_signature",
-    # TileSet types: comparison function doesn't handle these
+    # TileSet and LaneSet types: comparison function doesn't handle these
     "qM_tiles",
     "qLDiagInv_tiles",
+    "kinematics_lanes",
     # Collision exclusions: Newton needs to fix parent/child filtering to match MuJoCo
     "nexclude",
     # Lights: Newton doesn't parse lights from MJCF
