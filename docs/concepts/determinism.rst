@@ -80,6 +80,13 @@ Collision pipeline
 contacts into a canonical order after the narrow phase, breaks
 contact-reduction ties with geometry-derived fingerprints, and accumulates
 hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
+For rigid-soft contacts, the pipeline scans active producers in the order of
+the particle, edge and face pairs. This requires temporary storage per candidate
+pair, even with a smaller output capacity. Variable-length mesh queries are ordered by
+feature type, shape and feature IDs before geometry evaluation. Allocate
+sufficient contact capacity for all candidates. An overflowing mesh buffer
+contains an incomplete set of contacts and cannot guarantee repeatability.
+
 Contact matching (``contact_matching`` other than ``"disabled"``) implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
@@ -139,8 +146,13 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        guarantee for every model. See
        :ref:`mujoco-determinism` for configuration and downstream limits.
    * - :class:`~solvers.SolverStyle3D`
-     - No
-     - Accumulates cloth and contact forces with floating-point atomics.
+     - Yes
+     - Pass ``deterministic=warp.DeterministicMode.RUN_TO_RUN`` to enable Warp's
+       deterministic atomic accumulation for cloth, affine bodies, and contact
+       forces in all :class:`~solvers.SolverStyle3D.Dynamics` modes. The
+       self-contact narrow-phase uses a fixed record bound; particle-shape and
+       rigid contact use Warp's static record count. See the
+       :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
      - No
      - Has no ``deterministic`` option. In our measurements the default PIC
@@ -152,8 +164,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        is deterministic. A Steel entry with ``RUN_TO_RUN`` raises
        :class:`NotImplementedError`; see :doc:`coupling`.
    * - :class:`~solvers.SolverKamino`
-     - No
-     - Converts contacts and reserves constraint rows with atomic counters.
+     - Partial
+     - Set ``SolverKamino.Config.deterministic``. Supports PADMM with dense
+       dynamics and either dense or sparse Jacobians.
+       Assigns contact slots with a per-world prefix sum and uses Warp
+       deterministic mode for the order-dependent atomic kernels. ``RUN_TO_RUN``
+       only; SCC, LOX and sparse dynamics are unsupported. See :ref:`kamino-determinism`.
 
 Planned work on missing solver support and on the cost of the mode is tracked
 in `#5049 <https://github.com/newton-physics/newton/issues/5049>`__.
@@ -184,6 +200,12 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   buffers. Particle contacts and joints still use recorded atomics.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.
+- **VBD self-contact.** In ``RUN_TO_RUN`` mode the solver orders the stored
+  edge and vertex candidate lists once per collision update. It builds the
+  reverse triangle index from the same vertex candidates and gathers each
+  particle's contributions in fixed order. Local compensated sums reduce
+  rounding error. The order can differ from older recordings. Size the
+  contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its
@@ -192,9 +214,10 @@ and on whether the step runs eagerly or from a captured CUDA graph:
 
 Some combinations currently hit record-buffer limits:
 
-- :class:`~solvers.SolverVBD` with particle self-contact bounds the per-thread
-  records of every kernel in its particle module by the self-contact buffer
-  sizes, so large cloth meshes can run out of memory.
+- :class:`~solvers.SolverVBD` reduces bounded self-contact motion fractions
+  with a direct minimum that needs no record storage. Other particle kernels
+  can still reserve records in proportion to the self-contact buffer sizes,
+  so large cloth meshes can run out of memory.
 - :class:`~solvers.SolverSemiImplicit`'s triangle-particle contact kernel
   launches one thread per triangle-particle pair, so for large meshes its
   worst-case record buffer exceeds Warp's 32-bit array limit during graph
@@ -202,6 +225,30 @@ Some combinations currently hit record-buffer limits:
 - :class:`~solvers.SolverMuJoCo` sizes MuJoCo Warp's deterministic record
   buffers by ``njmax``, ``nconmax``, and the world count, so larger models with
   many worlds can exceed device memory or Warp's 32-bit array limit.
+
+.. _style3d-determinism-cost:
+
+:class:`~solvers.SolverStyle3D` bounds each self-contact kernel at
+``3 * (candidate_buffer_rows - 1) + 2`` records per thread per output array
+(currently 95). In :attr:`~solvers.SolverStyle3D.Dynamics.DEFORMABLE` mode,
+the particle-shape contact kernel needs one record per thread per output array
+and launches ``shape_count * particle_count``
+threads. Each record holds an 8-byte key and a value: 12 bytes for a force or
+36 bytes for a Hessian. Both output buffers together therefore require about
+``64 * threads * records_per_thread`` bytes per launch, plus sorting workspace
+and minimum allocation sizes.
+
+With affine body dynamics enabled, rigid and particle-shape contact kernels
+launch over the rigid and soft contact buffer capacities. Warp infers their
+per-thread record counts from the fixed four-block body stencils; their
+matrix-vector products also use recorded atomics.
+
+During CUDA graph capture, each launch retains its own buffers. Memory grows
+with the sum of these allocations over all captured substeps and nonlinear
+iterations; graph replay sorts their full capacities. Large cloth scenes or
+graphs with many substeps can still exceed device memory, and each record
+buffer must also fit Warp's 32-bit capacity limit. Reduce the number of steps
+captured together or use eager stepping if capture runs out of memory.
 
 In practice:
 

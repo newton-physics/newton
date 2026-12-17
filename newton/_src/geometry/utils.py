@@ -22,6 +22,9 @@ from .types import (
     Mesh,
 )
 
+# Finite reach used for unbounded plane collision bounds [m].
+_INFINITE_PLANE_EXTENT = wp.constant(1.0e6)
+
 
 def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | None) -> float:
     """
@@ -60,7 +63,7 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
         if abs(scale[0]) > 0.0 and abs(scale[1]) > 0.0:
             return float(np.linalg.norm(np.abs(np.asarray(scale)))) * 0.5
         else:
-            return 1.0e6
+            return _INFINITE_PLANE_EXTENT
     elif geo_type == GeoType.HFIELD:
         # Heightfield bounding sphere centered at the shape origin.
         # X/Y are symmetric ([-hx, +hx], [-hy, +hy]), but Z spans [min_z, max_z]
@@ -151,6 +154,16 @@ def compute_inertia_box(
     if volume < 1e-12:
         return wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()
 
+    return _principal_inertia_box(volume, com, inertia)
+
+
+def _principal_inertia_box(
+    volume: float, com: np.ndarray | wp.vec3, inertia: np.ndarray | wp.mat33
+) -> tuple[wp.vec3, wp.vec3, wp.quat]:
+    """Compute the equivalent inertia box like :func:`compute_inertia_box`, without its volume cutoff.
+
+    The caller must ensure ``volume`` is positive.
+    """
     inertia = np.array(inertia).reshape(3, 3)
     eigvals, eigvecs = np.linalg.eigh(inertia)
 

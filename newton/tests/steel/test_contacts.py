@@ -2821,6 +2821,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -4218,7 +4219,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         builder.add_joint_fixed(parent=-1, child=root)
         body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.69)), is_kinematic=True)
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         pipeline = newton.CollisionPipeline(model)
@@ -4246,7 +4247,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         body = builder.add_link()
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         builder.add_joint_revolute(parent=-1, child=body, axis=(0.0, 1.0, 0.0))
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_dof_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         state_in, state_out = model.state(), model.state()
@@ -4366,8 +4367,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     model = builder.finalize(device=device)
 
     # The specialized owners have no momentum sweep, so the option must route around them.
-    test.assertTrue(SolverSteel(model)._local_internal_fast_path)
-    general = SolverSteel(model, nesterov_momentum=True)
+    test.assertTrue(SolverSteel(model, enable_joint_limits=False)._local_internal_fast_path)
+    general = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     for name in ("_local_internal_fast_path", "_paired_factor_coordinates", "_sparse_diagonal_contact_solve"):
         test.assertFalse(getattr(general, name), name)
     test.assertIsNone(general._sparse_mass_matrix_size)
