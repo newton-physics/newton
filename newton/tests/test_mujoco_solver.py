@@ -2897,10 +2897,17 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 model.joint_q.assign(q)
                 model.joint_qd.assign(np.array(qd, dtype=np.float32))
 
-                with self.assertWarnsRegex(NewtonDeprecationWarning, "update_data_interval is deprecated"):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
                     solver = SolverMuJoCo(
-                        model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True, update_data_interval=1000
+                        model,
+                        use_mujoco_cpu=use_mujoco_cpu,
+                        disable_contacts=True,
+                        update_data_interval=1000,
+                        kinematic_root_mode="weld",
                     )
+                self.assertEqual(len(caught), 1)
+                self.assertIn("update_data_interval is deprecated", str(caught[0].message))
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 qvel = []
                 for _ in range(100):
@@ -2954,10 +2961,17 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                     cfg = newton.ModelBuilder.ShapeConfig(density=0.0 if massless else 1000.0)
                     builder.add_shape_box(body, hx=0.2, hy=0.2, hz=0.05, cfg=cfg)
                     model = builder.finalize()
-                    with self.assertWarnsRegex(NewtonDeprecationWarning, "update_data_interval is deprecated"):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
                         solver = SolverMuJoCo(
-                            model, use_mujoco_cpu=use_mujoco_cpu, update_data_interval=10, disable_contacts=True
+                            model,
+                            use_mujoco_cpu=use_mujoco_cpu,
+                            update_data_interval=10,
+                            disable_contacts=True,
+                            kinematic_root_mode="weld",
                         )
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn("update_data_interval is deprecated", str(caught[0].message))
                     state_0, state_1, control = model.state(), model.state(), model.control()
                     for i in range(30):
                         q = state_0.joint_q.numpy()
