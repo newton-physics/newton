@@ -417,24 +417,25 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         # Phase One: Identify a portal
         v3 = Vert()
         while True:
-            if phase1 > MAX_ITER:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+            while True:
+                if phase1 > MAX_ITER:
+                    return False, point_a, point_b, normal, penetration, next_seed, valid
 
-            phase1 += 1
+                phase1 += 1
 
-            v3 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
+                v3 = mpr_support(geom_a, geom_b, normal, orientation_b, position_b, extend, data_provider)
 
-            if wp.dot(v3.BtoA, normal) <= 0.0:
-                return False, point_a, point_b, normal, penetration, next_seed, valid
+                if wp.dot(v3.BtoA, normal) <= 0.0:
+                    return False, point_a, point_b, normal, penetration, next_seed, valid
 
-            # If origin is outside (v1.V(),v0.V(),v3.V()), then eliminate v2.V() and loop
-            temp1 = wp.cross(v1.BtoA, v3.BtoA)
-            if wp.dot(temp1, v0.BtoA) < 0.0:
+                # If origin is outside (v1.V(),v0.V(),v3.V()), then eliminate v2.V() and loop
+                temp1 = wp.cross(v1.BtoA, v3.BtoA)
+                if not (wp.dot(temp1, v0.BtoA) < 0.0):
+                    break
                 v2 = v3
                 temp1 = v1.BtoA - v0.BtoA
                 temp2 = v3.BtoA - v0.BtoA
                 normal = wp.cross(temp1, temp2)
-                continue
 
             # If origin is outside (v3.V(),v0.V(),v2.V()), then eliminate v1.V() and loop
             temp1 = wp.cross(v3.BtoA, v2.BtoA)
