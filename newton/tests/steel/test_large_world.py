@@ -176,7 +176,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                     pose = wp.transform(wp.vec3(float(i), 0.0, 0.099), wp.quat_identity())
                     builder.add_shape_sphere(builder.add_body(xform=pose), radius=0.1)
                 m = builder.finalize(device=device)
-                pipe = newton.CollisionPipeline(m, broad_phase="bvh", contact_matching="latest")
+                pipe = newton.CollisionPipeline(m, broad_phase="tree", contact_matching="latest")
                 contacts = pipe.contacts()
                 a, z = m.state(), m.state()
                 forces = a.body_f.numpy()
@@ -838,7 +838,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             friction_anchor_beta=0.0,
         )
         a, z = m.state(), m.state()
-        pipe = newton.CollisionPipeline(m, broad_phase="bvh", rigid_contact_max=64)
+        pipe = newton.CollisionPipeline(m, broad_phase="tree", rigid_contact_max=64)
         contacts = pipe.contacts()
         ctrl = m.control()
 
@@ -896,7 +896,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         a, z = m.state(), m.state()
         active = wp.ones(3, dtype=bool, device=m.device)
         solver.set_articulation_activity(a, active)
-        pipeline = newton.CollisionPipeline(m, broad_phase="bvh")
+        pipeline = newton.CollisionPipeline(m, broad_phase="tree")
         contacts = pipeline.contacts()
         for _ in range(20):
             pipeline.collide(a, contacts)
@@ -1287,7 +1287,7 @@ class TestSteelLargeWorld(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_captured_membership(self):
         """Capture the first edit and repeatedly reuse slots without losing the collision group."""
-        for mode in ("explicit", "sap", "bvh", "tree"):
+        for mode in ("explicit", "sap", "tree"):
             with self.subTest(broad_phase=mode):
                 self._check_captured_membership(mode)
         self._check_captured_membership("sap", sleeping=True)

@@ -14,7 +14,6 @@ import warp as wp
 
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
-from ..geometry.broad_phase_bvh import BroadPhaseBVH
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
 from ..geometry.broad_phase_sap import BroadPhaseSAP
 from ..geometry.broad_phase_tree import _BroadPhaseImplicitTree
@@ -1541,7 +1540,7 @@ def _resolve_shape_pairs_max(model: Model, override: int | None) -> int:
     return int(override)
 
 
-BROAD_PHASE_MODES = ("nxn", "sap", "bvh", "tree", "explicit")
+BROAD_PHASE_MODES = ("nxn", "sap", "tree", "explicit")
 # The fused kernel inlines overlap refinement for every pair, while split
 # kernels refine on a concurrent stream. Splitting pays off once the extra
 # launches amortize: from about 4k lean or 8k full-support pairs.
@@ -2072,7 +2071,7 @@ class CollisionPipeline:
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
         requires_grad: bool | None = None,
-        broad_phase: Literal["nxn", "sap", "bvh", "tree", "explicit"]
+        broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
         | BroadPhaseSAP
         | BroadPhaseExplicit
@@ -2174,23 +2173,21 @@ class CollisionPipeline:
                 If None, uses ``model.requires_grad``. Rigid-contact gradients come from
                 :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
             broad_phase:
-                Either a broad phase mode string ("explicit", "nxn", "sap", "bvh", "tree") or
+                Either a broad phase mode string ("explicit", "nxn", "sap", "tree") or
                 a prebuilt broad phase instance for expert usage. ``"tree"`` uses
                 an implicit bounding volume hierarchy, which can speed up
-                broad-phase queries in large worlds with thousands of shapes. The "bvh"
-                mode refits a hierarchy built from the initial poses and suits
-                worlds where most objects stay near their initial locations.
+                broad-phase queries in large worlds with thousands of shapes.
 
                 .. experimental::
 
-                    The ``"tree"`` and ``"bvh"`` modes may change without prior notice.
+                    The ``"tree"`` mode may change without prior notice.
             narrow_phase: Optional prebuilt narrow phase instance. Must be
                 provided together with a broad phase instance for expert usage.
                 If its voxel-resolution table is omitted, use the model's table.
                 A supplied table must match the model's shape count and device.
             shape_pairs_filtered: Precomputed shape pairs for EXPLICIT mode.
                 When broad_phase is "explicit", uses model.shape_contact_pairs if not provided. For
-                "nxn"/"sap"/"bvh"/"tree" modes, ignored. The pair count and shape-type routing are used to size
+                "nxn"/"sap"/"tree" modes, ignored. The pair count and shape-type routing are used to size
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
@@ -2204,10 +2201,13 @@ class CollisionPipeline:
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
-                buffer capacity used by the ``"nxn"``, ``"sap"``, ``"bvh"``, and ``"tree"`` modes.
+                buffer capacity used by the ``"nxn"``, ``"sap"``, and ``"tree"`` modes.
                 Defaults to the worst-case ``N*(N-1)/2`` per-world bound,
-                which is rarely reached after overlap and exclusion filters.
-                The default sizing is typically 10-100x larger than what
+                which is rarely hit by either ``"nxn"`` or ``"sap"`` in
+                practice -- ``"nxn"`` still applies AABB overlap, group,
+                and excluded-pair filtering inside ``BroadPhaseAllPairs``
+                before writing, and ``"sap"`` is sparse by design -- so
+                the default sizing is typically 10-100x larger than what
                 gets emitted on real scenes. Set this to a tighter value
                 (e.g. measured peak with ~25% headroom) to avoid multi-GB
                 allocations on large scenes; a too-small value triggers
@@ -2504,13 +2504,11 @@ class CollisionPipeline:
                     # The kernel's first thread resets the counters, so an empty list keeps the full launch.
                     if 0 < np.count_nonzero(listed) < shape_count:
                         self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
-            elif self.broad_phase_mode in ("nxn", "sap", "bvh", "tree"):
+            elif self.broad_phase_mode in ("nxn", "sap", "tree"):
                 if shape_world is None:
                     raise ValueError(f"model.shape_world is required for broad_phase={self.broad_phase_mode!r}")
                 if self.broad_phase_mode == "nxn":
                     self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
-                elif self.broad_phase_mode == "bvh":
-                    self.broad_phase = BroadPhaseBVH(model)
                 elif self.broad_phase_mode == "sap":
                     self.broad_phase = BroadPhaseSAP(
                         shape_world, shape_flags=shape_flags, sort_type="auto", device=device
@@ -3790,7 +3788,7 @@ class CollisionPipeline:
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
-        if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseBVH | _BroadPhaseImplicitTree):
+        if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree):
             world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
                 broad_phase_kwargs["sort_axis_displacement_limit"] = max_speculative_extension

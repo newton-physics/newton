@@ -2017,8 +2017,8 @@ add_function_test(
 )
 
 
-def test_bvh_exclusion_ranges(test, device, broad_phase):
-    """Keep the BVH's per-shape exclusion ranges safe when a captured filter list changes."""
+def test_tree_exclusion_ranges(test, device):
+    """Keep the implicit tree's per-shape exclusion ranges safe when a captured filter list changes."""
     builder = newton.ModelBuilder()
     for _ in range(5):
         builder.add_shape_sphere(builder.add_body(), radius=0.25)
@@ -2026,7 +2026,7 @@ def test_bvh_exclusion_ranges(test, device, broad_phase):
         builder.add_shape_collision_filter_pair(a, b)
     model = builder.finalize(device=device)
     state = model.state()
-    pipe = newton.CollisionPipeline(model, broad_phase=broad_phase)
+    pipe = newton.CollisionPipeline(model, broad_phase="tree")
     contacts = pipe.contacts()
     np.testing.assert_array_equal(pipe.broad_phase.exclusion_offsets.numpy(), [0, 1, 1, 3, 3, 3])
     pipe.collide(state, contacts)
@@ -2052,7 +2052,7 @@ def test_bvh_exclusion_ranges(test, device, broad_phase):
     test.assertEqual(pairs, sorted(all_pairs.difference({(1, 2)})))
 
 
-def test_bvh_replay(test, device, broad_phase):
+def test_tree_replay(test, device):
     """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
@@ -2075,7 +2075,7 @@ def test_bvh_replay(test, device, broad_phase):
             m, broad_phase=mode, speculative_contact_gap_max=0.5, include_static_kinematic_pairs=include
         )
         for include in (False, True)
-        for mode in ("nxn", broad_phase)
+        for mode in ("nxn", "tree")
     ]
     streams = [pipe.contacts() for pipe in pipelines]
 
@@ -2111,21 +2111,13 @@ def test_bvh_replay(test, device, broad_phase):
             test.assertEqual(streams[j].rigid_contact_count.numpy()[0], streams[j + 1].rigid_contact_count.numpy()[0])
 
 
-for _tree_mode in ("bvh", "tree"):
-    add_function_test(
-        TestCollisionPipelineFilterPairs,
-        f"test_{_tree_mode}_exclusion_ranges",
-        test_bvh_exclusion_ranges,
-        devices=get_test_devices(),
-        broad_phase=_tree_mode,
-    )
-    add_function_test(
-        TestCollisionPipelineFilterPairs,
-        f"test_{_tree_mode}_replay",
-        test_bvh_replay,
-        devices=get_test_devices(),
-        broad_phase=_tree_mode,
-    )
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_tree_exclusion_ranges",
+    test_tree_exclusion_ranges,
+    devices=get_test_devices(),
+)
+add_function_test(TestCollisionPipelineFilterPairs, "test_tree_replay", test_tree_replay, devices=get_test_devices())
 
 
 def test_collision_filter_consistent_across_broadphases(test, device):
@@ -2170,7 +2162,6 @@ def test_collision_filter_consistent_across_broadphases(test, device):
         pairs_explicit = _contact_pairs("explicit")
         pairs_nxn = _contact_pairs("nxn")
         pairs_sap = _contact_pairs("sap")
-        test.assertEqual(pairs_explicit, _contact_pairs("bvh"))
 
         # The excluded pair must not appear in any broad phase result
         for name, pairs in [("EXPLICIT", pairs_explicit), ("NXN", pairs_nxn), ("SAP", pairs_sap)]:
