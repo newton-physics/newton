@@ -262,7 +262,11 @@ def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
         np.testing.assert_allclose(diagonal[1], dense[1], rtol=0.0, atol=2.0e-6)
 
     # Propagation keeps the tiled path above the small-group threshold.
-    options = {"articulated_contact_response": "propagation", "articulation_constraint_max": 64}
+    options = {
+        "articulated_contact_response": "propagation",
+        "articulation_constraint_max": 64,
+        "enable_joint_limits": False,
+    }
     test.assertFalse(SolverSteel(model, **options)._execution_plan.use_diagonal_mass(16))
     model = _build_fixed_base_star_model(device, num_branches=8, ground=True, armature=0.05, with_chain=True)
     optimized = SolverSteel(model, **options)

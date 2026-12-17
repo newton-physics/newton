@@ -1336,7 +1336,8 @@ class TestSteelLargeWorld(unittest.TestCase):
         b = newton.ModelBuilder()
         body = b.add_body()
         b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        b.add_joint_d6(-1, body, linear_axes=[], angular_axes=[])
+        with self.assertWarnsRegex(newton.NewtonWarning, "FREE joint parallel"):
+            b.add_joint_d6(-1, body, linear_axes=[], angular_axes=[])
         m = b.finalize(device="cuda:0")
         solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation", solve_mode="colored")
         a, z = m.state(), m.state()
@@ -1446,7 +1447,8 @@ class TestSteelLargeWorld(unittest.TestCase):
             b.add_shape_sphere(link, radius=0.08)
         b.add_articulation([b.add_joint_free(base), b.add_joint_revolute(base, wrist, axis="Z")])
         b.add_joint_d6(-1, wrist)
-        b.add_joint_d6(-1, hinge)
+        with self.assertWarnsRegex(newton.NewtonWarning, "Parallel joints"):
+            b.add_joint_d6(-1, hinge)
         b.add_joint_d6(-1, tip)
         for link, x in zip(links, (-0.3, 0.3), strict=True):
             b.add_joint_d6(-1, link, parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
