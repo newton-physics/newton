@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -443,31 +444,48 @@ def _shape_geometry(model, spec, i, meshes, mesh_maxhullvert) -> tuple[np.ndarra
     return size, src
 
 
-def _import_options(builder, spec, gravity_rotation, gravity_authored):
+def _import_options(builder, spec, gravity_rotation, authored, authored_bits):
     import mujoco
 
+    flags = [("enable_sleeping", "enableflags", mujoco.mjtEnableBit.mjENBL_SLEEP, False)]
+    flags += [
+        (f"flag_{name}", "enableflags", getattr(mujoco.mjtEnableBit, f"mjENBL_{name.upper()}"), False)
+        for name in _ENABLE_FLAGS
+    ]
+    flags += [
+        (f"flag_{name}", "disableflags", getattr(mujoco.mjtDisableBit, f"mjDSBL_{name.upper()}"), True)
+        for name in _DISABLE_FLAGS
+    ]
+    # Bits without a flag attribute stay in the raw masks; gravity maps to world gravity instead.
+    raw_bits = {
+        field: sum(int(bit) for name, bit in bits.__members__.items() if not name.startswith("mjN"))
+        for field, bits in (("enableflags", mujoco.mjtEnableBit), ("disableflags", mujoco.mjtDisableBit))
+    }
+    raw_bits["disableflags"] &= ~int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+    for name, field, bit, inverted in flags:
+        raw_bits[field] &= ~int(bit)
+        if authored_bits[field] & int(bit):
+            builder.custom_attributes[f"mujoco:{name}"].values[0] = inverted != bool(
+                getattr(spec.option, field) & int(bit)
+            )
     values = _attributes(
         builder,
         **_read_native_parameters("lengthrange", spec.compiler.LRopt),
         **_read_native_parameters("option", spec.option),
     )
     for key, value in values.items():
-        builder.custom_attributes[key].values[0] = value
-    builder.custom_attributes["mujoco:enable_sleeping"].values[0] = bool(
-        spec.option.enableflags & int(mujoco.mjtEnableBit.mjENBL_SLEEP)
-    )
-    for name in _ENABLE_FLAGS:
-        builder.custom_attributes[f"mujoco:flag_{name}"].values[0] = bool(
-            spec.option.enableflags & int(getattr(mujoco.mjtEnableBit, f"mjENBL_{name.upper()}"))
-        )
-    for name in _DISABLE_FLAGS:
-        builder.custom_attributes[f"mujoco:flag_{name}"].values[0] = not bool(
-            spec.option.disableflags & int(getattr(mujoco.mjtDisableBit, f"mjDSBL_{name.upper()}"))
-        )
+        attr = builder.custom_attributes[key]
+        name = key.removeprefix("mujoco:native_")
+        if name in ("option_enableflags", "option_disableflags"):
+            mask = int(authored_bits[name.removeprefix("option_")]) & raw_bits[name.removeprefix("option_")]
+            if mask:
+                attr.values[0] = (attr.values.get(0, attr.default) & ~mask) | (value & mask)
+        elif name in authored:
+            attr.values[0] = value
     gravity = None
     if spec.option.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY):
         gravity = wp.vec3()
-    elif gravity_authored:
+    elif "option_gravity" in authored:
         gravity = wp.quat_rotate(gravity_rotation, wp.vec3(spec.option.gravity))
     if gravity is not None:
         if builder.current_world >= 0:
@@ -483,7 +501,7 @@ def _import_options(builder, spec, gravity_rotation, gravity_authored):
         name = attr.mjcf_attribute_name
         if name and name != "*":
             source = spec.compiler if hasattr(spec.compiler, name) else spec.option
-            if hasattr(source, name):
+            if hasattr(source, name) and (source is spec.compiler or f"option_{name}" in authored):
                 value = getattr(source, name)
                 # Enums in native structures already carry the solver's integer values.
                 if isinstance(value, (str, bool, int, float, np.ndarray)) or hasattr(value, "__int__"):
@@ -1006,9 +1024,44 @@ def _validate(spec: mujoco.MjSpec) -> None:
             dcmotor.parse_input(int(actuator.ctrlspec) or 8)
 
 
+@functools.cache
+def _perturbed_options() -> tuple[dict[str, str], dict[str, str]]:
+    """Return MJCF option and lengthrange attributes that differ from every native default."""
+    import mujoco
+
+    spec = mujoco.MjSpec()
+    option = spec.option
+    for name in dir(option):
+        value = getattr(option, name)
+        if name.startswith("_") or name in ("enableflags", "disableflags", "disableactuator"):
+            continue
+        if isinstance(value, np.ndarray):
+            value[:] += 0.25
+        elif isinstance(value, float):
+            setattr(option, name, value * 2.0 + 0.5)
+        elif name in ("cone", "integrator", "jacobian", "solver", "fricmix", "solmix"):
+            setattr(option, name, int(value == 0))
+        else:
+            setattr(option, name, value + 1)
+    xml = ET.fromstring(spec.to_xml())
+    lengthrange = mujoco.MjSpec().compiler.LRopt
+    numeric = {
+        name: str(getattr(lengthrange, name) + 0.5)
+        for name in ("accel", "maxforce", "timeconst", "timestep", "inttotal", "interval", "tolrange")
+    }
+    flags = {
+        "mode": "all" if lengthrange.mode != mujoco.mjtLRMode.mjLRMODE_ALL else "none",
+        "useexisting": "false" if lengthrange.useexisting else "true",
+        "uselimit": "false" if lengthrange.uselimit else "true",
+    }
+    return dict(xml.find("option").attrib), numeric | flags
+
+
 def _parse_spec(
     builder: ModelBuilder, source: str, scale: float
-) -> tuple[mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom], bool]:
+) -> tuple[
+    mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom], tuple[set[str], dict[str, int]]
+]:
     import mujoco
 
     is_xml = source.lstrip().removeprefix("\ufeff").lstrip().startswith("<")
@@ -1024,6 +1077,8 @@ def _parse_spec(
     enabled = sleeping.values.get(0, sleeping.default) if sleeping is not None else False
     flags.set("sleep", "enable" if enabled else "disable")
     root.insert(0, options)
+    compiler = ET.Element("compiler")
+    root.insert(0, compiler)
     defaults = ET.Element("default")
     joint_defaults = ET.SubElement(
         defaults,
@@ -1054,9 +1109,34 @@ def _parse_spec(
     joint_defaults.set("springref", "1")
     geom_defaults.set("friction", "2")
     geom_defaults.set("condim", "1")
-    options.set("gravity", "0 0 0")
+    perturbed_options, perturbed_lengthrange = _perturbed_options()
+    for name, value in perturbed_options.items():
+        options.set(name, value)
+    for bits, default in ((mujoco.mjtDisableBit, "enable"), (mujoco.mjtEnableBit, "disable")):
+        for member in bits.__members__:
+            if not member.startswith("mjN"):
+                name = member.split("_", 1)[1].lower()
+                flags.set(name, "disable" if flags.get(name, default) == "enable" else "enable")
+    ET.SubElement(compiler, "lengthrange", perturbed_lengthrange)
     probe = parse()
-    gravity_authored = np.array_equal(spec.option.gravity, probe.option.gravity, equal_nan=True)
+    # Values the source sets survive the probe's changed fallbacks; later imports keep the rest.
+    authored = {
+        f"{kind}_{name}"
+        for kind, ours, theirs in (
+            ("option", spec.option, probe.option),
+            ("lengthrange", spec.compiler.LRopt, probe.compiler.LRopt),
+        )
+        for name in dir(ours)
+        if not name.startswith("_")
+        and name not in ("enableflags", "disableflags", "disableactuator")
+        and np.array_equal(getattr(ours, name), getattr(theirs, name))
+    }
+    # MuJoCo ORs repeated actuatorgroupdisable lists, so only a nonzero value reveals authoring.
+    if spec.option.disableactuator:
+        authored.add("option_disableactuator")
+    authored_bits = {
+        name: ~(getattr(spec.option, name) ^ getattr(probe.option, name)) for name in ("enableflags", "disableflags")
+    }
     default_limits = {
         joint
         for joint, other in zip(spec.joints, probe.joints, strict=True)
@@ -1087,7 +1167,7 @@ def _parse_spec(
                     if spec.compiler.degree
                     else builder.default_joint_cfg.rest_q
                 )
-    return spec, default_limits, default_friction, default_friction_modes, gravity_authored
+    return spec, default_limits, default_friction, default_friction_modes, (authored, authored_bits)
 
 
 def parse_mjcf(
@@ -1149,9 +1229,7 @@ def parse_mjcf(
         root, _ = _load_and_expand_mjcf(source, path_resolver)
         source = ET.tostring(root, encoding="unicode")
     try:
-        spec, default_limits, default_friction, default_friction_modes, gravity_authored = _parse_spec(
-            builder, source, scale
-        )
+        spec, default_limits, default_friction, default_friction_modes, authored = _parse_spec(builder, source, scale)
     except (ValueError, ET.ParseError) as exc:
         raise ValueError(f"Native MJCF parsing failed: {exc}") from exc
     if skip_equality_constraints:
@@ -1202,7 +1280,7 @@ def parse_mjcf(
     _register_native_attributes(builder)
 
     if parse_mujoco_options:
-        _import_options(builder, spec, gravity_rotation, gravity_authored)
+        _import_options(builder, spec, gravity_rotation, *authored)
     disableflags = builder.custom_attributes["mujoco:native_option_disableflags"]
     filter_parent = not bool(
         disableflags.values.get(0, disableflags.default) & mujoco.mjtDisableBit.mjDSBL_FILTERPARENT

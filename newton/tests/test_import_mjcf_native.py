@@ -1552,6 +1552,29 @@ class TestImportMjcfNative(unittest.TestCase):
         for field in ("enableflags", "disableactuator", "o_margin", "o_solref", "o_solimp", "o_friction"):
             np.testing.assert_allclose(getattr(omitted_options, field), getattr(defaults, field))
 
+    def test_native_options_survive_later_imports(self):
+        """Keep options of an earlier import that a later import does not author."""
+        body = '<worldbody><body><freejoint/><geom size=".1"/></body></worldbody>'
+        scene = (
+            '<mujoco><option iterations="50" impratio="10" cone="elliptic">'
+            f'<flag warmstart="disable" filterparent="disable"/></option>{body}</mujoco>'
+        )
+        for route in ("direct", "add_builder"):
+            with self.subTest(route=route):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(scene, importer="native")
+                if route == "direct":
+                    builder.add_mjcf(f"<mujoco>{body}</mujoco>", importer="native")
+                else:
+                    robot = newton.ModelBuilder()
+                    robot.add_mjcf(f"<mujoco>{body}</mujoco>", importer="native")
+                    builder.add_builder(robot)
+                values = {key: attr.values[0] for key, attr in builder.custom_attributes.items() if 0 in attr.values}
+                self.assertEqual(values["mujoco:iterations"], 50)
+                self.assertEqual(values["mujoco:cone"], 1)
+                self.assertFalse(values["mujoco:flag_warmstart"])
+                self.assertTrue(values["mujoco:native_option_disableflags"] & 1 << 10)
+
     def test_native_gravity(self):
         """Apply authored gravity in the import frame while preserving unauthored world defaults."""
         implicit = newton.ModelBuilder()
