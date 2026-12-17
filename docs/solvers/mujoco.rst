@@ -365,26 +365,32 @@ joints are excluded because MuJoCo does not use their limits.
    k_\mathrm{eff} = k_\mathrm{stored} /
    (\mathrm{dof\_invweight0} \cdot (1 - dmax))
 
-To keep Newton's force-space meaning,
-:class:`~newton.solvers.SolverMuJoCo` first scales the direct
-stiffness/damping pair by ``factor = dof_invweight0 * (1 - dmax)`` and then
+Impedance also makes the limit act on an inertia ``1 / (1 - dmax)`` times
+``m = 1 / dof_invweight0``. To keep the force-space stiffness ``ke`` and the
+damping ratio ``kd / (2 * sqrt(ke * m))``,
+:class:`~newton.solvers.SolverMuJoCo` scales the stiffness and damping and then
 converts that pair to MuJoCo's positive ``(timeconst, dampratio)`` convention:
 
 .. math::
 
    \begin{aligned}
-   k_\mathrm{stored} &= ke \cdot factor \\
-   b_\mathrm{stored} &= kd \cdot factor \\
+   k_\mathrm{stored} &= ke \cdot \mathrm{dof\_invweight0} \cdot (1 - dmax) \\
+   b_\mathrm{stored} &= kd \cdot \mathrm{dof\_invweight0} \cdot \sqrt{1 - dmax} \\
    \mathrm{timeconst} &= 2 / b_\mathrm{stored} \\
    \mathrm{dampratio} &= b_\mathrm{stored} /
       (2 \sqrt{k_\mathrm{stored}})
    \end{aligned}
 
+The natural frequency stays ``sqrt(1 - dmax)`` times that of the ideal
+spring-damper. Within the ``solimplimit`` width the limit is softer and less
+damped than requested.
+
 The positive convention preserves the same unclamped force-space response as
 the equivalent direct stiffness/damping pair while allowing MuJoCo's
 ``refsafe`` timestep clamp to soften limits that are too stiff for the step
-size. This update runs after MuJoCo has compiled or refreshed
-``dof_invweight0``. If ``joint_limit_ke <= 0`` or ``joint_limit_kd <= 0``, the
+size. Overdamped limits cap damping at that floor to keep stiffness. This
+update runs after MuJoCo has compiled or refreshed ``dof_invweight0`` and when
+the step size changes. If ``joint_limit_ke <= 0`` or ``joint_limit_kd <= 0``, the
 solver restores MuJoCo's default ``solreflimit`` value ``(0.02, 1.0)``.
 
 MJCF- or USD-authored ``solreflimit`` values are already native MuJoCo

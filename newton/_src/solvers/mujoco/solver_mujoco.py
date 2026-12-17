@@ -79,6 +79,7 @@ from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
     TARGET_AXIS_SCALAR_PD,
     ConvertedContactSet,
+    _limit_force_space_solref,
     _sync_nacon_count,
     apply_mjc_body_f_kernel,
     apply_mjc_control_kernel,
@@ -145,6 +146,7 @@ from .kernels import (
     update_site_properties_kernel,
     update_solver_options_kernel,
     update_tendon_limit_gains_kernel,
+    update_tendon_limit_solref_kernel,
     update_tendon_properties_kernel,
     wake_changed_trees_kernel,
 )
@@ -5645,6 +5647,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._update_mjc_data(self.mj_data, self.model, state_in)
             self._update_kinematic_weld_references()
             self.mj_model.opt.timestep = dt
+            self._update_limit_timestep(dt)
             needs_body_observables = observables is not None and (
                 observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
                 or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
@@ -5678,6 +5681,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.mjw_model.opt.timestep.fill_(dt)
                     self.mjw_data.overflow.zero_()
                 self._update_kinematic_weld_references()
+                self._update_limit_timestep(dt)
                 if not self.mjw_model.opt.run_collision_detection:
                     if contacts is None:
                         raise ValueError(
@@ -10791,6 +10795,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.mj_model.neq and not self.use_mujoco_cpu:
                 self._mark_inferred_weld_poses()
 
+            self._limit_timestep = float(self.mj_model.opt.timestep)
+            self._limit_timestep_captured = False
+
             # so far we have only defined the first world,
             # now complete the data from the Newton model
             self.notify_model_changed(ModelFlags.ALL)
@@ -11084,6 +11091,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._notify_qpos_saved = wp.empty_like(self.mjw_data.qpos)
         solref = getattr(getattr(self.model, "mujoco", None), "solreflimit", None)
         self._joint_limit_solref_snapshot = wp.clone(solref) if solref is not None else None
+        if self.mjc_tendon_to_newton_tendon is not None:
+            self._tendon_limit_force_gains = wp.zeros(
+                self.mjc_tendon_to_newton_tendon.shape, dtype=wp.vec2, device=self.model.device
+            )
         if not self.use_mujoco_cpu:
             # Retain the imported gain baseline, then track edits on-device.
             for name in ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot"):
@@ -12083,15 +12094,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             wp.copy(self._joint_limit_solref_snapshot, attrs.solreflimit)
 
     def _update_solref_from_invweight0(self):
-        """Scale joint-limit ``jnt_solref`` using ``dof_invweight0`` and ``jnt_solimp``.
+        """Convert force-space joint-limit gains to ``jnt_solref`` using ``dof_invweight0`` and ``jnt_solimp``.
 
-        MuJoCo's limit-constraint solver computes an effective stiffness
-        ``k_eff = k / (invweight * (1 - dmax))`` where ``invweight`` is the
-        owning DOF's ``dof_invweight0`` and ``dmax = solimp[1]``. Newton's
-        user-facing ``joint_limit_ke``/``joint_limit_kd`` are force-space
-        quantities, so ``jnt_solref`` has to be pre-scaled by
-        ``dof_invweight0 * (1 - dmax)`` for the downstream ``k_eff`` to
-        match the user's configured force-space stiffness and damping.
+        Newton's ``joint_limit_ke``/``joint_limit_kd`` are force-space
+        quantities. The conversion matches the static stiffness ``ke`` and the
+        damping ratio ``kd / (2 * sqrt(ke / dof_invweight0))`` given
+        ``dmax = solimp[1]``, and caps overdamped limits at the ``refsafe``
+        floor for the last step size.
 
         MJCF import stores authored ``solreflimit`` values separately in
         ``mujoco.solreflimit``. When present, those raw MuJoCo values are
@@ -12113,6 +12122,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         stiffness collapses. Shape-material contact stiffness therefore
         stays on MuJoCo's existing (unscaled) pathway.
         """
+        # A captured conversion bakes the current step size, so later eager steps must refresh.
+        self._limit_timestep_captured |= bool(self.model.device.is_capturing)
         njnt = self.mjc_jnt_to_newton_dof.shape[1]
         if njnt == 0 or self.model.joint_limit_ke is None:
             return
@@ -12163,6 +12174,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # until the next eager solref update.
             self._raw_solreflimit_validated = True
 
+        refsafe = self._refsafe_enabled()
         if self.use_mujoco_cpu:
             joint_limit_ke = self._joint_limit_ke_snapshot
             joint_limit_kd = self._joint_limit_kd_snapshot
@@ -12206,10 +12218,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dof_idx = int(self.mj_model.jnt_dofadr[mjc_jnt])
                 invw = float(self.mj_model.dof_invweight0[dof_idx])
                 dmax = float(self.mj_model.jnt_solimp[mjc_jnt][1])
-                factor = invw * (1.0 - dmax) if invw > 0.0 and dmax < 1.0 else 1.0
-                direct_stiffness = max(ke * factor, FLOAT64_EPS)
-                direct_damping = max(kd * factor, FLOAT64_EPS)
-                solref = convert_solref(direct_stiffness, direct_damping, 1.0, 1.0)
+                solref = _limit_force_space_solref(ke, kd, invw, dmax, refsafe, self._limit_timestep)
                 jnt_solref[mjc_jnt] = (float(solref[0]), float(solref[1]))
 
             self.mj_model.jnt_solref[:] = jnt_solref
@@ -12229,6 +12238,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.jnt_dofadr,
                 self.mjw_model.dof_invweight0,
                 self.mjw_model.jnt_solimp,
+                self._limit_timestep,
+                refsafe,
             ],
             outputs=[self.mjw_model.jnt_solref],
             device=self.model.device,
@@ -12236,6 +12247,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_tendon_limit_gains(self):
         """Apply force gains using tendon inverse inertia refreshed by ``set_const_0``."""
+        self._limit_timestep_captured |= bool(self.model.device.is_capturing)
         if self.mjc_tendon_to_newton_tendon is None or self.mj_model.ntendon == 0:
             return
         if self.use_mujoco_cpu:
@@ -12253,13 +12265,50 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 attrs.tendon_range,
                 self.mjw_model.tendon_invweight0,
                 self.mjw_model.tendon_solimp_lim,
+                self._limit_timestep,
+                self._refsafe_enabled(),
             ],
-            outputs=[self.mjw_model.tendon_solref_lim, self.mjw_model.tendon_range],
+            outputs=[self.mjw_model.tendon_solref_lim, self.mjw_model.tendon_range, self._tendon_limit_force_gains],
             device=self.model.device,
         )
         if self.use_mujoco_cpu:
             self.mj_model.tendon_solref_lim[:] = self.mjw_model.tendon_solref_lim.numpy()[0]
             self.mj_model.tendon_range[:] = self.mjw_model.tendon_range.numpy()[0]
+
+    def _refsafe_enabled(self) -> bool:
+        """Return whether MuJoCo floors positive ``solref`` time constants at ``2 * timestep``."""
+        opt = self.mj_model.opt if self.use_mujoco_cpu else self.mjw_model.opt
+        return opt.integrator != self._mujoco.mjtIntegrator.mjINT_DISCRETE and not (
+            opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE
+        )
+
+    def _update_limit_timestep(self, dt: float):
+        """Recompute force-space limit ``solref`` when the step size changes the ``refsafe`` cap."""
+        # Graph replays apply their own step size, so captures always record the refresh
+        # and, once any graph exists, the host cache no longer tells eager steps what is live.
+        self._limit_timestep_captured |= bool(self.model.device.is_capturing)
+        if not self._limit_timestep_captured and dt == self._limit_timestep:
+            return
+        self._limit_timestep = dt
+        if not self._refsafe_enabled():
+            return
+        self._update_solref_from_invweight0()
+        if self.mjc_tendon_to_newton_tendon is None or self.mj_model.ntendon == 0:
+            return
+        wp.launch(
+            update_tendon_limit_solref_kernel,
+            dim=self.mjc_tendon_to_newton_tendon.shape,
+            inputs=[
+                self._tendon_limit_force_gains,
+                self.mjw_model.tendon_invweight0,
+                self.mjw_model.tendon_solimp_lim,
+                dt,
+            ],
+            outputs=[self.mjw_model.tendon_solref_lim],
+            device=self.model.device,
+        )
+        if self.use_mujoco_cpu:
+            self.mj_model.tendon_solref_lim[:] = self.mjw_model.tendon_solref_lim.numpy()[0]
 
     def _update_pair_properties(self):
         """Update MuJoCo contact pair properties from Newton custom attributes.
