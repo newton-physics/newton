@@ -606,7 +606,7 @@ class CustomFrequency:
     these values like other entity labels.
     """
 
-    world_attribute: str | None = None
+    world_attribute: str | None = field(default=None, kw_only=True)
     """Optional full key of the attribute that assigns each row to a world.
 
     The key must be named ``<frequency>_world``.
@@ -634,7 +634,7 @@ class CustomFrequency:
     ``model.my_solver.constraint_world_start``.
     """
 
-    publish_empty: bool = False
+    publish_empty: bool = field(default=False, kw_only=True)
     """Whether the finalized model exposes this frequency's attributes when it has no rows.
 
     By default, :meth:`ModelBuilder.finalize` omits the arrays of a custom

@@ -2943,6 +2943,9 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         """Reject world attributes with the wrong name, frequency, assignment, dtype, or references."""
         with self.assertRaisesRegex(ValueError, "test:item_world"):
             ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:world")
+        # The world and publish options are keyword-only.
+        with self.assertRaises(TypeError):
+            ModelBuilder.CustomFrequency("item", "test", None, None, None, None, None, "test:item_world")
 
         builder = ModelBuilder()
         builder.add_custom_frequency(

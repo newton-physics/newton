@@ -4938,6 +4938,49 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         self.assertNotIn("equality_constraint_count", view.overrides)
         self.assertNotIn("equality_constraint_body1", view.overrides)
 
+    def test_compacted_world_frequency_count_matches_rows(self):
+        """Compact the count and world starts of world frequencies with and without a namespace."""
+        for namespace in (None, "test"):
+            with self.subTest(namespace=namespace):
+                prefix = f"{namespace}:" if namespace else ""
+                builder = newton.ModelBuilder()
+                builder.add_custom_frequency(
+                    newton.ModelBuilder.CustomFrequency(
+                        name="item", namespace=namespace, world_attribute=f"{prefix}item_world"
+                    )
+                )
+                for name, references in (("item_body", "body"), ("item_world", "world")):
+                    builder.add_custom_attribute(
+                        newton.ModelBuilder.CustomAttribute(
+                            name=name,
+                            frequency=f"{prefix}item",
+                            dtype=wp.int32,
+                            namespace=namespace,
+                            references=references,
+                        )
+                    )
+                for body in range(2):
+                    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                    builder.add_custom_values(**{f"{prefix}item_body": body, f"{prefix}item_world": 0})
+                model = builder.finalize(device="cpu")
+
+                coupled = SolverCoupled(
+                    model=model,
+                    entries=[
+                        SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0]),
+                        SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1]),
+                    ],
+                )
+
+                view = coupled.view("dst")
+                target = getattr(view, namespace) if namespace else view
+                self.assertEqual(view.custom_frequency_counts[f"{prefix}item"], 1)
+                self.assertEqual(target.item_count, 1)
+                self.assertEqual(target.item_body.shape[0], 1)
+                self.assertEqual(int(target.item_world_start.numpy()[-1]), 1)
+                parent = getattr(model, namespace) if namespace else model
+                self.assertEqual(parent.item_count, 2)
+
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""
 

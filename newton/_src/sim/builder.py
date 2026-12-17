@@ -3019,6 +3019,12 @@ class ModelBuilder:
         """Return the dense, default-filled world index of every row of ``frequency_key``."""
         count = self._custom_frequency_counts.get(frequency_key, 0)
         worlds = attribute._values_with_defaults(count)[:count]
+        try:
+            array = np.asarray(worlds)
+        except (TypeError, ValueError):
+            array = None
+        if array is not None and array.ndim == 1 and array.dtype.kind in "iu":
+            return array.tolist()
         for row, world in enumerate(worlds):
             if not self._is_integer_scalar(world):
                 raise ValueError(
@@ -15268,6 +15274,23 @@ class ModelBuilder:
         Values that are not integers yet, such as unresolved names, are skipped.
         """
         stored, blocks = attribute._value_state()
+        scalar_dtype = getattr(attribute.dtype, "_wp_scalar_type_", attribute.dtype)
+        # Keep unsigned values unsigned, so large references do not wrap to negative sentinels.
+        unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
+        np_dtype = np.uint64 if unsigned else np.int64
+        if isinstance(stored, list) and not blocks and len(stored) >= row_count > 0:
+            # Fast path for dense rows: check every row with one vectorized comparison.
+            try:
+                array = np.asarray(stored[:row_count], dtype=np_dtype).reshape(row_count, -1)
+            except (TypeError, ValueError, OverflowError):
+                # Unset rows, unresolved values, or values beyond 64 bits take the general path.
+                array = None
+            if array is not None:
+                invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
+                if len(invalid) == 0:
+                    return None
+                row = int(invalid[0])
+                return row, int(array[row][array[row] >= entity_count][0])
         is_world = attribute.frequency == Model.AttributeFrequency.WORLD
         rows: list[int] = []
         values: list[Any] = []
@@ -15308,11 +15331,8 @@ class ModelBuilder:
             values.append(attribute.default)
         if not values:
             return None
-        scalar_dtype = getattr(attribute.dtype, "_wp_scalar_type_", attribute.dtype)
-        # Keep unsigned values unsigned, so large references do not wrap to negative sentinels.
-        unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
         try:
-            array = np.asarray(values, dtype=np.uint64 if unsigned else np.int64).reshape(len(values), -1)
+            array = np.asarray(values, dtype=np_dtype).reshape(len(values), -1)
         except OverflowError:
             # Some value exceeds the integer range; compare exactly with Python integers.
             for row, value in sorted(zip(rows, values, strict=True), key=lambda item: item[0]):

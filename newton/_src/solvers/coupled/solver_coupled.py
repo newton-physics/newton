@@ -2621,8 +2621,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     def _sync_custom_frequency_namespace_metadata(self, view: ModelView) -> None:
         overrides = object.__getattribute__(view, "_overrides")
+        builtin_counts = set(self.model._ATTRIBUTE_FREQUENCY_COUNT_ATTRS.values())
         for frequency, count in view.custom_frequency_counts.items():
             if ":" not in frequency:
+                # Frequencies without a namespace publish their count on the model itself;
+                # built-in counts such as ``curve_count`` are compacted separately.
+                name = f"{frequency}_count"
+                if name not in builtin_counts and hasattr(self.model, name):
+                    setattr(view, name, int(count))
                 continue
             namespace_name, frequency_name = frequency.split(":", 1)
             namespace = overrides.get(namespace_name)
