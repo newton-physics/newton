@@ -10732,7 +10732,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dim=model.articulation_count,
                 inputs=[*common, *probes, state_aug._body_I_s, self._body_inertia_terms],
                 outputs=[buf["tau"]],
-                block_dim=self._serial_kernel_block_dim,
+                block_dim=self._serial_block_dim(model.articulation_count),
                 device=model.device,
             )
         # Reuse stage 3's mass solves on the derivative force; the stage's own tau and qdd stay untouched.

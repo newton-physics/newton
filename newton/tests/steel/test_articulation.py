@@ -5415,7 +5415,7 @@ def test_velocity_terms_theta_skips_a_standalone_free_body(test, device):
             inertia=wp.mat33(np.diag([0.01, 0.02, 0.03])),
         )
         b.add_joint_free(body)  # in no articulation
-        model = b.finalize(device=device)
+        model = b.finalize(device=device, skip_validation_joints=True)
         qd = model.joint_qd.numpy()
         qd[:7] = _FC_QD
         qd[7:13] = (0.1, 0.2, 0.3, 3.0, -2.0, 4.0)
