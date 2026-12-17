@@ -15137,9 +15137,12 @@ class ModelBuilder:
         if self._shape_material_id is not None:
             shape_count = self.shape_count
             if len(self._shape_material_id) != shape_count:
+                # Leave out the variant shape rows that finalize() appends to both.
+                rows = getattr(self, "_variant_shape_rows", None)
+                row_count = shape_count - rows.start if rows is not None else 0
                 raise ValueError(
-                    f"Invalid shape_material_id length: expected {shape_count} entries, "
-                    f"got {len(self._shape_material_id)}."
+                    f"Invalid shape_material_id length: expected {shape_count - row_count} entries, "
+                    f"got {len(self._shape_material_id) - row_count}."
                 )
             material_count = len(self._material_names)
             for idx, material_id in enumerate(self._shape_material_id):
