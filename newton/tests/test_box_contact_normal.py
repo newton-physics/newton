@@ -774,6 +774,7 @@ add_function_test(
 )
 
 
+@requires("scipy")
 def test_convex_support_edge_under_yaw(test, device):
     """Keep both ends of a resting edge when a tilted support sample reaches a raised vertex."""
     vertices = list(product((-0.005, 0.005), (-0.005, 0.005), (0.005, 0.010)))
