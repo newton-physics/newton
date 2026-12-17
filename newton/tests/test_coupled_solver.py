@@ -2200,6 +2200,12 @@ class TestSolverCoupledBasic(unittest.TestCase):
 
     def test_full_surface_sdf_mesh_contacts_survive_the_entry_filter(self):
         """Keep SDF mesh vertex, edge, and face rows of a capable entry."""
+        for device in get_test_devices(mode="basic"):
+            with self.subTest(device=device):
+                self._check_full_surface_sdf_mesh_entry_filter(device)
+
+    def _check_full_surface_sdf_mesh_entry_filter(self, device):
+        """Filter SDF mesh contact rows into one entry's buffers on ``device``."""
         builder = newton.ModelBuilder()
         body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         joint = builder.add_joint_free(child=body)
@@ -2218,7 +2224,7 @@ class TestSolverCoupledBasic(unittest.TestCase):
             mass=0.1,
             particle_radius=0.01,
         )
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device=device)
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
