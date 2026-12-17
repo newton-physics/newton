@@ -411,24 +411,30 @@ def _frequency_weights(
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-    // One +/-1 Jacobian component per position limit.
-    const unsigned axis = __ballot_sync(0xffffffffu, coefficient != 0.0f);
-    return __shfl_sync(0xffffffffu, coefficient * speed, __ffs(axis) - 1);
+    const int axis = candidate >> 1;
+    const float lo = __shfl_sync(0xffffffffu, speed.c[0], axis & 31);
+    const float hi = __shfl_sync(0xffffffffu, speed.c[1], axis & 31);
+    const float v = axis < 32 ? lo : hi;
+    return (candidate & 1) ? -v : v;
 #else
-    return coefficient * speed;
+    return 0.f;
 #endif
 """)
-def _limit_velocity(coefficient: float, speed: float) -> float: ...
+def _limit_velocity(candidate: int, speed: wp.vec2) -> float: ...
 
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, 0);
+    const unsigned mask = 0xffffffffu;
+    const unsigned changed = __ballot_sync(mask, updated != old);
+    // With no change, advance past the whole batch.
+    const int lane = changed ? __ffs(changed) - 1 : 31;
+    return wp::vec3(static_cast<float>(lane), __shfl_sync(mask, old, lane), __shfl_sync(mask, updated, lane));
 #else
-    return value;
+    return wp::vec3(0.f, old, updated);
 #endif
 """)
-def _limit_impulse(value: float) -> float: ...
+def _first_limit_change(old: float, updated: float) -> wp.vec3: ...
 
 
 @wp.kernel(enable_backward=False)
@@ -439,6 +445,7 @@ def _sweep_articulation_limits(
     dofs: wp.array[int],
     starts: wp.array[int],
     ends: wp.array[int],
+    axes: wp.array2d[wp.uint8],
     compact: bool,
     parallel: bool,
     jacobian: wp.array3d[float],
@@ -451,8 +458,8 @@ def _sweep_articulation_limits(
 ):
     """Sweep limits in row order. A warp can keep a compact tree's velocities in registers.
 
-    Each active position limit selects one signed axis. Broadcast that axis speed and
-    the previous impulse so all lanes apply the same change to their velocity component.
+    Test up to 32 signed axes at once. Only commit the first changed impulse,
+    then retest later rows with the resulting velocity to preserve Gauss-Seidel order.
     """
     i, lane = wp.tid()
     art = arts[i]
@@ -476,31 +483,29 @@ def _sweep_articulation_limits(
             k = lane + 32 * slot
             if k < dofs[art]:
                 speed[slot] = velocity[start + k]
-    for row in range(first, stop):
-        denom = diagonal[world, row]
-        if denom <= 0.0:
-            continue
+    cursor = int(first)
+    while cursor < stop:
+        row = cursor + lane
         jv = float(0.0)
         if parallel:
-            coefficient = float(0.0)
-            axis_speed = float(0.0)
-            for slot in range(2):
-                k = lane + 32 * slot
-                if k < dofs[art]:
-                    entry = jacobian[world, row, k]
-                    if entry != 0.0:
-                        coefficient = entry
-                        axis_speed = speed[slot]
-            jv = _limit_velocity(coefficient, axis_speed)
+            candidate = int(0)
+            if row < stop:
+                candidate = int(axes[world, row])
+            jv = _limit_velocity(candidate, speed)
         else:
             for k in range(dofs[art]):
                 jv += jacobian[world, row, offset + k] * velocity[start + k]
         old = float(0.0)
-        if lane == 0:
+        updated = float(0.0)
+        if row < stop and diagonal[world, row] > 0.0:
             old = impulses[world, row]
+            updated = wp.max(0.0, old + relaxation * (-(jv + rhs[world, row]) / diagonal[world, row]))
         if parallel:
-            old = _limit_impulse(old)
-        updated = wp.max(0.0, old + relaxation * (-(jv + rhs[world, row]) / denom))
+            change = _first_limit_change(old, updated)
+            row = cursor + int(change[0])
+            old = change[1]
+            updated = change[2]
+        cursor = row + 1
         if updated != old:
             if parallel:
                 for slot in range(2):
@@ -11525,6 +11530,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         device = model.device
         self._row_cursor = wp.zeros(1, dtype=wp.int32, device=device)
         self._articulation_world_index = None
+        self._limit_axis = None
         self._limit_ends = None
         self._mimic_world_index = None
         self._connect_world_index = None
@@ -11547,6 +11553,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Compact limits are the only dense rows. Exclude the free bodies
             # and fixed trees from both the prefix scan and each ordered sweep.
             if self._limit_width:
+                if 4 <= self._limit_width <= 64:
+                    # Two signed candidates per DOF fit in one byte.
+                    self._limit_axis = wp.empty(self._row_parent.shape, dtype=wp.uint8, device=device)
                 plan = self._model_plan
                 limited = np.isin(plan.response_dof_count, tuple(self._joint_limit_sizes)) & (plan.is_free_rigid == 0)
                 ordered_world = np.where(limited, art_world, -1)
@@ -11954,6 +11963,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._row_cursor,
                         self._Y_world if self._limit_width else None,
                         self._diag if self._limit_width else None,
+                        self._limit_axis,
                     ],
                     block_dim=32 * _JOINT_LIMIT_WARPS_PER_BLOCK,
                     device=model.device,
@@ -14932,7 +14942,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._begin_temporal_sweep(temporal_input, contact_dt, iteration)
             if self._limit_ends is not None:
                 arts = self._articulation_world_index.elements
-                parallel = 4 <= self._limit_width <= 64
+                parallel = self._limit_axis is not None
                 wp.launch(
                     _sweep_articulation_limits,
                     dim=(len(arts), 32 if parallel else 1),
@@ -14943,6 +14953,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._articulation_response_dof_count,
                         self._articulation_dof_start,
                         self._limit_ends,
+                        self._limit_axis,
                         bool(self._limit_width),
                         parallel,
                         self._J_world,
@@ -15447,6 +15458,7 @@ def _get_joint_limit_warp_kernel(
             if (slot < max_constraints) {{
                 J_group.data[{base} + local_dof] = side == 0 ? 1.0f : -1.0f;
                 const int row = world * max_constraints + slot;
+                if (axes.data) axes.data[row] = candidate;
                 world_row_type.data[row] = {PGS_CONSTRAINT_TYPE_JOINT_LIMIT};
                 world_row_parent.data[row] = -1;
                 world_row_mu.data[row] = 0.0f;
@@ -15484,6 +15496,7 @@ def _get_joint_limit_warp_kernel(
         element_row_cursor: wp.array[int],
         response: wp.array3d[float],
         diagonal: wp.array2d[float],
+        axes: wp.array2d[wp.uint8],
     ): ...
 
     def joint_limit_warp_template(  # pragma: no cover - compiled by wp.kernel
@@ -15509,6 +15522,7 @@ def _get_joint_limit_warp_kernel(
         element_row_cursor: wp.array[int],
         response: wp.array3d[float],
         diagonal: wp.array2d[float],
+        axes: wp.array2d[wp.uint8],
     ):
         block, _lane = wp.tid()
         joint_limit_warp_native(
@@ -15535,6 +15549,7 @@ def _get_joint_limit_warp_kernel(
             element_row_cursor,
             response,
             diagonal,
+            axes,
         )
 
     name = f"build_joint_limit_rows_warp_{size}_{warps_per_block}_{limit_width}"

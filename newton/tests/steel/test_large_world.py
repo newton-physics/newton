@@ -403,6 +403,10 @@ class TestSteelSubsteps(unittest.TestCase):
         q, qd = a.joint_q.numpy(), a.joint_qd.numpy()
         q[:128:width] = 0.1
         qd[:128:width] = 1.0
+        if width == 4:
+            # The first impulse drives the initially stationary second joint
+            # into its stop. The same sweep must pass that motion to joint 3.
+            q[1:128:width] = 0.1
         if width > 32:
             # Exercise a stop in the second register of the same warp lane.
             q[32:128:width] = -0.1
@@ -416,9 +420,10 @@ class TestSteelSubsteps(unittest.TestCase):
                 solve_mode="colored",
                 articulated_contact_response="propagation",
                 propagation_same_articulation_rows=propagate,
-                articulation_constraint_max=128,
+                articulation_constraint_max=256,
+                iterations=1,
                 enable_joint_limits=True,
-                joint_limit_activation_gap=0.01,
+                joint_limit_activation_gap=float("inf") if width == 64 else 0.01,
                 contact_warmstart=True,
                 cfm=0.0,
             )
@@ -428,7 +433,11 @@ class TestSteelSubsteps(unittest.TestCase):
             solver.step(a, z, None, None, 0.01)
             results.append(z.joint_qd.numpy()[:128].copy())
         np.testing.assert_allclose(results[1], results[0], atol=2e-5)
-        np.testing.assert_allclose(results[1][1::width], 1.0, atol=2e-5)
+        if width == 4:
+            # The second stop equalizes the first two links' speeds.
+            np.testing.assert_allclose(results[1].reshape(-1, 4), np.tile([0.5, 0.0, 0.5, 0.0], (trees, 1)), atol=2e-5)
+        else:
+            np.testing.assert_allclose(results[1][1::width], 1.0, atol=2e-5)
 
     def test_temporal_iterations(self):
         """Compare a spring and free fall to four implicit steps and check the net impulse."""
