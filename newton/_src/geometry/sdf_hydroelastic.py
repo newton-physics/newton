@@ -39,6 +39,7 @@ import warp as wp
 
 from newton._src.core.types import MAXVAL, Devicelike
 
+from ..core._warnings import _external_warning_stacklevel
 from ..exceptions import NewtonWarning
 from ..sim.builder import ShapeFlags
 from ..sim.model import Model
@@ -1073,7 +1074,7 @@ class HydroelasticSDF:
                     f"failures ({hashtable_failures}). Increase rigid_contact_max "
                     "and/or HydroelasticSDF.Config.contact_reduction_hashtable_size_factor.",
                     NewtonWarning,
-                    stacklevel=2,
+                    stacklevel=_external_warning_stacklevel(),
                 )
 
     def _warn_buffer_overflow(self) -> None:
@@ -1097,8 +1098,8 @@ class HydroelasticSDF:
             details.append(f"{name}: {int(peak):,} needed, {capacity:,} allocated ({remedy})")
         if peaks[-1] > 0:
             details.append(
-                f"iso voxels of one shape pair: {int(peaks[-1]):,} over the deterministic limit of "
-                f"{_MAX_DETERMINISTIC_PAIR_ISO_VOXELS:,} (reduce the SDF resolution, "
+                f"iso voxels over the per-pair deterministic limit of {_MAX_DETERMINISTIC_PAIR_ISO_VOXELS:,}: "
+                f"{int(peaks[-1]):,} dropped across all shape pairs (reduce the SDF resolution, "
                 "or use deterministic=wp.DeterministicMode.NOT_GUARANTEED)"
             )
         if details:
@@ -1106,7 +1107,7 @@ class HydroelasticSDF:
                 "Hydroelastic buffers overflowed and contacts were dropped. A shape pair can lose part of "
                 "its contact surface, which gives wrong forces. " + "; ".join(details) + ".",
                 NewtonWarning,
-                stacklevel=3,
+                stacklevel=_external_warning_stacklevel(),
             )
 
     def _broadphase_sdfs(

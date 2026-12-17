@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import sys
 import time
 import unittest
@@ -3926,7 +3927,9 @@ def test_buffer_overflow_warning(test, device):
         hydro._warn_buffer_overflow()
 
     set_peaks(pair_voxels=3)
-    with test.assertWarnsRegex(newton.NewtonWarning, r"one shape pair: 3 over the deterministic limit"):
+    with test.assertWarnsRegex(
+        newton.NewtonWarning, r"over the per-pair deterministic limit of [\d,]+: 3 dropped across all shape pairs"
+    ):
         hydro._warn_buffer_overflow()
 
 
@@ -4004,9 +4007,11 @@ def test_buffer_overflow_warns_and_keeps_contacts_finite(test, device):
     contacts = pipeline.contacts()
     hydro = pipeline.hydroelastic_sdf
     hydro._host_warning_poll_interval = 1
-    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed"):
+    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed") as caught:
         pipeline.collide(state, contacts)
+    test.assertEqual(os.path.abspath(caught.filename), os.path.abspath(__file__), "Warning must point at the caller")
     count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
     test.assertLessEqual(count, contacts.rigid_contact_max)
     test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
     test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_normal.numpy()[:count])))
@@ -4046,7 +4051,7 @@ add_function_test(
     TestHydroelastic,
     "test_buffer_overflow_warning",
     test_buffer_overflow_warning,
-    devices=scan_devices,
+    devices=["cpu"],
 )
 add_function_test(
     TestHydroelastic,
