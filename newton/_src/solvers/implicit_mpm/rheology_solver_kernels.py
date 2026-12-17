@@ -164,6 +164,14 @@ def compute_vel_node_multiplicity(
             multiplicity[bi, u_i] += 1.0
 
 
+@wp.func
+def compliance_row_end(offsets: wp.array[int], row_counts: wp.array[int], row: int):
+    """End of the active blocks of a compliance matrix row; ``row_counts`` is empty for compact storage."""
+    if row_counts:
+        return offsets[row] + row_counts[row]
+    return offsets[row + 1]
+
+
 @wp.kernel
 def compute_delassus_diagonal(
     strain_mat_offsets: wp.array[int],
@@ -172,6 +180,7 @@ def compute_delassus_diagonal(
     inv_volume: wp.array[float],
     compliance_mat_offsets: wp.array[int],
     compliance_mat_columns: wp.array[int],
+    compliance_mat_row_counts: wp.array[int],
     compliance_mat_values: wp.array[mat66],
     strain_batch: wp.array[int],
     mass_multiplicity: wp.array2d[float],
@@ -198,7 +207,9 @@ def compute_delassus_diagonal(
     block_beg = strain_mat_offsets[tau_i]
     block_end = strain_mat_offsets[tau_i + 1]
 
-    compliance_diag_index = sp.bsr_block_index(tau_i, tau_i, compliance_mat_offsets, compliance_mat_columns)
+    compliance_diag_index = sp.bsr_block_index(
+        tau_i, tau_i, compliance_mat_offsets, compliance_mat_columns, compliance_mat_row_counts
+    )
     if compliance_diag_index == -1:
         diag_block = mat66(0.0)
     else:
@@ -303,6 +314,7 @@ def preprocess_stress_and_strain(
 def postprocess_stress_and_strain(
     compliance_mat_offsets: wp.array[int],
     compliance_mat_columns: wp.array[int],
+    compliance_mat_row_counts: wp.array[int],
     compliance_mat_values: wp.array[mat66],
     strain_mat_offsets: wp.array[int],
     strain_mat_columns: wp.array[int],
@@ -338,7 +350,7 @@ def postprocess_stress_and_strain(
     offset_strain = unilateral_offset_to_strain_rhs(unilateral_strain_offset[tau_i])
     minus_elastic_strain = strain_rhs[tau_i] - offset_strain
     comp_block_beg = compliance_mat_offsets[tau_i]
-    comp_block_end = compliance_mat_offsets[tau_i + 1]
+    comp_block_end = compliance_row_end(compliance_mat_offsets, compliance_mat_row_counts, tau_i)
     for b in range(comp_block_beg, comp_block_end):
         sig_i = compliance_mat_columns[b]
         minus_elastic_strain += compliance_mat_values[b] * stress[sig_i]
@@ -853,6 +865,7 @@ def make_compute_local_strain(has_compliance_mat: bool = True, strain_velocity_n
         tau_i: int,
         compliance_mat_offsets: wp.array[int],
         compliance_mat_columns: wp.array[int],
+        compliance_mat_row_counts: wp.array[int],
         compliance_mat_values: wp.array[mat66],
         strain_mat_offsets: wp.array[int],
         strain_mat_columns: wp.array[int],
@@ -880,7 +893,7 @@ def make_compute_local_strain(has_compliance_mat: bool = True, strain_velocity_n
         # tau += C sigma
         if wp.static(has_compliance_mat):
             comp_block_beg = compliance_mat_offsets[tau_i]
-            comp_block_end = compliance_mat_offsets[tau_i + 1]
+            comp_block_end = compliance_row_end(compliance_mat_offsets, compliance_mat_row_counts, tau_i)
             for b in range(comp_block_beg, comp_block_end):
                 sig_i = compliance_mat_columns[b]
                 tau += compliance_mat_values[b] @ local_stress[sig_i]
@@ -958,6 +971,7 @@ def make_jacobi_solve_kernel(
         strain_node_volume: wp.array[float],
         compliance_mat_offsets: wp.array[int],
         compliance_mat_columns: wp.array[int],
+        compliance_mat_row_counts: wp.array[int],
         local_compliance_mat_values: wp.array[mat66],
         strain_mat_offsets: wp.array[int],
         strain_mat_columns: wp.array[int],
@@ -979,6 +993,7 @@ def make_jacobi_solve_kernel(
             tau_i,
             compliance_mat_offsets,
             compliance_mat_columns,
+            compliance_mat_row_counts,
             local_compliance_mat_values,
             strain_mat_offsets,
             strain_mat_columns,
@@ -1073,6 +1088,46 @@ def _gather_cell_velocity(rows: Any, row: int, inv_mass: wp.array[float], veloci
     return cache
 
 
+_StrainNodes8 = wp.types.vector(length=8, dtype=int)
+_StrainMasses8 = wp.types.vector(length=8, dtype=float)
+_StrainVectors8 = wp.types.matrix(shape=(8, 3), dtype=float)
+
+
+@wp.func
+def _gather_strain_block(rows: Any, row: int, start: int, velocity: wp.array[wp.vec3], tau: vec6):
+    """Load eight independent entries together, then accumulate strain in row order."""
+    nodes = _StrainNodes8()
+    weights = _StrainVectors8()
+    velocities = _StrainVectors8()
+    for k in range(8):
+        node, weight = _strain_row_entry(rows, row, start + k)
+        nodes[k] = node
+        weights[k] = weight
+    for k in range(8):
+        velocities[k] = velocity[nodes[k]]
+    for k in range(8):
+        tau += _symmetric_part_op(weights[k], velocities[k])
+    return tau
+
+
+@wp.func
+def _scatter_strain_block(
+    rows: Any, row: int, start: int, ds: vec6, inv_mass: wp.array[float], velocity: wp.array[wp.vec3]
+):
+    """Group the independent loads and apply velocity increments in row order."""
+    nodes = _StrainNodes8()
+    weights = _StrainVectors8()
+    inverse_masses = _StrainMasses8()
+    for k in range(8):
+        node, weight = _strain_row_entry(rows, row, start + k)
+        nodes[k] = node
+        weights[k] = weight
+    for k in range(8):
+        inverse_masses[k] = inv_mass[nodes[k]]
+    for k in range(8):
+        velocity[nodes[k]] += inverse_masses[k] * _symmetric_part_transposed_op(weights[k], ds)
+
+
 def make_solve_strain_rows(
     has_viscosity: bool,
     has_dilatancy: bool,
@@ -1102,6 +1157,7 @@ def make_solve_strain_rows(
         strain_node_volume: wp.array[float],
         compliance_offsets: wp.array[int],
         compliance_columns: wp.array[int],
+        compliance_row_counts: wp.array[int],
         compliance_values: wp.array[mat66],
         diagonal: wp.array[vec6],
         rotation: wp.array[mat55],
@@ -1133,7 +1189,12 @@ def make_solve_strain_rows(
             entries = n
             if wp.static(max_entries > 0):
                 entries = wp.static(max_entries)
-            for k in range(entries):
+            gather_end = int(0)
+            if wp.static(not cache_cell_velocity):
+                gather_end = entries - entries % 8
+                for start in range(0, gather_end, 8):
+                    tau = _gather_strain_block(rows, row, start, velocity, tau)
+            for k in range(gather_end, entries):
                 node, weight = _strain_row_entry(rows, row, k)
                 v = wp.vec3(0.0)
                 if wp.static(cache_cell_velocity):
@@ -1142,7 +1203,9 @@ def make_solve_strain_rows(
                     v = velocity[node]
                 tau += _symmetric_part_op(weight, v)
             if wp.static(has_compliance_mat):
-                for b in range(compliance_offsets[tau_i], compliance_offsets[tau_i + 1]):
+                for b in range(
+                    compliance_offsets[tau_i], compliance_row_end(compliance_offsets, compliance_row_counts, tau_i)
+                ):
                     tau += compliance_values[b] @ stress[compliance_columns[b]]
             ds = wp.static(make_solve_local_stress(has_viscosity, has_dilatancy, has_rotation))(
                 tau_i, tau, yield_params, strain_node_volume, diagonal, rotation, stress
@@ -1155,7 +1218,12 @@ def make_solve_strain_rows(
                 scatter_entries = n
                 if wp.static(cache_cell_velocity):
                     scatter_entries = 8
-                for k in range(scatter_entries):
+                scatter_end = int(0)
+                if wp.static(not cache_cell_velocity):
+                    scatter_end = scatter_entries - scatter_entries % 8
+                    for start in range(0, scatter_end, 8):
+                        _scatter_strain_block(rows, row, start, ds, inv_mass, velocity)
+                for k in range(scatter_end, scatter_entries):
                     node, weight = _strain_row_entry(rows, row, k)
                     dv = _symmetric_part_transposed_op(weight, ds)
                     if wp.static(cache_cell_velocity):
@@ -1234,6 +1302,7 @@ def make_gs_solve_kernel(
         strain_node_volume: wp.array[float],
         compliance_mat_offsets: wp.array[int],
         compliance_mat_columns: wp.array[int],
+        compliance_mat_row_counts: wp.array[int],
         compliance_mat_values: wp.array[mat66],
         delassus_diagonal: wp.array[vec6],
         delassus_rotation: wp.array[mat55],
@@ -1274,6 +1343,7 @@ def make_gs_solve_kernel(
                 strain_node_volume,
                 compliance_mat_offsets,
                 compliance_mat_columns,
+                compliance_mat_row_counts,
                 compliance_mat_values,
                 delassus_diagonal,
                 delassus_rotation,

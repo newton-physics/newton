@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -229,6 +230,54 @@ class TestKinematicLinks(unittest.TestCase):
                     else:
                         self.assertGreater(count, 0)
 
+                with self.subTest(shape_a=shape_a, shape_b=shape_b, broad_phase=broad_phase, omitted=True):
+                    if shape_a == "static" and shape_b == "static":
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("error", newton.NewtonDeprecationWarning)
+                            self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, r"\(1 in this model\)") as caught:
+                            self.assertGreater(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                        self.assertEqual(caught.filename, __file__)
+
+    def test_immovable_pair_warning_follows_groups_edited_after_finalize(self):
+        for groups, warns in (((1, 1), True), ((1, 2), False)):
+            for broad_phase in ("nxn", "sap"):
+                with self.subTest(groups=groups, broad_phase=broad_phase):
+                    # Finalize with the opposite outcome, then edit the groups.
+                    model = _build_contact_pair("kinematic", "kinematic", groups=(1, 2) if warns else (1, 1))
+                    model.shape_collision_group.assign(groups)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonDeprecationWarning)
+                        count = _rigid_contact_count(model, broad_phase=broad_phase)
+                    self.assertEqual(len(caught), int(warns))
+                    self.assertEqual(count > 0, warns)
+
+    def test_immovable_pair_warning_follows_supplied_broad_phase(self):
+        model = _build_contact_pair("static", "kinematic")
+        colliding = model.shape_flags.numpy().copy()
+        kinematic_off = colliding.copy()
+        kinematic_off[1] = 0
+        # The broad phase's shapes decide, not the model's flags; without flags it tests every shape.
+        for model_flags, broad_phase_flags, warns in ((colliding, kinematic_off, False), (kinematic_off, None, True)):
+            model.shape_flags.assign(model_flags)
+            for broad_phase_type in (newton.geometry.BroadPhaseAllPairs, newton.geometry.BroadPhaseSAP):
+                with self.subTest(broad_phase=broad_phase_type.__name__, warns=warns):
+                    narrow_phase = newton.geometry.NarrowPhase(
+                        max_candidate_pairs=4,
+                        device=model.device,
+                        shape_aabb_lower=wp.zeros(model.shape_count, dtype=wp.vec3, device=model.device),
+                        shape_aabb_upper=wp.zeros(model.shape_count, dtype=wp.vec3, device=model.device),
+                    )
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonDeprecationWarning)
+                        newton.CollisionPipeline(
+                            model,
+                            broad_phase=broad_phase_type(model.shape_world, broad_phase_flags, device=model.device),
+                            narrow_phase=narrow_phase,
+                        )
+                    self.assertEqual(len(caught), int(warns))
+
     def test_immovable_filter_does_not_remove_dynamic_pairs(self):
         for shape_a, shape_b in [
             ("dynamic", "static"),
@@ -245,6 +294,9 @@ class TestKinematicLinks(unittest.TestCase):
                         include_static_kinematic_pairs=False,
                     )
                     self.assertGreater(count, 0)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", newton.NewtonDeprecationWarning)
+                        self.assertGreater(_rigid_contact_count(model, broad_phase=broad_phase), 0)
 
 
 class TestKinematicLinksCanonical(unittest.TestCase):
@@ -296,25 +348,27 @@ def _configure_contact_defaults(builder: ModelBuilder) -> None:
     builder.default_shape_cfg.kf = 0.5
 
 
-def _build_contact_pair(shape_a: str, shape_b: str) -> newton.Model:
+def _build_contact_pair(shape_a: str, shape_b: str, groups: tuple[int, int] = (1, 1)) -> newton.Model:
     builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
     _configure_contact_defaults(builder)
 
-    def add_sphere(kind: str, x: float) -> None:
+    def add_sphere(kind: str, x: float, group: int) -> None:
         xform = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+        cfg = builder.default_shape_cfg.copy()
+        cfg.collision_group = group
         if kind == "static":
-            builder.add_shape_sphere(-1, xform=xform, radius=0.5)
+            builder.add_shape_sphere(-1, xform=xform, radius=0.5, cfg=cfg)
         elif kind == "kinematic":
             body = builder.add_body(xform=xform, mass=1.0, is_kinematic=True)
-            builder.add_shape_sphere(body, radius=0.5)
+            builder.add_shape_sphere(body, radius=0.5, cfg=cfg)
         elif kind == "dynamic":
             body = builder.add_body(xform=xform, mass=1.0)
-            builder.add_shape_sphere(body, radius=0.5)
+            builder.add_shape_sphere(body, radius=0.5, cfg=cfg)
         else:
             raise ValueError(f"Unsupported shape kind: {kind}")
 
-    add_sphere(shape_a, -0.25)
-    add_sphere(shape_b, 0.25)
+    add_sphere(shape_a, -0.25, groups[0])
+    add_sphere(shape_b, 0.25, groups[1])
     return builder.finalize(requires_grad=False)
 
 
@@ -322,13 +376,15 @@ def _rigid_contact_count(
     model: newton.Model,
     *,
     broad_phase: str = "explicit",
-    include_static_kinematic_pairs: bool = True,
+    include_static_kinematic_pairs: bool | None = None,
 ) -> int:
-    pipeline = newton.CollisionPipeline(
-        model,
-        broad_phase=broad_phase,
-        include_static_kinematic_pairs=include_static_kinematic_pairs,
+    # None omits the argument, so the tests see the constructor's default.
+    kwargs = (
+        {}
+        if include_static_kinematic_pairs is None
+        else {"include_static_kinematic_pairs": include_static_kinematic_pairs}
     )
+    pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase, **kwargs)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
     return int(contacts.rigid_contact_count.numpy()[0])
@@ -850,6 +906,9 @@ solvers = {
     ),
     "mujoco_cpu": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)),
     "mujoco_warp": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False)),
+    "mujoco_warp_mocap": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(model, kinematic_root_mode="mocap")
+    ),
     "xpbd": lambda model: newton.solvers.SolverXPBD(model, iterations=5, angular_damping=0.0),
     "semi_implicit": lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0),
     "vbd": newton.solvers.SolverVBD,
@@ -862,7 +921,7 @@ for device in devices:
     for solver_name, solver_fn in solvers.items():
         if device.is_cuda and solver_name == "mujoco_cpu":
             continue
-        if device.is_cpu and solver_name in ("mujoco_warp", "steel_colored"):
+        if device.is_cpu and solver_name in ("mujoco_warp", "mujoco_warp_mocap", "steel_colored"):
             # On CPU the colored mode runs the serial propagation sweep.
             continue
 
@@ -873,6 +932,9 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
+        if solver_name == "mujoco_warp_mocap":
+            # No other scene has a root that this mode exports differently.
+            continue
         if solver_name.startswith("steel"):
             add_function_test(
                 TestKinematicLinksCanonical,

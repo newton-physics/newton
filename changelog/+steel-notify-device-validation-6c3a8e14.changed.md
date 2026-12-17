@@ -1,0 +1,1 @@
+Check the friction modes and the torsional and rolling coefficients of an eager `SolverSteel.notify_model_changed` shape notification on the device, on a solver with free-body angular friction rows, and read back one two-entry status instead of copying those arrays of every shape to the host. The errors raised are unchanged, so no migration is needed.

@@ -22,8 +22,6 @@ to the factorization buffer ``L``. They are exposed as read-only properties
 for debugging/introspection.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Callable
 from typing import Any
@@ -65,7 +63,7 @@ __all__ = ["LLTBlockedRCMSolver"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 @wp.kernel
@@ -86,22 +84,6 @@ def _mark_structural_tiles(
     col = inverse[vio[world] + pair_col[pair]] / block_size
     tiles = (dim[world] + block_size - 1) / block_size
     wp.atomic_max(pattern, tpo[world] + wp.max(row, col) * tiles + wp.min(row, col), 1)
-
-
-@wp.kernel
-def _copy_permuted_diagonal(
-    dim: wp.array[wp.int32],
-    ld: wp.array[wp.int32],
-    vio: wp.array[wp.int32],
-    inverse: wp.array[wp.int32],
-    A: wp.array2d[wp.float32],
-    A_hat: wp.array2d[wp.float32],
-):
-    """Copy the diagonal of the blocks with a nonzero dimension into their permuted copy."""
-    world, row = wp.tid()
-    if row < dim[world]:
-        stride = ld[world] + 1
-        A_hat[world, inverse[vio[world] + row] * stride] = A[world, row * stride]
 
 
 PARALLEL_FACTORIZATION_MAX_BLOCKS_PER_SM = 2
@@ -268,6 +250,13 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         return self._L
 
     @property
+    def A_hat(self) -> wp.array:
+        """The permuted copies of the matrices factorized by the last :meth:`compute`."""
+        if self._A_hat is None:
+            raise ValueError("The permuted matrix array has not been allocated!")
+        return self._A_hat
+
+    @property
     def y(self) -> wp.array:
         if self._y is None:
             raise ValueError("The intermediate result array has not been allocated!")
@@ -309,41 +298,6 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
     def _stride(self) -> wp.array[wp.int32]:
         """Per-block matrix row strides."""
         return self._operator.info.maxdim if self._capacity_stride else self._operator.info.dim
-
-    @property
-    def stride(self) -> wp.array[wp.int32]:
-        """The row stride of each block of :attr:`L`."""
-        return self._stride()
-
-    def refactorize(self, A: wp.array2d[wp.float32], dim: wp.array[wp.int32]) -> None:
-        """
-        Refactorizes the blocks with a nonzero dimension in ``dim`` after changes of the diagonal of ``A``, and
-        keeps the factors of the others. The permutation and the tile pattern of the last factorization are kept.
-
-        Args:
-            A: The matrix blocks, one per row, which differ from the last factorization only on the diagonal.
-            dim: The dimension of each block to refactorize, or zero to keep its factor, of shape ``(num_blocks,)``.
-        """
-        info = self._operator.info
-        wp.launch(
-            _copy_permuted_diagonal,
-            dim=(info.num_blocks, self._max_dim),
-            inputs=[dim, self._stride(), info.vio, self._inv_P, A, self._A_hat],
-            device=self._device,
-        )
-        llt_blocked_rcm_factorize(
-            ld=self._stride(),
-            kernel=self._factorize_kernel,
-            dim=dim,
-            tpo=self._tpo,
-            A=self._A_hat,
-            tile_pattern=self._tile_pattern,
-            L=self._L,
-            num_blocks=info.num_blocks,
-            block_dim=self._factorize_block_dim,
-            device=self._device,
-        )
-        self._retry_failed_factors(dim)
 
     ###
     # Implementation
@@ -673,20 +627,15 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
                 device=self._device,
                 clear_skipped=clear_skipped,
             )
-        self._retry_failed_factors(info.dim)
-
-    def _retry_failed_factors(self, dim: wp.array[wp.int32]) -> None:
-        """Refactorizes the blocks of nonzero dimension in ``dim`` with a non-finite pivot, if enabled."""
         if self._failed_pivot_shift > 0.0:
             # Round-off can break near-singular blocks; refactorize only those,
             # since the per-block kernel exits immediately for zero dimensions.
-            num_blocks = self._operator.info.num_blocks
             self._retry_dim.zero_()
             retry_shape = (num_blocks, self._max_dim)
             wp.launch(
                 flag_failed_llt_factors,
                 dim=retry_shape,
-                inputs=[dim, self._stride(), self._L, self._retry_dim],
+                inputs=[info.dim, self._stride(), self._L, self._retry_dim],
                 device=self._device,
             )
             wp.launch(
@@ -713,15 +662,15 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any]) -> None:
+    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any], active_dim: wp.array[wp.int32] | None = None) -> None:
         info = self._operator.info
         num_blocks = info.num_blocks
 
-        # Solve L L^T x_hat = P b and scatter x_hat -> x.
+        # Solve L L^T x_hat = P b and scatter x_hat -> x, skipping the blocks with a zero active dimension.
         llt_blocked_rcm_solve(
             ld=self._stride(),
             kernel=self._solve_kernel,
-            dim=info.dim,
+            dim=info.dim if active_dim is None else active_dim,
             vio=info.vio,
             tpo=self._tpo,
             P=self._P,

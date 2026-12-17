@@ -73,18 +73,15 @@ def _expected_soft_contact_wrenches(
     body_qd,
     dt,
     friction_epsilon,
-    damping_bidirectional=True,
 ):
     """Evaluate the documented body-particle contact law in NumPy for every active soft contact.
 
     Reproduces the law from model data alone: the mixed contact material (arithmetic-mean ke/kd,
     geometric-mean mu of the global soft material and the shape material) at full stiffness, damping
-    on the normal relative motion (while the contact point approaches the surface and, with
-    ``damping_bidirectional``, the ``SolverVBD`` default, also while it separates), and regularized
-    isotropic Coulomb friction
-    on the slip between the barycentric soft point and the shape surface over the step. Returns the
-    force on the shape's body and its torque about the body COM (world origin for static shapes) as an
-    array of shape ``(count, 6)``.
+    on the normal relative motion while the contact point approaches the surface, and regularized
+    isotropic Coulomb friction on the slip between the barycentric soft point and the shape surface
+    over the step. Returns the force on the shape's body and its torque about the body COM (world
+    origin for static shapes) as an array of shape ``(count, 6)``.
     """
     count = min(int(contacts.soft_contact_count.numpy()[0]), contacts.soft_contact_max)
     indices = contacts.soft_contact_indices.numpy()[:count]
@@ -145,7 +142,7 @@ def _expected_soft_contact_wrenches(
         force = n * f_n
         u = (x - x_prev) - bv * dt
         u_n = float(np.dot(n, u))
-        if damping_bidirectional or u_n < 0.0:
+        if u_n < 0.0:
             force = force - (kd / dt) * n * u_n
         u_t = u - n * u_n
         slip = float(np.linalg.norm(u_t))
@@ -307,7 +304,6 @@ def test_vbd_soft_contact_force_static_equilibrium(test, device):
 
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01)
     contacts = pipeline.contacts()
-    test.assertIsNone(contacts.force)
     solver = newton.solvers.SolverVBD(model, iterations=10)
     observables = solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
     state_in, state_out = model.state(), model.state()
@@ -334,6 +330,31 @@ def test_vbd_soft_contact_force_static_equilibrium(test, device):
     np.testing.assert_allclose(state_in.particle_qd.numpy()[0], 0.0, atol=1.0e-4)
 
 
+def test_vbd_soft_contact_damping_on_release(test, device):
+    """A compressed particle rebounds under the elastic force alone."""
+    model = _build_particle_on_ground(device, pos=(0.0, 0.0, 0.04), radius=0.05, gravity=False)
+    model.soft_contact_ke = 1.0e4
+    model.shape_material_ke.fill_(1.0e4)
+    model.soft_contact_kd = 100.0
+    model.shape_material_kd.fill_(100.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    dt = 0.01
+
+    # For 1 kg and 1 cm compression the elastic response gives 50 N at the end of the step.
+    force = 50.0
+    solver = newton.solvers.SolverVBD(model)
+    state_in, state_out = model.state(), model.state()
+    observables = solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+
+    count, rows = _active_soft_rows(contacts, observables)
+    test.assertEqual(count, 1)
+    np.testing.assert_allclose(state_out.particle_qd.numpy()[0, 2], force * dt, rtol=1.0e-5)
+    np.testing.assert_allclose(rows[0, 2], -force, rtol=1.0e-5)
+
+
 def test_vbd_soft_contact_force_zero_when_separated(test, device):
     """Report exactly zero force for a soft contact record whose particle does not touch the shape."""
     radius = 0.05
@@ -350,7 +371,6 @@ def test_vbd_soft_contact_force_zero_when_separated(test, device):
     test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0, "gap should produce a soft contact record")
     solver.step(state_in, state_out, None, contacts, 1.0 / 60.0, observables=observables)
 
-    test.assertIsNone(contacts.force)
     test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
     np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
     np.testing.assert_array_equal(state_out.particle_q.numpy(), state_in.particle_q.numpy())
@@ -582,21 +602,7 @@ def test_vbd_soft_contact_force_edge_records_match_law(test, device):
         friction_epsilon=friction_epsilon,
     )
     count, rows = _active_soft_rows(contacts, observables)
-    # The records separate, so the two-sided damper cancels most of the penalty. Take the tolerance
-    # scale from the law without that damping, not from the small remainder.
-    undamped = _expected_soft_contact_wrenches(
-        model,
-        contacts,
-        particle_q=state_out.particle_q.numpy(),
-        particle_q_prev=particle_q_prev,
-        body_q=None,
-        body_q_prev=None,
-        body_qd=None,
-        dt=dt,
-        friction_epsilon=friction_epsilon,
-        damping_bidirectional=False,
-    )
-    scale = float(np.max(np.abs(undamped)))
+    scale = float(np.max(np.abs(expected)))
     test.assertGreater(scale, 1.0)
     np.testing.assert_allclose(rows, expected, rtol=2.0e-4, atol=2.0e-4 * scale)
 
@@ -612,7 +618,7 @@ def _settle_sphere_on_ground(device, *, with_particle, sensor=False, steps=300):
     model, body, sphere_shape = _build_sphere_on_ground(device, with_particle=with_particle)
     contact_sensor = None
     if sensor:
-        contact_sensor = SensorContact(model, sensing_bodies=[body], verbose=False, request_contact_attributes=False)
+        contact_sensor = SensorContact(model, sensing_bodies=[body], verbose=False)
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     solver = newton.solvers.SolverVBD(model, iterations=10)
@@ -684,7 +690,6 @@ def test_vbd_rigid_contact_force_feeds_sensor_contact(test, device):
     model, body, _shape, _solver, contacts, state, _prev, _dt, sensor, observables = _settle_sphere_on_ground(
         device, with_particle=False, sensor=True
     )
-    test.assertIsNone(contacts.force)
     sensor.update(state, contacts, observables=observables)
     weight = float(model.body_mass.numpy()[body]) * GRAVITY
     total = sensor.total_force.numpy()[0]
@@ -725,7 +730,6 @@ def test_vbd_soft_contact_force_export_leaves_simulation_unchanged(test, device)
             model = model[0]
         pipeline = newton.CollisionPipeline(model, **pipeline_kwargs)
         contacts = pipeline.contacts()
-        test.assertIsNone(contacts.force)
         solver = newton.solvers.SolverVBD(model, iterations=4)
         observables = (
             solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
@@ -814,7 +818,6 @@ def test_vbd_contact_force_selection(test, device):
     test.assertIsNone(unselected.contact_f)
     test.assertTrue(selected.is_requested(SolverBase.ObservableKind.CONTACT_F))
     test.assertFalse(unselected.is_requested(SolverBase.ObservableKind.CONTACT_F))
-    test.assertIsNone(contacts.force)
     force_buffer = observables.contact_f
     force_buffer.fill_(wp.spatial_vector(7.0, 7.0, 7.0, 7.0, 7.0, 7.0))
     state_in, state_out = model.state(), model.state()
@@ -986,6 +989,12 @@ add_function_test(
     TestSolverVBDContactForce,
     "test_vbd_soft_contact_force_static_equilibrium",
     test_vbd_soft_contact_force_static_equilibrium,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBDContactForce,
+    "test_vbd_soft_contact_damping_on_release",
+    test_vbd_soft_contact_damping_on_release,
     devices=devices,
 )
 add_function_test(

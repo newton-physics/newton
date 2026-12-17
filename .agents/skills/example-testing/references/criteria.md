@@ -18,6 +18,9 @@ Do not apply a variant's special expectations to another. A common criterion
 must be observable in every listed run. Additional supported CLI options are not
 necessarily mandatory QA variants.
 
+Run every example for more simulated time than its automated CI test to catch
+late failures such as drift or instability.
+
 Save the extracted prose with results and record the criteria revision and user
 overrides. Use the artifact environment's Python when running commands, and
 check the example's prerequisites (assets, recording inputs, optional
