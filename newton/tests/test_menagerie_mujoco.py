@@ -2046,9 +2046,9 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     backfill_model = True
     # eq_data: SolverMuJoCo derives the gripper's CONNECT anchors on body2 from float32
     # body poses at the reference pose, while MuJoCo compiles them in double. The
-    # ~4e-7 offset moves the stiff finger linkage by ~2e-4 in qvel within 20 steps.
+    # ~4e-7 offset passes model comparison (1e-6) but moves the stiff finger linkage
+    # by ~2e-4 in qvel within 20 steps, so dynamics starts from native's anchors.
     backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
-    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
 
 
 class TestMenagerie_UniversalRobotsUr5e(TestMenagerieMJCF):
@@ -2098,7 +2098,6 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
     backfill_model = True
     # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
     backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
-    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):
         # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
@@ -2117,7 +2116,6 @@ class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
     backfill_model = True
     # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
     backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
-    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):
         # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
