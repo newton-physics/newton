@@ -978,13 +978,6 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
 
-                # A clipped vertex at the deepest witness already writes its
-                # contact, for example the deepest corner of a tilted edge.
-                if reproduces_witness(
-                    contact_point_local - center_local, signed_distance - deepest_depth, edge_length_sq
-                ):
-                    redundant = True
-
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
 
@@ -997,7 +990,17 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_data = post_process_contact(
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
-                penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
+                penetrating = contact_separation(contact_data) <= 0.0
+                penetrating_mask |= int(penetrating) << i
+
+                # A penetrating clipped vertex at the deepest witness already writes
+                # its contact, for example the deepest corner of a tilted edge. Like
+                # the edge check below, a vertex the writer may reject at the gap
+                # boundary never replaces the witness.
+                if penetrating and reproduces_witness(
+                    contact_point_local - center_local, signed_distance - deepest_depth, edge_length_sq
+                ):
+                    redundant = True
                 writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
