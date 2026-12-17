@@ -25,13 +25,14 @@ from newton._src.geometry.sdf_utils import (
     SDF,
     SDFData,
     compute_isomesh,
+    compute_mesh_signed_volume,
     compute_offset_mesh,
     compute_offset_mesh_analytical,
     compute_sdf_from_shape,
     sample_sdf_extrapolated,
     sample_sdf_grad_extrapolated,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 # Skip all tests in this module if CUDA is not available
 # wp.Volume only supports CUDA devices
@@ -2030,6 +2031,42 @@ def _create_torus_mesh(major_r: float = 0.4, minor_r: float = 0.15, n_major: int
 
     return Mesh(verts, indices)
 
+
+class TestMeshSignedVolume(unittest.TestCase):
+    pass
+
+
+def test_open_mesh_signed_volume_repeats(test, device):
+    """An open sheet has a volume near zero; its sign picks the winding threshold, so it must repeat exactly."""
+    n, half = 32, 0.4
+    axis = np.linspace(-half, half, n + 1, dtype=np.float32)
+    xx, yy = np.meshgrid(axis, axis, indexing="xy")
+    zz = 0.01 * np.sin(17.0 * xx) * np.cos(13.0 * yy)
+    vertices = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel())).astype(np.float32)
+    row = n + 1
+    corner = (np.arange(n)[:, None] * row + np.arange(n)[None, :]).ravel()
+    triangles = np.stack(
+        (
+            np.column_stack((corner, corner + 1, corner + row + 1)),
+            np.column_stack((corner, corner + row + 1, corner + row)),
+        ),
+        axis=1,
+    ).reshape(-1, 3)
+    points = wp.array(vertices, dtype=wp.vec3, device=device)
+    indices = wp.array(triangles.ravel().astype(np.int32), dtype=wp.int32, device=device)
+    volumes = {compute_mesh_signed_volume(points, indices) for _ in range(30)}
+    test.assertEqual(len(volumes), 1, f"signed volume changed between calls: {sorted(volumes)[:4]}")
+    tris = vertices.astype(np.float64)[triangles]
+    expected = np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6.0
+    test.assertEqual(volumes.pop(), float(expected))
+
+
+add_function_test(
+    TestMeshSignedVolume,
+    "test_open_mesh_signed_volume_repeats",
+    test_open_mesh_signed_volume_repeats,
+    devices=get_test_devices(),
+)
 
 # Register CUDA-only tests using the standard pattern
 cuda_devices = get_cuda_test_devices()

@@ -907,26 +907,16 @@ def create_empty_sdf_data() -> SDFData:
     return sdf_data
 
 
-@wp.kernel
-def compute_mesh_signed_volume_kernel(
-    points: wp.array[wp.vec3],
-    indices: wp.array[wp.int32],
-    volume_sum: wp.array[wp.float32],
-):
-    """Compute signed volume contribution from each triangle."""
-    tri_idx = wp.tid()
-    v0 = points[indices[tri_idx * 3 + 0]]
-    v1 = points[indices[tri_idx * 3 + 1]]
-    v2 = points[indices[tri_idx * 3 + 2]]
-    wp.atomic_add(volume_sum, 0, wp.dot(v0, wp.cross(v1, v2)) / 6.0)
-
-
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
-    """Compute signed volume of a mesh on GPU. Positive = correct winding, negative = inverted."""
-    num_tris = indices.shape[0] // 3
-    volume_sum = wp.zeros(1, dtype=wp.float32)
-    wp.launch(compute_mesh_signed_volume_kernel, dim=num_tris, inputs=[points, indices, volume_sum])
-    return float(volume_sum.numpy()[0])
+    """Compute the signed volume of a mesh. Positive = correct winding, negative = inverted.
+
+    The sum runs on the host in float64 and in triangle order, so the result, and the winding
+    threshold chosen from its sign, are the same in every run. An open or flat mesh has a volume
+    near zero; an unordered float32 sum could give either sign.
+    """
+    vertices = points.numpy().astype(np.float64)
+    tris = vertices[indices.numpy().reshape(-1, 3)]
+    return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6.0)
 
 
 @wp.func

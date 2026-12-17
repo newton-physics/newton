@@ -1,0 +1,1 @@
+Fix mesh SDF builds that could flip the sign of an open or flat mesh between runs: the signed volume that selects the winding threshold is now summed in a fixed order, so deterministic collision gives the same contacts in every process.
