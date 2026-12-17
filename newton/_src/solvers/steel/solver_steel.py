@@ -3988,8 +3988,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             dofs = [base_dof]
             if joint_type[joint] in (JointType.BALL, JointType.FREE):
                 dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
+            consumed_dof = None
             for dof in dofs:
-                if kinematic[dof] or mode[dof] != int(JointTargetMode.POSITION) or kd[dof] != 0.0:
+                if kinematic[dof] or mode[dof] != int(JointTargetMode.POSITION):
+                    continue
+                consumed_dof = dof
+                if kd[dof] != 0.0:
                     continue
                 weight = float(w[dof - dof_start])
                 if not np.isfinite(weight) or weight <= 0.0:
@@ -4004,9 +4008,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if not damping <= float(np.finfo(np.float32).max):
                     raise ValueError(f"SolverSteel: dampratio on {name} gives damping {damping}, outside float32")
                 kd[dof] = damping
-            # Consume the placeholder where SolverMuJoCo would resolve it, so both solvers agree.
-            if not kinematic[base_dof] and mode[base_dof] == int(JointTargetMode.POSITION):
-                biasprm[row, 2] = -float(kd[base_dof])
+            # Consume the placeholder after any dynamic position axis, the last one winning as in SolverMuJoCo,
+            # so a later solver keeps subsequent joint_target_kd edits.
+            if consumed_dof is not None:
+                biasprm[row, 2] = -float(kd[consumed_dof])
         return kd, biasprm
 
     def _reflected_actuator_armature(self) -> np.ndarray | None:
