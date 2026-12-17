@@ -5563,8 +5563,8 @@ class ModelBuilder:
                 Defaults to False.
 
                 .. deprecated:: 1.10
-                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
-                    margin as the old margin minus gap instead.
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Set each
+                    geom margin to its old value minus the geom gap instead; contact pair margins are unaffected.
             legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
                 articulation is handled as in earlier releases: a joint to a body ignored by
                 a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -5952,8 +5952,8 @@ class ModelBuilder:
                 Defaults to False.
 
                 .. deprecated:: 1.10
-                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
-                    margin as the old margin minus gap instead.
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Set each
+                    geom margin to its old value minus the geom gap instead; contact pair margins are unaffected.
         """
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 

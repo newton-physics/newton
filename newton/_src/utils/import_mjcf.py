@@ -830,13 +830,13 @@ def parse_mjcf(
             Defaults to False.
 
             .. deprecated:: 1.10
-                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
-                margin as the old margin minus gap instead.
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Set each
+                geom margin to its old value minus the geom gap instead; contact pair margins are unaffected.
     """
     if legacy_margin_gap:
         warn_deprecation(
-            "legacy_margin_gap=True is deprecated. In files authored against MuJoCo 3.8 or earlier, author each "
-            "margin as the old margin minus gap instead."
+            "legacy_margin_gap=True is deprecated. In files authored against MuJoCo 3.8 or earlier, set each "
+            "geom margin to its old value minus the geom gap instead; contact pair margins are unaffected."
         )
 
     # Early validation of base joint parameters

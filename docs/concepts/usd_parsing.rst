@@ -1059,7 +1059,7 @@ The table below shows MuJoCo attribute remapping examples, including both direct
      - Revolute and prismatic joints: larger magnitude of the range. Ignored when ``mjc:actuatorfrclimited`` is ``"false"``, or ``"auto"`` with an empty range. A smaller drive ``maxForce`` takes precedence.
    * - ``mjc:margin``
      - ``margin``
-     - Direct mapping (identity under MuJoCo 3.9+). The deprecated ``legacy_margin_gap=True`` of :meth:`~newton.ModelBuilder.add_usd` restores the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation; author ``mjc:margin`` as the old margin minus gap instead.
+     - Direct mapping (identity under MuJoCo 3.9+). The deprecated ``legacy_margin_gap=True`` of :meth:`~newton.ModelBuilder.add_usd` restores the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation; set ``mjc:margin`` to its old value minus ``mjc:gap`` instead.
    * - ``mjc:gap``
      - ``gap``
      - Direct mapping
