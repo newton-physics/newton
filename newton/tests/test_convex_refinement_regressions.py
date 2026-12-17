@@ -333,6 +333,23 @@ def test_refinement_triangle_box_seam(test, device):
             local_box = np.array([wp.transform_point(wp.transform_inverse(pose), wp.vec3(point)) for point in pa])
             np.testing.assert_allclose(np.max(np.abs(local_box) - half, axis=1), 0.0, atol=1.0e-5)
 
+    # A tilt baked into float32 vertices must keep the same internal seams.
+    rotation = wp.quat_rpy(0.0, 0.2, 0.0)
+    grid = [wp.quat_rotate(rotation, wp.vec3(i * 0.1, j * 0.1, 0.0)) for i in range(7) for j in range(7)]
+    faces = [[i, i + 7, i + 8, i, i + 8, i + 1] for i in range(42) if i % 7 < 6]
+    _, _, normals = _contacts(
+        test,
+        device,
+        np.full(3, 0.05),
+        np.asarray(grid),
+        faces,
+        wp.transform_identity(),
+        np.ones(3),
+        triangle=True,
+        ground=wp.transform(wp.quat_rotate(rotation, wp.vec3(0.5, 0.25, 0.049)), rotation),
+    )
+    np.testing.assert_allclose(normals @ np.asarray(wp.quat_rotate(rotation, wp.vec3(0.0, 0.0, -1.0))), 1.0, atol=1e-5)
+
     # A single triangle's diagonal is a real boundary, not an internal seam.
     # A nearby box at the plane's height must still see its lateral normal.
     for indices in ([0, 1, 2], [0, 1, 2, 0, 2, 3]):
@@ -1035,6 +1052,11 @@ def test_refinement_boundary_seam_overlap(test, device):
         ("box", (-0.905, -0.902, 0.0013), 74.0, 298.0),
         ("hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
         ("reversed_hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
+        ("capsule", (-1.02, -1.02, 0.04), 39.0, 225.0),
+        # Rolling stabilization would move a contact 8.75 mm past the edge.
+        ("cone", (-0.87, -0.93, 0.02), 77.0, 324.0),
+        ("cone", (-1.01, -0.99, 0.08), 36.0, 163.0),
+        ("ellipsoid", (-0.94, -1.0, 0.01), 45.0, 254.0),
         ("cylinder", (-0.99, -0.97, 0.02), 40.0, 190.0),
     ):
         with test.subTest(shape=shape, pitch=pitch):
@@ -1052,6 +1074,12 @@ def test_refinement_boundary_seam_overlap(test, device):
                 if shape == "reversed_hull":
                     hull.indices = hull.indices.reshape(-1, 3)[:, ::-1].copy().flatten()
                 builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+            elif shape == "capsule":
+                builder.add_shape_capsule(body, radius=0.025, half_height=0.18, cfg=cfg)
+            elif shape == "cone":
+                builder.add_shape_cone(body, radius=0.08, half_height=0.18, cfg=cfg)
+            elif shape == "ellipsoid":
+                builder.add_shape_ellipsoid(body, rx=0.08, ry=0.08, rz=0.18, cfg=cfg)
             else:
                 builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)
             contacts, count = _boundary_contacts(builder, device)
@@ -1059,6 +1087,8 @@ def test_refinement_boundary_seam_overlap(test, device):
             points = contacts.rigid_contact_point0.numpy()[:count]
             np.testing.assert_allclose(points[:, 2], 0.0, atol=1.0e-5)
             test.assertLessEqual(float(np.max(np.abs(points[:, :2]))), 1.0 + 1.0e-5)
+            if shape in ("capsule", "cone", "ellipsoid"):
+                continue
             test.assertGreater(float(contacts.rigid_contact_normal.numpy()[:count, 2].min()), 0.99)
             local = contacts.rigid_contact_point1.numpy()[:count]
             if shape == "cylinder":

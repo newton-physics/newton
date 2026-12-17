@@ -321,20 +321,19 @@ def _create_triangle_seam_contact(support_map_b: Any):
             # true boundary. Past a crease or open edge, as when a board
             # overhangs the end cap of a belt strand, the deepest point is just
             # B's far end beyond that boundary, not a penetration.
-            if triangle_contains_projection(geom_a, deepest, tolerance) and not reaches_past_boundary(
+            overhang = reaches_past_boundary(
                 geom_a, geom_b, relative_orientation_b, relative_position_b, data_provider, tolerance
-            ):
+            )
+            if not overhang and triangle_contains_projection(geom_a, deepest, tolerance):
                 return True, False, deepest - deepest_depth * face, deepest, face, deepest_depth
             # A lateral exit across a seam can put both convex witnesses
             # outside the triangle. Recover only a proven finite overlap.
             projects = wp.dot(normal, face) > 0.0 and triangle_contains_projection(geom_a, point_b, tolerance)
             if not projects or wp.dot(face, point_b) >= 0.0:
-                if (
+                if overhang and (
                     geom_b.shape_type == GeoType.BOX
                     or (geom_b.shape_type == GeoType.CYLINDER and geom_b.scale[2] == 0.0)
                     or (geom_b.shape_type == GeoType.CONVEX_MESH and _has_verified_hull(geom_b, data_provider))
-                ) and reaches_past_boundary(
-                    geom_a, geom_b, relative_orientation_b, relative_position_b, data_provider, tolerance
                 ):
                     anchor, distance = _finite_face_witness(
                         geom_a,
@@ -351,6 +350,10 @@ def _create_triangle_seam_contact(support_map_b: Any):
                         # its manifold could pull in the distant overhanging end.
                         return True, True, anchor, anchor - distance * face, face, -distance
                 if not projects:
+                    # At a real boundary the original penetration may be the
+                    # only witness. Keep it local instead of expanding a manifold.
+                    if overhang and signed_distance < 0.0:
+                        return True, True, point_a, point_b, normal, signed_distance
                     return False, False, point_a, point_b, normal, signed_distance
         elif not triangle_contains_projection(geom_a, point_b, tolerance):
             return True, False, point_a, point_b, normal, signed_distance

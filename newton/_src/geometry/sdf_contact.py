@@ -357,20 +357,25 @@ def _compute_mesh_edge_flags(
     first_slot = order[starts]
 
     if compute_seams:
-        # Even a shallow crease can become sharp after a runtime scale change.
-        # Only suppress consistently wound faces whose fourth vertex lies
-        # in the same plane, a property preserved by every invertible scale.
         pairs = starts[counts == 2]
         first, second = order[pairs], order[pairs + 1]
         a, b = first // 3, second // 3
         v = points.astype(np.float64)
         origin = v[faces[:, 0]]
-        normals = np.cross(v[faces[:, 1]] - origin, v[faces[:, 2]] - origin)
+        ab = v[faces[:, 1]] - origin
+        ac = v[faces[:, 2]] - origin
+        normals = np.cross(ab, ac)
         offset = v[indices.ravel()[second]] - origin[a]
+        # Baked rotations round each vertex to float32. Bound cancellation
+        # componentwise so nonuniform scaling multiplies both sides by the
+        # same absolute determinant, even for a very shallow crease.
+        volume = np.einsum("ij,ij->i", normals[a], offset)
+        extent = np.maximum(np.abs(ab), np.abs(ac))
+        bound = np.einsum("ij,ij->i", np.abs(normals[a]), np.maximum(extent[a], np.abs(offset)))
         flat = (
             (start[first] == end[second])
             & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
-            & (np.einsum("ij,ij->i", normals[a], offset) == 0.0)
+            & (np.abs(volume) <= 8.0 * np.finfo(np.float32).eps * bound)
         )
         for slots in (first[flat], second[flat]):
             # Seam bits index the edge starting at each vertex.

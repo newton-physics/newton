@@ -18,10 +18,12 @@ from .support_function import (
     GenericShapeData,
     GeoTypeEx,
     SupportMapDataProvider,
+    closest_point_on_triangle,
     pack_mesh_ptr,
     support_map,
     support_map_lean,
     support_map_lean_accelerated,
+    triangle_witness_tolerance,
     unpack_mesh_ptr,
 )
 from .types import GeoType
@@ -197,7 +199,13 @@ def post_process_axial_on_discrete_contact(
                 contact_data.contact_point_center, point_on_projection_plane, projection_plane_normal
             )
 
-            # Update the contact with the projected point
+            # Rolling stabilization must keep the mesh witness on its finite triangle.
+            if type_a == GeoTypeEx.TRIANGLE:
+                witness = projected_point - 0.5 * contact_data.contact_distance * normal
+                local = wp.quat_rotate_inv(rot_a, witness - pos_a_adjusted)
+                closest = closest_point_on_triangle(local, wp.vec3(0.0), shape_a.scale, shape_a.auxiliary)
+                if wp.length(local - closest) > triangle_witness_tolerance(local):
+                    return contact_data
             contact_data.contact_point_center = projected_point
 
     return contact_data
