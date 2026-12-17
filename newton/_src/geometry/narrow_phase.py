@@ -3416,6 +3416,11 @@ class NarrowPhase:
             raise ValueError("max_mesh_mesh_pairs must be non-negative or None")
         if max_mesh_plane_pairs is not None and max_mesh_plane_pairs < 0:
             raise ValueError("max_mesh_plane_pairs must be non-negative or None")
+        # A wave that cannot hold one chunk never advances.
+        if mesh_sdf_wave_capacity is not None and mesh_sdf_wave_capacity < MESH_SDF_WAVE_CHUNK_EDGES:
+            raise ValueError(
+                f"mesh_sdf_wave_capacity must be at least {MESH_SDF_WAVE_CHUNK_EDGES}, got {mesh_sdf_wave_capacity}"
+            )
         self.max_mesh_mesh_pairs = min(
             max_candidate_pairs,
             max_candidate_pairs if max_mesh_mesh_pairs is None else max_mesh_mesh_pairs,
@@ -3991,14 +3996,11 @@ class NarrowPhase:
             self.mesh_plane_block_counts = None
 
     def _allocate_mesh_sdf_wave(self, device, capacity: int | None, max_mesh_edges: int | None) -> MeshSdfWaveData:
-        # A wave that cannot hold one chunk never advances.
         if capacity is None:
             capacity = _MESH_SDF_WAVE_EDGES_PER_SM * device.sm_count
             if max_mesh_edges is not None:
                 capacity = min(capacity, self.max_mesh_mesh_pairs * 2 * max_mesh_edges)
             capacity = max(capacity, MESH_SDF_WAVE_CHUNK_EDGES)
-        elif capacity < MESH_SDF_WAVE_CHUNK_EDGES:
-            raise ValueError(f"mesh_sdf_wave_capacity must be at least {MESH_SDF_WAVE_CHUNK_EDGES}, got {capacity}")
         wave = MeshSdfWaveData()
         wave.chunk_offsets = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
         wave.resume = wp.zeros(_MESH_SDF_WAVE_CULL_WARPS_PER_SM * device.sm_count, dtype=wp.int32, device=device)

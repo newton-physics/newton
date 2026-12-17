@@ -309,12 +309,14 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
                         test.assertEqual(count, expected_count)
                         for values, expected_values in zip(arrays, expected, strict=True):
                             np.testing.assert_array_equal(values, expected_values)
-            if name == "stack":
-                with test.assertRaises(ValueError):
-                    newton.CollisionPipeline(model, mesh_sdf_waves=True, mesh_sdf_wave_capacity=255)
             if name == "flat":
                 # Only mesh-based recovery turns these normals to the slab face.
                 np.testing.assert_allclose(np.abs(expected[4][:, 0]), 1.0, atol=2.0e-5)
+        # Rejected also where the waves don't apply.
+        with test.assertRaises(ValueError):
+            newton.geometry.NarrowPhase(
+                max_candidate_pairs=1, device="cpu", mesh_sdf_waves=True, mesh_sdf_wave_capacity=255
+            )
 
 
 @wp.kernel(enable_backward=False)
