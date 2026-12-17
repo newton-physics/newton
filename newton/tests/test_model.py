@@ -3928,7 +3928,7 @@ class TestModelJoints(unittest.TestCase):
                     )
 
     def test_collapse_enters_closed_chain_through_deferred_joint(self):
-        """A deferred ball joint connects the base to a chain with no ordinary traversal root."""
+        """Enter a closed chain connected to the base only by a deferred ball joint."""
         for parent, child, keep in (("base", "root", False), ("root", "base", True), ("base", "link", False)):
             with self.subTest(parent=parent, child=child, keep=keep):
                 builder = ModelBuilder()
@@ -3957,7 +3957,7 @@ class TestModelJoints(unittest.TestCase):
                 )
 
     def test_collapse_preserves_loop_to_articulation_root(self):
-        """A standalone world joint can support a loop child that only parents articulated joints."""
+        """Preserve a world-fixed loop child that serves only as an articulation parent."""
         for labels in (["support", "wrist"], ["wrist", "support"]):
             with self.subTest(labels=labels):
                 builder = ModelBuilder()
