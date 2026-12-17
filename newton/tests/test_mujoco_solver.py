@@ -17751,7 +17751,8 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
         """Apply the scale with MuJoCo's spring and damper flags disabled, which turn off its gravcomp, and report the
         resulting acceleration through the coupling hook."""
         pairs = [(scale, gravcomp) for gravcomp in (0.0, 0.5, 1.0) for scale in (0.0, 0.5, 1.0, 2.0)]
-        disable = SolverMuJoCo._mujoco.mjtDisableBit
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        disable = mujoco.mjtDisableBit
         for use_mujoco_cpu in (False, True):
             for passive in (False, True):
                 with self.subTest(use_mujoco_cpu=use_mujoco_cpu, passive=passive):
@@ -17787,6 +17788,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
 
     def test_gravity_disabled(self):
         """Apply no gravity, scale correction or compensation with MuJoCo gravity disabled, and report none."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 builder = self._builder((0.0, 0.0, -10.0))
@@ -17794,7 +17796,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
                     self._add_free_body(builder, scale, gravcomp, x=2.0 * i)
                 model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
-                gravity_off = int(SolverMuJoCo._mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+                gravity_off = int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
                 solver.mj_model.opt.disableflags |= gravity_off
                 solver.mjw_model.opt.disableflags |= gravity_off
                 state_0, state_1 = model.state(), model.state()
