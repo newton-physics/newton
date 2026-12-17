@@ -349,7 +349,7 @@ class SolverCoupledProxy(SolverCoupled):
         entry_joint_sets = {entry.name: {int(i) for i in entry.joints} for entry in entries}
 
         self._proxy_mappings = self._build_proxy_mappings(model, coupling, entry_body_sets)
-        self._proxy_body_forces: dict[tuple[str, str], wp.array[wp.spatial_vector]] = {}
+        self._coupling_body_wrenches: wp.array[wp.spatial_vector] | None = None
         self._proxy_particle_mappings = self._build_proxy_particle_mappings(
             model,
             coupling,
@@ -1050,43 +1050,32 @@ class SolverCoupledProxy(SolverCoupled):
         config = self._proxy_collision_configs.get((source, destination))
         return None if config is None else config.contacts
 
-    def get_proxy_body_forces(self, source: str, destination: str) -> wp.array[wp.spatial_vector] | None:
-        """Return the feedback wrenches of one proxy direction on its source bodies.
+    def get_coupling_body_wrenches(self) -> wp.array[wp.spatial_vector]:
+        """Return the proxy feedback wrench on each source body, summed over all proxy directions.
 
-        The wrenches are those the destination solver's last step produced on the proxy bodies, after
+        The wrenches are those the destination solvers' last step produced on the proxy bodies, after
         relaxation. The coupled solver applies them to the source bodies on the source solver's next step.
 
-        Args:
-            source: Name of the entry that owns the bodies.
-            destination: Name of the entry that sees the bodies as proxies.
-
         Returns:
-            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index and
-            zero for bodies without a proxy in this direction and before the first step. The array is reused
-            and overwritten by the next call for the same direction. ``None`` if the direction has no body
-            proxies.
+            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index,
+            and zero for bodies without a proxy and before the first step. The array is reused and
+            overwritten by the next call.
         """
-        mappings = [
-            mapping
-            for mapping in self._proxy_mappings
-            if mapping.src_name == source and mapping.dst_name == destination and mapping.coupling_forces is not None
-        ]
-        if not mappings:
-            return None
-        forces = self._proxy_body_forces.get((source, destination))
-        if forces is None:
-            forces = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=self.model.device)
-            self._proxy_body_forces[(source, destination)] = forces
-        forces.zero_()
-        for mapping in mappings:
+        if self._coupling_body_wrenches is None:
+            self._coupling_body_wrenches = wp.zeros(
+                self.model.body_count, dtype=wp.spatial_vector, device=self.model.device
+            )
+        wrenches = self._coupling_body_wrenches
+        wrenches.zero_()
+        for mapping in self._proxy_mappings:
             wp.launch(
                 _add_proxy_body_forces_kernel,
                 dim=mapping.src_ids.shape[0],
                 inputs=[mapping.proxy_ids_global, mapping.src_ids, mapping.coupling_forces],
-                outputs=[forces],
+                outputs=[wrenches],
                 device=self.model.device,
             )
-        return forces
+        return wrenches
 
     def get_proxy_collision_state(self) -> dict[tuple[str, str], int]:
         """Return host-side proxy collision cadence state for later restore."""

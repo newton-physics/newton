@@ -121,6 +121,18 @@ def _disable_proxy_shape_collisions_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def _add_entry_body_wrenches_kernel(
+    body_local_to_global: wp.array[int],
+    entry_wrenches: wp.array[wp.spatial_vector],
+    body_wrenches: wp.array[wp.spatial_vector],
+):
+    local_id = wp.tid()
+    global_id = body_local_to_global[local_id]
+    if global_id >= 0:
+        wp.atomic_add(body_wrenches, global_id, entry_wrenches[local_id])
+
+
+@wp.kernel(enable_backward=False)
 def _compute_body_inertia_scalar_kernel(
     body_inertia: wp.array[wp.mat33],
     body_inertia_scalar: wp.array[float],
@@ -145,6 +157,8 @@ class _AdmmBuffers:
     joint_qd_k: wp.array = field(default=None)
     body_f: wp.array = field(default=None)
     particle_f: wp.array = field(default=None)
+    body_contact_f: wp.array = field(default=None)
+    particle_contact_f: wp.array = field(default=None)
     body_effective_mass: wp.array = field(default=None)
     body_effective_inertia_scalar: wp.array = field(default=None)
     particle_effective_mass: wp.array = field(default=None)
@@ -637,6 +651,7 @@ class SolverCoupledADMM(SolverCoupled):
         coupling: SolverCoupledADMM.Config,
     ) -> None:
         self._admm_buffers: dict[str, _AdmmBuffers] = {}
+        self._coupling_body_wrenches: wp.array[wp.spatial_vector] | None = None
         self._admm_rr_groups: list[_AdmmRigidRigidAttachmentGroup] = []
         self._admm_rr_angular_groups: list[_AdmmRigidRigidAngularAttachmentGroup] = []
         self._admm_rr_revolute_angular_groups: list[_AdmmRigidRigidAngularAttachmentGroup] = []
@@ -1041,6 +1056,7 @@ class SolverCoupledADMM(SolverCoupled):
                 buf.body_proximal_inertia = wp.zeros(s0.body_qd.shape[0], dtype=float, device=self.model.device)
             if s0.body_f is not None:
                 buf.body_f = wp.empty_like(s0.body_f)
+                buf.body_contact_f = wp.zeros_like(s0.body_f)
             if s0.particle_q is not None:
                 buf.particle_q_n = wp.empty_like(s0.particle_q)
                 buf.particle_qd_n = wp.empty_like(s0.particle_qd)
@@ -1049,6 +1065,7 @@ class SolverCoupledADMM(SolverCoupled):
                 buf.particle_proximal_mass = wp.zeros(s0.particle_qd.shape[0], dtype=float, device=self.model.device)
             if s0.particle_f is not None:
                 buf.particle_f = wp.empty_like(s0.particle_f)
+                buf.particle_contact_f = wp.zeros_like(s0.particle_f)
             if s0.joint_q is not None:
                 buf.joint_q_n = wp.empty_like(s0.joint_q)
                 buf.joint_qd_n = wp.empty_like(s0.joint_qd)
@@ -1811,6 +1828,7 @@ class SolverCoupledADMM(SolverCoupled):
                 wp.copy(buf.joint_qd_k, entry.state_0.joint_qd)
             self._zero_array(buf.body_f)
             self._zero_array(buf.particle_f)
+            self._zero_array(buf.body_contact_f)
 
         for group in (
             *self._admm_rr_groups,
@@ -2940,6 +2958,35 @@ class SolverCoupledADMM(SolverCoupled):
                 )
             )
 
+    def get_coupling_body_wrenches(self) -> wp.array[wp.spatial_vector]:
+        """Return the wrench that the contacts between entries put on each body in the last step.
+
+        The wrenches are those of the last ADMM iteration, which the entries' final solve received as
+        input. Joints and attachments between entries are not part of them.
+
+        Returns:
+            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index
+            and zero before the first step. The array is reused and overwritten by the next call.
+        """
+        if self._coupling_body_wrenches is None:
+            self._coupling_body_wrenches = wp.zeros(
+                self.model.body_count, dtype=wp.spatial_vector, device=self.model.device
+            )
+        wrenches = self._coupling_body_wrenches
+        wrenches.zero_()
+        for name, entry in self._entries.items():
+            contact_f = self._admm_buffers[name].body_contact_f
+            if contact_f is None:
+                continue
+            wp.launch(
+                _add_entry_body_wrenches_kernel,
+                dim=entry.body_local_to_global.shape[0],
+                inputs=[entry.body_local_to_global, contact_f],
+                outputs=[wrenches],
+                device=self.model.device,
+            )
+        return wrenches
+
     def _step_coupled(
         self,
         state_in: State,
@@ -2984,7 +3031,9 @@ class SolverCoupledADMM(SolverCoupled):
                     iteration_restart=k > 0,
                 )
 
-            self._accumulate_admm_forces(k, dt, refresh_jv=k == 0, initialize_contact_u=k == 0)
+            self._accumulate_admm_forces(
+                k, dt, refresh_jv=k == 0, initialize_contact_u=k == 0, record_contact_forces=k == iters - 1
+            )
 
             for name, entry in self._entries.items():
                 self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
@@ -3926,9 +3975,13 @@ class SolverCoupledADMM(SolverCoupled):
         *,
         refresh_jv: bool,
         initialize_contact_u: bool,
+        record_contact_forces: bool = False,
     ) -> None:
         del iteration_k
         coupling = self._coupling
+        if record_contact_forces:
+            for buf in self._admm_buffers.values():
+                self._zero_array(buf.body_contact_f)
         for group in self._admm_rr_groups:
             if group.count == 0:
                 continue
@@ -4156,30 +4209,39 @@ class SolverCoupledADMM(SolverCoupled):
                 )
             if initialize_contact_u:
                 self._update_admm_contact_u(group)
+            contact_inputs = [
+                group.active_count,
+                group.body_ids_a,
+                group.point_a,
+                group.offset_a,
+                group.body_ids_b,
+                group.point_b,
+                group.offset_b,
+                entry_a.state_0.body_q,
+                entry_a.view.body_com,
+                entry_b.state_0.body_q,
+                entry_b.view.body_com,
+                float(coupling.rho),
+                group.W,
+                group.lambda_,
+                group.u,
+                group.Jv,
+            ]
             wp.launch(
                 contact_rr_accumulate_forces_kernel,
                 dim=group.count,
-                inputs=[
-                    group.active_count,
-                    group.body_ids_a,
-                    group.point_a,
-                    group.offset_a,
-                    group.body_ids_b,
-                    group.point_b,
-                    group.offset_b,
-                    entry_a.state_0.body_q,
-                    entry_a.view.body_com,
-                    entry_b.state_0.body_q,
-                    entry_b.view.body_com,
-                    float(coupling.rho),
-                    group.W,
-                    group.lambda_,
-                    group.u,
-                    group.Jv,
-                ],
+                inputs=contact_inputs,
                 outputs=[buf_a.body_f, buf_b.body_f],
                 device=self.model.device,
             )
+            if record_contact_forces:
+                wp.launch(
+                    contact_rr_accumulate_forces_kernel,
+                    dim=group.count,
+                    inputs=contact_inputs,
+                    outputs=[buf_a.body_contact_f, buf_b.body_contact_f],
+                    device=self.model.device,
+                )
         for group in self._admm_dynamic_rp_contact_groups:
             if group.count == 0:
                 continue
@@ -4206,26 +4268,35 @@ class SolverCoupledADMM(SolverCoupled):
                 )
             if initialize_contact_u:
                 self._update_admm_contact_u(group)
+            contact_inputs = [
+                group.active_count,
+                group.body_ids,
+                group.point_body,
+                group.particle_ids,
+                group.body_sign,
+                body_entry.state_0.body_q,
+                body_entry.view.body_com,
+                float(coupling.rho),
+                group.W,
+                group.lambda_,
+                group.u,
+                group.Jv,
+            ]
             wp.launch(
                 contact_rp_accumulate_forces_kernel,
                 dim=group.count,
-                inputs=[
-                    group.active_count,
-                    group.body_ids,
-                    group.point_body,
-                    group.particle_ids,
-                    group.body_sign,
-                    body_entry.state_0.body_q,
-                    body_entry.view.body_com,
-                    float(coupling.rho),
-                    group.W,
-                    group.lambda_,
-                    group.u,
-                    group.Jv,
-                ],
+                inputs=contact_inputs,
                 outputs=[body_buf.body_f, particle_buf.particle_f],
                 device=self.model.device,
             )
+            if record_contact_forces:
+                wp.launch(
+                    contact_rp_accumulate_forces_kernel,
+                    dim=group.count,
+                    inputs=contact_inputs,
+                    outputs=[body_buf.body_contact_f, particle_buf.particle_contact_f],
+                    device=self.model.device,
+                )
         for group in self._admm_dynamic_pp_contact_groups:
             if group.count == 0:
                 continue
