@@ -42,7 +42,7 @@ from ...sim.articulation import eval_fk
 from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contact_max_per_world
 from ...sim.contacts import GENERATION_SENTINEL as _GENERATION_SENTINEL
 from ...sim.graph_coloring import color_graph, plot_graph
-from ...utils import topological_sort, tree_joint_mask
+from ...utils import topological_sort
 from ...utils.benchmark import event_scope
 from ...utils.import_utils import string_to_warp
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
@@ -73,7 +73,6 @@ from .equality import (
     MjcEqualityTargetKind,
     _register_equality_constraint_attributes,
     _register_equality_tendon_attributes,
-    equality_loop_joint_mask,
 )
 from .geometry import build_shape_layout, compile_layout_collision_masks
 from .joint_springs import finalize_springref, finalize_stiffness
@@ -107,6 +106,7 @@ from .kernels import (
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
+    push_inputs_to_mjwarp_kernel,
     repeat_array_kernel,
     reset_joint_state_kernel,
     reset_particle_state_kernel,
@@ -1633,18 +1633,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # endregion custom frequencies
 
         # region geom attributes
-        # Deprecated in 1.8: no longer populated by the MJCF importer. ModelBuilder.add_shape
-        # zeroes scale[2] of tagged cylinder sites for compatibility.
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="site_size_is_display",
-                frequency=AttributeFrequency.SHAPE,
-                assignment=AttributeAssignment.MODEL,
-                dtype=wp.bool,
-                default=False,
-                namespace="mujoco",
-            )
-        )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="contype",
@@ -1674,7 +1662,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         # Record which add_mjcf() call supplied each shape's masks. This is not
         # another mask: it prevents equal bit numbers from separate files from
-        # being treated as if they were authored together.
+        # being treated as if they were authored together. The importer uses
+        # the index of the first shape it adds as the domain ID, so declaring
+        # a shape reference lets builder merges offset domains like any other
+        # shape index and keeps copies from separate builders distinct.
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="collision_mask_domain",
@@ -1683,6 +1674,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dtype=wp.int64,
                 default=MUJOCO_COLLISION_MASK_DOMAIN_UNSET,
                 namespace="mujoco",
+                references="shape",
             )
         )
         # Deprecated alias of ShapeConfig.friction_mode. Importers set the friction mode instead; values
@@ -4847,7 +4839,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 .. deprecated:: 1.9
                     Passing any value is deprecated; the mapping will always follow the model's world count.
             njmax: Maximum number of constraints per world. If None, a default
-                value is estimated automatically. An explicit value is preserved
+                value is estimated automatically from the initial constraints and
+                the per-world contact capacity (``nconmax``), so raising
+                ``nconmax`` also raises the default. An explicit value is preserved
                 unless it cannot hold the initial MuJoCo constraints; in that case,
                 it is increased with a warning.
             njmax_nnz: Sparse constraint Jacobian nonzero capacity per world. If provided, must be non-negative and large enough for the initial sparse Jacobian. If None, derived from the model's constraint counts and njmax, plus friction nonzeros for every DOF and tendon.
@@ -4890,6 +4884,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             save_to_mjcf: Optional path to save the generated MJCF model file.
             use_mujoco_contacts: If True, use MuJoCo collision detection. If False, use Newton-generated contacts
                 supplied to :meth:`step`. Must be True with ``use_mujoco_cpu=True``.
+                Newton heightfield contacts limit the per-contact penetration recovery target to 1 m/s
+                by reducing normal stiffness when needed relative to contact damping.
             use_speculative_contacts: Add frictionless normal constraints for separated Newton
                 contact candidates, bounding closing velocity by clearance divided by the physics timestep.
                 Requires ``use_mujoco_contacts=False``, the MuJoCo Warp backend, and Euler or implicitfast
@@ -5291,6 +5287,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # notify_model_changed() may invalidate them during conversion. The
         # contact map is allocated below once the converted capacity is known.
         self._contact_tid_to_cid: wp.array[wp.int32] | None = None
+        # Contact solref before the heightfield push-out limit, per source contact.
+        self._contact_unlimited_solref: wp.array[wp.vec2] | None = None
         # Hydroelastic patch response; see _init_hydroelastic_patch_response.
         self._hydroelastic_shape_enabled: wp.array[bool] | None = None
         self._hydroelastic_pressure: wp.array[bool] | None = None
@@ -5400,6 +5398,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 source_size = model.rigid_contact_max
                 map_size = max(map_size, _estimate_rigid_contact_max(model) if source_size is None else source_size)
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
+            self._contact_unlimited_solref = wp.zeros(map_size, dtype=wp.vec2, device=self.device)
             if not use_mujoco_cpu:
                 self._init_hydroelastic_patch_response(map_size)
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
@@ -5592,7 +5591,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Args:
             state_in: Input state for this step.
             state_out: Output state written by this step.
-            control: Joint targets and feedforward forces.
+            control: Joint targets and feedforward forces. A missing ``joint_f``
+                counts as zero forces; actuators whose target array is missing
+                keep their previous control.
             contacts: Contact storage. MuJoCo Warp consumes Newton collision input
                 when ``use_mujoco_contacts=False``. With MuJoCo collision detection,
                 supply output storage when ``CONTACT_F`` is requested.
@@ -5641,12 +5642,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
-                self._enable_rne_postconstraint(observables)
-                self._apply_mjc_control(self.model, state_in, control, self.mjw_data)
-                if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
-                    self._update_mjc_data(self.mjw_data, self.model, state_in)
+                self._update_rne_postconstraint(observables)
+                # Clearing d.overflow before the step makes observables.overflow reflect only
+                # the current step (d.overflow uses |= accumulation).
+                if not self._push_inputs_to_mjwarp(state_in, control, dt):
+                    self._apply_mjc_control(self.model, state_in, control, self.mjw_data)
+                    if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
+                        self._update_mjc_data(self.mjw_data, self.model, state_in)
+                    self.mjw_model.opt.timestep.fill_(dt)
+                    self.mjw_data.overflow.zero_()
                 self._update_kinematic_weld_references()
-                self.mjw_model.opt.timestep.fill_(dt)
                 if not self.mjw_model.opt.run_collision_detection:
                     if contacts is None:
                         raise ValueError(
@@ -5654,9 +5659,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "(MuJoCo Warp does not run its own collision detection)."
                         )
                     self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
-                # Always clear d.overflow before the step so observables.overflow
-                # reflects only the current step (d.overflow uses |= accumulation).
-                self.mjw_data.overflow.zero_()
                 self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
@@ -5982,20 +5984,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
-        """Request computation of RNE forces for solver observables."""
-        m = self.mjw_model
-        if m.opt.run_rne_postconstraint:
-            return
-        if observables is not None and (
+    def _update_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
+        """Run the post-constraint RNE pass only on steps whose observables need it."""
+        # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
+        # this option also runs when sensors are disabled.
+        self.mjw_model.opt.run_rne_postconstraint = observables is not None and (
             observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-        ):
-            # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
-            # this option also runs when sensors are disabled.
-            if wp.config.log_level <= wp.LOG_DEBUG:
-                logger.info("Setting model.opt.run_rne_postconstraint True")
-            m.opt.run_rne_postconstraint = True
+        )
 
     def _init_hydroelastic_patch_response(self, map_size: int):
         """Allocate the contact row state of the hydroelastic patch response if the model selects it.
@@ -6208,6 +6204,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if model.device.is_capturing:
                 raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
+            self._contact_unlimited_solref = wp.zeros(launch_dim, dtype=wp.vec2, device=model.device)
             if self._hydroelastic_pressure is not None:
                 # Convert the contact set as a new one, which classifies its rows again.
                 self._hydroelastic_pressure = wp.zeros(launch_dim, dtype=bool, device=model.device)
@@ -6247,6 +6244,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 state_in.body_q,
                 model.shape_body,
+                model.shape_type,
                 model.body_flags,
                 self.mjw_model.geom_bodyid,
                 self.mjw_model.body_weldid,
@@ -6311,6 +6309,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts.contact_generation,
                 self._last_contact_generation,
                 self._contact_tid_to_cid,
+                self._contact_unlimited_solref,
                 contacts_id,
                 self._converted_contact_set,
                 self._hydroelastic_shape_enabled,
@@ -6688,6 +6687,96 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Check if the data is a mujoco_warp Data object
         return hasattr(data, "nworld")
 
+    def _push_inputs_to_mjwarp(self, state: State, control: Control | None, dt: float) -> bool:
+        """Do what ``_apply_mjc_control``, ``_update_mjc_data`` and the per-step resets do, in one launch.
+
+        Returns ``False`` for the features that need their own launches: sleeping,
+        particles, mocap geoms, and a deprecated ``update_data_interval``.
+        """
+        if (
+            self.enable_sleeping
+            or self._particle_qpos_adr.shape[0]
+            or self._mocap_geoms is not None
+            or self._update_data_interval != 1
+        ):
+            return False
+        model, d = self.model, self.mjw_data
+        if not ((control is not None and control.joint_f is not None) or state.body_f is not None):
+            control = None
+        nworld = d.nworld
+        joints_per_world = model.joint_count // nworld
+        nbody = self.mjc_body_to_newton.shape[1]
+        nu = 0
+        if self.mjc_actuator_ctrl_source is not None and self.mjc_actuator_to_newton_idx is not None:
+            nu = self.mjc_actuator_ctrl_source.shape[0]
+        mujoco_attrs = getattr(model, "mujoco", None)
+        dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
+        mujoco_ctrl_ns = getattr(control, "mujoco", None)
+        mujoco_ctrl = getattr(mujoco_ctrl_ns, "ctrl", None) if mujoco_ctrl_ns is not None else None
+        joint_f = control.joint_f if control is not None else None
+        target_q = control.joint_target_q if control is not None else None
+        target_qd = control.joint_target_qd if control is not None else None
+        jnt_mocap = self._jnt_mocap
+        wp.launch(
+            push_inputs_to_mjwarp_kernel,
+            dim=(nworld, max(joints_per_world, nbody, nu)),
+            inputs=[
+                state.joint_q,
+                state.joint_qd,
+                None,
+                joints_per_world,
+                model.joint_type,
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_child,
+                model.joint_X_p,
+                model.joint_X_c,
+                model.joint_axis,
+                model.body_com,
+                dof_ref,
+                self.mj_q_start,
+                self.mj_qd_start,
+                jnt_mocap,
+                True,
+                d.qpos,
+                d.qvel,
+                d.mocap_pos if jnt_mocap is not None else None,
+                d.mocap_quat if jnt_mocap is not None else None,
+                None,
+                self._mocap_twist,
+                joint_f,
+                model.body_flags,
+                d.qfrc_applied,
+                self.mjc_body_to_newton,
+                state.body_f,
+                d.xfrc_applied,
+                self.body_free_qd_start,
+                self.mjc_actuator_ctrl_source,
+                self.mjc_actuator_to_newton_idx,
+                self.mjc_actuator_to_newton_target_q_idx,
+                self.mjc_actuator_to_target_q_axis_idx,
+                self.mjc_actuator_to_newton_ball_jnt,
+                target_q,
+                target_qd,
+                mujoco_ctrl,
+                (target_q.shape[0] if target_q is not None else 0) // nworld,
+                model.joint_coord_count // nworld,
+                model.joint_dof_count // nworld,
+                mujoco_ctrl.shape[0] // nworld if mujoco_ctrl is not None else 0,
+                d.ctrl,
+                nbody,
+                nu,
+                control is not None,
+                joint_f is not None,
+                dt,
+                self.mjw_model.opt.timestep,
+                d.overflow,
+            ],
+            device=model.device,
+        )
+        return True
+
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
         apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
@@ -6702,7 +6791,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             nworld = mj_data.nworld
         else:
             single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            ctrl = wp.zeros((1, len(mj_data.ctrl)), dtype=wp.float32, device=model.device)
+            # Start from the current controls, which actuators without a Newton input keep, as on MuJoCo Warp.
+            ctrl = wp.array(mj_data.ctrl[None], dtype=wp.float32, device=model.device)
             qfrc = wp.zeros((1, len(mj_data.qfrc_applied)), dtype=wp.float32, device=model.device)
             xfrc = wp.zeros((1, len(mj_data.xfrc_applied)), dtype=wp.spatial_vector, device=model.device)
             nworld = 1
@@ -8217,35 +8307,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             [joint for joint in selected_joints if joint_mimic_joint[joint] >= 0], dtype=np.int32
         )
 
-        # Classify joints outside articulations as standalone roots or loop closures. Imported MJCF
-        # equalities also appear as unassigned joints; they stay constraints.
+        # Joints outside articulations close loops; every other joint belongs to an articulation.
         unassigned = joint_articulation[selected_joints] == -1
         joints_unassigned = selected_joints[unassigned]
         joints_articulated = selected_joints[~unassigned]
-        if eq_constraint_target_kind is not None and eq_constraint_target is not None:
-            equality_loop_joints = equality_loop_joint_mask(
-                eq_constraint_target_kind[selected_constraints],
-                eq_constraint_target[selected_constraints],
-                model.joint_count,
-            )
-        else:
-            equality_loop_joints = np.zeros(model.joint_count, dtype=bool)
-
-        # The first eligible world joint of a body creates the standalone body. The builder forms
-        # the weld groups of its parent-child filter from the same tree joints.
-        is_tree = tree_joint_mask(
-            joint_parent[selected_joints],
-            joint_child[selected_joints],
-            joint_articulation[selected_joints],
-            model.body_count,
-            equality_loop_joints[selected_joints],
-        )
-        joints_roots = selected_joints[is_tree & unassigned]
-        # Keep fixed and dynamic roots separate because they use different MuJoCo body creation paths.
-        joints_static_roots = joints_roots[joint_type[joints_roots] == JointType.FIXED].astype(np.int32)
-        joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
-        # Every other unassigned joint closes a loop.
-        joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
+        joints_loop = joints_unassigned.astype(np.int32)
 
         # MuJoCo reads a zero force range as unset and rejects a limited one, so an actuated ball
         # joint cannot express a zero effort limit. Only position and velocity targets create MuJoCo
@@ -8270,10 +8336,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
 
         # Every selected body needs exactly one creation path before its shapes and state can be
-        # converted: a tree joint places its child, and an articulation may also start from a parent
-        # that no joint places.
+        # converted: an articulation joint places its child, and an articulation may also start
+        # from a parent that no joint places.
         articulated_parents = joint_parent[joints_articulated]
-        instantiated_bodies = set(joint_child[selected_joints[is_tree]].tolist())
+        instantiated_bodies = set(joint_child[joints_articulated].tolist())
         instantiated_bodies.update(articulated_parents[articulated_parents >= 0].tolist())
         missing_bodies = [int(body) for body in selected_bodies if int(body) not in instantiated_bodies]
         if missing_bodies:
@@ -8290,18 +8356,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if len(related_joints) > 5:
                 related_joints = [*related_joints[:5], "..."]
             raise ValueError(
-                "SolverMuJoCo cannot convert bodies that are outside articulations and have no standalone "
-                f"joint to world. Bodies: {missing_labels}. Related joints: {related_joints}."
-            )
-
-        if joints_roots.shape[0]:
-            root_labels = [model.joint_label[int(joint)] for joint in np.sort(joints_roots)]
-            displayed_root_labels = root_labels if len(root_labels) <= 5 else [*root_labels[:5], "..."]
-            warnings.warn(
-                f"SolverMuJoCo is converting {len(root_labels)} joint(s) outside articulations as standalone "
-                f"world roots: {displayed_root_labels}. This fallback is specific to SolverMuJoCo.",
-                NewtonWarning,
-                stacklevel=2,
+                "SolverMuJoCo cannot convert bodies that are outside articulations. "
+                f"Bodies: {missing_labels}. Related joints: {related_joints}."
             )
 
         # sort joints topologically depth-first since this is the order that will also be used
@@ -9120,14 +9176,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mj_bodies.append(body)
             return body, parent, child, child_is_kinematic, j_type, child_xform
 
-        # Standalone world-fixed bodies are static (or mocap when kinematic)
-        # MuJoCo bodies, not loop constraints or synthetic Newton articulations.
-        for j in joints_static_roots:
-            _, _, child, _, _, _ = add_body_from_joint(int(j), mocap=None)
-            add_geoms(child)
-
-        # Add articulation joints and standalone dynamic roots.
-        joints_with_bodies = np.concatenate((joint_order, joints_dynamic_roots))
+        # Add articulation joints.
+        joints_with_bodies = joint_order
         # MuJoCo cannot add constraints to a compiled model, so roots that may turn
         # kinematic later need their (inactive) weld now.
         kinematic_weld_roots = []
@@ -9898,7 +9948,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if len(spec.bodies) != len(selected_bodies) + 1:  # +1 for the world body
             raise ValueError(
                 "The number of bodies in the MuJoCo model does not match the number of selected bodies in the Newton model. "
-                "Make sure each body belongs to an articulation or has a standalone joint to world."
+                "Make sure each body belongs to an articulation."
             )
 
         # Newton's filter pairs decide which bodies may touch: MuJoCo's own parent-child rule (a
@@ -10476,6 +10526,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 nworld = 1
 
             njmax_requested = njmax
+
+            def constraint_rows_per_contact() -> int:
+                max_contact_dim = max(
+                    1,
+                    int(np.max(self.mj_model.geom_condim, initial=1)),
+                    int(np.max(self.mj_model.pair_dim, initial=1)),
+                    int(np.max(self.mj_model.flex_condim, initial=1)),
+                )
+                if self.mj_model.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC:
+                    return max_contact_dim
+                return max(1, 2 * (max_contact_dim - 1))
+
             # TODO find better heuristics to determine nconmax and njmax
             if disable_contacts:
                 nconmax = 0
@@ -10489,16 +10551,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if njmax is None:
                     from mujoco_warp._src.io import _default_njmax as estimate_mujoco_warp_njmax
 
-                    max_contact_dim = max(
-                        1,
-                        int(np.max(self.mj_model.geom_condim, initial=1)),
-                        int(np.max(self.mj_model.pair_dim, initial=1)),
-                    )
-                    if self.mj_model.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC:
-                        constraint_rows_per_contact = max_contact_dim
-                    else:
-                        constraint_rows_per_contact = max(1, 2 * (max_contact_dim - 1))
-
                     # MJWarp stores contacts in one heterogeneous buffer, so every
                     # contact can belong to any compatible world even though
                     # nconmax is passed as a per-world allocation. Constraint rows
@@ -10507,15 +10559,32 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     per_world_contact_max = _estimate_rigid_contact_max_per_world(model, nconmax * nworld)
                     njmax = max(
                         estimate_mujoco_warp_njmax(self.mj_model, self.mj_data),
-                        self.mj_data.nefc + per_world_contact_max * constraint_rows_per_contact,
+                        self.mj_data.nefc + per_world_contact_max * constraint_rows_per_contact(),
                     )
-            elif nconmax is not None and nconmax < self.mj_data.ncon:
-                warnings.warn(
-                    f"[WARNING] Value for nconmax is changed from {nconmax} to {self.mj_data.ncon} following an MjWarp requirement.",
-                    NewtonWarning,
-                    stacklevel=2,
-                )
-                nconmax = self.mj_data.ncon
+            else:
+                if nconmax is not None and nconmax < self.mj_data.ncon:
+                    warnings.warn(
+                        f"[WARNING] Value for nconmax is changed from {nconmax} to {self.mj_data.ncon} following an MjWarp requirement.",
+                        NewtonWarning,
+                        stacklevel=2,
+                    )
+                    nconmax = self.mj_data.ncon
+
+                if njmax is None:
+                    from mujoco_warp._src.io import _default_nconmax, _default_njmax
+
+                    # MuJoCo Warp's default njmax does not follow nconmax, so size the
+                    # rows from the per-world contact capacity as the Newton-contacts
+                    # branch does; otherwise raising nconmax alone overflows the rows.
+                    # The initial nefc already holds the rows of contacts active at init,
+                    # so only the non-contact rows are added to the contact capacity;
+                    # _default_njmax still covers the initial nefc.
+                    contact_max = nconmax if nconmax is not None else _default_nconmax(self.mj_model, self.mj_data)
+                    non_contact_rows = self.mj_data.ne + self.mj_data.nf + self.mj_data.nl
+                    njmax = max(
+                        _default_njmax(self.mj_model, self.mj_data),
+                        non_contact_rows + contact_max * constraint_rows_per_contact(),
+                    )
 
             if njmax is not None and njmax < self.mj_data.nefc:
                 warnings.warn(

@@ -443,7 +443,7 @@ class TestBodyVariants(unittest.TestCase):
 
         # The world's only collider row is empty until the mesh is selected.
         model = scene([variant("box", has_shape_collision=False), variant("mesh")], 1)
-        for mode in ("nxn", "sap"):
+        for mode in ("nxn", "sap", "tree"):
             with self.subTest(broad_phase=mode):
                 _select(model, [0])
                 pipeline = newton.CollisionPipeline(model, broad_phase=mode)
@@ -588,7 +588,7 @@ def test_contacts_follow_selection(test, device):
     """Only the selected variant collides, in every broad phase mode, including type changes after construction."""
     # The cube's bottom face penetrates the ground; the spheres hover above it.
     model = _scene(2, kinds=("cube", "spheres", "mesh"), height=0.24).finalize(device=device)
-    for mode in ("explicit", "nxn", "sap"):
+    for mode in ("explicit", "nxn", "sap", "tree"):
         with test.subTest(broad_phase=mode):
             _select(model, [0, 0])
             pipeline = newton.CollisionPipeline(model, broad_phase=mode)
