@@ -1,0 +1,1 @@
+Enable Style3D in `basic_conveyor_forces`, `basic_joints`, `basic_pendulum`, `basic_urdf`, `basic_multi_solver_overlay`, `newton_cradle`, `robot_policy`, and the robot examples for ANYmal C and D, G1, H1, Allegro Hand, Cartpole, UR10, and Panda Hydro.
