@@ -845,7 +845,6 @@ class LocalD6:
         islands = constraint_islands(resources)
         ordered = []
         self.schedule = []
-        self.runs = None
         # Runtime bindings belong to this solver. The model still supplies
         # the authored enable flags and can be shared with other solvers.
         self.parents = wp.clone(m.joint_parent)
@@ -853,7 +852,7 @@ class LocalD6:
         attached = np.zeros(m.joint_count, dtype=bool)
         attached[indices] = True
         self.attached = wp.array(attached, dtype=bool, device=m.device)
-        self.retargeted = False
+        self.use_runs = batch_links
         for group in groups:
             trees = {}
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
@@ -967,9 +966,10 @@ class LocalD6:
 
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
-        if batch_links:
-            self.runs = IslandRuns(len(indices), m.body_count, m.device)
-            self._build_runs()
+        # The first rebind may be captured. Eager solves before replay still
+        # need a valid schedule for the authored endpoints.
+        self.runs = IslandRuns(len(indices), m.body_count, m.device)
+        self._build_runs()
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
@@ -982,7 +982,7 @@ class LocalD6:
                 return mixed_tree_batch(trees, kinds, device)
             return {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
 
-        if kinds and self.runs is not None:
+        if kinds and self.use_runs:
             # Independent colors can share a tree walk. Stop before the
             # payload tail, which has its own conditional schedule.
             stop = self.payload_split if self.payload_batch is not None else len(self.schedule)
@@ -1009,12 +1009,10 @@ class LocalD6:
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
         m = s.model
-        if endpoints is not None and not self.retargeted:
+        if endpoints is not None:
             # Retargeting can move a dependency to a different lane.
             self.fused = None
-            if self.runs is None:
-                self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
-            self.retargeted = True
+            self.use_runs = True
         wp.launch(
             _rebind,
             dim=len(self.joints),
@@ -1268,7 +1266,7 @@ class LocalD6:
         backward = reverse and self.mirror
         for index, (offset, count, trees, colors) in enumerate(reversed(schedule) if backward else schedule):
             closures = colors > 1 and self.cross is not None
-            runs = None if closures else self.runs
+            runs = self.runs if self.use_runs and not closures else None
             stride = 1 if runs is not None else count
             start, stop = offset, offset + count * colors
             if backward and colors > 1:

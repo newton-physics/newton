@@ -243,11 +243,18 @@ def test_owned_pipeline(test, device):
         n = int(owned.contacts.rigid_contact_count.numpy()[0])
         test.assertGreater(n, 0)
         np.testing.assert_array_equal(owned.contacts.rigid_contact_match_index.numpy()[:n], -1)
+        # Teleport the stack into free flight by editing only its joint coordinates.
+        q = other[0].joint_q.numpy().reshape(-1, 7)
+        q[:, 2] += [1.0, 2.0]
+        other[0].joint_q.assign(q.ravel())
+        owned.reset(other[0])
+        owned.step(*other, control, None, DT)
+        test.assertEqual(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
         owned.set_collision_frequency(
             collision_frequency_type={SolverBase.CollisionSlot.RIGID: SolverBase.CollisionFrequencyType.NONE}
         )
         owned.step(*other, control, None, DT)
-        test.assertEqual(collide.call_count, 7)
+        test.assertEqual(collide.call_count, 8)
 
 
 def test_stack_wakes_together(test, device):

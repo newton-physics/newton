@@ -208,6 +208,54 @@ class SteelLargeWorld:
             raise RuntimeError("Large-world sphere height error exceeds 2 mm")
 
 
+class SteelContactPlatforms:
+    """Solve one fixed impact sample with 16 box pairs per platform, seven beyond the split prefix."""
+
+    params = [["compact", "split"]]
+    param_names = ["order"]
+    timeout = 600
+
+    def setup(self, order):
+        import newton  # noqa: PLC0415
+        from newton.tests.steel._fixtures import split_platforms  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        m = split_platforms(0.199)
+        m.rigid_contact_max = 32768
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=m.rigid_contact_max)
+        self.a, self.z, self.contacts = m.state(), m.state(), pipe.contacts()
+        pipe.collide(self.a, self.contacts)
+        self.solver = newton.solvers.SolverSteel(
+            m,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_constraint_max=131072,
+            articulation_constraint_max=32,
+            propagation_color_order=order,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            iterations=12,
+            friction_anchor_beta=0.0,
+        )
+        self.solver.step(self.a, self.z, None, self.contacts, 1.0 / 120)
+        with wp.ScopedCapture(device=m.device) as capture:
+            self.solver.step(self.a, self.z, None, self.contacts, 1.0 / 120)
+        self.graph = capture.graph
+        wp.capture_launch(self.graph)
+        self.solver.check_constraint_capacity()
+        tail = self.solver._split_tail
+        if self.solver._compact_color_limit is None or (tail is not None) != (order == "split"):
+            raise RuntimeError("Expected grouped contact schedule was not selected")
+        if tail is not None and not np.all(tail.degree.numpy()[::17] == 7):
+            raise RuntimeError("Expected seven split pairs per platform")
+        if not np.all(self.z.body_qd.numpy()[::17, 2] < 0.0):
+            raise RuntimeError("Missing downward platform response")
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def time_solve(self, order):
+        wp.capture_launch(self.graph)
+        wp.synchronize_device(self.solver.model.device)
+
+
 class SteelPlankTower:
     """Measure lateral drift of 40 pinwheel layers without sleeping hiding slow motion."""
 
@@ -500,6 +548,7 @@ if __name__ == "__main__":
 
     benchmark_list = {
         "SteelLargeWorld": SteelLargeWorld,
+        "SteelContactPlatforms": SteelContactPlatforms,
         "SteelFrictionPatches": SteelFrictionPatches,
         "SteelFrictionPatchBuild": SteelFrictionPatchBuild,
         "SteelFrictionPair": SteelFrictionPair,

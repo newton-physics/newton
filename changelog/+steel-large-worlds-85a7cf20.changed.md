@@ -1,1 +1,1 @@
-Resample accepted texture-SDF mesh contact depths in float32 for finer motion resolution. Contact depths can differ slightly. Ignore nonpositive drive stiffness in Steel’s sparse mass factorization.
+Resample accepted texture-SDF mesh contact depths in float32 for finer motion resolution. Rebaseline exact depth comparisons for these contacts or use a tolerance appropriate to the mesh scale. Ignore nonpositive drive stiffness in Steel’s sparse mass factorization.

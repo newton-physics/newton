@@ -102,11 +102,7 @@ def apply_membership(solver, state, active):
         raise ValueError("Runtime slots require connect and mimic constraints to be disabled")
     if m.articulation_count == 0:
         return
-    if solver._slot_inserted is None:
-        solver._slot_inserted = wp.empty_like(active)
-        mask_in_sleep = solver._sleeping is not None and solver._sleeping.skip_constraints
-        if solver._enable_joint_limits and solver._joint_limit_sizes and not mask_in_sleep:
-            solver._slot_limit_q_index = wp.empty_like(solver._joint_limit_q_index)
+    solver._runtime_slots = True
     wp.launch(
         _prepare,
         dim=m.articulation_count,

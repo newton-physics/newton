@@ -3761,8 +3761,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         self._local_joints = None
-        self._slot_inserted = None
-        self._slot_limit_q_index = None
         if self._local_d6 != "off" and articulated_contact_response != "propagation":
             raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
@@ -4105,6 +4103,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if enable_sleeping
             else None
         )
+        # An eager step can run after capturing the first activity edit, before replay.
+        self._runtime_slots = False
+        self._slot_inserted = wp.empty(model.articulation_count, dtype=bool, device=model.device)
+        self._slot_limit_q_index = None
+        if self._enable_joint_limits and self._joint_limit_sizes and not (enable_sleeping and sleep_skip_constraints):
+            self._slot_limit_q_index = wp.clone(self._joint_limit_q_index)
         # Carry the end-of-step kinematics and inverse-dynamics terms into the next step's first stage.
         reuse_requested = bool(reuse_kinematics)
         # The carried publication takes a parent's twist from the solver's per-body buffer, which only the parent's
@@ -8791,7 +8795,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._collision_pipeline is not None:
                 frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
                 if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
-                    if self._slot_inserted is None:
+                    # Collision precedes the dynamics FK, including after joint-coordinate resets.
+                    if self.model.articulation_count:
+                        eval_fk(self.model, state_in.joint_q, state_in.joint_qd, state_in)
+                    if not self._runtime_slots:
                         self._run_rigid_collision(state_in, outer_dt)
                     else:
                         self._collision_pipeline.collide(state_in, contacts, dt=outer_dt, body_active=self._slot_bodies)
@@ -9184,7 +9191,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage7_update_kinematics(state_out)
         if self._local_joints is not None and not keep_rows:
             self._local_joints.publish(model, state_out)
-        if self._slot_inserted is not None:
+        if self._runtime_slots:
             preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None and not keep_rows:
             # Inactive joints skip integration. Only the original input is guaranteed
@@ -13649,7 +13656,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     width = min(model.body_count + 1, self._grid_coloring.capacity)
                     self._split_jobs = wp.empty((head, width), dtype=wp.vec4i, device=model.device)
                     self._split_colors = tuple(self._split_jobs[i] for i in range(head))
-                    self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
+                    self._split_tail.degree = wp.empty(model.body_count, dtype=int, device=model.device)
                     self._split_tail.before = wp.empty_like(self._propagation_body_impulses)
                     if (
                         self._friction_anchors_enabled
