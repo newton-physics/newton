@@ -14,11 +14,6 @@ from newton._src.solvers.vbd.membrane_plasticity import BOUND_LIMITED, ELASTIC_F
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
-_FILM_GRID_SIZE = 7
-_FILM_SPAN = 0.30
-_FILM_PEAK_LOAD = 2.60
-_FILM_YIELD_STRAIN = 0.025
-
 
 def _triangle_builder(mass, tri_ke, tri_ka, *, yield_strain=math.inf, bounds=(0.0, math.inf)):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -448,9 +443,11 @@ def test_vbd_membrane_plasticity_noncoaxial_update(test, device):
     np.testing.assert_allclose(state.vbd.tri_membrane_plastic_metric.numpy()[0], packed, atol=2.0e-6, rtol=0.0)
 
 
-def _film_indentation(test, device, *, plastic):
-    size = _FILM_GRID_SIZE
-    axis = np.linspace(-0.5 * _FILM_SPAN, 0.5 * _FILM_SPAN, size)
+def test_vbd_membrane_indentation_unload(test, device):
+    """Retain a dent in the yielding film while the elastic film recovers from the same displacement."""
+    # A 5x5 grid leaves the center and its neighbors free to form a dent inside the fixed rim.
+    size = 5
+    axis = np.linspace(-0.15, 0.15, size)
     vertices = [(x, y, 0.0) for y in axis for x in axis]
     indices = []
     rim = []
@@ -468,97 +465,95 @@ def _film_indentation(test, device, *, plastic):
                 indices.extend((a, a + 1, a + size + 1, a, a + size + 1, a + size))
 
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    attributes = None
-    if plastic:
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
-        attributes = {"vbd:tri_membrane_yield_strain": _FILM_YIELD_STRAIN}
-    builder.add_cloth_mesh(
-        pos=(0.0, 0.0, 0.0),
-        rot=wp.quat_identity(),
-        scale=1.0,
-        vel=(0.0, 0.0, 0.0),
-        vertices=vertices,
-        indices=indices,
-        density=0.30,
-        tri_ke=300.0,
-        tri_ka=300.0,
-        tri_kd=0.1,
-        edge_ke=0.015,
-        edge_kd=0.02,
-        custom_attributes_triangles=attributes,
-    )
-    for index in rim:
-        builder.particle_mass[index] = 0.0
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
+    centers = []
+    for offset, threshold in ((0.0, math.inf), (0.5, 0.025)):
+        start = builder.particle_count
+        builder.add_cloth_mesh(
+            pos=(offset, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=(0.0, 0.0, 0.0),
+            vertices=vertices,
+            indices=indices,
+            density=0.30,
+            tri_ke=300.0,
+            tri_ka=300.0,
+            tri_kd=0.1,
+            edge_ke=0.015,
+            edge_kd=0.02,
+            custom_attributes_triangles={"vbd:tri_membrane_yield_strain": threshold},
+        )
+        for index in rim:
+            builder.particle_mass[start + index] = 0.0
+        center = start + size * size // 2
+        centers.append(center)
+        builder.particle_flags[center] |= int(newton.ParticleFlags.KINEMATIC)
+
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    # At h = 1/960 s, 36 sweeps keep the peak residual below the 1e-8 limit for both films.
-    refinement = 8
-    dt = 1.0 / (120.0 * refinement)
-    solver = newton.solvers.SolverVBD(model, iterations=36)
+    # At 1/240 s, 48 sweeps keep the peak residual below 1e-8 during indentation and release.
+    dt = 1.0 / 240.0
+    solver = newton.solvers.SolverVBD(model, iterations=48)
     observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
     state, other = model.state(), model.state()
+    control = model.control()
+    targets = model.particle_q.numpy().copy()
+    control.particle_target_q.assign(targets)
     graphs = []
     if model.device.is_cuda:
         # Warm the kernels on separate states, then reuse one graph for each buffer order.
-        solver.step(model.state(), model.state(), None, None, dt, observables=observables)
+        solver.step(model.state(), model.state(), control, None, dt, observables=observables)
         for source, target in ((state, other), (other, state)):
-            with wp.ScopedCapture(device=model.device) as capture:
-                solver.step(source, target, None, None, dt, observables=observables)
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(source, target, control, None, dt, observables=observables)
             graphs.append(capture.graph)
 
-    # Allow one second after unloading for both films to meet the speed and depth stability checks.
-    ramp, hold, unload, settle = (steps * refinement for steps in (40, 15, 45, 120))
-    end_hold = ramp + hold
-    end_unload = end_hold + unload
-    end = end_unload + settle
-    residuals = wp.empty(end, dtype=float, device=model.device)
-    center = (size // 2) * (size + 1)
-    neighbors = [center - 1, center + 1, center - size, center + size]
-    load = np.zeros((len(vertices), 3), dtype=np.float32)
-    # Represent the indenter by spreading its downward force across a five-vertex patch.
-    load[center, 2] = -0.5 * _FILM_PEAK_LOAD
-    load[neighbors, 2] = -0.125 * _FILM_PEAK_LOAD
-    steps = np.arange(1, end + 1)
-    fractions = np.clip(np.minimum(steps / ramp, (end_unload - steps) / unload), 0.0, 1.0).astype(np.float32)
-    forces = wp.array(fractions[:, None, None] * load, dtype=wp.vec3, ndim=2, device=model.device)
-
+    depth = 0.05
+    ramp, hold, settle = 20, 10, 260
+    end = ramp + hold + settle
+    residuals = wp.empty(end, dtype=float, device=device)
     for step in range(1, end + 1):
-        wp.copy(state.particle_f, forces[step - 1])
+        if step <= ramp:
+            t = step / ramp
+            targets[centers, 2] = -depth * t**2 * (3.0 - 2.0 * t)
+            control.particle_target_q.assign(targets)
+        elif step == ramp + hold + 1:
+            # Release after the stationary hold so the indenter imparts no velocity jump.
+            np.testing.assert_allclose(state.particle_q.numpy()[centers, 2], -depth, atol=1.0e-7, rtol=0.0)
+            for center in centers:
+                model.particle_flags[center : center + 1].fill_(int(newton.ParticleFlags.ACTIVE))
+
         if graphs:
             wp.capture_launch(graphs[(step - 1) % 2])
         else:
-            solver.step(state, other, None, None, dt, observables=observables)
+            solver.step(state, other, control, None, dt, observables=observables)
         wp.copy(residuals, observables.solver_residual, dest_offset=step - 1, src_offset=model.world_count, count=1)
         state, other = other, state
-        if step == end_hold:
-            peak_depth = -float(state.particle_q.numpy()[center, 2])
-        if step == end - 20 * refinement:
-            previous_depth = -float(state.particle_q.numpy()[center, 2])
+        if step == end - 40:
+            # Check depth stability over the final 1/6 s.
+            previous_depths = -state.particle_q.numpy()[centers, 2]
 
     positions = state.particle_q.numpy()
-    depth = -float(positions[center, 2])
+    elastic_depth, plastic_depth = -positions[centers, 2]
     test.assertLess(float(residuals.numpy().max()), 1.0e-8)
-    test.assertLess(float(np.linalg.norm(state.particle_qd.numpy(), axis=1).max()), 1.0e-3 if plastic else 2.0e-3)
-    test.assertAlmostEqual(depth, previous_depth, delta=1.0e-4 if plastic else 5.0e-4)
-    np.testing.assert_allclose(positions[rim], np.asarray(vertices)[rim], atol=1.0e-7, rtol=0.0)
-    if plastic:
-        test.assertLess(float(positions[neighbors, 2].mean()), -0.25 * depth)
-        metric = state.vbd.tri_membrane_plastic_metric.numpy()
-        test.assertGreater(float(np.max(np.abs(metric - (1.0, 0.0, 1.0)))), 0.05)
-    else:
-        test.assertLess(float(np.abs(positions[:, 2]).max()), 2.0e-3)
-    return peak_depth, depth
+    speeds = np.linalg.norm(state.particle_qd.numpy(), axis=1).reshape(2, -1)
+    test.assertLess(float(speeds[0].max()), 2.0e-3)
+    test.assertLess(float(speeds[1].max()), 1.0e-3)
+    test.assertAlmostEqual(elastic_depth, previous_depths[0], delta=5.0e-4)
+    test.assertAlmostEqual(plastic_depth, previous_depths[1], delta=1.0e-4)
+    rest = model.particle_q.numpy().reshape(2, -1, 3)
+    np.testing.assert_allclose(positions.reshape(2, -1, 3)[:, rim], rest[:, rim], atol=1.0e-7, rtol=0.0)
 
-
-def test_vbd_membrane_indentation_unload(test, device):
-    """Retain a settled dent after membrane yielding under the same load that an elastic film recovers from."""
-    elastic_peak, elastic_depth = _film_indentation(test, device, plastic=False)
-    plastic_peak, plastic_depth = _film_indentation(test, device, plastic=True)
-    test.assertGreater(elastic_peak, 0.02)
-    test.assertGreater(plastic_peak, elastic_peak)
-    test.assertLess(abs(elastic_depth), 2.0e-3)
-    test.assertAlmostEqual(plastic_depth, 0.0245, delta=5.0e-4)
-    test.assertLess(plastic_depth, plastic_peak)
+    test.assertLess(float(np.abs(positions[: size * size, 2]).max()), 2.0e-3)
+    # A 50 mm indentation leaves about 36 mm at the center after springback.
+    test.assertAlmostEqual(plastic_depth, 0.036, delta=5.0e-4)
+    center = centers[1]
+    neighbors = [center - 1, center + 1, center - size, center + size]
+    test.assertLess(float(positions[neighbors, 2].mean()), -0.25 * plastic_depth)
+    elastic, plastic = np.split(state.vbd.tri_membrane_plastic_metric.numpy(), 2)
+    np.testing.assert_array_equal(elastic - (1.0, 0.0, 1.0), 0.0)
+    test.assertGreater(float(np.max(np.abs(plastic - (1.0, 0.0, 1.0)))), 0.05)
 
 
 class TestSolverVBDMembranePlasticity(unittest.TestCase):
