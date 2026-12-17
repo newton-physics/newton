@@ -3766,6 +3766,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._local_joints = None
         self._slot_groups = None
+        self._slot_limit_q_index = None
         if self._local_d6 and articulated_contact_response != "propagation":
             raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
@@ -11631,6 +11632,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_target_ke,
                         model.joint_target_kd,
                         self._art_to_world,
+                        self._constraint_art_active,
                         self._articulation_constraint_max,
                     ],
                     outputs=[self._drive_slot, self._slot_counter, mode, self._row_cursor],
@@ -11725,10 +11727,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Sleeping islands get no joint-limit or contact rows (their limit coordinates and
         # contact response are masked) when they skip constraints.
         limit_q_index = self._joint_limit_q_index
+        if self._slot_limit_q_index is not None:
+            limit_q_index = self._slot_limit_q_index
         contact_response = self._body_has_response_dofs
         frozen_bodies = None
         if sleeping is not None:
-            if sleeping.limit_q_index is not None:
+            if sleeping.skip_constraints and sleeping.limit_q_index is not None:
                 limit_q_index = sleeping.limit_q_index
             contact_response = sleeping.contact_response_mask
             frozen_bodies = sleeping.patch_frozen_bodies
@@ -11865,7 +11869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._articulation_dof_start,
                             self._art_to_world,
                             self._group_to_art[size],
-                            self._joint_limit_q_index,
+                            limit_q_index,
                             model.joint_limit_lower,
                             model.joint_limit_upper,
                             state_in.joint_q,
@@ -11928,7 +11932,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._articulation_dof_start,
                         self._art_to_world,
                         self._group_to_art[size],
-                        distance_active,
+                        self._constraint_art_active,
                         self._distance_limit_start,
                         self._distance_limit_joint,
                         self._kinematic_joint_mask,
@@ -11960,10 +11964,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_dim=self._serial_block_dim(self._n_arts_by_size[size]),
                 )
 
-        # Sleeping islands that skip constraints get no DISTANCE limit rows, as their limit coordinates are masked.
-        distance_active = self._constraint_art_active
-        if sleeping is not None and sleeping.skip_constraints:
-            distance_active = sleeping.art_awake
         if limit_sizes or self._distance_limit_count:
             self._reserve_rows(
                 self._articulation_world_index, self._slot_counter, launch_limits, ordered=self._limit_ends is not None

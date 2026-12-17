@@ -1457,6 +1457,7 @@ def test_count_pass_assigns_no_drive_slot_above_the_sentinel(test, device):
                 wp.array([1.0], dtype=wp.float32, device=device),
                 wp.array([0.0], dtype=wp.float32, device=device),
                 ints([0]),
+                ints([1]),
                 max_constraints,
             ],
             outputs=[drive_slot, world_slot_counter, mode, element_row_cursor],

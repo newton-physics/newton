@@ -23,6 +23,8 @@ def _activate(
     joints: wp.array[int],
     bodies: wp.array[int],
     velocities: wp.array[int],
+    limit_index: wp.array[int],
+    slot_limit_index: wp.array[int],
     inserted: wp.array[bool],
     refresh: wp.array[int],
     phase: wp.array[int],
@@ -32,6 +34,10 @@ def _activate(
     art = wp.tid()
     value = int(active[art])
     inserted[art] = active[art] and arts[art] == 0
+    # Mask all position-limit paths, including the row-free diagonal projection.
+    if slot_limit_index:
+        for i in range(dofs[starts[art]], dofs[ends[art]]):
+            slot_limit_index[i] = wp.where(active[art], limit_index[i], -1)
     if arts[art] == value:
         return
     if changed:
@@ -119,6 +125,9 @@ def apply_membership(solver, state, active):
     if solver._slot_groups is None:
         solver._slot_groups = wp.empty_like(m.shape_collision_group)
         solver._slot_inserted = wp.empty_like(active)
+        mask_in_sleep = solver._sleeping is not None and solver._sleeping.skip_constraints
+        if solver._enable_joint_limits and solver._joint_limit_sizes and not mask_in_sleep:
+            solver._slot_limit_q_index = wp.empty_like(solver._joint_limit_q_index)
         m._collision_body_active = solver._slot_bodies
     if m.shape_count:
         wp.launch(
@@ -149,6 +158,8 @@ def apply_membership(solver, state, active):
             solver._dynamics_joint_active,
             solver._slot_bodies,
             solver._dynamics_dof_active,
+            solver._joint_limit_q_index,
+            solver._slot_limit_q_index,
             solver._slot_inserted,
             solver._mass_update_requested,
             solver._mass_update_phase,

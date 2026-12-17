@@ -526,7 +526,7 @@ class _SleepState:
                 wp.launch(
                     _limit_coordinates,
                     model.joint_dof_count,
-                    [self.dof_art, self.art_awake, self.solver._joint_limit_q_index, self.limit_q_index],
+                    [self.dof_art, solver._constraint_art_active, solver._joint_limit_q_index, self.limit_q_index],
                     device=device,
                 )
 

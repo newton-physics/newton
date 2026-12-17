@@ -4728,6 +4728,7 @@ def allocate_physx_drive_slots(
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     art_to_world: wp.array[int],
+    articulation_active: wp.array[int],
     max_constraints: int,
     # outputs
     drive_slot: wp.array[int],
@@ -4747,6 +4748,8 @@ def allocate_physx_drive_slots(
     dof_base = articulation_dof_start[art]
     for d in range(articulation_H_rows[art]):
         drive_slot[dof_base + d] = -1
+    if articulation_active[art] == 0:
+        return
 
     for j in range(articulation_start[art], articulation_joint_end[art]):
         jtype = joint_type[j]

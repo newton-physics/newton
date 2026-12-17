@@ -26,6 +26,39 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
 
 
 class TestSteelLargeWorld(unittest.TestCase):
+    def test_removed_joint_rows(self):
+        """Reserve the only row for the active drive or limit, including after reinsertion."""
+        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
+            for drive, sleep in ((False, False), (False, True), (True, False)):
+                with self.subTest(device=device, drive=drive, sleep=sleep):
+                    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    for _ in range(2):
+                        body = b.add_link()
+                        b.add_shape_sphere(body, radius=0.1)
+                        joint = b.add_joint_prismatic(
+                            -1, body, axis=newton.Axis.X, limit_lower=0.0, target_ke=1000.0 if drive else 0.0
+                        )
+                        b.add_articulation([joint])
+                    m = b.finalize(device=device)
+                    solver = SolverSteel(
+                        m,
+                        drive_mode="rows",
+                        enable_sleeping=sleep,
+                        enable_joint_limits=not drive,
+                        joint_limit_activation_gap=0.0,
+                        articulation_constraint_max=1,
+                        warn_constraint_overflow=False,
+                    )
+                    a, z, control = m.state(), m.state(), m.control()
+                    control.joint_target_q.fill_(1.0)
+                    a.joint_qd.fill_(-0.1)
+                    for index in (1, 0):
+                        active = wp.array([index == 0, index == 1], dtype=bool, device=device)
+                        solver.set_articulation_activity(a, active)
+                        solver.step(a, z, control, None, 0.01)
+                        solver.check_constraint_capacity()
+                        self.assertGreaterEqual(z.joint_qd.numpy()[index], -1.0e-5)
+
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_substep_sleep(self):
         """Sleeping coordinates come from the input even when intermediate states are stale."""
