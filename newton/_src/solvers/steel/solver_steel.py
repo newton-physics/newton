@@ -469,9 +469,13 @@ def _sweep_articulation_limits(
     stop = wp.min(ends[art], rhs.shape[1])
     if first >= stop:
         return
-    speed = float(0.0)
-    if parallel and lane < dofs[art]:
-        speed = velocity[start + lane]
+    # Two register slots per lane keep trees up to 64 DOFs on the warp path.
+    speed = wp.vec2()
+    if parallel:
+        for slot in range(2):
+            k = lane + 32 * slot
+            if k < dofs[art]:
+                speed[slot] = velocity[start + k]
     for row in range(first, stop):
         denom = diagonal[world, row]
         if denom <= 0.0:
@@ -479,9 +483,15 @@ def _sweep_articulation_limits(
         jv = float(0.0)
         if parallel:
             coefficient = float(0.0)
-            if lane < dofs[art]:
-                coefficient = jacobian[world, row, lane]
-            jv = _limit_velocity(coefficient, speed)
+            axis_speed = float(0.0)
+            for slot in range(2):
+                k = lane + 32 * slot
+                if k < dofs[art]:
+                    entry = jacobian[world, row, k]
+                    if entry != 0.0:
+                        coefficient = entry
+                        axis_speed = speed[slot]
+            jv = _limit_velocity(coefficient, axis_speed)
         else:
             for k in range(dofs[art]):
                 jv += jacobian[world, row, offset + k] * velocity[start + k]
@@ -493,15 +503,20 @@ def _sweep_articulation_limits(
         updated = wp.max(0.0, old + relaxation * (-(jv + rhs[world, row]) / denom))
         if updated != old:
             if parallel:
-                if lane < dofs[art]:
-                    speed += response[world, row, lane] * (updated - old)
+                for slot in range(2):
+                    k = lane + 32 * slot
+                    if k < dofs[art]:
+                        speed[slot] += response[world, row, k] * (updated - old)
             else:
                 for k in range(dofs[art]):
                     velocity[start + k] = velocity[start + k] + response[world, row, offset + k] * (updated - old)
             if lane == 0:
                 impulses[world, row] = updated
-    if parallel and lane < dofs[art]:
-        velocity[start + lane] = speed
+    if parallel:
+        for slot in range(2):
+            k = lane + 32 * slot
+            if k < dofs[art]:
+                velocity[start + k] = speed[slot]
 
 
 @wp.kernel
@@ -14854,7 +14869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._begin_temporal_sweep(temporal_input, contact_dt, iteration)
             if self._limit_ends is not None:
                 arts = self._articulation_world_index.elements
-                parallel = 4 <= self._limit_width <= 32
+                parallel = 4 <= self._limit_width <= 64
                 wp.launch(
                     _sweep_articulation_limits,
                     dim=(len(arts), 32 if parallel else 1),

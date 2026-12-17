@@ -334,7 +334,7 @@ class TestSteelSubsteps(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_coupled_limit_response(self):
         """An active stop redistributes motion along a coupled chain."""
-        for width in (2, 4):
+        for width in (2, 4, 64):
             with self.subTest(width=width):
                 self._check_coupled_limits(width)
 
@@ -359,6 +359,10 @@ class TestSteelSubsteps(unittest.TestCase):
         q, qd = a.joint_q.numpy(), a.joint_qd.numpy()
         q[:128:width] = 0.1
         qd[:128:width] = 1.0
+        if width > 32:
+            # Exercise a stop in the second register of the same warp lane.
+            q[32:128:width] = -0.1
+            qd[32:128:width] = -1.0
         a.joint_q.assign(q)
         a.joint_qd.assign(qd)
         results = []
