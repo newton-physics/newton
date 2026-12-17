@@ -13,6 +13,7 @@ from newton import Axis, TendonGuideType
 from newton._src.solvers.tendon_kernels import TendonElasticity
 from newton._src.solvers.vbd.rigid_vbd_kernels import create_solve_rigid_body
 from newton._src.solvers.vbd.tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.test_tendon_capstan import (
     _moving_rolling_route_material_error,
     build_dynamic_pulley_atwood,
@@ -1064,7 +1065,7 @@ def test_vbd_same_body_rolling_span_applies_net_torque(test, device):
 def test_vbd_tendon_graph_capture(test, device):
     """Native VBD tendon force accumulation should remain graph-capturable."""
     device = wp.get_device(device)
-    if device.is_cuda and not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):
@@ -1095,7 +1096,7 @@ def test_vbd_tendon_graph_capture(test, device):
 def test_vbd_dynamic_tendon_graph_capture(test, device):
     """VBD dynamic active-set updates should remain graph-capturable."""
     device = wp.get_device(device)
-    if device.is_cuda and not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):

@@ -13,6 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.selection import ArticulationView, DeformableCurveView, DeformableSurfaceView, DeformableVolumeView
 from newton.solvers import SolverVBD
 from newton.solvers.experimental.coupled import SolverCoupled
@@ -1101,7 +1102,7 @@ def test_batched_state_round_trips(test, device):
 
 def test_irregular_getter_cold_capture_keeps_buffers_separate(test, device):
     """Read eagerly before replaying independent first-use getter captures."""
-    if wp.get_device(device).is_cuda and not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture of allocations requires the mempool")
     model = _irregular_model(device=device)
     state = model.state()

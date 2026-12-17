@@ -31,6 +31,7 @@ from newton._src.solvers.kamino._src.solvers.warmstart import (
     _count_current_contacts_by_cached_pair,
     warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_backup,
 )
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
 from newton.tests.unittest_utils import NewtonTestCase
 
@@ -1761,7 +1762,7 @@ class TestGeometryContactConversions(NewtonTestCase):
     def test_19_deterministic_slots_grow_inside_graph_capture(self):
         """A conversion captured with more source contacts than the scratch holds leaves the scratch usable."""
         device = self.default_device
-        if device.is_cuda and not device.is_mempool_enabled:
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("Allocating during CUDA graph capture requires the device's memory pool")
         box = ModelBuilder()
         body = box.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25), q=wp.quat_identity()))

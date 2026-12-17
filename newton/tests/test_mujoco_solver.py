@@ -47,6 +47,7 @@ from newton._src.solvers.mujoco.kernels import (
     update_body_inertia_kernel,
 )
 from newton._src.solvers.mujoco.utils import MJC_OBJ_BODY, MjcEqualityTargetKind
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.examples import get_asset
 from newton.solvers import SolverMuJoCo, mujoco
 from newton.tests.unittest_utils import (
@@ -1078,7 +1079,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
     def test_raw_solreflimit_validation_is_deferred_during_capture(self):
         """Defer RAW solreflimit warnings until an eager update after capture and replay."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -1124,7 +1125,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
     def test_loop_connect_updates_are_graph_capture_safe(self):
         """Match eager loop-joint CONNECT anchors after per-world graph-replayed edits."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -1175,7 +1176,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
     def test_cone_shape_updates_are_graph_capture_safe(self):
         """Replay shape updates with fixed-size cones and retain eager resize validation."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -1227,7 +1228,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
     def test_joint_dof_updates_are_graph_capture_safe(self):
         """Replay joint friction, damping, and limit updates from a graph."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -1303,7 +1304,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
     def test_all_model_updates_are_graph_capture_safe(self):
         """Capture every GPU model-property branch and replay body-flag changes."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         mjcf = """
@@ -6134,7 +6135,7 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
     def test_recapture_after_discarded_capture(self):
         """Replay a replacement graph after discarding the first capture without replay."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the memory pool.")
 
         model = self._build_grounded_spheres(1)
@@ -14500,7 +14501,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 continue
             # Native MuJoCo runs on the CPU device, MuJoCo Warp on the default device.
             device = wp.get_device("cpu" if use_cpu else None)
-            if capture and device.is_cuda and not wp.is_mempool_enabled(device):
+            if capture and not is_graph_capture_allocation_enabled(device):
                 continue
             with self.subTest(use_cpu=use_cpu, capture=capture, mode=mode), wp.ScopedDevice(device):
                 model = self._build_tendon_limit_model(worlds=1 if use_cpu else 2)
@@ -14569,7 +14570,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
     def test_tendon_limit_updates_are_graph_capture_safe(self):
         """Replay per-world tendon gains, modes, and ranges through model notifications."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         for flags in (ModelFlags.TENDON_PROPERTIES, ModelFlags.BODY_INERTIAL_PROPERTIES, ModelFlags.ALL):

@@ -76,6 +76,7 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
 )
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCState, convert_config_to_struct
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.test_kamino_solvers_padmm import (
     TestSetup,
@@ -2682,7 +2683,7 @@ class TestSCCSolver(NewtonTestCase):
                 solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 512))
                 state_0 = model.state()
                 state_1 = model.state()
-                if not self.device.is_cuda or wp.is_mempool_enabled(self.device):
+                if is_graph_capture_allocation_enabled(self.device):
                     with wp.ScopedCapture(self.device) as capture:
                         solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
                         solver.step(state_1, state_0, control=None, contacts=None, dt=dt)

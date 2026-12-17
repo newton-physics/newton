@@ -26,6 +26,7 @@ import newton
 from newton import NewtonDeprecationWarning, NewtonWarning
 from newton._src.actuators import effort_mode_implicit
 from newton._src.actuators.utils import load_metadata
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
@@ -4410,7 +4411,7 @@ class TestActuatorStep(unittest.TestCase):
         integral = np.zeros(n, dtype=np.float64)
         kp_now, kd_now = kp, kd
         stateful = actuator.is_stateful()
-        use_graph = not device.is_cuda or wp.is_mempool_enabled(device)
+        use_graph = is_graph_capture_allocation_enabled(device)
         graphs = {}
 
         def step_actuator():
@@ -7128,7 +7129,7 @@ class TestStateReset(unittest.TestCase):
 
 
 @unittest.skipIf(
-    wp.get_device().is_cuda and not wp.is_mempool_enabled(wp.get_device()),
+    not is_graph_capture_allocation_enabled(wp.get_device()),
     "CUDA graph capture requires CUDA device with memory pools",
 )
 @requires(*MUJOCO_MODULES)
@@ -7407,7 +7408,7 @@ class TestActuatorStateAssign(unittest.TestCase):
 
 
 @unittest.skipIf(
-    wp.get_device().is_cuda and not wp.is_mempool_enabled(wp.get_device()),
+    not is_graph_capture_allocation_enabled(wp.get_device()),
     "CUDA graph capture requires CUDA device with memory pools",
 )
 class TestActuatorControlStateGraphCapture(unittest.TestCase):

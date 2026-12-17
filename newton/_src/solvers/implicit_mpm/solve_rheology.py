@@ -2155,6 +2155,10 @@ def _run_solver_loop(
             if acceleration is not None and offset == _NESTEROV_RESTART_INTERVAL - 1 and not checked_externally:
                 acceleration.check_restart(rheology_solver.eval_residual())
 
+    if max_iterations <= 0:
+        # The graph loop checks the budget only after a batch; like the eager loop, run none.
+        return None
+
     solve_graph = None
     convergence = None
     if tolerance > 0.0 and environment_status is not None:
@@ -2169,9 +2173,6 @@ def _run_solver_loop(
 
         iteration = iteration_and_condition[:1]
         condition = iteration_and_condition[1:]
-        if max_iterations <= 0:
-            # The loop checks its condition before each batch; like the eager loop, run none.
-            condition.zero_()
 
         def do_iteration_with_condition():
             iterate(solve_granularity, checked_externally=True)

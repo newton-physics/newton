@@ -13,6 +13,7 @@ import newton
 from newton._src.geometry.types import SH_C0
 from newton._src.render.types import LightType
 from newton._src.render.utils import Utils
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.sensors import (
     SensorCamera,
 )
@@ -1147,7 +1148,7 @@ class TestSensorCamera(unittest.TestCase):
 
                 # Reselecting views reuses free slots without moving the storage, so a graph captured
                 # earlier renders the new rays.
-                if not wp.get_device(device).is_cuda or wp.is_mempool_enabled(device):
+                if is_graph_capture_allocation_enabled(device):
                     depth = camera.allocate_image_depth()
                     camera.update(state, depth_image=depth)
                     with wp.ScopedCapture(device=device) as capture:
@@ -1228,7 +1229,7 @@ class TestSensorCamera(unittest.TestCase):
                 camera.update(state, depth_image=depth)
                 self.assertGreater(float(depth.numpy()[0][corner]), 2.0)
 
-                if not wp.get_device(device).is_cuda or wp.is_mempool_enabled(device):
+                if is_graph_capture_allocation_enabled(device):
                     model.camera_focal_length.assign(focal)
                     with wp.ScopedCapture(device=device) as capture:
                         camera.update(state, depth_image=depth)

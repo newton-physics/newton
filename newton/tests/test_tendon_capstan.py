@@ -28,6 +28,7 @@ from newton._src.solvers.tendon_kernels import (
 )
 from newton._src.solvers.tendon_state import _segment_attachment_points_np
 from newton._src.solvers.xpbd.tendon_kernels import solve_tendon_slip, solve_tendon_stretch
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.examples.tendon.example_tendon_capstan_friction import Example as CapstanFrictionExample
 from newton.examples.tendon.example_tendon_mujoco_switch import Example as MujocoSwitchExample
 from newton.examples.tendon.utils import get_tendon_cable_lines, get_tendon_total_lengths
@@ -3409,7 +3410,7 @@ def test_fixed_route_state_is_preserved(test, device):
 def test_dynamic_route_graph_capture(test, device):
     """Solver-owned active-set updates should remain graph-capturable."""
     device = wp.get_device(device)
-    if device.is_cuda and not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):

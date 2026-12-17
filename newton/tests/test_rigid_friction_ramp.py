@@ -28,6 +28,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -183,7 +184,7 @@ def capture_frame(solver, model, state_0, state_1, control, collision_pipeline, 
     # Native MuJoCo steps on the host, which a graph can't record, so it runs eagerly.
     if isinstance(solver, newton.solvers.SolverMuJoCo) and solver.use_mujoco_cpu:
         return None
-    if model.device.is_cuda and not wp.is_mempool_enabled(model.device):
+    if not is_graph_capture_allocation_enabled(model.device):
         return None
     with wp.ScopedCapture(model.device) as capture:
         simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, 1)

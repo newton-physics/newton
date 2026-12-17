@@ -16,6 +16,7 @@ import warp as wp
 import newton
 from newton import ModelFlags
 from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
 
@@ -310,7 +311,7 @@ class TestMuJoCoForceProperties(unittest.TestCase):
     def _capture_device(self):
         """Return the default device, skipping CUDA devices without a mempool."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
         return device
 

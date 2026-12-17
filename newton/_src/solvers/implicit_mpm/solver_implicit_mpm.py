@@ -962,10 +962,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     ``upper <= lower <= leaf <= active``.
 
     The inner rheology solve uses CPU conditional graphs by default with Warp
-    1.20 or newer. Whole-step capture requires CUDA: CPU graphs of Warp 1.19
-    rebuild sparse grids and refit deformable-collider meshes only while
-    recording, and those of Warp 1.20 and earlier mix up the overloads of
-    generic kernels that a step launches for several data types.
+    1.20 or newer. Whole-step capture requires CUDA, and :meth:`step` raises
+    :class:`RuntimeError` during CPU capture: CPU graphs of Warp 1.19 rebuild
+    sparse grids and refit deformable-collider meshes only while recording,
+    and those of Warp 1.20 and earlier mix up the overloads of generic kernels
+    that a step launches for several data types.
 
     Whole-step CUDA capture requires an enabled memory pool, conditional
     graph support, ``enable_timers=False``, positive active-cell capacity, and
@@ -2537,6 +2538,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 This solver declares no supported observables, so only an empty
                 container is accepted.
         """
+        if self.model.device.is_cpu and self.model.device.is_capturing:
+            raise RuntimeError("SolverImplicitMPM.step() can't be captured on CPU; step eagerly or capture on CUDA.")
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         model = self.model

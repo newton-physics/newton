@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import ModelFlags
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
@@ -400,7 +401,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
     def test_captured_model_update_wakes_sleeping_trees(self):
         """Wake every sleeping world when replaying a captured model notification."""
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):

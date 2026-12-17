@@ -1607,6 +1607,12 @@ def test_zero_iteration_budget_skips_graph_iterations(test, device):
     np.testing.assert_array_equal(graph.particle_qd.numpy(), eager.particle_qd.numpy())
     np.testing.assert_array_equal(graph.particle_q.numpy(), eager.particle_q.numpy())
 
+    # Like the eager loop, a verbose graph solve reports nothing: no iteration computed a residual.
+    solver = SolverImplicitMPM(model, config=config, verbose=True)
+    solver._use_graph = True
+    with test.assertNoLogs(solve_module.logger, level="INFO"):
+        solver.step(model.state(), model.state(), control=None, contacts=None, dt=1.0 / 120.0)
+
 
 def test_unbinned_particles_keep_state(test, device):
     """Keep the state of particles without a grid cell: frozen on a rebuildable grid, or outside a fixed grid.
@@ -2940,6 +2946,17 @@ def test_cg_rheology_whole_step_graph_capture(test, device):
             test.assertTrue(np.all(np.isfinite(state_1.particle_q.numpy())))
 
 
+def test_whole_step_capture_rejected_on_cpu(test, device):
+    """Reject a whole-step capture on CPU, which CPU graphs don't replay correctly."""
+    model = _make_mpm_particle_builder().finalize(device=device)
+    solver = SolverImplicitMPM(model, config=_make_mpm_config(grid_type="fixed"))
+    state_0, state_1 = model.state(), model.state()
+    with test.assertRaisesRegex(RuntimeError, r"SolverImplicitMPM\.step\(\) can't be captured on CPU"):
+        with wp.ScopedCapture(device=device):
+            solver.step(state_0, state_1, control=None, contacts=None, dt=0.01)
+    test.assertFalse(device.is_capturing)
+
+
 def test_bspline_velocity_sparse_whole_step_graph_capture(test, device):
     """Capture whole steps with a B-spline velocity basis on a rebuildable sparse grid.
 
@@ -3341,6 +3358,7 @@ def test_proxy_box_rests_on_sand_independent_of_mpm_substeps(test, device):
 
 
 devices = get_test_devices()
+cpu_devices = [device for device in devices if device.is_cpu]
 basic_devices = get_test_devices(mode="basic")
 basic_cuda_devices = get_cuda_test_devices(mode="basic")
 
@@ -4145,6 +4163,14 @@ add_function_test(
     "test_cg_rheology_whole_step_graph_capture",
     test_cg_rheology_whole_step_graph_capture,
     devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_whole_step_capture_rejected_on_cpu",
+    test_whole_step_capture_rejected_on_cpu,
+    devices=cpu_devices,
     check_output=False,
 )
 

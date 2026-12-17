@@ -734,7 +734,7 @@ class HydroelasticSDF:
                 self.pressure_func, True, self.paired_samples
             )
             # CPU blocks have one lane, so the CPU counts each parent's children in one thread.
-            self._count_iso_voxels_block_kernel = create_count_iso_voxels_block_kernel(
+            self.count_iso_voxels_block_kernel = create_count_iso_voxels_block_kernel(
                 self.pressure_func, False, self.paired_samples
             )
             self.count_iso_voxel_children_kernel = create_count_iso_voxel_children_kernel(
@@ -1153,9 +1153,7 @@ class HydroelasticSDF:
                 ]
             else:
                 count_kernel = (
-                    self.count_iso_voxels_block_integer_kernel
-                    if integer_center
-                    else self._count_iso_voxels_block_kernel
+                    self.count_iso_voxels_block_integer_kernel if integer_center else self.count_iso_voxels_block_kernel
                 )
                 count_grid_size = self.grid_size
                 count_inputs = [

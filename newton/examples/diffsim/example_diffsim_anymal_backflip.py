@@ -1683,11 +1683,7 @@ class Example:
             )
             logger.info("grad check %s[%s]: tape=%.5e fd=%.5e rel=%.2e", "q" if arr_idx == 0 else "qd", c, gv, fd, rel)
 
-        # The optimization captures its windows into graphs. A short captured
-        # landing window must give the loss and gradient of the same window
-        # run without graphs, for one parameter set and then another: each
-        # replay reads the parameters just loaded and clears the gradient of
-        # the call before.
+        # Two parameter sets catch replays that read stale parameters or accumulate gradients.
         captured = Rollout(self, "land", 4, LAND_NPAR)
         uncaptured = Rollout(self, "land", 4, LAND_NPAR)
         uncaptured.fwd_graph = uncaptured.grad_graph = None

@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers.experimental.coupled import ModelView
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
@@ -3295,7 +3296,7 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
         """Internally allocated scratch remains valid in a captured graph."""
         if self.device is None:
             self.skipTest("No device available")
-        if self.device.is_cuda and not wp.is_mempool_enabled(self.device):
+        if not is_graph_capture_allocation_enabled(self.device):
             self.skipTest("CUDA graph capture requires the memory pool")
 
         builder = self._build_two_link_articulation(

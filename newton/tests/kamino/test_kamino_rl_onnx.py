@@ -16,6 +16,7 @@ import newton
 from newton._src.solvers.kamino.examples.rl.example_rl_drlegs import _build_observation_kernel
 from newton._src.solvers.kamino.examples.rl.joystick import JoystickConfig, JoystickController
 from newton._src.solvers.kamino.examples.rl.simulation import RigidBodySim
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.kamino import setup_test_output, setup_tests
 from newton.tests.unittest_utils import (
     INFO_LOG_PREFIX_RE,
@@ -170,7 +171,7 @@ import newton._src.solvers.kamino.examples.rl.example_rl_drlegs  # noqa: F401, E
             stream="stdout",
         )
         device = wp.get_device()
-        if device.is_cuda and not wp.is_mempool_enabled(device):
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("RigidBodySim captures graphs on CUDA only with the memory pool")
         usd = newton.utils.download_asset("disneyresearch") / "dr_legs" / "usd" / "dr_legs_with_meshes_and_boxes.usda"
         velocities = []

@@ -572,7 +572,7 @@ def test_material_sweep_tolerances_are_validated(test, device):
 
 
 def test_solver_entry_points_honor_sweep_budget(test, device):
-    """Execute the requested budget through both solvers, including CUDA graph replay."""
+    """Execute the requested budget through both solvers, including graph replay."""
     builder = newton.ModelBuilder()
     builder.add_tendon(
         [
@@ -591,6 +591,7 @@ def test_solver_entry_points_honor_sweep_budget(test, device):
             np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [512])
             with wp.ScopedCapture(device=device) as captured:
                 solver.step(state, output, control, None, 0.01)
+            solver.tendon_cone_sweep_count.fill_(-1)
             wp.capture_launch(captured.graph)
             np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [512])
 

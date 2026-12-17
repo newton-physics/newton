@@ -1297,15 +1297,14 @@ versions — caches are invalidated and re-cooked transparently.
 
 **Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
 of a detailed mesh to a simpler collider, save it to a file and load it back. Texture SDFs
-can be built and loaded on CPU or CUDA. Use the simulation device for SDF construction
-and loading:
+can be built and loaded on CPU or CUDA. Pass the simulation device to both calls:
 
 .. code-block:: python
 
-    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64, device=device)
     sdf.save("detailed_sdf.npz")
 
-    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz", device=device)  # exactly as saved, nothing rebuilt
     collider = newton.Mesh(vertices, indices, sdf=sdf)
 
 The loaded SDF samples exactly like the saved one. The file format has its own version,
@@ -2997,7 +2996,7 @@ captured region so it is replayed each frame:
 
 .. code-block:: python
 
-    with wp.ScopedCapture() as capture:
+    with wp.ScopedCapture(device=model.device) as capture:
         pipeline.collide(state_0, contacts)
         for _ in range(sim_substeps):
             solver.step(state_0, state_1, control, contacts, dt)
