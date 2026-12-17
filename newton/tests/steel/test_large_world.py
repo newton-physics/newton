@@ -1744,6 +1744,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         deterministic.step(a, m.state(), None, contacts, 1.0 / 240)
         self.assertIsNotNone(deterministic._compact_color_limit)
         self.assertIsNone(deterministic._split_tail)
+        self.assertIsNone(deterministic._propagation_world_bodies)
 
         # Replay the solved impulses as a warm start. Disjoint pairs can run
         # together, but each body's contributions must retain their row order.

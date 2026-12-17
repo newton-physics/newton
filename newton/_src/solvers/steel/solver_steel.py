@@ -13333,12 +13333,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 refresh_arts[longer] = wp.array(trees[longer] + trees[shorter], dtype=int, device=model.device)
         self._propagation_refresh_arts = refresh_arts or self._propagation_tree_arts
 
-        if self._solve_mode == "colored" and model.device.is_cuda:
-            # The colored sweep stages each world's twists by the bodies' local slots. The colored
-            # row solve is CUDA-only; on CPU the colored mode runs the serial propagation sweep.
-            self._propagation_colored = True
-            self._propagation_needs_body_map = True
-
         # Bodies of responding articulations, per solve world: the capacity of the body list.
         world_body_count = np.zeros(max(self._world_count, 1), dtype=np.int64)
         for art in np.flatnonzero(plan.response_dof_count > 0):
@@ -13346,6 +13340,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_end = int(articulation_start[art + 1])
             world_body_count[int(plan.articulation_world[art])] += joint_end - joint_start
         self._max_propagation_bodies = max(int(world_body_count.max()), 1)
+
+        if self._solve_mode == "colored" and model.device.is_cuda:
+            self._propagation_colored = True
+            # Large sweeps access global bodies directly. Only shared-memory sweeps
+            # need local slots for each body's twist and deferred impulse.
+            if self._max_propagation_bodies * 48 <= _COLORED_STAGING_BYTES:
+                self._propagation_needs_body_map = True
 
         # The active contact cache does not include endpoints touched only by local D6 joints.
         if self._propagation_cached_response and model.device.is_cuda and self._local_joints is None:
@@ -13887,8 +13888,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         self._propagation_impulses.zero_()
         self._propagation_body_impulses.zero_()
-        self._propagation_body_count.zero_()
-        self._propagation_body_seen.zero_()
+        if self._propagation_needs_body_map:
+            self._propagation_body_count.zero_()
+            self._propagation_body_seen.zero_()
 
     def _refresh_propagation_rows(self, state_in, state_aug, contacts):
         """Update the same contact slots after the first substep."""
