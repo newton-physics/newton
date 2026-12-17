@@ -11666,7 +11666,11 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
         for velocity, expected_kd in (("", 3.0), ('<velocity joint="j1" kv="7"/>', 7.0)):
             with self.subTest(velocity=velocity):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(self.MJCF.replace("<actuator>", f"<actuator>{velocity}"))
+                builder.add_mjcf(
+                    self.MJCF.replace("<actuator>", f"<actuator>{velocity}").replace(
+                        "</actuator>", '<position joint="j1" kp="50" kv="3" dampratio=".9"/></actuator>'
+                    )
+                )
                 self.assertEqual(builder.joint_target_ke[-1], 50.0)
                 self.assertEqual(builder.joint_target_kd[-1], expected_kd)
 
