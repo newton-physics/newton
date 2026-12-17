@@ -13580,13 +13580,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._propagation_active:
             return
         device_arch = model.device.arch
+        joint_parent = model.joint_parent.numpy()
+        parent_slot = self._propagation_joint_parent_slot.numpy()
+        articulation_start = model.articulation_start.numpy()
         for size in self._propagation_tree_arts:
             if not self._propagation_native_tree[size]:
                 continue
             free_root = self._propagation_free_root_tree[size]
             max_joints = self._propagation_max_joints[size]
+            # Stage the factorization on chip when every parent link is in the same tree.
+            arts = self._propagation_tree_arts[size].numpy()
+            counts = articulation_start[arts + 1] - articulation_start[arts]
+            joints = np.repeat(articulation_start[arts] - np.cumsum(counts) + counts, counts) + np.arange(counts.sum())
+            staged = (
+                4 * _PROPAGATION_FACTOR_WORDS_PER_JOINT * max_joints <= _PROPAGATION_TREE_SHARED_BYTES
+                and not np.any((joint_parent[joints] >= 0) & (parent_slot[joints] < 0))
+            )
             self._propagation_factor_kernels[size] = _get_factor_propagation_tree_revolute_kernel(
-                size, device_arch, has_free_root=free_root
+                size, device_arch, has_free_root=free_root, staged_joints=max_joints if staged else 0
             )
             self._propagation_response_kernels[size] = _get_propagation_tree_body_response_revolute_kernel(
                 size, device_arch, has_free_root=free_root
@@ -14333,7 +14344,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.launch_tiled(
                     self._propagation_factor_kernels[size],
                     dim=[n_arts],
-                    inputs=[arts, self._propagation_tree_activity, *factor_inputs, *factor_terms],
+                    inputs=[
+                        arts,
+                        self._propagation_tree_activity,
+                        *factor_inputs,
+                        self._propagation_joint_parent_slot,
+                        *factor_terms,
+                    ],
                     outputs=factor_outputs,
                     block_dim=32,
                     device=model.device,
@@ -19745,6 +19762,10 @@ _PROPAGATION_TREE_SHARED_BYTES = 40 * 1024
 _PROPAGATION_TREE_WORDS_PER_JOINT = 31
 
 
+# 32-bit words of per-joint staging in the articulated-inertia factorization.
+_PROPAGATION_FACTOR_WORDS_PER_JOINT = 52
+
+
 def _propagation_tree_kernel_fits(max_joints: int) -> bool:
     """Return whether an articulation's joints fit the native tree kernels' shared staging."""
     return 4 * _PROPAGATION_TREE_WORDS_PER_JOINT * max(int(max_joints), 1) <= _PROPAGATION_TREE_SHARED_BYTES
@@ -22711,7 +22732,7 @@ _PROPAGATION_APPLY_ROW_CUDA = """
 
 @cache
 def _get_factor_propagation_tree_revolute_kernel(
-    size: int, device_arch: str, *, has_free_root: bool = False
+    size: int, device_arch: str, *, has_free_root: bool = False, staged_joints: int = 0
 ) -> "wp.Kernel":
     """Build a one-warp propagation tree factor kernel for 0/1-DOF joint trees.
 
@@ -22719,7 +22740,64 @@ def _get_factor_propagation_tree_revolute_kernel(
     DOFs. The warp factors its joint-space block by row and inverts it by
     column. Only U and the inverse are needed at the root, since it has no
     parent to receive a reduced inertia.
+
+    With ``staged_joints`` > 0, trees of at most that many joints whose parents
+    all belong to the same articulation keep every articulated inertia and the
+    per-joint metadata in shared memory. The serial backward pass then waits
+    only on on-chip data instead of a global round trip per joint; the final
+    inertias are stored once at the end. The arithmetic and its order are the same.
     """
+    if staged_joints > 0:
+        n = int(staged_joints)
+        stage = f"""
+    constexpr int N = {n};
+    __shared__ float s_Ia[N * 36], s_S[N * 6], s_com[N * 3], s_arm[N], s_K[N];
+    __shared__ int s_child[N], s_parent[N], s_slot[N], s_dof[N + 1];
+    for (int j = lane; j < n_joints; j += 32) {{
+        const int joint = joint_start + j;
+        const int body = joint_child.data[joint];
+        const int dof = joint_qd_start.data[joint];
+        s_child[j] = body;
+        s_parent[j] = joint_parent.data[joint];
+        s_slot[j] = joint_parent_slot.data[joint];
+        s_dof[j] = dof;
+        for (int k = 0; k < 3; ++k) s_com[j * 3 + k] = propagation_body_com_rel.data[body * 3 + k];
+        if (dof < joint_qd_start.data[joint + 1]) {{
+            for (int k = 0; k < 6; ++k) s_S[j * 6 + k] = propagation_joint_S_flat.data[dof * 6 + k];
+            s_arm[j] = joint_armature.data[dof];
+            s_K[j] = drive_dof_K.data[dof];
+        }}
+    }}
+    if (lane == 0) s_dof[n_joints] = joint_qd_start.data[joint_end];
+    __syncwarp(mask);
+#define IA_AT(slot, body) (s_Ia + (slot) * 36)
+#define CHILD(slot) s_child[slot]
+#define PARENT(slot) s_parent[slot]
+#define PARENT_SLOT(slot) s_slot[slot]
+#define DOF(slot) s_dof[slot]
+#define S_AT(slot, dof) (s_S + (slot) * 6)
+#define COM_AT(slot, body) (s_com + (slot) * 3)
+#define ARMATURE(slot, dof) s_arm[slot]
+#define DRIVE_K(slot, dof) s_K[slot]
+"""
+        store = """
+    for (int i = lane; i < n_joints * 36; i += 32) {
+        propagation_tree_Ia.data[s_child[i / 36] * 36 + i % 36] = s_Ia[i];
+    }
+"""
+    else:
+        stage = """
+#define IA_AT(slot, body) (propagation_tree_Ia.data + (body) * 36)
+#define CHILD(slot) joint_child.data[joint_start + (slot)]
+#define PARENT(slot) joint_parent.data[joint_start + (slot)]
+#define PARENT_SLOT(slot) 0
+#define DOF(slot) joint_qd_start.data[joint_start + (slot)]
+#define S_AT(slot, dof) (propagation_joint_S_flat.data + (dof) * 6)
+#define COM_AT(slot, body) (propagation_body_com_rel.data + (body) * 3)
+#define ARMATURE(slot, dof) joint_armature.data[dof]
+#define DRIVE_K(slot, dof) drive_dof_K.data[dof]
+"""
+        store = ""
     snippet = """
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
@@ -22730,6 +22808,8 @@ def _get_factor_propagation_tree_revolute_kernel(
     const int joint_start = articulation_start.data[art];
     const int joint_end = articulation_start.data[art + 1];
     if (articulation_active.data && articulation_active.data[art] == 0) return;
+    const int n_joints = joint_end - joint_start;
+//STAGE
 
     // Rotate one body per lane, then distribute all tensor entries across the warp.
     __shared__ float rotation[32][9];
@@ -22745,7 +22825,7 @@ def _get_factor_propagation_tree_revolute_kernel(
 
         for (int i = lane; i < count * 36; i += 32) {
             const int j = i / 36, elem = i % 36;
-            const int body = joint_child.data[start + j];
+            const int body = CHILD(start - joint_start + j);
             const auto& I_local = body_I_m.data[body];
             const int row = elem / 6;
             const int col = elem - row * 6;
@@ -22760,17 +22840,20 @@ def _get_factor_propagation_tree_revolute_kernel(
                         * rotation[j][3 * b + cc];
                 }
             }
-            propagation_tree_Ia.data[body * 36 + elem] = value;
+            IA_AT(start - joint_start + j, body)[elem] = value;
         }
         __syncwarp(mask);
     }
 
-    for (int offset = 0; offset < joint_end - joint_start; ++offset) {
-        const int joint = joint_end - 1 - offset;
-        const int child = joint_child.data[joint];
-        const int parent = joint_parent.data[joint];
-        const int dof_start = joint_qd_start.data[joint];
-        const int dof_end = joint_qd_start.data[joint + 1];
+    for (int offset = 0; offset < n_joints; ++offset) {
+        const int slot = n_joints - 1 - offset;
+        const int joint = joint_start + slot;
+        const int child = CHILD(slot);
+        const int parent = PARENT(slot);
+        const int dof_start = DOF(slot);
+        const int dof_end = DOF(slot + 1);
+        const float* Ia = IA_AT(slot, child);
+        const float* S = S_AT(slot, dof_start);
         const int has_dof = (dof_start < dof_end);
         const int gdof = dof_start;
 //FREE_ROOT_FACTOR
@@ -22778,20 +22861,19 @@ def _get_factor_propagation_tree_revolute_kernel(
         if (has_dof && lane < 6) {
             float u = 0.0f;
             for (int c = 0; c < 6; ++c) {
-                u += propagation_tree_Ia.data[child * 36 + lane * 6 + c]
-                    * propagation_joint_S_flat.data[gdof * 6 + c];
+                u += Ia[lane * 6 + c] * S[c];
             }
             propagation_tree_U.data[gdof * 6 + lane] = u;
             axis_u[lane] = u;
-            d_part = propagation_joint_S_flat.data[gdof * 6 + lane] * u;
+            d_part = S[lane] * u;
         }
         for (int shfl = 4; shfl > 0; shfl >>= 1) {
             d_part += __shfl_down_sync(mask, d_part, shfl);
         }
         float inv_d = 0.0f;
         if (has_dof && lane == 0) {
-            float d_value = d_part + joint_armature.data[gdof];
-            const float K = drive_dof_K.data[gdof];
+            float d_value = d_part + ARMATURE(slot, gdof);
+            const float K = DRIVE_K(slot, gdof);
             if (K > 0.0f) d_value += K;
             if (d_value <= 1.0e-12f) {
                 d_value = 1.0e-12f;
@@ -22805,7 +22887,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         for (int elem = lane; elem < 36; elem += 32) {
             const int row = elem / 6;
             const int col = elem - row * 6;
-            float reduced = propagation_tree_Ia.data[child * 36 + elem];
+            float reduced = Ia[elem];
             if (has_dof) {
                 reduced -= axis_u[row] * inv_d * axis_u[col];
             }
@@ -22814,12 +22896,13 @@ def _get_factor_propagation_tree_revolute_kernel(
         __syncwarp(mask);
 
         if (parent >= 0) {
-            const float ex = propagation_body_com_rel.data[child * 3 + 0]
-                - propagation_body_com_rel.data[parent * 3 + 0];
-            const float ey = propagation_body_com_rel.data[child * 3 + 1]
-                - propagation_body_com_rel.data[parent * 3 + 1];
-            const float ez = propagation_body_com_rel.data[child * 3 + 2]
-                - propagation_body_com_rel.data[parent * 3 + 2];
+            const int parent_slot = PARENT_SLOT(slot);
+            const float* com = COM_AT(slot, child);
+            const float* parent_com = COM_AT(parent_slot, parent);
+            float* parent_Ia = IA_AT(parent_slot, parent);
+            const float ex = com[0] - parent_com[0];
+            const float ey = com[1] - parent_com[1];
+            const float ez = com[2] - parent_com[2];
 
             for (int elem = lane; elem < 36; elem += 32) {
                 const int row = elem / 6;
@@ -22843,11 +22926,21 @@ def _get_factor_propagation_tree_revolute_kernel(
                 if (row == 3) value = value + ey * shifted[12 + col] - ez * shifted[6 + col];
                 if (row == 4) value = value + ez * shifted[col] - ex * shifted[12 + col];
                 if (row == 5) value = value + ex * shifted[6 + col] - ey * shifted[col];
-                propagation_tree_Ia.data[parent * 36 + elem] += value;
+                parent_Ia[elem] += value;
             }
         }
         __syncwarp(mask);
     }
+//STORE
+#undef IA_AT
+#undef CHILD
+#undef PARENT
+#undef PARENT_SLOT
+#undef DOF
+#undef S_AT
+#undef COM_AT
+#undef ARMATURE
+#undef DRIVE_K
 #endif
 """
 
@@ -22865,8 +22958,7 @@ def _get_factor_propagation_tree_revolute_kernel(
                 const int r = elem - a * 6;
                 float u_val = 0.0f;
                 for (int c = 0; c < 6; ++c) {
-                    u_val += propagation_tree_Ia.data[child * 36 + r * 6 + c]
-                        * propagation_joint_S_flat.data[(dof_start + a) * 6 + c];
+                    u_val += Ia[r * 6 + c] * propagation_joint_S_flat.data[(dof_start + a) * 6 + c];
                 }
                 propagation_tree_U.data[(dof_start + a) * 6 + r] = u_val;
                 root_u[a * 6 + r] = u_val;
@@ -22940,6 +23032,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         snippet = snippet.replace("//FREE_ROOT_DECL", root_decl).replace("//FREE_ROOT_FACTOR", root_factor)
     else:
         snippet = snippet.replace("//FREE_ROOT_DECL", "").replace("//FREE_ROOT_FACTOR", "")
+    snippet = snippet.replace("//STAGE", stage).replace("//STORE", store)
 
     @wp.func_native(snippet)
     def factor_propagation_tree_revolute_native(
@@ -22950,6 +23043,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         joint_parent: wp.array[int],
         joint_child: wp.array[int],
         joint_qd_start: wp.array[int],
+        joint_parent_slot: wp.array[int],
         propagation_joint_S_flat: wp.array2d[float],
         joint_armature: wp.array[float],
         drive_dof_K: wp.array[float],
@@ -22968,6 +23062,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         joint_parent: wp.array[int],
         joint_child: wp.array[int],
         joint_qd_start: wp.array[int],
+        joint_parent_slot: wp.array[int],
         propagation_joint_S_flat: wp.array2d[float],
         joint_armature: wp.array[float],
         drive_dof_K: wp.array[float],
@@ -22987,6 +23082,7 @@ def _get_factor_propagation_tree_revolute_kernel(
             joint_parent,
             joint_child,
             joint_qd_start,
+            joint_parent_slot,
             propagation_joint_S_flat,
             joint_armature,
             drive_dof_K,
@@ -23001,6 +23097,8 @@ def _get_factor_propagation_tree_revolute_kernel(
     name = f"factor_propagation_tree_revolute_{size}"
     if has_free_root:
         name += "_fr"
+    if staged_joints:
+        name += f"_s{staged_joints}"
     factor_propagation_tree_revolute_template.__name__ = name
     factor_propagation_tree_revolute_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
