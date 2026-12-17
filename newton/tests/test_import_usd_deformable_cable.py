@@ -440,7 +440,7 @@ class TestUSDDeformableCable(unittest.TestCase):
         # The first material still needs a binding when its nonzero values match the registered defaults.
         builder.custom_attributes["vbd:rod_material_relaxation_time"].default = wp.vec4(1, 0, 0, 0)
         builder.custom_attributes["vbd:rod_material_bend_relaxation_ratio"].default = wp.vec4(0.25, 0, 0, 0)
-        for ratio in (0.25, 0.5):
+        for ratio, author_zero in ((0.25, True), (0.5, False)):
             stage = _deformable_stage()
             curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)]).GetPrim()
             material = _bind_deformable_material(stage, curve, "/World/Material").GetPrim()
@@ -451,8 +451,15 @@ class TestUSDDeformableCable(unittest.TestCase):
             material.CreateAttribute("newton:vbd:rod:bendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
                 Gf.Vec4f(ratio, 0, 0, 0)
             )
+            if author_zero:
+                material.CreateAttribute("newton:vbd:rod:stretchRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
+                    Gf.Vec4f(0)
+                )
             builder.add_usd(stage)
+        # A new default applies only to the material that omitted the stretch ratio.
+        builder.custom_attributes["vbd:rod_material_stretch_relaxation_ratio"].default = wp.vec4(2, 0, 0, 0)
         model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.vbd.rod_material_stretch_relaxation_ratio.numpy()[:, 0], [0, 2])
         rods = model.joint_type.numpy() == newton.JointType.ROD
         np.testing.assert_array_equal(model.joint_rod_material.numpy()[rods], [0, 1])
         np.testing.assert_array_equal(

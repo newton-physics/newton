@@ -66,7 +66,9 @@ class Example:
         self.sim_time = 0.0
         self.sim_substeps = args.substeps
         self.sim_dt = self.frame_dt / self.sim_substeps
-        self.release_step = max(0, math.ceil(args.release_time / self.sim_dt))
+        # Round up between substeps, allowing for rounding in both the time and the step size.
+        release_steps = args.release_time / self.sim_dt
+        self.release_step = max(0, math.ceil(release_steps - 2 * math.ulp(release_steps)))
         self.release_time = self.release_step * self.sim_dt
 
         # Illustrative cable geometry and mass distribution.
@@ -259,6 +261,9 @@ class Example:
         self.frame += 1
         self.sim_time = self.frame * self.frame_dt
         self.tip_drop = self.initial_tip_z - self._tip_positions()[:, 2]
+        if not np.isfinite(self.tip_drop).all():
+            self.max_spread = math.inf
+            return
         self.max_spread = max(self.max_spread, float(np.ptp(self.tip_drop)))
         elapsed = self.sim_time - self.release_time
         if 0.0 <= elapsed <= self.DROP_WINDOW + 1.0e-9:
@@ -280,7 +285,7 @@ class Example:
     def _motion_check(self):
         """Return the measured result and the criterion for this release experiment."""
         gold, blue, purple = self.peak_drop * 1000.0
-        if not np.isfinite(self.peak_drop).all() or (
+        if not math.isfinite(self.max_spread) or (
             self.sim_time - self.release_time >= self.DROP_WINDOW - 1.0e-9 and gold <= 0.0
         ):
             return False, "Expected finite tip drops and a downward gold tip."

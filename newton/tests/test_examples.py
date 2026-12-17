@@ -852,7 +852,8 @@ add_example_test(
     variants=[
         {
             "test_suffix": name,
-            "test_options": {"num-frames": 60, "release-time": 0.1, **options},
+            # 0.07 s lies on the substep grid and leaves exactly 0.2 s to measure.
+            "test_options": {"num-frames": 54, "release-time": 0.07, **options},
             "expect_output_regexes": [
                 (
                     INFO_LOG_PREFIX_RE

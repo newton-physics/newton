@@ -274,9 +274,10 @@ Rebinding a joint preserves the history in the input State.
 To enable relaxation that was inactive at solver construction,
 create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
 had an active relaxation branch at model finalization, also rebuild the model to
-allocate State history. A solver constructed without active relaxation does
-not update reserved history. For a stress-free start after rebinding or
-rebuilding, call ``solver.reset_relaxation_history(state)`` before stepping.
+allocate State history. When relaxation is inactive at construction, VBD
+carries any reserved history forward unchanged. To clear transient stress
+after rebinding or rebuilding, call ``solver.reset_relaxation_history(state)``
+before stepping. The equilibrium spring and rest shape are unchanged.
 When replaying a standalone CUDA graph with an odd number
 of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
 the final substep so the next replay reads the current history.
@@ -297,11 +298,11 @@ With the default history and bending relaxation,
 a curved rod built with ``rest_straight=True`` starts with loaded
 transient bend springs. For a cable already relaxed in a deformed pose, set
 the pose and call ``solver.reset_relaxation_history(state, world_mask=mask)`` before
-stepping. In standalone VBD, ``state.assign(source)`` restores the history
-from a saved State; do so after any :meth:`~newton.solvers.SolverVBD.reset`
-and before the first step of a rebuilt solver. A new solver also starts with
-fresh constraint multipliers and Dahl history, which can change the subsequent
-trajectory. Transient twist tracks crossings of :math:`\pm\pi` as long as the
+stepping. In standalone VBD, restore history with ``state.assign(source)`` only
+when both States have the same array layout. Restore after any
+:meth:`~newton.solvers.SolverVBD.reset` and before the first step of a rebuilt solver.
+A new solver starts with fresh constraint multipliers and Dahl history, which can
+change the subsequent trajectory. Transient twist tracks crossings of :math:`\pm\pi` as long as the
 change stays below half a turn per joint between sampled poses and within a
 step. The equilibrium twist spring uses the principal angle.
 

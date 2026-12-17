@@ -731,6 +731,14 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
     np.testing.assert_allclose(
         inactive_state.vbd.relaxation_history.numpy()[0, :, _AXIAL], 0.025, rtol=0.0, atol=1.0e-8
     )
+    # Swapping States after an elastic step must preserve both reserved history fields.
+    inactive_state.vbd.relaxation_twist_reference.fill_(0.25)
+    next_state = inactive_model.state()
+    inactive_solver.step(inactive_state, next_state, None, None, 0.01)
+    np.testing.assert_array_equal(
+        next_state.vbd.relaxation_history.numpy(), inactive_state.vbd.relaxation_history.numpy()
+    )
+    np.testing.assert_array_equal(next_state.vbd.relaxation_twist_reference.numpy(), 0.25)
     inactive_solver.reset(inactive_state, flags=0)
     np.testing.assert_array_equal(
         inactive_state.vbd.relaxation_history.numpy(), inactive_model.vbd.relaxation_history.numpy()
@@ -988,6 +996,7 @@ class TestVBDRelaxation(unittest.TestCase):
         tiny = np.finfo(np.longdouble).tiny
         for value, message in (
             ((1.0,), "four branch values"),
+            (wp.vec4h(-0.5, 0.0, 0.0, 0.0), "nonnegative"),
             ((0.5 + 1j, 0.0, 0.0, 0.0), "nonnegative"),
             ((-tiny, 0.0, 0.0, 0.0), "nonnegative"),
             ((tiny, 0.0, 0.0, 0.0), "round.*zero"),

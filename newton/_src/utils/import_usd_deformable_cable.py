@@ -693,6 +693,7 @@ def _read_rod_material(
 
     metadata = {}
     overrides = {}
+    needs_row = False
     for attr in attributes:
         name = attr.usd_attribute_name
         prop = prim.GetAttribute(name) if name and name != "*" else None
@@ -714,10 +715,11 @@ def _read_rod_material(
         if value is None:
             continue
         metadata[attr.key if name == "*" else name] = tuple(value) if isinstance(value, wp.vec4) else value
-        # No row means no material response, even when a registered default is nonzero.
+        overrides[attr.key] = value
         if np.count_nonzero(value) or np.count_nonzero(getattr(attr.default, "value", attr.default)):
-            overrides[attr.key] = value
-    return _CableRodMaterial(str(prim.GetPath()), overrides, metadata)
+            needs_row = True
+    # Keep explicit zeros on bound rows so later default edits affect only omitted properties.
+    return _CableRodMaterial(str(prim.GetPath()), overrides if needs_row else {}, metadata)
 
 
 def _get_cable_rod_material(ctx: _DeformableImportContext, prim: Usd.Prim) -> _CableRodMaterial | None:

@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.host_transform import join_warp_values
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -36,6 +37,7 @@ from ...sim import (
     TendonGuideFlags,
 )
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
+from ...sim.custom_attributes import _warp_values_as_numpy
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ...usd.utils import get_applied_api_schemas
 from ...utils import is_graph_capture_allocation_enabled
@@ -196,7 +198,10 @@ def _rod_relaxation_column(builder: ModelBuilder, name: str) -> np.ndarray:
         raise ValueError(f"Custom attribute '{attribute.key}' is reserved for VBD rod relaxation.")
 
     def checked(values):
-        array = np.asarray(values)
+        array = join_warp_values(values, wp.vec4)
+        if array is None:
+            # Warp 1.19 exposes half-precision vector buffers to NumPy as raw bits.
+            array = np.asarray(_warp_values_as_numpy(values, (4,)))
         if array.shape != (len(values), 4):
             raise ValueError(f"{name} must contain four branch values per material.")
         if array.dtype.kind not in "iuf" or not np.all(
@@ -3093,7 +3098,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ``solver_residual_history`` was allocated for a different ``iterations`` count.
         """
         # Validate both material states before initialization can overwrite the input pose.
-        if self._enable_rod_visco:
+        if self._has_rod_visco_history:
             self._validate_rod_relaxation_state(state_in)
             self._validate_rod_relaxation_state(state_out)
 
@@ -5713,6 +5718,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 block_dim=self._rigid_joint_block_dim,
                 device=self.device,
             )
+        elif self._has_rod_visco_history and state_in is not state_out:
+            # An elastic step preserves reserved history across State swaps.
+            wp.copy(state_out.vbd.relaxation_history, state_in.vbd.relaxation_history)
+            wp.copy(state_out.vbd.relaxation_twist_reference, state_in.vbd.relaxation_twist_reference)
 
     def _default_collision_frequency_type(self, slot: SolverBase.CollisionSlot) -> SolverBase.CollisionFrequencyType:
         """Resolve ``AUTO``: the self-contact slot follows the legacy VBD behavior.
