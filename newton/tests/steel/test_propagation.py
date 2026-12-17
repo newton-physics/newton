@@ -3350,8 +3350,11 @@ def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
             test.assertFalse(np.any(serial._body_I_c.numpy()[tree_bodies] == -123.25))
 
 
+_SHARED_FK_KERNELS = {"eval_rigid_fk_kinematics_shared", "tree_fk_id_shared"}
+
+
 def _shared_model_pass_outputs(solver, model):
-    """Run stage 1 from a poisoned state; return its outputs as host arrays."""
+    """Run stage 1 from a poisoned state; return its outputs as host arrays and the shared FK kernels it launched."""
     state, following = model.state(), model.state()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     fields = _dynamics_fields(solver, state)
@@ -3360,11 +3363,15 @@ def _shared_model_pass_outputs(solver, model):
     solver._joint_tau.fill_(POISON)
     solver._body_ft_s.fill_(POISON)
     solver._fk_id_valid.zero_()
-    _run_stage1(solver, state, following)
+    with patch.object(wp, "launch", wraps=wp.launch) as launch:
+        _run_stage1(solver, state, following)
+    launched = {
+        (call.kwargs["kernel"] if "kernel" in call.kwargs else call.args[0]).key for call in launch.call_args_list
+    }
     out = {name: array.numpy().copy() for name, array in fields.items()}
     out["_body_ft_s"] = solver._body_ft_s.numpy().copy()
     out["_joint_tau"] = solver._joint_tau.numpy().copy()
-    return out
+    return out, launched & _SHARED_FK_KERNELS
 
 
 def _assert_same_outputs(test, actual, expected, label):
@@ -3411,8 +3418,11 @@ def test_shared_model_matches_per_articulation_bitwise(test, device):
             test.assertIsNotNone(shared._shared_model)
             test.assertEqual(shared._shared_model["tree"] is not None, parallel)
             _shared_model_sources(test, shared, own=False)
-            expected = _shared_model_pass_outputs(baseline, model)
-            _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, "shared")
+            expected, baseline_kernels = _shared_model_pass_outputs(baseline, model)
+            actual, shared_kernels = _shared_model_pass_outputs(shared, model)
+            _assert_same_outputs(test, actual, expected, "shared")
+            test.assertEqual(baseline_kernels, set())
+            test.assertEqual(shared_kernels, {"tree_fk_id_shared" if parallel else "eval_rigid_fk_kinematics_shared"})
 
 
 def test_shared_model_follows_model_edits(test, device):
@@ -3426,6 +3436,7 @@ def test_shared_model_follows_model_edits(test, device):
             model = _build_looped_fingers(device, worlds=3)
             solvers = [_solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)]
             shared = solvers[1]
+            shared_kernel = "tree_fk_id_shared" if parallel else "eval_rigid_fk_kinematics_shared"
             starts = model.articulation_start.numpy()
             last_body = int(model.joint_child.numpy()[starts[2] + 2])
             mass = model.body_mass.numpy().copy()
@@ -3447,8 +3458,11 @@ def test_shared_model_follows_model_edits(test, device):
                 for solver in solvers:
                     solver.notify_model_changed(flag)
                 _shared_model_sources(test, shared, own=own)
-                expected = _shared_model_pass_outputs(solvers[0], model)
-                _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, label)
+                expected, baseline_kernels = _shared_model_pass_outputs(solvers[0], model)
+                actual, shared_kernels = _shared_model_pass_outputs(shared, model)
+                _assert_same_outputs(test, actual, expected, label)
+                test.assertEqual(baseline_kernels, set(), label)
+                test.assertEqual(shared_kernels, {shared_kernel}, label)
                 array.assign(original)
                 for solver in solvers:
                     solver.notify_model_changed(flag)
@@ -3522,9 +3536,11 @@ def test_shared_model_skips_parents_outside_the_articulation(test, device):
                 solver = SolverSteel(model, iterations=8, parallel_tree=parallel, shared_articulation_model=value)
                 solver._prepare_augmented_state(model.state())
                 solvers.append(solver)
-            expected = _shared_model_pass_outputs(solvers[0], model)
-            _assert_same_outputs(test, _shared_model_pass_outputs(solvers[1], model), expected, "default")
+            expected, _ = _shared_model_pass_outputs(solvers[0], model)
+            actual, shared_kernels = _shared_model_pass_outputs(solvers[1], model)
+            _assert_same_outputs(test, actual, expected, "default")
             test.assertIsNone(solvers[1]._shared_model)
+            test.assertEqual(shared_kernels, set())
 
 
 def test_shared_model_turns_on_for_one_layout(test, device):
