@@ -2237,6 +2237,72 @@ def _limit_augmented_drive(force: float, diagonal: float, limit: float, scale_dr
 
 
 @wp.func
+def augment_joint_drives(
+    joint_index: int,
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_damping: wp.array[float],
+    augment_drives: bool,
+    scale_drive: bool,
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_target_pos: wp.array[float],
+    joint_target_q_start: wp.array[int],
+    joint_target_vel: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    dt: float,
+    stiffness_theta: float,
+    # outputs
+    drive_dof_K: wp.array[float],
+    tau: wp.array[float],
+):
+    """Add one joint's implicit drive diagonal and explicit drive force; each joint owns its DOFs."""
+    type = joint_type[joint_index]
+    if type != JointType.PRISMATIC and type != JointType.REVOLUTE and type != JointType.D6 and type != JointType.BALL:
+        return
+
+    axis_count = joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]
+    qd_start = joint_qd_start[joint_index]
+    coord_start = joint_q_start[joint_index]
+    for axis in range(axis_count):
+        dof_index = qd_start + axis
+        ke = float(0.0)
+        kd = float(0.0)
+        if augment_drives and type != JointType.BALL:
+            ke = joint_target_ke[dof_index]
+            kd = joint_target_kd[dof_index]
+        # Preserve the existing rule that a nonpositive drive diagonal is skipped.
+        # Activity uses the backward-Euler diagonal, so it does not depend on theta.
+        drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
+        drive = drive and ke * dt * dt + kd * dt > 0.0
+        drive_K = float(0.0)
+        if drive:
+            # theta weights the end-of-step position in the spring force (1: backward Euler).
+            drive_K = stiffness_theta * ke * dt * dt + kd * dt
+        # The explicit -damping * qd remains in tau. This diagonal makes
+        # its velocity dependence implicit without applying drive limits.
+        passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+        if not drive and passive_K <= 0.0:
+            drive_dof_K[dof_index] = 0.0
+            continue
+
+        u0 = float(0.0)
+        if drive:
+            q = joint_q[coord_start + axis]
+            qd = joint_qd[dof_index]
+            target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
+            u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
+            u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
+
+        drive_dof_K[dof_index] = drive_K + passive_K
+        tau[dof_index] = tau[dof_index] + u0
+
+
+@wp.func
 def prepare_articulation_augmented_drives(
     articulation: int,
     articulation_start: wp.array[int],
@@ -2259,109 +2325,16 @@ def prepare_articulation_augmented_drives(
     joint_effort_limit: wp.array[float],
     dt: float,
     stiffness_theta: float,
-    lane: int,
-    lanes: int,
     # outputs
     drive_dof_K: wp.array[float],
     tau: wp.array[float],
 ):
-    """Each joint owns its DOFs, so serial and cooperative passes can write the same diagonal directly."""
+    """Apply :func:`augment_joint_drives` to each tree joint of one articulation."""
     if articulation_H_rows[articulation] == 0:
         return
-    for joint_index in range(articulation_start[articulation] + lane, articulation_joint_end[articulation], lanes):
-        type = joint_type[joint_index]
-        if (
-            type != JointType.PRISMATIC
-            and type != JointType.REVOLUTE
-            and type != JointType.D6
-            and type != JointType.BALL
-        ):
-            continue
-
-        axis_count = joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]
-        qd_start = joint_qd_start[joint_index]
-        coord_start = joint_q_start[joint_index]
-        for axis in range(axis_count):
-            dof_index = qd_start + axis
-            ke = float(0.0)
-            kd = float(0.0)
-            if augment_drives and type != JointType.BALL:
-                ke = joint_target_ke[dof_index]
-                kd = joint_target_kd[dof_index]
-            # Preserve the existing rule that a nonpositive drive diagonal is skipped.
-            # Activity uses the backward-Euler diagonal, so it does not depend on theta.
-            drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-            drive = drive and ke * dt * dt + kd * dt > 0.0
-            drive_K = float(0.0)
-            if drive:
-                # theta weights the end-of-step position in the spring force (1: backward Euler).
-                drive_K = stiffness_theta * ke * dt * dt + kd * dt
-            # The explicit -damping * qd remains in tau. This diagonal makes
-            # its velocity dependence implicit without applying drive limits.
-            passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
-            if not drive and passive_K <= 0.0:
-                drive_dof_K[dof_index] = 0.0
-                continue
-
-            u0 = float(0.0)
-            if drive:
-                q = joint_q[coord_start + axis]
-                qd = joint_qd[dof_index]
-                target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
-                u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
-                u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
-
-            drive_dof_K[dof_index] = drive_K + passive_K
-            tau[dof_index] = tau[dof_index] + u0
-
-
-@cache
-def _get_tree_augmented_drives_kernel(lanes: int):
-    """Distribute a tree's joints over its assigned lanes."""
-    if lanes not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
-    module = _steel_module(f"{__name__}.tree_augmented_drives_{lanes}")
-
-    @wp.kernel(module=module, enable_backward=False)
-    def tree_augmented_drives(
-        group_count: int,
-        art_indices: wp.array[int],
-        articulation_start: wp.array[int],
-        articulation_joint_end: wp.array[int],
-        articulation_H_rows: wp.array[int],
-        joint_type: wp.array[int],
-        joint_qd_start: wp.array[int],
-        joint_q_start: wp.array[int],
-        joint_dof_dim: wp.array2d[int],
-        joint_q: wp.array[float],
-        joint_qd: wp.array[float],
-        joint_damping: wp.array[float],
-        augment_drives: bool,
-        scale_drive: bool,
-        joint_target_ke: wp.array[float],
-        joint_target_kd: wp.array[float],
-        joint_target_pos: wp.array[float],
-        joint_target_q_start: wp.array[int],
-        joint_target_vel: wp.array[float],
-        joint_effort_limit: wp.array[float],
-        dt: float,
-        stiffness_theta: float,
-        articulation_active: wp.array[int],
-        drive_dof_K: wp.array[float],
-        tau: wp.array[float],
-    ):
-        block, lane = wp.tid()
-        group = block * (32 // lanes) + lane // lanes
-        if group >= group_count:
-            return
-        articulation = art_indices[group]
-        if articulation_active[articulation] == 0:
-            return
-        prepare_articulation_augmented_drives(
-            articulation,
-            articulation_start,
-            articulation_joint_end,
-            articulation_H_rows,
+    for joint_index in range(articulation_start[articulation], articulation_joint_end[articulation]):
+        augment_joint_drives(
+            joint_index,
             joint_type,
             joint_qd_start,
             joint_q_start,
@@ -2379,13 +2352,73 @@ def _get_tree_augmented_drives_kernel(lanes: int):
             joint_effort_limit,
             dt,
             stiffness_theta,
-            lane % lanes,
-            lanes,
             drive_dof_K,
             tau,
         )
 
-    return tree_augmented_drives
+
+@wp.kernel(enable_backward=False)
+def eval_joint_augmented_drives(
+    joint_articulation: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    articulation_H_rows: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_damping: wp.array[float],
+    augment_drives: bool,
+    scale_drive: bool,
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_target_pos: wp.array[float],
+    joint_target_q_start: wp.array[int],
+    joint_target_vel: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    dt: float,
+    stiffness_theta: float,
+    articulation_active: wp.array[int],
+    # outputs
+    drive_dof_K: wp.array[float],
+    tau: wp.array[float],
+):
+    """Apply :func:`augment_joint_drives` with one thread per tree joint.
+
+    Joints own disjoint DOFs, so this matches the per-articulation loop exactly. Joints outside
+    every articulation and trailing loop-closing joints are skipped, as in the serial pass.
+    """
+    joint_index = wp.tid()
+    articulation = joint_articulation[joint_index]
+    if articulation < 0:
+        return
+    if articulation_active[articulation] == 0 or articulation_H_rows[articulation] == 0:
+        return
+    if joint_index >= articulation_joint_end[articulation]:
+        return
+    augment_joint_drives(
+        joint_index,
+        joint_type,
+        joint_qd_start,
+        joint_q_start,
+        joint_dof_dim,
+        joint_q,
+        joint_qd,
+        joint_damping,
+        augment_drives,
+        scale_drive,
+        joint_target_ke,
+        joint_target_kd,
+        joint_target_pos,
+        joint_target_q_start,
+        joint_target_vel,
+        joint_effort_limit,
+        dt,
+        stiffness_theta,
+        drive_dof_K,
+        tau,
+    )
 
 
 @cache
@@ -3513,8 +3546,6 @@ def eval_rigid_tau_and_augmented_drives(
         joint_effort_limit,
         dt,
         stiffness_theta,
-        0,
-        1,
         drive_dof_K,
         tau,
     )

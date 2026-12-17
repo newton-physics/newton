@@ -100,7 +100,6 @@ from .kernels import (
     ROW_WATERMARK_FAMILY_STRIDE,
     WARP_DETERMINISM_OFF,
     SweepField,
-    _get_tree_augmented_drives_kernel,
     _get_tree_composite_inertia_kernel,
     _get_tree_fk_kernel,
     _get_tree_tau_kernel,
@@ -177,6 +176,7 @@ from .kernels import (
     diag_from_JY_world,
     distribute_free_load,
     eval_body_relative_poses,
+    eval_joint_augmented_drives,
     eval_joint_friction_load,
     eval_post_solve_parent_wrenches,
     eval_rigid_fk_kinematics,
@@ -10718,40 +10718,36 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._tree_plan is not None:
             self._launch_tree_tau(tau_inputs, state_aug)
             if self._articulation_max_dofs > 0:
-                for group in self._tree_plan.groups:
-                    per_warp = 32 // group.lanes
-                    wp.launch(
-                        _get_tree_augmented_drives_kernel(group.lanes),
-                        dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
-                        inputs=[
-                            group.articulation_count,
-                            group.articulations,
-                            model.articulation_start,
-                            self._articulation_joint_end,
-                            self._articulation_H_rows,
-                            model.joint_type,
-                            model.joint_qd_start,
-                            model.joint_q_start,
-                            model.joint_dof_dim,
-                            state_in.joint_q,
-                            state_in.joint_qd,
-                            self._passive_joint_damping,
-                            self._drive_mode != "rows",
-                            self._drive_mode == "scaled",
-                            model.joint_target_ke,
-                            model.joint_target_kd,
-                            control.joint_target_q,
-                            model.joint_target_q_start,
-                            control.joint_target_qd,
-                            model.joint_effort_limit,
-                            dt,
-                            self._drive_stiffness_theta,
-                            self._dynamics_art_active,
-                        ],
-                        outputs=[self._drive_dof_K, state_aug._joint_tau],
-                        block_dim=32,
-                        device=model.device,
-                    )
+                # Joints own disjoint DOFs, so the drives need no tree schedule.
+                wp.launch(
+                    eval_joint_augmented_drives,
+                    dim=model.joint_count,
+                    inputs=[
+                        model.joint_articulation,
+                        self._articulation_joint_end,
+                        self._articulation_H_rows,
+                        model.joint_type,
+                        model.joint_qd_start,
+                        model.joint_q_start,
+                        model.joint_dof_dim,
+                        state_in.joint_q,
+                        state_in.joint_qd,
+                        self._passive_joint_damping,
+                        self._drive_mode != "rows",
+                        self._drive_mode == "scaled",
+                        model.joint_target_ke,
+                        model.joint_target_kd,
+                        control.joint_target_q,
+                        model.joint_target_q_start,
+                        control.joint_target_qd,
+                        model.joint_effort_limit,
+                        dt,
+                        self._drive_stiffness_theta,
+                        self._dynamics_art_active,
+                    ],
+                    outputs=[self._drive_dof_K, state_aug._joint_tau],
+                    device=model.device,
+                )
         elif self._articulation_max_dofs > 0:
             wp.launch(
                 eval_rigid_tau_and_augmented_drives,
