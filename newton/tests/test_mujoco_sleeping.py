@@ -245,7 +245,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
             ],
         )
         np.testing.assert_array_equal(
-            solver.mjw_model.tree_sleep_policy.numpy(),
+            solver.mjw_model.tree_sleep_policy.numpy()[0],
             [
                 mujoco_policy.mjSLEEP_AUTO_ALLOWED,
                 mujoco_policy.mjSLEEP_AUTO_NEVER,
