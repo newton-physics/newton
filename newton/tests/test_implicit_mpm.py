@@ -302,6 +302,34 @@ def test_assembled_elastic_stiffness(test, device):
                             f"actual:\n{stiffness}\nexpected:\n{expected_stiffness}"
                         ),
                     )
+            # Mixed soft and rigid particles sharing a cell keep the soft particles'
+            # restoring-strain RHS and compliance even when node-averaged E >= INFINITY.
+            mixed_strains = np.tile(np.eye(3, dtype=np.float32), (8, 1, 1))
+            mixed_strains[:4, 0, 0] = 1.1
+            state.mpm.particle_elastic_strain.assign(mixed_strains)
+            model.mpm.young_modulus.assign(np.array([1.0e4] * 4 + [1.0e15] * 4, dtype=np.float32))
+            flags = model.particle_flags.numpy().copy()
+            flags[4:] = 0
+            model.particle_flags.assign(flags)
+            solver._mpm_model.notify_particle_material_changed()
+            solver._build_elasticity_system(state, dt, pic, scratch, 1 / volume)
+            soft_only_rhs = scratch.elastic_strain_delta_field.dof_values.numpy()[0].astype(float).copy()
+            test.assertGreater(float(np.linalg.norm(soft_only_rhs)), 0.05)
+
+            flags[4:] = int(newton.ParticleFlags.ACTIVE)
+            model.particle_flags.assign(flags)
+            solver._mpm_model.notify_particle_material_changed()
+            solver._build_elasticity_system(state, dt, pic, scratch, 1 / volume)
+            rhs = scratch.elastic_strain_delta_field.dof_values.numpy()[0].astype(float)
+            np.testing.assert_allclose(rhs, soft_only_rhs, rtol=1e-5, atol=1e-6)
+            mixed_compliance = scratch.compliance_matrix.values.numpy()[0].astype(float)
+            test.assertGreater(mixed_compliance[0, 0], 0.0)
+
+            # All-rigid assembly must produce exact zero strain RHS and compliance.
+            model.mpm.young_modulus.fill_(1.0e15)
+            solver._assemble_elasticity_system(state.mpm.particle_elastic_strain, dt, pic, scratch, 1 / volume)
+            np.testing.assert_array_equal(scratch.elastic_strain_delta_field.dof_values.numpy(), 0.0)
+            np.testing.assert_array_equal(scratch.compliance_matrix.values.numpy(), 0.0)
         finally:
             if operator is not None:
                 operator.release()
@@ -1220,6 +1248,65 @@ def test_multiworld_nonlinear_convergence_is_independent(test, device):
             test.assertGreater(np.max(np.abs(results[1][1] - results[0][1])), 1.0e-4)
             test.assertGreater(np.linalg.norm(results[0][0]["collider_impulse"]), 1.0e-4)
             test.assertGreater(np.linalg.norm(results[0][0]["particle_stress"]), 1.0e-4)
+
+
+def test_multiworld_mixed_compliance_is_independent(test, device):
+    """Keep rigid world 0 bitwise invariant when world 1 enables elastic compliance."""
+    spacing = 1.25e-3
+    voxel_size = 2.5e-3
+    soft = (("young_modulus", 1.0e4), ("viscosity", 1.5), ("yield_stress", 0.0), ("friction", 0.0))
+
+    local = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(local)
+    local.add_particle_grid(
+        pos=wp.vec3(-3.5 * spacing, -3.5 * spacing, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=8,
+        dim_y=8,
+        dim_z=4,
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=1000.0 * spacing**3,
+        radius_mean=0.5 * spacing,
+        jitter=0.0,
+    )
+    scene = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(scene)
+    scene.replicate(local, 2)
+    scene.add_ground_plane()
+
+    def run(soften: bool, **config_kwargs):
+        model = scene.finalize(device=device)
+        if soften:
+            worlds = model.particle_world.numpy()
+            for name, value in soft:
+                arr = getattr(model.mpm, name).numpy()
+                arr[worlds == 1] = value
+                getattr(model.mpm, name).assign(arr)
+        config = SolverImplicitMPM.Config(voxel_size=voxel_size, separate_worlds=True, **config_kwargs)
+        solver = SolverImplicitMPM(model, config)
+        s0, s1 = model.state(), model.state()
+        for _ in range(10):
+            solver.step(s0, s1, None, None, 2.5e-3)
+            s0, s1 = s1, s0
+        return s0.particle_q.numpy().reshape(2, -1, 3)
+
+    fixed_iter = {"tolerance": 1.0e-30, "max_iterations": 40}
+    cases = [
+        ("fixed_mixed_compliance", {"grid_type": "fixed", "grid_padding": 8, **fixed_iter}),
+        ("fixed_default_tol", {"grid_type": "fixed", "grid_padding": 8}),
+    ]
+    if wp.get_device(device).is_cuda:
+        cases.append(("sparse_mixed_compliance", {"grid_type": "sparse", **fixed_iter}))
+        cases.append(("sparse_default_tol", {"grid_type": "sparse"}))
+    for label, cfg in cases:
+        with test.subTest(case=label):
+            ref = run(False, **cfg)
+            mod = run(True, **cfg)
+            test.assertGreater(float(np.abs(ref[1] - mod[1]).max()), 1.0e-4)
+            np.testing.assert_array_equal(mod[0], ref[0])
 
 
 def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16):
@@ -3745,6 +3832,13 @@ add_function_test(
     TestImplicitMPM,
     "test_multiworld_nonlinear_convergence_is_independent",
     test_multiworld_nonlinear_convergence_is_independent,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_multiworld_mixed_compliance_is_independent",
+    test_multiworld_mixed_compliance_is_independent,
     devices=basic_devices,
 )
 
