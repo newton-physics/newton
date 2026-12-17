@@ -284,8 +284,10 @@ Geometry types
      -
    * - :attr:`~newton.GeoType.PLANE`
      - ``mjGEOM_PLANE``
-     - Must be attached to a static body (``body=-1``); attaching to a
-       non-static body raises ``ValueError`` at conversion time. Planes
+     - Can be attached to the world (``body=-1``) or to a body whose chain
+       to the world contains no MuJoCo joints. This includes fixed and
+       eligible kinematic mocap roots and their fixed descendants. Other
+       attachments raise ``ValueError`` at conversion time. Planes
        are infinite for collision in MuJoCo regardless of size; the
        configured :attr:`~newton.Model.shape_scale` only affects rendering, defaulting to
        ``5 × 5 × 5`` when unset.
