@@ -201,7 +201,7 @@ joint targets. Other actuators use ``control.mujoco.ctrl``. Set
 Other Newton solvers do not evaluate ``control.mujoco.ctrl``. For unit-gear
 hinge/slide servos with independent controls, import with ``ctrl_direct=True``
 and evaluate each servo separately with :class:`~newton.actuators.Actuator`
-and :class:`~newton.actuators.DrivePD`. Apply control limits before evaluation,
+and :class:`~newton.actuators.ActuatorControlPD`. Apply control limits before evaluation,
 keep each servo's effort limits, and accumulate into ``control.joint_f``, clearing
 it before every evaluation pass. The position servo's velocity target is zero;
 the velocity servo uses the commanded velocity. This requires caller changes
