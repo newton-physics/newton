@@ -13,7 +13,7 @@ import warp as wp
 
 import newton
 import newton.solvers
-from newton._src.geometry import soft_contacts_mesh
+from newton._src.geometry import soft_contacts_heightfield, soft_contacts_mesh
 from newton._src.geometry.sdf_texture import SLOT_LINEAR, TextureSDFData
 from newton._src.geometry.soft_contacts_sdf import (
     _closest_edge_plane,
@@ -427,7 +427,12 @@ def test_large_heightfield_task_contacts(test, device):
             builder.add_particle(wp.vec3(x * scale + offset, y * scale, height), wp.vec3(), 0.1, radius=0.0)
         builder.add_triangle(first, first + 1, first + 2)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.05)
+    pipeline = newton.CollisionPipeline(
+        model,
+        enable_rigid_soft_full_surface_contact=True,
+        soft_contact_gap=0.05,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
     state = model.state()
     reference = pipeline.contacts()
     reference._soft_heightfield_work = None
@@ -449,7 +454,9 @@ def test_large_heightfield_task_contacts(test, device):
 
     expected = records(reference)
     contacts = pipeline.contacts()
-    pipeline.collide(state, contacts)
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
+    test.assertNotIn(soft_contacts_heightfield.find_heightfield_task_contacts, [launch[0] for launch in tape.launches])
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
     counts, offsets, _winners = contacts._soft_heightfield_work
     np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))
@@ -491,7 +498,7 @@ def test_particle_gradient_after_pipeline_reuse(test, device):
     builder.add_shape_sphere(body=body, radius=1.0)
     builder.add_particle(pos=wp.vec3(1.0, 0.2, 0.0), vel=wp.vec3(), mass=1.0, radius=0.1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.1)
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.1, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     gradients = []
     for reuse in (False, True):
         state = model.state()
@@ -894,7 +901,7 @@ def test_mesh_contact_capacity(test, device):
         test.assertEqual(pipeline(soft_contact_max=capacity).soft_contact_max, capacity)
 
 
-def _cloth_over_mesh_contacts(device, gap=0.02):
+def _cloth_over_mesh_contacts(device, gap=0.02, *, deterministic=None):
     """Collide a perturbed cloth draped over a box mesh's top face and edges."""
     rng = np.random.default_rng(7)
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
@@ -915,7 +922,11 @@ def _cloth_over_mesh_contacts(device, gap=0.02):
     q = state.particle_q.numpy()
     state.particle_q.assign(q + rng.normal(scale=0.3 * gap, size=q.shape).astype(np.float32))
     pipeline = newton.CollisionPipeline(
-        model, broad_phase="nxn", soft_contact_gap=gap, enable_rigid_soft_full_surface_contact=True
+        model,
+        deterministic=deterministic,
+        broad_phase="nxn",
+        soft_contact_gap=gap,
+        enable_rigid_soft_full_surface_contact=True,
     )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
@@ -943,11 +954,15 @@ def _soft_contact_records(contacts, *, mask=None):
 
 def test_mesh_detection_reports_every_feature_pair(test, device):
     """Detection keeps redundant feature pairs; the solver-side filter selects a subset of them."""
-    model, state, _pipeline, contacts = _cloth_over_mesh_contacts(device)
+    model, state, _pipeline, contacts = _cloth_over_mesh_contacts(device, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     raw, raw_count = _soft_contact_records(contacts)
     mask = evaluate_soft_contact_force_mask(model, state, contacts)
     kept, kept_count = _soft_contact_records(contacts, mask=mask)
     test.assertEqual(len(raw), raw_count)
+    features = contacts._soft_contact_mesh_features.numpy()[:raw_count]
+    shapes = contacts.soft_contact_shape.numpy()[:raw_count]
+    order = np.lexsort((features[:, 2], features[:, 1], shapes, features[:, 0]))
+    np.testing.assert_array_equal(order, np.arange(raw_count))
     test.assertGreater(kept_count, 0)
     test.assertLess(kept_count, raw_count)
     test.assertTrue(kept <= raw)

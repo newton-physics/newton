@@ -66,8 +66,8 @@ from ..geometry.contact_reduction_global import (
     create_export_group_contacts_kernel,
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
+    create_mesh_triangle_contacts_to_reducer_kernel,
     finish_group_frame_kernel,
-    mesh_triangle_contacts_to_reducer_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
     register_group_contacts_kernel,
@@ -102,6 +102,8 @@ from ..geometry.sdf_texture import TextureSDFData
 from ..geometry.simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from ..geometry.support_function import (
     AcceleratedSupportMapDataProvider,
+    CooperativeAcceleratedSupportMapDataProvider,
+    CooperativeSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
     _warp_ballot,
@@ -1328,7 +1330,6 @@ def create_narrow_phase_kernel_gjk_mpr(
     post_process_contact: Any = None,
     speculative: bool = False,
     _dense_query_packing: bool = False,
-    _skip_warp_shared_pairs: bool = False,
 ):
     """
     Create a GJK/MPR narrow phase kernel for complex convex shape collisions.
@@ -1347,8 +1348,6 @@ def create_narrow_phase_kernel_gjk_mpr(
     _module = f"narrow_phase_gjk_mpr_{external_aabb}_{speculative}_{writer_func.__name__}_{_sf}_{_ppc}"
     if _dense_query_packing:
         _module += "_dense"
-    if _skip_warp_shared_pairs:
-        _module += "_unshared"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
@@ -1374,13 +1373,14 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_collision_aabb_upper: wp.array[wp.vec3],
         writer_data: Any,
         total_num_threads: int,
+        skip_warp_shared_pairs: bool,
     ):
         """
         GJK/MPR collision detection for complex convex pairs.
 
         Pairs are pre-filtered (no meshes, no hydroelastic, no simple
         primitives) and pre-sorted by shape type. With
-        ``_skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
+        ``skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
         selected by :func:`_warp_shared_pair` instead.
         """
         tid = wp.tid()
@@ -1424,7 +1424,7 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             type_a = shape_types[shape_a]
             type_b = shape_types[shape_b]
-            if wp.static(_skip_warp_shared_pairs):
+            if skip_warp_shared_pairs:
                 if _warp_shared_pair(shape_a, shape_b, shape_types, shape_source):
                     continue
 
@@ -1594,9 +1594,12 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     # queries of a pair scan its hull vertices across all lanes.
     if warp_shared:
         warp_support = create_warp_cooperative_support(support_func)
-        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True)
+        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True, roll_sides=True)
         warp_solve_mpr = create_solve_mpr(
-            warp_support, _support_funcs=warp_support_funcs, depth_certificate=create_solve_box_penetration
+            warp_support,
+            _support_funcs=warp_support_funcs,
+            depth_certificate=create_solve_box_penetration,
+            _roll_sides=True,
         )
         warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
     else:
@@ -1618,6 +1621,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     suffix = f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}_{warp_shared}"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
+    cooperative_provider_type = (
+        CooperativeAcceleratedSupportMapDataProvider if accelerated_support else CooperativeSupportMapDataProvider
+    )
 
     @wp.func
     def contact_template_for(query: ConvexPairQueryData) -> tuple[ContactData, bool]:
@@ -1917,7 +1923,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             # Lane zero's view decides, so the whole warp takes one branch.
             full = _warp_shuffle(int(writer_data.contact_count[0] >= writer_data.contact_max), 0)
             if valid and full == 0:
-                provider = provider_type()
+                provider = cooperative_provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
                 provider.scan_lanes = lanes
@@ -2066,7 +2072,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             )
             needs_manifold = False
             if valid:
-                provider = provider_type()
+                provider = cooperative_provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
                 provider.scan_lanes = lanes
@@ -3555,7 +3561,6 @@ class NarrowPhase:
                 support_func=support_map_lean_accelerated if convex_support_acceleration else support_map_lean,
                 post_process_contact=post_process_minkowski_only,
                 speculative=speculative,
-                _skip_warp_shared_pairs=self._warp_convex_pairs,
                 _dense_query_packing=(
                     device_obj.is_cuda
                     and has_generic_convex_pairs
@@ -3572,7 +3577,6 @@ class NarrowPhase:
                 contact_func,
                 support_func=support_map_accelerated if convex_support_acceleration else support_map,
                 speculative=speculative,
-                _skip_warp_shared_pairs=self._warp_convex_pairs,
             )
 
         if self.split_gjk_mpr or self._warp_convex_pairs:
@@ -3663,7 +3667,11 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
+        self._mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
+            self._mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
+                enable_heightfields=has_heightfields,
+            )
             # Global contact reducer uses hardcoded BETA_THRESHOLD (0.1mm) same as shared-memory reduction
             # Slot layout: NUM_SPATIAL_DIRECTIONS spatial + 1 max-depth = VALUES_PER_KEY slots per key
             self.export_reduced_contacts_kernel = create_export_reduced_contacts_kernel(writer_func)
@@ -4098,6 +4106,7 @@ class NarrowPhase:
                             shape_collision_aabb_upper,
                             writer_data,
                             self.total_num_threads,
+                            self._warp_convex_pairs,
                         ],
                         device=device,
                         block_dim=self.block_dim,
@@ -4631,7 +4640,7 @@ class NarrowPhase:
 
                 # Mesh/heightfield-triangle contacts → same global reducer
                 wp.launch(
-                    kernel=mesh_triangle_contacts_to_reducer_kernel,
+                    kernel=self._mesh_triangle_contacts_to_reducer_kernel,
                     dim=self.total_num_threads,
                     inputs=[
                         shape_types,
