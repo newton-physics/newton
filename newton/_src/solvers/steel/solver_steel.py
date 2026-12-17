@@ -14821,6 +14821,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             ]
             # Split sweeps only update free bodies. No tree consumes their impulses.
             pending = self._propagation_body_impulses if self._split_tail is None else None
+            if not self._ordered_rows:
+                skip_free = pending is not None and self._compact_free and self._propagation_cached_gemv_kernel is None
+                inputs.extend([self._body_to_articulation, self._is_free_rigid if skip_free else None])
             outputs = [self._propagation_body_qd, pending]
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         # Compact temporal sweeps already have the free twists in place. Publish them

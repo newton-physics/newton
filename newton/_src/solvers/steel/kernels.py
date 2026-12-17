@@ -9796,6 +9796,8 @@ def accumulate_propagation_warmstart_body_impulses(
     propagation_MiJt_b: wp.array3d[float],
     propagation_impulses: wp.array2d[float],
     propagation_max_constraints: int,
+    body_to_articulation: wp.array[int],
+    is_free_rigid: wp.array[int],
     # in/out
     propagation_body_qd: wp.array2d[float],
     propagation_body_impulses: wp.array2d[float],
@@ -9815,14 +9817,23 @@ def accumulate_propagation_warmstart_body_impulses(
         return
     ba = propagation_body_a[world, row]
     bb = propagation_body_b[world, row]
+    # Independent free bodies publish their twists directly. Only the tree
+    # walk needs the pending impulses when the cached response is disabled.
+    free_a = bool(False)
+    free_b = bool(False)
+    if is_free_rigid:
+        if ba >= 0:
+            free_a = is_free_rigid[body_to_articulation[ba]] != 0
+        if bb >= 0:
+            free_b = is_free_rigid[body_to_articulation[bb]] != 0
     for k in range(6):
         if ba >= 0:
             wp.atomic_add(propagation_body_qd, ba, k, propagation_MiJt_a[world, row, k] * impulse)
-            if propagation_body_impulses:
+            if propagation_body_impulses and not free_a:
                 wp.atomic_add(propagation_body_impulses, ba, k, propagation_J_a[world, row, k] * impulse)
         if bb >= 0:
             wp.atomic_add(propagation_body_qd, bb, k, propagation_MiJt_b[world, row, k] * impulse)
-            if propagation_body_impulses:
+            if propagation_body_impulses and not free_b:
                 wp.atomic_add(propagation_body_impulses, bb, k, propagation_J_b[world, row, k] * impulse)
 
 
