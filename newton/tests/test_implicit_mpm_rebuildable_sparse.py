@@ -120,6 +120,8 @@ def test_rebuildable_sparse_node_capacity_validation(test, device):
         for value in (0, -2, True, 1.5):
             with test.subTest(name=name, value=value), test.assertRaisesRegex(ValueError, name):
                 _make_sparse_solver(model, max_active_cell_count=64, **{name: value})
+    with test.assertRaisesRegex(ValueError, r"max_active_particle_count \(2\) exceeds the model particle count \(1\)"):
+        _make_sparse_solver(model, max_active_cell_count=64, max_active_particle_count=model.particle_count + 1)
 
 
 def test_rebuildable_sparse_grid_reserves_explicit_hierarchy_capacity(test, device):
@@ -246,8 +248,13 @@ def test_compact_particle_quadrature(test, device):
         np.testing.assert_array_equal(actual.numpy(), expected)
     compare_step([0, 6])
     if separate:
+        compact.reset(state, world_mask=wp.zeros(3, dtype=wp.bool, device=device), flags=0)
+        with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
+            compact.check_sparse_grid_rebuild_status()
         compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
-    with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
+        compact.check_sparse_grid_rebuild_status()
+        replay([0, 1, 4, 7])
+    with test.assertRaisesRegex(RuntimeError, r"requires 4 slots.*increase Config\.max_active_particle_count"):
         compact.check_sparse_grid_rebuild_status()
     compact.reset(state, flags=0)
     compact.check_sparse_grid_rebuild_status()

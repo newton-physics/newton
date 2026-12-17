@@ -194,11 +194,14 @@ def _clear_sparse_grid_rebuild_status_masked(
     world_mask: wp.array[wp.bool],
     status: wp.array[wp.uint32],
     accumulated_status: wp.array[wp.uint32],
+    particle_overflow: wp.array[int],
 ):
     for world in range(world_mask.shape[0]):
         if world_mask[world]:
             status[0] = wp.uint32(0)
             accumulated_status[0] = wp.uint32(0)
+            if particle_overflow:
+                particle_overflow[0] = 0
             return
 
 
@@ -1079,10 +1082,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             Compact active particles into fixed-size PIC quadrature buffers.
             Requires a rebuildable sparse grid, grid-based strain and contacts,
             and no gradients, proxy bodies or particle density measurements.
-            Set the initial active flags before constructing the solver. Full
-            particle state stays resident and mask scans still visit every particle.
-            A step over capacity leaves particle state unchanged. Discard the
-            rollout if :meth:`check_sparse_grid_rebuild_status` reports overflow.
+            Capacity cannot exceed the model's particle count. Set the active
+            flags before constructing the solver. Construction raises
+            ``RuntimeError`` if the initial active count exceeds capacity.
+            Full particle state stays resident and scans visit every particle.
+
+            An overflowing step leaves particle state unchanged in all worlds.
+            Discard the affected rollout. A full reset or a reset selecting
+            any world clears the error reported by :meth:`check_sparse_grid_rebuild_status`.
         """
         max_leaf_node_count: int = -1
         """Maximum NanoVDB leaf-node count across all worlds.
@@ -2024,8 +2031,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 raise ValueError(
                     "max_active_particle_count does not support gradients, particle density measurements or proxy bodies."
                 )
-            if capacity > model.particle_count or model.particle_count > np.iinfo(np.int32).max:
-                raise ValueError("max_active_particle_count must fit the model's signed 32-bit particle index range.")
+            if capacity > model.particle_count:
+                raise ValueError(
+                    f"max_active_particle_count ({capacity}) exceeds the model particle count ({model.particle_count})."
+                )
+            if model.particle_count > np.iinfo(np.int32).max:
+                raise ValueError(
+                    "Compact particle evaluation requires the model particle count to fit in signed 32 bits."
+                )
             self._particle_working_set = ParticleWorkingSet(
                 model.particle_count, capacity, self._separate_worlds, model.device
             )
@@ -2189,20 +2202,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         return self._mpm_model.voxel_size
 
     def check_sparse_grid_rebuild_status(self) -> None:
-        """Raise if a rebuildable sparse grid exceeded its reserved capacity.
+        """Raise on sparse-grid rebuild failure or active particle overflow.
 
-        Rebuildable sparse-grid failures accumulate until a valid
-        :meth:`reset`. Call this method outside graph capture after replay; the
-        check synchronizes the solver device. It is a no-op when the solver has
-        no asynchronous sparse-grid status buffer.
+        Call this method outside graph capture after replay. It synchronizes
+        the solver device and is a no-op for non-rebuildable grids.
 
-        Particle capacity is shared across worlds. An overflowing step bins
-        no particles. Later steps can advance, but only a full :meth:`reset`
-        clears the recorded particle overflow.
+        Failures accumulate across worlds until a full :meth:`reset` or a
+        reset selecting any world. An overflowing step skips particle
+        integration in every world. Later steps can advance if they fit.
+        The next over-capacity step records the error again.
 
         Raises:
-            RuntimeError: If rebuild status is inspected during graph capture,
-                or if a rebuild reported a capacity or topology failure.
+            RuntimeError: If called during graph capture, if a grid rebuild
+                failed, or if the active particle count exceeded capacity.
         """
         if self._grid_status is None:
             return
@@ -2214,7 +2226,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             if required:
                 capacity = self._particle_working_set.ids.shape[0]
                 raise RuntimeError(
-                    f"Implicit MPM particle working set requires {required} slots (capacity {capacity})."
+                    f"Implicit MPM particle working set requires {required} slots (capacity {capacity}). "
+                    "To avoid overflow, increase Config.max_active_particle_count."
                 )
 
         status = int(self._grid_status.numpy()[0])
@@ -2475,10 +2488,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         ``pic`` basis, or when :attr:`Config.warmstart_mode` is ``"grid"`` or
         ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``)
         and :attr:`Config.strain_basis` is not a ``pic`` basis. A full reset clears
-        every warm-start field. Each valid reset clears sparse-grid rebuild
-        status and refreshes the previous-collider-pose cache from ``state``.
-        Only a full reset (``world_mask=None``) clears particle capacity
-        overflow. Even a mask selecting every world preserves that error.
+        every warm-start field. Each valid reset refreshes the
+        previous-collider-pose cache from ``state``.
+
+        A full reset or a mask selecting any world clears both sparse-grid
+        and particle overflow status for all worlds. This acknowledges an
+        overflow without recovering the skipped step. An all-false mask
+        preserves both errors.
+
         When present, the final mask entry selects
         global particle-backed history and collider poses whose world index is
         ``-1``.
@@ -2508,10 +2525,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if world_mask is None:
             self._clear_sparse_grid_rebuild_status()
         elif self._grid_status is not None:
+            overflow = None if self._particle_working_set is None else self._particle_working_set.overflow
             wp.launch(
                 _clear_sparse_grid_rebuild_status_masked,
                 dim=1,
-                inputs=[world_mask, self._grid_status, self._grid_accumulated_status],
+                inputs=[world_mask, self._grid_status, self._grid_accumulated_status, overflow],
                 device=self.model.device,
             )
 
