@@ -130,6 +130,9 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _SPARSE_GJK_PAIR_CAPACITY_THRESHOLD = 1_000_000
 _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
+# The planar-recovery prepass runs at low occupancy (241 registers per thread),
+# so it needs many threads per SM to hide its memory latency.
+_PLANAR_RECOVERY_THREADS_PER_SM = 256
 
 
 @wp.func
@@ -4754,7 +4757,11 @@ class NarrowPhase:
             if self.mesh_mesh_contacts_kernel is not None and self.max_mesh_mesh_pairs > 0:
                 if _mesh_recovery is not None:
                     work_device = wp.get_device(device)
-                    budget = 32 * work_device.sm_count if work_device.is_cuda else self.total_num_threads
+                    budget = (
+                        _PLANAR_RECOVERY_THREADS_PER_SM * work_device.sm_count
+                        if work_device.is_cuda
+                        else self.total_num_threads
+                    )
                     threads = min(self.max_mesh_mesh_pairs, budget)
                     wp.launch(
                         get_compute_planar_recovery_contacts(self._contact_writer),
