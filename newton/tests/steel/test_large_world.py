@@ -378,7 +378,7 @@ class TestSteelSubsteps(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_coupled_limit_response(self):
         """An active stop redistributes motion along a coupled chain."""
-        for width in (2, 4, 64):
+        for width in (2, 4, 32, 64):
             with self.subTest(width=width):
                 self._check_coupled_limits(width)
 
@@ -407,10 +407,10 @@ class TestSteelSubsteps(unittest.TestCase):
             # The first impulse drives the initially stationary second joint
             # into its stop. The same sweep must pass that motion to joint 3.
             q[1:128:width] = 0.1
-        if width > 32:
-            # Exercise a stop in the second register of the same warp lane.
-            q[32:128:width] = -0.1
-            qd[32:128:width] = -1.0
+        if width >= 32:
+            # The second stop lands in a later ballot when building the limit rows.
+            q[width // 2 : 128 : width] = -0.1
+            qd[width // 2 : 128 : width] = -1.0
         a.joint_q.assign(q)
         a.joint_qd.assign(qd)
         results = []
@@ -430,6 +430,8 @@ class TestSteelSubsteps(unittest.TestCase):
             self.assertEqual(solver._Y_world.shape[2], width if propagate else 128)
             if propagate:
                 self.assertEqual(len(solver._articulation_world_index.elements), trees)
+                if width == 32:
+                    self.assertFalse(solver._separate_limit_sizes)
             solver.step(a, z, None, None, 0.01)
             results.append(z.joint_qd.numpy()[:128].copy())
         np.testing.assert_allclose(results[1], results[0], atol=2e-5)

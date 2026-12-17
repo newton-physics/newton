@@ -311,7 +311,8 @@ _CONTACT_JACOBIAN_MAX_DOF = 10
 # Coupling endpoints whose point Jacobian is below this fraction of the link Jacobian's scale are immobile.
 _IMMOBILE_POINT_JACOBIAN_RATIO = 1.0e-5
 _JOINT_LIMIT_WARPS_PER_BLOCK = 4
-_FUSED_LIMIT_MAX_DOFS = 16  # Two candidate rows per DOF in a single warp.
+# Bound unrolled triangular solves to limit code size and register pressure.
+_FUSED_LIMIT_MAX_DOFS = 40
 # Joint types whose DOFs can carry dry joint friction rows.
 _JOINT_FRICTION_TYPES = (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.BALL), int(JointType.D6))
 # Warps (articulations) per block of the sparse mass-factor kernel, bounded by shared memory.
@@ -15391,19 +15392,22 @@ def _get_joint_limit_warp_kernel(
     base = offset64(f"{owner} * max_constraints + slot", limit_width or size)
     _ = device_arch
     # Each active lane owns a signed basis vector. Solve both triangular
-    # systems locally and read the diagonal directly from that coordinate.
+    # systems locally. Read the selected coordinate from the output so dynamic
+    # indexing does not force the unrolled solution vector into local memory.
     solve = ""
     if limit_width and size <= _FUSED_LIMIT_MAX_DOFS:
         solve = f"""
                 const float* L = factors.data + {offset64("group_idx", size * size)};
                 float y[{size}];
                 const float sign = side == 0 ? 1.0f : -1.0f;
+                #pragma unroll
                 for (int i = 0; i < {size}; ++i) {{
                     float v = i == local_dof ? sign : 0.0f;
                     for (int k = 0; k < i; ++k) v -= L[i * {size} + k] * y[k];
                     const float d = L[i * {size} + i];
                     y[i] = d == 0.0f ? 0.0f : v / d;
                 }}
+                #pragma unroll
                 for (int i = {size} - 1; i >= 0; --i) {{
                     float v = y[i];
                     for (int k = i + 1; k < {size}; ++k) v -= L[k * {size} + i] * y[k];
@@ -15411,7 +15415,7 @@ def _get_joint_limit_warp_kernel(
                     y[i] = d == 0.0f ? 0.0f : v / d;
                     response.data[{base} + i] = y[i];
                 }}
-                diagonal.data[row] = sign * y[local_dof];
+                diagonal.data[row] = sign * response.data[{base} + local_dof];
 """
     snippet = f"""
 #if defined(__CUDA_ARCH__)
