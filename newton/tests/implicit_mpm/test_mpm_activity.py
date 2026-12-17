@@ -27,9 +27,13 @@ def test_sleeping(test, device):
     dt = 0.001
     sleeping = ParticleSleeping(model, cfg, sleep_time=2 * dt)
     wake = wp.ones(3, dtype=wp.bool, device=device)
+    step_flags = wp.empty_like(model.particle_flags)
+    step_mass = wp.empty_like(model.particle_mass)
 
     def step():
         sleeping.pre_step(state, dt, wake=wake)
+        step_flags.assign(model.particle_flags)
+        step_mass.assign(model.particle_mass)
         solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
         solver.step(state, state, None, None, dt)
         sleeping.post_step(state)
@@ -52,7 +56,7 @@ def test_sleeping(test, device):
 
     wake.assign(np.array([True, False, False]))
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 1])
     sleeping.reset()
     state.mpm.particle_qd_grad.fill_(wp.mat33(np.eye(3)))
     state.mpm.particle_stress.fill_(wp.mat33(np.eye(3)))
@@ -66,8 +70,11 @@ def test_sleeping(test, device):
     )
     before = [a.numpy().copy() for a in fields]
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 0])
-    np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 0, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 0])
+    np.testing.assert_array_equal(step_mass.numpy(), [1, 0, 1])
+    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
     for a, values in zip(fields, before, strict=True):
         np.testing.assert_array_equal(a.numpy()[1:], values[1:])
 
@@ -80,13 +87,10 @@ def test_sleeping(test, device):
     replay()
     test.assertGreater(state.particle_q.numpy()[2, 0], before[0][2, 0])
     state.particle_f.zero_()
-    sleeping.restore()
-    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
     sleeping.reset()
     state.particle_qd.fill_(wp.vec3(1.0, 0.0, 0.0))
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 1])
     solver.check_sparse_grid_rebuild_status()
 
     # A direct request keeps the other occupants awake even after the requester leaves.
@@ -102,9 +106,8 @@ def test_sleeping(test, device):
     state.particle_q.assign(positions)
     for expected in (1, 1, 0):
         sleeping.pre_step(state, dt, wake=wake)
-        sleeping.post_step(state)
         test.assertEqual(model.particle_flags.numpy()[1], expected)
-    sleeping.restore()
+        sleeping.post_step(state)
 
 
 class TestMPMActivity(unittest.TestCase):

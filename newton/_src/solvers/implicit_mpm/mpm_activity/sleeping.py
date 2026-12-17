@@ -191,15 +191,15 @@ class ParticleSleeping:
     .. experimental::
 
         For standalone, in-place PIC on sparse or fixed grids with grid strain and contact bases.
-        This helper exclusively owns model flags, masses and inverse masses until
-        :meth:`restore`. It assumes settled initial and reset states. Supply a wake
+        The helper saves the original model flags and masses at construction and
+        restores them after each step. It assumes settled initial and reset states. Supply a wake
         mask covering swept colliders, contact margins and unsettled material.
         A narrow mask can change contact forces and sleeping can suppress creep.
 
     For a fixed grid, construct the solver with all particles that may wake
     active before calling :meth:`pre_step`. The initial grid bounds never grow.
-    For a rebuildable sparse grid, call :meth:`pre_step` and :meth:`post_step`
-    once before construction if the initial active set must fit a capacity.
+    For a rebuildable sparse grid with a bounded initial active set, construct
+    the solver between :meth:`pre_step` and :meth:`post_step` so it sees the mask.
 
     Before each step call :meth:`pre_step`, notify the solver
     with ``ModelFlags.PARTICLE_PROPERTIES``, then call :meth:`post_step` after
@@ -317,7 +317,7 @@ class ParticleSleeping:
         )
 
     def post_step(self, state: newton.State) -> None:
-        """Restore positions, velocities and velocity gradients of the support layer."""
+        """Restore support state and model properties so sleeping particles stay visible between steps."""
         wp.launch(
             _restore_support,
             self._model.particle_count,
@@ -332,6 +332,7 @@ class ParticleSleeping:
             ],
             device=self._model.device,
         )
+        self.restore()
 
     def reset(self, world_mask: wp.array[wp.bool] | None = None) -> None:
         """Clear only the settling timers for the selected worlds.
@@ -357,7 +358,7 @@ class ParticleSleeping:
             )
 
     def restore(self) -> None:
-        """Return the original model arrays after the final post_step. Notify the solver before reusing it."""
+        """Restore the saved particle flags, masses and inverse masses on the model."""
         self._model.particle_flags.assign(self._flags)
         self._model.particle_mass.assign(self._mass)
         self._model.particle_inv_mass.assign(self._inv_mass)
