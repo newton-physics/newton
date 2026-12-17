@@ -5966,7 +5966,7 @@ class ModelBuilder:
                 supported features and other differences.
         """
         if importer == "native":
-            from ..solvers.mujoco.import_mjcf_native import parse_mjcf  # noqa: PLC0415
+            from ..utils.import_mjcf_native import parse_mjcf  # noqa: PLC0415
         elif importer == "legacy":
             from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
         else:

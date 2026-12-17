@@ -110,7 +110,7 @@ def _run(importer, modules, pattern):
             return add_mjcf(builder, *args, **{**kwargs, "importer": importer})
 
         parser = importlib.import_module(
-            "newton._src.solvers.mujoco.import_mjcf_native" if importer == "native" else "newton._src.utils.import_mjcf"
+            "newton._src.utils.import_mjcf_native" if importer == "native" else "newton._src.utils.import_mjcf"
         ).parse_mjcf
         stack.enter_context(mock.patch.object(newton.ModelBuilder, "add_mjcf", counted(method)))
         for module in modules:

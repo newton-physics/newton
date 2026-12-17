@@ -17,29 +17,21 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import warp as wp
 
-from ...core import quat_between_axes
-from ...core.types import MAXVAL, Axis, AxisType, Transform
-from ...exceptions import NewtonWarning
-from ...geometry import Mesh, ShapeFlags
-from ...geometry.types import Heightfield
-from ...sim import BodyFlags, JointTargetMode, JointType, ModelBuilder
-from ...sim.enums import friction_mode_from_condim
-from ...sim.model import Model
-from ...utils.deprecation import warn_deprecation
-from ...utils.import_mjcf import _AXIS_PARALLEL_TOLERANCE, _HINGE_ANCHOR_TOLERANCE, _common_hinge_anchor
-from ...utils.import_utils import (
-    clamp_imported_opacity,
-    collapse_massless_fixed_root_joints,
-    sanitize_name,
-    sanitize_xml_content,
-)
-from . import dcmotor
-from .collision_masks import (
+from ..core import quat_between_axes
+from ..core.types import MAXVAL, Axis, AxisType, Transform
+from ..exceptions import NewtonWarning
+from ..geometry import Mesh, ShapeFlags
+from ..geometry.types import Heightfield
+from ..sim import BodyFlags, JointTargetMode, JointType, ModelBuilder
+from ..sim.enums import friction_mode_from_condim
+from ..sim.model import Model
+from ..solvers.mujoco import dcmotor
+from ..solvers.mujoco.collision_masks import (
     add_mjcf_body_collision_filters,
     compile_collision_masks,
     set_mjcf_joint_collision_filter,
 )
-from .constants import (
+from ..solvers.mujoco.constants import (
     _DISABLE_FLAGS,
     _ENABLE_FLAGS,
     _FLAG_DEFAULTS,
@@ -47,19 +39,35 @@ from .constants import (
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
 )
-from .enums import CtrlSource, CtrlType, EqType, TrnType, _geom_types, _joint_dof_count, _transmission_types
-from .equality import _add_equality_constraint
-from .mjcf_finalize import (
+from ..solvers.mujoco.enums import (
+    CtrlSource,
+    CtrlType,
+    EqType,
+    TrnType,
+    _geom_types,
+    _joint_dof_count,
+    _transmission_types,
+)
+from ..solvers.mujoco.equality import _add_equality_constraint
+from ..solvers.mujoco.mjcf_finalize import (
     _finalize_native_actuator_ranges,
     _finalize_native_core_parameters,
     _finalize_native_tendon_spring_lengths,
     _finalize_native_weld_poses,
 )
-from .mjcf_parameters import _read_native_parameters, _register_native_attributes
-from .solver_mujoco import SolverMuJoCo
-from .utils import (
+from ..solvers.mujoco.mjcf_parameters import _read_native_parameters, _register_native_attributes
+from ..solvers.mujoco.solver_mujoco import SolverMuJoCo
+from ..solvers.mujoco.utils import (
     import_mujoco_module,
     mjc_add_equality_loop_joint,
+)
+from .deprecation import warn_deprecation
+from .import_mjcf import _AXIS_PARALLEL_TOLERANCE, _HINGE_ANCHOR_TOLERANCE, _common_hinge_anchor
+from .import_utils import (
+    clamp_imported_opacity,
+    collapse_massless_fixed_root_joints,
+    sanitize_name,
+    sanitize_xml_content,
 )
 
 if TYPE_CHECKING:
@@ -1224,7 +1232,7 @@ def parse_mjcf(
         placement = placement * wp.transform(wp.vec3(), axis_rotation)
     gravity_rotation = axis_rotation if override_root_xform else placement.q
     if path_resolver is not None:
-        from ...utils.import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
+        from .import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
 
         root, _ = _load_and_expand_mjcf(source, path_resolver)
         source = ET.tostring(root, encoding="unicode")
