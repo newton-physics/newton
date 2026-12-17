@@ -36,8 +36,6 @@ _FOOTPRINT_TOLERANCE = wp.constant(1.0e-5)
 _ESCAPE_MAX_CELLS = wp.constant(64)
 """Most grid cells under a buried shape whose normals select its escape direction; larger shapes escape along +Z."""
 
-_cast_func = wp.func(inline=False) if tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 18) else wp.func
-
 
 @wp.func
 def _cell_normals(field: HeightfieldData, elevations: wp.array[float], row: int, col: int):
@@ -273,7 +271,7 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         support_func, create_support_map_function(support_func, use_precomputed_center=True)
     )
 
-    @_cast_func
+    @wp.func(inline=False)
     def recover(
         terrain: Any,
         shape: Any,
