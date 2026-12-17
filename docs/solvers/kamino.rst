@@ -625,15 +625,21 @@ Coulomb friction bound grow with the pin's radial load, as for a pin of radius
 ``r`` turning in a bushing with friction coefficient ``mu``
 (``joint_friction_load = mu * r``). The bound of a step adds
 ``joint_friction_load`` times the joint's reaction force normal to its axis in
-the previous step, capped at ``joint_friction_radial_force_limit`` [N]. A
-positive value creates the friction constraint even without
-:attr:`~newton.Model.joint_friction`. PADMM and SCC support it; LOX rejects a
-nonzero value. This bearing model is separate from SolverSteel's
-``steel:joint_friction_load_coefficient``, and neither solver reads the other's
-attribute. No USD schema declares these attributes, but when they are registered
-before import, the USD importer reads authored ``newton:joint_friction_load`` and
-``newton:joint_friction_radial_force_limit`` values on joint prims, and the MJCF
-importer reads attributes of the same names on ``<joint>`` elements.
+the previous step, capped at ``joint_friction_radial_force_limit`` [N]. That
+force is zero in a step from a state without joint constraint forces, such as a
+new state or one that :meth:`~newton.solvers.SolverKamino.reset` wrote, so only
+:attr:`~newton.Model.joint_friction` bounds that step. A positive value creates
+the friction constraint even without :attr:`~newton.Model.joint_friction`, and a
+negative :attr:`~newton.Model.joint_friction` then counts as zero. PADMM and SCC
+support it; LOX rejects a nonzero value. This bearing model is separate from
+SolverSteel's ``steel:joint_friction_load_coefficient``, and neither solver
+reads the other's attribute.
+
+Set both attributes through the builder's custom attributes or on the finalized
+model, and announce later edits with
+:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`. The MJCF importer reads
+attributes of the same names on ``<joint>`` elements. No USD attribute is
+defined for them yet.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a

@@ -729,20 +729,19 @@ class TestSolverKaminoJointFrictionDominantArmature(NewtonTestCase):
                     np.testing.assert_allclose(velocities[stop_steps + 1 :], 0.0, atol=1.0e-2 * decrement)
 
 
-def _build_loaded_pin(
+def _add_loaded_pin(
+    builder: newton.ModelBuilder,
     friction: float,
-    friction_load: float,
     *,
-    radial_force_limit: float = float("inf"),
+    axis: newton.Axis = newton.Axis.Y,
+    mass: float = _BODY_MASS,
     revolute: bool = True,
     kinematic: bool = False,
-) -> newton.Model:
-    """Create a radially loaded horizontal pin, or a slider for joint-type validation."""
-    builder = newton.ModelBuilder()
-    SolverKamino.register_custom_attributes(builder)
+) -> None:
+    """Add a world with a body pinned to the world at its center of mass, carrying its weight."""
     builder.begin_world()
     body = builder.add_link(
-        mass=_BODY_MASS,
+        mass=mass,
         inertia=[
             _BODY_PRINCIPAL_INERTIA,
             0.0,
@@ -758,9 +757,23 @@ def _build_loaded_pin(
         is_kinematic=kinematic,
     )
     add_joint = builder.add_joint_revolute if revolute else builder.add_joint_prismatic
-    joint = add_joint(-1, body, axis=newton.Axis.Y, friction=friction)
+    joint = add_joint(-1, body, axis=axis, friction=friction)
     builder.add_articulation([joint])
     builder.end_world()
+
+
+def _build_loaded_pin(
+    friction: float,
+    friction_load: float,
+    *,
+    radial_force_limit: float = float("inf"),
+    revolute: bool = True,
+    kinematic: bool = False,
+) -> newton.Model:
+    """Create a radially loaded horizontal pin, or a slider for joint-type validation."""
+    builder = newton.ModelBuilder()
+    SolverKamino.register_custom_attributes(builder)
+    _add_loaded_pin(builder, friction, revolute=revolute, kinematic=kinematic)
     model = builder.finalize(device=test_context.device)
     model.joint_friction_load.assign([friction_load])
     model.joint_friction_radial_force_limit.assign([radial_force_limit])
@@ -876,6 +889,48 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
         model = builder.finalize(device=test_context.device)
         np.testing.assert_allclose(model.joint_friction_load.numpy(), [0.2])
         np.testing.assert_allclose(model.joint_friction_radial_force_limit.numpy(), [5.0])
+
+    def test_only_the_radial_force_of_each_world_raises_its_bound(self):
+        """An axial load leaves the bound at the base friction, and each world reads its own joint reaction."""
+        friction, friction_load, heavy_mass = 0.1, 0.1, 3.0
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        # Gravity pulls along the first pin's axis and across the second's.
+        _add_loaded_pin(builder, friction, axis=newton.Axis.Z)
+        _add_loaded_pin(builder, friction, axis=newton.Axis.Y, mass=heavy_mass)
+        model = builder.finalize(device=test_context.device)
+        model.joint_friction_load.fill_(friction_load)
+        bounds = np.array([friction, friction + friction_load * heavy_mass * 9.81])
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=2, dt=DT)
+        control = model.control()
+        control.joint_f.assign(bounds + 1.0)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=3, dt=DT, control=control)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques, np.broadcast_to(-bounds, (3, 2)), atol=1.0e-2, rtol=0.0)
+
+    def test_negative_base_friction_adds_nothing_to_the_loaded_bound(self):
+        """A negative ``joint_friction`` counts as zero, as it does on a DoF without a load coefficient."""
+        friction_load = 0.1
+        bound = friction_load * _BODY_MASS * 9.81
+        model = _build_loaded_pin(-0.1, friction_load)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        # No radial force is known in the first step, so the joint is frictionless and follows the torque.
+        state, _, velocities, friction_torques = _rollout(solver, model, state, steps=1, dt=DT, joint_force=0.05)
+        self.assertGreater(velocities[0, 0], 0.0)
+        self.assertAlmostEqual(friction_torques[0, 0], 0.0, delta=1.0e-6)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=3, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_friction_load_attributes_declare_their_notify_flag(self):
+        """Edits of either attribute are announced with the flag that covers ``joint_friction``."""
+        model = _build_loaded_pin(0.1, 0.1)
+        for name in ("joint_friction_load", "joint_friction_radial_force_limit"):
+            with self.subTest(attribute=name):
+                self.assertEqual(model.get_attribute_notify_flags(name), newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
     def test_runtime_update_accepts_friction_on_an_immovable_joint(self):
         """A joint without a dynamic body has no rows, so friction on it needs no row at runtime either."""

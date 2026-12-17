@@ -683,6 +683,8 @@ def _build_joint_friction_bounds(
     A DoF with load-dependent friction ``f_load_j`` adds it times the joint's radial force of the
     previous step, capped at ``f_load_force_max_j``. Only revolute DoFs set ``f_load_j``; their
     kinematic rows 1 and 2 hold the reaction forces normal to the rotation axis (joint-frame Y, Z).
+    A negative ``f_j`` adds no friction: it creates no row by itself, and counts as zero on a row
+    that ``f_load_j`` creates.
     """
     jid = wp.tid()
     wid = model_joints_wid[jid]
@@ -695,7 +697,7 @@ def _build_joint_friction_bounds(
     for j in range(num_rows):
         axis = model_joints_friction_cts_axis[friction_start + j]
         dof = dof_start + axis
-        friction = model_joints_f_j[dof]
+        friction = wp.max(model_joints_f_j[dof], 0.0)
         load_coefficient = model_joints_f_load_j[dof]
         if load_coefficient > 0.0:
             kin = model_joints_kinematic_cts_offset[jid]

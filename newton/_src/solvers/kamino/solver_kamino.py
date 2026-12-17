@@ -1716,19 +1716,24 @@ class SolverKamino(SolverBase, CouplingInterface):
           ``joint_friction + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
           where ``F_r`` is the magnitude of the joint's reaction force normal to its axis in the
           previous step. Axial force and bending moments do not contribute. A positive value
-          creates the friction constraint even when :attr:`~newton.Model.joint_friction` is zero.
+          creates the friction constraint even when :attr:`~newton.Model.joint_friction` is not
+          positive, and a negative :attr:`~newton.Model.joint_friction` then counts as zero.
+          ``F_r`` is zero in a step from a state without joint constraint forces, such as a new
+          state or one that :meth:`reset` wrote, so only ``joint_friction`` bounds that step.
         - ``joint_friction_radial_force_limit`` [N], default ``inf``: largest radial force that
           ``joint_friction_load`` multiplies. It must be positive.
 
         This is a bearing model with a coefficient in meters, separate from
         ``steel:joint_friction_load_coefficient`` of :class:`~newton.solvers.SolverSteel`, which
         follows the PhysX articulation law ``c (|F| + |T|)`` over the full transmitted force and
-        torque; each solver reads only its own attribute. No USD schema declares these
-        attributes, but when they are registered before import, the USD importer reads authored
-        ``newton:joint_friction_load`` and ``newton:joint_friction_radial_force_limit`` values on
-        revolute joint prims, and the MJCF importer reads ``joint_friction_load`` and
-        ``joint_friction_radial_force_limit`` attributes on ``<joint>`` elements. They can also be
-        assigned on the finalized model. The LOX backend only accepts a zero
+        torque; each solver reads only its own attribute.
+
+        Set the attributes through the builder's custom attributes or assign them on the
+        finalized model. After editing them on a model that a solver already uses, call
+        :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`,
+        which validates the new values. The MJCF importer reads ``joint_friction_load`` and
+        ``joint_friction_radial_force_limit`` attributes on ``<joint>`` elements. No USD
+        attribute is defined for them yet. The LOX backend only accepts a zero
         ``joint_friction_load``.
 
         .. experimental::
@@ -1786,24 +1791,18 @@ class SolverKamino(SolverBase, CouplingInterface):
                     default=0.0,
                 )
             )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="joint_friction_load",
-                assignment=Model.AttributeAssignment.MODEL,
-                frequency=Model.AttributeFrequency.JOINT_DOF,
-                dtype=wp.float32,
-                default=0.0,
+        # Load-dependent joint friction
+        for name, default in (("joint_friction_load", 0.0), ("joint_friction_radial_force_limit", float("inf"))):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                    assignment=Model.AttributeAssignment.MODEL,
+                    frequency=Model.AttributeFrequency.JOINT_DOF,
+                    dtype=wp.float32,
+                    default=default,
+                )
             )
-        )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="joint_friction_radial_force_limit",
-                assignment=Model.AttributeAssignment.MODEL,
-                frequency=Model.AttributeFrequency.JOINT_DOF,
-                dtype=wp.float32,
-                default=float("inf"),
-            )
-        )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1937,6 +1936,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             ValueError: If ``joint_friction_load`` is invalid or unsupported by the backend.
         """
         if not flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            return
+        if not hasattr(self.model, "joint_friction_load"):
             return
         unsupported = SolverKamino._find_unsupported_joint_friction_load(
             self.model, self._config.dynamics_solver == "lox"
