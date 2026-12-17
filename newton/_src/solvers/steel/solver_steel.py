@@ -258,9 +258,6 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
-# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
-# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block-size range of the serial kernels, whose threads each walk one articulation (or one row of it).
@@ -1508,7 +1505,7 @@ def _mfgs_block_shared_bytes(
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
-    total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
+    total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
     if pair_cache:
