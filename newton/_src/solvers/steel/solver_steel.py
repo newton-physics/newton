@@ -3040,11 +3040,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 largest row norm of its group, which drops such a direction in every orientation of the loop: the
                 plane normal of a planar loop, or on a spatial loop such as a Sarrus linkage a hinge normal that no
                 joint of the loop turns. Its trajectories differ from ``"world"`` on every loop-closed model, and it
-                is less robust on some: a closure ladder resting on the ground, which the default sweep does not hold
-                in either basis, went non-finite with ``"eig"`` where ``"world"`` stayed finite, and a Sarrus linkage
-                tilted off the world axes lost kinetic energy with ``"eig"`` as it passed through its straight-link
-                configuration while its closure gap stayed small (``"world"`` loses energy there only untilted).
-                Check a scene before switching it. The
+                is less robust on some: a Sarrus linkage tilted off the world axes lost kinetic energy with ``"eig"``
+                as it passed through its straight-link configuration while its closure gap stayed small (``"world"``
+                loses energy there only untilted). Check a scene before switching it. The
                 basis applies to the matrix-free and pre-elimination closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
