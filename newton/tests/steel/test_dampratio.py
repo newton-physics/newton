@@ -136,6 +136,33 @@ def test_ball_actuator_armature_matches_native_compile(test, device):
     np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
 
 
+def test_ball_drive_with_its_first_axis_off_consumes_the_ratio(test, device):
+    """Consume a ball drive's ratio when only later axes resolve it, as SolverMuJoCo does, so a kd edit survives."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = """<mujoco><worldbody><body name="root" pos="0 0 1"><joint name="r" type="ball"/>
+    <geom type="box" size="0.1 0.15 0.2" pos="0.05 0 0" mass="1"/></body></worldbody>
+    <actuator><position joint="r" kp="60" dampratio="0.8"/></actuator></mujoco>"""
+    resolved = []
+    for first in (SolverMuJoCo, SolverSteel):
+        with test.subTest(first=first.__name__):
+            model = _model(xml, device)
+            mode = model.joint_target_mode.numpy()
+            mode[0] = int(newton.JointTargetMode.NONE)
+            model.joint_target_mode.assign(mode)
+            first(model)
+            kd = model.joint_target_kd.numpy()
+            test.assertEqual(float(kd[0]), 0.0)
+            test.assertTrue(np.all(kd[1:] > 0.0))
+            np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -kd[2], rtol=1e-6)
+            resolved.append(kd)
+            kd[1] = 0.0
+            model.joint_target_kd.assign(kd)
+            SolverSteel(model)
+            np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
+    np.testing.assert_allclose(resolved[1], resolved[0], rtol=1e-5)
+
+
 def test_inactive_joint_target_armature_is_ignored(test, device):
     """Leave out armature of a joint-target row whose DOF's mode does not drive it, as SolverMuJoCo does."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -316,6 +343,10 @@ for _name, _func in (
     (
         "test_ball_actuator_armature_matches_native_compile",
         test_ball_actuator_armature_matches_native_compile,
+    ),
+    (
+        "test_ball_drive_with_its_first_axis_off_consumes_the_ratio",
+        test_ball_drive_with_its_first_axis_off_consumes_the_ratio,
     ),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
