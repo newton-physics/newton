@@ -2375,10 +2375,11 @@ class CollisionPipeline:
                 instead of one fused kernel; faster when many mesh edges are near other shapes.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
                 are no heightfields. Ignored when ``narrow_phase`` is provided. Graph capture needs
-                :func:`warp.is_conditional_graph_supported`; contacts equal the fused kernel's only
-                with ``deterministic``. Defaults to ``False``.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` (default) sizes
-                the list to the device.
+                :func:`warp.is_conditional_graph_supported`; outside a graph, each wave synchronizes
+                with the host. Contacts equal the fused kernel's only with ``deterministic``.
+                Defaults to ``False``.
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, at least 256. ``None``
+                (default) sizes the list to the device.
 
         .. experimental::
 

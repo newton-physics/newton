@@ -3405,9 +3405,10 @@ class NarrowPhase:
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
-                are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` sizes it to the
-                device, capped by what the mesh pairs can produce.
+                are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`;
+                outside a graph, each wave synchronizes with the host.
+            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, at least 256. ``None`` sizes
+                it to the device, capped by what the mesh pairs can produce.
         """
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
@@ -3990,12 +3991,14 @@ class NarrowPhase:
             self.mesh_plane_block_counts = None
 
     def _allocate_mesh_sdf_wave(self, device, capacity: int | None, max_mesh_edges: int | None) -> MeshSdfWaveData:
+        # A wave that cannot hold one chunk never advances.
         if capacity is None:
             capacity = _MESH_SDF_WAVE_EDGES_PER_SM * device.sm_count
             if max_mesh_edges is not None:
                 capacity = min(capacity, self.max_mesh_mesh_pairs * 2 * max_mesh_edges)
-        # A wave that cannot hold one chunk never advances.
-        capacity = max(int(capacity), MESH_SDF_WAVE_CHUNK_EDGES)
+            capacity = max(capacity, MESH_SDF_WAVE_CHUNK_EDGES)
+        elif capacity < MESH_SDF_WAVE_CHUNK_EDGES:
+            raise ValueError(f"mesh_sdf_wave_capacity must be at least {MESH_SDF_WAVE_CHUNK_EDGES}, got {capacity}")
         wave = MeshSdfWaveData()
         wave.chunk_offsets = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
         wave.resume = wp.zeros(_MESH_SDF_WAVE_CULL_WARPS_PER_SM * device.sm_count, dtype=wp.int32, device=device)

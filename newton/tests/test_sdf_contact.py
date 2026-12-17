@@ -221,7 +221,6 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
 
 def _collide_fields(pipeline, state, contacts, *, graph=False):
     if graph:
-        pipeline.collide(state, contacts)
         with wp.ScopedCapture() as capture:
             pipeline.collide(state, contacts)
         contacts.rigid_contact_count.zero_()
@@ -280,32 +279,39 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
         builder.replicate(world, 4)
         flat = builder.finalize()
 
-        for name, model in (("stack", stack), ("flat", flat)):
+        graphs = (False, True) if wp.is_conditional_graph_supported() else (False,)
+        # The stack covers one wave and many; the slabs cover a fitting, an overflowing, and no flat list.
+        scenes = (("stack", stack, ((None, None), (256, None))), ("flat", flat, ((256, None), (256, 1), (256, 0))))
+        for name, model, cases in scenes:
             state = model.state()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state)
             fused = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             expected_count, expected = _collide_fields(fused, state, fused.contacts())
             test.assertGreater(expected_count, 0)
-            # Default list; one chunk per wave; flat list overflowing or absent. Reduction in the search kernel and in its own kernel.
-            cases = [(None, None), (256, None), (256, 1), (256, 0)]
-            graphs = (False, True) if wp.is_conditional_graph_supported() else (False,)
-            for (capacity, flat_capacity), split, graph in itertools.product(cases, (False, True), graphs):
-                with test.subTest(scene=name, capacity=capacity, flat_capacity=flat_capacity, split=split, graph=graph):
-                    pipeline = newton.CollisionPipeline(
-                        model,
-                        deterministic=wp.DeterministicMode.RUN_TO_RUN,
-                        mesh_sdf_waves=True,
-                        mesh_sdf_wave_capacity=capacity,
-                    )
-                    narrow = pipeline.narrow_phase
-                    test.assertTrue(narrow._mesh_sdf_waves)
-                    narrow._mesh_sdf_wave_split_contacts = split
-                    if flat_capacity is not None:
-                        narrow._mesh_sdf_wave.flat_capacity = flat_capacity
-                    count, arrays = _collide_fields(pipeline, state, pipeline.contacts(), graph=graph)
-                    test.assertEqual(count, expected_count)
-                    for values, expected_values in zip(arrays, expected, strict=True):
-                        np.testing.assert_array_equal(values, expected_values)
+            # Reduction in the search kernel and in its own kernel.
+            for (capacity, flat_capacity), split in itertools.product(cases, (False, True)):
+                pipeline = newton.CollisionPipeline(
+                    model,
+                    deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                    mesh_sdf_waves=True,
+                    mesh_sdf_wave_capacity=capacity,
+                )
+                narrow = pipeline.narrow_phase
+                test.assertTrue(narrow._mesh_sdf_waves)
+                narrow._mesh_sdf_wave_split_contacts = split
+                if flat_capacity is not None:
+                    narrow._mesh_sdf_wave.flat_capacity = flat_capacity
+                for graph in graphs:
+                    with test.subTest(
+                        scene=name, capacity=capacity, flat_capacity=flat_capacity, split=split, graph=graph
+                    ):
+                        count, arrays = _collide_fields(pipeline, state, pipeline.contacts(), graph=graph)
+                        test.assertEqual(count, expected_count)
+                        for values, expected_values in zip(arrays, expected, strict=True):
+                            np.testing.assert_array_equal(values, expected_values)
+            if name == "stack":
+                with test.assertRaises(ValueError):
+                    newton.CollisionPipeline(model, mesh_sdf_waves=True, mesh_sdf_wave_capacity=255)
             if name == "flat":
                 # Only mesh-based recovery turns these normals to the slab face.
                 np.testing.assert_allclose(np.abs(expected[4][:, 0]), 1.0, atol=2.0e-5)
