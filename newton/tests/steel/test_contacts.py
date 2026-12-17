@@ -4,6 +4,7 @@
 """Contact controls, contact forces, restitution and paired responses of SolverSteel."""
 
 import itertools
+import math
 import unittest
 import warnings
 
@@ -32,6 +33,8 @@ from newton._src.solvers.steel.kernels import (
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
     RADIUS,
+    _build_four_bar,
+    _build_mixed_response_model,
     _build_plane_model,
     _build_sparse_contact_friction_model,
     _diagonal_inertia,
@@ -2818,6 +2821,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -3986,100 +3990,6 @@ for _fn in (
     )
 
 
-def _build_mixed_response_model(
-    device,
-    world_count=1,
-    *,
-    dof_count=13,
-    friction=0.0,
-    restitution=0.0,
-    static_plane=False,
-    static_support=False,
-    free_body_first=False,
-    free_body_velocity_limit=None,
-):
-    """Build one serial articulation contacting one free rigid body.
-
-    ``static_support`` rests the free body on a static ledge that clears the arm, so the free body also
-    produces matrix-free contact rows. ``free_body_first`` builds the free body before the articulation,
-    which packs the world DOFs free-body first. ``free_body_velocity_limit`` caps the free body's linear
-    and angular velocity [m/s, rad/s], producing matrix-free velocity-limit rows once exceeded.
-    ``static_plane`` adds a ground plane under the free body.
-    """
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    if free_body_velocity_limit is not None:
-        SolverSteel.register_custom_attributes(builder)
-    builder.default_shape_cfg.density = 1000.0
-    builder.default_shape_cfg.ke = 1.0e5
-    builder.default_shape_cfg.kd = 1.0e3
-    builder.default_shape_cfg.mu = friction
-    builder.default_shape_cfg.restitution = restitution
-    builder.default_shape_cfg.margin = 0.0
-    builder.default_shape_cfg.gap = 0.0
-
-    def add_free_body():
-        custom_attributes = None
-        if free_body_velocity_limit is not None:
-            custom_attributes = {
-                "steel:rigid_body_max_linear_velocity": free_body_velocity_limit,
-                "steel:rigid_body_max_angular_velocity": free_body_velocity_limit,
-            }
-        box = builder.add_link(
-            xform=wp.transform(wp.vec3(0.7, 0.0, 0.5695), wp.quat_identity()), custom_attributes=custom_attributes
-        )
-        builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.05)
-        builder.add_articulation([builder.add_joint_free(parent=-1, child=box)])
-        if static_support:
-            builder.add_shape_box(
-                -1,
-                xform=wp.transform(wp.vec3(0.7, 0.11, 0.47), wp.quat_identity()),
-                hx=0.05,
-                hy=0.05,
-                hz=0.05,
-            )
-
-    if free_body_first:
-        add_free_body()
-    arm = builder.add_link()
-    builder.add_shape_box(arm, hx=0.4, hy=0.05, hz=0.02)
-    joints = [
-        builder.add_joint_revolute(
-            parent=-1,
-            child=arm,
-            axis=wp.vec3(0.0, 1.0, 0.0),
-            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()),
-            child_xform=wp.transform(wp.vec3(-0.4, 0.0, 0.0), wp.quat_identity()),
-        )
-    ]
-    parent = arm
-    for index in range(dof_count - 1):
-        child = builder.add_link(
-            mass=0.05,
-            inertia=wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3),
-            lock_inertia=True,
-        )
-        joints.append(
-            builder.add_joint_revolute(
-                parent=parent,
-                child=child,
-                axis=(newton.Axis.X, newton.Axis.Y, newton.Axis.Z)[index % 3],
-            )
-        )
-        parent = child
-    builder.add_articulation(joints)
-    builder.set_joint_mimic(joints[1], joints[0])
-
-    if not free_body_first:
-        add_free_body()
-    if static_plane:
-        builder.add_shape_plane(plane=(0.0, 0.0, 1.0, -0.53))
-    if world_count == 1:
-        return builder.finalize(device=device)
-    replicated = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    replicated.replicate(builder, world_count, spacing=(3.0, 0.0, 0.0))
-    return replicated.finalize(device=device)
-
-
 def _run_mixed_response(
     kernel,
     *,
@@ -4309,7 +4219,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         builder.add_joint_fixed(parent=-1, child=root)
         body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.69)), is_kinematic=True)
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         pipeline = newton.CollisionPipeline(model)
@@ -4337,7 +4247,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         body = builder.add_link()
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         builder.add_joint_revolute(parent=-1, child=body, axis=(0.0, 1.0, 0.0))
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_dof_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         state_in, state_out = model.state(), model.state()
@@ -4457,8 +4367,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     model = builder.finalize(device=device)
 
     # The specialized owners have no momentum sweep, so the option must route around them.
-    test.assertTrue(SolverSteel(model)._local_internal_fast_path)
-    general = SolverSteel(model, nesterov_momentum=True)
+    test.assertTrue(SolverSteel(model, enable_joint_limits=False)._local_internal_fast_path)
+    general = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     for name in ("_local_internal_fast_path", "_paired_factor_coordinates", "_sparse_diagonal_contact_solve"):
         test.assertFalse(getattr(general, name), name)
     test.assertIsNone(general._sparse_mass_matrix_size)
@@ -4580,6 +4490,137 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
         np.testing.assert_array_equal(mf_e[mf_limits], 0.0)
 
 
+def test_nesterov_momentum_velocity_matches_impulses_on_a_closure(test, device):
+    """Keep the velocity equal to the one the impulses imply on two redundant bearings of a hinge pin."""
+    builder = _build_four_bar()
+    closure = builder.joint_count - 1
+    along_pin = wp.transform(wp.vec3(0.0, 0.04, 0.0), wp.quat_identity())
+    with test.assertWarnsRegex(newton.NewtonWarning, "another joint already connects these bodies"):
+        builder.add_joint_ball(
+            parent=builder.joint_parent[closure],
+            child=builder.joint_child[closure],
+            parent_xform=wp.transform_multiply(builder.joint_X_p[closure], along_pin),
+            child_xform=wp.transform_multiply(builder.joint_X_c[closure], along_pin),
+        )
+    model = builder.finalize(device=device)
+    state, control = model.state(), model.control()
+    q = state.joint_q.numpy()
+    q[:3] = (0.41, -0.7, 0.23)
+    state.joint_q.assign(q)
+    qd = state.joint_qd.numpy()
+    qd[:3] = (0.3, 0.2, 0.1)
+    state.joint_qd.assign(qd)
+    target = control.joint_target_q.numpy()
+    target[0] = 0.6
+    control.joint_target_q.assign(target)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    for iterations in (16, 512):
+        with test.subTest(iterations=iterations):
+            solver = SolverSteel(model, iterations=iterations, nesterov_momentum=True)
+            solver.step(state, model.state(), control, None, 0.01)
+            count = int(solver._constraint_count.numpy()[0])
+            test.assertEqual(count, 6)
+            dofs = solver._world_dof_indices.numpy()[0]
+            response = solver._Y_world.numpy()[0, :count].astype(np.float64)
+            impulses = solver._impulses.numpy()[0, :count].astype(np.float64)
+            initial = solver._v_hat.numpy()[dofs].astype(np.float64)
+            # The redundant rows can carry opposing impulses. Scale the roundoff bound before cancellation.
+            scale = np.max(np.abs(initial) + np.abs(impulses) @ np.abs(response))
+            np.testing.assert_allclose(
+                solver._v_out.numpy()[dofs],
+                initial + impulses @ response,
+                atol=32 * np.finfo(np.float32).eps * scale,
+                rtol=0,
+            )
+
+
+def test_nesterov_momentum_keeps_warm_patch_traction_in_a_card_house(test, device):
+    """Hold two inclined cards on a bridge supported by two other pairs for two seconds at four sweeps."""
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    material = newton.ModelBuilder.ShapeConfig(mu=0.7, density=0.002 / (0.094 * 0.064 * 0.0007))
+    builder.add_ground_plane(cfg=material)
+
+    def card(y, z, pitch, yaw):
+        rotation = wp.quat_from_axis_angle(wp.vec3(1, 0, 0), math.radians(pitch)) * wp.quat_from_axis_angle(
+            wp.vec3(0, 0, 1), math.radians(yaw)
+        )
+        body = builder.add_body(xform=wp.transform(wp.vec3(0, y, z), rotation))
+        builder.add_shape_box(body, hx=0.047, hy=0.032, hz=0.00035, cfg=material)
+
+    def pair(y, z, skew=0):
+        for side in (1, -1):
+            card(y - side * 0.01375, z, side * 65, side * skew)
+
+    pair(-0.035, 0.029)
+    pair(0.035, 0.029)
+    card(0, 0.05848, 0, 90)
+    pair(0, 0.08775, 0.5)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(
+        model,
+        iterations=4,
+        contact_warmstart=True,
+        nesterov_momentum=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    state, output = model.state(), model.state()
+    control, contacts = model.control(), pipeline.contacts()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    start = state.body_q.numpy()[:, :3]
+    dt = 1 / 480
+    pipeline.collide(state, contacts, dt=dt)
+    with wp.ScopedCapture(device=model.device) as capture:
+        for _ in range(8):
+            pipeline.collide(state, contacts, dt=dt)
+            solver.step(state, output, control, contacts, dt)
+            state, output = output, state
+    for _ in range(120):
+        wp.capture_launch(capture.graph)
+    solver.check_constraint_capacity()
+    shift = np.linalg.norm(state.body_q.numpy()[:, :3] - start, axis=1)
+    test.assertLess(shift.max(), 0.005)
+
+
+def test_nesterov_momentum_fingertips_hold_an_off_center_bar(test, device):
+    """Hold a bar against gravity's 0.094 N m torque with two 1 cm torsional patches."""
+    builder = newton.ModelBuilder()
+    for side in (-1, 1):
+        pose = wp.transform(wp.vec3(0, side * 0.022, 0.5), wp.quat_identity())
+        finger = builder.add_link(xform=pose)
+        builder.add_shape_sphere(finger, radius=0.012, cfg=newton.ModelBuilder.ShapeConfig(density=2700, mu=0.8))
+        joint = builder.add_joint_prismatic(
+            -1, finger, parent_xform=pose, axis=(0, side, 0), target_q=-0.004, target_ke=3000, target_kd=50
+        )
+        builder.add_articulation([joint])
+    bar = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0, 0.5), wp.quat_identity()))
+    builder.add_shape_box(bar, hx=0.12, hy=0.01, hz=0.025, cfg=newton.ModelBuilder.ShapeConfig(density=500, mu=0.8))
+    model = builder.finalize(device=device)
+    for radius in (0.01, 0.0):
+        with test.subTest(radius=radius):
+            set_torsion_radius(model, radius)
+            solver = SolverSteel(
+                model, iterations=8, nesterov_momentum=True, contact_gap_gate=0.005, contact_torsion_device=True
+            )
+            pipeline = newton.CollisionPipeline(model)
+            contacts, control = pipeline.contacts(), model.control()
+            state, output = model.state(), model.state()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            tilt = []
+            for _ in range(21):
+                for _substep in range(4):
+                    pipeline.collide(state, contacts, dt=1 / 240)
+                    solver.step(state, output, control, contacts, 1 / 240)
+                    state, output = output, state
+                x, y, z, w = state.body_q.numpy()[bar, 3:]
+                tilt.append(np.degrees(np.arcsin(np.clip(2 * (x * z - w * y), -1.0, 1.0))))
+            if radius:
+                test.assertLess(np.max(np.abs(tilt)), 5.0)
+            else:
+                test.assertLess(np.min(tilt), -45.0)
+
+
 class TestSteelNesterovMomentum(unittest.TestCase):
     pass
 
@@ -4590,6 +4631,9 @@ for _name in (
     "test_nesterov_momentum_restarts_on_an_opposing_correction",
     "test_nesterov_momentum_restarts_when_friction_starts",
     "test_nesterov_momentum_skips_velocity_limit_rows",
+    "test_nesterov_momentum_velocity_matches_impulses_on_a_closure",
+    "test_nesterov_momentum_keeps_warm_patch_traction_in_a_card_house",
+    "test_nesterov_momentum_fingertips_hold_an_off_center_bar",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 

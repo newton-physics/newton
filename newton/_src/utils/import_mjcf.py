@@ -19,12 +19,17 @@ from ..core.types import Axis, AxisType, Sequence, Transform, vec10
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
 from ..geometry.types import Heightfield
-from ..geometry.utils import compute_aabb, compute_inertia_box, compute_inertia_box_mesh, remesh_convex_hull
+from ..geometry.utils import (
+    _principal_inertia_box,
+    compute_aabb,
+    compute_inertia_box_mesh,
+    remesh_convex_hull,
+)
 from ..sim import JointTargetMode, JointType, ModelBuilder
 from ..sim.enums import friction_mode_from_condim
 from ..sim.model import Model
 from ..solvers.mujoco import dcmotor
-from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
+from ..solvers.mujoco.collision_masks import compile_collision_masks
 from ..solvers.mujoco.constants import (
     DEFAULT_LIMIT_SOLREF,
     SOLREF_MODE_FORCE_SPACE,
@@ -39,7 +44,6 @@ from ..solvers.mujoco.utils import (
     mjc_parse_polycoef,
     solref_invalid_mask,
 )
-from ..usd.schemas import solref_to_stiffness_damping
 from .deprecation import warn_deprecation
 from .heightfield import load_heightfield_elevation
 from .import_utils import (
@@ -51,7 +55,7 @@ from .import_utils import (
     sanitize_xml_content,
     should_show_collider,
 )
-from .mesh import load_meshes_from_file
+from .mesh import _normalize_rows, _scale_mirrors, load_meshes_from_file
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +277,7 @@ def _mesh_mass_properties(
     if mass < _MJ_MINVAL:
         return None
     sums = relative.sum(axis=1)
-    second = np.einsum("fi,fj->fij", sums, sums) + np.einsum("fvi,fvj->fij", relative, relative)
+    second = np.einsum("fi,fj->fij", sums, sums) + relative.transpose(0, 2, 1) @ relative
     second = (weights[:, None, None] * second).sum(axis=0) / (12.0 if mode == "shell" else 20.0)
     return mass, com, np.trace(second) * np.eye(3) - second
 
@@ -292,14 +296,28 @@ def _has_inconsistent_orientation(vertices: np.ndarray, faces: np.ndarray) -> bo
     Returns:
         Whether MuJoCo would reject the mesh's faces for ``inertia="exact"``.
     """
-    vertices = np.asarray(vertices, dtype=np.float64)
+    vertices = np.ascontiguousarray(vertices, dtype=np.float64).reshape(-1, 3) + 0.0
     faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if len(faces) == 0:
+        return False
     triangles = vertices[faces]
     areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
-    _, unique = np.unique(vertices, axis=0, return_inverse=True)
-    faces = unique.reshape(-1)[faces[areas > np.sqrt(_MJ_MINVAL)]]
-    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    return len(np.unique(edges, axis=0)) < len(edges)
+    faces = faces[areas > np.sqrt(_MJ_MINVAL)]
+    if len(faces) == 0:
+        return False
+    vertex_keys = vertices.view(np.dtype((np.void, 3 * vertices.itemsize))).ravel()
+    _, unique = np.unique(vertex_keys, return_inverse=True)
+    faces = unique.astype(np.int64, copy=False)[faces]
+    stride = np.int64(len(vertices) + 1)
+    edges = np.concatenate(
+        (
+            faces[:, 0] * stride + faces[:, 1],
+            faces[:, 1] * stride + faces[:, 2],
+            faces[:, 2] * stride + faces[:, 0],
+        )
+    )
+    edges.sort()
+    return bool(np.any(edges[1:] == edges[:-1]))
 
 
 def _parse_mesh_ref_pose(mesh_attrib: dict[str, str], label: str) -> tuple[np.ndarray, np.ndarray]:
@@ -338,10 +356,17 @@ def _apply_mesh_ref_pose(
     ).reshape(3, 3)
     vertices = ((vertices - refpos) @ rotation) * scaling
     if normals is not None:
-        normals = (normals @ rotation) / scaling
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            normals = _normalize_rows((normals @ rotation) / np.asarray(scaling, dtype=np.float64))
     return vertices, normals
+
+
+def _orient_mesh_faces(faces: np.ndarray, scaling: np.ndarray) -> np.ndarray:
+    """Reverse the triangle winding when ``scaling`` mirrors the mesh, keeping faces outward."""
+    if not _scale_mirrors(scaling):
+        return faces
+    faces = np.asarray(faces)
+    return faces.reshape(-1, 3)[:, [0, 2, 1]].reshape(faces.shape)
 
 
 def _undo_mesh_ref_pose(
@@ -353,6 +378,50 @@ def _undo_mesh_ref_pose(
         dtype=np.float64,
     ).reshape(3, 3)
     return (np.asarray(vertices, dtype=np.float64) / scaling) @ rotation.T + refpos
+
+
+def _mjcf_primitive_shell_inertia(geom_type: str, size: Sequence[float]) -> tuple[float, np.ndarray]:
+    """Return a primitive's surface area [m^2] and its shell's principal inertia per unit mass [m^2], as MuJoCo computes them."""
+    if geom_type == "sphere":
+        r = size[0]
+        return 4.0 * np.pi * r**2, np.full(3, 2.0 * r**2 / 3.0)
+    if geom_type in ("capsule", "cylinder"):
+        r, h = size[0], size[1]
+        # Caps: a sphere split into two hemispheres, or two disks; side: an open tube.
+        cap_area = (4.0 if geom_type == "capsule" else 2.0) * np.pi * r**2
+        area = cap_area + 4.0 * np.pi * r * h
+        m_cap, m_side = cap_area / area, 1.0 - cap_area / area
+        axial = m_side * r**2
+        transverse = m_side * (6.0 * r**2 + 4.0 * h**2) / 12.0
+        if geom_type == "capsule":
+            axial += 2.0 * m_cap * r**2 / 3.0
+            transverse += m_cap * (2.0 * r**2 / 3.0 + (h + r / 2.0) ** 2 - r**2 / 4.0)
+        else:
+            axial += m_cap * r**2 / 2.0
+            transverse += m_cap * (r**2 / 4.0 + h**2)
+        return area, np.array([transverse, transverse, axial])
+    if geom_type == "box":
+        l = 2.0 * np.asarray(size[:3], dtype=np.float64)
+        face_area = np.array([l[1] * l[2], l[0] * l[2], l[0] * l[1]])  # face pair normal to each axis
+        area = 2.0 * face_area.sum()
+        inertia = np.zeros(3)
+        for k in range(3):
+            m = 2.0 * face_area[k] / area
+            for a in range(3):
+                # Plate about its own centroid plus the offset of the face pair along k.
+                inertia[a] += m * ((l @ l - l[k] ** 2) / 12.0 if a == k else l[3 - a - k] ** 2 / 12.0 + l[k] ** 2 / 4.0)
+        return area, inertia
+    # Ellipsoid: MuJoCo's Thomsen area, and the inertia of a thin layer between two solid ellipsoids.
+    r = np.asarray(size[:3], dtype=np.float64)
+    p = 1.6075
+    area = 4.0 * np.pi * (((r[0] * r[1]) ** p + (r[1] * r[2]) ** p + (r[2] * r[0]) ** p) / 3.0) ** (1.0 / p)
+
+    def solid(radii):
+        sq = radii**2
+        return np.prod(radii) * (sq.sum() - sq)
+
+    outer = r + 1.0e-6
+    return area, (solid(outer) - solid(r)) / (5.0 * (np.prod(outer) - np.prod(r)))
 
 
 def _default_path_resolver(base_dir: str | None, file_path: str) -> str:
@@ -747,6 +816,9 @@ def parse_mjcf(
             See :ref:`custom_attributes` for details on custom attributes. If False (default), position/velocity
             actuators use :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.JOINT_TARGET` mode where control comes
             from :attr:`newton.Control.joint_target_q` and :attr:`newton.Control.joint_target_qd`.
+            When multiple position actuators share one joint target, the last supplies both gains.
+            A velocity actuator takes precedence for damping regardless of order. Use ``ctrl_direct=True``
+            to keep independent actuator controls in MuJoCo.
             A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator is folded into the
             joint-target drive, so the targets stay in joint units: the actuator is imported with unit gear, ``kp``,
             ``kv``, ``damping`` and ``armature`` are scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange``
@@ -825,16 +897,11 @@ def parse_mjcf(
     # Bit 1 in one MJCF file may describe different shapes than bit 1 in
     # another. Give every add_mjcf() call a domain so those equal numbers are
     # not mistaken for one shared collision rule. The domain is only a source
-    # label; it does not enable or disable collisions.
+    # label; it does not enable or disable collisions. Use the index of the
+    # first shape this call can add: shape index ranges never overlap, so the
+    # ID is unique, and builder merges offset it like any shape reference.
     collision_mask_domain_key = "mujoco:collision_mask_domain"
-    collision_mask_domain_attr = builder.custom_attributes[collision_mask_domain_key]
-    collision_mask_domain = (
-        max(
-            (int(value) for value in collision_mask_domain_attr.values.values()),
-            default=MUJOCO_COLLISION_MASK_DOMAIN_UNSET,
-        )
-        + 1
-    )
+    collision_mask_domain = builder.shape_count
 
     # Process custom attributes defined for different kinds of shapes, bodies, joints, etc.
     builder_custom_attr_shape: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
@@ -1434,7 +1501,7 @@ def parse_mjcf(
                 transformed_meshes.append(
                     Mesh(
                         vertices=vertices,
-                        indices=mesh.indices,
+                        indices=_orient_mesh_faces(mesh.indices, scaling),
                         normals=normals,
                         uvs=mesh.uvs,
                         compute_inertia=mesh.has_inertia and compute_exact,
@@ -1457,7 +1524,9 @@ def parse_mjcf(
             vertices, normals, mesh_asset["refpos"], mesh_asset["refquat"], scaling
         )
 
-        if faces is None:
+        if faces is not None:
+            faces = _orient_mesh_faces(faces, scaling)
+        else:
             hull_vertices, faces = remesh_convex_hull(vertices, maxhullvert=maxhullvert)
             if normals is not None or texcoords is not None:
                 source_index_by_vertex = {}
@@ -1708,6 +1777,7 @@ def parse_mjcf(
     ):
         shape_builder = builder if target_builder is None else target_builder
         shapes = []
+        name_key = (label_prefix, body_name, just_visual)
         for geo_count, geom in enumerate(geoms):
             geom_class = geom.attrib.get("class")
             if geom_class is not None and is_ignored_class(geom_class):
@@ -1716,7 +1786,19 @@ def parse_mjcf(
             geom_attrib = merge_attrib(geom_defaults.get("geom", {}), geom.attrib, tag="geom")
 
             raw_geom_name = geom.attrib.get("name")
-            geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}{'_visual' if just_visual else ''}")
+            geom_name = geom_attrib.get("name")
+            if geom_name is None:
+                # Keep the usual index unless another list (e.g. a <frame>) or an authored geom has the label.
+                taken = used_geom_names.setdefault(label_prefix, set())
+                suffix = "_visual" if just_visual else ""
+                geom_name = f"{body_name}_geom_{geo_count}{suffix}"
+                if geom_name in taken:
+                    # Otherwise take the lowest unused index; every index below the hint is taken.
+                    index = next_geom_index.get(name_key, 0)
+                    while (geom_name := f"{body_name}_geom_{index}{suffix}") in taken:
+                        index += 1
+                    next_geom_index[name_key] = index + 1
+                taken.add(geom_name)
             geom_type = geom_attrib.get("type", "sphere")
             fit_to_mesh = False
             if "mesh" in geom_attrib:
@@ -1762,12 +1844,23 @@ def parse_mjcf(
                 geom_density = 0.0
                 geom_mass_explicit = None
 
+            primitive_shell_inertia = geom_attrib.get("shellinertia", "false").lower() == "true" and geom_type in {
+                "sphere",
+                "capsule",
+                "cylinder",
+                "ellipsoid",
+                "box",
+            }
+            if primitive_shell_inertia and not (np.isfinite(geom_density) and geom_density >= 0.0):
+                # The shape gets no density below, so validate it here like ShapeConfig would.
+                raise ValueError(f"density must be finite and >= 0 (got {geom_density}).")
+
             shape_cfg = builder.default_shape_cfg.copy()
             # Keep floor colliders in MuJoCo's default visible groups.
             shape_cfg.is_visible = visible or (not just_visual and geom_type == "plane" and 0 <= geom_group <= 2)
             shape_cfg.has_shape_collision = not just_visual
             shape_cfg.has_particle_collision = not just_visual
-            shape_cfg.density = geom_density
+            shape_cfg.density = 0.0 if primitive_shell_inertia else geom_density
 
             # Respect MJCF contype/conaffinity=0: disable automatic broadphase contacts
             # while keeping the shape as a collider for explicit <pair> contacts.
@@ -1795,20 +1888,6 @@ def parse_mjcf(
 
             if "condim" in geom_attrib:
                 shape_cfg.friction_mode = friction_mode_from_condim(int(geom_attrib["condim"]))
-
-            # MJCF solref also fills shape_material_ke/kd via the lossy
-            # conversion for back-compat with the legacy
-            # convert_solref(ke, kd, 1, 1) round-trip; raw solref is
-            # preserved in mujoco.solref by the registered
-            # mjcf_attribute_name="solref". See docs/solvers/mujoco.rst
-            # > "Shape-material contact stiffness and damping".
-            if "solref" in geom_attrib:
-                solref = parse_vec(geom_attrib, "solref", (0.02, 1.0))
-                geom_ke, geom_kd = solref_to_stiffness_damping(solref)
-                if geom_ke is not None:
-                    shape_cfg.ke = geom_ke
-                if geom_kd is not None:
-                    shape_cfg.kd = geom_kd
 
             # MuJoCo 3.9 margin/gap match shape_margin/shape_gap (identity import).
             # legacy_margin_gap=True restores the pre-3.9 mj_margin - mj_gap form.
@@ -1906,18 +1985,46 @@ def parse_mjcf(
                     scaling = np.asarray(mesh_assets[mesh_name]["scale"]) * scale
                     maxhullvert = mesh_assets[mesh_name].get("maxhullvert", mesh_maxhullvert)
 
-                    # The AABB fit uses the geometry; the inertia-box fit uses the mode's mass properties.
                     m_meshes = load_mesh_asset_geometry(mesh_name, scaling, maxhullvert)
                     # Combine all sub-meshes into one vertex array for fitting.
                     all_vertices, all_faces = _combine_meshes(m_meshes)
 
                     fitscale = parse_float(geom_attrib, "fitscale", 1.0)
 
+                    # Both fits work in the mesh's principal-axis frame from the mode's mass
+                    # properties, as mjCMesh::FitGeom does on the mesh MuJoCo has moved to it.
+                    properties = mesh_inertia(mesh_name, scaling, maxhullvert, m_meshes)
+                    if properties is None:
+                        # MuJoCo rejects the mesh (mesh_inertia() warns); keep the exact volume's box.
+                        com, half_extents, principal_rot = compute_inertia_box_mesh(all_vertices, all_faces.flatten())
+                    else:
+                        # mesh_inertia() has already applied MuJoCo's volume threshold, so skip
+                        # compute_inertia_box()'s larger cutoff, which would give small meshes a
+                        # zero-size inertia box and leave their AABB fit in the mesh frame.
+                        com, half_extents, principal_rot = _principal_inertia_box(*properties)
+                    # Sort half-extents so the largest is last (Z), matching MuJoCo's
+                    # convention where capsule/cylinder axis aligns with Z.
+                    he_arr = np.array([*half_extents])
+                    sort_order = np.argsort(he_arr)
+                    he = he_arr[sort_order]
+
+                    # The columns of rot_mat are the principal axes in the mesh frame, in
+                    # eigenvalue order; reorder them to match the sorted half-extents,
+                    # so the axis with the largest half-extent becomes the geom's Z.
+                    rot_mat = np.array(wp.quat_to_matrix(principal_rot)).reshape(3, 3)
+                    sorted_mat = rot_mat[:, sort_order]
+                    if np.linalg.det(sorted_mat) < 0:
+                        sorted_mat[:, 0] = -sorted_mat[:, 0]
+                    fit_rot = wp.quat_from_matrix(wp.mat33(*sorted_mat.flatten().tolist()))
+                    com = np.array([*com], dtype=np.float64)
+                    center = com
+
                     if fitaabb:
-                        # AABB mode: compute axis-aligned bounding box.
-                        aabb_min, aabb_max = compute_aabb(all_vertices)
-                        center = (aabb_min + aabb_max) / 2.0
+                        # AABB mode: compute the bounding box in the principal-axis frame.
+                        principal_vertices = (np.asarray(all_vertices, dtype=np.float64) - com) @ sorted_mat
+                        aabb_min, aabb_max = compute_aabb(principal_vertices)
                         half_sizes = (aabb_max - aabb_min) / 2.0
+                        center = com + sorted_mat @ ((aabb_min + aabb_max) / 2.0)
 
                         if geom_type == "sphere":
                             geom_size = np.array([np.max(half_sizes)]) * fitscale
@@ -1933,28 +2040,9 @@ def parse_mjcf(
                             if verbose:
                                 logger.warning("unsupported fit type %s for %s", geom_type, geom_name)
                             fit_to_mesh = False
-
-                        if fit_to_mesh:
-                            # Shift the geom origin to the AABB center.
-                            center_offset = wp.vec3(*center)
-                            tf = tf * wp.transform(center_offset, wp.quat_identity())
                     else:
                         # Equivalent inertia box mode (default): compute the box whose inertia tensor
-                        # matches the mesh's in its inertia mode, as mjCMesh::FitGeom does.
-                        properties = mesh_inertia(mesh_name, scaling, maxhullvert, m_meshes)
-                        if properties is None:
-                            # MuJoCo rejects the mesh (mesh_inertia() warns); keep the exact volume's box.
-                            com, half_extents, principal_rot = compute_inertia_box_mesh(
-                                all_vertices, all_faces.flatten()
-                            )
-                        else:
-                            com, half_extents, principal_rot = compute_inertia_box(*properties)
-                        # Sort half-extents so the largest is last (Z), matching MuJoCo's
-                        # convention where capsule/cylinder axis aligns with Z.
-                        he_arr = np.array([*half_extents])
-                        sort_order = np.argsort(he_arr)
-                        he = he_arr[sort_order]
-
+                        # matches the mesh's in its inertia mode.
                         if geom_type == "sphere":
                             geom_size = np.array([np.mean(he)]) * fitscale
                         elif geom_type in {"capsule", "cylinder"}:
@@ -1971,21 +2059,10 @@ def parse_mjcf(
                                 logger.warning("unsupported fit type %s for %s", geom_type, geom_name)
                             fit_to_mesh = False
 
-                        if fit_to_mesh:
-                            # Rotate the geom so that its axes are the principal axes. The
-                            # columns of rot_mat are the principal axes in the mesh frame, in
-                            # eigenvalue order; reorder them to match the sorted half-extents,
-                            # so the axis with the largest half-extent becomes the geom's Z.
-                            rot_mat = np.array(wp.quat_to_matrix(principal_rot)).reshape(3, 3)
-                            sorted_mat = rot_mat[:, sort_order]
-                            if np.linalg.det(sorted_mat) < 0:
-                                sorted_mat[:, 0] = -sorted_mat[:, 0]
-                            fit_rot = wp.quat_from_matrix(wp.mat33(*sorted_mat.flatten().tolist()))
-
-                            # Shift the geom origin to the mesh COM and rotate to
-                            # the principal-axis frame.
-                            center_offset = wp.vec3(*com)
-                            tf = tf * wp.transform(center_offset, fit_rot)
+                    if fit_to_mesh:
+                        # Shift the geom origin to the fitted center and rotate to the
+                        # principal-axis frame.
+                        tf = tf * wp.transform(wp.vec3(*center), fit_rot)
 
             geom_shape_start = len(shapes)
             if geom_type == "sphere":
@@ -2204,6 +2281,24 @@ def parse_mjcf(
             if shape_builder is builder and raw_geom_name and len(shapes) > geom_shape_start:
                 # Preserve the first shape for multi-part meshes and visual/collider copies.
                 raw_geom_name_to_idx.setdefault(raw_geom_name, shapes[geom_shape_start])
+
+            if primitive_shell_inertia and link >= 0 and not shape_builder.body_lock_inertia[link]:
+                if geom_type in {"capsule", "cylinder"}:
+                    shell_size = (geom_radius, geom_height)
+                elif geom_type == "sphere":
+                    shell_size = geom_size[:1]
+                else:
+                    shell_size = geom_size
+                # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
+                if min(shell_size) > 0.0:
+                    unit_area, unit_inertia = _mjcf_primitive_shell_inertia(geom_type, shell_size)
+                    shell_mass = float(
+                        geom_mass_explicit if geom_mass_explicit is not None else geom_density * unit_area
+                    )
+                    if shell_mass > 0.0:
+                        inertia = wp.mat33(np.diag(unit_inertia * shell_mass))
+                        shape_builder._update_body_mass(link, shell_mass, inertia, tf.p, tf.q)
+                    explicit_mass_handled = geom_mass_explicit is not None
 
             # Handle explicit mass: compute inertia using existing functions, add to body.
             # Visual geoms can still contribute authored mass when parse_visuals=True.
@@ -2741,6 +2836,17 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    def authored_geom_names(elements) -> set[str]:
+        """Names of the geoms in elements and their nested frames, which all share one label prefix."""
+        names = set()
+        # A stack, not recursion, so deeply nested frames cannot hit the recursion limit.
+        stack = list(elements)
+        while stack:
+            element = stack.pop()
+            names.update(geom.attrib["name"] for geom in element.findall("geom") if "name" in geom.attrib)
+            stack.extend(element.findall("frame"))
+        return names
+
     def parse_body(
         body,
         parent,
@@ -2797,6 +2903,7 @@ def parse_mjcf(
             infer_body_inertia_from_geoms = True
         # Build XPath-style hierarchical label path for this body
         body_label_path = f"{parent_label_path}/{body_name}" if parent_label_path else body_name
+        used_geom_names.setdefault(body_label_path, set()).update(authored_geom_names([body]))
         body_pos = parse_vec(body_attrib, "pos", (0.0, 0.0, 0.0))
         body_ori = parse_orientation(body_attrib)
 
@@ -3773,9 +3880,11 @@ def parse_mjcf(
     # Used to resolve equality constraints and actuators that reference entities by their short name.
     body_name_to_idx: dict[str, int] = {}
     site_name_to_idx: dict[str, int] = {}
-    # Spatial tendons need exact authored names within this import, without label aliases.
+    # Spatial tendons and contact pairs need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
+    # Per name stem, the lowest index that may still be unused (every index below it is taken).
+    next_geom_index: dict[tuple[str, str, bool], int] = {}
     joint_name_to_idx: dict[str, int] = {}
     raw_joint_name_to_idx: dict[str, int] = {}
 
@@ -3784,6 +3893,9 @@ def parse_mjcf(
 
     # Build the root label path: "{model_name}/worldbody" or just "worldbody"
     root_label_path = f"{articulation_label}/worldbody" if articulation_label else "worldbody"
+    # Geom names taken per label prefix. Authored ones are added before any name is generated, since a
+    # generated "{body}_geom_{i}" must not repeat one that comes later; parse_body adds each body's.
+    used_geom_names = {root_label_path: authored_geom_names(root.findall("worldbody"))}
 
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)
     for world in root.findall("worldbody"):
@@ -3902,8 +4014,14 @@ def parse_mjcf(
     # Only parse contact pairs if custom attributes are registered
     has_pair_attrs = "mujoco:pair_geom1" in builder.custom_attributes
 
+    # Authored geom names, also of geoms that are not imported (e.g. through ignore_classes).
+    file_geom_names = {geom.attrib["name"] for geom in root.iter("geom") if "name" in geom.attrib}
+
     def _find_shape_idx(name: str) -> int | None:
         """Look up shape index by name, supporting hierarchical labels (e.g. "prefix/geom_name")."""
+        # An authored name means only that geom, if imported: a site or generated label elsewhere can end the same way.
+        if name in file_geom_names:
+            return raw_geom_name_to_idx.get(name)
         for idx in range(start_shape_count, len(builder.shape_label)):
             label = builder.shape_label[idx]
             if label == name or label.endswith(f"/{name}"):
@@ -4447,7 +4565,7 @@ def parse_mjcf(
                             # overwriting it with this position actuator's kv, since the velocity actuator's
                             # kv takes precedence for velocity control.
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
-                        elif current_mode == int(JointTargetMode.NONE):
+                        elif current_mode in (int(JointTargetMode.NONE), int(JointTargetMode.POSITION)):
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
                             builder.joint_target_kd[dof_idx] = kv
 

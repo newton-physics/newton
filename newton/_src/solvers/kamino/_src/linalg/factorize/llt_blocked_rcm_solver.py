@@ -22,8 +22,6 @@ to the factorization buffer ``L``. They are exposed as read-only properties
 for debugging/introspection.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Callable
 from typing import Any
@@ -65,7 +63,7 @@ __all__ = ["LLTBlockedRCMSolver"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 @wp.kernel
@@ -250,6 +248,13 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         if self._L is None:
             raise ValueError("The factorization array has not been allocated!")
         return self._L
+
+    @property
+    def A_hat(self) -> wp.array:
+        """The permuted copies of the matrices factorized by the last :meth:`compute`."""
+        if self._A_hat is None:
+            raise ValueError("The permuted matrix array has not been allocated!")
+        return self._A_hat
 
     @property
     def y(self) -> wp.array:

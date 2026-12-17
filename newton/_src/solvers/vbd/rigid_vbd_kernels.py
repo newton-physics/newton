@@ -51,6 +51,7 @@ from newton._src.solvers.vbd.interval_arithmetic import (
     rigid_point_plane_signed_distance_interval,
 )
 
+from ..tendon_kernels import TendonElasticity
 from .tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
 
 wp.set_module_options({"enable_backward": False})
@@ -1867,6 +1868,7 @@ def _evaluate_rigid_contact_for_body(
     offset_a_local: wp.vec3,
     offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
+    geometric_depth: float,
     normal_primal_k: float,
     f_n: float,
     lam_n: float,
@@ -1882,7 +1884,14 @@ def _evaluate_rigid_contact_for_body(
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
     The caller applies the normal law and activity rule and passes ``normal_primal_k``, ``f_n``,
-    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and metric.
+    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and
+    metric. ``geometric_depth`` is the unstabilized penetration ``C_n``: the stabilization offset
+    in the constraint value ``f_n`` is built from does not mark when the surfaces touch.
+
+    Normal damping strokes only over the penetration gained in this step: a contact separated at
+    the step start is damped from the moment it touches, not over the free flight before it. The
+    normal force then vanishes continuously as the penetration does, so the iterations reach a
+    fixed point even when the damper alone could stop the approach.
     The body solve calls this for its own body; :func:`evaluate_rigid_contact_normal_sliding`
     calls it for both bodies.
 
@@ -1903,9 +1912,9 @@ def _evaluate_rigid_contact_for_body(
     x_c_a_prev = contact_surface_point(X_wa_prev, cp_a_local, offset_a_local)
     x_c_b_prev = contact_surface_point(X_wb_prev, cp_b_local, offset_b_local)
 
-    # Normal approach rate from the geometric points (not the rotating anchor).
-    v_rel_n = (x_s_b_now - x_s_b_prev - x_s_a_now + x_s_a_prev) / dt
-    v_dot_n = wp.dot(contact_normal, v_rel_n)
+    # Clamp geometric closing travel directly to preserve small penetrations after free flight.
+    closing_travel = -wp.dot(contact_normal, (x_s_b_now - x_s_b_prev) - (x_s_a_now - x_s_a_prev))
+    damping_stroke = wp.max(0.0, wp.min(closing_travel, geometric_depth))
 
     # Tangential slip from the surface anchor (required for finite-radius friction).
     v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
@@ -1915,8 +1924,8 @@ def _evaluate_rigid_contact_for_body(
     n_outer = wp.outer(contact_normal, contact_normal)
     f_n_vec = contact_normal * f_n
     K_n = normal_primal_k * n_outer
-    if contact_kd > 0.0 and f_n > 0.0 and v_dot_n < 0.0:
-        f_n_vec = f_n_vec - contact_kd * v_dot_n * contact_normal
+    if contact_kd > 0.0 and f_n > 0.0 and damping_stroke > 0.0:
+        f_n_vec = f_n_vec + (contact_kd / dt) * damping_stroke * contact_normal
         K_n = K_n + (contact_kd / dt) * n_outer
 
     # Tangential friction block, applied at the surface-anchor lever.
@@ -1971,6 +1980,7 @@ def evaluate_rigid_contact_normal_sliding(
     contact_offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
     penetration_depth: float,
+    geometric_depth: float,
     normal_solve_weight: float,
     contact_material_ke: float,
     contact_tangent_rho: wp.mat22,
@@ -1983,7 +1993,9 @@ def evaluate_rigid_contact_normal_sliding(
     """Compute normal/sliding contact forces and 3x3 Hessian blocks for a contact pair.
 
     Contacts use displacement-based projected Coulomb friction.
-    Normal damping acts only while the gap closes.
+    Normal damping acts only while the gap closes, over the penetration gained since touching.
+    ``penetration_depth`` is the stabilized constraint value the normal force is built from;
+    ``geometric_depth`` is the unstabilized penetration that marks when the surfaces touch.
 
     Torsional and rolling friction contribute separate pure torques;
     see :func:`evaluate_rigid_contact_angular_friction`.
@@ -2042,6 +2054,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2066,6 +2079,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2142,17 +2156,22 @@ def _compute_body_particle_contact_force(
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts only while the gap closes.
+    Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
+    the penetration gained in this step: a contact separated at the step start is damped from the
+    moment it touches, not over the free flight before it (see
+    :func:`_evaluate_rigid_contact_for_body`).
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
     force = n * f_n
     hessian = d2E_dDdD * wp.outer(n, n)
 
-    if wp.dot(n, relative_translation) < 0.0:
+    closing_travel = -wp.dot(n, relative_translation)
+    damping_stroke = wp.max(0.0, wp.min(closing_travel, collision_radius - distance))
+    if damping_stroke > 0.0:
         damping_hessian = (kd / dt) * wp.outer(n, n)
         hessian = hessian + damping_hessian
-        force = force - damping_hessian * relative_translation
+        force = force + (kd / dt) * damping_stroke * n
 
     eps_u = friction_epsilon * dt
     friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, relative_translation, eps_u)
@@ -5301,6 +5320,7 @@ def create_accumulate_body_body_contacts_per_body():
                 rigid_contact_offset0[contact_idx],
                 rigid_contact_offset1[contact_idx],
                 contact_normal,
+                C_n,
                 normal_primal_k,
                 f_n,
                 lam_n_eff,
@@ -5479,6 +5499,7 @@ def _evaluate_body_body_contact_slot(
         cp1_offset_local,
         contact_normal,
         C_eff,
+        C_n,
         normal_solve_weight,
         material_k,
         contact_tangent_rho[contact_idx],
@@ -6216,10 +6237,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         tendon_guide_cone_seg_l: wp.array[int],
         tendon_guide_cone_seg_r: wp.array[int],
         tendon_guide_cap_ratio: wp.array[float],
-        tendon_segment_rest_length: wp.array[float],
+        tendon_segment_material_length: wp.array[float],
         tendon_segment_attachment_l_local: wp.array[wp.vec3],
         tendon_segment_attachment_r_local: wp.array[wp.vec3],
-        tendon_segment_active_compliance: wp.array[float],
+        tendon_elasticity: TendonElasticity,
         tendon_segment_active_damping: wp.array[float],
         tendon_extension_start: wp.array[float],
         tendon_other_rates: wp.array[wp.vec2],
@@ -6388,10 +6409,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
                 tendon_guide_cone_seg_l,
                 tendon_guide_cone_seg_r,
                 tendon_guide_cap_ratio,
-                tendon_segment_rest_length,
+                tendon_segment_material_length,
                 tendon_segment_attachment_l_local,
                 tendon_segment_attachment_r_local,
-                tendon_segment_active_compliance,
+                tendon_elasticity,
                 tendon_segment_active_damping,
                 tendon_extension_start,
                 tendon_other_rates,
@@ -8069,7 +8090,7 @@ def apply_rigid_soft_truncation(
     shape_body: wp.array[wp.int32],
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     pos_prev_collision_detection: wp.array[wp.vec3],
     particle_displacements: wp.array[wp.vec3],
     body_q_ref: wp.array[wp.transform],
@@ -8089,8 +8110,8 @@ def apply_rigid_soft_truncation(
     particle ids) + barycentrics, uniformly for particle/edge/face records and independent
     of the detection backend that produced them. Dense BVH rows additionally identify the
     exact rigid triangle, edge, or vertex through ``soft_contact_rigid_indices``. This is
-    the primitive-pair information required by Planar-DAT. Analytic SDF rows leave those
-    indices negative and truncate only their stored rigid surface point.
+    the primitive-pair information required by Planar-DAT. Analytic SDF rows and SDF mesh
+    rows leave those indices negative and truncate only their stored rigid surface point.
 
     Both sides of each contact are constrained against the same plane within a single
     thread, which is what preserves the separating property of the plane. One thread

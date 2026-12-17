@@ -12,11 +12,13 @@ import warp as wp
 
 import newton
 from newton._src.geometry.contact_reduction_global import (
+    MAX_DETERMINISTIC_CONTACTS,
     GlobalContactReducer,
     GlobalContactReducerData,
     export_contact_to_buffer,
 )
 from newton._src.geometry.contact_reduction_hydroelastic import HydroelasticContactReduction
+from newton._src.sim.collide import _resolve_auto_triangle_pairs, _TrianglePairCountEstimate
 from newton.solvers import SolverSemiImplicit
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -303,9 +305,8 @@ def test_default_capacity_holds_large_batches(test, device):
 
 def test_deterministic_limit_applies_only_with_reducer(test, device):
     """Limit automatic capacity to the reducer's packing range only when a reducer exists, and say so."""
-    world_count = 1400  # about 1.4M estimated slots, above the 2**20 - 1 packing limit
+    world_count = 1400  # about 1.4M estimated slots, above the 20-bit contact IDs of the default packing
     model = _tray_worlds_model(device, world_count)
-    packing_limit = (1 << 20) - 1
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", newton.NewtonWarning)
@@ -313,13 +314,32 @@ def test_deterministic_limit_applies_only_with_reducer(test, device):
             model, reduce_contacts=False, deterministic=wp.DeterministicMode.RUN_TO_RUN
         )
     test.assertIsNone(unreduced.narrow_phase.global_contact_reducer)
-    test.assertGreater(unreduced.narrow_phase.max_triangle_pairs, packing_limit)
+    estimated = unreduced.narrow_phase.max_triangle_pairs
+    test.assertGreater(estimated, (1 << 20) - 1)
 
+    # The reducer widens its contact IDs, so the estimate is kept whole.
     for kwargs in ({"deterministic": wp.DeterministicMode.RUN_TO_RUN}, {"contact_matching": "latest"}):
         with test.subTest(**kwargs):
-            with test.assertWarnsRegex(newton.NewtonWarning, r"deterministic contact reduction.*at most 1,048,575"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
                 pipeline = newton.CollisionPipeline(model, **kwargs)
-            test.assertEqual(pipeline.narrow_phase.max_triangle_pairs, packing_limit)
+            test.assertFalse([w for w in caught if "deterministic contact reduction" in str(w.message)])
+            test.assertEqual(pipeline.narrow_phase.max_triangle_pairs, estimated)
+            test.assertEqual(pipeline.narrow_phase.global_contact_reducer.deterministic_packing, 21)
+
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
+    estimate = _TrianglePairCountEstimate(packing_limit + 1, 1, 0, 0, 0, "shape counts")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", newton.NewtonWarning)
+        unclipped = _resolve_auto_triangle_pairs(
+            estimate, has_reducer=False, deterministic=True, speculative=False, hashtable_size_factor=0.25
+        )
+    test.assertEqual(unclipped, packing_limit + 1)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"deterministic contact reduction.*at most 16,777,215"):
+        clipped = _resolve_auto_triangle_pairs(
+            estimate, has_reducer=True, deterministic=True, speculative=False, hashtable_size_factor=0.25
+        )
+    test.assertEqual(clipped, packing_limit)
 
 
 class TestContactReductionOverflow(unittest.TestCase):

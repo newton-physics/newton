@@ -302,6 +302,34 @@ def test_assembled_elastic_stiffness(test, device):
                             f"actual:\n{stiffness}\nexpected:\n{expected_stiffness}"
                         ),
                     )
+            # Mixed soft and rigid particles sharing a cell keep the soft particles'
+            # restoring-strain RHS and compliance even when node-averaged E >= INFINITY.
+            mixed_strains = np.tile(np.eye(3, dtype=np.float32), (8, 1, 1))
+            mixed_strains[:4, 0, 0] = 1.1
+            state.mpm.particle_elastic_strain.assign(mixed_strains)
+            model.mpm.young_modulus.assign(np.array([1.0e4] * 4 + [1.0e15] * 4, dtype=np.float32))
+            flags = model.particle_flags.numpy().copy()
+            flags[4:] = 0
+            model.particle_flags.assign(flags)
+            solver._mpm_model.notify_particle_material_changed()
+            solver._build_elasticity_system(state, dt, pic, scratch, 1 / volume)
+            soft_only_rhs = scratch.elastic_strain_delta_field.dof_values.numpy()[0].astype(float).copy()
+            test.assertGreater(float(np.linalg.norm(soft_only_rhs)), 0.05)
+
+            flags[4:] = int(newton.ParticleFlags.ACTIVE)
+            model.particle_flags.assign(flags)
+            solver._mpm_model.notify_particle_material_changed()
+            solver._build_elasticity_system(state, dt, pic, scratch, 1 / volume)
+            rhs = scratch.elastic_strain_delta_field.dof_values.numpy()[0].astype(float)
+            np.testing.assert_allclose(rhs, soft_only_rhs, rtol=1e-5, atol=1e-6)
+            mixed_compliance = scratch.compliance_matrix.values.numpy()[0].astype(float)
+            test.assertGreater(mixed_compliance[0, 0], 0.0)
+
+            # All-rigid assembly must produce exact zero strain RHS and compliance.
+            model.mpm.young_modulus.fill_(1.0e15)
+            solver._assemble_elasticity_system(state.mpm.particle_elastic_strain, dt, pic, scratch, 1 / volume)
+            np.testing.assert_array_equal(scratch.elastic_strain_delta_field.dof_values.numpy(), 0.0)
+            np.testing.assert_array_equal(scratch.compliance_matrix.values.numpy(), 0.0)
         finally:
             if operator is not None:
                 operator.release()
@@ -1222,6 +1250,65 @@ def test_multiworld_nonlinear_convergence_is_independent(test, device):
             test.assertGreater(np.linalg.norm(results[0][0]["particle_stress"]), 1.0e-4)
 
 
+def test_multiworld_mixed_compliance_is_independent(test, device):
+    """Keep rigid world 0 bitwise invariant when world 1 enables elastic compliance."""
+    spacing = 1.25e-3
+    voxel_size = 2.5e-3
+    soft = (("young_modulus", 1.0e4), ("viscosity", 1.5), ("yield_stress", 0.0), ("friction", 0.0))
+
+    local = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(local)
+    local.add_particle_grid(
+        pos=wp.vec3(-3.5 * spacing, -3.5 * spacing, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=8,
+        dim_y=8,
+        dim_z=4,
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=1000.0 * spacing**3,
+        radius_mean=0.5 * spacing,
+        jitter=0.0,
+    )
+    scene = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(scene)
+    scene.replicate(local, 2)
+    scene.add_ground_plane()
+
+    def run(soften: bool, **config_kwargs):
+        model = scene.finalize(device=device)
+        if soften:
+            worlds = model.particle_world.numpy()
+            for name, value in soft:
+                arr = getattr(model.mpm, name).numpy()
+                arr[worlds == 1] = value
+                getattr(model.mpm, name).assign(arr)
+        config = SolverImplicitMPM.Config(voxel_size=voxel_size, separate_worlds=True, **config_kwargs)
+        solver = SolverImplicitMPM(model, config)
+        s0, s1 = model.state(), model.state()
+        for _ in range(10):
+            solver.step(s0, s1, None, None, 2.5e-3)
+            s0, s1 = s1, s0
+        return s0.particle_q.numpy().reshape(2, -1, 3)
+
+    fixed_iter = {"tolerance": 1.0e-30, "max_iterations": 40}
+    cases = [
+        ("fixed_mixed_compliance", {"grid_type": "fixed", "grid_padding": 8, **fixed_iter}),
+        ("fixed_default_tol", {"grid_type": "fixed", "grid_padding": 8}),
+    ]
+    if wp.get_device(device).is_cuda:
+        cases.append(("sparse_mixed_compliance", {"grid_type": "sparse", **fixed_iter}))
+        cases.append(("sparse_default_tol", {"grid_type": "sparse"}))
+    for label, cfg in cases:
+        with test.subTest(case=label):
+            ref = run(False, **cfg)
+            mod = run(True, **cfg)
+            test.assertGreater(float(np.abs(ref[1] - mod[1]).max()), 1.0e-4)
+            np.testing.assert_array_equal(mod[0], ref[0])
+
+
 def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16):
     local_builder = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0))
     builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
@@ -1621,6 +1708,16 @@ def test_inactive_particles_keep_frames(test, device):
         state_1.mpm.particle_transform.numpy()[::2], np.broadcast_to(np.eye(3), (model.particle_count // 2, 3, 3))
     )
 
+    # With no active particles the dense grid still needs valid bounds.
+    model.particle_flags.zero_()
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    solver.step(state_0, state_1, None, None, 0.1)
+    test.assertEqual(state_1.velocity_field.space.geometry.cell_count(), 1)
+    np.testing.assert_array_equal(state_1.particle_q.numpy(), state_0.particle_q.numpy())
+    if wp.get_device(device).is_cuda:
+        with test.assertRaisesRegex(ValueError, "initial bounds"):
+            SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="fixed"))
+
 
 def test_capped_pic_strain_grid_types(test, device):
     """Run capped particle strain on dense and fixed grids, whose partitions omit capped nodes."""
@@ -1765,11 +1862,14 @@ def test_particle_force_input(test, device):
 
 
 def test_shape_adhesion_attribute(test, device):
-    """Verify per-shape ``mpm:collider_adhesion`` reaches the collider material table."""
+    """Verify per-shape ``mpm:collider_*`` attributes reach the collider material table."""
     builder = _make_mpm_particle_builder()
     shape_attributes = (
         (-1.0, {"mpm:collider_adhesion": 0.0}),
-        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02}),
+        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02, "mpm:collider_margin": 0.03}),
+        # Zero is a value, any negative one selects the fallback.
+        (3.0, {"mpm:collider_margin": 0.0, "mpm:collider_friction": 0.0, "mpm:collider_projection_threshold": 0.0}),
+        (5.0, {"mpm:collider_margin": -2.0, "mpm:collider_friction": -2.0, "mpm:collider_projection_threshold": -2.0}),
     )
     for x, attributes in shape_attributes:
         builder.add_shape_box(
@@ -1778,20 +1878,26 @@ def test_shape_adhesion_attribute(test, device):
             hx=0.5,
             hy=0.5,
             hz=0.5,
+            cfg=newton.ModelBuilder.ShapeConfig(margin=0.011, mu=0.7),
             custom_attributes=attributes,
         )
     model = builder.finalize(device=device)
     solver = SolverImplicitMPM(model, _make_mpm_config())
 
-    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0])
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.011, 0.03, 0.0, 0.011])
+    np.testing.assert_allclose(model.shape_margin.numpy(), [0.011] * 4)
+    np.testing.assert_allclose(solver.collider_materials(0)["friction"].numpy(), [0.7, 0.7, 0.0, 0.7], rtol=1.0e-6)
+    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0, 0.0, 0.0])
 
     # a negative (default) threshold keeps the solver default, a set one is used as is
     threshold = solver.collider_materials(0)["projection_threshold"].numpy()
-    np.testing.assert_allclose(threshold, [0.01 * solver.voxel_size, 0.02], rtol=1.0e-5)
+    default_threshold = 0.01 * solver.voxel_size
+    np.testing.assert_allclose(threshold, [default_threshold, 0.02, 0.0, default_threshold], rtol=1.0e-5)
 
-    # explicit per-collider values override the shape attribute
-    solver.setup_collider(collider_adhesion=[10.0], collider_body_ids=[-1])
-    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [10.0, 10.0])
+    # Explicit per-collider values override shape attributes.
+    solver.setup_collider(collider_adhesion=[10.0], collider_margins=[0.05], collider_body_ids=[-1])
+    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), 10.0)
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), 0.05)
 
     # particles hanging under a collider fall more slowly when it is adhesive;
     # the iteration budget covers a full batch of the non-graph solver loop
@@ -1917,7 +2023,11 @@ def test_collider_face_materials(test, device):
 
     # shape-based collider: max(shape count, requested count) materials
     shape_model = _make_mpm_particle_builder()
-    for x, friction_mode in ((-1.0, newton.ShapeFrictionMode.NONE), (1.0, newton.ShapeFrictionMode.SLIDING)):
+    for x, friction_mode in (
+        (-1.0, newton.ShapeFrictionMode.NONE),
+        (1.0, newton.ShapeFrictionMode.SLIDING),
+        (3.0, newton.ShapeFrictionMode.NONE),
+    ):
         shape_model.add_shape_box(
             -1,
             xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()),
@@ -1925,17 +2035,18 @@ def test_collider_face_materials(test, device):
             hy=0.5,
             hz=0.5,
             cfg=newton.ModelBuilder.ShapeConfig(mu=0.7, friction_mode=friction_mode),
+            custom_attributes={"mpm:collider_friction": 0.4} if x < 0.0 else {},
         )
     shape_solver = SolverImplicitMPM(shape_model.finalize(device=device), _make_mpm_config())
-    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
-    # A frictionless shape gives its collider material zero friction
-    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.0, 0.7], rtol=1.0e-6)
+    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 3)
+    # MPM friction overrides even a frictionless shape; unset values retain rigid friction.
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.4, 0.7, 0.0], rtol=1.0e-6)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[1])
-    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
+    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 3)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[4])
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 4)
     face_ids = np.unique(shape_solver.collider_face_materials(0).numpy())
-    np.testing.assert_array_equal(face_ids, [0, 1])
+    np.testing.assert_array_equal(face_ids, [0, 1, 2])
     np.testing.assert_allclose(shape_solver.collider_materials(0)["adhesion"].numpy(), 7.0)
     # An explicit collider friction replaces the shape values, including the frictionless one
     shape_solver.setup_collider(collider_body_ids=[-1], collider_friction=[0.3])
@@ -3233,7 +3344,7 @@ def test_collision_triangle_pseudonormal(test, device):
 
 @wp.kernel
 def _query_average_face_normal(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     positions: wp.array[wp.vec3],
     normals: wp.array[wp.vec3],
 ):
@@ -3588,6 +3699,8 @@ def test_inactive_viscous_particles(test, device):
 
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
+    binned = solver._scratchpad.density_pic.cell_particle_indices.numpy()
+    np.testing.assert_array_equal(np.sort(binned[binned >= 0]), np.arange(8))
     np.testing.assert_array_equal(state.particle_q.numpy()[-2:], initial[-2:])
     np.testing.assert_array_equal(state.particle_qd.numpy()[-2:], 0.0)
 
@@ -3719,6 +3832,13 @@ add_function_test(
     TestImplicitMPM,
     "test_multiworld_nonlinear_convergence_is_independent",
     test_multiworld_nonlinear_convergence_is_independent,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_multiworld_mixed_compliance_is_independent",
+    test_multiworld_mixed_compliance_is_independent,
     devices=basic_devices,
 )
 

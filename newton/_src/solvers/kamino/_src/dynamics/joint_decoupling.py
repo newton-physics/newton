@@ -27,8 +27,6 @@ Both ``s`` and ``c`` are computed directly, since ``1 + c`` cancels when ``c`` t
 and ``s - 1`` cancels when ``s`` tends to ``1``.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
@@ -50,7 +48,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
