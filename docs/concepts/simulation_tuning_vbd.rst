@@ -1277,7 +1277,10 @@ surfaces and soft edges and faces. It is an option of the pipeline, not of
 fine meshes it increases contact storage and collision cost; see
 :ref:`full-surface-mesh-contact-costs`. If objects still cross between
 detections, pass the pipeline to the solver as ``collision_pipeline`` and set
-``rigid_soft_enable_dat=True`` (see :ref:`vbd-contact-handling`). Rigid-soft DAT
+``rigid_soft_enable_dat=True`` (see :ref:`vbd-contact-handling`). The solver
+then runs collision detection itself, so pass ``contacts=None`` to ``step()``.
+Rigid-soft DAT is not available with
+``integrate_with_external_rigid_solver=True``. Rigid-soft DAT
 caps the motion of every dynamic body and particle between detections, so it
 can slow fast motion; see :ref:`vbd-fail-dat-damping`.
 

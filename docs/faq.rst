@@ -543,5 +543,6 @@ triangle. Create the :class:`~newton.CollisionPipeline` with
 edges and faces; the option belongs to the collision pipeline, not to
 :class:`~newton.solvers.SolverVBD`, and only VBD consumes these contacts. If
 objects still cross the cloth between collision detections, pass the pipeline
-to :class:`~newton.solvers.SolverVBD` as ``collision_pipeline`` and set
-``rigid_soft_enable_dat=True``. See :ref:`vbd-fail-rigid-through-soft`.
+to :class:`~newton.solvers.SolverVBD` as ``collision_pipeline``, set
+``rigid_soft_enable_dat=True``, and pass ``contacts=None`` to ``step()``. See
+:ref:`vbd-fail-rigid-through-soft`.
