@@ -1921,9 +1921,7 @@ class TestMenagerie_Dynamixel2r(TestMenagerieMJCF):
     backfill_model = True
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):
-        # The MJCF doesn't author <option integrator=...>, so native picks MuJoCo's
-        # default (Euler) while SolverMuJoCo auto-selects IMPLICITFAST (#2491).
-        # Sync native to Newton's choice, as for FR3v2, Aloha and Cassie.
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
         native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
@@ -2016,6 +2014,10 @@ class TestMenagerie_TrossenVx300s(TestMenagerieMJCF):
     fk_enabled = True
     backfill_model = True
 
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
+
 
 class TestMenagerie_TrossenWx250s(TestMenagerieMJCF):
     """Trossen Robotics WidowX 250 S arm."""
@@ -2034,6 +2036,10 @@ class TestMenagerie_TrossenWxai(TestMenagerieMJCF):
     fk_enabled = True
     backfill_model = True
 
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
+
 
 class TestMenagerie_TrsSoArm100(TestMenagerieMJCF):
     """TRS SO-ARM100 arm."""
@@ -2044,9 +2050,7 @@ class TestMenagerie_TrsSoArm100(TestMenagerieMJCF):
     backfill_model = True
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):
-        # The MJCF doesn't author <option integrator=...>, so native picks MuJoCo's
-        # default (Euler) while SolverMuJoCo auto-selects IMPLICITFAST (#2491).
-        # Sync native to Newton's choice, as for FR3v2, Aloha and Cassie.
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
         native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
