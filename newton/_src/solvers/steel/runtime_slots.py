@@ -6,6 +6,7 @@
 import warp as wp
 
 from ...geometry.utils import WARP_DETERMINISM_OFF
+from ...sim.articulation import eval_fk
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -25,15 +26,26 @@ def _activate(
     velocities: wp.array[int],
     limit_index: wp.array[int],
     slot_limit_index: wp.array[int],
-    inserted: wp.array[bool],
     refresh: wp.array[int],
     phase: wp.array[int],
     fk_valid: wp.array[int],
     changed: wp.array[int],
+    shape_bodies: wp.array[int],
+    owners: wp.array[int],
+    groups: wp.array[int],
 ):
     art = wp.tid()
+    # Disable shapes in the same launch that commits membership so a retry
+    # cannot save a disabled group over the original one.
+    if art >= active.shape[0]:
+        i = art - active.shape[0]
+        b = shape_bodies[i]
+        if b >= 0:
+            owner = owners[b]
+            if owner >= 0 and not active[owner]:
+                groups[i] = 0
+        return
     value = int(active[art])
-    inserted[art] = active[art] and arts[art] == 0
     # Mask all position-limit paths, including the row-free diagonal projection.
     if slot_limit_index:
         for i in range(dofs[starts[art]], dofs[ends[art]]):
@@ -43,7 +55,7 @@ def _activate(
     if changed:
         changed[art] = 1
     refresh[art] = 1
-    if inserted[art]:
+    if active[art]:
         # Start the new instance on the same factorization cadence as a fresh tree.
         phase[art] = 0
     fk_valid[art] = 0
@@ -59,17 +71,20 @@ def _activate(
 
 
 @wp.kernel
-def _filter(
+def _prepare(
     bodies: wp.array[int],
     owners: wp.array[int],
     previous: wp.array[int],
     active: wp.array[bool],
+    inserted: wp.array[bool],
     saved: wp.array[int],
     groups: wp.array[int],
 ):
-    # Save on the falling edge only. A clone inside a capture would copy the
-    # disabled group back over its saved value on the following replay.
     i = wp.tid()
+    if i < active.shape[0]:
+        inserted[i] = active[i] and previous[i] == 0
+        return
+    i -= active.shape[0]
     b = bodies[i]
     if b < 0:
         return
@@ -80,7 +95,6 @@ def _filter(
         groups[i] = saved[i]
     else:
         saved[i] = groups[i]
-        groups[i] = 0
 
 
 @wp.kernel
@@ -121,7 +135,7 @@ def apply_membership(solver, state, active):
     if solver._connect_count or solver._mimic_count:
         raise ValueError("Runtime slots require connect and mimic constraints to be disabled")
     if m.articulation_count == 0:
-        return active
+        return
     if solver._slot_groups is None:
         solver._slot_groups = wp.empty_like(m.shape_collision_group)
         solver._slot_inserted = wp.empty_like(active)
@@ -129,23 +143,25 @@ def apply_membership(solver, state, active):
         if solver._enable_joint_limits and solver._joint_limit_sizes and not mask_in_sleep:
             solver._slot_limit_q_index = wp.empty_like(solver._joint_limit_q_index)
         m._collision_body_active = solver._slot_bodies
-    if m.shape_count:
-        wp.launch(
-            _filter,
-            dim=m.shape_count,
-            inputs=[
-                m.shape_body,
-                solver._body_to_articulation,
-                solver._slot_arts,
-                active,
-                solver._slot_groups,
-                m.shape_collision_group,
-            ],
-            device=m.device,
-        )
+    wp.launch(
+        _prepare,
+        dim=m.articulation_count + m.shape_count,
+        inputs=[
+            m.shape_body,
+            solver._body_to_articulation,
+            solver._slot_arts,
+            active,
+            solver._slot_inserted,
+            solver._slot_groups,
+            m.shape_collision_group,
+        ],
+        device=m.device,
+    )
+    # Keep the insertion edge visible until FK publishes the incoming pose.
+    eval_fk(m, state.joint_q, state.joint_qd, state, mask=solver._slot_inserted)
     wp.launch(
         _activate,
-        dim=m.articulation_count,
+        dim=m.articulation_count + m.shape_count,
         inputs=[
             active,
             m.articulation_start,
@@ -160,11 +176,13 @@ def apply_membership(solver, state, active):
             solver._dynamics_dof_active,
             solver._joint_limit_q_index,
             solver._slot_limit_q_index,
-            solver._slot_inserted,
             solver._mass_update_requested,
             solver._mass_update_phase,
             solver._fk_id_valid,
             solver._sleeping.changed if solver._sleeping is not None else None,
+            m.shape_body,
+            solver._body_to_articulation,
+            m.shape_collision_group,
         ],
         device=m.device,
     )
@@ -190,7 +208,6 @@ def apply_membership(solver, state, active):
         )
     if solver._local_joints is not None:
         solver._local_joints.rebind(solver, state)
-    return solver._slot_inserted
 
 
 @wp.kernel

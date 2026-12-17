@@ -11,6 +11,8 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.sim.articulation import eval_articulation_fk
+from newton._src.solvers.steel import runtime_slots
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
@@ -599,6 +601,9 @@ class TestSteelLargeWorld(unittest.TestCase):
         poses = out.body_q.numpy()
         axes = [wp.quat_rotate(wp.quat(*poses[i, 3:]), z) for i in (a, c)]
         self.assertGreater(wp.dot(*axes), -0.999)
+        # Two unit angular Jacobians give a combined row norm of sqrt(2).
+        angular = out.body_qd.numpy()[:, 3:]
+        self.assertLessEqual(np.linalg.norm(angular[c] - angular[a]), 0.5 * np.sqrt(2.0) * 0.2 / 0.01)
 
         for field in ("joint_target_q", "joint_target_qd", "joint_f"):
             control = m.control()
@@ -1161,6 +1166,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(previous, 4.0 * np.pi)
 
     def test_runtime_membership(self):
+        """Retry interrupted membership edits before collision without losing groups or poses."""
         for broad_phase in ("explicit", "sap"):
             with self.subTest(broad_phase=broad_phase):
                 self._check_runtime_membership(broad_phase)
@@ -1180,7 +1186,17 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipe.collide(a, contacts)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
         s.step(a, z, None, contacts, 0.01)
+        launch = wp.launch
+
+        def interrupted(kernel, *args, **kwargs):
+            if kernel is failure:
+                raise RuntimeError("interrupted launch")
+            return launch(kernel, *args, **kwargs)
+
         active = wp.array([False, True], dtype=bool, device=m.device)
+        failure = runtime_slots._activate
+        with patch.object(wp, "launch", interrupted), self.assertRaisesRegex(RuntimeError, "interrupted launch"):
+            s.set_articulation_activity(a, active)
         s.set_articulation_activity(a, active)
         pipe.collide(a, contacts)
         self.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
@@ -1188,8 +1204,13 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_allclose(z.body_qd.numpy()[:, 2], [0.0, -0.0981], atol=1e-5)
         a.joint_q.numpy()[0] = 10.0
         active.fill_(True)
+        failure = eval_articulation_fk
+        with patch.object(wp, "launch", interrupted), self.assertRaisesRegex(RuntimeError, "interrupted launch"):
+            s.set_articulation_activity(a, active)
         s.set_articulation_activity(a, active)
         pipe.collide(a, contacts)
+        if broad_phase == "sap":
+            self.assertNotEqual(m.shape_collision_group.numpy()[0], 0)
         self.assertAlmostEqual(a.body_q.numpy()[0, 0], 10.0)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
         s.step(a, z, None, contacts, 0.01)

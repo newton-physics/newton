@@ -4759,8 +4759,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             state: Next input state, including initialized coordinates for newly active slots.
             active: Boolean membership per articulation on the model device.
         """
-        inserted = apply_membership(self, state, active)
-        eval_fk(self.model, state.joint_q, state.joint_qd, state, mask=inserted)
+        apply_membership(self, state, active)
 
     @override
     def reset(

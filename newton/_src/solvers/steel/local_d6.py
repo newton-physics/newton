@@ -15,7 +15,7 @@ from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
 from ..constraint_schedule import color_constraints, island_color_runs, mark_endpoint_conflicts
 from ..islands import IslandRuns, constraint_islands, island_run_end
 from .friction_patches import warmstart_dt_scale
-from .kernels import _spatial_row, propagate_link_pair
+from .kernels import CONNECT_PHI_MAX, _spatial_row, propagate_link_pair
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -237,6 +237,7 @@ def _prepare(
     jb = wp.spatial_matrix()
     ra = wp.spatial_matrix()
     rb = wp.spatial_matrix()
+    peak = float(0.0)
     bias = wp.spatial_vector()
     q = wp.spatial_vector()
     for k in range(6):
@@ -256,12 +257,19 @@ def _prepare(
             value = coords[u]
             row = wp.where(u < m, count + n + u, 3 - n + u - m)
         q[row] = value
-        if row < count:
-            bias[row] = value * beta_dt
         # The translation axes rotate with the parent. Both moments therefore
         # use the child anchor, even when the joint permits translation.
         wa = _wrench(-f, -t, ca, point, qa)
         wb = _wrench(f, t, cb, point, qb)
+        if row < count:
+            # Compare locked errors in normalized units, excluding the world's Jacobian.
+            norm_sq = wp.dot(wb, wb)
+            if a >= 0:
+                norm_sq += wp.dot(wa, wa)
+            error = wp.abs(value) / wp.sqrt(norm_sq)
+            if wp.isfinite(error):
+                peak = wp.max(peak, error)
+            bias[row] = value * beta_dt
         ja[row] = wa
         jb[row] = wb
         ra[row] = _response(a, mobility, wa)
@@ -274,6 +282,8 @@ def _prepare(
     block.jb = jb
     block.ra = ra
     block.rb = rb
+    if peak > CONNECT_PHI_MAX:
+        bias *= CONNECT_PHI_MAX / peak
     block.bias = bias
     block.coord = q
     drive = wp.spatial_vector()
