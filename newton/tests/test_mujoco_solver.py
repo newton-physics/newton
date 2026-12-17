@@ -241,6 +241,9 @@ class TestMuJoCoSolver(unittest.TestCase):
             builder.add_articulation([builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))])
             body = builder.add_body(xform=wp.transform((2.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
             builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            # MuJoCo starts from joint_qd; body_qd only keeps the initial state consistent.
+            qd_start = builder.joint_qd_start[-1]
+            builder.joint_qd[qd_start : qd_start + 6] = [0.5, 0.0, 0.0, 0.0, 1.0, 2.0]
             builder.body_qd[body] = wp.spatial_vector(0.5, 0.0, 0.0, 0.0, 1.0, 2.0)
             kinematic = builder.add_body(xform=wp.transform((0.0, 3.0, 1.0), wp.quat_identity()), is_kinematic=True)
             builder.add_shape_box(kinematic, hx=0.1, hy=0.1, hz=0.1)
@@ -266,6 +269,7 @@ class TestMuJoCoSolver(unittest.TestCase):
             all_flags = (newton.StateFlags.ALL, newton.StateFlags.ALL)
             reference = self._step_frames(model, *all_flags, use_mujoco_cpu=use_mujoco_cpu)
             self.assertGreater(abs(reference.joint_q.numpy()[0]), 0.01)
+            self.assertGreater(np.linalg.norm(reference.body_qd.numpy()[1, 3:]), 0.5)
             for name, flags in flag_sets.items():
                 with self.subTest(use_mujoco_cpu=use_mujoco_cpu, flags=name):
                     state = self._step_frames(model, *flags, use_mujoco_cpu=use_mujoco_cpu)
