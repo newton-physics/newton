@@ -7351,9 +7351,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._has_rigid_body_velocity_limits = self._free_rigid_bodies_have_velocity_limits()
         free_bodies = np.asarray(self._model_plan.response_free_rigid_body_indices, dtype=np.int64)
+        self._free_dofs_in_body_order = False
         if free_bodies.size:
             body_art = self._body_to_articulation.numpy()
-            worlds = self._model_plan.articulation_world[body_art[free_bodies]]
+            arts = body_art[free_bodies]
+            worlds = self._model_plan.articulation_world[arts]
+            self._free_dofs_in_body_order = model.joint_dof_count == 6 * model.body_count and np.array_equal(
+                self._model_plan.articulation_dof_start[arts], 6 * free_bodies
+            )
             self._max_free_rigid_bodies_per_world = int(np.max(np.bincount(np.maximum(worlds, 0))))
         else:
             self._max_free_rigid_bodies_per_world = 0
@@ -13194,8 +13199,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_prev_propagation_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
             self._ws_prev_propagation_row_type = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
             self._ws_prev_propagation_row_parent = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
-        # Per body: exact and split 6x6 center-of-mass responses, live twist and the impulse accumulated in a sweep.
-        self._propagation_body_qd = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+        # Per-body center-of-mass responses and the impulse accumulated in a sweep.
         self._propagation_body_impulses = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_body_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
         self._propagation_body_local_slot = wp.zeros((bodies,), dtype=wp.int32, device=device)
@@ -13385,6 +13389,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact_torsion=self._propagation_torsion_rows,
             )
 
+        # Split pairs update only free twists, at the same center of mass as v_out.
+        # A model can declare its free joints in a different order from its bodies.
+        self._share_free_twists = self._split_tail is not None and self._free_dofs_in_body_order
+        if self._share_free_twists:
+            self._propagation_body_qd = self._v_out.reshape((model.body_count, 6))
+        else:
+            self._propagation_body_qd = wp.zeros_like(self._propagation_body_impulses)
+
     def _init_colored_kernels(self, model) -> None:
         """Resolve the coloring kernel and the colored sweep variant."""
         device_arch = model.device.arch
@@ -13507,7 +13519,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._split_jobs = wp.empty((head, width), dtype=wp.vec4i, device=model.device)
                     self._split_colors = tuple(self._split_jobs[i] for i in range(head))
                     self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
-                    self._split_tail.before = wp.empty_like(self._propagation_body_qd)
+                    self._split_tail.before = wp.empty_like(self._propagation_body_impulses)
                     if (
                         self._friction_anchors_enabled
                         and self._substeps > 1
@@ -14300,7 +14312,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[self._propagation_body_qd],
                     device=model.device,
                 )
-        if self._has_free_rigid_bodies and refresh_free:
+        if self._has_free_rigid_bodies and refresh_free and not self._share_free_twists:
             wp.launch(
                 refresh_propagation_free_body_qd_from_vout,
                 dim=self._free_rigid_body_count,
@@ -14398,7 +14410,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-        if self._has_free_rigid_bodies and flush_free:
+        if self._has_free_rigid_bodies and flush_free and not self._share_free_twists:
             wp.launch(
                 flush_propagation_free_body_qd_to_vout,
                 dim=self._free_rigid_body_count,

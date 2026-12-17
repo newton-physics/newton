@@ -1586,6 +1586,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             with patch.object(solver, "_factor_mass", wraps=solver._factor_mass) as factor:
                 solver.step(a, state, None, None, 1.0 / 120)
             self.assertEqual(factor.call_count, int(order == "compact"))
+            self.assertEqual(solver._propagation_body_qd.ptr == solver._v_out.ptr, order == "split")
         np.testing.assert_allclose(out.body_q.numpy(), ref.body_q.numpy(), atol=2e-6)
         np.testing.assert_allclose(out.body_qd.numpy(), ref.body_qd.numpy(), atol=2e-5)
 
