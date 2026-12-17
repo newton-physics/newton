@@ -432,7 +432,7 @@ class TestUsdMeshHelpers(unittest.TestCase):
                             np.testing.assert_array_equal(point_indices, [0, 1, 2, 3])
 
         mesh, uv_indices, point_indices = newton.usd.get_mesh(
-            prim=source.GetPrim(), return_uv_indices=True, return_source_point_indices=True, compute_inertia=False
+            source.GetPrim(), return_uv_indices=True, return_source_point_indices=True, compute_inertia=False
         )
         self.assertIsNone(uv_indices)
         np.testing.assert_array_equal(point_indices, [0, 1, 2, 3])
