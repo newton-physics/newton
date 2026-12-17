@@ -1476,18 +1476,62 @@ class TestAdmmCollisionDetection(unittest.TestCase):
                 model, solver = self._make_box_pair(0.005, 0.0, iterations=iterations, substeps=substeps)
                 state, output, control = model.state(), model.state(), model.control()
                 state.body_qd.assign([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0] * 6])
+                inertia_per_mass = model.body_inertia.numpy()[0, 0, 0] / model.body_mass.numpy()[0]
                 for step in range(20):
                     state.clear_forces()
                     solver.step(state, output, control, None, 0.001)
                     state, output = output, state
                     x = state.body_q.numpy()[:, 0]
-                    v = state.body_qd.numpy()[:, 0]
+                    v = state.body_qd.numpy()
                     self.assertGreater(x[1] - x[0], 0.1998)
-                    self.assertAlmostEqual(float(v.sum()), 1.0, delta=1.0e-5)
-                    self.assertLessEqual(v @ v, 1.0001)
+                    np.testing.assert_allclose(v[:, :3].sum(axis=0), (1.0, 0.0, 0.0), atol=1.0e-5)
+                    energy_ratio = np.sum(v[:, :3] ** 2) + inertia_per_mass * np.sum(v[:, 3:] ** 2)
+                    self.assertLessEqual(energy_ratio, 1.0001)
                     if iterations == 5 and step == 5:
-                        self.assertGreater(v[1], v[0])
+                        self.assertGreater(v[1, 0], v[0, 0])
                 self.assertGreater(x[1] - x[0], 0.2)
+
+    def test_rigid_cold_contact_with_external_force(self):
+        """Bound the rebound when an external force masks the angular contact response."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        inertia = 0.01
+        arm_y = 0.3
+        for x in (0.0, 0.2):
+            body = builder.add_body(
+                xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3) * inertia),
+                lock_inertia=True,
+            )
+            builder.add_shape_sphere(
+                body,
+                xform=wp.transform((0.0, arm_y, 0.0), wp.quat_identity()),
+                radius=0.1,
+                cfg=newton.ModelBuilder.ShapeConfig(mu=0.0),
+            )
+        model = builder.finalize(device="cpu")
+        solver = SolverCoupledADMM(
+            model,
+            entries=[
+                SolverCoupled.Entry("left", SolverXPBD, bodies=[0], joints=[0]),
+                SolverCoupled.Entry("right", SolverXPBD, bodies=[1], joints=[1]),
+            ],
+            coupling=SolverCoupledADMM.Config(
+                iterations=2, rho=200.0, contact_pairs=[SolverCoupledADMM.ContactPair("left", "right")]
+            ),
+        )
+        state, output = model.state(), model.state()
+        state.body_qd.assign([[0.5, 0.0, 0.0, 0.0, 0.0, 0.0], [-0.5, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        state.body_f.assign([[200.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-200.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        dt = 0.001
+        solver.step(state, output, None, None, dt)
+        v = output.body_qd.numpy()
+        np.testing.assert_allclose(v[:, :3].sum(axis=0), (0.0, 0.0, 0.0), atol=1.0e-6)
+        separating_speed = v[1, 0] - v[0, 0] + arm_y * (v[0, 5] - v[1, 5])
+        # Each 1 kg body would gain 0.2 m/s without contact. Require an actual
+        # separating response, bounded by reversal of the resulting 1.4 m/s.
+        self.assertGreater(separating_speed, 0.0)
+        self.assertLessEqual(separating_speed, 1.4001)
 
     def test_rigid_contact_view_inertia(self):
         """Scaling a compact view must change the contact response bound."""

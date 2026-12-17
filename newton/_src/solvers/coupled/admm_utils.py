@@ -1336,6 +1336,16 @@ def _point_inverse_mass_bound(arm: wp.vec3, inv_mass: float, inv_inertia: wp.mat
     return inv_mass + 0.5 * (tr + wp.sqrt(diff_sq))
 
 
+@wp.func
+def _normal_inverse_mass(
+    xform: wp.transform, arm: wp.vec3, normal: wp.vec3, inv_mass: float, inv_inertia: wp.mat33
+) -> float:
+    """Return the point inverse mass along the contact normal."""
+    local_normal = wp.quat_rotate_inv(wp.transform_get_rotation(xform), normal)
+    torque = wp.cross(arm, local_normal)
+    return inv_mass + wp.dot(torque, inv_inertia * torque)
+
+
 @wp.kernel(enable_backward=False)
 def contact_rr_prepare_kernel(
     active_count: wp.array[int],
@@ -1376,8 +1386,9 @@ def contact_rr_prepare_kernel(
     gap = wp.dot(normal[i], point_a - point_b)
     u_min[i] = _contact_u_min_from_gap(gap, baumgarte, dt)
 
-    if contact_counts.shape[0] > 0 and dt > 0.0:
+    if min_gain.shape[0] > 0:
         min_gain[i] = 0.0
+    if contact_counts.shape[0] > 0 and dt > 0.0:
         # For a mode a of rho * dt * W J M^-1 J^T W on a fixed active set, the linearized
         # normal error iteration has eigenvalues (1 - 2a +/- sqrt(1 + 4a^2)) / 2.
         # Its spectral radius is smallest at a = 1/2 and reaches one at a = 2/3.
@@ -1390,16 +1401,24 @@ def contact_rr_prepare_kernel(
         arm_b = point_b_local[i] + point_b_offset_local[i] - com_b[bb]
         inv_a = _point_inverse_mass_bound(arm_a, inv_mass_a[ba], inv_inertia_a[ba])
         inv_b = _point_inverse_mass_bound(arm_b, inv_mass_b[bb], inv_inertia_b[bb])
-        scale = rho * dt * (float(contact_counts[ga]) * inv_a + float(contact_counts[gb]) * inv_b)
+        count_a = float(contact_counts[ga])
+        count_b = float(contact_counts[gb])
+        scale = rho * dt * (count_a * inv_a + count_b * inv_b)
         if scale * W[i] * W[i] > 0.5:
             limit = wp.sqrt(0.5 / scale)
             lambda_[i] = _rescale_lambda(lambda_[i], W[i], limit)
             W[i] = limit
             if wp.length_sq(lambda_[i]) == 0.0:
-                # Limit the estimated impulse to the shared translational mass.
-                a = float(contact_counts[ga]) * inv_mass_a[ba]
-                b = float(contact_counts[gb]) * inv_mass_b[bb]
-                min_gain[i] = rho * dt * limit * limit * (a + b)
+                # External forces can mask the contact response in the trial. Include the
+                # row's own angular response and the shared translational response.
+                normal_response = _normal_inverse_mass(
+                    body_q_a[ba], arm_a, normal[i], inv_mass_a[ba], inv_inertia_a[ba]
+                )
+                normal_response += _normal_inverse_mass(
+                    body_q_b[bb], arm_b, normal[i], inv_mass_b[bb], inv_inertia_b[bb]
+                )
+                shared_translation = count_a * inv_mass_a[ba] + count_b * inv_mass_b[bb]
+                min_gain[i] = rho * dt * limit * limit * wp.max(normal_response, shared_translation)
 
 
 @wp.kernel(enable_backward=False)
