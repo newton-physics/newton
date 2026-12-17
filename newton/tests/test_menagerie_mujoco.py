@@ -2040,8 +2040,14 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     """UFACTORY xArm 7 arm."""
 
     robot_folder = "ufactory_xarm7"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: SolverMuJoCo derives the gripper's CONNECT anchors on body2 from float32
+    # body poses at the reference pose, while MuJoCo compiles them in double. The
+    # ~4e-7 offset moves the stiff finger linkage by ~2e-4 in qvel within 20 steps.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
+    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
 
 
 class TestMenagerie_UniversalRobotsUr5e(TestMenagerieMJCF):
@@ -2083,15 +2089,32 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper."""
 
     robot_folder = "robotiq_2f85"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
+    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper v4."""
 
     robot_folder = "robotiq_2f85_v4"
-    skip_reason = "mujoco_warp: implicit integrators and fluid model not implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
+    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"eq_data"}
+
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_ShadowDexee(TestMenagerieMJCF):
