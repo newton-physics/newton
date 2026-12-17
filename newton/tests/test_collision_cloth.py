@@ -20,19 +20,21 @@ from newton._src.geometry.kernels import (
     vertex_adjacent_to_triangle,
 )
 from newton._src.geometry.tri_mesh_collision import (
+    TriMeshCollisionDetector,
     _as_numpy,
     _broadcast_replicated_csr,
     _compute_vertex_n_ring_sets,
     build_edge_n_ring_edge_collision_filter,
     build_tri_mesh_collision_info,
     build_vertex_n_ring_tris_collision_filter,
+    leq_n_ring_vertices,
     one_ring_vertices,
+    set_to_csr,
 )
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     accumulate_self_contact_force_and_hessian,
 )
-from newton._src.solvers.vbd.tri_mesh_collision import TriMeshCollisionDetector, leq_n_ring_vertices, set_to_csr
 from newton._src.utils.mesh import MeshAdjacency
 from newton.solvers import SolverVBD
 from newton.tests.unittest_utils import (
