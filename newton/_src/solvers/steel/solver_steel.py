@@ -456,11 +456,13 @@ def _sweep_articulation_limits(
     relaxation: float,
     impulses: wp.array2d[float],
     velocity: wp.array[float],
+    changed: wp.array[int],
 ):
     """Sweep limits in row order. A warp can keep a compact tree's velocities in registers.
 
     Test up to 32 signed axes at once. Only commit the first changed impulse,
     then retest later rows with the resulting velocity to preserve Gauss-Seidel order.
+    A nonempty ``changed`` marks each articulation whose velocities this sweep changed.
     """
     i, lane = wp.tid()
     art = arts[i]
@@ -518,6 +520,8 @@ def _sweep_articulation_limits(
                     velocity[start + k] = velocity[start + k] + response[world, row, offset + k] * (updated - old)
             if lane == 0:
                 impulses[world, row] = updated
+                if changed.shape[0] > 0:
+                    changed[art] = 1
     if parallel:
         for slot in range(2):
             k = lane + 32 * slot
@@ -11577,6 +11581,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._articulation_world_index = None
         self._limit_axis = None
         self._limit_ends = None
+        self._limit_changed = None
         self._mimic_world_index = None
         self._connect_world_index = None
         self._rigid_velocity_limit_world_index = None
@@ -11608,6 +11613,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             cursor_size = max(len(art_world), cursor_size)
             if self._parallel_limits:
                 self._limit_ends = wp.empty(len(art_world), dtype=int, device=device)
+                self._limit_changed = wp.zeros(len(art_world), dtype=int, device=device)
                 if self._separate_limit_sizes:
                     self._limit_starts = wp.empty_like(self._limit_ends)
         if not self._ordered_rows:
@@ -14546,11 +14552,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         wp.capture_if(self._propagation_dynamics_active, on_true=solve)
 
-    def _propagation_refresh_twists(self, *, force: bool, refresh_free: bool = True) -> None:
+    def _propagation_refresh_twists(
+        self, *, force: bool, refresh_free: bool = True, changed: wp.array | None = None
+    ) -> None:
         """Recompute the propagation body twists from ``v_out``.
 
         Without ``force`` the tree pass skips worlds without dense contact rows; free-body
-        twists are always copied.
+        twists are always copied. With ``changed``, native trees refresh only when marked there.
         """
         model = self.model
         for size, arts in self._propagation_refresh_arts.items():
@@ -14573,6 +14581,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_joint_S_flat,
                         self._propagation_body_com_rel,
                         self._v_out,
+                        changed,
                     ],
                     outputs=[self._propagation_body_qd],
                     block_dim=32,
@@ -15036,6 +15045,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             friction_start_iteration=friction_start_iteration,
         )
         wpb = _PROPAGATION_WORLDS_PER_BLOCK
+        # When the limit sweep is the only writer of tree velocities between a tree pass that
+        # published twists and the refresh below, refresh just the trees whose limits changed.
+        changed = (
+            self._limit_changed
+            if self._limit_ends is not None
+            and temporal_input is None
+            and not has_velocity_limits
+            and not contact_then_internal
+            and self._propagation_only_sizes
+            and not self._has_dense_contact_candidates
+            else None
+        )
         for iteration in range(iteration_offset, iteration_offset + iterations):
             if temporal_input is not None:
                 if iteration and has_velocity_limits:
@@ -15063,7 +15084,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._diag,
                         self._relaxation,
                     ],
-                    outputs=[self._impulses, self._v_out],
+                    outputs=[self._impulses, self._v_out, changed],
                     device=model.device,
                 )
             elif has_internal_rows and not contact_then_internal:
@@ -15076,6 +15097,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 force=refresh_forced,
                 refresh_free=not self._propagation_only_sizes
                 or (iteration == iteration_offset and temporal_input is None),
+                changed=changed,
             )
             self._snapshot_propagation_cache_twists()
             if self._propagation_colored:
@@ -24416,6 +24438,8 @@ def _get_refresh_propagation_tree_body_qd_warp_kernel(size: int, max_joints: int
     or free-root shape: those checks also guarantee the topological joint
     order (parents before children) and in-articulation parents that
     ``joint_parent_slot`` indexing relies on.
+
+    A non-null ``changed`` refreshes only the trees it marks and clears their marks.
     """
     joints_cap = max(int(max_joints), 1)
     snippet = f"""
@@ -24428,6 +24452,13 @@ def _get_refresh_propagation_tree_body_qd_warp_kernel(size: int, max_joints: int
         if (world >= 0 && dense_contact_world_flag.data[world] == 0) {{
             return;
         }}
+    }}
+    // Only trees marked since their twists were last written need a refresh.
+    if (changed.data) {{
+        const int marked = changed.data[art];
+        __syncwarp(mask);
+        if (marked == 0) return;
+        if (lane == 0) changed.data[art] = 0;
     }}
     const int joint_start = articulation_start.data[art];
     const int joint_end = articulation_start.data[art + 1];
@@ -24512,6 +24543,7 @@ def _get_refresh_propagation_tree_body_qd_warp_kernel(size: int, max_joints: int
         propagation_joint_S_flat: wp.array2d[float],
         propagation_body_com_rel: wp.array2d[float],
         v_out: wp.array[float],
+        changed: wp.array[int],
         propagation_body_qd: wp.array2d[float],
     ): ...
 
@@ -24529,6 +24561,7 @@ def _get_refresh_propagation_tree_body_qd_warp_kernel(size: int, max_joints: int
         propagation_joint_S_flat: wp.array2d[float],
         propagation_body_com_rel: wp.array2d[float],
         v_out: wp.array[float],
+        changed: wp.array[int],
         propagation_body_qd: wp.array2d[float],
     ):
         group_idx, _lane = wp.tid()
@@ -24547,6 +24580,7 @@ def _get_refresh_propagation_tree_body_qd_warp_kernel(size: int, max_joints: int
             propagation_joint_S_flat,
             propagation_body_com_rel,
             v_out,
+            changed,
             propagation_body_qd,
         )
 
