@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...geometry.flags import ShapeFlags
 from ...math import quat_between_vectors_robust
 from ...sim import BodyFlags, JointType, ModelFlags, StateFlags
@@ -130,6 +131,18 @@ def _add_entry_body_wrenches_kernel(
     global_id = body_local_to_global[local_id]
     if global_id >= 0:
         wp.atomic_add(body_wrenches, global_id, entry_wrenches[local_id])
+
+
+@wp.kernel(enable_backward=False)
+def _reset_body_wrenches_masked_kernel(
+    body_world: wp.array[int],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    body_wrenches: wp.array[wp.spatial_vector],
+):
+    body = wp.tid()
+    if reset_world_selected(body_world[body], world_mask, world_count):
+        body_wrenches[body] = wp.spatial_vector()
 
 
 @wp.kernel(enable_backward=False)
@@ -1810,6 +1823,16 @@ class SolverCoupledADMM(SolverCoupled):
             self._reset_collision_provider_contact_matching(self._admm_collision_pipeline, world_mask)
         if world_mask is not None:
             self._reset_admm_history(world_mask)
+            for name, entry in self._entries.items():
+                contact_f = self._admm_buffers[name].body_contact_f
+                if contact_f is not None:
+                    wp.launch(
+                        _reset_body_wrenches_masked_kernel,
+                        dim=contact_f.shape[0],
+                        inputs=[entry.view.body_world, world_mask, self.model.world_count],
+                        outputs=[contact_f],
+                        device=self.model.device,
+                    )
             return
 
         for name, entry in self._entries.items():
@@ -2965,8 +2988,9 @@ class SolverCoupledADMM(SolverCoupled):
         input. Joints and attachments between entries are not part of them.
 
         Returns:
-            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index
-            and zero before the first step. The array is reused and overwritten by the next call.
+            Wrenches ``(force, torque)`` [N, N·m] in world frame with the body's center of mass as
+            reference point, shape ``(body_count,)``, indexed by the model's body index and zero before the
+            first step and after a reset. The array is reused and overwritten by the next call.
         """
         if self._coupling_body_wrenches is None:
             self._coupling_body_wrenches = wp.zeros(

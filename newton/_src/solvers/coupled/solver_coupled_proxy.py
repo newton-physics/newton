@@ -1057,9 +1057,10 @@ class SolverCoupledProxy(SolverCoupled):
         relaxation. The coupled solver applies them to the source bodies on the source solver's next step.
 
         Returns:
-            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index,
-            and zero for bodies without a proxy and before the first step. The array is reused and
-            overwritten by the next call.
+            Wrenches ``(force, torque)`` [N, N·m] in world frame with the body's center of mass as
+            reference point, shape ``(body_count,)``, indexed by the model's body index, and zero for
+            bodies without a proxy and before the first step. The array is reused and overwritten by the
+            next call.
         """
         if self._coupling_body_wrenches is None:
             self._coupling_body_wrenches = wp.zeros(

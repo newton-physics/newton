@@ -2932,8 +2932,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         resolves among its own bodies and shapes are not part of it.
 
         Returns:
-            Wrenches in world frame [N, N·m], shape ``(body_count,)``, indexed by the model's body index
-            and zero before the first step. The array is reused and overwritten by the next call.
+            Wrenches ``(force, torque)`` [N, N·m] in world frame with the body's center of mass as
+            reference point, as in :attr:`State.body_f <newton.State.body_f>`. Shape ``(body_count,)``,
+            indexed by the model's body index and zero before the first step. The array is reused and
+            overwritten by the next call.
         """
         raise NotImplementedError(f"{type(self).__name__} does not report coupling wrenches.")
 
