@@ -1464,7 +1464,6 @@ class TestSteelPrivateApi(unittest.TestCase):
         cls.top_level_functions = {
             node.name: node for node in cls.solver_module.body if isinstance(node, ast.FunctionDef)
         }
-        # The CUDA pair-coloring factory is shared with other solvers.
         schedule = ast.parse((_PACKAGE_DIR.parent / "constraint_schedule.py").read_text(encoding="utf-8"))
         cls.top_level_functions["get_constraint_coloring_kernel"] = next(
             node

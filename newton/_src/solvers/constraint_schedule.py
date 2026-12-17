@@ -82,6 +82,8 @@ def island_color_runs(colors: Iterable[Iterable[int]], *, max_colors: int | None
     Multiple lanes for one island require a barrier after that color.
     Set max_colors to bound per-launch workspace for dependent colors.
     """
+    if max_colors is not None and max_colors < 1:
+        raise ValueError("max_colors must be positive")
     runs = []
     previous = None
     first = 0
@@ -785,9 +787,9 @@ class WorldRowSchedule:
         worlds = np.asarray(element_world, dtype=np.int64)
         listed = np.flatnonzero(worlds >= 0)
         elements = listed[np.argsort(worlds[listed], kind="stable")]
-        counts = np.bincount(worlds[listed], minlength=world_count)
-        if len(counts) > world_count:
+        if np.any(worlds >= world_count):
             raise ValueError("Element world index exceeds world count")
+        counts = np.bincount(worlds[listed], minlength=world_count)
         self.starts = wp.array(np.concatenate(([0], np.cumsum(counts))), dtype=int, device=device)
         self.elements = wp.array(elements, dtype=int, device=device)
         active = np.flatnonzero(counts)

@@ -353,6 +353,8 @@ class GridColoring:
     """
 
     def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False, island_start=None):
+        if colors < 1:
+            raise ValueError("colors must be positive")
         self.group_pairs = group_pairs
         self.stride = nodes + 1
         if group_pairs and self.stride**2 >= 2**63:

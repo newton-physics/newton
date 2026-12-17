@@ -39,7 +39,7 @@ class SlotPool:
 def _claim(pool: SlotPool, i: int) -> SlotHandle:
     handle = SlotHandle()
     handle.row = -1
-    if i < pool.count[0]:
+    if i >= 0:
         slot = pool.available[i]
         handle.row = pool.start + slot
         # Odd generations are live. Only one claimant owns this free-list entry.
@@ -49,9 +49,21 @@ def _claim(pool: SlotPool, i: int) -> SlotHandle:
 
 
 @wp.func
+def _reserve(pool: SlotPool, count: int) -> int:
+    start = wp.atomic_add(pool.cursor, 0, 0)
+    last = pool.count[0] - count
+    while start <= last:
+        observed = wp.atomic_cas(pool.cursor, 0, start, start + count)
+        if observed == start:
+            return start
+        start = observed
+    return -1
+
+
+@wp.func
 def acquire(pool: SlotPool) -> SlotHandle:
     """Reserve a row. Concurrent requests have unspecified order."""
-    return _claim(pool, wp.atomic_add(pool.cursor, 0, 1))
+    return _claim(pool, _reserve(pool, 1))
 
 
 @wp.func
@@ -59,16 +71,12 @@ def acquire_many(pool: SlotPool, count: int, handles: wp.array[SlotHandle], offs
     """Acquire a group in one pool or leave both the pool and output unchanged."""
     if offset < 0 or count <= 0 or count > handles.shape[0] - offset:
         return False
-    start = wp.atomic_add(pool.cursor, 0, 0)
-    last = pool.count[0] - count
-    while start <= last:
-        observed = wp.atomic_cas(pool.cursor, 0, start, start + count)
-        if observed == start:
-            for i in range(count):
-                handles[offset + i] = _claim(pool, start + i)
-            return True
-        start = observed
-    return False
+    start = _reserve(pool, count)
+    if start < 0:
+        return False
+    for i in range(count):
+        handles[offset + i] = _claim(pool, start + i)
+    return True
 
 
 @wp.func
@@ -121,6 +129,8 @@ class TemplatePool:
     """
 
     def __init__(self, start: int, capacity: int, device):
+        if isinstance(start, (bool, np.bool_)) or isinstance(capacity, (bool, np.bool_)):
+            raise TypeError("start and capacity must be integers, not booleans")
         start, capacity = operator.index(start), operator.index(capacity)
         if start < 0 or capacity < 1 or start + capacity > np.iinfo(np.int32).max:
             raise ValueError("Expected a nonempty, nonnegative int32 row range")

@@ -52,6 +52,18 @@ def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: 
 
 
 class TestSolverScheduling(unittest.TestCase):
+    def test_schedule_bounds(self):
+        with self.assertRaises(ValueError):
+            island_color_runs([[0]], max_colors=0)
+        with self.assertRaises(ValueError):
+            GridColoring(1, 2, 0, "cpu")
+        with self.assertRaises(ValueError):
+            WorldRowSchedule(np.array([np.iinfo(np.int64).max]), 1, "cpu")
+        with self.assertRaises(TypeError):
+            slots.TemplatePool(False, 1, "cpu")
+        with self.assertRaises(TypeError):
+            slots.TemplatePool(0, True, "cpu")
+
     def test_island_color_runs(self):
         """Fuse equal lane assignments only when a single lane owns each island."""
         colors = [(1, 2), (1, 2), (2, 1), (1, 1), (1, 1), (1,), (1,), (1,)]
@@ -156,6 +168,7 @@ class TestSolverScheduling(unittest.TestCase):
                 np.testing.assert_array_equal(result.numpy(), [True, False, False])
                 wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
                 self.assertEqual(next_row.numpy()["row"][0], -1)
+                self.assertEqual(pool.data.cursor.numpy()[0], 2)
                 pool.commit(active)
                 np.testing.assert_array_equal(active.numpy(), [True, False, True])
                 wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
@@ -202,14 +215,16 @@ class TestSolverScheduling(unittest.TestCase):
         previous = wp.zeros(stride + 1, dtype=wp.vec4i, device=device)
         masks = ints(16 * stride)
         rng = np.random.default_rng(42)
-        for shift in (0, 0, 1, 1, 2, 2):
+        for shift, width in ((0, 1), (0, 1), (0, 3), (0, 3), (1, 1), (1, 1), (2, 1), (2, 1)):
             ids = np.arange(n, dtype=np.int32)
             a = ids % 512
             b = 512 + (ids + shift * (ids // 512)) % 512
             if shift == 2:
                 b[:600] = 1024
             perm = rng.permutation(n)
-            inputs = [wp.array(arr[perm], dtype=int, device=device) for arr in (ids, a, b, np.ones(n, dtype=np.int32))]
+            widths = np.ones(n, dtype=np.int32)
+            widths[::8] = width
+            inputs = [wp.array(arr[perm], dtype=int, device=device) for arr in (ids, a, b, widths)]
             wp.launch_tiled(
                 kernel,
                 dim=[1],
@@ -224,7 +239,10 @@ class TestSolverScheduling(unittest.TestCase):
             np.testing.assert_array_equal(colors.numpy()[:n], reference[perm])
             np.testing.assert_array_equal(sorted_ids.numpy()[:n], np.argsort(reference, kind="stable"))
             np.testing.assert_array_equal(np.diff(offsets.numpy()), np.bincount(reference, minlength=entries - 1))
-            np.testing.assert_array_equal(slots.numpy()[sorted_ids.numpy()[:n]], ids)
+            packed = sorted_ids.numpy()[:n]
+            starts = np.cumsum(widths[packed]) - widths[packed]
+            np.testing.assert_array_equal(slots.numpy()[packed], starts)
+            np.testing.assert_array_equal(rows.numpy()[:n], starts)
 
     def test_color_dispatch(self):
         """A solver can supply any launch payload, including a single ordered tail."""
