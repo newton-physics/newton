@@ -3100,9 +3100,11 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             with self.subTest(contacts=contacts):
                 options = {"kinematic_switchable_roots": False, **contacts}
                 # Omitting the mode welds the root and warns that the default changes to "mocap"; "weld" doesn't warn.
-                with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\)") as caught:
+                with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\) per world") as caught:
                     omitted = SolverMuJoCo(model, **options)
                 self.assertEqual(caught.filename, __file__)
+                self.assertIn("switching such a root to dynamic at runtime raises ValueError", str(caught.warning))
+                self.assertIn("joint actuators on its joint are not created", str(caught.warning))
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", NewtonDeprecationWarning)
                     weld = SolverMuJoCo(model, kinematic_root_mode="weld", **options)

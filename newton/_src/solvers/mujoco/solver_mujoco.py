@@ -4948,9 +4948,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.10
                     Omitting the argument is deprecated for a model with kinematic roots that
-                    ``"mocap"`` changes: roots with mass, which it exports without a weld, and, unless
-                    contacts are disabled, massless roots, whose contacts it gives the root's velocity. The
-                    default will change to ``"mocap"``; pass ``"weld"`` to keep the current behavior.
+                    ``"mocap"`` changes: roots with mass, which it exports without a weld, so they cannot
+                    be switched to dynamic at runtime and lose joint targets and joint actuators on their
+                    joint, and, unless contacts are disabled, massless roots, whose contacts it gives the
+                    root's velocity. The default will change to ``"mocap"``; pass ``"weld"`` to keep the
+                    current behavior. See :ref:`mujoco-kinematic-root-mode`.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -5415,10 +5417,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if changed:
                 warn_deprecation(
                     f"SolverMuJoCo was created without kinematic_root_mode, which is deprecated in Newton 1.10: the "
-                    f"default will change from 'weld' to 'mocap', which changes {changed} kinematic root(s) in this "
-                    "model. It exports kinematic roots with mass as MuJoCo mocap bodies without welds, and gives the "
-                    "contacts of mocap roots their velocity. Pass kinematic_root_mode='weld' to keep the current "
-                    "behavior, or 'mocap' to adopt the new default."
+                    f"default will change from 'weld' to 'mocap', which changes {changed} kinematic root(s) per world in "
+                    "this model. 'mocap' exports kinematic roots with mass as MuJoCo mocap bodies without welds: "
+                    "switching such a root to dynamic at runtime raises ValueError, and joint targets and joint "
+                    "actuators on its joint are not created. It also gives the contacts of mocap roots their velocity. "
+                    "Pass kinematic_root_mode='weld' to keep the current behavior, or 'mocap' to adopt the new default; "
+                    "see 'Kinematic root mode' in the SolverMuJoCo documentation."
                 )
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
