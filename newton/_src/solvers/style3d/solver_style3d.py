@@ -13,7 +13,7 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
-from ...sim import Contacts, Control, Model, ModelBuilder, State
+from ...sim import Contacts, Control, Model, ModelBuilder, ModelFlags, State, StateFlags
 from ..solver import SolverBase
 from . import affine_body as affine_body_kernels
 from . import contact as contact_kernels
@@ -616,6 +616,38 @@ class SolverStyle3D(SolverBase):
         self._drag_pos = wp.zeros(1, dtype=wp.vec3, device=self.device)
         self._drag_index = wp.array([-1], dtype=int, device=self.device)
         self._drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
+
+    @override
+    def reset(
+        self,
+        state: State,
+        world_mask: wp.array[wp.bool] | None = None,
+        flags: StateFlags | int | None = None,
+    ) -> None:
+        """Discard affine history for selected bodies without modifying the supplied state."""
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._affine_body is None or (flags is not None and not (flags & StateFlags.BODY)):
+            return
+        if world_mask is None:
+            self._affine_body._last_body_q.zero_()
+        else:
+            wp.launch(
+                affine_body_kernels.clear_affine_history_kernel,
+                dim=self._affine_body_count,
+                inputs=[self.model.body_world, world_mask],
+                outputs=[self._affine_body._last_body_q],
+                device=self.device,
+            )
+
+    @override
+    def notify_model_changed(self, flags: ModelFlags | int) -> None:
+        """Invalidate affine history when a body's frame or mass distribution changes."""
+        if self._affine_body is not None and flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES):
+            self._affine_body._last_body_q.zero_()
+
+    @override
+    def _non_graphable_model_flags(self) -> int:
+        return 0
 
     @override
     def step(

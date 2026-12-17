@@ -2874,7 +2874,8 @@ def test_affine_body_state_conversion(test, device):
     builder.body_qd[1] = wp.spatial_vector(-0.4, 0.2, 0.7, 8.0, -10.0, 12.0)
     builder.body_qd[3] = wp.spatial_vector(0.0)
     model = builder.finalize(device=device)
-    affine_body = AffineBody(model)
+    solver = newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
+    affine_body = solver._affine_body
     rigid_solver = newton.solvers.SolverBase(model)
     state_in, state_ref, state_out = model.state(), model.state(), model.state()
     inactive_pose = state_out.body_q.numpy()[2].copy()
@@ -2993,6 +2994,45 @@ def test_affine_body_state_conversion(test, device):
     np.testing.assert_array_equal(state_in.body_f.numpy(), forces)
     for storage in (storage_x, storage_x_inertia, storage_v):
         np.testing.assert_array_equal(storage.numpy()[[0, 1, -3, -2, -1]], np.full((5, 3), 17.0))
+
+    # The rigid fit discards stretch and shear. Keep them only for bodies whose
+    # pose and twist still match the last output, including on graph replay.
+    solved = x.numpy().copy()
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            affine_body.to_internal_state(state_out, x, x_inertia, dt)
+        graph = capture.graph
+
+    # A new force changes the inertial target even on a cache hit.
+    state_out.body_f.assign(forces)
+    expected_center = solved[0] + dt * (velocities[0, :3] + dt * forces[0, :3] / model.body_mass.numpy()[0])
+    for change in ("body_q", "body_qd", "reset", "inertia"):
+        with test.subTest(change=change):
+            x.assign(solved)
+            affine_body.from_internal_state(state_in, state_out, x, v, dt)
+            if change == "reset":
+                solver.reset(state_out, world_mask=wp.array([True, False], dtype=bool, device=device))
+            elif change == "inertia":
+                solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+            else:
+                field = getattr(state_out, change)
+                values = field.numpy().copy()
+                values[1, 0] = np.nextafter(values[1, 0], np.float32(1.0))
+                field.assign(values)
+            if graph is None:
+                affine_body.to_internal_state(state_out, x, x_inertia, dt)
+            else:
+                wp.capture_launch(graph)
+            actual = x.numpy()
+            np.testing.assert_allclose(x_inertia.numpy()[0], expected_center, atol=2e-6)
+            if change != "inertia":
+                np.testing.assert_array_equal(actual[:4], solved[:4])
+            for i in (0, 1) if change == "inertia" else (1,):
+                pose = state_out.body_q.numpy()[i]
+                rotation = np.array(wp.quat_to_matrix(wp.quat(*pose[3:]))).reshape(3, 3)
+                expected = np.vstack((pose[:3] + rotation @ centers[i], rotation.T))
+                np.testing.assert_allclose(actual[4 * i : 4 * i + 4], expected, atol=2e-6)
 
 
 devices = get_test_devices()

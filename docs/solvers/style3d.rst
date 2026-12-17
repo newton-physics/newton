@@ -242,6 +242,13 @@ by
 where :math:`I_3` is the identity matrix. Rigid poses and velocities are
 reconstructed after the solve.
 
+For each dynamic body, Style3D keeps the solved affine coordinates when
+the input pose and velocity exactly match its last output. Editing either
+value rebuilds that body's coordinates from the input pose. Forces and
+torques still affect the prediction on every step. When restoring a state,
+call :meth:`~newton.solvers.SolverStyle3D.reset` to discard affine history
+for the selected worlds, even if the restored values match the last output.
+
 The affine matrix :math:`A` is kept close to a proper rotation by the penalty
 
 .. math::

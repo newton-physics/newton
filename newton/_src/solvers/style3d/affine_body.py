@@ -197,6 +197,18 @@ def affine_off_diag_multiply_kernel(
 
 
 @wp.kernel
+def clear_affine_history_kernel(
+    body_world: wp.array[int],
+    world_mask: wp.array[bool],
+    last_body_q: wp.array[wp.transform],
+):
+    body = wp.tid()
+    world = body_world[body]
+    if world_mask[world if world >= 0 else world_mask.shape[0] - 1]:
+        last_body_q[body] = wp.transform(0.0)
+
+
+@wp.kernel
 def body_to_affine_kernel(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
@@ -211,6 +223,8 @@ def body_to_affine_kernel(
     body_world: wp.array[int],
     gravity: wp.array[wp.vec3],
     dt: float,
+    last_body_q: wp.array[wp.transform],
+    last_body_qd: wp.array[wp.spatial_vector],
     # outputs
     x: wp.array[wp.vec3],
     x_inertia: wp.array[wp.vec3],
@@ -247,18 +261,46 @@ def body_to_affine_kernel(
         next_center = wp.transform_point(next_pose, body_com[body])
         next_rotation = wp.transform_get_rotation(next_pose)
 
-    # Layout: [COM, A[:, 0], A[:, 1], A[:, 2]], all expressed in the world frame.
-    # Store directions without translation to preserve precision far from the origin.
-    x[start + 0] = center
-    x[start + 1] = wp.transform_vector(pose, wp.vec3(1.0, 0.0, 0.0))
-    x[start + 2] = wp.transform_vector(pose, wp.vec3(0.0, 1.0, 0.0))
-    x[start + 3] = wp.transform_vector(pose, wp.vec3(0.0, 0.0, 1.0))
+    # A rigid pose loses the stretch and shear in the solved affine map. Keep
+    # the original COM and columns only for an exact continuation of that body.
+    reuse = (
+        not body_fixed[body]
+        and (body_flags[body] & BodyFlags.DYNAMIC) != 0
+        and body_inv_mass[body] > 0.0
+        and last_body_q[body] == pose
+        and last_body_qd[body] == body_qd[body]
+    )
+    if not reuse:
+        x[start + 0] = center
+        x[start + 1] = wp.transform_vector(pose, wp.vec3(1.0, 0.0, 0.0))
+        x[start + 2] = wp.transform_vector(pose, wp.vec3(0.0, 1.0, 0.0))
+        x[start + 3] = wp.transform_vector(pose, wp.vec3(0.0, 0.0, 1.0))
 
     # Keep inertial targets in the same affine coordinates as the current state.
     x_inertia[start + 0] = next_center
     x_inertia[start + 1] = wp.quat_rotate(next_rotation, wp.vec3(1.0, 0.0, 0.0))
     x_inertia[start + 2] = wp.quat_rotate(next_rotation, wp.vec3(0.0, 1.0, 0.0))
     x_inertia[start + 3] = wp.quat_rotate(next_rotation, wp.vec3(0.0, 0.0, 1.0))
+
+
+@wp.func
+def fit_affine_rotation(covariance: wp.mat33) -> wp.quat:
+    """Fit a proper rotation to the mass-weighted affine map."""
+    u, sigma, v = wp.svd3(covariance)
+    rotation = wp.normalize(wp.quat_from_matrix(u @ wp.transpose(v)))
+
+    # At the optimum R^T M is symmetric. One Newton correction reduces SVD
+    # roundoff before differencing the rotations amplifies it by 1/dt.
+    # In the right singular basis the rotational Hessian has pairwise sums
+    # of the signed singular values. Skip the correction for ill-conditioned
+    # fits, where dividing by a small curvature would amplify roundoff.
+    curvature = wp.vec3(sigma[1] + sigma[2], sigma[0] + sigma[2], sigma[0] + sigma[1])
+    if wp.min(curvature) > 1.0e-5 * wp.max(curvature):
+        local = wp.transpose(wp.quat_to_matrix(rotation)) @ covariance
+        torque = wp.vec3(local[2, 1] - local[1, 2], local[0, 2] - local[2, 0], local[1, 0] - local[0, 1])
+        correction = v @ wp.cw_div(wp.transpose(v) @ torque, curvature)
+        rotation = wp.normalize(rotation * wp.quat(0.5 * correction, 1.0))
+    return rotation
 
 
 @wp.kernel
@@ -277,8 +319,11 @@ def affine_to_body_kernel(
     # outputs
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
+    last_body_q: wp.array[wp.transform],
+    last_body_qd: wp.array[wp.spatial_vector],
 ):
     body = wp.tid()
+    last_body_q[body] = wp.transform(0.0)
 
     # Preserve prescribed state across buffer swaps, including zero-mass bodies.
     if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
@@ -309,22 +354,23 @@ def affine_to_body_kernel(
         # Bodies without inertia still need a geometric pose fit.
         moment = wp.identity(3, float)
 
-    # Warp's signed SVD returns proper rotations U and V, even for reflections.
-    U, _, V = wp.svd3(affine @ moment)
-    rotation = wp.normalize(wp.quat_from_matrix(U @ wp.transpose(V)))
+    rotation = fit_affine_rotation(affine @ moment)
 
     # Recover the previous configuration from the finite-difference velocity.
     previous_affine = affine - dt * affine_velocity
-    U_previous, _, V_previous = wp.svd3(previous_affine @ moment)
-    previous_rotation = wp.normalize(wp.quat_from_matrix(U_previous @ wp.transpose(V_previous)))
+    previous_rotation = fit_affine_rotation(previous_affine @ moment)
 
     # Invert integrate_rigid_body's normalized Euler quaternion update:
     # delta_rotation = normalize(quat(0.5 * dt * angular, 1.0)).
     delta_rotation = rotation * wp.quat_inverse(previous_rotation)
     angular = wp.vec3(delta_rotation[0], delta_rotation[1], delta_rotation[2]) * (2.0 / (dt * delta_rotation[3]))
 
-    body_q[body] = wp.transform(center - wp.quat_rotate(rotation, body_com[body]), rotation)
-    body_qd[body] = wp.spatial_vector(linear, angular)
+    pose = wp.transform(center - wp.quat_rotate(rotation, body_com[body]), rotation)
+    twist = wp.spatial_vector(linear, angular)
+    body_q[body] = pose
+    body_qd[body] = twist
+    last_body_q[body] = pose
+    last_body_qd[body] = twist
 
 
 # A fully limited/driven D6 needs at most six pairs, including its structural rows.
@@ -1505,6 +1551,9 @@ class AffineBody:
                 raise ValueError("Style3D D6 joints support at most three linear and three angular axes.")
         self.model = model
         self.device = model.device
+        # Clearing only the pose invalidates both entries because a valid rotation cannot be all zeros.
+        self._last_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
+        self._last_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
         init_joint_primitives(self)
         # Zero until orthogonality is evaluated; refreshed once per nonlinear iteration.
         self._orthogonality_scaled_rotation = wp.zeros(model.body_count, dtype=wp.mat33, device=model.device)
@@ -1699,7 +1748,10 @@ class AffineBody:
         )
 
     def to_internal_state(self, state: State, x: wp.array[wp.vec3], x_inertia: wp.array[wp.vec3], dt: float) -> None:
-        """Write current affine coordinates and inertial targets for a positive time step."""
+        """Refresh inertial targets and retain the last solve's coordinates for unchanged bodies.
+
+        The caller keeps the same affine slice of ``x`` between steps.
+        """
         wp.launch(
             body_to_affine_kernel,
             dim=self.model.body_count,
@@ -1717,6 +1769,8 @@ class AffineBody:
                 self.model.body_world,
                 self.model.gravity,
                 dt,
+                self._last_body_q,
+                self._last_body_qd,
             ],
             outputs=[x, x_inertia],
             device=self.model.device,
@@ -1747,6 +1801,6 @@ class AffineBody:
                 self._body_fixed,
                 self._fixed_pose,
             ],
-            outputs=[state_out.body_q, state_out.body_qd],
+            outputs=[state_out.body_q, state_out.body_qd, self._last_body_q, self._last_body_qd],
             device=self.model.device,
         )
