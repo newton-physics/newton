@@ -9208,6 +9208,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         def any_world(mask: np.ndarray) -> np.ndarray:
             return mask[: template_bodies * model.world_count].reshape(model.world_count, -1).any(axis=0)
 
+        # The inertia update kernel decomposes every body's inertia, massless ones included.
+        non_finite = np.flatnonzero(~np.isfinite(body_inertia).all(axis=(1, 2)))
+        if non_finite.size:
+            raise ValueError(f"Bodies {non_finite.tolist()} have a non-finite inertia.")
+
         # MuJoCo rejects movable bodies without mass and inertia, unless a body
         # welded to them has both. Such a massless body can never be dynamic,
         # so a massless kinematic root is driven like a fixed root: as a mocap
