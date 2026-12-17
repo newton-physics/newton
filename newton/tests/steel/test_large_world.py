@@ -324,6 +324,8 @@ class TestSteelSubsteps(unittest.TestCase):
             m, solve_mode="colored", articulated_contact_response="propagation", articulation_constraint_max=32
         )
         self.assertEqual(solver._max_world_dofs, 1)
+        self.assertEqual(solver._propagation_body_response.ptr, solver._mf_body_Hinv.ptr)
+        self.assertNotEqual(solver._propagation_body_response_split.ptr, solver._propagation_body_response.ptr)
         a, z = m.state(), m.state()
         solver.step(a, z, None, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy()[1:, 2], -0.0981, atol=1e-5)

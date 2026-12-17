@@ -170,7 +170,6 @@ from .kernels import (
     compute_velocity_predictor,
     compute_world_contact_bias,
     compute_world_contact_velocity_bias,
-    copy_free_rigid_propagation_body_response,
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
@@ -7917,11 +7916,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mf_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
             self._mf_local_body_a = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
             self._mf_local_body_b = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
+        if self._has_free_rigid_bodies or self._propagation_active:
+            self._mf_body_Hinv = wp.zeros((model.body_count,), dtype=wp.spatial_matrix, device=device)
+        self._mf_body_Hinv_split = None
         if not self._has_free_rigid_bodies:
             self._rigid_velocity_limit_slot = None
             self._rigid_velocity_limit_sign = None
             return
-        self._mf_body_Hinv = wp.zeros((model.body_count,), dtype=wp.spatial_matrix, device=device)
         if self._has_rigid_body_velocity_limits and not self._compact_free:
             # Lower/upper rows for the three linear and three angular velocity components.
             count = 12 * self._free_rigid_body_count
@@ -12925,7 +12926,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._dynamics_art_active,
                 state_aug._joint_tau if direct else None,
             ],
-            outputs=[self._mf_body_Hinv, self._split_angular_inertia, state_aug._joint_qdd if direct else None],
+            outputs=[
+                self._mf_body_Hinv,
+                self._mf_body_Hinv_split,
+                self._split_angular_inertia,
+                state_aug._joint_qdd if direct else None,
+            ],
             device=model.device,
         )
         if not self._has_mf_rows:
@@ -13405,14 +13411,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_body_impulses = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_body_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
         self._propagation_body_local_slot = wp.zeros((bodies,), dtype=wp.int32, device=device)
+        # Free bodies and tree links write disjoint slots. Each free body
+        # owns its joint, so its split and full responses are identical.
+        self._propagation_body_response = self._mf_body_Hinv.view(wp.float32).reshape((bodies, 6, 6))
         if self._free_only_response:
-            # Each free body owns its joint. Both responses are the same inverse
-            # inertia, already expressed in the free root's anchor frame.
-            self._propagation_body_response = self._mf_body_Hinv.view(wp.float32).reshape((bodies, 6, 6))
             self._propagation_body_response_split = self._propagation_body_response
         else:
-            self._propagation_body_response = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
-            self._propagation_body_response_split = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+            self._mf_body_Hinv_split = wp.zeros_like(self._mf_body_Hinv)
+            self._propagation_body_response_split = self._mf_body_Hinv_split.view(wp.float32).reshape((bodies, 6, 6))
             self._propagation_body_com_rel = wp.zeros((bodies, 3), dtype=wp.float32, device=device)
             # Mass split: the row-bearing bodies whose root path contains each joint.
             self._propagation_body_split_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
@@ -14347,14 +14353,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                     block_dim=self._serial_block_dim(n_arts),
                 )
-        if self._has_free_rigid_bodies and not self._free_only_response:
-            wp.launch(
-                copy_free_rigid_propagation_body_response,
-                dim=self._free_rigid_body_count,
-                inputs=[self._free_rigid_body_indices, self._mf_body_Hinv],
-                outputs=[self._propagation_body_response, self._propagation_body_response_split],
-                device=model.device,
-            )
         if self._temporal_steps > 1 and not self._free_only_response:
             wp.launch(
                 normalize_propagation_split,

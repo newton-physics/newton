@@ -7853,6 +7853,7 @@ def compute_mf_body_Hinv(
     joint_tau: wp.array[float],
     # outputs
     mf_body_Hinv: wp.array[wp.spatial_matrix],
+    split_response: wp.array[wp.spatial_matrix],
     angular_inertia: wp.array[wp.mat33],
     joint_qdd: wp.array[float],
 ):
@@ -7870,6 +7871,8 @@ def compute_mf_body_Hinv(
         return
     if (body_flags[b] & BodyFlags.KINEMATIC) != 0:
         mf_body_Hinv[b] = wp.spatial_matrix(0.0)
+        if split_response:
+            split_response[b] = wp.spatial_matrix(0.0)
         return
 
     H = body_I_s[b]
@@ -7881,6 +7884,8 @@ def compute_mf_body_Hinv(
         H[k, k] = H[k, k] + joint_armature[dof_start + k]
     inverse, angular = spatial_matrix_block_inverse(H)
     mf_body_Hinv[b] = inverse
+    if split_response:
+        split_response[b] = inverse
     if angular_inertia and articulation_active[art] != 0:
         angular_inertia[b] = angular
         tau = wp.spatial_vector()
@@ -9223,28 +9228,6 @@ def rotate_propagation_rows_to_free_root_anchor(
     body_b = propagation_body_b[world, row]
     if body_b >= 0 and body_to_articulation[body_b] >= 0:
         _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
-
-
-@wp.kernel
-def copy_free_rigid_propagation_body_response(
-    free_rigid_body_indices: wp.array[int],
-    mf_body_Hinv: wp.array[wp.spatial_matrix],
-    # outputs
-    propagation_body_response: wp.array3d[float],
-    propagation_body_response_split: wp.array3d[float],
-):
-    """Seed the 6x6 propagation response of free bodies with their inverse inertia.
-
-    Articulated links get their response from the tree factorization; a free body's
-    response is the same inverse spatial inertia its free-body rows use. A free body
-    shares no joint, so its split response is the same matrix.
-    """
-    body = free_rigid_body_indices[wp.tid()]
-    Hinv = mf_body_Hinv[body]
-    for r in range(6):
-        for c in range(6):
-            propagation_body_response[body, r, c] = Hinv[r, c]
-            propagation_body_response_split[body, r, c] = Hinv[r, c]
 
 
 @wp.func
