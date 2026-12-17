@@ -581,11 +581,12 @@ def strain_rhs(
     tau: fem.Field,
     elastic_parameters: fem.Field,
     elastic_strains: wp.array[wp.mat33],
+    young_modulus: wp.array[float],
     inv_cell_volume: float,
     dt: float,
     particle_flags: wp.array[wp.int32],
 ):
-    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
+    if (~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE) or young_modulus[s.qp_index] >= INFINITY:
         return 0.0
 
     _compliance, _poisson, damping = extract_elastic_parameters(elastic_parameters(s))
@@ -615,11 +616,12 @@ def compliance_form(
     sig: fem.Field,
     elastic_parameters: fem.Field,
     elastic_strains: wp.array[wp.mat33],
+    young_modulus: wp.array[float],
     inv_cell_volume: float,
     dt: float,
     particle_flags: wp.array[wp.int32],
 ):
-    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
+    if (~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE) or young_modulus[s.qp_index] >= INFINITY:
         return 0.0
 
     F = elastic_strains[s.qp_index]
