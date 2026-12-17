@@ -2221,7 +2221,9 @@ class CollisionPipeline:
                 soft edges and faces, as analytic shapes do. Depth and direction then come from
                 the signed distance field, which stays defined deep inside the shape, so this
                 back-end is more robust when the solver does not keep the soft body free of
-                penetration. The contact surface is as accurate as the SDF voxel size. A mesh
+                penetration. The contact surface is as accurate as the SDF voxel size. On
+                nonconvex meshes, the bounded edge and face searches can miss a narrow
+                penetration when the distance field has multiple local minima. A mesh
                 needs a volume SDF, provisioned with
                 :meth:`ModelBuilder.ShapeConfig.configure_sdf` (``force_sdf=True``) or
                 :meth:`Mesh.build_sdf`, which requires a CUDA device. Every mesh with a volume
@@ -4206,7 +4208,7 @@ class CollisionPipeline:
             launch_soft_vertex_sdf_contacts(
                 model=model,
                 state=state,
-                contacts=contacts,
+                contacts=soft_contacts,
                 margin=soft_contact_gap,
                 device=self.device,
                 vertex_pairs=self._soft_sdf_vertex_pairs,

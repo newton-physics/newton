@@ -7747,6 +7747,19 @@ def test_mesh_sdf_backend_deep_triangle_matches_exact_distance(test, device):
     np.testing.assert_allclose(normals, exact_grad, atol=2.0e-2)
     np.testing.assert_allclose(rigid_points[:, 2], _MESH_BACKEND_BOX_HALF_EXTENT, atol=5.0e-3)
 
+    with test.subTest(check="deterministic ordering preserves all three vertex rows"):
+        ordered = newton.CollisionPipeline(
+            model,
+            broad_phase="nxn",
+            soft_contact_gap=0.02,
+            enable_rigid_soft_full_surface_contact=True,
+            rigid_soft_full_surface_mesh_backend="sdf",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        ordered_contacts = ordered.contacts()
+        ordered.collide(state, ordered_contacts)
+        np.testing.assert_allclose(_sorted_soft_contact_rows(ordered_contacts), _sorted_soft_contact_rows(contacts))
+
     with test.subTest(check="inactive particle"):
         # An inactive particle loses its vertex row.
         active_flags = model.particle_flags.numpy()
@@ -7789,6 +7802,32 @@ def test_mesh_sdf_backend_deep_triangle_matches_exact_distance(test, device):
         test.assertEqual(len(pipeline._soft_sdf_mesh_shapes), 0)
         test.assertEqual(len(pipeline._soft_sdf_vertex_pairs), 0)
         np.testing.assert_array_equal(_sorted_soft_contact_rows(contacts), _sorted_soft_contact_rows(expected))
+
+
+def test_mesh_sdf_backend_edge_crosses_one_of_two_boxes(test, device):
+    """Find the penetrating minimum when a second box passes close to the edge."""
+    box = newton.Mesh.create_box(0.2, 0.2, 0.2)
+    vertices = np.asarray(box.vertices).reshape(-1, 3)
+    indices = np.asarray(box.indices).reshape(-1)
+    # The x-axis crosses the first box and misses the second by 0.12 m. A single
+    # golden-section search discards the first box on its first comparison.
+    centers = np.array([(-0.72, 0.0, 0.0), (0.2, 0.32, 0.0)], dtype=np.float32)
+    mesh = newton.Mesh(
+        vertices=np.vstack([vertices + center for center in centers]),
+        indices=np.concatenate((indices, indices + len(vertices))),
+    )
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
+    for x in (-1.0, 1.0):
+        builder.add_particle(wp.vec3(x, 0.0, 0.0), wp.vec3(0.0), 0.1, radius=0.0)
+    builder.add_edge(-1, -1, 0, 1)
+    model = builder.finalize(device=device)
+    _pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+    kinds, points, _rigid, _normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(kinds.tolist(), ["E"])
+    test.assertAlmostEqual(points[0, 0], -0.72, delta=0.02)
 
 
 def test_mesh_sdf_backend_pierced_corner_points_outward(test, device):
@@ -8088,6 +8127,7 @@ for _name, _fn in (
         "test_mesh_sdf_backend_deep_triangle_matches_exact_distance",
         test_mesh_sdf_backend_deep_triangle_matches_exact_distance,
     ),
+    ("test_mesh_sdf_backend_edge_crosses_one_of_two_boxes", test_mesh_sdf_backend_edge_crosses_one_of_two_boxes),
     ("test_mesh_sdf_backend_pierced_corner_points_outward", test_mesh_sdf_backend_pierced_corner_points_outward),
     ("test_mesh_sdf_backend_mixed_scene_routes_each_mesh", test_mesh_sdf_backend_mixed_scene_routes_each_mesh),
     ("test_mesh_sdf_backend_moving_body_frames", test_mesh_sdf_backend_moving_body_frames),

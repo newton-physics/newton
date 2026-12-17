@@ -354,7 +354,7 @@ def optimize_edge_sdf(
     texture_sdf_table: wp.array[TextureSDFData],
     n_iter: wp.int32,
 ):
-    """argmin_{u in [0,1]} phi((1-u) p + u q) by golden-section search (Macklin sec. 4).
+    """Search for a minimum of phi((1-u) p + u q) by golden-section search (Macklin sec. 4).
 
     Fixed ``n_iter`` iterations -> graph-capturable. Returns ``(u, x_local, phi, grad)`` at the
     minimizing point. Also used as the line search inside :func:`optimize_face_sdf`.
@@ -363,6 +363,24 @@ def optimize_edge_sdf(
     inv_phi = float(0.6180339887498949)  # 1 / golden ratio
     lo = float(0.0)
     hi = float(1.0)
+    best_u = float(0.0)
+    best_phi = float(0.0)
+    if not _is_analytic(geo):
+        # Mesh distances can have several local minima. Bracket the best coarse
+        # sample before refining, keeping both endpoints in the comparison.
+        best_phi = _eval_shape_sdf_lower(geo, scale, p, shape_sdf_index, texture_sdf_table)
+        intervals = int(8)
+        step = 1.0 / float(intervals)
+        for i in range(1, intervals + 1):
+            t = float(i) * step
+            value = _eval_shape_sdf_lower(geo, scale, (1.0 - t) * p + t * q, shape_sdf_index, texture_sdf_table)
+            if value < best_phi:
+                best_u = t
+                best_phi = value
+        lo = wp.max(0.0, best_u - step)
+        hi = wp.min(1.0, best_u + step)
+        # The bracket is at most 1/4 as wide, saving three golden-section steps.
+        n_iter = wp.max(0, n_iter - 3)
     c = hi - (hi - lo) * inv_phi
     d = lo + (hi - lo) * inv_phi
     fc = _eval_shape_sdf_lower(geo, scale, (1.0 - c) * p + c * q, shape_sdf_index, texture_sdf_table)
@@ -383,15 +401,11 @@ def optimize_edge_sdf(
     u = 0.5 * (lo + hi)
     x = (1.0 - u) * p + u * q
     _phi_l, phi, grad = eval_shape_sdf(geo, scale, x, shape_sdf_index, texture_sdf_table)
-    if not _is_analytic(geo):
-        # A mesh SDF need not be unimodal along the segment. Golden-section search can
-        # discard the starting basin, so retain endpoints instead of taking an uphill step.
-        phi_p = _eval_shape_sdf_lower(geo, scale, p, shape_sdf_index, texture_sdf_table)
-        phi_q = _eval_shape_sdf_lower(geo, scale, q, shape_sdf_index, texture_sdf_table)
-        if phi_p <= _phi_l or phi_q < _phi_l:
-            u = 0.0 if phi_p <= phi_q else 1.0
-            x = (1.0 - u) * p + u * q
-            _phi_l, phi, grad = eval_shape_sdf(geo, scale, x, shape_sdf_index, texture_sdf_table)
+    if not _is_analytic(geo) and best_phi <= _phi_l:
+        # Never take an uphill step in the face line search.
+        u = best_u
+        x = (1.0 - u) * p + u * q
+        _phi_l, phi, grad = eval_shape_sdf(geo, scale, x, shape_sdf_index, texture_sdf_table)
     return u, x, phi, grad
 
 
