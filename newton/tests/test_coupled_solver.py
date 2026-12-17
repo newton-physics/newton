@@ -4981,6 +4981,38 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 parent = getattr(model, namespace) if namespace else model
                 self.assertEqual(parent.item_count, 2)
 
+        with self.subTest("custom array named like a count"):
+            # A frequency without world metadata may coexist with a custom array named ``item_count``.
+            builder = newton.ModelBuilder()
+            builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name="item"))
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name="item_body", frequency="item", dtype=wp.int32, references="body"
+                )
+            )
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name="item_count", frequency=newton.Model.AttributeFrequency.BODY, dtype=wp.float32
+                )
+            )
+            for body in range(2):
+                builder.add_body(
+                    mass=1.0, inertia=wp.mat33(np.eye(3)), custom_attributes={"item_count": float(10 + body)}
+                )
+                builder.add_custom_values(item_body=body)
+            model = builder.finalize(device="cpu")
+
+            coupled = SolverCoupled(
+                model=model,
+                entries=[
+                    SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0]),
+                    SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1]),
+                ],
+            )
+
+            view = coupled.view("dst")
+            np.testing.assert_array_equal(view.item_count.numpy(), np.array([11.0], dtype=np.float32))
+
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""
 
