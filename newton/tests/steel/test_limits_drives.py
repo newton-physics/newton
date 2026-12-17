@@ -87,7 +87,7 @@ def _built_rows(device, q: float, *, gap: float, lower: float = -1.0, upper: flo
             kernel,
             dim=[1],
             inputs=[1, *inputs, None],
-            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None],
+            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None, None],
             block_dim=32,
             device=device,
         )
@@ -621,7 +621,7 @@ def test_warp_builder_matches_reference_row_order_and_values(test, device, scala
             kernel,
             dim=[(articulation_count + warps_per_block - 1) // warps_per_block],
             inputs=[articulation_count, *inputs, None],
-            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None],
+            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None, None],
             block_dim=32 * warps_per_block,
             device=device,
         )
