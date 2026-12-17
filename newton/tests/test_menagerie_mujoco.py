@@ -381,6 +381,8 @@ DEFAULT_MODEL_SKIP_FIELDS: set[str] = {
     # Collision filtering: Newton uses different representation but equivalent behavior
     "geom_conaffinity",
     "geom_contype",
+    # Static IPC feature bounds (mujoco_warp >= 4.2): derived from geom_contype and body_weldid.
+    "ipc_max_",
     # Joint actuator force limits: Newton unconditionally sets jnt_actfrclimited=True with
     # effort_limit (default 1e6), while MuJoCo defaults to False when no actuatorfrcrange
     # is specified in MJCF. When limit is never hit, this has NO numerical effect.

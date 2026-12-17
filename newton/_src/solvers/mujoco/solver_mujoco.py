@@ -11895,8 +11895,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def _update_site_properties(self) -> None:
         """Update MuJoCo site poses and sizes from Newton shape properties.
 
-        ``site_size`` is unbatched in mujoco_warp, so sizes are synced from
-        the first world; per-world scale differences are not supported.
+        ``site_size`` is not batched, so sizes are synced from the first world;
+        per-world scale differences are not supported.
         """
         if self.mj_model.nsite == 0:
             return
@@ -11920,7 +11920,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.use_mujoco_cpu:
             self.mj_model.site_pos[:] = self.mjw_model.site_pos[0].numpy()
             self.mj_model.site_quat[:] = self.mjw_model.site_quat[0].numpy()
-            self.mj_model.site_size[:] = self.mjw_model.site_size.numpy()
+            self.mj_model.site_size[:] = self.mjw_model.site_size[0].numpy()
             # Runtime edits invalidate the compiler's shared-frame shortcut.
             self.mj_model.site_sameframe[:] = self._mujoco.mjtSameFrame.mjSAMEFRAME_NONE
 
