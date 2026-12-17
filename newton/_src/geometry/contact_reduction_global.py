@@ -117,8 +117,6 @@ VALUES_PER_KEY = NUM_SPATIAL_DIRECTIONS + 1
 PREDICTIVE_BIN_ID = NUM_NORMAL_BINS + (NUM_VOXEL_DEPTH_SLOTS + VALUES_PER_KEY - 1) // VALUES_PER_KEY
 _GLOBAL_TOTAL_SLOTS = NUM_NORMAL_BINS * VALUES_PER_KEY + NUM_VOXEL_DEPTH_SLOTS + VALUES_PER_KEY
 assert _GLOBAL_TOTAL_SLOTS <= MAX_CONTACTS_PER_PAIR
-PAIRS_PER_KEY = VALUES_PER_KEY * (VALUES_PER_KEY - 1) // 2
-EXPORT_REDUCED_CONTACTS_BLOCK_DIM = 32
 EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER = 4
 
 # Preserve slot-level parallelism below one full clear launch; larger active
@@ -169,29 +167,16 @@ def _floats_are_near_ulps(a: float, b: float) -> bool:
 
 
 @wp.func
-def _contacts_are_numerically_equivalent(
-    contact_a: int,
-    contact_b: int,
-    position_depth: wp.array[wp.vec4],
-    normal: wp.array[wp.vec2],
-) -> bool:
+def _contacts_are_numerically_equivalent(pd_a: wp.vec4, n_a: wp.vec2, pd_b: wp.vec4, n_b: wp.vec2) -> bool:
     """Return whether two buffered contacts differ only by float rounding."""
-    pd_a = position_depth[contact_a]
-    pd_b = position_depth[contact_b]
-    if not _floats_are_near_ulps(pd_a[0], pd_b[0]):
-        return False
-    if not _floats_are_near_ulps(pd_a[1], pd_b[1]):
-        return False
-    if not _floats_are_near_ulps(pd_a[2], pd_b[2]):
-        return False
-    if not _floats_are_near_ulps(pd_a[3], pd_b[3]):
-        return False
-
-    n_a = normal[contact_a]
-    n_b = normal[contact_b]
-    if not _floats_are_near_ulps(n_a[0], n_b[0]):
-        return False
-    return _floats_are_near_ulps(n_a[1], n_b[1])
+    return (
+        _floats_are_near_ulps(pd_a[0], pd_b[0])
+        and _floats_are_near_ulps(pd_a[1], pd_b[1])
+        and _floats_are_near_ulps(pd_a[2], pd_b[2])
+        and _floats_are_near_ulps(pd_a[3], pd_b[3])
+        and _floats_are_near_ulps(n_a[0], n_b[0])
+        and _floats_are_near_ulps(n_a[1], n_b[1])
+    )
 
 
 @wp.func
@@ -2918,9 +2903,13 @@ def finish_group_frame_kernel(
         frame[i] = 0
 
 
+_KeyValues = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.uint64)
+
+
 @wp.func
-def _roundoff_duplicate_bit_for_slot_pair(
-    pair_idx: int,
+def _slot_is_roundoff_duplicate(
+    slot: int,
+    contact_id: int,
     entry_idx: int,
     ht_capacity: int,
     ht_values: wp.array[wp.uint64],
@@ -2928,41 +2917,38 @@ def _roundoff_duplicate_bit_for_slot_pair(
     normal: wp.array[wp.vec2],
     contact_fingerprints: wp.array[wp.int32],
     deterministic: int,
-) -> int:
-    """Return the slot bit to suppress for one pair, or zero."""
-    slot_b = int(1)
-    while pair_idx >= slot_b:
-        pair_idx = pair_idx - slot_b
-        slot_b = slot_b + 1
-    slot_a = pair_idx
+) -> bool:
+    """Return whether a sibling slot of the entry holds a roundoff-equivalent winner that is kept instead.
 
-    value_a = ht_values[slot_a * ht_capacity + entry_idx]
-    value_b = ht_values[slot_b * ht_capacity + entry_idx]
-    if value_a == wp.uint64(0) or value_b == wp.uint64(0):
-        return 0
-
-    contact_a = unpack_contact_id(value_a, deterministic)
-    contact_b = unpack_contact_id(value_b, deterministic)
-    if contact_a == contact_b:
-        return 0
-    if not _contacts_are_numerically_equivalent(contact_a, contact_b, position_depth, normal):
-        return 0
-
-    if contact_fingerprints[contact_b] < contact_fingerprints[contact_a]:
-        return 1 << slot_a
-    return 1 << slot_b
+    Of two equivalent winners, the higher fingerprint is dropped; on a tie, the higher slot.
+    """
+    values = _KeyValues()
+    # Issue the sibling loads together; the loop below only reads registers.
+    for other in range(wp.static(VALUES_PER_KEY)):
+        values[other] = ht_values[other * ht_capacity + entry_idx]
+    pd = position_depth[contact_id]
+    n = normal[contact_id]
+    fingerprint = contact_fingerprints[contact_id]
+    duplicate = False
+    for other in range(wp.static(VALUES_PER_KEY)):
+        value = values[other]
+        if other != slot and value != wp.uint64(0):
+            other_id = unpack_contact_id(value, deterministic)
+            if other_id != contact_id and _contacts_are_numerically_equivalent(
+                pd, n, position_depth[other_id], normal[other_id]
+            ):
+                other_fingerprint = contact_fingerprints[other_id]
+                if other_fingerprint < fingerprint or (other_fingerprint == fingerprint and other < slot):
+                    duplicate = True
+    return duplicate
 
 
 @lru_cache
 def create_export_reduced_contacts_kernel(writer_func: Any):
-    """Create a tiled kernel that exports globally reduced contacts.
+    """Create the kernel that exports globally reduced contacts, one thread per hashtable value slot.
 
-    One thread block processes each active hashtable entry. Its first 21 lanes
-    compare the seven possible winner pairs in parallel, preserving the
-    lower-fingerprint representative for roundoff-equivalent geometry. CUDA
-    lanes export the seven surviving slots concurrently in fast mode and the
-    CPU streams them serially from lane zero. Deterministic mode only marks them
-    in ``exported_flags`` for :func:`create_export_marked_contacts_kernel`.
+    Deterministic mode only marks the contacts in ``exported_flags`` for
+    :func:`create_export_marked_contacts_kernel`.
     """
     _module = f"export_reduced_contacts_{writer_func.__name__}"
 
@@ -3023,98 +3009,53 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
         shape_data: wp.array[wp.vec4],
         shape_gap: wp.array[float],
         writer_data: Any,
-        total_num_blocks: int,
-        parallel_pairs: int,
+        total_num_threads: int,
         deterministic: int,
     ):
-        block_id, lane = wp.tid()
+        tid = wp.tid()
         ht_capacity = ht_keys.shape[0]
         num_active = ht_active_slots[ht_capacity]
-        duplicate_bits = wp.tile_zeros(shape=wp.static(EXPORT_REDUCED_CONTACTS_BLOCK_DIM), dtype=int, storage="shared")
-
-        for active_idx in range(block_id, num_active, total_num_blocks):
-            entry_idx = ht_active_slots[active_idx]
-            duplicate_bit = int(0)
-
-            if parallel_pairs != 0:
-                if lane < wp.static(PAIRS_PER_KEY):
-                    duplicate_bit = _roundoff_duplicate_bit_for_slot_pair(
-                        lane,
-                        entry_idx,
-                        ht_capacity,
-                        ht_values,
-                        position_depth,
-                        normal,
-                        contact_fingerprints,
-                        deterministic,
-                    )
-            elif lane == 0:
-                for pair_idx in range(wp.static(PAIRS_PER_KEY)):
-                    duplicate_bit = duplicate_bit | _roundoff_duplicate_bit_for_slot_pair(
-                        pair_idx,
-                        entry_idx,
-                        ht_capacity,
-                        ht_values,
-                        position_depth,
-                        normal,
-                        contact_fingerprints,
-                        deterministic,
-                    )
-
-            wp.tile_scatter_masked(duplicate_bits, lane, duplicate_bit, True)
-            duplicate_mask = wp.tile_reduce(wp.bit_or, duplicate_bits)[0]
-
-            if parallel_pairs != 0 and deterministic == 0:
-                if lane < wp.static(VALUES_PER_KEY) and duplicate_mask & (1 << lane) == 0:
-                    value = ht_values[lane * ht_capacity + entry_idx]
-                    if value != wp.uint64(0):
-                        contact_id = unpack_contact_id(value, deterministic)
-                        if contact_id != 0:
-                            export_contact_id(
-                                contact_id,
-                                position_depth,
-                                normal,
-                                shape_pairs,
-                                contact_fingerprints,
-                                exported_flags,
-                                shape_types,
-                                shape_data,
-                                shape_gap,
-                                writer_data,
-                            )
-            elif lane == 0:
-                for slot in range(wp.static(VALUES_PER_KEY)):
-                    if duplicate_mask & (1 << slot) != 0:
-                        continue
-                    value = ht_values[slot * ht_capacity + entry_idx]
-                    if value == wp.uint64(0):
-                        continue
-
-                    contact_id = unpack_contact_id(value, deterministic)
-                    if contact_id == 0:
-                        continue
-                    if deterministic != 0:
-                        # Slots race for a contact and their inlined writers may round differently.
-                        wp.atomic_max(exported_flags, contact_id, 1)
-                        continue
-                    # The global flag also suppresses repeated winners within
-                    # this entry, so no per-entry ID list is needed.
-                    export_contact_id(
-                        contact_id,
-                        position_depth,
-                        normal,
-                        shape_pairs,
-                        contact_fingerprints,
-                        exported_flags,
-                        shape_types,
-                        shape_data,
-                        shape_gap,
-                        writer_data,
-                    )
-
-            # Clear cooperatively so lane 0 finishes exporting before any warp
-            # can reuse the shared tile for the next active entry.
-            wp.tile_scatter_masked(duplicate_bits, lane, int(0), True)
+        # Eight lanes per entry keep an entry's slots in one warp, so their sibling loads share cache lines.
+        for item in range(tid, num_active * 8, total_num_threads):
+            slot = item & 7
+            if slot >= wp.static(VALUES_PER_KEY):
+                continue
+            entry_idx = ht_active_slots[item >> 3]
+            value = ht_values[slot * ht_capacity + entry_idx]
+            if value == wp.uint64(0):
+                continue
+            contact_id = unpack_contact_id(value, deterministic)
+            if contact_id == 0:
+                continue
+            if _slot_is_roundoff_duplicate(
+                slot,
+                contact_id,
+                entry_idx,
+                ht_capacity,
+                ht_values,
+                position_depth,
+                normal,
+                contact_fingerprints,
+                deterministic,
+            ):
+                continue
+            if deterministic != 0:
+                # Slots race for a contact and their inlined writers may round differently.
+                wp.atomic_max(exported_flags, contact_id, 1)
+                continue
+            # The global flag also suppresses a contact that wins in several slots or entries.
+            export_contact_id(
+                contact_id,
+                position_depth,
+                normal,
+                shape_pairs,
+                contact_fingerprints,
+                exported_flags,
+                shape_types,
+                shape_data,
+                shape_gap,
+                writer_data,
+            )
 
     return export_reduced_contacts_kernel
 
