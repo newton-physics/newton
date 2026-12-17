@@ -21782,13 +21782,13 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     continue;
                 }}
             """
-    # In dense free-body patches neighboring lanes often disagree on which
+    # In dense patches neighboring lanes often disagree on which
     # normals are loaded. Select the old impulse for inactive normals and
     # apply zero deltas uniformly so the Jacobian loads can issue earlier.
     skip_inactive = "if (eff_inv <= 0.0f && row_type != 2) continue;"
     project_normal = "if (new_impulse < 0.0f) new_impulse = 0.0f;"
     apply_delta = "delta_impulse != 0.0f"
-    if free_pairs:
+    if free_pairs or (compact_pairs and friction_patches):
         skip_inactive = ""
         project_normal += "\n                    if (eff_inv <= 0.0f) new_impulse = old_impulse;"
         apply_delta = "true"
