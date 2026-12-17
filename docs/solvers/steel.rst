@@ -161,7 +161,10 @@ over the whole collision interval. Each substep starts with the preceding
 substep's solved impulses when warm starting is enabled.
 For articulated self-contact use ``propagation_same_articulation_rows=True``.
 Mixed dense contacts, compliance, torsion, cached tree responses, double
-buffering and mesh recovery use the regular preparation on every substep.
+buffering and active mesh recovery require preparation on every substep.
+With mesh recovery enabled, eligible compact CUDA graphs check for active
+recovery contacts on the device. When there are none, they reuse the
+schedule. Other execution modes rebuild it on every substep.
 An active ``contact_gap_gate`` or finite ``contact_friction_gap_max`` also
 requires rebuilding the rows because a contact can cross the gate between substeps.
 

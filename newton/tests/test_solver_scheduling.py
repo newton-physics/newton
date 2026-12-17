@@ -383,7 +383,11 @@ class TestSolverScheduling(unittest.TestCase):
         outputs = [wp.zeros(size, dtype=int, device=device) for size in (n, n, n, n + 2, n)]
         cutoff = wp.zeros(1, dtype=int, device=device)
         with wp.ScopedCapture(device=device) as capture:
-            g.build(*arrays, *outputs, compact=True)
+            # Steel can build the schedule inside a device-side recovery branch.
+            if wp.is_conditional_graph_supported() and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                wp.capture_if(arrays[0], on_true=lambda: g.build(*arrays, *outputs, compact=True))
+            else:
+                g.build(*arrays, *outputs, compact=True)
             g.schedule_tail(24, cutoff.fill_, compact=True)
         # An eager build must also be safe before the first replay of a cold capture.
         g.build(*arrays, *outputs, compact=True)
@@ -430,19 +434,21 @@ class TestSolverScheduling(unittest.TestCase):
         device = wp.get_device("cuda:0")
         cap = 2
         pairs = [(0, 1), (-1, 0), (1, 0), (2, 0), (1, 2), (-1, 0), (0, 1), (0, 1)]
+        pairs *= 4
         ids = np.arange(len(pairs), dtype=np.int32)
         left, right = np.array(pairs, dtype=np.int32).T
-        widths = np.array([1, 3, 1, 1, 3, 1, 3, 1], dtype=np.int32)
+        widths = np.array([1, 3, 1, 1, 3, 1, 3, 1] * 4, dtype=np.int32)
         g = GridColoring(len(ids), 3, cap, device, group_pairs=True)
         n = wp.zeros(1, dtype=int, device=device)
         inputs = [wp.zeros(len(ids), dtype=int, device=device) for _ in range(4)]
-        outputs = [wp.zeros(k, dtype=int, device=device) for k in (8, 8, 8, cap + 2, 8)]
+        outputs = [wp.zeros(k, dtype=int, device=device) for k in (len(ids), len(ids), len(ids), cap + 2, len(ids))]
         degree = wp.empty(3, dtype=int, device=device)
         g.build(n, *inputs, *outputs)
         with wp.ScopedCapture(device=device) as capture:
             g.build(n, *inputs, *outputs)
             g.count_tail_degrees(1, outputs[3], inputs[1], inputs[2], degree)
-        for perm in (ids, ids[:0], ids[::2], ids[::-1]):
+        # Sparse high IDs still need a full sort even when the count is small.
+        for perm in (ids, ids[:0], ids[:8], ids[-8:], ids[::2], ids[::-1]):
             n.fill_(len(perm))
             for buf, arr in zip(inputs, (ids, left, right, widths), strict=True):
                 buf.assign(np.resize(arr[perm], len(ids)))

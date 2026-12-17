@@ -10733,6 +10733,7 @@ def propagate_link_pair(
 
 @wp.kernel
 def link_same_tree_rows(
+    stride: int,
     count: wp.array[int],
     left: wp.array2d[int],
     right: wp.array2d[int],
@@ -10741,8 +10742,8 @@ def link_same_tree_rows(
     following: wp.array2d[int],
 ):
     """Each row is independent. Only the scratch for its tree must be reused serially."""
-    w, i = wp.tid()
-    if i < count[w]:
+    w, lane = wp.tid()
+    for i in range(lane, wp.min(count[w], left.shape[1]), stride):
         a = left[w, i]
         b = right[w, i]
         if a >= 0 and b >= 0:

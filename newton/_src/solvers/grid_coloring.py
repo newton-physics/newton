@@ -185,11 +185,15 @@ def _encode_pairs(
     keys: wp.array[wp.int64],
     values: wp.array[int],
     slots: wp.array[int],
+    prefix: int,
+    full: wp.array[int],
 ):
     i = wp.tid()
     if i < n[0]:
         # Scatter by ID so a stable sort on the oriented pair alone orders its members.
         item = ids[i]
+        if item >= prefix:
+            wp.atomic_max(full, 0, 1)
         keys[item] = wp.int64(left[i] + 1) * wp.int64(stride) + wp.int64(right[i] + 1)
         values[item] = item
         slots[item] = widths[i]
@@ -367,6 +371,11 @@ class GridColoring:
         self.members = wp.empty(capacity if group_pairs else 0, dtype=int, device=device)
         self.groups = wp.empty(1 if group_pairs else 0, dtype=int, device=device)
         self.capacity = capacity
+        # Try one four-point manifold per node only if it at least halves the sort.
+        self.sort_prefix = 4 * nodes
+        self.full_sort = None
+        if group_pairs and 0 < self.sort_prefix <= capacity // 2 and wp.get_device(device).is_cuda:
+            self.full_sort = wp.empty(1, dtype=int, device=device)
         self.colors = colors
         self.longest = longest_first
         self.device = device
@@ -376,6 +385,11 @@ class GridColoring:
         # the first replay if the first compact build occurred during capture.
         self.masks = wp.empty(nodes, dtype=int, device=device)
         self.histogram = wp.empty_like(self.counts)
+        # CUDA conditional graphs cannot allocate scan scratch during capture.
+        self.scan_storage = None
+        if self.counts.device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+            size = wp.utils.array_scan_temp_storage_size(colors + 2, self.histogram.dtype, device)
+            self.scan_storage = wp.empty(size, dtype=wp.uint8, device=device)
         self.best = wp.empty((2, nodes), dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
         self.values = wp.zeros(2 * capacity, dtype=int, device=device)
@@ -467,15 +481,29 @@ class GridColoring:
         rounds = self.colors if max_rounds is None else min(self.colors, max_rounds)
         if max_rounds is not None and (not compact or rounds < 1):
             raise ValueError("max_rounds requires compact coloring and a positive round limit")
+        # Sorting a stable prefix is sufficient when every input ID fits.
+        # Pair group IDs are offsets into that same prefix. Check on each replay.
+        bounded = self.full_sort is not None and can_capture_condition(self.counts.device)
+        prefix = self.sort_prefix if bounded else self.capacity
+
+        def sort(begin, end):
+            radix = functools.partial(wp.utils.radix_sort_pairs, self.keys, self.values, begin_bit=begin, end_bit=end)
+            if bounded:
+                wp.capture_if(self.full_sort, on_true=lambda: radix(self.capacity), on_false=lambda: radix(prefix))
+            else:
+                radix(self.capacity)
+
         if self.group_pairs:
+            if bounded:
+                self.full_sort.zero_()
             self.groups.zero_()
             self.keys[: self.capacity].fill_(9223372036854775807)
             args = [n, ids, left, right, widths, self.stride, self.keys, self.values, slots]
-            wp.launch(_encode_pairs, dim=self.capacity, inputs=args, device=self.device)
+            wp.launch(_encode_pairs, dim=self.capacity, inputs=[*args, prefix, self.full_sort], device=self.device)
             # Include the exclusive upper bound so all-ones padding sorts last
             # even when the pair key space is exactly a power of two.
             pair_bits = (self.stride**2).bit_length()
-            wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=pair_bits)
+            sort(0, pair_bits)
             wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
             n = self.groups
         # The final permutation is written only after matching has finished.
@@ -565,7 +593,10 @@ class GridColoring:
         else:
             match_range(0, rounds)
         if compact:
-            wp.utils.array_scan(self.histogram, offsets, inclusive=False)
+            if self.scan_storage is None:
+                wp.utils.array_scan(self.histogram, offsets, inclusive=False)
+            else:
+                wp.utils.array_scan(self.histogram, offsets, inclusive=False, temp_storage=self.scan_storage)
         if not compact or self.wide_tail is not None:
             wp.launch(
                 _boundaries,
@@ -577,9 +608,7 @@ class GridColoring:
         # and keep the all-ones sentinel strictly above it. The sort key
         # packs overflow immediately after the ordered prefix.
         order_bits = 42 + (ordered_limit + 1).bit_length()
-        wp.utils.radix_sort_pairs(
-            self.keys, self.values, self.capacity, begin_bit=31 if self.group_pairs else 0, end_bit=order_bits
-        )
+        sort(31 if self.group_pairs else 0, order_bits)
         ordered_widths = self.scratch_values
         wp.launch(
             _widths,

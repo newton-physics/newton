@@ -8849,8 +8849,29 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._double_buffered
             and contacts is not None
             and contacts.rigid_contact_max > 0
-            and contacts._mesh_recovery_contacts is None
         )
+        if reuse and contacts._mesh_recovery_contacts is not None:
+            # Recovery rows can expire as the bodies move. Only reuse ordinary contact
+            # schedules when the device reports no recovery claims for this sample.
+            if (
+                self._grid_coloring is not None
+                and self._grid_coloring.scan_storage is not None
+                and self._propagation_color_order == "compact"
+                and not self._ordered_rows
+                and self._sleeping is None
+                and self._local_joints is None
+                and can_capture_condition(self.model.device)
+            ):
+                advance = functools.partial(
+                    self._integrate_substeps, state_in, state_out, control, contacts, dt, body_parent_f
+                )
+                count = contacts._mesh_recovery_contacts.active_slots[-1:]
+                wp.capture_if(count, on_true=lambda: advance(False), on_false=lambda: advance(True))
+                return
+            reuse = False
+        self._integrate_substeps(state_in, state_out, control, contacts, dt, body_parent_f, reuse)
+
+    def _integrate_substeps(self, state_in, state_out, control, contacts, dt, body_parent_f, reuse):
         target = copy.copy(state_out)
         scratch = copy.copy(self._substep_state)
         target.body_f = scratch.body_f = state_in.body_f
@@ -12141,6 +12162,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and self._propagation_color_order in ("compact", "split")
             ):
                 self._compact_color_limit = len(self._wide_color_passes) - 1
+                # Sparse articulated scenes often exhaust their colors early. The GPU
+                # tail scheduler extends the prefix when many pairs remain.
+                if (
+                    not self._free_only_response
+                    and not self._ordered_rows
+                    and self._grid_coloring.wide_tail is not None
+                    and can_capture_condition(model.device)
+                ):
+                    self._compact_color_limit //= 2
             wp.launch(
                 allocate_world_contact_slots,
                 dim=contact_build_threads,
@@ -14338,10 +14368,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._free_only_response and self._propagation_same_articulation_rows:
             if self._same_tree_head.size:
                 self._same_tree_head.zero_()
+                threads = min(self._propagation_max_constraints, _CONTACT_BUILD_THREAD_CAP)
                 wp.launch(
                     link_same_tree_rows,
-                    dim=(self._world_count, self._propagation_max_constraints),
+                    dim=(self._world_count, threads),
                     inputs=[
+                        threads,
                         self._propagation_constraint_count,
                         self._propagation_body_a,
                         self._propagation_body_b,
