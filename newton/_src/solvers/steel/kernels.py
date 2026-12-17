@@ -3389,20 +3389,23 @@ def eval_post_solve_parent_wrenches(
         parent = joint_parent[i]
         child = joint_child[i]
         X_wb = body_q[child]
-        if body_rel_t:
-            # Use the same root-relative COMs as the closure Jacobian even when world poses round together.
-            com_rel = body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(X_wb), body_com[child]) - root_com
-        else:
-            com_rel = wp.transform_point(X_wb, body_com[child]) - origin
+        # Match write_body_dynamics when combining the acceleration wrench with the saved bias.
+        solve_com = wp.transform_point(X_wb, body_com[child]) - origin
         mass = body_mass[child]
         com, inertia_origin = transform_com_inertia_terms(
-            wp.transform(com_rel, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
+            wp.transform(solve_com, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
         )
+        inertial = mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
+        com_rel = solve_com
+        if body_rel_t:
+            # Transport only this body's inertial and bias forces to the precise COM. Subtree
+            # and CONNECT moments already use the root-relative arms and must not shift again.
+            com_rel = body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(X_wb), body_com[child]) - root_com
+            own_force = wp.spatial_top(body_fb_s[child] + inertial)
+            inertial += wp.spatial_vector(wp.vec3(), wp.cross(com_rel - solve_com, own_force))
         f_s = _compute_body_net_wrench(
             child,
-            body_ft_s[child]
-            + mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
-            - body_contact_wrench[child],
+            body_ft_s[child] + inertial - body_contact_wrench[child],
             com_rel,
             body_fb_s,
             body_f_ext,

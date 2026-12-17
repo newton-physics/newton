@@ -919,13 +919,13 @@ def test_midpoint_closure_reactions_add_no_couple_far_from_the_origin(test, devi
     """
     inertia = wp.mat33(np.eye(3) * 0.01)
     offset, anchor = 2.0**-13, 2.0**-10
-    reports = {}
-    for x in (0.0, 4096.0):
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+
+    def solve(x, gravity, child_mass, drive):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
         at_x = wp.transform((x, 0.0, 0.0), wp.quat_identity())
         root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
         child = builder.add_link(
-            xform=wp.transform((x + offset, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia
+            xform=wp.transform((x + offset, 0.0, 0.0), wp.quat_identity()), mass=child_mass, inertia=inertia
         )
         joints = [
             builder.add_joint_revolute(-1, root, parent_xform=at_x, axis=(0.0, 0.0, 1.0)),
@@ -948,15 +948,23 @@ def test_midpoint_closure_reactions_add_no_couple_far_from_the_origin(test, devi
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         control = model.control()
         joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
-        joint_f[model.joint_qd_start.numpy()[joints[1]]] = 0.1
+        joint_f[model.joint_qd_start.numpy()[joints[1]]] = drive
         control.joint_f.assign(joint_f)
         wrench, _state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
-        reports[x] = (wrench[root], wrench[child])
+        return wrench[root], wrench[child]
+
+    reports = {x: solve(x, 0.0, 1.0, 0.1) for x in (0.0, 4096.0)}
     force = abs(float(reports[0.0][1][1]))
     test.assertGreater(force, 50.0)  # the reaction pair holds the drive
     np.testing.assert_allclose(reports[4096.0][0], reports[0.0][0], rtol=0.0, atol=1.0e-4)
     np.testing.assert_allclose(reports[4096.0][1][:3], reports[0.0][1][:3], rtol=1.0e-4, atol=1.0e-4)
     np.testing.assert_allclose(reports[4096.0][1][3:], reports[0.0][1][3:], rtol=0.0, atol=1.0e-4)
+
+    # Gravity alone loads the root through the offset but applies no torque about the child's COM.
+    for x in (0.0, 4096.0):
+        root, child = solve(x, -9.81, 1000.0, 0.0)
+        np.testing.assert_allclose(child, [0.0, 0.0, 9810.0, 0.0, 0.0, 0.0], atol=1.0e-4)
+        test.assertAlmostEqual(float(root[4]), -9810.0 * offset, delta=1.0e-4)
 
 
 def test_parent_wrench_of_a_near_redundant_closure(test, device):
