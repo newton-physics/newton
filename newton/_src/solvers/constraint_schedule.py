@@ -127,13 +127,16 @@ def can_capture_condition(device: wp.Device) -> bool:
     return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
 
 
-def launch_color_passes(passes, launch, *, grid=None, compact_limit: int | None = None) -> None:
+def launch_color_passes(
+    passes, launch, *, grid=None, compact_limit: int | None = None, tail_start: int | None = None
+) -> None:
     """Dispatch solver-supplied work in color order.
 
     Each entry describes a single color except the last, which processes
     all remaining colors and serial overflow. A dense pair graph can reuse
     the last parallel entry for extra colors before switching to the tail.
     For compacted colors, compact_limit bounds the initial parallel prefix.
+    Pass tail_start when the grid has already selected the cutoff for a batch of sweeps.
     """
     head = len(passes) - 1
     if compact_limit is not None:
@@ -146,7 +149,9 @@ def launch_color_passes(passes, launch, *, grid=None, compact_limit: int | None 
             launch(passes[-2], color)
         launch(passes[-1], stop)
 
-    if head and grid is not None and grid.group_pairs:
+    if tail_start is not None:
+        finish(tail_start)
+    elif head and grid is not None and grid.group_pairs:
         grid.schedule_tail(head, finish, compact=compact_limit is not None)
     else:
         finish(head)

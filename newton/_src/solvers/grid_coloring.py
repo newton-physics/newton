@@ -427,9 +427,9 @@ class GridColoring:
     def schedule_tail(self, first: int, launch, *, compact: bool = False) -> None:
         """Choose the first single-block color on device during graph replay.
 
-        The caller has already processed colors before first. Its callback
-        launches any further grid passes up to the selected cutoff, then a
-        single block for the remaining colors and serial overflow.
+        The callback receives the cutoff for one or more sweeps of the same
+        coloring. Colors below first always use grid passes. A single block
+        handles colors from the cutoff onward and serial overflow.
         """
         if self.islands is None and first < 64 < self.colors and can_capture_condition(self.counts.device):
             counts = self.histogram if compact else self.counts

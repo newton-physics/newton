@@ -10146,10 +10146,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                     temporal_input=state_in.joint_qd if self._temporal_steps > 1 else None,
                     contact_dt=dt / self._temporal_steps,
                 )
-                if self._local_joints is None:
-                    launch()
-                else:
+                if self._local_joints is not None:
                     self._local_joints.launch_sweeps(self, launch)
+                elif (
+                    self._compact_color_limit is not None
+                    and self._compact_color_limit < len(self._wide_color_passes) - 1
+                    and self._temporal_steps == 1
+                    and self._iterations > 1
+                ):
+                    # The compact coloring stays fixed throughout these sweeps.
+                    # Select the tail once per solve instead of branching per iteration.
+                    self._grid_coloring.schedule_tail(
+                        self._compact_color_limit, lambda start: launch(tail_start=start), compact=True
+                    )
+                else:
+                    launch()
 
             self._run_propagation(solve_propagation)
         else:
@@ -14888,6 +14899,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         temporal_input: wp.array | None = None,
         contact_dt: float = 0.0,
         merge_payloads: bool = False,
+        tail_start: int | None = None,
     ) -> None:
         """Run the projected Gauss-Seidel iterations of the propagation response.
 
@@ -14960,6 +14972,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     regularize=regularize,
                     friction_start_iteration=friction_start_iteration,
                     global_iter=iteration,
+                    tail_start=tail_start,
                 )
             elif not model.device.is_cuda:
                 # CPU fallback: world-serial twin of the native propagation row sweep.
@@ -15077,7 +15090,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             phase(2, iterations, iteration_offset=iteration_offset)
 
     def _launch_colored_sweep(
-        self, propagation_rhs: wp.array, *, regularize: bool, friction_start_iteration: int = 0, global_iter: int = 0
+        self,
+        propagation_rhs: wp.array,
+        *,
+        regularize: bool,
+        friction_start_iteration: int = 0,
+        global_iter: int = 0,
+        tail_start: int | None = None,
     ) -> None:
         """Sweep the propagation rows once, one color of units after the other."""
         device = self.model.device
@@ -15129,6 +15148,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 launch,
                 grid=self._grid_coloring if self._split_tail is None else None,
                 compact_limit=self._compact_color_limit,
+                tail_start=tail_start,
             )
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:

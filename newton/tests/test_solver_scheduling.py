@@ -257,6 +257,9 @@ class TestSolverScheduling(unittest.TestCase):
         calls.clear()
         launch_color_passes(("tail",), launch)
         self.assertEqual(calls, [("tail", 0)])
+        calls.clear()
+        launch_color_passes(passes, launch, compact_limit=1, tail_start=3)
+        self.assertEqual(calls, [("wide", 0), ("regular", 1), ("regular", 2), ("tail", 3)])
 
     def test_wide_color_blocks(self):
         """Give variable-length jobs more blocks while keeping overflow serial."""
