@@ -2655,7 +2655,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _init_bending_plasticity(self, enabled: bool) -> None:
         model = self.model
         self._bending_plasticity_enabled = enabled and model.edge_count > 0
-        self._edge_rest_angles = model.edge_rest_angle
+        self._effective_edge_rest_angles = None
         if not self._bending_plasticity_enabled:
             return
         angles = getattr(getattr(model, "vbd", None), "edge_bending_yield_angle", None)
@@ -2677,7 +2677,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.requires_grad:
             raise ValueError("VBD bending plasticity does not support automatic differentiation")
         self._bending_yield_angles = wp.clone(angles)
-        self._edge_rest_angles = wp.empty_like(model.edge_rest_angle)
+        self._effective_edge_rest_angles = wp.empty_like(model.edge_rest_angle)
         self._bending_owned = getattr(model, "_edge_state_owned", None)
 
     @property
@@ -2693,6 +2693,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     @property
     def _particle_tri_poses(self) -> wp.array:
         return self.model.tri_poses if self._effective_tri_poses is None else self._effective_tri_poses
+
+    @property
+    def _edge_rest_angles(self) -> wp.array:
+        if self._effective_edge_rest_angles is None:
+            return self.model.edge_rest_angle
+        return self._effective_edge_rest_angles
 
     def _membrane_metric(self, state: State) -> wp.array:
         metric = getattr(getattr(state, "vbd", None), "tri_membrane_plastic_metric", None)

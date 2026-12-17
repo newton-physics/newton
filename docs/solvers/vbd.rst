@@ -452,8 +452,8 @@ previous history. The update does not support differentiation.
 ``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. With membrane
 plasticity enabled, position resets restore identity for selected worlds.
 Velocity-only resets preserve the metric.
-See :ref:`vbd-coupled-plasticity` for history ownership at fixed boundaries
-and across solver entries.
+See :ref:`Plastic history in coupled solvers <vbd-coupled-plasticity>` for
+history ownership at fixed boundaries and across solver entries.
 
 .. _vbd-step-objective:
 

@@ -204,6 +204,11 @@ def _bending_plasticity_springback(test, device):
     np.testing.assert_array_equal(elastic_a.vbd.edge_plastic_angle.numpy(), [0.0])
     np.testing.assert_array_equal(model.edge_rest_angle.numpy(), [0.0])
 
+    # The existing elastic solver must see a replacement rest-angle array.
+    model.edge_rest_angle = wp.full_like(model.edge_rest_angle, 0.5)
+    _step_plastic_hinge(elastic_solver, model.state(), elastic_b, 0.5)
+    np.testing.assert_allclose(elastic_b.particle_q.numpy(), _plastic_hinge_points(0.5), atol=1.0e-6)
+
 
 def _bending_plasticity_angle_branch(test, device):
     """Keep crease history and bending forces continuous across the dihedral branch cut."""
