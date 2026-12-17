@@ -157,7 +157,10 @@ class TestMuJoCoSleeping(unittest.TestCase):
             solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=1, iterations=2, disable_contacts=True)
         self.assertEqual(cm.filename, __file__)
         with self.assertWarnsRegex(NewtonDeprecationWarning, "nvmax is deprecated") as cm:
-            self.assertEqual(solver.nvmax, 1)
+            solver.nvmax = 2
+        self.assertEqual(cm.filename, __file__)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "nvmax is deprecated") as cm:
+            self.assertEqual(solver.nvmax, 2)
         self.assertEqual(cm.filename, __file__)
 
     def test_per_world_sleep_tolerance(self):

@@ -777,10 +777,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """The ``nvmax`` value passed to the constructor.
 
         .. deprecated:: 1.10
-            Reading this attribute warns; MuJoCo Warp ignores ``nvmax``.
+            Reading or assigning this attribute warns; MuJoCo Warp ignores ``nvmax``.
         """
         warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         return self._nvmax
+
+    @nvmax.setter
+    def nvmax(self, value: int | None) -> None:
+        warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        self._nvmax = value
 
     @property
     def supported_observables(self):
