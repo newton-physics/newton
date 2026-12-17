@@ -363,11 +363,12 @@ class TestSolverScheduling(unittest.TestCase):
         g = GridColoring(n, n + 1, n, device, longest_first=True)
         arrays = [wp.array(arr, dtype=int, device=device) for arr in ([n], ids, ids, ids + 1, n - ids)]
         outputs = [wp.zeros(size, dtype=int, device=device) for size in (n, n, n, n + 2, n)]
-        g.build(*arrays, *outputs, compact=True)
         cutoff = wp.zeros(1, dtype=int, device=device)
         with wp.ScopedCapture(device=device) as capture:
             g.build(*arrays, *outputs, compact=True)
             g.schedule_tail(24, cutoff.fill_, compact=True)
+        # An eager build must also be safe before the first replay of a cold capture.
+        g.build(*arrays, *outputs, compact=True)
         for left, expected in ((ids, ids % 2), (np.zeros_like(ids), ids), (ids, ids % 2)):
             arrays[2].assign(left)
             wp.capture_launch(capture.graph)

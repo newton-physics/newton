@@ -341,7 +341,7 @@ def _tail_ranges(overflow: int, plan: IslandColors):
 class GridColoring:
     """Elect one edge per writable endpoint per round, then pack by color and stable ID.
 
-    Only optional compaction scratch is allocated on first use. Negative endpoints
+    All scratch storage is allocated at construction. Negative endpoints
     are read-only. Every work item has a unique nonnegative int32 ID. The final
     segment is serial overflow. A new round has strictly smaller tickets, so
     stale bids need no per-round clearing. Queue order has no effect on winners.
@@ -364,8 +364,10 @@ class GridColoring:
         self.device = device
         self.counts = wp.zeros(colors + 2, dtype=int, device=device)
         self.wide_tail = wp.empty_like(self.counts) if colors > 64 and island_start is None else None
-        self.masks = None
-        self.histogram = None
+        # A graph allocation would be inaccessible to an eager build before
+        # the first replay if the first compact build occurred during capture.
+        self.masks = wp.empty(nodes, dtype=int, device=device)
+        self.histogram = wp.empty_like(self.counts)
         self.best = wp.empty((2, nodes), dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
         self.values = wp.zeros(2 * capacity, dtype=int, device=device)
@@ -469,9 +471,6 @@ class GridColoring:
         queues = self.scratch_values, ordered_ids
         self.counts.zero_()
         if compact:
-            if self.masks is None:
-                self.masks = wp.empty(self.best.shape[1], dtype=int, device=self.device)
-                self.histogram = wp.empty_like(self.counts)
             self.histogram.zero_()
             self.masks.zero_()
         self.best.fill_(9223372036854775807)
