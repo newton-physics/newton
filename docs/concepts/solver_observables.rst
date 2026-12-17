@@ -246,7 +246,9 @@ global, such as a model built directly on a builder without any of those, report
 leaves entry ``0`` zero, so read the maximum over all entries instead of indexing ``0``. The
 observable requires the Euler or implicitfast integrator, and on MuJoCo Warp the sparse mass-matrix layout
 and no ``enable_sleeping``: the step in which a tree falls asleep zeroes its acceleration after the solve, so the
-value would be wrong for that step. It is unsupported in those configurations. The C
+value would be wrong for that step. It also requires ``noslip_iterations=0``: noslip rebuilds the acceleration from
+the updated constraint forces, so the expression then measures force balance and not convergence of the solve. It is
+unsupported in those configurations. The C
 backend simulates a single world and evaluates the value on the host after each step.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block

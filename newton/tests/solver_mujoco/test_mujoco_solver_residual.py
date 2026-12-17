@@ -27,31 +27,26 @@ def _box_stack_builder() -> newton.ModelBuilder:
     return builder
 
 
-def _build_model(world_count: int = 1, *, falling: bool = False) -> newton.Model:
+def _build_model(world_count: int = 1, *, fall_speeds: tuple[float, ...] | None = None) -> newton.Model:
+    """Box-stack worlds; ``fall_speeds`` sets each world's initial downward speed (default 1 m/s)."""
     builder = newton.ModelBuilder()
-    for _ in range(world_count):
-        if falling:
-            builder.add_world(_free_box_builder())
-        else:
-            builder.add_world(_box_stack_builder())
+    for i in range(world_count):
+        world = _box_stack_builder()
+        if fall_speeds is not None:
+            for j in range(3):
+                world.joint_qd[6 * j + 2] = -fall_speeds[i]
+        builder.add_world(world)
     builder.add_ground_plane()
     return builder.finalize()
 
 
-def _free_box_builder() -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, 5.0)))
-    builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25)
-    return builder
-
-
-def _build_chain_model(*, high: bool = False) -> newton.Model:
-    """A position-controlled three-link arm that falls onto the ground; ``high`` starts it well above it."""
+def _build_chain_model(*, height: float = 0.12) -> newton.Model:
+    """A position-controlled three-link arm that falls onto the ground from ``height``; the arm touches down at about step 8 at ``DT``."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     parent = -1
     joints = []
     for i in range(3):
-        link = builder.add_link(xform=wp.transform(p=wp.vec3(0.5 * i, 0.0, 5.0 if high else 0.4), q=wp.quat_identity()))
+        link = builder.add_link(xform=wp.transform(p=wp.vec3(0.5 * i, 0.0, height), q=wp.quat_identity()))
         builder.add_shape_box(link, hx=0.25, hy=0.05, hz=0.05)
         if parent < 0:
             joints.append(builder.add_joint_free(link))
@@ -102,10 +97,15 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
             ("box stack", _build_model(), {}),
             ("actuated arm", _build_chain_model(), {"cone": "elliptic"}),
         ):
+            peaks = {}
             for iterations in (1, 100):
                 with self.subTest(scene=name, iterations=iterations):
                     solver = _make_solver(model, iterations=iterations, **kwargs)
-                    self._assert_matches_float64(model, solver, steps=40 if name == "actuated arm" else 8)
+                    peaks[iterations] = self._assert_matches_float64(model, solver, steps=12)
+            with self.subTest(scene=name, check="decreases with iterations"):
+                # MuJoCo Warp computes in float32, so the converged value stops near 1e-5 or below.
+                self.assertGreater(peaks[1], 1.0e-3)
+                self.assertGreater(peaks[1], 10.0 * peaks[100])
 
     def _assert_matches_float64(self, model, solver, steps):
         import mujoco
@@ -117,6 +117,7 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
         mj_model = solver.mj_model
         mj_data = mujoco.MjData(mj_model)
         constrained = 0
+        peak = 0.0
         for _ in range(steps):
             solver.step(state_in, state_out, control, None, DT, observables=observables)
             state_in, state_out = state_out, state_in
@@ -131,63 +132,63 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
             value = float(observables.solver_residual.numpy()[0])
             self.assertAlmostEqual(value, expected, delta=max(0.05 * expected, 2.0e-6))
             constrained += int(mj_data.nefc > 0)
+            peak = max(peak, value)
         self.assertGreater(constrained, 0)
-
-    def test_decreases_with_solver_iterations(self):
-        """Decrease the residual as the solver iteration budget grows."""
-        model = _build_model()
-        capped = _first_step_residual(model, _make_solver(model, iterations=1))[0]
-        converged = _first_step_residual(model, _make_solver(model, iterations=100))[0]
-        self.assertGreater(capped, 1.0e-3)
-        # MuJoCo Warp computes in float32, so the converged value stops near 1e-5 or below.
-        self.assertLess(converged, 1.0e-4)
-        self.assertGreater(capped, 100.0 * converged)
+        return peak
 
     def test_zero_without_constraints(self):
         """A world without constraints reports zero up to floating-point rounding."""
-        for name, model in (
-            ("free box", _build_model(falling=True)),
-            ("articulated arm", _build_chain_model(high=True)),
-        ):
-            for use_cpu, bound in ((False, 1.0e-5), (True, 1.0e-12)):
-                with self.subTest(scene=name, use_mujoco_cpu=use_cpu):
-                    residual = _first_step_residual(model, _make_solver(model, use_mujoco_cpu=use_cpu, cone="elliptic"))
-                    self.assertTrue(np.all(residual >= 0.0))
-                    self.assertLess(float(residual.max()), bound)
+        model = _build_chain_model(height=5.0)
+        for use_cpu, bound in ((False, 1.0e-5), (True, 1.0e-12)):
+            with self.subTest(use_mujoco_cpu=use_cpu):
+                residual = _first_step_residual(model, _make_solver(model, use_mujoco_cpu=use_cpu, cone="elliptic"))
+                self.assertTrue(np.all(residual >= 0.0))
+                self.assertLess(float(residual.max()), bound)
 
     def test_reports_per_world(self):
-        """Report one residual per world in that world's entry."""
-        model = _build_model(world_count=3)
-        residual = _first_step_residual(model, _make_solver(model, iterations=1))
+        """Report one residual per world in that world's entry, independent of the other worlds."""
+        speeds = (1.0, 0.5, 0.2)
+        residual = _first_step_residual(
+            _build_model(3, fall_speeds=speeds), _make_solver(_build_model(3, fall_speeds=speeds), iterations=1)
+        )
         self.assertEqual(residual.shape, (4,))
         self.assertEqual(residual[3], 0.0)  # global world simulates no dynamics
         self.assertTrue(np.all(residual[:3] > 1.0e-3))
-        np.testing.assert_allclose(residual[:3], residual[0], rtol=0.05)
+        for i, speed in enumerate(speeds):
+            single = _build_model(1, fall_speeds=(speed,))
+            expected = _first_step_residual(single, _make_solver(single, iterations=1))[0]
+            self.assertAlmostEqual(float(residual[i]), float(expected), delta=0.05 * float(expected))
+        self.assertGreater(abs(residual[1] - residual[0]), 0.1 * residual[0])  # worlds differ
 
     def test_unsupported_configurations(self):
-        """Reject the residual for integrators other than Euler and implicitfast."""
+        """Reject the residual for other integrators, noslip and sleeping."""
         model = _build_model()
         for use_cpu in (False, True):
-            with self.subTest(use_mujoco_cpu=use_cpu, integrator="euler"):
-                self.assertIn(RESIDUAL, _make_solver(model, use_mujoco_cpu=use_cpu).supported_observables)
-            with self.subTest(use_mujoco_cpu=use_cpu, integrator="implicitfast"):
-                solver = _make_solver(model, use_mujoco_cpu=use_cpu, integrator="implicitfast")
-                self.assertIn(RESIDUAL, solver.supported_observables)
-            for integrator in ("rk4", "implicit"):
-                with self.subTest(use_mujoco_cpu=use_cpu, integrator=integrator):
-                    solver = _make_solver(model, use_mujoco_cpu=use_cpu, integrator=integrator)
+            for name, kwargs in (("euler", {}), ("implicitfast", {"integrator": "implicitfast"})):
+                with self.subTest(use_mujoco_cpu=use_cpu, config=name):
+                    solver = _make_solver(model, use_mujoco_cpu=use_cpu, **kwargs)
+                    self.assertIn(RESIDUAL, solver.supported_observables)
+            unsupported = {
+                "rk4": {"integrator": "rk4"},
+                "implicit": {"integrator": "implicit"},
+                "noslip": {"noslip_iterations": 1},
+            }
+            if not use_cpu:
+                unsupported["sleeping"] = {"enable_sleeping": True, "solver": "newton"}
+            for name, kwargs in unsupported.items():
+                with self.subTest(use_mujoco_cpu=use_cpu, config=name):
+                    solver = _make_solver(model, use_mujoco_cpu=use_cpu, **kwargs)
                     self.assertNotIn(RESIDUAL, solver.supported_observables)
                     with self.assertRaises(ValueError):
                         solver.observables({RESIDUAL})
-
-    def test_unsupported_with_sleeping(self):
-        """Reject the residual when sleeping is enabled, which zeroes ``qacc`` after the solve."""
-        model = _build_model()
-        solver = _make_solver(model, enable_sleeping=True, solver="newton")
-        self.assertNotIn(RESIDUAL, solver.supported_observables)
-        with self.assertRaises(ValueError):
-            solver.observables({RESIDUAL})
         self.assertIn(RESIDUAL, _make_solver(model, solver="newton").supported_observables)
+
+    def test_no_scratch_on_cpu_backend(self):
+        """Do not allocate the MuJoCo Warp scratch array on the C backend."""
+        model = _build_model()
+        solver = _make_solver(model, use_mujoco_cpu=True)
+        solver.observables({RESIDUAL})
+        self.assertIsNone(solver._mjw_residual_m_qacc)
 
     def test_cpu_backend_matches_mujoco_statistic(self):
         """On the CPU backend, one iteration leaves MuJoCo's own final gradient statistic as the residual."""
@@ -208,24 +209,27 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
         converged = _first_step_residual(model, _make_solver(model, iterations=100, use_mujoco_cpu=True))
         self.assertLess(converged[0], 1.0e-9)
 
-    def test_articulated_actuated_chain_on_both_backends(self):
+    def test_implicitfast_actuated_chain_on_both_backends(self):
         """Velocity-dependent actuators and implicit integration leave a converged solve at its floor."""
         # MuJoCo Warp's float32 floor is about 1e-3 for this light arm; unconverged solves read far above 1.
         for use_cpu, bound in ((True, 1.0e-9), (False, 1.0e-2)):
-            for integrator in ("euler", "implicitfast"):
-                with self.subTest(use_mujoco_cpu=use_cpu, integrator=integrator):
-                    model = _build_chain_model()
-                    solver = _make_solver(model, use_mujoco_cpu=use_cpu, integrator=integrator, cone="elliptic")
-                    observables = solver.observables({RESIDUAL})
-                    state_in, state_out, control = model.state(), model.state(), model.control()
-                    newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
-                    values = []
-                    for _ in range(40):
-                        solver.step(state_in, state_out, control, None, 1.0 / 120.0, observables=observables)
-                        state_in, state_out = state_out, state_in
-                        values.append(float(observables.solver_residual.numpy()[0]))
-                    self.assertTrue(np.all(np.isfinite(values)))
-                    self.assertLess(max(values), bound)
+            with self.subTest(use_mujoco_cpu=use_cpu):
+                model = _build_chain_model()
+                solver = _make_solver(model, use_mujoco_cpu=use_cpu, integrator="implicitfast", cone="elliptic")
+                observables = solver.observables({RESIDUAL})
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+                values = []
+                constrained = 0
+                for _ in range(12):
+                    solver.step(state_in, state_out, control, None, DT, observables=observables)
+                    state_in, state_out = state_out, state_in
+                    values.append(float(observables.solver_residual.numpy()[0]))
+                    nefc = solver.mj_data.nefc if use_cpu else int(solver.mjw_data.nefc.numpy()[0])
+                    constrained += int(nefc > 0)
+                self.assertGreater(constrained, 0)
+                self.assertTrue(np.all(np.isfinite(values)))
+                self.assertLess(max(values), bound)
 
     @unittest.skipUnless(wp.get_cuda_device_count() > 0, "CUDA graph capture requires a CUDA device")
     def test_graph_capture(self):

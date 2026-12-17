@@ -817,11 +817,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Limited to the integrators verified to leave ``qacc`` as the constraint solve returned it
         (Euler and implicitfast), and on MuJoCo Warp to the sparse mass-matrix layout. Sleeping is
         excluded: the step in which a tree falls asleep zeroes its ``qacc`` after the constraint solve
-        while its force arrays stay, so the residual of that step would be spurious.
+        while its force arrays stay, so the residual of that step would be spurious. Noslip is excluded
+        too: it rebuilds ``qacc`` from the updated constraint forces, so the expression measures force
+        balance and not convergence of the solve.
         """
         if self.enable_sleeping:
             return False
-        integrator = (self.mj_model.opt if self.use_mujoco_cpu else self.mjw_model.opt).integrator
+        options = self.mj_model.opt if self.use_mujoco_cpu else self.mjw_model.opt
+        if int(options.noslip_iterations) > 0:
+            return False
+        integrator = options.integrator
         if int(integrator) not in (
             int(self._mujoco.mjtIntegrator.mjINT_EULER),
             int(self._mujoco.mjtIntegrator.mjINT_IMPLICITFAST),
@@ -855,7 +860,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 and self._mjw_qfrc_frictionloss is None
             ):
                 self._mjw_qfrc_frictionloss = wp.zeros_like(self.mjw_data.qfrc_constraint)
-            if observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
+            if observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL) and not self.use_mujoco_cpu:
                 self._allocate_solver_residual_scratch()
             return observables
 
