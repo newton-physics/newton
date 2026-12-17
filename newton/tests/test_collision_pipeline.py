@@ -7760,7 +7760,7 @@ def test_mesh_sdf_backend_deep_triangle_matches_exact_distance(test, device):
 
     with test.subTest(check="inactive particle"):
         # An inactive particle loses its vertex row.
-        active_flags = model.particle_flags.numpy()
+        active_flags = model.particle_flags.numpy().copy()
         flags = active_flags.copy()
         flags[0] &= ~int(ParticleFlags.ACTIVE)
         model.particle_flags.assign(flags)
@@ -7771,7 +7771,7 @@ def test_mesh_sdf_backend_deep_triangle_matches_exact_distance(test, device):
 
     with test.subTest(check="particle collision enabled after construction"):
         # A mesh with a volume SDF uses SDF contacts once its particle collision is enabled.
-        enabled = model.shape_flags.numpy()
+        enabled = model.shape_flags.numpy().copy()
         model.shape_flags.assign(enabled & ~int(ShapeFlags.COLLIDE_PARTICLES))
         with warnings.catch_warnings():
             warnings.simplefilter("error", newton.NewtonWarning)
@@ -8139,10 +8139,15 @@ for _name, _fn in (
         "test_mesh_sdf_backend_negative_margin_nonuniform_scale",
         test_mesh_sdf_backend_negative_margin_nonuniform_scale,
     ),
-    ("test_mesh_sdf_backend_compact_search_keeps_mesh_rows", test_mesh_sdf_backend_compact_search_keeps_mesh_rows),
 ):
-    # Volume SDFs are built with CUDA kernels and 3D textures.
-    add_function_test(TestFullSurfaceSoftContact, _name, _fn, devices=get_cuda_test_devices())
+    add_function_test(TestFullSurfaceSoftContact, _name, _fn, devices=soft_devices)
+# Pair compaction runs only on CUDA.
+add_function_test(
+    TestFullSurfaceSoftContact,
+    "test_mesh_sdf_backend_compact_search_keeps_mesh_rows",
+    test_mesh_sdf_backend_compact_search_keeps_mesh_rows,
+    devices=get_cuda_test_devices(),
+)
 
 
 # ---------------------------------------------------------------------------

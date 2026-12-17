@@ -1890,8 +1890,8 @@ def _warn_mesh_sdf_backend_fallbacks(model: Model, fallback: np.ndarray) -> None
     names = [labels[i] if i < len(labels) and labels[i] else f"shape {int(i)}" for i in shapes]
     warnings.warn(
         "rigid_soft_full_surface_mesh_backend='sdf': these participating mesh shapes have no volume SDF "
-        f"and keep BVH feature contacts -- {names}. Volume SDFs require a CUDA device; provision one "
-        "with ShapeConfig.configure_sdf(force_sdf=True) or Mesh.build_sdf() before ModelBuilder.finalize().",
+        f"and keep BVH feature contacts -- {names}. Provision one with "
+        "ShapeConfig.configure_sdf(force_sdf=True) or Mesh.build_sdf() before ModelBuilder.finalize().",
         NewtonWarning,
         stacklevel=3,
     )
@@ -2226,7 +2226,7 @@ class CollisionPipeline:
                 penetration when the distance field has multiple local minima. A mesh
                 needs a volume SDF, provisioned with
                 :meth:`ModelBuilder.ShapeConfig.configure_sdf` (``force_sdf=True``) or
-                :meth:`Mesh.build_sdf`, which requires a CUDA device. Every mesh with a volume
+                :meth:`Mesh.build_sdf`. Every mesh with a volume
                 SDF is selected, and :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` is honored at
                 each collision, so such a mesh adds candidate pairs and default contact capacity
                 even while that flag is clear. A mesh without one that collides with particles at

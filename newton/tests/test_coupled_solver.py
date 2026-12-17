@@ -2198,7 +2198,6 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertIs(filtered._soft_contact_mesh_data, contacts._soft_contact_mesh_data)
         np.testing.assert_array_equal(filtered.soft_contact_tids.numpy()[:count], -1)
 
-    @unittest.skipUnless(wp.is_cuda_available(), "Volume SDFs require CUDA")
     def test_full_surface_sdf_mesh_contacts_survive_the_entry_filter(self):
         """Keep SDF mesh vertex, edge, and face rows of a capable entry."""
         builder = newton.ModelBuilder()
@@ -2219,7 +2218,7 @@ class TestSolverCoupledBasic(unittest.TestCase):
             mass=0.1,
             particle_radius=0.01,
         )
-        model = builder.finalize(device="cuda")
+        model = builder.finalize(device="cpu")
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",

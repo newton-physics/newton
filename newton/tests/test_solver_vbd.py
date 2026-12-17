@@ -93,7 +93,6 @@ from newton.solvers.experimental.coupled import SolverCoupledProxy
 from newton.tests.unittest_utils import (
     add_function_test,
     configure_sdf_for_collision_shapes,
-    get_cuda_test_devices,
     get_test_devices,
     requires,
 )
@@ -8795,18 +8794,17 @@ class TestVBDFullSurfaceContact(unittest.TestCase):
     pass
 
 
-# Volume SDFs are built with CUDA kernels and 3D textures.
 add_function_test(
     TestVBDFullSurfaceContact,
     "test_mesh_sdf_backend_pushes_penetrating_triangle_out",
     test_mesh_sdf_backend_pushes_penetrating_triangle_out,
-    devices=get_cuda_test_devices(),
+    devices=devices,
 )
 add_function_test(
     TestVBDFullSurfaceContact,
     "test_mesh_sdf_backend_supports_resting_triangle",
     test_mesh_sdf_backend_supports_resting_triangle,
-    devices=get_cuda_test_devices(),
+    devices=devices,
 )
 
 
