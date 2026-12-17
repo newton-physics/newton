@@ -3229,9 +3229,7 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.joint_count, count_before)
 
     def test_collapse_parallel_joints_with_fixed_ordering(self):
-        """Parallel joints between one body pair survive collapse regardless of which
-        joint comes first; a fixed joint among them still merges the pair, and the
-        surviving non-fixed joint is remapped onto the merged body."""
+        """Keep both parallel joints and distinct bodies in either insertion order."""
         for order in ("fixed_first", "fixed_second", "fixed_kept_first"):
             with self.subTest(order=order):
                 builder = newton.ModelBuilder()
@@ -3251,19 +3249,12 @@ class TestModelJoints(unittest.TestCase):
                 # "fix" parallels the child's free joint, so it is a FIXED loop-closing joint.
                 with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('fix'\)"):
                     builder.collapse_fixed_joints(joints_to_keep=keep)
-                labels = list(builder.joint_label)
-                # add_body() gives each body a free joint; only assert on ours.
-                if order == "fixed_kept_first":
-                    # Nothing merged: both parallel joints survive.
-                    self.assertIn("fix", labels)
-                    self.assertIn("ball", labels)
-                    self.assertEqual(builder.body_count, 2)
-                else:
-                    # The fixed pair merged (or the redundant fixed loop joint dropped);
-                    # the ball joint survives with valid endpoints.
-                    self.assertIn("ball", labels)
-                for j in range(builder.joint_count):
-                    self.assertLess(builder.joint_child[j], builder.body_count)
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.body_label, ["parent", "child"])
+                for label in ("fix", "ball"):
+                    joint = model.joint_label.index(label)
+                    self.assertEqual(model.joint_parent.numpy()[joint], p)
+                    self.assertEqual(model.joint_child.numpy()[joint], c)
 
     def test_collapse_reindexes_bodies_in_original_order(self):
         """Retained bodies keep their original relative order after collapse, so an
@@ -3902,6 +3893,30 @@ class TestModelJoints(unittest.TestCase):
                 self.assertEqual(model.joint_child.numpy()[grip], bar)
                 self.assertFalse(model.joint_enabled.numpy()[grip])
                 np.testing.assert_allclose(model.joint_X_p.numpy()[grip], np.asarray(offset), atol=1e-6)
+
+    def test_collapse_preserves_standalone_world_joint(self):
+        """Enter the hinge chain through its standalone free joint before either closing weld."""
+        for weld_to_world in (False, True):
+            for labels in (["root", "link", "tip"], ["tip", "link", "root"]):
+                with self.subTest(weld_to_world=weld_to_world, labels=labels):
+                    builder = ModelBuilder()
+                    inertia = wp.mat33(np.eye(3))
+                    bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                    root, link, tip = bodies["root"], bodies["link"], bodies["tip"]
+                    builder.add_joint_free(root)
+                    builder.add_articulation(
+                        [builder.add_joint_revolute(root, link), builder.add_joint_revolute(link, tip)]
+                    )
+                    parent, child = (-1, tip) if weld_to_world else (tip, root)
+                    builder.add_joint_fixed(parent, child, label="weld")
+
+                    with self.assertWarnsRegex(newton.NewtonWarning, r"FIXED loop-closing joints \('weld'\)"):
+                        builder.collapse_fixed_joints()
+                    model = builder.finalize(device="cpu")
+
+                    self.assertEqual(model.body_label, labels)
+                    np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, root, link])
+                    np.testing.assert_array_equal(model.joint_child.numpy(), [root, link, tip])
 
     def test_collapse_preserves_loop_to_articulation_root(self):
         """A standalone world joint can support a loop child that only parents articulated joints."""

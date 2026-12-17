@@ -9006,10 +9006,20 @@ class ModelBuilder:
             raise NotImplementedError("collapse_fixed_joints() does not support bodies with variants.")
         joints_to_keep = set(joints_to_keep or ())
 
-        # A FIXED joint outside every articulation whose child also has an articulated joint closes a loop (for
-        # example the weld of a link-break loop). The traversal below either merges across it or drops it, which
-        # opens the loop, so warn instead of failing silently.
         articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        articulated_parents = {self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        # An articulation may start at a body connected to world by a standalone
+        # joint. That joint is a traversal entry even if a weld points back to it.
+        standalone_roots = {
+            self.joint_child[j]
+            for j in range(self.joint_count)
+            if self.joint_parent[j] == -1
+            and self.joint_type[j] != JointType.FIXED
+            and self.joint_child[j] in articulated_parents
+            and self.joint_child[j] not in articulated_children
+        }
+        # A standalone FIXED joint to a body with a tree joint can close a loop.
+        # Warn because collapse may merge across it or drop it, opening the loop.
         # A converted MuJoCo weld keeps its equality row, which SolverMuJoCo enforces and SolverSteel rejects once
         # collapsing drops the joint (target kind 1 is a joint).
         target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
@@ -9027,7 +9037,7 @@ class ModelBuilder:
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
             and j not in equality_joints
-            and self.joint_child[j] in articulated_children
+            and (self.joint_child[j] in articulated_children or self.joint_child[j] in standalone_roots)
         ]
         if loop_welds:
             labels = ", ".join(repr(self.joint_label[j]) for j in loop_welds)
@@ -9068,12 +9078,11 @@ class ModelBuilder:
 
         # As in orphan-joint validation, a loop can end at an articulation root
         # that appears only as a parent (e.g. a support fixed to world separately).
-        articulated_bodies = articulated_children | {
-            self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0
-        }
+        articulated_bodies = articulated_children | articulated_parents
         joint_data = {}
         deferred_loops = []
         loop_neighbors: dict[int, set[int]] = {}
+        world_welds = set()
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
@@ -9138,20 +9147,31 @@ class ModelBuilder:
 
             # Following a loop before the child's articulation reaches it can displace
             # the tree joint. Resolve both endpoints after the tree has been collapsed.
-            if self.joint_articulation[i] < 0 and child in articulated_bodies and self.joint_type[i] != JointType.FIXED:
+            if (
+                self.joint_articulation[i] < 0
+                and child in articulated_bodies
+                and self.joint_type[i] != JointType.FIXED
+                and not (parent == -1 and child in standalone_roots)
+            ):
                 deferred_loops.append(data)
                 loop_neighbors.setdefault(parent, set()).add(child)
                 loop_neighbors.setdefault(child, set()).add(parent)
             else:
+                if parent == -1 and child in articulated_children and self.joint_articulation[i] < 0:
+                    world_welds.add(child)
                 body_children[parent].append(child)
                 joint_data.setdefault((parent, child), []).append(data)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
+        # Prefer existing tree paths, then standalone roots, then world welds
+        # that would otherwise reach the tip of a chain before its root.
+        if standalone_roots:
+            body_children[-1].sort(key=lambda body: (body in world_welds, body in standalone_roots))
 
         # Preserve body frames still required by constraints when collapsing into world.
-        bodies_requiring_body_frame = {joint["child"] for joint in deferred_loops}
+        bodies_requiring_body_frame = standalone_roots | {joint["child"] for joint in deferred_loops}
         for body1, body2 in zip(
             self._eq_list("equality_constraint_body1"),
             self._eq_list("equality_constraint_body2"),
