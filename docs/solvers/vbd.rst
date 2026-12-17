@@ -265,6 +265,10 @@ freezes the edge's plastic offset. An existing crease still affects the
 elastic response. Reuse the simulation state across solver reconstruction
 to retain creases when changing yield angles.
 
+With bending plasticity disabled, a step carries registered plastic angles
+from the input state to the output state unchanged. Bending forces then use
+the original rest angles and ignore any stored creases.
+
 After each timestep, excess bending is retained in
 ``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original
 ``edge_rest_angle`` plus this state-local offset. The model is never deformed
@@ -272,7 +276,8 @@ in place, so different states can share it without sharing creases.
 
 ``solver.reset(state, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)``
 restores selected worlds' original particle positions and clears their plastic
-angles. Velocity-only resets preserve creases. CPU, CUDA, in-place steps, and
+angles when bending plasticity is enabled. Velocity-only resets preserve creases.
+CPU, CUDA, in-place steps, and
 CUDA graph replay are supported. Bending plasticity can be enabled independently
 of :ref:`vbd-membrane-plasticity`. When both are enabled, the two contributions use their
 own reference geometry and read the same solved vertex positions before updating
@@ -395,7 +400,9 @@ principal plastic stretches. The dimensionless pair must contain unit stretch
 and defaults to ``(0, +inf)``.
 
 The solver reads both arrays at construction. If all yield strains are
-``+inf``, it skips membrane plasticity. Otherwise it keeps private copies
+``+inf``, it skips membrane plasticity. A step preserves any registered
+plastic metric in the output state but uses the original triangle reference
+for the elastic response. Otherwise the solver keeps private copies
 of the yield strains and stretch bounds. Editing either model array with
 ``assign()`` or ``fill_()`` leaves existing solvers unchanged. Construct a
 new solver on the same model to apply edits, including the first finite
@@ -411,8 +418,9 @@ leave elastic strain outside the yield surface. Singular triangles retain the
 previous history. The update does not support differentiation.
 
 ``state.vbd.tri_membrane_plastic_metric`` stores the symmetric metric as
-``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. Position resets
-restore identity for selected worlds. Velocity-only resets preserve the metric.
+``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. With membrane
+plasticity enabled, position resets restore identity for selected worlds.
+Velocity-only resets preserve the metric.
 For coupled solvers, a triangle belongs to the entry that owns all three of its
 particles. Triangles with no owning entry retain their parent state history.
 

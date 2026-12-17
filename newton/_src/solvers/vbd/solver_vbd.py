@@ -1072,6 +1072,23 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._init_membrane_plasticity()
         self._init_bending_plasticity(particle_enable_bending_plasticity)
+        # Coupled views have ownership masks. Their parent already carries inactive histories.
+        self._inactive_plastic_histories = []
+        if (
+            model.tri_count
+            and self._effective_tri_poses is None
+            and getattr(model, "_triangle_state_owned", None) is None
+            and model._attribute_spec("vbd:tri_membrane_plastic_metric") is not None
+        ):
+            self._inactive_plastic_histories.append("tri_membrane_plastic_metric")
+        if (
+            model.edge_count
+            and not self._bending_plasticity_enabled
+            and getattr(model, "_edge_state_owned", None) is None
+            and model._attribute_spec("vbd:edge_plastic_angle") is not None
+        ):
+            self._inactive_plastic_histories.append("edge_plastic_angle")
+
         # Initialize particle system
         self._init_particle_system(
             model,
@@ -2904,6 +2921,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         2. Iterate: Interleave particle and rigid-body VBD iterations
         3. Finalize: Update velocities, Dahl friction, and enabled membrane and bending plastic history
 
+        Registered histories for disabled plasticity modes pass through unchanged
+        and do not affect the elastic response.
+
         To control rigid body substepping behavior, call set_rigid_history_update().
         When True (default), the step rebuilds rigid contact lists, re-initializes
         rigid contact state (material coefficients, lambda, C0), and restores from history if enabled.
@@ -3144,6 +3164,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     outputs=[angle_out],
                     device=self.device,
                 )
+        if self._inactive_plastic_histories and state_in is not state_out:
+            for name in self._inactive_plastic_histories:
+                src = getattr(getattr(state_in, "vbd", None), name, None)
+                dst = getattr(getattr(state_out, "vbd", None), name, None)
+                if src is not None and dst is not None and src.ptr != dst.ptr:
+                    wp.copy(dst, src)
         self._save_tendon_history(state_out)
 
     @override

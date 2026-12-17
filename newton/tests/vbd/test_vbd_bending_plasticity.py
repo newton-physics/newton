@@ -129,8 +129,9 @@ def _bending_plasticity_parameter_lifetime(test, device):
 
 
 def _bending_plasticity_with_membrane(test, device):
-    """Yield independently or together with the same scale-aware hinge guard as elastic bending."""
+    """Yield independently or together and carry disabled histories through buffered steps."""
     for scale, aspect, membrane, bending in (
+        (1.0, 1.0, False, False),
         (1.0, 1.0, True, False),
         (1.0, 1.0, False, True),
         (1.0, 1.0, True, True),
@@ -143,18 +144,30 @@ def _bending_plasticity_with_membrane(test, device):
             model = builder.finalize(device=device)
             solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=bending)
             state, other = model.state(), model.state()
+            if not membrane:
+                state.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.25, 0.125, 1.0))
+                other.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.5, 0.0, 1.0))
+            if not bending:
+                state.vbd.edge_plastic_angle.fill_(0.25)
+                other.vbd.edge_plastic_angle.fill_(-0.5)
             state.particle_q.assign(
                 (_plastic_hinge_points(0.8) * np.array([1.2 * scale, scale * aspect, scale * aspect])).astype(
                     np.float32
                 )
             )
-            solver.step(state, other, None, None, 0.01)
+            if device.is_cuda and not (membrane or bending):
+                with wp.ScopedCapture(device=device) as capture:
+                    solver.step(state, other, None, None, 0.01)
+                wp.capture_launch(capture.graph)
+            else:
+                solver.step(state, other, None, None, 0.01)
             metrics = other.vbd.tri_membrane_plastic_metric.numpy()
-            expected_trace = 1.0 + (1.2**2 * math.exp(-0.04) if membrane else 1.0)
-            np.testing.assert_allclose(metrics[:, 0] + metrics[:, 2], expected_trace, atol=2.0e-6)
-            np.testing.assert_allclose(
-                other.vbd.edge_plastic_angle.numpy(), [0.6 if bending and aspect >= 0.01 else 0.0], atol=1.0e-6
-            )
+            if membrane:
+                np.testing.assert_allclose(metrics[:, 0] + metrics[:, 2], 1.0 + 1.2**2 * math.exp(-0.04), atol=2.0e-6)
+            else:
+                np.testing.assert_array_equal(metrics, [(1.25, 0.125, 1.0)] * 2)
+            expected_angle = (0.6 if aspect >= 0.01 else 0.0) if bending else 0.25
+            np.testing.assert_allclose(other.vbd.edge_plastic_angle.numpy(), [expected_angle], atol=1.0e-6)
 
 
 def _bending_plasticity_springback(test, device):
