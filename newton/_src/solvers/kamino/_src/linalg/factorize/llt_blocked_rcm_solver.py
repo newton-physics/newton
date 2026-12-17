@@ -63,7 +63,7 @@ __all__ = ["LLTBlockedRCMSolver"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 @wp.kernel

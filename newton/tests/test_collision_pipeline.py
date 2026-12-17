@@ -1872,7 +1872,7 @@ def test_same_body_filter_is_inherent(test, device):
         test.assertEqual(model.shape_collision_filter_pairs, set())
         expected_pairs = {(shape_a, shape_c), (shape_b, shape_c)}
 
-        for broad_phase in ("explicit", "nxn", "sap"):
+        for broad_phase in ("explicit", "nxn", "sap", "tree"):
             pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
             contacts = pipeline.contacts()
             pipeline.collide(model.state(), contacts)
@@ -1896,6 +1896,13 @@ add_function_test(
     test_shape_collision_filter_pairs,
     devices=devices,
     broad_phase="sap",
+)
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_shape_collision_filter_pairs_tree",
+    test_shape_collision_filter_pairs,
+    devices=devices,
+    broad_phase="tree",
 )
 add_function_test(
     TestCollisionPipelineFilterPairs,
@@ -2361,7 +2368,7 @@ def test_rigid_contact_normal_sphere_sphere(test, device, broad_phase: str):
                 )
 
 
-for bp_name in ("explicit", "nxn", "sap"):
+for bp_name in ("explicit", "nxn", "sap", "tree"):
     add_function_test(
         TestRigidContactNormal,
         f"test_rigid_contact_normal_sphere_sphere_{bp_name}",
@@ -2699,19 +2706,26 @@ class TestParticleShapeContacts(unittest.TestCase):
         self.assertEqual(pipeline.soft_contact_max, 1)
 
     def test_soft_contact_explicit_capacity_overflow_still_counts_candidates(self):
+        """Count both candidates when direct emission or ordered gathering fills the buffer."""
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
         builder.add_particle(pos=wp.vec3(0.1, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
         model = builder.finalize(device="cpu")
 
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_max=1)
-        contacts = pipeline.contacts()
-        pipeline.collide(model.state(), contacts)
+        state = model.state()
+        for mode in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
+            with self.subTest(mode=mode):
+                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_max=1, deterministic=mode)
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
 
-        self.assertEqual(pipeline.soft_contact_pair_count, 2)
-        self.assertEqual(contacts.soft_contact_max, 1)
-        self.assertEqual(contacts.soft_contact_count.numpy()[0], 2)
+                self.assertEqual(pipeline.soft_contact_pair_count, 2)
+                self.assertEqual(contacts.soft_contact_max, 1)
+                self.assertEqual(contacts.soft_contact_count.numpy()[0], 2)
+                if mode == wp.DeterministicMode.RUN_TO_RUN:
+                    np.testing.assert_array_equal(contacts.soft_contact_particle.numpy(), [0])
+                    np.testing.assert_array_equal(contacts.soft_contact_tids.numpy(), [0, -1])
 
     def test_soft_contacts_skip_cross_world_shape_particle_pairs(self):
         particle_builder = newton.ModelBuilder()
@@ -6244,18 +6258,20 @@ def test_edge_face_passes_box(test, device):
     face_fallback_tids = wp.empty(len(face_pairs), dtype=wp.int32, device=device)
     face_fallback_count = wp.zeros(1, dtype=wp.int32, device=device)
     # Isolated launch (no particle pass), so this pass's tids start at 0.
-    launch_soft_ef_contacts(
-        model=model,
-        state=state,
-        contacts=contacts,
-        margin=0.1,
-        device=device,
-        edge_pairs=edge_pairs,
-        face_pairs=face_pairs,
-        sdf_fallback_tids=face_fallback_tids,
-        sdf_fallback_count=face_fallback_count,
-        n_particle_pairs=0,
-    )
+    with wp.Tape() as tape:
+        launch_soft_ef_contacts(
+            model=model,
+            state=state,
+            contacts=contacts,
+            margin=0.1,
+            device=device,
+            edge_pairs=edge_pairs,
+            face_pairs=face_pairs,
+            sdf_fallback_tids=face_fallback_tids,
+            sdf_fallback_count=face_fallback_count,
+            n_particle_pairs=0,
+        )
+    test.assertEqual(tape.launches, [])
     # Small candidate sets stay fused instead of paying compaction launch overhead.
     test.assertEqual(int(face_fallback_count.numpy()[0]), 0)
 
@@ -7166,6 +7182,61 @@ def test_soft_contact_tids_decoupled_from_capacity(test, device):
     test.assertEqual(c_default.soft_contact_tids.shape[0], 9)
 
 
+def test_full_surface_contact_order(test, device):
+    """Assign consecutive replay slots in producer order across worlds and stale buffers."""
+    world = newton.ModelBuilder()
+    world.add_shape_sphere(body=-1, radius=0.5)
+    world.add_cloth_grid(
+        pos=wp.vec3(-0.4, -0.4, 0.45),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=12,
+        dim_y=12,
+        cell_x=0.06,
+        cell_y=0.06,
+        mass=0.1,
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model,
+        soft_contact_gap=0.1,
+        enable_rigid_soft_full_surface_contact=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    state = model.state()
+
+    def check_order():
+        count = int(contacts.soft_contact_count.numpy()[0])
+        ids = contacts.soft_contact_tids.numpy()
+        test.assertGreater(count, model.particle_count)
+        np.testing.assert_array_equal(ids[ids >= 0], np.arange(count))
+        corners = contacts.soft_contact_indices.numpy()[:count]
+        test.assertTrue(np.any(corners[:, 2] >= 0))
+        test.assertTrue(np.any((corners[:, 1] >= 0) & (corners[:, 2] < 0)))
+        return count
+
+    pipeline.collide(state, contacts)
+    initial_count = check_order()
+
+    # A smaller gap exercises stale slots and proves that the graph ran.
+    pipeline.soft_contact_gap = 0.01
+    if (
+        wp.get_device(device).is_cuda
+        and wp.is_conditional_graph_supported()
+        and hasattr(wp.utils, "array_scan_temp_storage_size")
+    ):
+        enabled = wp.ones(1, dtype=wp.int32, device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            wp.capture_if(enabled, on_true=lambda: pipeline.collide(state, contacts))
+        wp.capture_launch(capture.graph)
+    else:
+        pipeline.collide(state, contacts)
+    test.assertLess(check_order(), initial_count)
+
+
 def test_full_surface_replay_spans_candidate_space(test, device):
     """The pipeline sizes soft_contact_tids to the full particle+edge+face candidate space even when
     soft_contact_max is overridden smaller, so differentiable backward never loses a thread (E2)."""
@@ -7441,6 +7512,7 @@ def test_full_surface_nonuniform_mesh_accurate_distance(test, device):
 
 for _name, _fn in (
     ("test_soft_contact_tids_decoupled_from_capacity", test_soft_contact_tids_decoupled_from_capacity),
+    ("test_full_surface_contact_order", test_full_surface_contact_order),
     ("test_full_surface_replay_spans_candidate_space", test_full_surface_replay_spans_candidate_space),
     ("test_collide_syncs_full_surface_marker", test_collide_syncs_full_surface_marker),
     ("test_full_surface_supports_finite_plane", test_full_surface_supports_finite_plane),

@@ -1055,7 +1055,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Type of grid to use.
 
         A capacity-bounded ``"sparse"`` grid is rebuilt in place. Dense grids
-        read dynamic bounds on the host.
+        read dynamic bounds on the host. A fixed CUDA grid takes its bounds
+        from active particles at construction and requires at least one.
+        Activate all particles that may wake before constructing the solver.
         """
         grid_padding: int = 0
         """Number of empty cells to add around particles when allocating the grid."""
@@ -3397,12 +3399,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     wp.copy(src=max_dev, dest=max_host)
                     wp.synchronize_stream()
                     bbox_min, bbox_max = min_host.numpy(), max_host.numpy()
+                    empty = np.any(bbox_min > bbox_max)
+                    if empty and self.grid_type == "fixed":
+                        raise ValueError("A fixed CUDA grid needs active particles to establish its initial bounds.")
                 else:
                     bbox_min, bbox_max = np.min(positions.numpy(), axis=0), np.max(positions.numpy(), axis=0)
+                    empty = self.grid_type == "dense" and not np.any(
+                        particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)
+                    )
 
-                # Round to nearest voxel
-                grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
-                grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
+                # An empty active set has no bounding box. Keep one valid voxel.
+                if empty:
+                    grid_min, grid_max = np.zeros(3), np.ones(3)
+                else:
+                    grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
+                    grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
 
                 grid = fem.Grid3D(
                     bounds_lo=wp.vec3(grid_min * voxel_size),
@@ -3479,6 +3490,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             max_side_count=0,
             temporary_store=self.temporary_store,
         )
+        if partition.cell_count() == 0:
+            # Warp 1.20 needs a nonempty node partition even with no particles (NVIDIA/warp#2588).
+            active_cells[:1].fill_(1)
+            partition.rebuild(active_cells, temporary_store=self.temporary_store)
         active_cells.release()
 
         return partition
@@ -4410,6 +4425,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "elastic_strains": particle_elastic_strain,
+                "young_modulus": mpm_model.material_parameters.young_modulus,
                 "particle_flags": mpm_model.material_particle_flags,
                 "inv_cell_volume": inv_cell_volume,
                 "dt": dt,
@@ -4428,6 +4444,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "elastic_strains": particle_elastic_strain,
+                "young_modulus": mpm_model.material_parameters.young_modulus,
                 "particle_flags": mpm_model.material_particle_flags,
                 "inv_cell_volume": inv_cell_volume,
                 "dt": dt,
