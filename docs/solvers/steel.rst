@@ -68,7 +68,8 @@ For dense stacks, try the experimental ``propagation_color_order="compact"``
 to move independent pairs into earlier colors. On a single CUDA world
 with grouped free-body contacts, ``propagation_color_order="split"``
 processes nine compact colors in sequence and the remaining pairs in
-parallel. Matching stops after 48 rounds. Pairs still waiting at that
+parallel. After nine rounds, matching varies the priority of equal-width pairs.
+Matching stops after 32 rounds. Pairs still waiting at that
 point join the parallel solve, even if a later round could have placed
 them in an earlier color. Each body divides its mass among the parallel
 pairs touching it. Atomic velocity updates can change results between

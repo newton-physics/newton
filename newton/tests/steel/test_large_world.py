@@ -1817,20 +1817,24 @@ class TestSteelLargeWorld(unittest.TestCase):
                 solver.step(a, z, None, contacts, 1.0 / 120)
             wp.capture_launch(capture.graph)
             solver.check_constraint_capacity()
+            # The parallel tail occupies one overflow segment, even when
+            # more matching rounds could assign distinct colors.
+            offsets = solver._color_world_offsets.numpy()
+            np.testing.assert_array_equal(offsets[solver._split_tail.first : -1], offsets[-2])
             counts = solver._split_tail.degree.numpy().reshape(-1, 17)
             np.testing.assert_array_equal(counts[:, 0], 7)
             np.testing.assert_array_equal(counts[:, 1:].sum(axis=1), 7)
             v = z.body_qd.numpy()[:, :3].reshape(-1, 17, 3)
             self.assertLess(v[:, 0, 2].max(), 0.0)
             self.assertGreater(v[:, 1:, 2].min(), 0.0)
-            momentum = v * m.body_mass.numpy().reshape(-1, 17, 1)
+            momentum = v.astype(np.float64) * m.body_mass.numpy().reshape(-1, 17, 1)
             # Point friction accumulates individual rows atomically. Compare the
             # two sides before cancellation so rounding scales with the load.
             rtol = 2e-6 if anchor_beta == 0.0 else 0.0
             np.testing.assert_allclose(momentum[:, 0], -momentum[:, 1:].sum(axis=1), rtol=rtol, atol=2e-5)
             # Starting from rest, the full impulse (including the warm start) accounts for each body's momentum.
             n = int(solver._propagation_constraint_count.numpy()[0])
-            impulses = solver._propagation_impulses.numpy()[0, :n, None]
+            impulses = solver._propagation_impulses.numpy()[0, :n, None].astype(np.float64)
             expected = np.zeros((m.body_count, 3))
             for bodies, jacobian in (
                 (solver._propagation_body_a, solver._propagation_J_a),

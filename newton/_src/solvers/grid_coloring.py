@@ -69,6 +69,9 @@ def _match(
     histogram: wp.array[int],
     c: int,
     last_round: bool,
+    ordered_limit: int,
+    tie_mask: wp.int64,
+    next_mask: wp.int64,
     ids: wp.array[int],
     widths: wp.array[int],
     longest: bool,
@@ -89,7 +92,7 @@ def _match(
         ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
         a = left[u]
         b = right[u]
-        win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
+        win = (a < 0 or best[a] == (ticket ^ tie_mask)) and (b < 0 or best[b] == (ticket ^ tie_mask))
         if win or last_round:
             cap = counts.shape[0] - 2
             color = wp.where(win, c, cap)
@@ -111,11 +114,13 @@ def _match(
                             masks[a] = masks[a] | (1 << color)
                         if b >= 0:
                             masks[b] = masks[b] | (1 << color)
+                if color >= ordered_limit:
+                    color = cap
                 wp.atomic_add(histogram, color, 1)
             colors[u] = color
             # Keep the longest grouped jobs first so consumers can distribute them across blocks.
             rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
-            key = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31))
+            key = (wp.int64(wp.min(color, ordered_limit)) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31))
             if grouped:
                 # Group IDs are bounded by capacity. Stable sorting breaks ties by ID.
                 keys[ids[u]] = key
@@ -129,7 +134,7 @@ def _match(
             following[pos] = u
             # Bid while the losing edge is still in registers. The next round
             # reads a separate buffer, so current winners remain unchanged.
-            bid = ticket - (wp.int64(1) << wp.int64(43))
+            bid = (ticket - (wp.int64(1) << wp.int64(43))) ^ next_mask
             if a >= 0:
                 wp.atomic_min(next_best, a, bid)
             if b >= 0:
@@ -441,6 +446,7 @@ class GridColoring:
         *,
         compact=False,
         max_rounds=None,
+        ordered_limit=None,
     ):
         """Pack work and return the row offset for each original item in slots.
 
@@ -450,8 +456,14 @@ class GridColoring:
         With compact=True, winners reuse the lowest available color among
         the first 31. This can reorder dependent work across rounds.
         For compact schedules, max_rounds sends unmatched items to the overflow
-        segment. The number of color offsets stays fixed.
+        segment. With ordered_limit, only the first ordered_limit colors
+        stay separate. Sort all other pairs together by width in the overflow
+        segment for a single parallel pass. The number of offsets stays fixed.
         """
+        if ordered_limit is None:
+            ordered_limit = self.colors
+        elif not (compact and self.group_pairs and 0 < ordered_limit <= self.colors):
+            raise ValueError("ordered_limit requires compact pair groups and a valid color count")
         rounds = self.colors if max_rounds is None else min(self.colors, max_rounds)
         if max_rounds is not None and (not compact or rounds < 1):
             raise ValueError("max_rounds requires compact coloring and a positive round limit")
@@ -499,6 +511,11 @@ class GridColoring:
         # than the capacity reserved for the original contacts.
         threads = min(self.capacity, 512 * self.counts.device.sm_count) if self.counts.device.is_cuda else self.capacity
 
+        def tie_mask(c):
+            # Keep ordered rounds stable, then break chains of losing bids. XOR preserves
+            # uniqueness and leaves the round and length priorities intact.
+            return (max(0, c - ordered_limit + 1) * 0x9E3779B9) & 0xFFFFFFFF
+
         def match_range(start, stop):
             for c in range(start, stop):
                 a, b = queues[c % 2], queues[1 - c % 2]
@@ -512,9 +529,12 @@ class GridColoring:
                         self.histogram if compact else None,
                         c,
                         c == rounds - 1,
+                        ordered_limit,
+                        tie_mask(c),
+                        tie_mask(c + 1),
                         ids,
                         widths,
-                        self.longest,
+                        self.longest or ordered_limit < self.colors,
                         left,
                         right,
                         a,
@@ -554,8 +574,9 @@ class GridColoring:
                 device=self.device,
             )
         # The 42 low bits hold width and ID. Include the overflow color
-        # and keep the all-ones sentinel strictly above it.
-        order_bits = 42 + (self.colors + 1).bit_length()
+        # and keep the all-ones sentinel strictly above it. The sort key
+        # packs overflow immediately after the ordered prefix.
+        order_bits = 42 + (ordered_limit + 1).bit_length()
         wp.utils.radix_sort_pairs(
             self.keys, self.values, self.capacity, begin_bit=31 if self.group_pairs else 0, end_bit=order_bits
         )

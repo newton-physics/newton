@@ -13865,7 +13865,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     compact=self._compact_color_limit is not None,
                     # Late winners rarely fill gaps in the nine ordered colors.
                     # The split sweep processes all remaining pairs together.
-                    max_rounds=48 if self._split_tail is not None else None,
+                    max_rounds=32 if self._split_tail is not None else None,
+                    ordered_limit=self._split_tail.first if self._split_tail is not None else None,
                 )
                 if self._split_tail is not None:
                     self._grid_coloring.count_tail_degrees(
