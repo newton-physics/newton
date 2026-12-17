@@ -385,10 +385,7 @@ reserves the last eight instances. They begin inactive.
 
 Pass ``pool.data`` as the ``pool`` argument of a Warp kernel. Use
 ``handle = slots.acquire(pool)`` to allocate an instance. A negative
-``handle.row`` means the pool is full. For a group of instances of the same
-template, ``slots.acquire_many(pool, count, handles, offset)`` writes all
-the handles starting at the given offset or returns false without reserving
-any rows. Allocate ``handles`` with ``dtype=slots.SlotHandle``.
+``handle.row`` means the pool is full.
 
 Initialize the selected joint coordinates, velocities and controls. Keep
 the handle with its original pool. Check ``slots.is_live(pool, handle)``

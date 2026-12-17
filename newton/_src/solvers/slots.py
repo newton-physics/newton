@@ -13,7 +13,7 @@ import warp as wp
 
 from ..geometry.utils import _scan_scratch_size, scan_with_total
 
-__all__ = ["SlotHandle", "SlotPool", "TemplatePool", "acquire", "acquire_many", "is_live", "release"]
+__all__ = ["SlotHandle", "SlotPool", "TemplatePool", "acquire", "is_live", "release"]
 
 
 @wp.struct
@@ -36,47 +36,23 @@ class SlotPool:
 
 
 @wp.func
-def _claim(pool: SlotPool, i: int) -> SlotHandle:
-    handle = SlotHandle()
-    handle.row = -1
-    if i >= 0:
-        slot = pool.available[i]
-        handle.row = pool.start + slot
-        # Odd generations are live. Only one claimant owns this free-list entry.
-        handle.generation = pool.generation[slot] + wp.int64(1)
-        pool.generation[slot] = handle.generation
-    return handle
-
-
-@wp.func
-def _reserve(pool: SlotPool, count: int) -> int:
-    start = wp.atomic_add(pool.cursor, 0, 0)
-    last = pool.count[0] - count
-    while start <= last:
-        observed = wp.atomic_cas(pool.cursor, 0, start, start + count)
-        if observed == start:
-            return start
-        start = observed
-    return -1
-
-
-@wp.func
 def acquire(pool: SlotPool) -> SlotHandle:
     """Reserve a row. Concurrent requests have unspecified order."""
-    return _claim(pool, _reserve(pool, 1))
-
-
-@wp.func
-def acquire_many(pool: SlotPool, count: int, handles: wp.array[SlotHandle], offset: int) -> bool:
-    """Acquire a group in one pool or leave both the pool and output unchanged."""
-    if offset < 0 or count <= 0 or count > handles.shape[0] - offset:
-        return False
-    start = _reserve(pool, count)
-    if start < 0:
-        return False
-    for i in range(count):
-        handles[offset + i] = _claim(pool, start + i)
-    return True
+    handle = SlotHandle()
+    handle.row = -1
+    # Keep the cursor bounded even if many requests arrive after exhaustion.
+    start = wp.atomic_add(pool.cursor, 0, 0)
+    while start < pool.count[0]:
+        observed = wp.atomic_cas(pool.cursor, 0, start, start + 1)
+        if observed == start:
+            slot = pool.available[start]
+            handle.row = pool.start + slot
+            # Odd generations are live. Only one claimant owns this free-list entry.
+            handle.generation = pool.generation[slot] + wp.int64(1)
+            pool.generation[slot] = handle.generation
+            break
+        start = observed
+    return handle
 
 
 @wp.func

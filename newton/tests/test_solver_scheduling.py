@@ -45,12 +45,6 @@ def _remove(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], result: w
             result[2] = slots.is_live(pool, handles[i])
 
 
-@wp.kernel(enable_backward=False)
-def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: wp.array[bool]):
-    i = wp.tid()
-    ok[i] = slots.acquire_many(pool, 2, handles, 2 * i)
-
-
 class TestSolverScheduling(unittest.TestCase):
     def test_schedule_bounds(self):
         with self.assertRaises(ValueError):
@@ -176,24 +170,6 @@ class TestSolverScheduling(unittest.TestCase):
                 # Neither a duplicate release nor a stale handle may remove the new occupant.
                 wp.launch(_remove, dim=1, inputs=[pool.data, rows, result], device=device)
                 np.testing.assert_array_equal(result.numpy(), False)
-                pool.commit(active)
-                np.testing.assert_array_equal(active.numpy(), True)
-
-    def test_atomic_reservations(self):
-        """An oversubscribed batch cannot take the last slot away from a smaller request."""
-        for device in wp.get_devices():
-            with self.subTest(device=device):
-                pool = slots.TemplatePool(0, 17, device)
-                handles = wp.zeros(32, dtype=slots.SlotHandle, device=device)
-                ok = wp.empty(16, dtype=bool, device=device)
-                wp.launch(_claim_pairs, dim=16, inputs=[pool.data, handles, ok], device=device)
-                accepted = ok.numpy()
-                self.assertEqual(accepted.sum(), 8)
-                allocated = handles.numpy()["row"].reshape(-1, 2)[accepted]
-                np.testing.assert_array_equal(np.sort(allocated.ravel()), np.arange(16))
-                wp.launch(_claim, dim=1, inputs=[pool.data, handles], device=device)
-                self.assertEqual(handles.numpy()["row"][0], 16)
-                active = wp.empty(17, dtype=bool, device=device)
                 pool.commit(active)
                 np.testing.assert_array_equal(active.numpy(), True)
 

@@ -24,8 +24,6 @@ Device allocation of prebuilt template instances between simulation steps.
 
 .. autofunction:: acquire
 
-.. autofunction:: acquire_many
-
 .. autofunction:: is_live
 
 .. autofunction:: release
