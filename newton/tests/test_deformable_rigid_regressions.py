@@ -13,7 +13,7 @@ import warp as wp
 
 import newton
 import newton.solvers
-from newton._src.geometry import soft_contacts_mesh
+from newton._src.geometry import soft_contacts_heightfield, soft_contacts_mesh
 from newton._src.geometry.sdf_texture import SLOT_LINEAR, TextureSDFData
 from newton._src.geometry.soft_contacts_sdf import (
     _closest_edge_plane,
@@ -240,7 +240,6 @@ def test_soft_contact_accumulation_thread_counts(test, device):
         solver = newton.solvers.SolverVBD(
             model,
             iterations=2,
-            rigid_compliant_alm=True,
             rigid_body_particle_contact_buffer_size=1024,
         )
         solver._body_particle_contact_threads = threads
@@ -428,7 +427,12 @@ def test_large_heightfield_task_contacts(test, device):
             builder.add_particle(wp.vec3(x * scale + offset, y * scale, height), wp.vec3(), 0.1, radius=0.0)
         builder.add_triangle(first, first + 1, first + 2)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.05)
+    pipeline = newton.CollisionPipeline(
+        model,
+        enable_rigid_soft_full_surface_contact=True,
+        soft_contact_gap=0.05,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
     state = model.state()
     reference = pipeline.contacts()
     reference._soft_heightfield_work = None
@@ -450,7 +454,9 @@ def test_large_heightfield_task_contacts(test, device):
 
     expected = records(reference)
     contacts = pipeline.contacts()
-    pipeline.collide(state, contacts)
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
+    test.assertNotIn(soft_contacts_heightfield.find_heightfield_task_contacts, [launch[0] for launch in tape.launches])
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
     counts, offsets, _winners = contacts._soft_heightfield_work
     np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))
@@ -492,7 +498,7 @@ def test_particle_gradient_after_pipeline_reuse(test, device):
     builder.add_shape_sphere(body=body, radius=1.0)
     builder.add_particle(pos=wp.vec3(1.0, 0.2, 0.0), vel=wp.vec3(), mass=1.0, radius=0.1)
     model = builder.finalize(device=device, requires_grad=True)
-    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.1)
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.1, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     gradients = []
     for reuse in (False, True):
         state = model.state()
@@ -560,7 +566,7 @@ def test_cloth_under_finite_plane_shelf(test, device):
     builder.color()
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, enable_rigid_soft_full_surface_contact=True)
-    solver = newton.solvers.SolverVBD(model, iterations=10, rigid_compliant_alm=True)
+    solver = newton.solvers.SolverVBD(model, iterations=10)
     state_0, state_1, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
     pipeline.collide(state_0, contacts)
     count = int(contacts.soft_contact_count.numpy()[0])
@@ -601,7 +607,7 @@ def test_cloth_settles_on_heightfield_stairs(test, device):
     builder.color()
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, enable_rigid_soft_full_surface_contact=True)
-    solver = newton.solvers.SolverVBD(model, iterations=10, rigid_compliant_alm=True)
+    solver = newton.solvers.SolverVBD(model, iterations=10)
     state_0, state_1, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
     for _ in range(600):
         pipeline.collide(state_0, contacts)
@@ -825,7 +831,6 @@ def test_dat_budget_counts_full_surface_mesh_queries(test, device):
             solver = newton.solvers.SolverVBD(
                 model,
                 iterations=1,
-                rigid_compliant_alm=True,
                 rigid_soft_enable_dat=True,
                 collision_pipeline=pipeline,
             )
@@ -896,7 +901,7 @@ def test_mesh_contact_capacity(test, device):
         test.assertEqual(pipeline(soft_contact_max=capacity).soft_contact_max, capacity)
 
 
-def _cloth_over_mesh_contacts(device, gap=0.02):
+def _cloth_over_mesh_contacts(device, gap=0.02, *, deterministic=None):
     """Collide a perturbed cloth draped over a box mesh's top face and edges."""
     rng = np.random.default_rng(7)
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
@@ -917,7 +922,11 @@ def _cloth_over_mesh_contacts(device, gap=0.02):
     q = state.particle_q.numpy()
     state.particle_q.assign(q + rng.normal(scale=0.3 * gap, size=q.shape).astype(np.float32))
     pipeline = newton.CollisionPipeline(
-        model, broad_phase="nxn", soft_contact_gap=gap, enable_rigid_soft_full_surface_contact=True
+        model,
+        deterministic=deterministic,
+        broad_phase="nxn",
+        soft_contact_gap=gap,
+        enable_rigid_soft_full_surface_contact=True,
     )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
@@ -945,11 +954,15 @@ def _soft_contact_records(contacts, *, mask=None):
 
 def test_mesh_detection_reports_every_feature_pair(test, device):
     """Detection keeps redundant feature pairs; the solver-side filter selects a subset of them."""
-    model, state, _pipeline, contacts = _cloth_over_mesh_contacts(device)
+    model, state, _pipeline, contacts = _cloth_over_mesh_contacts(device, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     raw, raw_count = _soft_contact_records(contacts)
     mask = evaluate_soft_contact_force_mask(model, state, contacts)
     kept, kept_count = _soft_contact_records(contacts, mask=mask)
     test.assertEqual(len(raw), raw_count)
+    features = contacts._soft_contact_mesh_features.numpy()[:raw_count]
+    shapes = contacts.soft_contact_shape.numpy()[:raw_count]
+    order = np.lexsort((features[:, 2], features[:, 1], shapes, features[:, 0]))
+    np.testing.assert_array_equal(order, np.arange(raw_count))
     test.assertGreater(kept_count, 0)
     test.assertLess(kept_count, raw_count)
     test.assertTrue(kept <= raw)
@@ -1611,7 +1624,7 @@ def test_mesh_force_mask_matches_compacted_solve(test, device):
                             state_out.particle_q.numpy(),
                             state_out.body_q.numpy() if dynamic else np.empty((0, 7)),
                             observations.contact_f.numpy()[selected.rigid_contact_max :],
-                            solver.body_particle_contact_penalty_k.numpy(),
+                            solver.body_particle_contact_material_ke.numpy(),
                         )
                     )
                 np.testing.assert_allclose(results[0][0], results[1][0], atol=1.0e-7, rtol=1.0e-6)
@@ -1904,7 +1917,7 @@ def test_mesh_complete_rigid_indices_and_reuse(test, device):
 
 
 @wp.kernel(enable_backward=False)
-def _mesh_nearest_query_results(mesh: wp.uint64, point: wp.vec3, radius: float, results: wp.array[wp.int32]):
+def _mesh_nearest_query_results(mesh: wp.handle, point: wp.vec3, radius: float, results: wp.array[wp.int32]):
     """Probe the two nearest-face routines used by the production sign query."""
     normal_query = wp.mesh_query_point_sign_normal(mesh, point, radius)
     parity_query = wp.mesh_query_point_sign_parity(mesh, point, radius)
@@ -1965,7 +1978,6 @@ def test_mesh_vertex_fallback_sign(test, device):
                 state.body_qd,
                 model.body_com,
                 0.01,
-                False,
                 False,
                 penalty,
                 zero_material,
@@ -2061,20 +2073,39 @@ def test_mesh_complete_bvh_query_coverage(test, device):
         soft_contact_gap=0.0002,
         soft_contact_max=512,
     )
+    state = model.state()
     contacts = pipeline.contacts()
-    pipeline.collide(model.state(), contacts)
-    count = int(contacts.soft_contact_count.numpy()[0])
-    soft = contacts.soft_contact_indices.numpy()[:count]
-    rigid = contacts.soft_contact_rigid_indices.numpy()[:count]
-    matching = [
-        i
-        for i, (s, r) in enumerate(zip(soft, rigid, strict=True))
-        if set(s[s >= 0]) == {0, 1} and set(r[r >= 0]) == {0, 1}
-    ]
+
+    def matching_edges():
+        pipeline.collide(state, contacts)
+        count = int(contacts.soft_contact_count.numpy()[0])
+        soft = contacts.soft_contact_indices.numpy()[:count]
+        rigid = contacts.soft_contact_rigid_indices.numpy()[:count]
+        return [
+            i
+            for i, (s, r) in enumerate(zip(soft, rigid, strict=True))
+            if set(s[s >= 0]) == {0, 1} and set(r[r >= 0]) == {0, 1}
+        ]
+
+    matching = matching_edges()
     test.assertTrue(matching, "the perpendicular 1 mm edges are only 0.1 mm apart")
     for i in matching:
         np.testing.assert_allclose(contacts.soft_contact_barycentric.numpy()[i], (0.5, 0.5, 0.0), atol=1.0e-6)
         np.testing.assert_allclose(contacts.soft_contact_body_pos.numpy()[i], (0.0, 0.0, 0.0), atol=1.0e-7)
+
+    # Touch the rigid edge at a small angle in the XZ plane. Its outward
+    # normal is -Z, while the nearly parallel edge cross product points along Y.
+    positions = state.particle_q.numpy().copy()
+    positions[:2] = [(-0.0005, 0.0, 0.0), (0.0005, 0.0, 0.0)]
+    for cutoff, slope in ((0.0, 5.0e-6), (1.0e-4, 5.0e-5)):
+        pipeline.init_soft_self_contact(edge_edge_parallel_epsilon=cutoff)
+        contacts = pipeline.contacts()
+        positions[1, 2] = slope * 0.001
+        state.particle_q.assign(positions)
+        matching = matching_edges()
+        test.assertTrue(matching)
+        for i in matching:
+            np.testing.assert_allclose(contacts.soft_contact_normal.numpy()[i], (0.0, 0.0, -1.0), atol=1.0e-6)
 
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
     mesh = newton.Mesh([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0e-7, 0.0)], [0, 1, 2], compute_inertia=False)

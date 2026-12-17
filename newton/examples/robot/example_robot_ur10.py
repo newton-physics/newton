@@ -97,14 +97,13 @@ class Example:
             ur10.joint_target_mode[i] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
+        builder.add_ground_plane()
         builder.replicate(ur10, self.world_count, spacing=(2, 2, 0))
 
         # set random joint configurations
         rng = np.random.default_rng(42)
         joint_q = rng.uniform(-wp.pi, wp.pi, builder.joint_dof_count)
         builder.joint_q = joint_q.tolist()
-
-        builder.add_ground_plane()
 
         self.model = builder.finalize()
 

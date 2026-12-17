@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import warp as wp
 
@@ -221,9 +221,6 @@ def ray_intersect_ellipsoid(ray_origin: wp.vec3, ray_direction: wp.vec3, semi_ax
     return t_hit, normal
 
 
-_IFACE = wp.types.matrix((3, 2), dtype=wp.int32)(1, 2, 0, 2, 0, 1)
-
-
 @wp.func
 def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3) -> tuple[float, wp.vec3]:
     """Computes ray-box intersection in the box's local frame.
@@ -240,6 +237,8 @@ def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3
     normal = wp.vec3(0.0)
     t_near = -1.0e10
     t_far = 1.0e10
+    near_axis = int(0)
+    far_axis = int(0)
     hit = 1
 
     for i in range(3):
@@ -250,37 +249,25 @@ def ray_intersect_box(ray_origin: wp.vec3, ray_direction: wp.vec3, size: wp.vec3
             inv_d_i = 1.0 / ray_direction[i]
             t1 = (-size[i] - ray_origin[i]) * inv_d_i
             t2 = (size[i] - ray_origin[i]) * inv_d_i
-
             if t1 > t2:
                 temp = t1
                 t1 = t2
                 t2 = temp
-
-            t_near = wp.max(t_near, t1)
-            t_far = wp.min(t_far, t2)
+            if t1 > t_near:
+                t_near = t1
+                near_axis = i
+            if t2 < t_far:
+                t_far = t2
+                far_axis = i
 
     if hit == 1 and t_near <= t_far and t_far >= 0.0:
+        # The entry face faces against the ray; from inside, the exit face faces along it.
         if t_near >= 0.0:
             t_hit = t_near
+            normal[near_axis] = -wp.sign(ray_direction[near_axis])
         else:
             t_hit = t_far
-
-    if t_hit >= 0.0:
-        # Identify the hit face by matching the solved face distance to t_hit.
-        normal_local = wp.vec3(0.0)
-        for i in range(3):
-            if wp.abs(ray_direction[i]) > EPSILON:
-                for side in range(-1, 2, 2):
-                    sol = (float(side) * size[i] - ray_origin[i]) / ray_direction[i]
-                    if sol >= 0.0:
-                        id0 = _IFACE[i][0]
-                        id1 = _IFACE[i][1]
-                        p0 = ray_origin[id0] + sol * ray_direction[id0]
-                        p1 = ray_origin[id1] + sol * ray_direction[id1]
-                        if wp.abs(p0) <= size[id0] and wp.abs(p1) <= size[id1]:
-                            if wp.abs(sol - t_hit) < EPSILON:
-                                normal_local[i] = -1.0 if side < 0 else 1.0
-        normal = wp.normalize(normal_local)
+            normal[far_axis] = wp.sign(ray_direction[far_axis])
 
     return t_hit, normal
 
@@ -659,7 +646,7 @@ def _make_ray_intersect_mesh(compute_normal: bool):
         ray_origin: wp.vec3,
         ray_direction: wp.vec3,
         size: wp.vec3,
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         enable_backface_culling: bool,
         max_t: float,
         root: int = -1,
@@ -679,7 +666,7 @@ def _make_ray_intersect_mesh(compute_normal: bool):
         Returns:
             Tuple ``(distance, normal, u, v, face_index)``. The distance along the ray and the local-space normal of the intersection point (a zero vector in the ``no_normal`` variant), or -1.0 and a zero vector if there is no intersection; on miss, ``u`` and ``v`` are ``0.0`` and ``face_index`` is -1.
         """
-        if mesh_id == wp.uint64(0):
+        if not mesh_id:
             return -1.0, wp.vec3(0.0), 0.0, 0.0, -1
 
         query = wp.mesh_query_ray(mesh_id, ray_origin, ray_direction, max_t, root)
@@ -704,7 +691,7 @@ ray_intersect_mesh_no_normal = _make_ray_intersect_mesh(False)
 def ray_intersect_mesh_anyhit(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     max_t: float,
     root: int = -1,
 ) -> float:
@@ -724,7 +711,7 @@ def ray_intersect_mesh_anyhit(
     Returns:
         ``0.0`` if the ray hits the mesh within ``max_t``, otherwise ``-1.0``.
     """
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return -1.0
 
     hit = wp.mesh_query_ray_anyhit(mesh_id, ray_origin, ray_direction, max_t, root)
@@ -733,6 +720,34 @@ def ray_intersect_mesh_anyhit(
         return 0.0
 
     return -1.0
+
+
+@wp.func
+def ray_intersect_shape_local(
+    size: wp.vec3,
+    geomtype: int,
+    ray_origin: wp.vec3,
+    ray_direction: wp.vec3,
+    enable_backface_culling: bool,
+) -> tuple[float, wp.vec3]:
+    """Intersects a ray in the shape's local frame; returns the distance and local normal, or -1.0."""
+    t_hit = -1.0
+    normal = wp.vec3(0.0)
+    if geomtype == GeoType.PLANE:
+        t_hit, normal = ray_intersect_plane(ray_origin, ray_direction, size, enable_backface_culling)
+    elif geomtype == GeoType.SPHERE:
+        t_hit, normal = ray_intersect_sphere(ray_origin, ray_direction, size[0])
+    elif geomtype == GeoType.BOX:
+        t_hit, normal = ray_intersect_box(ray_origin, ray_direction, size)
+    elif geomtype == GeoType.CAPSULE:
+        t_hit, normal = ray_intersect_capsule(ray_origin, ray_direction, size[0], size[1])
+    elif geomtype == GeoType.CYLINDER:
+        t_hit, normal = ray_intersect_cylinder(ray_origin, ray_direction, size[0], size[1], size[2])
+    elif geomtype == GeoType.CONE:
+        t_hit, normal = ray_intersect_cone(ray_origin, ray_direction, size[0], size[1])
+    elif geomtype == GeoType.ELLIPSOID:
+        t_hit, normal = ray_intersect_ellipsoid(ray_origin, ray_direction, size)
+    return t_hit, normal
 
 
 def _make_ray_intersect_shape(compute_normal: bool):
@@ -772,27 +787,9 @@ def _make_ray_intersect_shape(compute_normal: bool):
         """
         ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction)
 
-        t_hit = -1.0
-        normal_local = wp.vec3(0.0)
-
-        if geomtype == GeoType.PLANE:
-            t_hit, normal_local = ray_intersect_plane(
-                ray_origin_local, ray_direction_local, size, enable_backface_culling
-            )
-        elif geomtype == GeoType.SPHERE:
-            t_hit, normal_local = ray_intersect_sphere(ray_origin_local, ray_direction_local, size[0])
-        elif geomtype == GeoType.BOX:
-            t_hit, normal_local = ray_intersect_box(ray_origin_local, ray_direction_local, size)
-        elif geomtype == GeoType.CAPSULE:
-            t_hit, normal_local = ray_intersect_capsule(ray_origin_local, ray_direction_local, size[0], size[1])
-        elif geomtype == GeoType.CYLINDER:
-            t_hit, normal_local = ray_intersect_cylinder(
-                ray_origin_local, ray_direction_local, size[0], size[1], size[2]
-            )
-        elif geomtype == GeoType.CONE:
-            t_hit, normal_local = ray_intersect_cone(ray_origin_local, ray_direction_local, size[0], size[1])
-        elif geomtype == GeoType.ELLIPSOID:
-            t_hit, normal_local = ray_intersect_ellipsoid(ray_origin_local, ray_direction_local, size)
+        t_hit, normal_local = ray_intersect_shape_local(
+            size, geomtype, ray_origin_local, ray_direction_local, enable_backface_culling
+        )
 
         normal = wp.vec3(0.0)
         if wp.static(compute_normal):
@@ -816,7 +813,7 @@ def raycast_kernel(
     shape_transform: wp.array[wp.transform],
     geom_type: wp.array[int],
     geom_size: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     # Ray
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
@@ -845,7 +842,7 @@ def raycast_kernel(
         shape_transform: Array of local shape transforms.
         geom_type: Array of geometry types for each geometry.
         geom_size: Array of sizes for each geometry.
-        shape_source_ptr: Array of mesh IDs for MESH, CONVEX_MESH, and HFIELD geometries (wp.uint64).
+        shape_source_ptr: Per-shape Warp mesh IDs for ``MESH``, ``CONVEX_MESH``, and ``HFIELD`` geometries.
         ray_origin: The origin of the ray.
         ray_direction: The direction of the ray.
         lock: Lock array used for synchronization. Expected to be initialized to 0.
@@ -929,11 +926,13 @@ def intersect_ray(
     ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array[wp.vec3],
     ray_worlds: wp.array[wp.int32],
+    ray_count: wp.array[wp.int32] | None = None,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
     out_normal: wp.array[wp.vec3] | None = None,
     fast_math: bool = True,
+    backend: Literal["warp", "optix"] = "warp",
 ):
     """Intersect rays with model shapes.
 
@@ -941,7 +940,10 @@ def intersect_ray(
     initial model state. If the queried state changes shape transforms, refit
     the BVH with :meth:`~newton.Model.bvh_refit_shapes` before raycasting
     again. Manually populated models must build the BVH with
-    :meth:`~newton.Model.bvh_build_shapes` before first use.
+    :meth:`~newton.Model.bvh_build_shapes` before first use. With
+    ``backend="optix"``, build and refit :attr:`~newton.Model.optix_shapes` with
+    ``bvh_build_shapes(state, backend="optix")`` and ``bvh_refit_shapes(state, backend="optix")``
+    instead.
 
     Each ray is cast against the shapes of its own world (given by
     ``ray_worlds``) and against the shapes of the global world (index ``-1``),
@@ -953,26 +955,93 @@ def intersect_ray(
 
     Args:
         model: Model containing the shapes to query.
-        ray_origins: Ray origins in world space [m], shape [ray_count, 3].
-        ray_directions: Ray directions in world space, shape [ray_count, 3].
+        ray_origins: Ray origins in world space [m], shape [num_rays, 3].
+        ray_directions: Ray directions in world space, shape [num_rays, 3].
             Values must be normalized and nonzero.
-        ray_worlds: Per-ray world index, shape [ray_count]. Use ``-1`` for the
+        ray_worlds: Per-ray world index, shape [num_rays]. Use ``-1`` for the
             global world.
+        ray_count: Optional single-element device array containing the number of leading rays to cast. Its value
+            must be between zero and ``num_rays`` inclusive and must not exceed the capacity of any supplied ray
+            or output array. Rays outside the active prefix are not read, and their outputs are left unchanged.
+            The array must be on the model device and is read on every launch or graph replay. Omit it to cast
+            all ``num_rays = ray_origins.shape[0]`` rays.
         enable_global_world: Whether to enable global world raycasting.
-        out_dist: Optional output hit distances [m], shape [ray_count]. ``-1`` on miss.
-        out_shape_id: Optional output hit shape indices, shape [ray_count]. ``-1`` on miss.
-        out_normal: Optional output hit normals, shape [ray_count, 3].
+        out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
+        out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
+        out_normal: Optional output hit normals, shape [num_rays, 3].
         fast_math: Whether to compile the intersection kernel with fast math enabled.
+        backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
+            (experimental) traverses :attr:`~newton.Model.optix_shapes` and cannot be recorded
+            in CUDA graphs. OptiX does not trace shapes that have left the region set when
+            the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
+
+    Raises:
+        ValueError: If ``backend`` is unknown or ``ray_count`` is supplied with the OptiX backend.
+        RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
+            :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
 
+    if backend not in ("warp", "optix"):
+        raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+    if backend == "optix":
+        if ray_count is not None:
+            raise ValueError("The OptiX backend does not support ray_count")
+        try:
+            from .optix import intersect_rays  # noqa: PLC0415
+        except ImportError as exc:
+            raise RuntimeError("OptiX raycasting requires the newton[optix] extra") from exc
+
+        intersect_rays(
+            model,
+            ray_origins,
+            ray_directions,
+            ray_worlds,
+            enable_global_world=enable_global_world,
+            out_dist=out_dist,
+            out_shape_id=out_shape_id,
+            out_normal=out_normal,
+            fast_math=fast_math,
+        )
+        return
+
     if model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0:
-        # The shape BVH was built but no shape was selected, so every ray misses.
-        if out_dist is not None:
-            out_dist.fill_(-1.0)
-        if out_shape_id is not None:
-            out_shape_id.fill_(-1)
-        if out_normal is not None:
-            out_normal.zero_()
+        # The shape BVH was built but no shape was selected, so every active ray misses.
+        if ray_count is None:
+            if out_dist is not None:
+                out_dist.fill_(-1.0)
+            if out_shape_id is not None:
+                out_shape_id.fill_(-1)
+            if out_normal is not None:
+                out_normal.zero_()
+        elif out_dist is not None or out_shape_id is not None or out_normal is not None:
+            write_dist = out_dist is not None
+            write_shape_id = out_shape_id is not None
+            write_normal = out_normal is not None
+
+            @wp.kernel(enable_backward=False, module="unique")
+            def _empty_intersect_ray_kernel(
+                ray_count: wp.array[wp.int32],
+                out_dist: wp.array[float],
+                out_shape_id: wp.array[wp.int32],
+                out_normal: wp.array[wp.vec3],
+            ):
+                rayid = wp.tid()
+                if rayid >= ray_count[0]:
+                    return
+                if wp.static(write_dist):
+                    out_dist[rayid] = -1.0
+                if wp.static(write_shape_id):
+                    out_shape_id[rayid] = -1
+                if wp.static(write_normal):
+                    out_normal[rayid] = wp.vec3(0.0)
+
+            wp.launch(
+                kernel=_empty_intersect_ray_kernel,
+                dim=ray_origins.shape[0],
+                inputs=[ray_count],
+                outputs=[out_dist, out_shape_id, out_normal],
+                device=model.device,
+            )
         return
 
     if model.bvh_shapes is None:
@@ -986,24 +1055,29 @@ def intersect_ray(
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
+    has_ray_count = ray_count is not None
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
-        bvh_id: wp.uint64,
+        bvh_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         bvh_shape_enabled: wp.array[wp.uint32],
         shape_transform_world: wp.array[wp.transform],
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         ray_origin: wp.array[wp.vec3],
         ray_direction: wp.array[wp.vec3],
         ray_world: wp.array[wp.int32],
+        ray_count: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
         rayid = wp.tid()
+        if wp.static(has_ray_count):
+            if rayid >= ray_count[0]:
+                return
 
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
@@ -1079,6 +1153,7 @@ def intersect_ray(
             ray_origins,
             ray_directions,
             ray_worlds,
+            ray_count,
         ],
         outputs=[
             out_dist,

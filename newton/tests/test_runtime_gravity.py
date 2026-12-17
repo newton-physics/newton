@@ -136,7 +136,7 @@ def test_runtime_gravity_bodies(test, device, solver_fn):
         solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
 
-    body_vel_default = state_0.body_qd.numpy()[0, :3]
+    body_vel_default = state_0.body_qd.numpy()[0, :3].copy()
     test.assertLess(body_vel_default[2], -0.5)  # Should be falling
 
     # Step 2: Change the global gravity to horizontal. The body belongs to global world -1,
@@ -833,7 +833,7 @@ solvers_global_particles = {
 solvers_global_bodies = {
     "xpbd": SolverXPBD,
     "semi_implicit": SolverSemiImplicit,
-    "vbd": lambda model: SolverVBD(model, rigid_compliant_alm=True),
+    "vbd": SolverVBD,
     "kamino": SolverKamino,
 }
 

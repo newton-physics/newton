@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import os
 import unittest
-import warnings
 from abc import abstractmethod
 from collections import defaultdict
 from pathlib import Path
@@ -462,6 +461,10 @@ GEOM_ORDER_SKIP_FIELDS: set[str] = {
     "geom_",
     "pair_geom",  # geom indices depend on geom ordering
     "nxn_",  # broadphase pairs depend on geom ordering
+    # Midphase BVH (mujoco_warp >= 4.1): node ids are geom ids, and the tree
+    # depends on geom ordering and on the meshes Newton creates.
+    "bvh_",
+    "nbvh",
 }
 
 
@@ -813,7 +816,6 @@ def compare_geom_fields_unordered(
         "geom_friction",
         "geom_margin",
         "geom_gap",
-        "geom_solmix",
         "geom_solimp",
         "geom_group",
     ]
@@ -1098,7 +1100,6 @@ MJWARP_MODEL_BATCHED_FIELDS: list[str] = [
     "dof_invweight0",
     # geom
     "geom_matid",
-    "geom_solmix",
     "geom_solref",
     "geom_solimp",
     "geom_size",
@@ -1341,6 +1342,12 @@ def compare_mjw_models(
                 opt_native = getattr(native_val, opt_attr, None)
                 if opt_newton is None or opt_native is None or callable(opt_native):
                     continue
+                if opt_attr == "disableflags":
+                    # SolverMuJoCo always disables MuJoCo's parent-child filter: Newton's filter
+                    # pairs decide those contacts and reach MuJoCo as excludes.
+                    filter_parent = int(_mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+                    opt_newton = int(opt_newton) & ~filter_parent
+                    opt_native = int(opt_native) & ~filter_parent
                 if hasattr(opt_native, "numpy"):
                     np.testing.assert_allclose(
                         opt_newton.numpy(),
@@ -1354,43 +1361,6 @@ def compare_mjw_models(
                 # Skip enum comparisons (they compare fine by value)
         else:
             assert newton_val == native_val, f"{attr}: {newton_val} != {native_val}"
-
-
-# =============================================================================
-# Randomization (placeholder for future implementation)
-# =============================================================================
-
-
-def apply_randomization(
-    newton_model: newton.Model,
-    mj_solver: SolverMuJoCo,
-    seed: int = 42,
-    mass_scale: tuple[float, float] | None = None,
-    friction_range: tuple[float, float] | None = None,
-    damping_scale: tuple[float, float] | None = None,
-    armature_scale: tuple[float, float] | None = None,
-) -> None:
-    """
-    Apply randomized properties to both Newton model and MuJoCo solver.
-
-    Uses the SolverMuJoCo remappings to ensure both sides get identical values.
-
-    Args:
-        newton_model: Newton model to randomize
-        mj_solver: MuJoCo solver (uses its remappings)
-        seed: Random seed
-        mass_scale: Scale range for masses, e.g., (0.8, 1.2)
-        friction_range: Range for friction coefficients, e.g., (0.3, 1.0)
-        damping_scale: Scale range for damping, e.g., (0.5, 2.0)
-        armature_scale: Scale range for armature, e.g., (0.5, 2.0)
-    """
-    # Skip if no randomization requested
-    if all(x is None for x in [mass_scale, friction_range, damping_scale, armature_scale]):
-        return
-
-    raise NotImplementedError(
-        "Randomization requires SolverMuJoCo remappings to ensure both sides receive identical randomized values"
-    )
 
 
 # =============================================================================
@@ -1412,7 +1382,6 @@ class TestMenagerieBase(unittest.TestCase):
         - num_steps: int - dynamics steps to run (default: 0, dynamics disabled)
         - dynamics_target: float - step-response target position offset (default: 0.3)
         - dynamics_tolerance: float - qpos/qvel comparison tolerance (default: 1e-6)
-        - allow_standalone_world_roots: bool - permit SolverMuJoCo's rootless-world-joint warning
         - skip_reason: str | None - if set, skip this test
     """
 
@@ -1429,7 +1398,6 @@ class TestMenagerieBase(unittest.TestCase):
     # a target position (wrapping with modulo). Collisions disabled.
     dynamics_target: float = 0.3  # Position offset for step-response target
     dynamics_tolerance: float = 1e-6  # Tolerance for qpos/qvel comparison
-    allow_standalone_world_roots: bool = False
 
     # Model comparison: fields to SKIP (substrings to match)
     # Override in subclass with: model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"extra", "fields"}
@@ -1637,11 +1605,6 @@ class TestMenagerieBase(unittest.TestCase):
         mj_data = _mujoco.MjData(mj_model)
         _mujoco.mj_forward(mj_model, mj_data)
 
-        # Zero geom margins for NATIVECCD compatibility — mujoco_warp rejects
-        # non-zero margins at put_model() time for BOX/MESH pairs (#2106).
-        # This mirrors the Newton solver's approach in SolverMuJoCo.
-        mj_model.geom_margin[:] = 0.0
-
         # Mirror SolverMuJoCo's enable_multiccd=False default. MuJoCo 3.8 turns
         # multi-CCD on by default; Newton disables it via mjDSBL_MULTICCD.
         mj_model.opt.disableflags |= int(_mujoco.mjtDisableBit.mjDSBL_MULTICCD)
@@ -1649,6 +1612,8 @@ class TestMenagerieBase(unittest.TestCase):
         # Create mujoco_warp model/data with multiple worlds
         # Note: put_model creates arrays with nworld=1, expansion happens in _ensure_models
         mjw_model = _mujoco_warp.put_model(mj_model)
+        # Mirror SolverMuJoCo's run_qacc_smooth=False default.
+        mjw_model.opt.run_qacc_smooth = False
 
         # Unallocated efm_* arrays are uninitialized memory; see SolverMuJoCo.
         with np.errstate(over="ignore"):
@@ -1685,18 +1650,7 @@ class TestMenagerieBase(unittest.TestCase):
         if self.solver_integrator is not None:
             solver_kwargs["integrator"] = self.solver_integrator
 
-        # Some real MJCFs (e.g. Apollo, Go2) author geom or contact-pair
-        # margins that the native-CCD path zeroes (#2106); the field comparison
-        # below already mirrors that zeroing, so tolerate the advisory rather
-        # than failing under strict warnings. Other warnings still surface.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"(Geom|Pair).* zeroed for NATIVECCD")
-            if self.allow_standalone_world_roots:
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r"SolverMuJoCo is converting .* outside articulations as standalone world roots",
-                )
-            cls._newton_solver = SolverMuJoCo(cls._newton_model, **solver_kwargs)
+        cls._newton_solver = SolverMuJoCo(cls._newton_model, **solver_kwargs)
 
         cls._mj_model, cls._mj_data_native, cls._native_mjw_model, cls._native_mjw_data = (
             self._create_native_mujoco_warp()
