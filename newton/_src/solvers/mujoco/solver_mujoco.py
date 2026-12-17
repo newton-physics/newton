@@ -8852,7 +8852,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 if stype == GeoType.PLANE:
                     if newton_body_id not in zero_dof_body_joints:
-                        raise ValueError("Planes can only be attached to static bodies")
+                        raise ValueError(
+                            f"Plane shape {model.shape_label[shape]!r} on body {model.body_label[newton_body_id]!r} "
+                            "cannot be exported because the body's chain to the world contains MuJoCo joints. "
+                            "Attach the plane to the world or a fixed body in a jointless chain. "
+                            "A kinematic root exported as a mocap body is also supported (see kinematic_root_mode)."
+                        )
                     plane_bodies.add(newton_body_id)
                 geom_params = {
                     "type": geom_type_mapping[stype],
@@ -11666,7 +11671,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     def _update_joint_properties(self):
-        """Update joint properties including joint positions, joint axes, and relative body transforms in the MuJoCo model."""
+        """Update MuJoCo joint positions, joint axes, and relative body transforms.
+
+        For jointless bodies along a plane's attachment path, synchronize each world's fixed joint frames.
+        """
         if self.model.joint_count == 0:
             return
 
@@ -11728,9 +11736,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.use_mujoco_cpu:
                 self._mujoco.mj_kinematics(self.mj_model, self.mj_data)
             else:
-                self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
-                self._sync_static_geom_xposes()
-                self._sync_site_xposes()
+                with wp.ScopedDevice(self.model.device):
+                    self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
+                    self._sync_static_geom_xposes()
+                    self._sync_site_xposes()
 
         # BALL spring rest is stored in the child joint frame.
         nworld = self.mjw_model.qpos_spring.shape[0]

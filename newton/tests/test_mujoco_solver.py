@@ -9916,7 +9916,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
             world.add_articulation(joints)
             scene.add_world(world)
 
-        model = scene.finalize()
+        model = scene.finalize(device="cuda:0" if wp.is_cuda_available() else "cpu")
         solver = SolverMuJoCo(model)
         np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.3, 0.8], atol=1e-6)
 
@@ -9924,7 +9924,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         joint_x_p[1, 2] = 0.4
         joint_x_p[5, 2] = 0.7
         model.joint_X_p.assign(joint_x_p)
-        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        with wp.ScopedDevice("cpu"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
         np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
 
     @requires(*MUJOCO_MODULES)
@@ -9932,10 +9933,12 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         """A fixed child still has the motion of its articulated ancestor."""
         builder = newton.ModelBuilder()
         root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-        child = builder.add_link(mass=0.0)
-        builder.add_shape_plane(body=child)
+        child = builder.add_link(mass=0.0, label="fixed_child")
+        builder.add_shape_plane(body=child, label="child_plane")
         builder.add_articulation([builder.add_joint_revolute(-1, root), builder.add_joint_fixed(root, child)])
-        with self.assertRaisesRegex(ValueError, "Planes can only be attached to static bodies"):
+        with self.assertRaisesRegex(
+            ValueError, r"Plane shape 'child_plane' on body 'fixed_child'.*chain to the world contains MuJoCo joints"
+        ):
             SolverMuJoCo(builder.finalize())
 
     @requires(*MUJOCO_MODULES)
