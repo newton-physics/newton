@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
+from ...core.reset import mesh_reset_worlds
 from ...core.reset import reset_world_selected as _reset_world_selected
 from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
@@ -611,6 +612,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             if frequency in (model.AttributeFrequency.TRIANGLE, model.AttributeFrequency.EDGE)
         }
         self._reset_input_attributes = self._build_reset_input_attributes()
+        self._mesh_world_conflicts: dict[Model.AttributeFrequency, np.ndarray] = {}
         self._reset_row_world = self._build_reset_row_world_maps()
         self._full_reset_world_mask = wp.ones(model.world_count + 1, dtype=wp.bool, device=model.device)
         self._entry_configs = list(entries)
@@ -758,17 +760,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for item_frequency in required:
             count = int(model._attribute_frequency_count(item_frequency))
             if item_frequency in (frequency.TRIANGLE, frequency.EDGE):
-                # Triangle corner zero and hinge endpoint two are always real particles.
                 if count:
-                    particles = (
-                        model.tri_indices.numpy()[:, 0]
-                        if item_frequency == frequency.TRIANGLE
-                        else model.edge_indices.numpy()[:, 2]
-                    )
-                    worlds = model.particle_world.numpy()[particles]
+                    indices = model.tri_indices if item_frequency == frequency.TRIANGLE else model.edge_indices
+                    worlds, conflicts = mesh_reset_worlds(indices, model.particle_world)
+                    result[item_frequency] = worlds
+                    self._mesh_world_conflicts[item_frequency] = conflicts
                 else:
-                    worlds = []
-                result[item_frequency] = wp.array(worlds, dtype=wp.int32, device=model.device)
+                    result[item_frequency] = wp.empty(0, dtype=wp.int32, device=model.device)
                 continue
             row_world = direct.get(item_frequency)
             if isinstance(row_world, wp.array):
@@ -851,6 +849,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         # Boundary edges with missing opposite corners cannot form bending hinges.
         split = np.flatnonzero(shared & (owners != -2).all(axis=1))
         object.__setattr__(view, f"_{kind}_state_split", split)
+        # Particle views retain the full triangle and edge order. Share the
+        # parent reset map, validating only histories managed by this entry.
+        conflicts = self._mesh_world_conflicts[frequency]
+        reset_worlds = self._reset_row_world[frequency], conflicts[owned[conflicts]]
+        object.__setattr__(view, f"_{kind}_state_worlds", reset_worlds)
         full = owned & (owners != -1).all(axis=1)
         return full, owned
 

@@ -231,12 +231,11 @@ def update_metric(
 
 @wp.kernel(enable_backward=False)
 def reset_metric(
-    indices: wp.array2d[int],
-    particle_world: wp.array[int],
+    triangle_world: wp.array[int],
     world_mask: wp.array[wp.bool],
     world_count: int,
     metric: wp.array[wp.vec3],
 ):
     face = wp.tid()
-    if not world_mask or reset_world_selected(particle_world[indices[face, 0]], world_mask, world_count):
+    if not world_mask or reset_world_selected(triangle_world[face], world_mask, world_count):
         metric[face] = METRIC_IDENTITY

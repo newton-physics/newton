@@ -521,6 +521,76 @@ def _bending_plasticity_admm_restart(test, device):
     np.testing.assert_allclose(actual.particle_q.numpy(), reference.particle_q.numpy(), atol=2.0e-6)
 
 
+def _bending_plasticity_mixed_worlds(test, device):
+    """Reset anchored elements with their local world and reject plasticity across two local worlds."""
+    for split in (False, True):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverVBD.register_custom_attributes(builder)
+        # Put the global anchor first on the shared edge. For the split case only an
+        # opposite corner belongs to the first world, so checking endpoints is insufficient.
+        order = [0, 1, 2, 3] if split else [2, 3, 0, 1]
+        points = _plastic_hinge_points(0.0)[order]
+        if split:
+            builder.begin_world()
+        builder.add_particle(wp.vec3(points[0]), wp.vec3(0.0), 0.0)
+        if split:
+            builder.end_world()
+        builder.begin_world()
+        for point in points[1:]:
+            builder.add_particle(wp.vec3(point), wp.vec3(0.0), 0.1)
+        i, j, k, l = order
+        for face in ((k, l, i), (j, l, k)):
+            builder.add_triangle(*face, tri_ke=1.0, custom_attributes={"vbd:tri_membrane_yield_strain": 0.02})
+        builder.add_edge(i, j, k, l, edge_ke=1.0, custom_attributes={"vbd:edge_bending_yield_angle": 0.2})
+        builder.end_world()
+        builder.color(include_bending=True)
+        model = builder.finalize(device=device)
+
+        def make_solver(view, bending=True):
+            return SolverVBD(view, iterations=1, particle_enable_bending_plasticity=bending)
+
+        def coupled(parent, bending=True):
+            entry = SolverCoupled.Entry(
+                name="shell", particles=[1, 2, 3], solver=lambda view: make_solver(view, bending)
+            )
+            return SolverCoupled(parent, entries=[entry])
+
+        for factory in (make_solver, coupled):
+            if split:
+                model.vbd.tri_membrane_yield_strain.fill_(0.02)
+                model.vbd.edge_bending_yield_angle.fill_(0.2)
+                with test.subTest(solver=factory.__name__, element="triangle"):
+                    with test.assertRaisesRegex(ValueError, "triangle 0.*multiple local worlds"):
+                        factory(model)
+                model.vbd.tri_membrane_yield_strain.fill_(math.inf)
+                factory(model, bending=False)
+                for threshold in (0.2, math.inf):
+                    model.vbd.edge_bending_yield_angle.fill_(threshold)
+                    with test.subTest(solver=factory.__name__, element="hinge", threshold=threshold):
+                        with test.assertRaisesRegex(ValueError, "hinge 0.*multiple local worlds"):
+                            factory(model)
+                continue
+
+            solver = factory(model)
+            state = model.state()
+            state.particle_q.assign(_plastic_hinge_points(1.0)[order] * np.array([1.2, 1.0, 1.0]))
+            solver.step(state, state, None, None, 0.001)
+            metric = state.vbd.tri_membrane_plastic_metric.numpy().copy()
+            angle = state.vbd.edge_plastic_angle.numpy().copy()
+            test.assertTrue(np.all(metric[:, 0] + metric[:, 2] > 2.3))
+            test.assertGreater(angle[0], 0.7)
+            for local in (False, True):
+                state.vbd.tri_membrane_plastic_metric.assign(metric)
+                state.vbd.edge_plastic_angle.assign(angle)
+                mask = wp.array([local, not local], dtype=wp.bool, device=device)
+                solver.reset(state, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
+                with test.subTest(solver=factory.__name__, local=local):
+                    np.testing.assert_array_equal(
+                        state.vbd.tri_membrane_plastic_metric.numpy(), [(1.0, 0.0, 1.0)] * 2 if local else metric
+                    )
+                    np.testing.assert_array_equal(state.vbd.edge_plastic_angle.numpy(), [0.0] if local else angle)
+
+
 def _bending_plasticity_reset_worlds(test, device):
     """Reset selected worlds' creases with particle positions and preserve other worlds."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -571,6 +641,7 @@ for _plasticity_test in (
     _bending_plasticity_coupled_missing_history,
     _bending_plasticity_coupled_gradients,
     _bending_plasticity_admm_restart,
+    _bending_plasticity_mixed_worlds,
     _bending_plasticity_reset_worlds,
 ):
     add_function_test(

@@ -310,6 +310,16 @@ back to the source body, see :doc:`Coupled Solvers </concepts/coupling>`.
 
 .. _vbd-coupled-plasticity:
 
+**Plastic history and world masks.** Standalone and coupled VBD reset a
+triangle or interior hinge with the local world of its vertices, including
+when some vertices are global anchors. An entirely global element follows
+the last mask entry. Vertex order does not affect this choice.
+
+Construction fails if a triangle with finite yield strain or an interior
+hinge with bending plasticity enabled spans multiple local worlds. This
+includes hinges with a yield angle of ``+inf`` because a frozen crease still
+affects the bending reference angle.
+
 **Plastic history in coupled solvers.** A VBD entry updates and resets a
 triangle's membrane history or a hinge's bending history when it owns at
 least one vertex and all other vertices are either its own or unassigned.

@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.reset import mesh_reset_worlds
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -2651,6 +2652,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.requires_grad:
             raise ValueError("VBD membrane plasticity does not support differentiation.")
 
+        reset_worlds = getattr(model, "_triangle_state_worlds", None)
+        if reset_worlds is None:
+            reset_worlds = mesh_reset_worlds(model.tri_indices, model.particle_world)
+        self._membrane_world, conflicts = reset_worlds
+        yielding = conflicts[active[conflicts]]
+        if yielding.size:
+            raise ValueError(f"VBD membrane plasticity: triangle {yielding[0]} spans multiple local worlds.")
+
         self._membrane_thresholds = wp.clone(thresholds)
         self._membrane_bounds = wp.clone(bounds)
         self._membrane_owned = getattr(model, "_triangle_state_owned", None)
@@ -2681,6 +2690,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         if model.requires_grad:
             raise ValueError("VBD bending plasticity does not support automatic differentiation")
+        reset_worlds = getattr(model, "_edge_state_worlds", None)
+        if reset_worlds is None:
+            reset_worlds = mesh_reset_worlds(model.edge_indices, model.particle_world)
+        self._bending_world, conflicts = reset_worlds
+        # Even a frozen crease (+inf) contributes to the reference angle.
+        if conflicts.size:
+            raise ValueError(f"VBD bending plasticity: hinge {conflicts[0]} spans multiple local worlds.")
+
         self._bending_yield_angles = wp.clone(angles)
         self._effective_edge_rest_angles = wp.empty_like(model.edge_rest_angle)
         self._bending_owned = getattr(model, "_edge_state_owned", None)
@@ -3365,7 +3382,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             wp.launch(
                 membrane_plasticity.reset_metric,
                 dim=model.tri_count,
-                inputs=[model.tri_indices, model.particle_world, world_mask, model.world_count],
+                inputs=[self._membrane_world, world_mask, model.world_count],
                 outputs=[membrane_reset],
                 device=self.device,
             )
@@ -3374,7 +3391,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             wp.launch(
                 particle_vbd_kernels.reset_bending_plasticity,
                 dim=model.edge_count,
-                inputs=[world_mask, world_mask is None, model.world_count, model.particle_world, model.edge_indices],
+                inputs=[world_mask, world_mask is None, model.world_count, self._bending_world],
                 outputs=[bending_reset],
                 device=self.device,
             )

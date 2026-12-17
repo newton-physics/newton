@@ -601,13 +601,11 @@ def reset_bending_plasticity(
     world_mask: wp.array[wp.bool],
     reset_all: bool,
     world_count: int,
-    particle_world: wp.array[int],
-    edges: wp.array2d[int],
+    edge_world: wp.array[int],
     plastic_angle: wp.array[float],
 ):
     edge = wp.tid()
-    world = particle_world[edges[edge, 2]]
-    if _reset_world_selected(world, world_mask, reset_all, world_count):
+    if _reset_world_selected(edge_world[edge], world_mask, reset_all, world_count):
         plastic_angle[edge] = 0.0
 
 
