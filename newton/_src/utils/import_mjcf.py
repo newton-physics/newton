@@ -825,11 +825,20 @@ def parse_mjcf(
             This does not apply to ``CTRL_DIRECT`` actuators: their gains stay in the MuJoCo actuator (in actuator
             units), and ``joint_target_kd`` is neither written nor read for them.
         path_resolver: Callback to resolve file paths. Takes (base_dir, file_path) and returns a resolved path. For <include> elements, can return either a file path or XML content directly. For asset elements (mesh, texture, etc.), must return an absolute file path. By default, assets are searched relative to the main model with the compiler asset directory, then relative to the included file without that directory prefix, and finally relative to the included file with it. Custom resolvers receive the authoring file's directory and the file path with that file's compiler asset directory prefix.
-        legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-            where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
-            Use for MJCF files authored against MuJoCo <= 3.8. Defaults
-            to False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_margin_gap: Temporary migration option for MJCF files authored against MuJoCo <= 3.8. If True,
+            ``shape_margin`` is computed as ``mj_margin - mj_gap`` instead of matching the authored margin.
+            Defaults to False.
+
+            .. deprecated:: 1.10
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
+                margin as the old margin minus gap instead.
     """
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In files authored against MuJoCo 3.8 or earlier, author each "
+            "margin as the old margin minus gap instead."
+        )
+
     # Early validation of base joint parameters
     builder._validate_base_joint_params(floating, base_joint, parent_body)
 

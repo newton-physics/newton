@@ -505,10 +505,13 @@ def parse_usd(
             (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
             A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
             the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-        legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-            where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-            Use for USD files authored against MuJoCo <= 3.8. Defaults to
-            False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+            ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+            Defaults to False.
+
+            .. deprecated:: 1.10
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
+                margin as the old margin minus gap instead.
         legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
             articulation is handled as in earlier releases: a joint to a body ignored by
             a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -666,6 +669,12 @@ def parse_usd(
         warn_deprecation(
             "legacy_ignore_paths=True is deprecated. Add the bodies that should be dropped to ignore_paths, and "
             "use floating=False or base_joint to attach the remaining bodies to the world."
+        )
+
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In files authored against MuJoCo 3.8 or earlier, author each "
+            "margin as the old margin minus gap instead."
         )
 
     # Early validation of base joint parameters

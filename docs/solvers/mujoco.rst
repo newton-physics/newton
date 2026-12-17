@@ -1260,10 +1260,11 @@ gap model
 <https://mujoco.readthedocs.io/en/stable/computation/index.html#margin-and-gap>`__
 for the three contact regimes.
 
-MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. Pass
-``legacy_margin_gap=True`` to :meth:`~newton.ModelBuilder.add_mjcf` or
-:meth:`~newton.ModelBuilder.add_usd` only when reproducing Newton's pre-3.9
-import translation.
+MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. The
+deprecated ``legacy_margin_gap=True`` option of
+:meth:`~newton.ModelBuilder.add_mjcf` and :meth:`~newton.ModelBuilder.add_usd`
+restores Newton's pre-3.9 import translation; for files authored against
+MuJoCo 3.8 or earlier, author each margin as the old margin minus gap instead.
 
 **Multi-contact CCD.** Constructing
 :class:`~newton.solvers.SolverMuJoCo` with ``enable_multiccd=True``

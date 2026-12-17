@@ -5558,10 +5558,13 @@ class ModelBuilder:
                 (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
                 A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
                 the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-                Use for USD files authored against MuJoCo <= 3.8. Defaults to
-                False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
+                    margin as the old margin minus gap instead.
             legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
                 articulation is handled as in earlier releases: a joint to a body ignored by
                 a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -5944,10 +5947,13 @@ class ModelBuilder:
                 This does not apply to ``CTRL_DIRECT`` actuators: their gains stay in the MuJoCo actuator (in actuator
                 units), and ``joint_target_kd`` is neither written nor read for them.
             path_resolver: Callback to resolve file paths. Takes (base_dir, file_path) and returns a resolved path. For <include> elements, can return either a file path or XML content directly. For asset elements (mesh, texture, etc.), must return an absolute file path. By default, assets are searched relative to the main model with the compiler asset directory, then relative to the included file without that directory prefix, and finally relative to the included file with it. Custom resolvers receive the authoring file's directory and the file path with that file's compiler asset directory prefix.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
-                Use for MJCF files authored against MuJoCo <= 3.8. Defaults
-                to False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for MJCF files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mj_margin - mj_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Author each
+                    margin as the old margin minus gap instead.
         """
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 

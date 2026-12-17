@@ -1,0 +1,1 @@
+Deprecate `ModelBuilder.add_mjcf(legacy_margin_gap=True)` and `ModelBuilder.add_usd(legacy_margin_gap=True)`, the option that restores the pre-MuJoCo-3.9 translation `shape_margin = margin - gap`. Enabling it emits a `NewtonDeprecationWarning`. For files authored against MuJoCo 3.8 or earlier, author each margin as the old margin minus gap instead.
