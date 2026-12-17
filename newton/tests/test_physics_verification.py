@@ -997,6 +997,8 @@ def test_fourbar_linkage(test, device, solver_fn, use_loop_joint=False):
         sr = solver.mjw_model.eq_solref.numpy()
         sr[:] = [0.001, 1.0]
         solver.mjw_model.eq_solref.assign(sr)
+        # MuJoCo Warp's on-chip tier reports a line search stalled at rounding noise as an overflow.
+        solver.mjw_model.opt.warn_overflow &= ~int(solver._mujoco_warp.OverflowType.LS_ITERATIONS)
 
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
