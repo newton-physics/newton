@@ -56,7 +56,7 @@ def vert_a(vert: Vert) -> wp.vec3:
     return vert.B + vert.BtoA
 
 
-def create_support_map_function(support_func: Any, use_precomputed_center: bool = False):
+def create_support_map_function(support_func: Any, use_precomputed_center: bool = False, roll_sides: bool = False):
     """
     Factory function to create support mapping functions for MPR algorithm.
 
@@ -67,6 +67,7 @@ def create_support_map_function(support_func: Any, use_precomputed_center: bool 
         support_func: Support mapping function for individual shapes that takes
                      (geometry, direction, data_provider) and returns a support point
         use_precomputed_center: Whether the geometry data supplies a cached center.
+        roll_sides: Whether the Minkowski support queries both shapes from one call site.
 
     Returns:
         Tuple of three functions:
@@ -138,13 +139,24 @@ def create_support_map_function(support_func: Any, use_precomputed_center: bool 
             Vert containing support points
         """
         v = Vert()
-
-        # Support point on A in positive direction
-        point_a = shape_support(geom_a, direction, data_provider)
-
-        # Support point on B in negative direction
-        tmp_direction = -direction
-        v.B = support_map_b(geom_b, tmp_direction, orientation_b, position_b, data_provider)
+        point_a = wp.vec3(0.0)
+        if wp.static(roll_sides):
+            # One call site for both shapes halves the inlined support copies; a runtime trip count keeps it rolled.
+            sides = int(2)
+            for side in range(sides):
+                geom = geom_a
+                local_direction = direction
+                if side == 1:
+                    geom = geom_b
+                    local_direction = wp.quat_rotate_inv(orientation_b, -direction)
+                point = shape_support(geom, local_direction, data_provider)
+                if side == 0:
+                    point_a = point
+                else:
+                    v.B = wp.quat_rotate(orientation_b, point) + position_b
+        else:
+            point_a = shape_support(geom_a, direction, data_provider)
+            v.B = support_map_b(geom_b, -direction, orientation_b, position_b, data_provider)
 
         # Apply contact offset extension (skip normalize when extend is zero)
         if extend != 0.0:
@@ -208,7 +220,9 @@ def _no_depth_certificate():
     return solve
 
 
-def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None):
+def create_solve_mpr(
+    support_func: Any, _support_funcs: Any = None, depth_certificate: Any = None, _roll_sides: bool = False
+):
     """
     Factory function to create MPR solver with specific support and center functions.
 
@@ -226,6 +240,8 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
             ``(normal, depth, verified)``, and ``certificate.cooperative`` is
             the block-cooperative variant used by the split refinement
             kernel. MPR itself stays shape-agnostic.
+        _roll_sides: ``roll_sides`` of the solver's own center-tie support, see
+            :func:`create_support_map_function`.
 
     Returns:
         ``solve_mpr`` wrapper function.  The core function is available as
@@ -243,7 +259,7 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
         _support_map_b, _minkowski_support, geometric_center = create_support_map_function(support_func)
 
     shape_support = create_shape_support_function(support_func, center_ties=True)
-    _, mpr_support, _ = create_support_map_function(shape_support)
+    _, mpr_support, _ = create_support_map_function(shape_support, roll_sides=_roll_sides)
 
     # Import here because the simplex solver shares MPR's support-map types.
     from .simplex_solver import create_solve_closest_distance  # noqa: PLC0415
