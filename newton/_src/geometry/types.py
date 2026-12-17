@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 from ..core.types import Axis, Devicelike, Vec2, Vec3, override
-from ..exceptions import NewtonWarning
+from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..utils.color import ColorSpace
 from ..utils.texture import compute_texture_hash
 
@@ -153,7 +153,10 @@ class Mesh:
 
     Attributes:
         mass [kg]: Mesh mass in local coordinates, computed with density 1.0 when
-            ``compute_inertia`` is ``True``.
+            ``compute_inertia`` is ``True``. :attr:`mass`, :attr:`com` and
+            :attr:`inertia` are computed at construction and are not refreshed
+            when :attr:`vertices` or :attr:`indices` change; call
+            :meth:`compute_mass_properties` after a geometry edit.
         com [m]: Mesh center of mass in local coordinates.
         inertia [kg*m^2]: Mesh inertia tensor about :attr:`com` in local coordinates.
         enable_surface_velocity: If True, rigid contacts sample the finalized Warp
@@ -234,8 +237,6 @@ class Mesh:
                 default so ordinary mesh contacts incur no surface-velocity query
                 cost.
         """
-        from .inertia import compute_inertia_mesh  # noqa: PLC0415
-
         self._vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         self._indices = self._normalize_indices(indices)
         self._validate_indices(self._vertices, self._indices)
@@ -273,13 +274,34 @@ class Mesh:
         self.sdf = sdf
 
         if compute_inertia:
-            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
-                1.0, self._vertices, self._indices, is_solid=is_solid
-            )
+            self.compute_mass_properties()
         else:
             self.inertia = wp.mat33(np.eye(3))
             self.mass = 1.0
             self.com = wp.vec3()
+
+    def compute_mass_properties(self) -> None:
+        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` from the current geometry.
+
+        The mass properties are computed at density 1.0, using :attr:`is_solid`,
+        and :attr:`has_inertia` is set to ``True``. The constructor calls this
+        when ``compute_inertia`` is ``True``. Assigning or editing
+        :attr:`vertices` or :attr:`indices` does not refresh the mass
+        properties, so call this method after a geometry edit, as with
+        :meth:`build_sdf`.
+
+        Raises:
+            ValueError: If the current :attr:`indices` are not valid triangle
+                connectivity for :attr:`vertices` (e.g. after an in-place edit);
+                the cached mass properties are left unchanged.
+        """
+        from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+        self._validate_indices(self._vertices, self._indices)
+        self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+            1.0, self._vertices, self._indices, is_solid=self.is_solid
+        )
+        self.has_inertia = True
 
     @staticmethod
     def _normalize_indices(indices: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -712,6 +734,11 @@ class Mesh:
     ) -> "Mesh":
         """Create a procedural terrain mesh from terrain blocks.
 
+        .. deprecated:: 1.10
+            Generate terrain vertices and indices in your own code and pass them to
+            :class:`Mesh`, or use :meth:`create_heightfield` or :class:`Heightfield`
+            for elevation-grid terrain.
+
         Args:
             grid_size: Terrain grid size as ``(rows, cols)``.
             block_size [m]: Terrain block dimensions as ``(width, length)``.
@@ -725,6 +752,13 @@ class Mesh:
         Returns:
             A terrain mesh.
         """
+        warnings.warn(
+            "Mesh.create_terrain() is deprecated and will be removed in a future release. Generate terrain "
+            "vertices and indices in your own code and pass them to Mesh(), or use Mesh.create_heightfield() "
+            "or Heightfield for elevation-grid terrain.",
+            NewtonDeprecationWarning,
+            stacklevel=2,
+        )
         from .terrain_generator import create_mesh_terrain  # noqa: PLC0415
 
         vertices, indices = create_mesh_terrain(
@@ -1198,6 +1232,9 @@ class Mesh:
         method automatically. Call it explicitly after modifying those arrays
         in place (e.g. ``mesh.vertices[0] = ...``), which bypasses the
         property setters and would otherwise leave stale cached data.
+        This method does not recompute :attr:`mass`, :attr:`com` or
+        :attr:`inertia`; call :meth:`compute_mass_properties` after a geometry
+        edit to refresh them.
         Also call this after modifying :attr:`normals` or :attr:`uvs` in place
         to invalidate the rendering identity.
         """
@@ -1220,6 +1257,13 @@ class Mesh:
 
     @property
     def vertices(self):
+        """Vertex positions [m], shape ``(N, 3)``.
+
+        Assigning new vertices invalidates the cached geometry data; editing the
+        array in place does not (see :meth:`invalidate_cache`). Neither refreshes
+        :attr:`mass`, :attr:`com` or :attr:`inertia`; call
+        :meth:`compute_mass_properties` for that.
+        """
         return self._vertices
 
     @vertices.setter
@@ -1231,6 +1275,11 @@ class Mesh:
 
     @property
     def indices(self):
+        """Flattened triangle vertex indices, shape ``(3 * M,)``.
+
+        Assigning new indices invalidates the cached geometry data as assigning
+        :attr:`vertices` does, and likewise leaves the mass properties unchanged.
+        """
         return self._indices
 
     @indices.setter
