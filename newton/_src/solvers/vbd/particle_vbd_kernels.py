@@ -1929,7 +1929,15 @@ def create_edge_edge_division_plane_closest_pt(
     return True, n, d, separation_eps
 
 
-@wp.kernel
+@wp.func
+def _min_truncation_fraction(fractions: wp.array[float], particle: int, t: float):
+    # planar_truncation_t clamps to [0, 1]. Reject NaNs and the identity,
+    # then canonicalize signed zero so ties have identical bits.
+    if t < 1.0:
+        wp.atomic_min(fractions, particle, wp.where(t == 0.0, 0.0, t))
+
+
+@wp.kernel(module="unique", enable_backward=False)
 def apply_planar_truncation_parallel_by_collision(
     # inputs
     pos: wp.array[wp.vec3],
@@ -1993,17 +2001,13 @@ def apply_planar_truncation_parallel_by_collision(
                 # certifies a separator.
                 if valid_plane:
                     t = planar_truncation_t(e1_v1_pos, delta_e1_v1, n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e1_v1, t)
+                    _min_truncation_fraction(truncation_t_out, e1_v1, t)
                     t = planar_truncation_t(e1_v2_pos, delta_e1_v2, n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e1_v2, t)
+                    _min_truncation_fraction(truncation_t_out, e1_v2, t)
                     t = planar_truncation_t(e2_v1_pos, delta_e2_v1, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e2_v1, t)
+                    _min_truncation_fraction(truncation_t_out, e2_v1, t)
                     t = planar_truncation_t(e2_v2_pos, delta_e2_v2, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e2_v2, t)
+                    _min_truncation_fraction(truncation_t_out, e2_v2, t)
             collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
     # process vertex-triangle collisions
@@ -2050,17 +2054,13 @@ def apply_planar_truncation_parallel_by_collision(
                     t = planar_truncation_t(
                         colliding_particle_pos, colliding_particle_displacement, n, d, gamma, separation_eps
                     )
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, particle_idx, t)
+                    _min_truncation_fraction(truncation_t_out, particle_idx, t)
                     t = planar_truncation_t(t1, delta_t1, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_a, t)
+                    _min_truncation_fraction(truncation_t_out, tri_a, t)
                     t = planar_truncation_t(t2, delta_t2, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_b, t)
+                    _min_truncation_fraction(truncation_t_out, tri_b, t)
                     t = planar_truncation_t(t3, delta_t3, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_c, t)
+                    _min_truncation_fraction(truncation_t_out, tri_c, t)
 
             collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 

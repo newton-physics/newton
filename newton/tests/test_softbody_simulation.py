@@ -155,11 +155,43 @@ def test_soft_grid_anchored_deforms(test, device, solver_name):
     test.assertGreater(final_volumes.min(), 0.0)
 
 
+def test_semi_implicit_tet_lame_parameters(test, device):
+    """Check axial and transverse forces against Hooke's law for a small uniaxial strain."""
+    rest = np.vstack((np.zeros(3), np.eye(3)))
+    strain = 1.0e-3
+    stretched = rest.copy()
+    stretched[1, 0] += strain
+    dt = 1.0e-4
+
+    for mu, lmbd in ((1000.0, 500.0), (1000.0, 0.0), (0.0, 0.0)):
+        with test.subTest(mu=mu, lmbd=lmbd):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            for pos in rest:
+                builder.add_particle(wp.vec3(*pos), wp.vec3(0.0), mass=1.0)
+            builder.add_tetrahedron(0, 1, 2, 3, k_mu=mu, k_lambda=lmbd)
+            model = builder.finalize(device=device)
+            state_in, state_out = model.state(), model.state()
+            state_in.particle_q.assign(stretched)
+            newton.solvers.SolverSemiImplicit(model).step(state_in, state_out, model.control(), None, dt)
+
+            # Unit masses give f = v / dt. For this rest tet, each axis vertex
+            # carries the corresponding stress column times -1/6 (rest volume).
+            axis_forces = -strain / 6.0 * np.diag([2.0 * mu + lmbd, lmbd, lmbd])
+            expected = np.vstack((-axis_forces.sum(axis=0), axis_forces))
+            np.testing.assert_allclose(state_out.particle_qd.numpy() / dt, expected, atol=5.0e-4, rtol=2.0e-3)
+
+
 class TestSoftBodySimulation(unittest.TestCase):
     pass
 
 
 devices = get_test_devices(mode="basic")
+add_function_test(
+    TestSoftBodySimulation,
+    "test_semi_implicit_tet_lame_parameters",
+    test_semi_implicit_tet_lame_parameters,
+    devices=devices,
+)
 for solver in ("semi_implicit", "xpbd", "vbd"):
     add_function_test(
         TestSoftBodySimulation,
