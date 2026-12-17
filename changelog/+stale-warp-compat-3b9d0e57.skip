@@ -1,1 +1,0 @@
-Remove a Warp version check and a Warp config-key special case that the Warp 1.19 requirement made unreachable.
