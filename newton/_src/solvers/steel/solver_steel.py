@@ -3858,6 +3858,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             and model.device.is_cuda
             and not model.requires_grad
         )
+        # Keep the acceleration solve in the tile only when every active
+        # articulation rebuilds its mass factor on every substep.
+        self._predict_in_tile = (
+            self._world_count == 1
+            and bool(self._propagation_only_sizes)
+            and bool(self._dense_row_sizes)
+            and not self._has_dense_contact_candidates
+            and self._local_joints is None
+            and self._drive_mode == "augmented"
+            and self._update_mass_matrix_interval == 1
+            and self._cholesky_kernel == "auto"
+            and self._trisolve_kernel == "auto"
+            and not self._ordered_rows
+            and not enable_sleeping
+            and not model.requires_grad
+            and model.device.is_cuda
+        )
         self._setup_crba_topology_schedules(model, scaled_propagation)
         # Sparse rows store factor-coordinate responses and never read world-gathered J/Y.
         self._jy_world_aliased = self._sparse_mass_matrix_size is None and self._detect_jy_world_identity()
@@ -3984,17 +4001,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                     NewtonWarning,
                     stacklevel=2,
                 )
-        # A split world with only free bodies needs the same inertia for
-        # unconstrained motion and contact response at every substep.
+        # Propagation already inverts each independent free body's inertia.
+        # Reuse that inverse for acceleration when no row needs its factor.
         self._split_angular_inertia = None
         if (
-            self._split_tail is not None
-            and not self._dense_row_sizes
+            (self._predict_in_tile or (self._split_tail is not None and not self._dense_row_sizes))
             and not self._has_mf_rows
             and self._update_mass_matrix_interval == 1
             and not enable_sleeping
         ):
             self._split_angular_inertia = wp.empty(model.body_count, dtype=wp.mat33, device=model.device)
+        self._factor_sizes = self._dense_row_sizes if self._split_angular_inertia is not None else self._size_groups
         self._init_streams(model)
         # Free-body groups read their body inertia directly; every other responding
         # articulation reads composite inertias.
@@ -7081,8 +7098,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _setup_crba_topology_schedules(self, model: Model, scaled_propagation: bool) -> None:
         """Map the mass-matrix elements of topology-homogeneous size groups for fused assembly.
 
-        CUDA groups with a shared topology can fuse scaled propagation drives or
-        stream-parallel augmented drives. Each eligible group assembles and factors its
+        CUDA groups with a shared topology can fuse propagation or stream-parallel
+        dynamics. Each eligible group assembles and factors its
         mass matrices in one kernel (:func:`_get_crba_cholesky_kernel`): element ``(row, col)``
         projects the composite-inertia force of the deeper of the two DOFs onto the other, or
         is zero for unrelated branches. Results match the separate assembly and factorization
@@ -7094,13 +7111,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         plan = self._model_plan
         # Scaled drives refresh the diagonal every substep. Propagation assigns
         # disjoint tree DOFs, with standalone joints outside the mass matrices.
-        if not scaled_propagation and not self._has_owned_dof_topology(model):
+        if not (scaled_propagation or self._predict_in_tile or self._has_owned_dof_topology(model)):
             return
         articulation_start = model.articulation_start.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
         joint_ancestor = model.joint_ancestor.numpy()
         for size in self._size_groups:
-            if size == self._sparse_mass_matrix_size:
+            if size == self._sparse_mass_matrix_size or (self._predict_in_tile and size <= 6):
                 continue
             reference_offsets = None
             reference_parents = None
@@ -7940,6 +7957,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._hinv_jt_kernels_by_size = {}
         self._hinv_jt_chunk_count_by_size = {}
 
+        self._predict_groups: set[int] = set()
         self._crba_cholesky_kernels_by_size = {}
         self._crba_cholesky_warp_kernels_by_size = {}
         self._inverse_cholesky_kernels_by_size = {}
@@ -7955,6 +7973,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 and (size != self._paired_response_primary_size or self._paired_factor_coordinates)
             )
             use_tiled_cholesky = self._execution_plan.use_tiled_cholesky(size)
+            if fusable and self._predict_in_tile and size <= _FUSED_CRBA_MAX_DOF:
+                self._predict_groups.add(size)
+                use_tiled_cholesky = True
             self._crba_cholesky_kernels_by_size[size] = (
                 _get_crba_cholesky_kernel(size, device_arch, self._tile_threads)
                 if fusable and use_tiled_cholesky and size <= _FUSED_CRBA_MAX_DOF
@@ -9044,16 +9065,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         shared_mass = (
             self._world_count == 1 and (keep_rows or reuse_rows) and self._update_mass_matrix_interval == self._substeps
         )
-        direct = self._split_angular_inertia is not None
-        if not direct and not (shared_mass and reuse_rows):
+        # Fused groups write accelerations during factorization. Clear inactive DOFs first.
+        state_aug._joint_qdd.zero_()
+        if self._factor_sizes and not (shared_mass and reuse_rows):
             self._factor_mass(state_aug, dt, shared_mass)
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
-        state_aug._joint_qdd.zero_()
-        if direct:
+        if self._split_angular_inertia is not None:
             self._mf_pgs_setup(state_aug, dt)
-        for size in () if direct else self._for_sizes():
+        for size in self._for_sizes():
+            if size in self._predict_groups:
+                continue
             if size == self._sparse_mass_matrix_size:
                 wp.launch(
                     solve_sparse_mass_matrix,
@@ -9336,18 +9359,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         weakref.finalize(self, _synchronize_streams, [stream for stream in streams if stream is not None])
 
     def _for_sizes(self):
-        """Yield every size group, each on its own stream with ``use_parallel_streams``.
+        """Yield factored size groups on separate streams with ``use_parallel_streams``.
 
         The groups' streams wait for the work enqueued so far, and the main stream waits for
         every group's stream once the loop ends.
         """
         if not self._size_streams:
-            yield from self._size_groups
+            yield from self._factor_sizes
             return
         main_stream = wp.get_stream(self.model.device)
         start = main_stream.record_event()
         try:
-            for size in self._size_groups:
+            for size in self._factor_sizes:
                 stream = self._size_streams[size]
                 stream.wait_event(start)
                 with wp.ScopedStream(stream, sync_enter=False):
@@ -10956,7 +10979,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
                 block_dim=self._serial_block_dim(model.articulation_count),
             )
-        for size in self._size_groups:
+        for size in self._factor_sizes:
             n_arts = self._n_arts_by_size[size]
             if size == self._sparse_mass_matrix_size:
                 self._stage1_sparse_factor(state_aug, size)
@@ -11138,11 +11161,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         else:
+            predict = size in self._predict_groups
             wp.launch_tiled(
                 tiled,
                 dim=[n_arts],
-                inputs=[*common, self._crba_source_dof_by_size[size], 1, self._drive_dof_K],
-                outputs=[self._L_by_size[size]],
+                inputs=[
+                    *common,
+                    self._crba_source_dof_by_size[size],
+                    1,
+                    self._drive_dof_K,
+                    state_aug._joint_tau.reshape((-1, 1)) if predict else None,
+                ],
+                outputs=[self._L_by_size[size], state_aug._joint_qdd.reshape((-1, 1)) if predict else None],
                 block_dim=self._tile_threads,
                 device=model.device,
             )
@@ -16050,7 +16080,9 @@ def _get_crba_cholesky_kernel(n_dofs: int, device_arch: str, tile_threads: int =
         source_dof: wp.array2d[int],
         fused_augmented_drive: int,
         drive_dof_K: wp.array[float],
+        tau: wp.array2d[float],
         L_group: wp.array3d[float],
+        qdd: wp.array2d[float],
     ):
         group, lane = wp.tid()
         art = group_to_art[group]
@@ -16099,6 +16131,12 @@ def _get_crba_cholesky_kernel(n_dofs: int, device_arch: str, tile_threads: int =
         armature = wp.tile_load(R_group[group], shape=(dofs,), bounds_check=False)
         L_tile = wp.tile_cholesky(wp.tile_diag_add(H_tile, armature))
         wp.tile_store(L_group[group], L_tile, bounds_check=False)
+
+        if tau:
+            b = wp.tile_load(tau, shape=(dofs, 1), offset=(dof_start, 0), bounds_check=False)
+            z = wp.tile_lower_solve(L_tile, b)
+            x = wp.tile_upper_solve(wp.tile_transpose(L_tile), z)
+            wp.tile_store(qdd, x, offset=(dof_start, 0), bounds_check=False)
 
     name = f"crba_cholesky_{int(n_dofs)}_bd{int(tile_threads)}"
     crba_cholesky_template.__name__ = name

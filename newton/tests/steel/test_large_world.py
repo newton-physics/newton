@@ -433,6 +433,8 @@ class TestSteelSubsteps(unittest.TestCase):
             if propagate:
                 self.assertEqual(len(solver._articulation_world_index.elements), trees)
                 if width == 32:
+                    self.assertIsNotNone(solver._split_angular_inertia)
+                    self.assertIn(width, solver._predict_groups)
                     self.assertFalse(solver._separate_limit_sizes)
             solver.step(a, z, None, None, 0.01)
             results.append(z.joint_qd.numpy()[:128].copy())
