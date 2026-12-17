@@ -5957,10 +5957,12 @@ class ModelBuilder:
                 to False (identity translation matching MuJoCo 3.9 semantics).
             importer: ``"legacy"`` (default) parses the source with Newton's MJCF parser.
                 ``"native"`` is experimental: MuJoCo (``uv sync --extra sim``) parses and compiles
-                the source, and the result is copied into the builder. The ``ctrl_direct`` gear and
-                ``dampratio`` notes above describe the legacy importer: native import maps ball servos
-                without activation dynamics to three angular joint targets, replacing their gear, and
-                resolves supported ``dampratio`` damping in :meth:`finalize`. See :ref:`native-mjcf-import` for its
+                the source, and the result is copied into the builder. The ``ctrl_direct`` gear, shared
+                joint target, and ``dampratio`` notes above describe the legacy importer: native import
+                keeps each servo's gains, routing servos that one joint target cannot represent as
+                independent controls to ``control.mujoco.ctrl``, maps ball servos without activation dynamics
+                to three angular joint targets, replacing their gear, and resolves supported ``dampratio``
+                damping in :meth:`finalize`. See :ref:`native-mjcf-import` for its
                 supported features and other differences.
         """
         if importer == "native":
