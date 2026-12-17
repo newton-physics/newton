@@ -17261,17 +17261,17 @@ def _get_pgs_solve_mf_gs_kernel(
         momentum_init += declarations
         # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
         # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
-        # Only the rows the rebuild sums count, so stateless velocity-limit rows are left out.
-        summed_row = f"(s_meta_dense[i] & {type_mask}) != {vlim_type}" if stateless_velocity_limits else "true"
+        # Velocity-limit rows are left out: a stateless one is never summed, and a releasable one holds impulse only
+        # while its DOF is at the limit.
         if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
             momentum_init += f"""
     int affine_rows = 0;
-    for (int i = lane; i < m_dense; i += 32) affine_rows += {summed_row};
+    for (int i = lane; i < m_dense; i += 32) affine_rows += (s_meta_dense[i] & {type_mask}) != {vlim_type};
     for (int o = 16; o; o >>= 1) affine_rows += __shfl_xor_sync(MASK, affine_rows, o);"""
             count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
             dense_consume += f"""
                 if (iter == 0 && affine_rows > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild
-                    && {summed_row}) {{
+                    && (s_meta_dense[i] & {type_mask}) != {vlim_type}) {{
                     int support = 0;
 {count_response}
                     for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);

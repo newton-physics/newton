@@ -2525,15 +2525,17 @@ def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
 def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
     """A velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
 
-    The rebuild never sums velocity-limit rows, so a limit spanning the world does not make its response dense.
+    The deferral test leaves velocity-limit rows out, so a limit spanning the world does not make its response dense.
     """
-    for drives in (16, 17):
+    for drives, stateless in itertools.product((16, 17), (False, True)):
         J = np.kron(np.eye(drives), _CHAIN_J)
         mass = np.tile([2.0, 2.0, 0.5], drives)
         entry = np.tile([5.0, 0.0, 6.0], drives)
-        with test.subTest(drives=drives):
-            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
-            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+        with test.subTest(drives=drives, stateless=stateless):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False, stateless=stateless)
+            v_limit, impulses_limit = _solve_momentum_chain(
+                device, mass, entry, 60, J=J, velocity_limit=True, stateless=stateless
+            )
             np.testing.assert_array_equal(v_limit, v)
             np.testing.assert_array_equal(impulses_limit, impulses)
 
@@ -2546,12 +2548,21 @@ _MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
 
 
 def _solve_momentum_chain(
-    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+    device,
+    inverse_mass,
+    v_in,
+    iterations,
+    free_body=False,
+    J=_CHAIN_J,
+    deferred=False,
+    velocity_limit=None,
+    stateless=False,
 ):
     """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
 
     ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
-    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends one never-active limit row on all DOFs.
+    A bool ``velocity_limit`` emits the velocity-limit pass in the mode ``stateless`` picks; ``True`` also appends one
+    never-active limit row on all DOFs.
     """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
     chain_rows, n = J.shape
@@ -2575,6 +2586,7 @@ def _solve_momentum_chain(
         has_dense_velocity_limit_rows=velocity_limit is not None,
         shared_metadata=True,
         nesterov_momentum=True,
+        stateless_velocity_limits=stateless,
     )
     world_J, world_Y = np.zeros((1, row_capacity, dofs)), np.zeros((1, row_capacity, dofs))
     world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
