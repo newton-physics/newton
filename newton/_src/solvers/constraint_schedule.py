@@ -42,16 +42,22 @@ def mark_endpoint_conflicts(
     right: wp.array[int],
     owner: wp.array[int],
     enabled: wp.array[bool],
+    active: wp.array[bool],
     claimed: wp.array[int],
     conflict: wp.array[int],
 ):
     """Flag resource conflicts between active jobs. Clear both outputs before each launch."""
     job = jobs[start + wp.tid()]
-    if enabled[job]:
+    if enabled[job] and active[job]:
+        # Both endpoints of a closure can belong to the same tree.
+        previous = int(-1)
         for side in range(2):
             node = wp.where(side == 0, left[job], right[job])
-            if node >= 0 and owner[node] >= 0 and wp.atomic_exch(claimed, owner[node], 1) != 0:
-                wp.atomic_max(conflict, 0, 1)
+            if node >= 0:
+                tree = owner[node]
+                if tree >= 0 and tree != previous and wp.atomic_exch(claimed, tree, 1) != 0:
+                    wp.atomic_max(conflict, 0, 1)
+                previous = tree
 
 
 def color_constraints(resources: Iterable[Iterable[int]]) -> list[list[int]]:
@@ -116,6 +122,8 @@ def wide_color_blocks(
 
 def can_capture_condition(device: wp.Device) -> bool:
     """Whether capture_if can branch on the GPU without reading the flag on the host."""
+    # Match wp.capture_if's lookup in Warp's context.py. Stream.is_capturing
+    # also reports external captures where Warp has no graph to attach a branch to.
     return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
 
 

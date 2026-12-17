@@ -533,6 +533,10 @@ class BroadPhaseExplicit:
                 an all-static model when ``shape_body`` is provided.
             body_active: Optional per-body membership mask. Zero excludes the body's shapes.
                 Requires shape_body and one entry per body in body_flags.
+
+                .. experimental::
+
+                    The ``body_active`` option may change without prior notice.
             include_static_kinematic_pairs: Whether to include static-kinematic and kinematic-kinematic pairs.
                 Set to ``False`` to filter those pairs. Static-static pairs are always filtered.
             shape_displacement: Optional world-space displacement of each shape over the collision-update interval
@@ -555,9 +559,15 @@ class BroadPhaseExplicit:
             device = shape_lower.device
 
         if body_active is not None and (
-            shape_body is None or body_flags is None or body_active.shape != body_flags.shape
+            shape_body is None
+            or body_flags is None
+            or body_active.shape != body_flags.shape
+            or body_active.dtype != wp.int32
+            or body_active.device != shape_lower.device
         ):
-            raise ValueError("body_active requires shape_body and a matching body_flags array")
+            raise ValueError(
+                "body_active requires an int32 mask on the shape device, shape_body and a matching body_flags array"
+            )
 
         # Warp passes None arrays as zero-sized descriptors to the kernels.
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:

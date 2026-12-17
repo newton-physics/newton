@@ -75,7 +75,14 @@ pairs touching it. Atomic velocity updates can change results between
 runs. Check stack drift and settling at your target iteration count.
 Deterministic solves, articulated response, standalone joints, island
 scheduling, compliance and temporal iterations retain compact ordering.
-Both options use the ordinary contact order outside grouped CUDA scheduling.
+Steel warns at construction if a requested split, compact or parallel-row
+schedule is unavailable. Pair grouping requires colored CUDA propagation
+in one world with at least 1,024 bodies, 131,072 propagation rows, and
+at least 32,768 contact slots and four slots per body. Contact capacity
+cannot exceed the row budget. Use fixed-normal friction without torsion.
+Outside this path, compact and split use the ordinary contact order.
+Call ``solver.check_constraint_capacity()`` after a representative step
+outside graph capture to check for dropped rows.
 
 For large free-body worlds using ``split`` ordering without sleeping and
 with ``update_mass_matrix_interval=1``, Steel can use each body's inverse
@@ -130,8 +137,8 @@ Internal substeps
 With ``substeps=4``, one call to ``step(..., dt)`` advances four times by
 ``dt / 4``. Each substep runs the requested number of iterations. Use
 distinct input and output states. External forces and controls remain
-constant. Reported forces are those of the final substep. The default is
-one substep.
+constant. The ``CONTACT_F`` and ``BODY_PARENT_F`` observables report the
+final substep. The default is one substep.
 
 With an external collision pipeline, call ``collide(..., dt=dt)`` once
 before each step. When resetting a scene, call
@@ -248,7 +255,7 @@ Standalone and temporary joints
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Author a D6 joint after the owning trees. Leave it out of
-``add_articulation`` and pass ``local_d6=True`` with propagation enabled.
+``add_articulation`` and pass ``local_d6="ordered"`` with propagation enabled.
 Empty axis lists lock both frames. Add an angular axis for a hinge
 or a linear axis for a slider. Set the joint's entry in ``model.joint_enabled``
 on the device before stepping to attach or release it during graph replay.
@@ -269,7 +276,7 @@ groups joints that share links and propagates their combined impulses
 through each tree once per batch. A joint sees changes on its own link
 immediately. Changes on other links of the same tree arrive at the end
 of the batch. Check convergence on tightly coupled mechanisms and use
-``local_d6=True`` for propagation after each ordinary color.
+``local_d6="ordered"`` for propagation after each ordinary color.
 Pure free-body groups retain their existing schedule.
 
 For loaded chains, try ``local_d6_warmstart_decay=0.5`` with
@@ -312,7 +319,7 @@ at rest.
             child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
         )
     solver = newton.solvers.SolverSteel(
-        builder.finalize(), articulated_contact_response="propagation", local_d6=True
+        builder.finalize(), articulated_contact_response="propagation", local_d6="ordered"
     )
 
 The iterative solve can leave a gap between the two anchors under load.
@@ -330,8 +337,9 @@ edits and before collision. Supply a device array of parent and child pairs
 (``wp.vec2i``) indexed by model joint. The returned mask identifies accepted
 standalone joints. A free endpoint can switch to another active free body
 in its world. A tree endpoint can move within that tree. World anchors stay
-fixed. A rejected assignment disables that joint. Enable it again only
-after checking the returned mask.
+fixed. A rejected assignment detaches that joint from this solver until a
+valid assignment succeeds. The authored ``model.joint_enabled`` flag
+must also be true for the joint to transmit forces.
 
 If a gripper picks up articulated products, reserve their articulation
 indices at construction. For example, a grasp authored against the first
@@ -343,8 +351,9 @@ from the parent tree. Use this option only for articulated children.
 The solver includes all reserved trees in coloring and propagation, so
 list only products the gripper can reach.
 
-Endpoint edits modify the model. Use a dedicated model, author these joints
-with ``collision_filter_parent=False``, and initialize the endpoint schedule
+Steel stores runtime endpoints privately. A second solver or viewer
+reading the model still sees the original bindings. Author movable joints
+with ``collision_filter_parent=False`` and initialize the endpoint schedule
 before capturing the solve or include the edits in the graph. The scheduler
 groups newly dependent joints within each existing color. Independent groups
 run in parallel. A long chain created within one color runs sequentially,
@@ -363,14 +372,18 @@ velocities and controls, mark the tree active, then call
 Keep stock active if it needs to support loads or respond to impacts.
 
 Bind standalone joints after activating both endpoints. Steel rejects
-an inactive body even when its joint is disabled. When checking a batch
-of requests, save the requested enable flags before calling
-``set_local_joint_endpoints``. The call disables rejected joints.
+an inactive body even when its joint is disabled. Removing an endpoint
+detaches the joint. After insertion, submit a valid pair again with
+``set_local_joint_endpoints``. Template attachments require a local D6
+or revolute joint. Ordinary loop closures cannot be removed this way.
 
 For interchangeable instances, use a pool to allocate a free row.
 Each pool manages a contiguous range of identical articulations and
 updates only that range of the activity mask. The following example
-reserves the last eight instances. They begin inactive.
+reserves the last eight instances. The first commit and activation call
+make them inactive. With an external collision pipeline, pass the returned
+per-body mask on each collision call. Steel forwards it automatically
+when it owns the pipeline.
 
 .. code-block:: python
 
@@ -379,7 +392,8 @@ reserves the last eight instances. They begin inactive.
    pool = slots.TemplatePool(model.articulation_count - 8, 8, model.device)
    active = wp.ones(model.articulation_count, dtype=wp.bool, device=model.device)
    pool.commit(active)
-   solver.set_articulation_activity(state, active)
+   body_active = solver.set_articulation_activity(state, active)
+   pipeline.collide(state, contacts, body_active=body_active)
 
 Pass ``pool.data`` as the ``pool`` argument of a Warp kernel. Use
 ``handle = slots.acquire(pool)`` to allocate an instance. A negative
@@ -393,11 +407,10 @@ false. Commit the pool and apply the activity mask before the next
 collision pass. Explicit pairs also respect the activity mask. Released rows
 are reusable after that boundary. Enable new attachments explicitly.
 
-Use a dedicated model because activation edits collision groups. Apply the
-first mask before capturing a solver step or include the edit in the graph.
-On removal Steel saves each shape's collision group and discards the body's
-contact warm starts and friction anchors. Reinsertion restores the group and
-publishes the new pose. The reinserted tree starts a fresh mass update
+Apply the first mask before capturing a solver step or include the edit in
+the graph. The mask updates in place and leaves model collision groups
+unchanged. On removal Steel discards the body's contact warm starts and
+friction anchors. Reinsertion publishes the new pose. The reinserted tree starts a fresh mass update
 interval, just as it would on its first step. Other articulations retain
 their history and refresh schedule, even in the same world. Inactive slots
 retain their allocated storage. Connect and mimic constraints are excluded.

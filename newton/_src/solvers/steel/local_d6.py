@@ -6,13 +6,14 @@
 import operator
 from functools import cache
 
+import numpy as np
 import warp as wp
 
 from ...geometry.utils import WARP_DETERMINISM_OFF
 from ...math import orthonormal_basis
 from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
-from ..constraint_schedule import color_constraints, island_color_runs, mark_endpoint_conflicts
+from ..constraint_schedule import can_capture_condition, color_constraints, island_color_runs, mark_endpoint_conflicts
 from ..islands import IslandRuns, constraint_islands, island_run_end
 from .friction_patches import warmstart_dt_scale
 from .kernels import CONNECT_PHI_MAX, _spatial_row, propagate_link_pair
@@ -137,6 +138,7 @@ def _prepare(
     parent: wp.array[int],
     child: wp.array[int],
     enabled: wp.array[bool],
+    attached: wp.array[bool],
     xp: wp.array[wp.transform],
     xc: wp.array[wp.transform],
     pose: wp.array[wp.transform],
@@ -182,7 +184,7 @@ def _prepare(
     block.child = b
     motor[i] = wp.spatial_vector()
     reactions[i] = _AxisImpulses()
-    if not enabled[j]:
+    if not enabled[j] or not attached[j]:
         accumulated[i] = wp.spatial_vector()
         block.child = -1
         blocks[i] = block
@@ -473,7 +475,6 @@ def _rebind(
     dofs: wp.array[int],
     parents: wp.array[int],
     children: wp.array[int],
-    enabled: wp.array[bool],
     q: wp.array[float],
     qd: wp.array[float],
     accepted: wp.array[bool],
@@ -500,10 +501,8 @@ def _rebind(
                 return
             parents[j] = new_a
             children[j] = new_b
-        else:
-            enabled[j] = False
     elif active[b] == 0 or (a >= 0 and active[a] == 0):
-        enabled[j] = False
+        accepted[j] = False
     else:
         return
     # A new occupant starts without the previous turn count or reaction.
@@ -518,6 +517,7 @@ def _rebind(
 def _mark_endpoints(
     joints: wp.array[int],
     enabled: wp.array[bool],
+    attached: wp.array[bool],
     parents: wp.array[int],
     children: wp.array[int],
     owners: wp.array[int],
@@ -528,7 +528,7 @@ def _mark_endpoints(
     slots: wp.array[int],
 ):
     j = joints[wp.tid()]
-    if enabled[j]:
+    if enabled[j] and attached[j]:
         for side in range(2):
             body = wp.where(side == 0, parents[j], children[j])
             if body >= 0 and wp.atomic_add(seen, body, 1) == 0:
@@ -846,7 +846,14 @@ class LocalD6:
         ordered = []
         self.schedule = []
         self.runs = None
-        self.accepted = None
+        # Runtime bindings belong to this solver. The model still supplies
+        # the authored enable flags and can be shared with other solvers.
+        self.parents = wp.clone(m.joint_parent)
+        self.children = wp.clone(m.joint_child)
+        attached = np.zeros(m.joint_count, dtype=bool)
+        attached[indices] = True
+        self.attached = wp.array(attached, dtype=bool, device=m.device)
+        self.retargeted = False
         for group in groups:
             trees = {}
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
@@ -962,7 +969,7 @@ class LocalD6:
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
         if batch_links:
             self.runs = IslandRuns(len(indices), m.body_count, m.device)
-            self._build_runs(m)
+            self._build_runs()
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
@@ -1002,12 +1009,12 @@ class LocalD6:
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
         m = s.model
-        if endpoints is not None and self.accepted is None:
+        if endpoints is not None and not self.retargeted:
             # Retargeting can move a dependency to a different lane.
             self.fused = None
             if self.runs is None:
                 self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
-            self.accepted = wp.zeros(m.joint_count, dtype=bool, device=m.device)
+            self.retargeted = True
         wp.launch(
             _rebind,
             dim=len(self.joints),
@@ -1022,27 +1029,26 @@ class LocalD6:
                 s._slot_bodies,
                 m.joint_q_start,
                 m.joint_qd_start,
-                m.joint_parent,
-                m.joint_child,
-                m.joint_enabled,
+                self.parents,
+                self.children,
                 state.joint_q,
                 state.joint_qd,
-                self.accepted,
+                self.attached,
                 self.accumulated,
             ],
             device=m.device,
         )
         if endpoints is None:
             return None
-        self._build_runs(m)
-        return self.accepted
+        self._build_runs()
+        return self.attached
 
-    def _build_runs(self, m):
+    def _build_runs(self):
         # Closures use fixed lanes and singletons already have unique roots.
         self.runs.build(
             self.joints,
-            m.joint_parent,
-            m.joint_child,
+            self.parents,
+            self.children,
             ((start, count) for start, count, _, colors in self.schedule if colors == 1 and count > 1),
         )
 
@@ -1053,7 +1059,7 @@ class LocalD6:
             wp.launch(
                 _reset_locked,
                 dim=len(self.joints),
-                inputs=[self.joints, model.joint_child, model.body_world, world_mask, self.accumulated],
+                inputs=[self.joints, self.children, model.body_world, world_mask, self.accumulated],
                 device=model.device,
             )
 
@@ -1074,9 +1080,10 @@ class LocalD6:
             block_dim=32,
             inputs=[
                 self.joints,
-                m.joint_parent,
-                m.joint_child,
+                self.parents,
+                self.children,
                 m.joint_enabled,
+                self.attached,
                 m.joint_X_p,
                 m.joint_X_c,
                 state.body_q,
@@ -1123,8 +1130,8 @@ class LocalD6:
                     self.loop_jobs,
                     self.loop_items,
                     s._propagation_starts,
-                    m.joint_parent,
-                    m.joint_child,
+                    self.parents,
+                    self.children,
                     m.joint_qd_start,
                     m.joint_dof_dim,
                     s._propagation_joint_S_flat,
@@ -1154,8 +1161,9 @@ class LocalD6:
             inputs=[
                 self.joints,
                 m.joint_enabled,
-                m.joint_parent,
-                m.joint_child,
+                self.attached,
+                self.parents,
+                self.children,
                 s._body_to_articulation,
                 s._art_to_world,
                 s._propagation_body_seen,
@@ -1203,8 +1211,8 @@ class LocalD6:
                 state.body_qd,
                 m.body_com,
                 m.joint_type,
-                m.joint_parent,
-                m.joint_child,
+                self.parents,
+                self.children,
                 m.joint_X_p,
                 m.joint_X_c,
                 m.joint_axis,
@@ -1229,7 +1237,7 @@ class LocalD6:
     def launch_sweeps(self, solver, launch):
         """Choose one schedule for the entire sweep loop during CUDA graph replay."""
         m = solver.model
-        if self.payload_batch is None or m.device.captures.get(m.device.stream) is None:
+        if self.payload_batch is None or not can_capture_condition(m.device):
             launch()
             return
         start, count, _, _ = self.payload_batch
@@ -1238,7 +1246,15 @@ class LocalD6:
         wp.launch(
             mark_endpoint_conflicts,
             dim=count,
-            inputs=[start, self.joints, m.joint_parent, m.joint_child, solver._body_to_articulation, m.joint_enabled],
+            inputs=[
+                start,
+                self.joints,
+                self.parents,
+                self.children,
+                solver._body_to_articulation,
+                m.joint_enabled,
+                self.attached,
+            ],
             outputs=[self.claimed, self.conflict],
             device=m.device,
         )

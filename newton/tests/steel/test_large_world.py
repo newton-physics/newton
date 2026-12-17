@@ -11,8 +11,6 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.sim.articulation import eval_articulation_fk
-from newton._src.solvers.steel import runtime_slots
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
@@ -27,40 +25,7 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
         slots.release(pool, saved[0])
 
 
-class TestSteelLargeWorld(unittest.TestCase):
-    def test_removed_joint_rows(self):
-        """Reserve the only row for the active drive or limit, including after reinsertion."""
-        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
-            for drive, sleep in ((False, False), (False, True), (True, False)):
-                with self.subTest(device=device, drive=drive, sleep=sleep):
-                    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-                    for _ in range(2):
-                        body = b.add_link()
-                        b.add_shape_sphere(body, radius=0.1)
-                        joint = b.add_joint_prismatic(
-                            -1, body, axis=newton.Axis.X, limit_lower=0.0, target_ke=1000.0 if drive else 0.0
-                        )
-                        b.add_articulation([joint])
-                    m = b.finalize(device=device)
-                    solver = SolverSteel(
-                        m,
-                        drive_mode="rows",
-                        enable_sleeping=sleep,
-                        enable_joint_limits=not drive,
-                        joint_limit_activation_gap=0.0,
-                        articulation_constraint_max=1,
-                        warn_constraint_overflow=False,
-                    )
-                    a, z, control = m.state(), m.state(), m.control()
-                    control.joint_target_q.fill_(1.0)
-                    a.joint_qd.fill_(-0.1)
-                    for index in (1, 0):
-                        active = wp.array([index == 0, index == 1], dtype=bool, device=device)
-                        solver.set_articulation_activity(a, active)
-                        solver.step(a, z, control, None, 0.01)
-                        solver.check_constraint_capacity()
-                        self.assertGreaterEqual(z.joint_qd.numpy()[index], -1.0e-5)
-
+class TestSteelLargeWorldSleeping(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_substep_sleep(self):
         """Sleeping coordinates come from the input even when intermediate states are stale."""
@@ -93,6 +58,36 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_array_equal(z.joint_q.numpy(), a.joint_q.numpy())
         np.testing.assert_array_equal(z.body_q.numpy(), a.body_q.numpy())
 
+    def test_warmstarted_stack_sleeps(self):
+        """Settle four warm-started boxes as one island within the displacement threshold."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for level in range(4):
+            pose = wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * level), wp.quat_identity())
+            b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
+        m = b.finalize(device="cpu")
+        pipe = newton.CollisionPipeline(m, contact_matching="sticky", rigid_contact_max=64)
+        contacts = pipe.contacts()
+        solver = SolverSteel(
+            m,
+            iterations=10,
+            contact_hertz=120.0,
+            contact_warmstart=True,
+            enable_sleeping=True,
+            sleep_motion_threshold=0.0002,
+            sleep_quiet_time=0.15,
+        )
+        obs = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
+        a, z = m.state(), m.state()
+        for _ in range(40):
+            pipe.collide(a, contacts)
+            solver.step(a, z, None, contacts, 1.0 / 120, observables=obs)
+            a, z = z, a
+        np.testing.assert_array_equal(obs.body_awake.numpy(), False)
+        np.testing.assert_allclose(a.body_q.numpy()[:, 2], [0.1, 0.3, 0.5, 0.7], atol=0.002)
+
+
+class TestSteelSubsteps(unittest.TestCase):
     def test_substep_patch_history(self):
         """Reordering two independent contacts must not exchange their friction impulses."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
@@ -570,6 +565,8 @@ class TestSteelLargeWorld(unittest.TestCase):
             velocities.append(z.body_qd.numpy().copy())
         np.testing.assert_allclose(*velocities, atol=1e-6)
 
+
+class TestSteelLocalD6(unittest.TestCase):
     def test_local_joint(self):
         """Transfer a load through a standalone D6 hinge without changing free-body ownership."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -579,7 +576,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             b.add_shape_sphere(body, radius=0.1)
         b.add_joint_d6(a, c, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0))])
         m = b.finalize(device="cpu")
-        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
         state, out = m.state(), m.state()
         forces = np.zeros((2, 6), np.float32)
         forces[1, 0] = float(m.body_mass.numpy()[1])
@@ -644,12 +641,12 @@ class TestSteelLargeWorld(unittest.TestCase):
                 force[loads[1], 5] = 0.1
                 state.body_f.assign(force)
                 results = []
-                for mode in (True, "islands"):
+                for mode in ("ordered", "islands"):
                     solver = SolverSteel(model, articulated_contact_response="propagation", local_d6=mode, iterations=2)
                     solver.step(state, out, None, None, 0.01)
                     results.append(out.body_qd.numpy().copy())
                     schedule = solver._local_joints.schedule
-                    self.assertEqual(len(schedule), 4 if mode is True else 3)
+                    self.assertEqual(len(schedule), 4 if mode == "ordered" else 3)
                     if mode == "islands" and device.is_cuda:
                         self.assertFalse(schedule[0][2])
                         self.assertEqual(len(schedule[1][2][-1]), 2)
@@ -682,7 +679,9 @@ class TestSteelLargeWorld(unittest.TestCase):
                 angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=2.0, effort_limit=0.1)],
             )
             m = b.finalize(device=device)
-            solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, velocity_iterations=2)
+            solver = SolverSteel(
+                m, articulated_contact_response="propagation", local_d6="ordered", velocity_iterations=2
+            )
             state, out, control = m.state(), m.state(), m.control()
             newton.eval_fk(m, state.joint_q, state.joint_qd, state)
             forces = np.zeros((2, 6), np.float32)
@@ -729,7 +728,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         b.add_shape_sphere(payload, radius=0.1)
         b.add_joint_d6(link, payload, parent_xform=offset)
         m = b.finalize(device="cpu")
-        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
         state = m.state()
         newton.eval_fk(m, state.joint_q, state.joint_qd, state)
         forces = np.zeros((2, 6), np.float32)
@@ -741,6 +740,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_allclose(obs.body_parent_f.numpy()[payload], 0.0, atol=2.0e-5)
 
     def test_driven_attachment(self):
+        """Limit the torque of a driven attachment and release it when disabled."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         link = b.add_link()
         b.add_shape_sphere(link, radius=0.1)
@@ -751,7 +751,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             link, body, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=10.0, effort_limit=0.01)]
         )
         m = b.finalize(device="cpu")
-        s = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        s = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
         ctrl = m.control()
         target = ctrl.joint_target_q.numpy().copy()
         target[-1] = 1.0
@@ -786,7 +786,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             m,
             articulated_contact_response="propagation",
             solve_mode="colored",
-            local_d6=True,
+            local_d6="ordered",
             enable_sleeping=True,
             sleep_quiet_time=0.02,
             friction_anchor_beta=0.0,
@@ -798,11 +798,11 @@ class TestSteelLargeWorld(unittest.TestCase):
 
         def pair():
             for x, y in ((a, z), (z, a)):
-                pipe.collide(x, contacts)
+                pipe.collide(x, contacts, body_active=body_active)
                 solver.step(x, y, ctrl, contacts, 0.005)
 
         active = wp.ones(m.articulation_count, dtype=bool, device=m.device)
-        solver.set_articulation_activity(a, active)
+        body_active = solver.set_articulation_activity(a, active)
         pair()
         with wp.ScopedCapture() as capture:
             pair()
@@ -818,12 +818,12 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0, 1])
         active.assign(np.array([True, True, False]))
         solver.set_articulation_activity(a, active)
-        self.assertFalse(m.joint_enabled.numpy()[-1])
+        self.assertTrue(m.joint_enabled.numpy()[-1])
         saved = a.body_q.numpy()[2].copy()
         for _ in range(8):
             wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(a.body_q.numpy()[2], saved)
-        self.assertEqual(m.shape_collision_group.numpy()[-1], 0)
+        self.assertNotEqual(m.shape_collision_group.numpy()[-1], 0)
         self.assertFalse(
             solver.set_local_joint_endpoints(a, wp.array(endpoints, dtype=wp.vec2i, device=m.device)).numpy()[-1]
         )
@@ -836,36 +836,6 @@ class TestSteelLargeWorld(unittest.TestCase):
             wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), 0)
 
-    def test_removed_prescribed_body(self):
-        """A prescribed support is normally awake, but removal must still mask it."""
-        b = newton.ModelBuilder()
-        support = b.add_link()
-        b.add_articulation([b.add_joint_fixed(-1, support)])
-        b.add_shape_box(support, hx=0.1, hy=0.1, hz=0.1)
-        for z in (0.2, 0.4):
-            box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
-            b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
-        m = b.finalize(device="cpu")
-        solver = SolverSteel(m, enable_sleeping=True, sleep_quiet_time=0.02)
-        a, z = m.state(), m.state()
-        active = wp.ones(3, dtype=bool, device=m.device)
-        solver.set_articulation_activity(a, active)
-        pipeline = newton.CollisionPipeline(m, broad_phase="tree")
-        contacts = pipeline.contacts()
-        for _ in range(20):
-            pipeline.collide(a, contacts)
-            solver.step(a, z, None, contacts, 0.005)
-            a, z = z, a
-        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 0)
-        active.assign(np.array([False, True, True]))
-        solver.set_articulation_activity(a, active)
-        pipeline.collide(a, contacts)
-        solver.step(a, z, None, contacts, 0.005)
-        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 1)
-        np.testing.assert_array_less(z.body_qd.numpy()[1:, 2], -0.04)
-        self.assertEqual(solver._dynamics_body_active.numpy()[support], 0)
-        self.assertEqual(solver._dynamics_joint_active.numpy()[0], 0)
-
     def test_local_warmstart(self):
         """Two sweeps on a hanging weld chain should approach the cold four-sweep error."""
 
@@ -873,7 +843,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             solver = SolverSteel(
                 m,
                 articulated_contact_response="propagation",
-                local_d6=True,
+                local_d6="ordered",
                 local_d6_warmstart_decay=decay,
                 contact_warmstart=True,
                 substeps=4,
@@ -923,7 +893,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         for i in (0, 2, 4):
             b.add_joint_d6(i, i + 1, linear_axes=[], angular_axes=[], collision_filter_parent=False)
         m = b.finalize(device=device)
-        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=32)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered", iterations=32)
         state, out = m.state(), m.state()
         f = np.zeros((6, 6), np.float32)
         f[0, 0] = m.body_mass.numpy()[0]
@@ -959,7 +929,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         pairs.assign(data)
         result = step()
         np.testing.assert_array_equal(result.numpy()[-3:], False)
-        np.testing.assert_array_equal(m.joint_enabled.numpy()[-3:], False)
+        np.testing.assert_array_equal(m.joint_enabled.numpy()[-3:], True)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_local_hinge_fan(self):
@@ -976,7 +946,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             b.add_joint_d6(0, i, parent_xform=frame, angular_axes=[axis])
         m = b.finalize(device="cuda:0")
         solver = SolverSteel(
-            m, local_d6=True, articulated_contact_response="propagation", solve_mode="colored", iterations=12
+            m, local_d6="ordered", articulated_contact_response="propagation", solve_mode="colored", iterations=12
         )
         a, z = m.state(), m.state()
         newton.eval_fk(m, a.joint_q, a.joint_qd, a)
@@ -1009,7 +979,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
-                solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation", iterations=6)
+                solver = SolverSteel(m, local_d6="ordered", articulated_contact_response="propagation", iterations=6)
                 state, fused, reference = m.state(), m.state(), m.state()
                 forces = np.zeros((10, 6), np.float32)
                 forces[:, 0] = np.arange(10)
@@ -1036,7 +1006,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         j = b.add_joint_d6(0, 2, collision_filter_parent=False)
         k = b.add_joint_d6(1, 3, collision_filter_parent=False)
         m = b.finalize(device=device)
-        opts = {"local_d6": True, "articulated_contact_response": "propagation"}
+        opts = {"local_d6": "ordered", "articulated_contact_response": "propagation"}
         for invalid in ({0: [2]}, {j: [0]}, {j: [-1]}, {k: [m.articulation_count]}):
             with self.assertRaisesRegex(ValueError, "local_d6_child_trees"):
                 SolverSteel(m, local_d6_child_trees=invalid, **opts)
@@ -1097,7 +1067,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                     link, 1, angular_axes=[b.JointDofConfig(axis=(1.0, 0.0, 0.0))], collision_filter_parent=False
                 )
                 m = b.finalize(device=device)
-                solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation")
+                solver = SolverSteel(m, local_d6="ordered", articulated_contact_response="propagation")
                 state, out = m.state(), m.state()
                 forces = np.zeros((3, 6), np.float32)
                 forces[2, 5] = 1.0
@@ -1105,6 +1075,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 targets = wp.full(m.joint_count, wp.vec2i(link, 2), dtype=wp.vec2i, device=device)
                 status = solver.set_local_joint_endpoints(state, targets)
                 self.assertTrue(status.numpy()[j])
+                self.assertEqual(m.joint_child.numpy()[j], 1)
                 solver.step(state, out, None, None, 0.01)
                 speed = 0.01 / m.body_inertia.numpy()[[link, 2], 2, 2].sum()
                 np.testing.assert_allclose(out.body_qd.numpy()[:, 5], [speed, 0.0, speed], rtol=1e-3)
@@ -1113,7 +1084,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 state.joint_q.assign(angle)
                 mask = wp.array([True, True, False], dtype=bool, device=device)
                 solver.set_articulation_activity(state, mask)
-                self.assertFalse(m.joint_enabled.numpy()[j])
+                self.assertTrue(m.joint_enabled.numpy()[j])
                 self.assertEqual(state.joint_q.numpy()[-1], 0.0)
                 self.assertFalse(solver.set_local_joint_endpoints(state, targets).numpy()[j])
                 targets.fill_(wp.vec2i(1, 2))
@@ -1130,7 +1101,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             b.add_shape_sphere(body, radius=0.1)
         b.add_joint_d6(parent, child, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=10.0)])
         m = b.finalize(device="cpu")
-        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
         for turns in (-2, 1):
             state, out = m.state(), m.state()
             control = m.control()
@@ -1151,7 +1122,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             b.add_shape_sphere(body, radius=0.1)
         b.add_joint_revolute(parent, child, axis=(0.0, 0.0, 1.0))
         m = b.finalize(device="cpu")
-        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
         state, out = m.state(), m.state()
         qd = state.joint_qd.numpy().copy()
         qd[11] = 20.0
@@ -1165,8 +1136,73 @@ class TestSteelLargeWorld(unittest.TestCase):
             state, out = out, state
         self.assertGreater(previous, 4.0 * np.pi)
 
+
+class TestSteelRuntimeMembership(unittest.TestCase):
+    def test_removed_joint_rows(self):
+        """Reserve the only row for the active drive or limit, including after reinsertion."""
+        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
+            for drive, sleep in ((False, False), (False, True), (True, False)):
+                with self.subTest(device=device, drive=drive, sleep=sleep):
+                    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    for _ in range(2):
+                        body = b.add_link()
+                        b.add_shape_sphere(body, radius=0.1)
+                        joint = b.add_joint_prismatic(
+                            -1, body, axis=newton.Axis.X, limit_lower=0.0, target_ke=1000.0 if drive else 0.0
+                        )
+                        b.add_articulation([joint])
+                    m = b.finalize(device=device)
+                    solver = SolverSteel(
+                        m,
+                        drive_mode="rows",
+                        enable_sleeping=sleep,
+                        enable_joint_limits=not drive,
+                        joint_limit_activation_gap=0.0,
+                        articulation_constraint_max=1,
+                        warn_constraint_overflow=False,
+                    )
+                    a, z, control = m.state(), m.state(), m.control()
+                    control.joint_target_q.fill_(1.0)
+                    a.joint_qd.fill_(-0.1)
+                    for index in (1, 0):
+                        active = wp.array([index == 0, index == 1], dtype=bool, device=device)
+                        solver.set_articulation_activity(a, active)
+                        solver.step(a, z, control, None, 0.01)
+                        solver.check_constraint_capacity()
+                        self.assertGreaterEqual(z.joint_qd.numpy()[index], -1.0e-5)
+
+    def test_removed_prescribed_body(self):
+        """A prescribed support is normally awake, but removal must still mask it."""
+        b = newton.ModelBuilder()
+        support = b.add_link()
+        b.add_articulation([b.add_joint_fixed(-1, support)])
+        b.add_shape_box(support, hx=0.1, hy=0.1, hz=0.1)
+        for z in (0.2, 0.4):
+            box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+            b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, enable_sleeping=True, sleep_quiet_time=0.02)
+        a, z = m.state(), m.state()
+        active = wp.ones(3, dtype=bool, device=m.device)
+        body_active = solver.set_articulation_activity(a, active)
+        pipeline = newton.CollisionPipeline(m, broad_phase="tree")
+        contacts = pipeline.contacts()
+        for _ in range(20):
+            pipeline.collide(a, contacts, body_active=body_active)
+            solver.step(a, z, None, contacts, 0.005)
+            a, z = z, a
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 0)
+        active.assign(np.array([False, True, True]))
+        body_active = solver.set_articulation_activity(a, active)
+        pipeline.collide(a, contacts, body_active=body_active)
+        solver.step(a, z, None, contacts, 0.005)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 1)
+        np.testing.assert_array_less(z.body_qd.numpy()[1:, 2], -0.04)
+        self.assertEqual(solver._dynamics_body_active.numpy()[support], 0)
+        self.assertEqual(solver._dynamics_joint_active.numpy()[0], 0)
+
     def test_runtime_membership(self):
-        """Retry interrupted membership edits before collision without losing groups or poses."""
+        """Isolate membership from other solvers and refresh the pose on reinsertion."""
         for broad_phase in ("explicit", "sap"):
             with self.subTest(broad_phase=broad_phase):
                 self._check_runtime_membership(broad_phase)
@@ -1186,31 +1222,26 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipe.collide(a, contacts)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
         s.step(a, z, None, contacts, 0.01)
-        launch = wp.launch
-
-        def interrupted(kernel, *args, **kwargs):
-            if kernel is failure:
-                raise RuntimeError("interrupted launch")
-            return launch(kernel, *args, **kwargs)
-
         active = wp.array([False, True], dtype=bool, device=m.device)
-        failure = runtime_slots._activate
-        with patch.object(wp, "launch", interrupted), self.assertRaisesRegex(RuntimeError, "interrupted launch"):
-            s.set_articulation_activity(a, active)
-        s.set_articulation_activity(a, active)
-        pipe.collide(a, contacts)
+        groups = m.shape_collision_group.numpy().copy()
+        mask = s.set_articulation_activity(a, active)
+        np.testing.assert_array_equal(m.shape_collision_group.numpy(), groups)
+        other = SolverSteel(m, collision_pipeline=newton.CollisionPipeline(m, broad_phase=broad_phase))
+        other.step(a, z, None, None, 0.01)
+        self.assertGreater(other.contacts.rigid_contact_count.numpy()[0], 0)
+        other.set_articulation_activity(a, active)
+        other.step(a, z, None, None, 0.01)
+        self.assertEqual(other.contacts.rigid_contact_count.numpy()[0], 0)
+        pipe.collide(a, contacts, body_active=mask)
         self.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
         s.step(a, z, None, contacts, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy()[:, 2], [0.0, -0.0981], atol=1e-5)
-        a.joint_q.numpy()[0] = 10.0
+        pose = a.joint_q.numpy().copy()
+        pose[0] = 10.0
+        a.joint_q.assign(pose)
         active.fill_(True)
-        failure = eval_articulation_fk
-        with patch.object(wp, "launch", interrupted), self.assertRaisesRegex(RuntimeError, "interrupted launch"):
-            s.set_articulation_activity(a, active)
         s.set_articulation_activity(a, active)
-        pipe.collide(a, contacts)
-        if broad_phase == "sap":
-            self.assertNotEqual(m.shape_collision_group.numpy()[0], 0)
+        pipe.collide(a, contacts, body_active=mask)
         self.assertAlmostEqual(a.body_q.numpy()[0, 0], 10.0)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
         s.step(a, z, None, contacts, 0.01)
@@ -1289,27 +1320,30 @@ class TestSteelLargeWorld(unittest.TestCase):
         with wp.ScopedCapture(device=m.device) as capture:
             wp.launch(_toggle, dim=1, inputs=[pool.data, saved, requested], device=m.device)
             pool.commit(active)
-            solver.set_articulation_activity(state, active)
-            pipe.collide(state, contacts)
+            body_active = solver.set_articulation_activity(state, active)
+            pipe.collide(state, contacts, body_active=body_active)
             solver.step(state, out, ctrl, contacts, 0.01)
         for present in (False, False, True, True, False, True):
             requested.fill_(present)
             wp.capture_launch(capture.graph)
             self.assertEqual(active.numpy()[0], present)
-            self.assertEqual(m.shape_collision_group.numpy()[0], 7 if present else 0)
+            self.assertEqual(m.shape_collision_group.numpy()[0], 7)
             self.assertEqual(contacts.rigid_contact_count.numpy()[0], int(present))
             if not present:
                 np.testing.assert_array_equal(out.body_qd.numpy(), state.body_qd.numpy())
 
+
+class TestSteelAttachments(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_capture_grasp(self):
+        """Toggle a grasp between replays of the same CUDA graph."""
         b = newton.ModelBuilder()
         body = b.add_body()
         b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         with self.assertWarnsRegex(newton.NewtonWarning, "FREE joint parallel"):
             b.add_joint_d6(-1, body, linear_axes=[], angular_axes=[])
         m = b.finalize(device="cuda:0")
-        solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation", solve_mode="colored")
+        solver = SolverSteel(m, local_d6="ordered", articulated_contact_response="propagation", solve_mode="colored")
         a, z = m.state(), m.state()
         ctrl = m.control()
         solver.step(a, z, ctrl, None, 0.01)
@@ -1322,6 +1356,7 @@ class TestSteelLargeWorld(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_mixed_six_dof_group(self):
+        """Separate six-joint chain dynamics from free bodies with matching DOF counts."""
         b = newton.ModelBuilder()
         parent = -1
         joints = []
@@ -1354,7 +1389,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         slider = b.add_joint_d6(a, c, linear_axes=[axis])
         m = b.finalize(device="cpu")
         options = {
-            "local_d6": True,
+            "local_d6": "ordered",
             "articulated_contact_response": "propagation",
             "enable_joint_velocity_limits": True,
             "enable_joint_limits": True,
@@ -1386,8 +1421,7 @@ class TestSteelLargeWorld(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_multiaxis_attachment(self):
-        # Branches share a floating parent. Both attachment sweeps must
-        # see the previous impulse propagated through the whole tree.
+        """Propagate attachment impulses through the floating parent shared by both branches."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         root = b.add_link()
         b.add_shape_box(root, hx=0.2, hy=0.1, hz=0.1)
@@ -1426,7 +1460,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         results = []
         for kind in ("generic", "auto"):
             with kernel_overrides({"propagation_tree_kernel": kind}):
-                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
             self.assertEqual(12 in solver._propagation_propagate_kernels, kind == "auto")
             # One native batch each for scalar and floating-root trees, regardless of DOF count.
             for kernels in (solver._propagation_factor_kernels, solver._propagation_response_kernels):
@@ -1461,7 +1495,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-5)
 
     def test_redundant_hinge(self):
-        # A float32 frame mismatch must not turn a duplicate planar hinge into a motor.
+        """Keep a duplicate hinge at rest despite a small frame mismatch."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         a, c = b.add_link(), b.add_link()
         for body in (a, c):
@@ -1475,7 +1509,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
-                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
                 first, second = m.state(), m.state()
                 solver.step(first, second, None, None, 1 / 480)
                 np.testing.assert_allclose(second.body_qd.numpy(), 0.0, atol=1.0e-5)
@@ -1517,7 +1551,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 start, width, trees, colors = local.schedule[0]
                 self.assertEqual((width, colors), (2, 4))
                 # Propagate each color separately as the numerical reference.
-                reference = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=2)
+                reference = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered", iterations=2)
                 self.assertEqual(reference._local_joints.loop_count, 2)
                 reference._local_joints.schedule = [(start + i * width, width, trees, 1) for i in range(colors)]
                 reference.step(first, serial, None, None, 1 / 480)
@@ -1527,8 +1561,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                     )
 
     def test_tree_closure(self):
-        # Lock the inner rotation in a two-link chain. The joint reaction cannot
-        # change the combined angular momentum about the common center.
+        """Conserve angular momentum when a closure locks a two-link chain."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         a = b.add_link()
         c = b.add_link()
@@ -1542,7 +1575,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
-                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
                 first, second = m.state(), m.state()
                 load = np.zeros((2, 6), dtype=np.float32)
                 load[1, 5] = 1.0
@@ -1550,6 +1583,24 @@ class TestSteelLargeWorld(unittest.TestCase):
                 solver.step(first, second, None, None, 0.01)
                 expected = 0.01 / m.body_inertia.numpy()[:, 2, 2].sum()
                 np.testing.assert_allclose(second.body_qd.numpy()[:, 5], expected, rtol=1e-4)
+
+
+class TestSteelLargeWorld(unittest.TestCase):
+    def test_schedule_fallback(self):
+        """Report explicitly requested schedules that a small CPU model cannot use."""
+        b = newton.ModelBuilder()
+        b.add_shape_box(b.add_body(), hx=0.1, hy=0.1, hz=0.1)
+        model = b.finalize(device="cpu")
+        options = {"articulated_contact_response": "propagation", "solve_mode": "colored"}
+        for extra in (
+            {"propagation_color_order": "split"},
+            {"propagation_color_order": "compact"},
+            {"parallel_contact_rows": True, "contact_hertz": 60.0, "friction_anchor_beta": 0.2},
+        ):
+            with self.subTest(extra=extra), self.assertWarnsRegex(newton.NewtonWarning, "1024 bodies"):
+                SolverSteel(model, **options, **extra)
+        with self.assertRaisesRegex(ValueError, "local_d6"):
+            SolverSteel(model, local_d6="unknown")
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grouped_manifolds(self):
@@ -1593,6 +1644,19 @@ class TestSteelLargeWorld(unittest.TestCase):
             if rows == 131072:
                 self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
             return out.body_qd.numpy()
+
+        with self.assertWarnsRegex(newton.NewtonWarning, "compact ordering"):
+            deterministic = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                propagation_constraint_max=131072,
+                propagation_color_order="split",
+                articulation_constraint_max=32,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+        self.assertIsNone(deterministic._split_tail)
+        del deterministic
 
         reference = run(32768)
         self.assertLess(reference[:, 0].max(), 1.0)
@@ -1803,7 +1867,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 articulated_contact_response="propagation",
                 solve_mode="colored",
                 propagation_color_order=order,
-                local_d6=local,
+                local_d6="ordered" if local else "off",
                 iterations=4,
                 articulation_constraint_max=32,
                 propagation_constraint_max=131072,
@@ -1912,7 +1976,7 @@ class TestSteelLargeWorld(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_sparse_grid_replay(self):
-        # Reserve room for bursts, then change contact membership at fixed graph size.
+        """Replay a fixed grid as the active contact set changes."""
         b = newton.ModelBuilder()
         b.default_shape_cfg.gap = 0.002
         for i in range(1024):

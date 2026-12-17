@@ -2558,7 +2558,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
-        local_d6: bool | Literal["islands"] = False,
+        local_d6: Literal["off", "ordered", "islands"] = "off",
         local_d6_warmstart_decay: float = 0.0,
         local_d6_child_trees: Mapping[int, Iterable[int]] | None = None,
         contact_hertz: float | None = None,
@@ -2876,7 +2876,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 one-anchor region has no torsional friction of its own. Call :meth:`reset`
                 after teleporting a body to discard its history.
             local_d6: Experimental runtime policy for standalone D6 joints in propagation mode.
-                Solve locked axes as a local block and optional position stops on free axes.
+                The default ``"off"`` leaves existing loop handling unchanged. With ``"ordered"``,
+                solve locked axes as a local block and propagate each color before the next.
+                Both local modes support optional position stops on free axes.
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
                 Tree-owned D6 joints retain their generalized coordinates.
@@ -3244,7 +3246,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 relative to eager execution. Split ordering uses atomic velocity
                 updates. It falls back to compact ordering for deterministic solves,
                 articulated response, local joints, compliance or temporal iterations.
-                Outside grouped CUDA scheduling both behave like ``"contact"``.
+                Outside grouped CUDA scheduling both behave like ``"contact"``. A construction
+                warning reports fallback to compact or ordinary scheduling.
                 ``solve_mode="serial"`` ignores it.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
@@ -3726,15 +3729,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._warn_ignored_joint_limits(model)
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
-        if isinstance(local_d6, str) and local_d6 != "islands":
-            raise ValueError("local_d6 must be False, True or 'islands'")
-        self._local_d6 = "islands" if local_d6 == "islands" else bool(local_d6)
+        if local_d6 not in ("off", "ordered", "islands"):
+            raise ValueError("local_d6 must be 'off', 'ordered' or 'islands'")
+        self._local_d6 = local_d6
         self._local_d6_warmstart_decay = _finite_non_negative("local_d6_warmstart_decay", local_d6_warmstart_decay)
         if self._local_d6_warmstart_decay > 1.0:
             raise ValueError("local_d6_warmstart_decay must be at most one")
         if self._local_d6_warmstart_decay:
-            if not self._local_d6 or not self._contact_warmstart:
-                raise ValueError("local_d6_warmstart_decay requires local_d6=True and contact_warmstart=True")
+            if self._local_d6 == "off" or not self._contact_warmstart:
+                raise ValueError("local_d6_warmstart_decay requires local_d6 enabled and contact_warmstart=True")
             if self._ordered_rows:
                 raise ValueError("local_d6_warmstart_decay requires unordered impulse accumulation")
         self._local_d6_child_trees = (
@@ -3743,13 +3746,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         self._local_joints = None
-        self._slot_groups = None
+        self._slot_inserted = None
         self._slot_limit_q_index = None
-        if self._local_d6 and articulated_contact_response != "propagation":
+        if self._local_d6 != "off" and articulated_contact_response != "propagation":
             raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
         if self._local_d6_child_trees and self._local_joints is None:
-            raise ValueError("local_d6_child_trees requires standalone joints and local_d6=True")
+            raise ValueError("local_d6_child_trees requires standalone joints and local_d6 enabled")
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
@@ -3946,6 +3949,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._update_effective_armature()
         self._init_tiled_kernels(model)
+        if self._parallel_contact_rows or self._propagation_color_order in ("compact", "split"):
+            if self._grid_coloring is None or not self._grid_coloring.group_pairs:
+                warnings.warn(
+                    "Steel cannot group contact pairs. Compact and split ordering and parallel_contact_rows "
+                    "require colored fixed-normal propagation without torsion in one CUDA world with at least "
+                    f"1024 bodies, {PROPAGATION_GRID_MIN_ROWS} rows and max(32768, 4 * body_count) contact slots. "
+                    "Contact capacity must not exceed the row budget. Using the ordinary schedule.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
+            elif self._propagation_color_order == "split" and self._split_tail is None:
+                warnings.warn(
+                    "Steel is using compact ordering. Split requires unordered free-body response without "
+                    "local joints, parallel contact rows, compliance or temporal iterations.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
         # A split world with only free bodies needs the same inertia for
         # unconstrained motion and contact response at every substep.
         self._split_angular_inertia = None
@@ -4716,13 +4736,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         may move to another active free body in the same world. A link may move
         within its own tree. A child link may also move to a tree reserved
         with ``local_d6_child_trees``. World anchors stay fixed. The original joint frames,
-        drives, limits and collision exclusions remain in effect. Use a dedicated
-        model and author movable attachments with ``collision_filter_parent=False``.
+        drives, limits and collision exclusions remain in effect. Author movable
+        attachments with ``collision_filter_parent=False``.
 
         Call once before capturing the solve or include the edits in the graph.
         Invalid requests disable the joint and leave its previous endpoints in
-        place. Successful changes reset joint coordinates, speeds and reactions. Set
-        ``model.joint_enabled`` explicitly to reattach a disabled joint.
+        place. Successful changes reset joint coordinates, speeds and reactions.
+        A valid request reattaches a detached joint if its authored
+        ``model.joint_enabled`` flag is true. Edits are local to this solver.
 
         Args:
             state: Next input state.
@@ -4730,11 +4751,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 rows are read. Use -1 for a world anchor.
 
         Returns:
-            Solver-owned success mask per model joint, overwritten by the next
-            call. Entries for tree joints are false.
+            Solver-owned attachment mask per model joint, updated by endpoint
+            and membership edits. Entries for tree joints are false.
         """
         if self._local_joints is None:
-            raise ValueError("Endpoint edits require standalone joints and local_d6=True")
+            raise ValueError("Endpoint edits require standalone joints and local_d6 enabled")
         if (
             endpoints.dtype != wp.vec2i
             or endpoints.shape != (self.model.joint_count,)
@@ -4743,25 +4764,32 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("Expected one parent-child pair per joint on the model device")
         return self._local_joints.rebind(self, state, endpoints)
 
-    def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> None:
+    def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> wp.array[wp.int32]:
         """Activate or remove prebuilt free bodies and complete articulation templates.
 
         Call before the next collision pass. Populate the incoming
         joint coordinates and velocities for reused slots first. Forward kinematics
-        publishes them for collision. The model's collision groups are reserved by this
-        solver from the first call. Use a dedicated model and rebuild contacts after edits.
+        publishes them for collision. Rebuild contacts after edits. With external
+        collision detection, pass the returned mask to
+        :meth:`~newton.CollisionPipeline.collide` as ``body_active``.
+        A solver-owned pipeline uses the mask automatically.
         Newly activated slots publish poses and restart their mass update interval.
         Other articulations keep their refresh schedule. Removed bodies lose
-        their anchors and warm starts. Detached local D6 joints require explicit
-        re-enabling. Call before capturing the step, or include this operation
+        their anchors and warm starts. Reattach detached local joints with
+        :meth:`set_local_joint_endpoints`. Call before capturing the step, or include this operation
         in the captured graph.
         This experimental operation excludes connect and mimic constraints.
 
         Args:
             state: Next input state, including initialized coordinates for newly active slots.
             active: Boolean membership per articulation on the model device.
+
+        Returns:
+            Solver-owned integer mask per body, updated in place on subsequent
+            calls. A zero entry excludes the body's shapes from collision.
         """
         apply_membership(self, state, active)
+        return self._slot_bodies
 
     @override
     def reset(
@@ -5677,7 +5705,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
 
         joint_type = model.joint_type.numpy()
-        if self._local_d6:
+        if self._local_d6 != "off":
             local = np.isin(joint_type[loop_joints], (int(JointType.D6), int(JointType.REVOLUTE)))
             if np.any(local):
                 self._local_joints = LocalD6(self, loop_joints[local])
@@ -8748,7 +8776,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._collision_pipeline is not None:
                 frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
                 if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
-                    self._run_rigid_collision(state_in, outer_dt)
+                    if self._slot_inserted is None:
+                        self._run_rigid_collision(state_in, outer_dt)
+                    else:
+                        self._collision_pipeline.collide(state_in, contacts, dt=outer_dt, body_active=self._slot_bodies)
                 elif frequency != SolverBase.CollisionFrequencyType.NONE:
                     raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
             if self._substeps == 1:
@@ -9138,7 +9169,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage7_update_kinematics(state_out)
         if self._local_joints is not None and not keep_rows:
             self._local_joints.publish(model, state_out)
-        if self._slot_groups is not None:
+        if self._slot_inserted is not None:
             preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None and not keep_rows:
             # Inactive joints skip integration. Only the original input is guaranteed

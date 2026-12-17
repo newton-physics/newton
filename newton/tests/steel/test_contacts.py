@@ -1513,7 +1513,6 @@ def test_pyramid_layer_loads(test, device):
         contact_warmstart=True,
         articulated_contact_response="propagation",
         solve_mode="colored",
-        propagation_color_order="split",
         propagation_constraint_max=8192,
     )
     obs = solver.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)

@@ -963,26 +963,29 @@ def test_prev_count_clamped_on_overflow(test, device):
         state = model.state()
 
         capacity = 8
-        pipeline = newton.CollisionPipeline(
-            model,
-            broad_phase="nxn",
-            contact_matching="latest",
-            rigid_contact_max=capacity,
-            reuse_stationary_contacts=True,
-        )
-        contacts = pipeline.contacts()
-        test.assertEqual(contacts.rigid_contact_max, capacity)
+        for reuse in (False, True):
+            with test.subTest(reuse_stationary_contacts=reuse):
+                pipeline = newton.CollisionPipeline(
+                    model,
+                    broad_phase="nxn",
+                    contact_matching="latest",
+                    rigid_contact_max=capacity,
+                    reuse_stationary_contacts=reuse,
+                )
+                contacts = pipeline.contacts()
+                test.assertEqual(contacts.rigid_contact_max, capacity)
 
-        for _ in range(2):
-            raw_count = _collide_once(pipeline, state, contacts)
-            test.assertGreater(raw_count, capacity, "Scene must overflow the contact buffer")
-            count = int(pipeline.broad_phase_pair_count.numpy()[0])
-            test.assertTrue(np.all(pipeline._stationary_contacts.pairs.numpy()[:count] >= 0))
-            test.assertEqual(pipeline._contact_matcher.prev_contact_count.numpy()[0], capacity)
+                for _ in range(2):
+                    raw_count = _collide_once(pipeline, state, contacts)
+                    test.assertGreater(raw_count, capacity, "Scene must overflow the contact buffer")
+                    if reuse:
+                        count = int(pipeline.broad_phase_pair_count.numpy()[0])
+                        test.assertTrue(np.all(pipeline._stationary_contacts.pairs.numpy()[:count] >= 0))
+                    test.assertEqual(pipeline._contact_matcher.prev_contact_count.numpy()[0], capacity)
 
-        match_idx = contacts.rigid_contact_match_index.numpy()
-        test.assertTrue(np.all(match_idx < capacity), f"Match indices must address stored rows: {match_idx}")
-        test.assertTrue(np.all(match_idx >= MATCH_BROKEN))
+                match_idx = contacts.rigid_contact_match_index.numpy()
+                test.assertTrue(np.all(match_idx < capacity), f"Match indices must address stored rows: {match_idx}")
+                test.assertTrue(np.all(match_idx >= MATCH_BROKEN))
         # Drain the expected device printf here, not into the next test's output check.
         wp.synchronize_device(device)
 

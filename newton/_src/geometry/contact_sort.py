@@ -551,23 +551,17 @@ class ContactSorter:
 
     @property
     def scratch_pos_world(self) -> wp.array:
-        """Transient position scratch available to sequential pipeline stages.
+        """Position scratch of length ``capacity`` overwritten by :meth:`sort_full`.
 
-        Sized ``capacity`` :class:`wp.vec3`.  :meth:`sort_full` overwrites this
-        storage on every call, so it cannot hold state across frames;
-        :class:`~newton._src.geometry.contact_match.ContactMatcher` keeps its
-        previous-frame history in buffers it owns.
-
-        .. note::
-            Contents are only meaningful to the stage that wrote them, until
-            the next :meth:`sort_full` call.  Coordinate any reuse with the
-            pipeline's per-frame call order.
+        When stationary reuse is enabled, :class:`StationaryContacts` reads
+        the previous sorted geometry before the next sort. Reserve these
+        buffers between calls until the pipeline consumes that history.
         """
         return self._full_point0_buf
 
     @property
     def scratch_normal(self) -> wp.array:
-        """Transient normal scratch available to sequential pipeline stages.
+        """Normal scratch overwritten by :meth:`sort_full`.
 
         Sized ``capacity`` :class:`wp.vec3`.  Companion to
         :attr:`scratch_pos_world`; see that property for usage constraints.

@@ -2017,6 +2017,45 @@ add_function_test(
 )
 
 
+def test_body_active(test, device):
+    """Exclude inactive bodies for one call without changing the model or replaying stale contacts."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for x in (0.0, 0.2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.25)
+    model = builder.finalize(device=device)
+    state = model.state()
+    groups = model.shape_collision_group.numpy().copy()
+    active = wp.ones(2, dtype=int, device=device)
+    for mode in ("explicit", "nxn", "sap", "tree"):
+        with test.subTest(mode=mode):
+            pipe = newton.CollisionPipeline(model, broad_phase=mode, reuse_stationary_contacts=mode == "tree")
+            contacts = pipe.contacts()
+            pipe.collide(state, contacts, body_active=active)
+            if wp.get_device(device).is_cuda:
+                with wp.ScopedCapture(device=device) as capture:
+                    pipe.collide(state, contacts, body_active=active)
+            for mask, count in (((0, 1), 1), ((0, 0), 0), ((1, 1), 3)):
+                active.assign(np.array(mask, dtype=np.int32))
+                if wp.get_device(device).is_cuda:
+                    wp.capture_launch(capture.graph)
+                else:
+                    pipe.collide(state, contacts, body_active=active)
+                test.assertEqual(pipe.broad_phase_pair_count.numpy()[0], count)
+                test.assertEqual(contacts.rigid_contact_count.numpy()[0], count)
+                np.testing.assert_array_equal(model.shape_collision_group.numpy(), groups)
+            active.zero_()
+            pipe.collide(state, contacts)
+            test.assertEqual(contacts.rigid_contact_count.numpy()[0], 3)
+            active.fill_(1)
+    with test.assertRaisesRegex(ValueError, "body_active"):
+        pipe.collide(state, contacts, body_active=active[:1])
+
+
+add_function_test(TestCollisionPipelineFilterPairs, "test_body_active", test_body_active, devices=get_test_devices())
+
+
 def test_tree_exclusion_ranges(test, device):
     """Keep the implicit tree's per-shape exclusion ranges safe when a captured filter list changes."""
     builder = newton.ModelBuilder()

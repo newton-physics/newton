@@ -15,6 +15,7 @@ from newton._src.solvers.constraint_schedule import (
     get_constraint_coloring_kernel,
     island_color_runs,
     launch_color_passes,
+    mark_endpoint_conflicts,
     reserve_rows,
     wide_color_blocks,
 )
@@ -47,6 +48,7 @@ def _remove(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], result: w
 
 class TestSolverScheduling(unittest.TestCase):
     def test_schedule_bounds(self):
+        """Reject invalid color, world and slot ranges before allocating buffers."""
         with self.assertRaises(ValueError):
             island_color_runs([[0]], max_colors=0)
         with self.assertRaises(ValueError):
@@ -107,10 +109,30 @@ class TestSolverScheduling(unittest.TestCase):
                 np.testing.assert_array_equal(counters.numpy(), total)
 
     def test_multibody_resources(self):
-        # Independent writes can belong to the same physical component.
+        """Color disjoint writes independently within a single connected component."""
         resources = [(1, 2, 3), (-1, 4), (3, 4, 5), (-1, 6), (5, 6, 7, 8)]
         self.assertEqual(color_constraints(resources), [[0, 1, 3], [2], [4]])
         self.assertEqual(constraint_islands(resources), dict.fromkeys(range(1, 9), 1))
+
+    def test_endpoint_conflicts(self):
+        """Count two endpoints in the same tree once per job."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                jobs, left, right, owner = [
+                    wp.array(a, dtype=int, device=device) for a in ([0, 1], [0, -1], [1, 1], [0, 0])
+                ]
+                enabled = wp.ones(2, dtype=bool, device=device)
+                for count in (1, 2):
+                    claimed = wp.zeros(1, dtype=int, device=device)
+                    conflict = wp.zeros(1, dtype=int, device=device)
+                    wp.launch(
+                        mark_endpoint_conflicts,
+                        dim=count,
+                        inputs=[0, jobs, left, right, owner, enabled, enabled],
+                        outputs=[claimed, conflict],
+                        device=device,
+                    )
+                    self.assertEqual(conflict.numpy()[0], count - 1)
 
     def test_endpoint_islands(self):
         """Components must remain deterministic and separate across color boundaries."""
@@ -145,6 +167,7 @@ class TestSolverScheduling(unittest.TestCase):
                 np.testing.assert_array_equal(np.column_stack((keys >> 32, order)), expected)
 
     def test_pool(self):
+        """Check pool capacity, delayed recycling and stale handle rejection."""
         with self.assertRaises(ValueError):
             slots.TemplatePool(np.int32(2**31 - 1), np.int32(1), "cpu")
         for device in wp.get_devices():
@@ -175,6 +198,7 @@ class TestSolverScheduling(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_dynamic_coloring(self):
+        """Match the reference coloring as endpoint assignments and row widths change."""
         device = wp.get_device("cuda:0")
         n = 1536
         stride = 2048
@@ -235,8 +259,7 @@ class TestSolverScheduling(unittest.TestCase):
         self.assertEqual(calls, [("tail", 0)])
 
     def test_wide_color_blocks(self):
-        # Variable-length jobs need more independent blocks in the busiest
-        # colors. Both schedules must leave serial overflow on a single block.
+        """Give variable-length jobs more blocks while keeping overflow serial."""
         regular = wide_color_blocks(16384, block_size=32, parallel_colors=8)
         skewed = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=4)
         self.assertEqual(regular, (512,) * 8 + (1,))
@@ -248,6 +271,7 @@ class TestSolverScheduling(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grid_schedule(self):
+        """Pack a high-degree graph with a partial final pass and serial overflow."""
         device = wp.get_device("cuda:0")
         # Exercise a partial second pass through the bounded matching grid.
         capacity = max(4096, 512 * device.sm_count + 1)

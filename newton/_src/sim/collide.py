@@ -725,6 +725,18 @@ compute_shape_aabbs = _create_shape_aabb_kernel()
 
 
 @wp.kernel(enable_backward=False)
+def _mask_collision_groups(
+    shape_body: wp.array[int],
+    groups: wp.array[int],
+    body_active: wp.array[int],
+    masked_groups: wp.array[int],
+):
+    i = wp.tid()
+    body = shape_body[i]
+    masked_groups[i] = 0 if body >= 0 and body_active[body] == 0 else groups[i]
+
+
+@wp.kernel(enable_backward=False)
 def compute_shape_velocities(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
@@ -2249,6 +2261,10 @@ class CollisionPipeline:
                 :meth:`reset_contact_matching` after editing geometry, margins or gaps. The pipeline
                 still checks the current candidate pairs, matches contacts and reports events.
                 Split convex queries use per-thread refinement even for short queues.
+
+                .. experimental::
+
+                    The ``reuse_stationary_contacts`` option may change without prior notice.
             contact_matching_pos_threshold: World-space distance threshold [m].
                 In latest mode, compare the previous and current contact midpoints
                 ``0.5 * (world(point0) + world(point1))``; movement beyond the
@@ -2400,6 +2416,7 @@ class CollisionPipeline:
         self._mesh_recovery_pair_max = None
         self.shape_count = shape_count
         self.device = device
+        self._masked_collision_groups: wp.array[int] | None = None
         self._compute_shape_aabbs = compute_shape_aabbs
         # Shapes whose AABB and narrow-phase data collide() updates; None updates every shape.
         self._updated_shapes: wp.array[wp.int32] | None = None
@@ -3608,6 +3625,7 @@ class CollisionPipeline:
         *,
         soft_self_contact: bool = False,
         dt: float | None = None,
+        body_active: wp.array[int] | None = None,
     ):
         """Run the collision pipeline using NarrowPhase.
 
@@ -3642,7 +3660,22 @@ class CollisionPipeline:
                 contacts are enabled. ``0.0`` disables velocity adaptation for
                 this call. Ignored when speculative contacts are disabled. See
                 :ref:`Speculative contacts <speculative-contacts>`.
+            body_active: Optional int32 mask on the model device, shape ``[body_count]``.
+                Zero excludes the body's shapes from rigid pairs for this call.
+                World shapes and soft contacts are unaffected. Update the same
+                array in place between CUDA graph replays.
+
+                .. experimental::
+
+                    The ``body_active`` option may change without prior notice.
         """
+        if body_active is not None and (
+            body_active.dtype != wp.int32
+            or body_active.shape != (self.model.body_count,)
+            or body_active.device != self.device
+        ):
+            raise ValueError("body_active must be an int32 array of length body_count on the model device")
+
         if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
             raise ValueError(
                 "CollisionPipeline has contact_matching enabled but the "
@@ -3789,6 +3822,21 @@ class CollisionPipeline:
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
         if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree):
+            groups = model.shape_collision_group
+            if body_active is not None:
+                # Generated broad phases already exclude group zero. Preserve the model
+                # groups for unmasked calls and pipelines sharing this model.
+                if self._masked_collision_groups is None:
+                    self._masked_collision_groups = wp.empty_like(groups)
+                wp.launch(
+                    _mask_collision_groups,
+                    dim=model.shape_count,
+                    inputs=[model.shape_body, groups, body_active],
+                    outputs=[self._masked_collision_groups],
+                    device=self.device,
+                    record_tape=False,
+                )
+                groups = self._masked_collision_groups
             world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
                 broad_phase_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
@@ -3796,7 +3844,7 @@ class CollisionPipeline:
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
                 None,  # AABBs are pre-expanded, no additional margin needed
-                model.shape_collision_group,
+                groups,
                 *world_args,
                 model.shape_count,
                 self.broad_phase_shape_pairs,
@@ -3811,8 +3859,8 @@ class CollisionPipeline:
                 **broad_phase_kwargs,
             )
         else:  # BroadPhaseExplicit
-            if model._collision_body_active is not None:
-                broad_phase_kwargs["body_active"] = model._collision_body_active
+            if body_active is not None:
+                broad_phase_kwargs["body_active"] = body_active
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,

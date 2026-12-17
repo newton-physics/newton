@@ -1478,7 +1478,7 @@ def test_scaled_propagation_mass_with_closure(test, device):
         with test.subTest(links=links):
             model = _tree(device, links, worlds=1, loop=True, loop_hinge=True)
             model.joint_effort_limit.fill_(0.25)
-            options = {"drive_mode": "scaled", "articulated_contact_response": "propagation", "local_d6": True}
+            options = {"drive_mode": "scaled", "articulated_contact_response": "propagation", "local_d6": "ordered"}
             with kernel_overrides({"cholesky_kernel": "loop"}):
                 reference, q_ref, qd_ref = _trajectory(model, steps=8, **options)
             fused, q, qd = _trajectory(model, steps=8, **options)

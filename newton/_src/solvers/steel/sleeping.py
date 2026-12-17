@@ -387,8 +387,9 @@ class _SleepState:
                 [
                     self.local_joints,
                     model.joint_enabled,
-                    model.joint_parent,
-                    model.joint_child,
+                    self.solver._local_joints.attached,
+                    self.solver._local_joints.parents,
+                    self.solver._local_joints.children,
                     self.body_nodes,
                     self.parent,
                     self.root_veto,
@@ -1002,6 +1003,7 @@ def _input_dofs(
 def _veto_local_endpoints(
     joints: wp.array[int],
     enabled: wp.array[bool],
+    attached: wp.array[bool],
     parents: wp.array[int],
     children: wp.array[int],
     nodes: wp.array[int],
@@ -1010,7 +1012,7 @@ def _veto_local_endpoints(
 ):
     """Wake the contact islands at both ends before skipping any dynamics."""
     j = joints[wp.tid()]
-    if enabled[j]:
+    if enabled[j] and attached[j]:
         a = parents[j]
         b = children[j]
         if a >= 0 and nodes[a] >= 0:

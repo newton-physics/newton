@@ -150,7 +150,7 @@ class Example:
             iterations=4,
             articulated_contact_response="propagation",
             solve_mode="colored",
-            propagation_color_order="split",
+            propagation_color_order="split" if capacity >= 1024 else "contact",
             contact_hertz=120.0,
             contact_warmstart=True,
             contact_friction_gap_max=0.002,
@@ -191,10 +191,10 @@ class Example:
             )
             wp.launch(retire, 1, [self.pool.data, self.counters, self.ring, self.target])
             self.pool.commit(self.active)
-            self.solver.set_articulation_activity(a, self.active)
+            body_active = self.solver.set_articulation_activity(a, self.active)
             a.clear_forces()
             viewer.apply_forces(a)
-            self.pipeline.collide(a, self.contacts, dt=self.frame_dt)
+            self.pipeline.collide(a, self.contacts, dt=self.frame_dt, body_active=body_active)
             self.solver.step(a, self.out, self.control, self.contacts, self.frame_dt)
             a.assign(self.out)
             wp.launch(hide_unused, capacity, [self.active, a.body_q])

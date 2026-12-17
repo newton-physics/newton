@@ -90,10 +90,14 @@ def _rebuild(pool: SlotPool, free: wp.array[int], prefix: wp.array[int]):
 
 
 class TemplatePool:
-    """Manage a contiguous range of initially inactive, homogeneous model rows.
+    """Allocate and recycle a contiguous range of prebuilt model rows.
+
+    The pool tracks indices only. The caller provides interchangeable rows.
+    Before the first step, call :meth:`commit` and apply the resulting mask to
+    the solver to deactivate unused rows. Constructing a pool does not edit the model.
 
     Pass :attr:`data` to Warp kernels that call :func:`acquire` or :func:`release`.
-    Commit once before collision and apply the resulting mask to the solver.
+    Commit and apply each batch of changes before collision.
     Initialize acquired state and control entries before use. A released index
     may be reused after commit. Keep the handle for release and use :func:`is_live`
     before accessing a retained handle. Use handles only with their original pool.
