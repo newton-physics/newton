@@ -16770,8 +16770,12 @@ class TestMuJoCoSolverOverflowObservable(unittest.TestCase):
                 pipeline.collide(s0, contacts)
                 self.assertGreater(contacts.rigid_contact_max, solver.mjw_data.naconmax)
                 if strict_capacity:
+                    # The rejected step leaves the forces that substeps without BODY_F apply again.
+                    xfrc = solver.mjw_data.xfrc_applied.numpy().copy()
+                    s0.body_f.fill_(wp.spatial_vector(0.0, 0.0, 5.0, 0.0, 0.0, 0.0))
                     with self.assertRaises(RuntimeError):
                         solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+                    np.testing.assert_array_equal(solver.mjw_data.xfrc_applied.numpy(), xfrc)
                 else:
                     with warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")

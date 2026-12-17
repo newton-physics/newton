@@ -5722,6 +5722,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
                 self._enable_rne_postconstraint(observables)
+                convert_contacts = not self.mjw_model.opt.run_collision_detection
+                if convert_contacts:
+                    # Reject the contacts before the push replaces the inputs later steps may keep.
+                    self._validate_newton_contacts(contacts)
                 # Clearing d.overflow before the step makes observables.overflow reflect only
                 # the current step (d.overflow uses |= accumulation).
                 self._push_inputs_to_mjwarp(
@@ -5736,12 +5740,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     pass_through=None if write_joints else state_out,
                 )
                 self._update_kinematic_weld_references()
-                if not self.mjw_model.opt.run_collision_detection:
-                    if contacts is None:
-                        raise ValueError(
-                            "contacts is required when use_mujoco_contacts=False "
-                            "(MuJoCo Warp does not run its own collision detection)."
-                        )
+                if convert_contacts:
                     self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
                 self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
@@ -6260,6 +6259,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def _validate_newton_contacts(self, contacts: Contacts | None):
+        if contacts is None:
+            raise ValueError(
+                "contacts is required when use_mujoco_contacts=False "
+                "(MuJoCo Warp does not run its own collision detection)."
+            )
+        naconmax = self.mjw_data.naconmax
+        # rigid_contact_max and naconmax are independent buffer capacities and
+        # routinely disagree without any contacts being dropped, so only
+        # strict_capacity raises on a mismatch; it does not warn by default.
+        if self._strict_capacity and contacts.rigid_contact_max > naconmax:
+            raise RuntimeError(
+                f"contacts.rigid_contact_max ({contacts.rigid_contact_max}) exceeds "
+                f"nconmax ({naconmax}); contacts beyond the cap will be dropped if more "
+                f"than {naconmax} contacts are actually generated. "
+                f"Pass nconmax>={contacts.rigid_contact_max} to SolverMuJoCo to size for the worst case."
+            )
+
     def _convert_contacts_to_mjwarp(self, model: Model, state_in: State, contacts: Contacts):
         if self._use_speculative_contacts:
             # The conversion fast path reuses material properties. Restore
@@ -6283,16 +6300,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self._speculative_clearance.shape[0] != self.mjw_data.naconmax:
                 self._allocate_speculative_contact_buffers()
         naconmax = self.mjw_data.naconmax
-        # rigid_contact_max and naconmax are independent buffer capacities and
-        # routinely disagree without any contacts being dropped, so only
-        # strict_capacity raises on a mismatch; it does not warn by default.
-        if self._strict_capacity and contacts.rigid_contact_max > naconmax:
-            raise RuntimeError(
-                f"contacts.rigid_contact_max ({contacts.rigid_contact_max}) exceeds "
-                f"nconmax ({naconmax}); contacts beyond the cap will be dropped if more "
-                f"than {naconmax} contacts are actually generated. "
-                f"Pass nconmax>={contacts.rigid_contact_max} to SolverMuJoCo to size for the worst case."
-            )
         recovery_contacts = contacts._mesh_recovery_contacts
         compact_stale = self._compact_stale_contacts or recovery_contacts is not None
         # A stale row can precede an eligible row beyond the solver's capacity.
