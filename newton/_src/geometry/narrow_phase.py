@@ -4921,6 +4921,8 @@ class NarrowPhase:
                         self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
+                    # Small blocks spread the few entries of small scenes over more SMs.
+                    block_dim=64,
                     record_tape=False,
                 )
                 if self.global_contact_reducer.deterministic:
