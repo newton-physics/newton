@@ -58,6 +58,9 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
 
+# Two warps per block spread joint data and Jacobian work across more SMs for modest batches.
+JOINT_BLOCK_DIM = 64
+
 GIMBAL_RANK_LOSS_TOL = wp.constant(wp.float32(1.0e-6))
 """Determinant below which a three-angle chart has lost float32 rank (gimbal lock)."""
 
@@ -1374,6 +1377,7 @@ def compute_joints_data(
     wp.launch(
         _kernel,
         dim=model.size.sum_of_num_joints,
+        block_dim=JOINT_BLOCK_DIM,
         inputs=[
             # Inputs:
             model.time.dt,

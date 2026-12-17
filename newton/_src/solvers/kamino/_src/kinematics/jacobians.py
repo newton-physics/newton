@@ -41,6 +41,7 @@ from ..linalg.core import dense_matrix_layout, validate_dense_matrix_shape
 from ..linalg.sparse_matrix import BlockDType, BlockSparseMatrices
 from ..linalg.sparse_operator import BlockSparseLinearOperators
 from .joints import (
+    JOINT_BLOCK_DIM,
     d6_angular_coordinates,
     d6_angular_reference,
     d6_dof_axis,
@@ -471,7 +472,8 @@ def store_joint_dof_jacobian_sparse(
 ###
 
 
-@wp.kernel
+# Keep the joint block size from triggering a second compilation of the limit and contact kernels.
+@wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
 def _build_joint_jacobians_dense(
     # Inputs
     model_info_bodies_offset: wp.array[wp.int32],
@@ -653,7 +655,7 @@ def _configure_jacobians_sparse(
     )
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
 def _build_joint_jacobians_sparse(
     # Inputs
     model_joints_dof_type: wp.array[wp.int32],
@@ -1511,6 +1513,7 @@ class DenseSystemJacobians:
             wp.launch(
                 _build_joint_jacobians_dense,
                 dim=model.size.sum_of_num_joints,
+                block_dim=JOINT_BLOCK_DIM,
                 inputs=[
                     # Inputs:
                     model.info.bodies_offset,
@@ -1961,6 +1964,7 @@ class SparseSystemJacobians:
             wp.launch(
                 _build_joint_jacobians_sparse,
                 dim=model.size.sum_of_num_joints,
+                block_dim=JOINT_BLOCK_DIM,
                 inputs=[
                     # Inputs:
                     model.joints.dof_type,
