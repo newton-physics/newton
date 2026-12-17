@@ -2910,9 +2910,7 @@ _KeyValues = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.uint64)
 def _slot_is_roundoff_duplicate(
     slot: int,
     contact_id: int,
-    entry_idx: int,
-    ht_capacity: int,
-    ht_values: wp.array[wp.uint64],
+    values: _KeyValues,
     position_depth: wp.array[wp.vec4],
     normal: wp.array[wp.vec2],
     contact_fingerprints: wp.array[wp.int32],
@@ -2922,10 +2920,6 @@ def _slot_is_roundoff_duplicate(
 
     Of two equivalent winners, the higher fingerprint is dropped; on a tie, the higher slot.
     """
-    values = _KeyValues()
-    # Issue the sibling loads together; the loop below only reads registers.
-    for other in range(wp.static(VALUES_PER_KEY)):
-        values[other] = ht_values[other * ht_capacity + entry_idx]
     pd = position_depth[contact_id]
     n = normal[contact_id]
     fingerprint = contact_fingerprints[contact_id]
@@ -3021,7 +3015,13 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
             if slot >= wp.static(VALUES_PER_KEY):
                 continue
             entry_idx = ht_active_slots[item >> 3]
-            value = ht_values[slot * ht_capacity + entry_idx]
+            # Load every slot of the entry at once; the duplicate check compares against them.
+            values = _KeyValues()
+            value = wp.uint64(0)
+            for other in range(wp.static(VALUES_PER_KEY)):
+                values[other] = ht_values[other * ht_capacity + entry_idx]
+                if other == slot:
+                    value = values[other]
             if value == wp.uint64(0):
                 continue
             contact_id = unpack_contact_id(value, deterministic)
@@ -3030,9 +3030,7 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
             if _slot_is_roundoff_duplicate(
                 slot,
                 contact_id,
-                entry_idx,
-                ht_capacity,
-                ht_values,
+                values,
                 position_depth,
                 normal,
                 contact_fingerprints,
