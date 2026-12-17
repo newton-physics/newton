@@ -106,6 +106,80 @@ def test_actuator_armature_in_motion(test, device):
                 np.testing.assert_allclose(out.joint_qd.numpy(), expected, rtol=1e-5)
 
 
+def _rates_from_rest(model: newton.Model, force) -> np.ndarray:
+    solver = SolverSteel(model)
+    control, out = model.control(), model.state()
+    control.joint_f.assign(np.asarray(force, dtype=np.float32))
+    solver.step(model.state(), out, control, None, 0.01)
+    return out.joint_qd.numpy()
+
+
+def test_step_applies_actuator_armature_where_solver_mujoco_does(test, device):
+    """Step with ball joint actuator armature, and without armature of a joint target the DOF's mode leaves out."""
+    ball = """<mujoco><worldbody><body name="b" pos="0 0 1"><joint name="r" type="ball"/>
+    <geom type="box" size="0.1 0.15 0.2" pos="0.05 0 0" mass="1"/></body></worldbody>
+    <actuator><motor joint="r" gear="2 0 1" armature="0.5"/></actuator></mujoco>"""
+    slider = """<mujoco><worldbody><body name="slider"><joint name="j" type="slide" axis="1 0 0"/>
+    <geom type="sphere" size="0.1" mass="1"/></body></worldbody>
+    <actuator><position joint="j" kp="100" kv="40" armature="3"/></actuator></mujoco>"""
+    with test.subTest("ball"):
+        reference = _model(ball.replace(' armature="0.5"', ""), device)
+        # MuJoCo adds armature * gear[0]**2 to all three DOFs of the ball.
+        reference.joint_armature.fill_(2.0)
+        expected = _rates_from_rest(reference, [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(_rates_from_rest(_model(ball, device), [1.0, 2.0, 3.0]), expected, rtol=1e-5)
+    with test.subTest("inactive joint target"):
+        model = _model(slider, device)
+        model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+        model.joint_target_ke.zero_()
+        model.joint_target_kd.zero_()
+        np.testing.assert_allclose(_rates_from_rest(model, [1.0]), 0.01, rtol=1e-5)
+    with test.subTest("negative armature"):
+        motor = slider.replace('kp="100" kv="40" armature="3"', 'kp="100" kv="40"/><motor joint="j" armature="-1"')
+        with test.assertRaisesRegex(ValueError, "invalid armature"):
+            SolverSteel(_model(motor, device))
+
+
+@requires("pxr.Usd")
+def test_usd_direct_actuator_armature(test, device):
+    """Resolve a USD direct actuator's target label in each world, as SolverMuJoCo does."""
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics, Vt
+
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    def model(armature):
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        slider = UsdGeom.Sphere.Define(stage, "/World/slider").GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(slider)
+        UsdPhysics.MassAPI.Apply(slider).CreateMassAttr().Set(1.0)
+        UsdPhysics.ArticulationRootAPI.Apply(slider)
+        joint = UsdPhysics.PrismaticJoint.Define(stage, "/World/joint")
+        joint.CreateAxisAttr().Set("X")
+        joint.CreateBody1Rel().SetTargets([Sdf.Path("/World/slider")])
+        actuator = stage.DefinePrim("/World/actuator", "MjcActuator")
+        actuator.CreateRelationship("mjc:target", True).SetTargets([Sdf.Path("/World/joint")])
+        actuator.CreateAttribute("mjc:gear", Sdf.ValueTypeNames.DoubleArray, True).Set(
+            Vt.DoubleArray([-2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        )
+        actuator.CreateAttribute("mjc:armature", Sdf.ValueTypeNames.Double, True).Set(armature)
+        robot = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(robot)
+        robot.add_usd(stage)
+        builder = newton.ModelBuilder()
+        builder.replicate(robot, 2)
+        return builder.finalize(device=device)
+
+    actuated = model(0.75)
+    np.testing.assert_array_equal(actuated.mujoco.actuator_trnid.numpy()[:, 0], -1)
+    reference = model(0.0)
+    reference.joint_armature.fill_(3.0)
+    expected = _rates_from_rest(reference, [1.0, 2.0])
+    np.testing.assert_allclose(expected, [0.01 / 4.0, 0.02 / 4.0], rtol=1e-5)
+    np.testing.assert_allclose(_rates_from_rest(actuated, [1.0, 2.0]), expected, rtol=1e-5)
+
+
 def test_reflected_armature_with_joint_equalities(test, device):
     """Keep the solve and its mimic plan equivalent for joint and geared motor armature."""
     children = "".join(
@@ -357,6 +431,11 @@ for _name, _func in (
     ("test_reflected_armature_with_joint_equalities", test_reflected_armature_with_joint_equalities),
     ("test_actuator_armature_in_motion", test_actuator_armature_in_motion),
     ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
+    (
+        "test_step_applies_actuator_armature_where_solver_mujoco_does",
+        test_step_applies_actuator_armature_where_solver_mujoco_does,
+    ),
+    ("test_usd_direct_actuator_armature", test_usd_direct_actuator_armature),
     (
         "test_shared_target_damping_is_independent_of_solver_order",
         test_shared_target_damping_is_independent_of_solver_order,

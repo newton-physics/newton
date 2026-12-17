@@ -1,1 +1,1 @@
-Include reflected MJCF joint actuator armature in SolverSteel dynamics on hinge and slide axes.
+Include MuJoCo joint actuator armature, from MJCF or USD, in `SolverSteel` dynamics as MuJoCo does: `armature * gear[0]**2` on every DOF of the actuated joint, ball joints included. Armature on a FREE joint actuator, or a negative or non-finite actuator armature, raises `ValueError`.
