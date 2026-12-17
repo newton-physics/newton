@@ -2374,7 +2374,9 @@ class CollisionPipeline:
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list
                 instead of one fused kernel; faster when many mesh edges are near other shapes.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
-                are no heightfields. Ignored when ``narrow_phase`` is provided. Defaults to ``False``.
+                are no heightfields. Ignored when ``narrow_phase`` is provided. Graph capture needs
+                :func:`warp.is_conditional_graph_supported`; contacts equal the fused kernel's only
+                with ``deterministic``. Defaults to ``False``.
             mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` (default) sizes
                 the list to the device.
 

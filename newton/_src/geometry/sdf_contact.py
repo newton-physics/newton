@@ -2965,12 +2965,11 @@ def _create_wave_contact_func(
 def _wave_defer_flat(wave: MeshSdfWaveData, slot: int, entry: wp.vec2i, edge_t: float, dist_unscaled: float):
     wave.hit_t[slot] = edge_t
     wave.midpoint_sdf[slot] = dist_unscaled
+    # Marked in place too, so that a scan finds all of them once the list overflows.
+    wave.edge[slot] = wp.vec2i(entry[0], -entry[1] - 1)
     f = wp.atomic_add(wave.flat_count, 0, 1)
     if f < wave.flat_capacity:
         wave.flat[f] = slot
-    else:
-        # Past the flat list, flat entries are marked in place.
-        wave.edge[slot] = wp.vec2i(entry[0], -entry[1] - 1)
 
 
 @lru_cache

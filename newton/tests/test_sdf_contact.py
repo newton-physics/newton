@@ -272,9 +272,12 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
                 target_voxel_size=0.000244140625, narrow_band_range=(-0.001953125, 0.001953125), margin=0.001953125
             )
         builder = newton.ModelBuilder()
-        cfg = builder.ShapeConfig(density=0.0, margin=0.0, gap=0.00025)
-        builder.add_shape_mesh(-1, mesh=thin, cfg=cfg)
-        builder.add_shape_mesh(builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3))), mesh=probe, cfg=cfg)
+        world = newton.ModelBuilder()
+        cfg = world.ShapeConfig(density=0.0, margin=0.0, gap=0.00025)
+        world.add_shape_mesh(-1, mesh=thin, cfg=cfg)
+        world.add_shape_mesh(world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3))), mesh=probe, cfg=cfg)
+        # Several worlds, so the flat contacts of one wave overflow a one-entry flat list.
+        builder.replicate(world, 4)
         flat = builder.finalize()
 
         for name, model in (("stack", stack), ("flat", flat)):
@@ -283,9 +286,10 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
             fused = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             expected_count, expected = _collide_fields(fused, state, fused.contacts())
             test.assertGreater(expected_count, 0)
-            # Default list; one chunk per wave; no flat list. Reduction in the search kernel and in its own kernel.
-            cases = [(None, None), (256, None), (256, 0)]
-            for (capacity, flat_capacity), split, graph in itertools.product(cases, (False, True), (False, True)):
+            # Default list; one chunk per wave; flat list overflowing or absent. Reduction in the search kernel and in its own kernel.
+            cases = [(None, None), (256, None), (256, 1), (256, 0)]
+            graphs = (False, True) if wp.is_conditional_graph_supported() else (False,)
+            for (capacity, flat_capacity), split, graph in itertools.product(cases, (False, True), graphs):
                 with test.subTest(scene=name, capacity=capacity, flat_capacity=flat_capacity, split=split, graph=graph):
                     pipeline = newton.CollisionPipeline(
                         model,

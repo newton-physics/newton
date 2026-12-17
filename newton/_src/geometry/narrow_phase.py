@@ -3306,10 +3306,10 @@ class NarrowPhase:
         contact_reduction_hashtable_size_factor: float = 0.25,
         speculative: bool = False,
         contact_writer_supports_speculative: bool = False,
-        _group_reduction: GroupReductionConfig | None = None,
-        _mesh_sdf_max_edges: int | None = None,
         mesh_sdf_waves: bool = False,
         mesh_sdf_wave_capacity: int | None = None,
+        _group_reduction: GroupReductionConfig | None = None,
+        _mesh_sdf_max_edges: int | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -3405,7 +3405,7 @@ class NarrowPhase:
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
-                are no heightfields.
+                are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`.
             mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each. ``None`` sizes it to the
                 device, capped by what the mesh pairs can produce.
         """
