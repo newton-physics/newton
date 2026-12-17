@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import itertools
 import math
 import unittest
 import warnings
 from collections import Counter
 from enum import IntFlag, auto
+from functools import partial
 from unittest import mock
 
 import numpy as np
@@ -59,6 +61,7 @@ from newton._src.sim.collide import (
     _compute_per_world_shape_pairs_max,
     _count_soft_particle_rigid_contact_pairs,
     _estimate_rigid_contact_max,
+    _estimate_rigid_contact_upper_bound_per_world,
     write_contact,
 )
 from newton._src.solvers.coupled.model_view import ModelView
@@ -806,6 +809,43 @@ def test_mesh_mesh_bvh_vs_bvh(_test, device, broad_phase: str):
     test_mesh_mesh_sdf_modes(
         _test, device, sdf_max_resolution_a=None, sdf_max_resolution_b=None, broad_phase=broad_phase
     )
+
+
+def test_mesh_mesh_rejects_separated_oriented_bounds(test, device):
+    """Skip disjoint BVH meshes whose world boxes overlap, honoring the contact gap."""
+    mesh = newton.Mesh.create_box(0.25, 0.015, 0.015, duplicate_vertices=False)
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 4.0)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.003, margin=0.0)
+    body = builder.add_body()
+    builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
+    builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0), rotation), mesh=mesh, cfg=cfg)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+    contacts = pipeline.contacts()
+    state = model.state()
+    narrow_phase = pipeline.narrow_phase
+    # Exercise the real launch with a base gap that differs from the detection gap.
+    shape_base_gap = wp.zeros(model.shape_count, dtype=wp.float32, device=device)
+    launch = partial(narrow_phase._launch_with_prepared_counters, shape_base_gap=shape_base_gap)
+    with mock.patch.object(narrow_phase, "_launch_with_prepared_counters", new=launch):
+        for separation, expect_pair in ((0.025, True), (0.034, True), (0.05, False)):
+            position = wp.quat_rotate(rotation, wp.vec3(0.0, separation, 0.0))
+            state.body_q.fill_(wp.transform(position, rotation))
+            pipeline.collide(state, contacts)
+            routed = int(narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
+            contact_count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertEqual(routed, int(expect_pair), f"Center separation {separation} m")
+            test.assertEqual(contact_count > 0, expect_pair, f"Center separation {separation} m")
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_mesh_mesh_rejects_separated_oriented_bounds",
+    test_mesh_mesh_rejects_separated_oriented_bounds,
+    devices=get_test_devices(),
+    check_output=False,
+)
 
 
 # Add mesh-mesh SDF mode tests for all broad phase modes
@@ -1833,7 +1873,7 @@ def test_same_body_filter_is_inherent(test, device):
         test.assertEqual(model.shape_collision_filter_pairs, set())
         expected_pairs = {(shape_a, shape_c), (shape_b, shape_c)}
 
-        for broad_phase in ("explicit", "nxn", "sap"):
+        for broad_phase in ("explicit", "nxn", "sap", "tree"):
             pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
             contacts = pipeline.contacts()
             pipeline.collide(model.state(), contacts)
@@ -1857,6 +1897,13 @@ add_function_test(
     test_shape_collision_filter_pairs,
     devices=devices,
     broad_phase="sap",
+)
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_shape_collision_filter_pairs_tree",
+    test_shape_collision_filter_pairs,
+    devices=devices,
+    broad_phase="tree",
 )
 add_function_test(
     TestCollisionPipelineFilterPairs,
@@ -2322,7 +2369,7 @@ def test_rigid_contact_normal_sphere_sphere(test, device, broad_phase: str):
                 )
 
 
-for bp_name in ("explicit", "nxn", "sap"):
+for bp_name in ("explicit", "nxn", "sap", "tree"):
     add_function_test(
         TestRigidContactNormal,
         f"test_rigid_contact_normal_sphere_sphere_{bp_name}",
@@ -2660,19 +2707,26 @@ class TestParticleShapeContacts(unittest.TestCase):
         self.assertEqual(pipeline.soft_contact_max, 1)
 
     def test_soft_contact_explicit_capacity_overflow_still_counts_candidates(self):
+        """Count both candidates when direct emission or ordered gathering fills the buffer."""
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
         builder.add_particle(pos=wp.vec3(0.1, 0.0, 0.05), vel=wp.vec3(0.0, 0.0, 0.0), mass=1.0)
         model = builder.finalize(device="cpu")
 
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_max=1)
-        contacts = pipeline.contacts()
-        pipeline.collide(model.state(), contacts)
+        state = model.state()
+        for mode in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
+            with self.subTest(mode=mode):
+                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", soft_contact_max=1, deterministic=mode)
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
 
-        self.assertEqual(pipeline.soft_contact_pair_count, 2)
-        self.assertEqual(contacts.soft_contact_max, 1)
-        self.assertEqual(contacts.soft_contact_count.numpy()[0], 2)
+                self.assertEqual(pipeline.soft_contact_pair_count, 2)
+                self.assertEqual(contacts.soft_contact_max, 1)
+                self.assertEqual(contacts.soft_contact_count.numpy()[0], 2)
+                if mode == wp.DeterministicMode.RUN_TO_RUN:
+                    np.testing.assert_array_equal(contacts.soft_contact_particle.numpy(), [0])
+                    np.testing.assert_array_equal(contacts.soft_contact_tids.numpy(), [0, -1])
 
     def test_soft_contacts_skip_cross_world_shape_particle_pairs(self):
         particle_builder = newton.ModelBuilder()
@@ -3010,6 +3064,47 @@ class TestContactCountEstimator(unittest.TestCase):
         model = self._build_box_scene(num_boxes=2)
         # 2 boxes + plane: 3 pairs * 5 = 15 -> floored to 1000.
         self.assertEqual(_estimate_rigid_contact_max(model), 1000)
+
+    def test_upper_bound_per_world(self):
+        """The per-world bound applies the pair caps and the locality cap to each world."""
+        builder = newton.ModelBuilder()
+        for num_boxes in (25, 2):
+            builder.begin_world()
+            for i in range(num_boxes):
+                b = builder.add_body(xform=wp.transform(wp.vec3(0.5 * float(i), 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        builder.add_ground_plane()
+        model = builder.finalize(device="cpu")
+
+        # World 0 is capped by locality as in the single-world case; world 1 keeps its 3 pair caps.
+        dense = 25 * _CONVEX_PAIR_MAX_CONTACTS + 25 * _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        sparse = 3 * _CONVEX_PAIR_MAX_CONTACTS
+        bound = _estimate_rigid_contact_upper_bound_per_world(model)
+        np.testing.assert_array_equal(bound, [0, dense, sparse])
+
+        # The global minimum of the pipeline estimate is at least the sum of the per-world minima.
+        self.assertLessEqual(int(bound.sum()), _estimate_rigid_contact_max(model))
+
+    def test_upper_bound_per_world_folds_globals(self):
+        """Folding the global shapes into each world keeps their locality budget for the world's pairs."""
+        builder = newton.ModelBuilder()
+        for i in range(13):
+            xform = wp.transform(wp.vec3(0.3 * float(i), 0.0, 0.0), wp.quat_identity())
+            builder.add_shape_box(body=-1, xform=xform, hx=0.1, hy=0.1, hz=0.1)
+        builder.begin_world()
+        b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        # The local box's 13 pairs with the global boxes exceed its own locality budget of 20 // 2 neighbors.
+        pair_caps = 13 * _CONVEX_PAIR_MAX_CONTACTS
+        local_budget = _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), [0, local_budget])
+        np.testing.assert_array_equal(
+            _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True), [pair_caps]
+        )
 
 
 def _flat_mesh(cells: int = 2) -> newton.Mesh:
@@ -3561,6 +3656,38 @@ class TestShapePairsMaxScaling(unittest.TestCase):
         self.assertEqual(pipeline.narrow_phase.max_mesh_plane_pairs, 1)
         pipeline.collide(model.state(), contacts)
         self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    def test_mesh_plane_contact_admission_is_translation_invariant(self):
+        """Keep shallow separation and penetration at a translated, rotated plane."""
+        rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+        box = newton.Mesh.create_box(0.25, 0.25, 0.1, duplicate_vertices=False)
+        cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        pairs = []
+        for position in (wp.vec3(0.0), wp.vec3(32768.0, -32768.0, 32768.0)):
+            pose = wp.transform(position, rotation)
+            plane = builder.add_shape_plane(xform=pose, width=0.0, length=0.0, cfg=cfg)
+            for height in (0.1002, 0.0998):
+                vertices = box.vertices.copy()
+                vertices[:, 2] += height
+                mesh = newton.Mesh(vertices, box.indices)
+                shape = builder.add_shape_mesh(builder.add_body(xform=pose), mesh=mesh, cfg=cfg)
+                pairs.append((shape, plane))
+        model = builder.finalize(device="cpu")
+        shape_pairs = wp.array(pairs, dtype=wp.vec2i, device="cpu")
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                pipeline = newton.CollisionPipeline(
+                    model, broad_phase="explicit", shape_pairs_filtered=shape_pairs, reduce_contacts=reduce_contacts
+                )
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                a = contacts.rigid_contact_shape0.numpy()[:count]
+                b = contacts.rigid_contact_shape1.numpy()[:count]
+                for i, (mesh_shape, _plane) in enumerate(pairs):
+                    rows = np.count_nonzero((a == mesh_shape) | (b == mesh_shape))
+                    self.assertEqual(rows, 4 if i % 2 else 0, f"pair {i}")
 
     def test_explicit_cross_world_mesh_pair_uses_explicit_bound(self):
         """Keep explicit cross-world mesh pairs in mesh work buffers."""
@@ -4903,6 +5030,49 @@ for broad_phase in ("explicit", "nxn", "sap"):
     )
 
 
+def test_explicit_warp_convex_launch_uses_collision_pairs(test, device):
+    """Launch the unsplit warp kernel only for a non-plane pair with a warp-sized collision hull."""
+    builder = newton.ModelBuilder()
+    plane = builder.add_ground_plane()
+    large_mesh = newton.Mesh.create_sphere(0.4, num_latitudes=8, num_longitudes=16)
+    large_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2)))
+    large_hull = builder.add_shape_convex_hull(large_body, mesh=large_mesh)
+    box_mesh = newton.Mesh.create_box(0.3, duplicate_vertices=False, compute_inertia=False)
+    vertices = box_mesh.vertices[box_mesh.indices]
+    small_mesh = newton.Mesh(vertices, np.arange(len(vertices), dtype=np.int32))
+    small_body = builder.add_body(xform=wp.transform(wp.vec3(0.1, 0.0, 0.2)))
+    small_hull = builder.add_shape_convex_hull(small_body, mesh=small_mesh)
+    box_body = builder.add_body(xform=wp.transform(wp.vec3(0.2, 0.0, 0.2)))
+    box = builder.add_shape_box(box_body, hx=0.3, hy=0.3, hz=0.3)
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    for pair, use_warp in (((plane, large_hull), False), ((small_hull, box), False), ((large_hull, box), True)):
+        with test.subTest(pair=pair):
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="explicit", shape_pairs_filtered=wp.array([pair], dtype=wp.vec2i, device=device)
+            )
+            test.assertEqual(pipeline.narrow_phase._warp_convex_pairs, use_warp)
+            test.assertEqual(pipeline.narrow_phase._split_refine_stream is not None, use_warp)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            eager_count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(eager_count, 0)
+            with wp.ScopedCapture(device=device) as capture:
+                pipeline.collide(state, contacts)
+            wp.capture_launch(capture.graph)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), eager_count)
+
+
+add_function_test(
+    TestDeterministicPipeline,
+    "test_explicit_warp_convex_launch_uses_collision_pairs",
+    test_explicit_warp_convex_launch_uses_collision_pairs,
+    devices=get_cuda_test_devices(),
+    check_output=False,
+)
+
+
 def test_split_gjk_mpr_matches_fused_under_graph_capture(test, device):
     """Match fused convex contacts when replaying the split work queues."""
     builder = newton.ModelBuilder()
@@ -6089,18 +6259,20 @@ def test_edge_face_passes_box(test, device):
     face_fallback_tids = wp.empty(len(face_pairs), dtype=wp.int32, device=device)
     face_fallback_count = wp.zeros(1, dtype=wp.int32, device=device)
     # Isolated launch (no particle pass), so this pass's tids start at 0.
-    launch_soft_ef_contacts(
-        model=model,
-        state=state,
-        contacts=contacts,
-        margin=0.1,
-        device=device,
-        edge_pairs=edge_pairs,
-        face_pairs=face_pairs,
-        sdf_fallback_tids=face_fallback_tids,
-        sdf_fallback_count=face_fallback_count,
-        n_particle_pairs=0,
-    )
+    with wp.Tape() as tape:
+        launch_soft_ef_contacts(
+            model=model,
+            state=state,
+            contacts=contacts,
+            margin=0.1,
+            device=device,
+            edge_pairs=edge_pairs,
+            face_pairs=face_pairs,
+            sdf_fallback_tids=face_fallback_tids,
+            sdf_fallback_count=face_fallback_count,
+            n_particle_pairs=0,
+        )
+    test.assertEqual(tape.launches, [])
     # Small candidate sets stay fused instead of paying compaction launch overhead.
     test.assertEqual(int(face_fallback_count.numpy()[0]), 0)
 
@@ -7011,6 +7183,61 @@ def test_soft_contact_tids_decoupled_from_capacity(test, device):
     test.assertEqual(c_default.soft_contact_tids.shape[0], 9)
 
 
+def test_full_surface_contact_order(test, device):
+    """Assign consecutive replay slots in producer order across worlds and stale buffers."""
+    world = newton.ModelBuilder()
+    world.add_shape_sphere(body=-1, radius=0.5)
+    world.add_cloth_grid(
+        pos=wp.vec3(-0.4, -0.4, 0.45),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=12,
+        dim_y=12,
+        cell_x=0.06,
+        cell_y=0.06,
+        mass=0.1,
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model,
+        soft_contact_gap=0.1,
+        enable_rigid_soft_full_surface_contact=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    state = model.state()
+
+    def check_order():
+        count = int(contacts.soft_contact_count.numpy()[0])
+        ids = contacts.soft_contact_tids.numpy()
+        test.assertGreater(count, model.particle_count)
+        np.testing.assert_array_equal(ids[ids >= 0], np.arange(count))
+        corners = contacts.soft_contact_indices.numpy()[:count]
+        test.assertTrue(np.any(corners[:, 2] >= 0))
+        test.assertTrue(np.any((corners[:, 1] >= 0) & (corners[:, 2] < 0)))
+        return count
+
+    pipeline.collide(state, contacts)
+    initial_count = check_order()
+
+    # A smaller gap exercises stale slots and proves that the graph ran.
+    pipeline.soft_contact_gap = 0.01
+    if (
+        wp.get_device(device).is_cuda
+        and wp.is_conditional_graph_supported()
+        and hasattr(wp.utils, "array_scan_temp_storage_size")
+    ):
+        enabled = wp.ones(1, dtype=wp.int32, device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            wp.capture_if(enabled, on_true=lambda: pipeline.collide(state, contacts))
+        wp.capture_launch(capture.graph)
+    else:
+        pipeline.collide(state, contacts)
+    test.assertLess(check_order(), initial_count)
+
+
 def test_full_surface_replay_spans_candidate_space(test, device):
     """The pipeline sizes soft_contact_tids to the full particle+edge+face candidate space even when
     soft_contact_max is overridden smaller, so differentiable backward never loses a thread (E2)."""
@@ -7286,6 +7513,7 @@ def test_full_surface_nonuniform_mesh_accurate_distance(test, device):
 
 for _name, _fn in (
     ("test_soft_contact_tids_decoupled_from_capacity", test_soft_contact_tids_decoupled_from_capacity),
+    ("test_full_surface_contact_order", test_full_surface_contact_order),
     ("test_full_surface_replay_spans_candidate_space", test_full_surface_replay_spans_candidate_space),
     ("test_collide_syncs_full_surface_marker", test_collide_syncs_full_surface_marker),
     ("test_full_surface_supports_finite_plane", test_full_surface_supports_finite_plane),
@@ -7335,6 +7563,588 @@ add_function_test(
     test_unprovisioned_mesh_contacts,
     devices=soft_devices,
 )
+
+
+# ---------------------------------------------------------------------------
+# rigid_soft_full_surface_mesh_backend="sdf": meshes with a volume SDF sample it
+# for vertex, edge, and face contacts; meshes without one keep BVH contacts.
+# ---------------------------------------------------------------------------
+
+_MESH_BACKEND_BOX_HALF_EXTENT = 0.5
+
+
+def _exact_cube_sdf(points, half_extent=_MESH_BACKEND_BOX_HALF_EXTENT):
+    """Exact signed distance [m] and outward unit gradient of an origin-centered cube."""
+    points = np.asarray(points, dtype=np.float64)
+    q = np.abs(points) - half_extent
+    phi = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0)
+    grad = np.zeros_like(points)
+    for i, (point, offset) in enumerate(zip(points, q, strict=True)):
+        if phi[i] > 0.0:
+            outside = np.maximum(offset, 0.0)
+            grad[i] = np.sign(point) * outside / np.linalg.norm(outside)
+        else:
+            axis = int(np.argmax(offset))
+            grad[i, axis] = 1.0 if point[axis] >= 0.0 else -1.0
+    return phi, grad
+
+
+def _add_soft_triangle_with_edges(builder, points):
+    """Add one soft triangle and its three edges so that vertex, edge, and face passes all run."""
+    ids = [builder.add_particle(wp.vec3(*point), wp.vec3(0.0), 0.1, radius=0.0) for point in points]
+    builder.add_triangle(*ids)
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        builder.add_edge(-1, -1, ids[a], ids[b])
+    return ids
+
+
+def _mesh_backend_cube_model(device, points, *, force_sdf=True):
+    """A static cube mesh of half extent 0.5 m at the origin plus one soft triangle."""
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=force_sdf)
+    half = _MESH_BACKEND_BOX_HALF_EXTENT
+    builder.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(half, half, half), cfg=cfg, label="cube_mesh")
+    _add_soft_triangle_with_edges(builder, points)
+    return builder.finalize(device=device)
+
+
+def _collide_mesh_backend(model, backend, *, gap=0.02, full_surface=True):
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="nxn",
+        soft_contact_gap=gap,
+        enable_rigid_soft_full_surface_contact=full_surface,
+        rigid_soft_full_surface_mesh_backend=backend,
+    )
+    contacts = pipeline.contacts()
+    state = model.state()
+    pipeline.collide(state, contacts)
+    return pipeline, contacts, state
+
+
+def _soft_contact_rows(contacts, state):
+    """Return per-row kind, soft-side point, rigid point, normal, shape, and soft indices."""
+    count = int(contacts.soft_contact_count.numpy()[0])
+    indices = contacts.soft_contact_indices.numpy()[:count]
+    weights = contacts.soft_contact_barycentric.numpy()[:count]
+    particle_q = state.particle_q.numpy()
+    points = np.zeros((count, 3))
+    for row in range(count):
+        for corner in range(3):
+            if indices[row, corner] >= 0:
+                points[row] += weights[row, corner] * particle_q[indices[row, corner]]
+    kinds = np.where(indices[:, 1] < 0, "V", np.where(indices[:, 2] < 0, "E", "F"))
+    return (
+        kinds,
+        points,
+        contacts.soft_contact_body_pos.numpy()[:count].astype(np.float64),
+        contacts.soft_contact_normal.numpy()[:count].astype(np.float64),
+        contacts.soft_contact_shape.numpy()[:count],
+        indices,
+    )
+
+
+def _sorted_soft_contact_rows(contacts):
+    count = int(contacts.soft_contact_count.numpy()[0])
+    rows = np.concatenate(
+        [
+            contacts.soft_contact_shape.numpy()[:count, None].astype(np.float64),
+            contacts.soft_contact_indices.numpy()[:count].astype(np.float64),
+            contacts.soft_contact_barycentric.numpy()[:count],
+            contacts.soft_contact_body_pos.numpy()[:count],
+            contacts.soft_contact_normal.numpy()[:count],
+        ],
+        axis=1,
+    )
+    return rows[np.lexsort(np.round(rows, 5).T[::-1])]
+
+
+def _check_soft_replay_slots(test, model, pipeline, contacts):
+    """Check that every soft-contact row sits in the replay slot of the pass and pair that made it.
+
+    The fixed-size passes share ``soft_contact_tids`` in this order: per-particle, edge, face,
+    heightfield face, SDF mesh vertex. Valid for scenes without BVH mesh contacts, which use no slot.
+    """
+    count = int(contacts.soft_contact_count.numpy()[0])
+    tids = contacts.soft_contact_tids.numpy()
+    indices = contacts.soft_contact_indices.numpy()
+    shapes = contacts.soft_contact_shape.numpy()
+    edge_corners = model.edge_indices.numpy()[:, 2:4]
+    tri_corners = model.tri_indices.numpy()
+    passes = (
+        ("particle", pipeline.soft_rigid_contact_pairs, None),
+        ("edge", pipeline.soft_edge_rigid_pairs, edge_corners),
+        ("face", pipeline.soft_face_rigid_pairs, tri_corners),
+        ("heightfield face", pipeline._soft_heightfield_face_pairs, tri_corners),
+        ("SDF mesh vertex", pipeline._soft_sdf_vertex_pairs, None),
+    )
+    test.assertEqual(tids.shape[0], sum(len(pairs) for _name, pairs, _corners in passes))
+    base = 0
+    rows = []
+    for name, pair_array, corners in passes:
+        pairs = pair_array.numpy().reshape(-1, 2)
+        slots = tids[base : base + len(pairs)]
+        used = slots >= 0
+        row = slots[used]
+        feature = pairs[used, 0]
+        expected = feature[:, None] if corners is None else corners[feature]
+        np.testing.assert_array_equal(shapes[row], pairs[used, 1], err_msg=name)
+        np.testing.assert_array_equal(indices[row, : expected.shape[1]], expected, err_msg=name)
+        np.testing.assert_array_equal(indices[row, expected.shape[1] :], -1, err_msg=name)
+        rows.append(row)
+        base += len(pairs)
+    np.testing.assert_array_equal(np.sort(np.concatenate(rows)), np.arange(count))
+
+
+def test_mesh_backend_rejects_unknown_value(test, device):
+    """Reject an unsupported full-surface mesh back-end name."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(body=-1, hx=0.5, hy=0.5, hz=0.5)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, "rigid_soft_full_surface_mesh_backend"):
+        newton.CollisionPipeline(model, rigid_soft_full_surface_mesh_backend="volume")
+
+
+def test_mesh_sdf_backend_keeps_bvh_without_volume_sdf(test, device):
+    """Keep BVH feature contacts, with a warning, for a mesh that has no volume SDF."""
+    model = _mesh_backend_cube_model(
+        device, [(-0.2, -0.2, 0.505), (0.2, -0.2, 0.505), (0.0, 0.2, 0.505)], force_sdf=False
+    )
+    _pipeline, expected, _state = _collide_mesh_backend(model, "bvh")
+    with test.assertWarnsRegex(newton.NewtonWarning, "cube_mesh"):
+        pipeline, contacts, _state = _collide_mesh_backend(model, "sdf")
+    test.assertEqual(len(pipeline._soft_sdf_mesh_shapes), 0)
+    test.assertIsNotNone(pipeline._soft_mesh_contact_data)
+    test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0)
+    np.testing.assert_allclose(_sorted_soft_contact_rows(contacts), _sorted_soft_contact_rows(expected), atol=1.0e-6)
+
+
+def test_mesh_sdf_backend_deep_triangle_matches_exact_distance(test, device):
+    """Report the true depth and exit direction for a triangle deep inside a mesh.
+
+    The triangle sits 0.15 m below the cube's top face, far beyond the 0.02 m contact band and
+    far from every other face. Every vertex, edge, and face row must point to the top face.
+    The same model then checks an inactive particle, particle collision enabled after
+    construction, and that the back-end is ignored without full-surface contact.
+    """
+    points = [(-0.05, -0.04, 0.35), (0.06, -0.03, 0.35), (0.0, 0.07, 0.36)]
+    model = _mesh_backend_cube_model(device, points)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+    np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+    test.assertIsNone(pipeline._soft_mesh_contact_data)
+    test.assertIsNone(contacts._soft_contact_mesh_features)
+
+    kinds, soft_points, rigid_points, normals, _shapes, indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(Counter(kinds.tolist()), Counter({"V": 3, "E": 3, "F": 1}))
+    # Each deeply penetrating vertex keeps its own row.
+    test.assertEqual(sorted(indices[kinds == "V", 0].tolist()), [0, 1, 2])
+    exact_phi, exact_grad = _exact_cube_sdf(soft_points)
+    signed_distance = np.einsum("ij,ij->i", normals, soft_points - rigid_points)
+    np.testing.assert_allclose(signed_distance, exact_phi, atol=5.0e-3)
+    np.testing.assert_allclose(normals, exact_grad, atol=2.0e-2)
+    np.testing.assert_allclose(rigid_points[:, 2], _MESH_BACKEND_BOX_HALF_EXTENT, atol=5.0e-3)
+
+    with test.subTest(check="deterministic ordering preserves all three vertex rows"):
+        ordered = newton.CollisionPipeline(
+            model,
+            broad_phase="nxn",
+            soft_contact_gap=0.02,
+            enable_rigid_soft_full_surface_contact=True,
+            rigid_soft_full_surface_mesh_backend="sdf",
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        ordered_contacts = ordered.contacts()
+        ordered.collide(state, ordered_contacts)
+        np.testing.assert_allclose(_sorted_soft_contact_rows(ordered_contacts), _sorted_soft_contact_rows(contacts))
+
+    with test.subTest(check="inactive particle"):
+        # An inactive particle loses its vertex row.
+        active_flags = model.particle_flags.numpy()
+        flags = active_flags.copy()
+        flags[0] &= ~int(ParticleFlags.ACTIVE)
+        model.particle_flags.assign(flags)
+        _pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+        kinds, _soft_points, _rigid_points, _normals, _shapes, indices = _soft_contact_rows(contacts, state)
+        test.assertEqual(sorted(indices[kinds == "V", 0].tolist()), [1, 2])
+        model.particle_flags.assign(active_flags)
+
+    with test.subTest(check="particle collision enabled after construction"):
+        # A mesh with a volume SDF uses SDF contacts once its particle collision is enabled.
+        enabled = model.shape_flags.numpy()
+        model.shape_flags.assign(enabled & ~int(ShapeFlags.COLLIDE_PARTICLES))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            pipeline = newton.CollisionPipeline(
+                model,
+                broad_phase="nxn",
+                soft_contact_gap=0.02,
+                enable_rigid_soft_full_surface_contact=True,
+                rigid_soft_full_surface_mesh_backend="sdf",
+            )
+        np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+        contacts = pipeline.contacts()
+        state = model.state()
+        pipeline.collide(state, contacts)
+        test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
+        model.shape_flags.assign(enabled)
+        pipeline.collide(state, contacts)
+        kinds, _soft_points, _rigid_points, _normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+        test.assertEqual(Counter(kinds.tolist()), Counter({"V": 3, "E": 3, "F": 1}))
+
+    with test.subTest(check="ignored without full-surface contact"):
+        _pipeline, expected, _state = _collide_mesh_backend(model, "bvh", full_surface=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            pipeline, contacts, _state = _collide_mesh_backend(model, "sdf", full_surface=False)
+        test.assertEqual(len(pipeline._soft_sdf_mesh_shapes), 0)
+        test.assertEqual(len(pipeline._soft_sdf_vertex_pairs), 0)
+        np.testing.assert_array_equal(_sorted_soft_contact_rows(contacts), _sorted_soft_contact_rows(expected))
+
+
+def test_mesh_sdf_backend_edge_crosses_one_of_two_boxes(test, device):
+    """Find the penetrating minimum when a second box passes close to the edge."""
+    box = newton.Mesh.create_box(0.2, 0.2, 0.2)
+    vertices = np.asarray(box.vertices).reshape(-1, 3)
+    indices = np.asarray(box.indices).reshape(-1)
+    # The x-axis crosses the first box and misses the second by 0.12 m. A single
+    # golden-section search discards the first box on its first comparison.
+    centers = np.array([(-0.72, 0.0, 0.0), (0.2, 0.32, 0.0)], dtype=np.float32)
+    mesh = newton.Mesh(
+        vertices=np.vstack([vertices + center for center in centers]),
+        indices=np.concatenate((indices, indices + len(vertices))),
+    )
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
+    for x in (-1.0, 1.0):
+        builder.add_particle(wp.vec3(x, 0.0, 0.0), wp.vec3(0.0), 0.1, radius=0.0)
+    builder.add_edge(-1, -1, 0, 1)
+    model = builder.finalize(device=device)
+    _pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+    kinds, points, _rigid, _normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(kinds.tolist(), ["E"])
+    test.assertAlmostEqual(points[0, 0], -0.72, delta=0.02)
+
+
+def test_mesh_sdf_backend_pierced_corner_points_outward(test, device):
+    """Push the inside part of a triangle that pierces a mesh corner region outward.
+
+    One vertex lies inside the cube near its +x face; the other two lie outside above the top
+    face. Each row must report the true depth of its soft point and an outward direction.
+    """
+    points = [(0.30, 0.0, 0.62), (0.44, 0.0, 0.30), (0.30, 0.25, 0.62)]
+    model = _mesh_backend_cube_model(device, points)
+    _pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+    kinds, soft_points, rigid_points, normals, _shapes, indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(Counter(kinds.tolist()), Counter({"V": 1, "E": 2, "F": 1}))
+    test.assertEqual(indices[kinds == "V", 0].tolist(), [1])
+    exact_phi, exact_grad = _exact_cube_sdf(soft_points)
+    test.assertTrue(np.all(exact_phi < 0.0), "every row must sit on the penetrating part")
+    signed_distance = np.einsum("ij,ij->i", normals, soft_points - rigid_points)
+    np.testing.assert_allclose(signed_distance, exact_phi, atol=5.0e-3)
+    np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1.0e-4)
+    # Rows near the corner's interior bisector blend the two exit directions; none points inward.
+    test.assertTrue(np.all(normals[:, 0] > 0.5))
+    test.assertTrue(np.all(normals[:, 2] > -1.0e-3))
+    test.assertTrue(np.all(np.einsum("ij,ij->i", normals, exact_grad) > 0.7))
+    # The vertex row is away from the bisector and matches the exact direction.
+    np.testing.assert_allclose(normals[kinds == "V"], exact_grad[kinds == "V"], atol=2.0e-2)
+
+
+def test_mesh_sdf_backend_mixed_scene_routes_each_mesh(test, device):
+    """Route a mesh with a volume SDF to SDF contacts while its neighbor keeps BVH contacts."""
+    builder = newton.ModelBuilder()
+    half = _MESH_BACKEND_BOX_HALF_EXTENT
+    for label, x, force_sdf in (("sdf_mesh", -1.0, True), ("bvh_mesh", 1.0, False)):
+        cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+        cfg.configure_sdf(force_sdf=force_sdf)
+        builder.add_shape_mesh(
+            body=-1,
+            xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+            mesh=newton.Mesh.create_box(half, half, half),
+            cfg=cfg,
+            label=label,
+        )
+        _add_soft_triangle_with_edges(builder, [(x - 0.2, -0.2, 0.505), (x + 0.2, -0.2, 0.505), (x, 0.2, 0.505)])
+    model = builder.finalize(device=device)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+    messages = [str(w.message) for w in caught if issubclass(w.category, newton.NewtonWarning)]
+    test.assertEqual(len(messages), 1)
+    test.assertIn("bvh_mesh", messages[0])
+    test.assertNotIn("sdf_mesh", messages[0])
+    np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+    test.assertIsNotNone(pipeline._soft_mesh_contact_data)
+
+    kinds, _soft_points, _rigid_points, _normals, shapes, _indices = _soft_contact_rows(contacts, state)
+    features = contacts._soft_contact_mesh_features.numpy()[: len(kinds)]
+    test.assertEqual(Counter(kinds[shapes == 0].tolist()), Counter({"V": 3, "E": 3, "F": 1}))
+    np.testing.assert_array_equal(features[shapes == 0], -1)
+    test.assertGreater(int(np.count_nonzero(shapes == 1)), 0)
+    test.assertTrue(np.all(np.any(features[shapes == 1] >= 0, axis=1)), "BVH rows carry rigid feature ids")
+
+    # The BVH mesh alone produces the same rows as it does in the mixed scene.
+    _pipeline, bvh_contacts, _state = _collide_mesh_backend(model, "bvh")
+    bvh_rows = _sorted_soft_contact_rows(bvh_contacts)
+    mixed_rows = _sorted_soft_contact_rows(contacts)
+    np.testing.assert_allclose(mixed_rows[mixed_rows[:, 0] == 1], bvh_rows[bvh_rows[:, 0] == 1], atol=1.0e-6)
+
+
+def test_mesh_sdf_backend_moving_body_frames(test, device):
+    """Report SDF mesh contacts in the body frame and their normals in the world frame.
+
+    The second pose is set on the state after the pipeline is built, so the contacts must follow
+    the body pose of the state and not the initial pose of the model.
+    """
+    half = _MESH_BACKEND_BOX_HALF_EXTENT
+    body_xform = wp.transform(wp.vec3(1.0, -2.0, 0.5), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * wp.pi))
+    moved_xform = wp.transform(wp.vec3(-0.5, 1.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.3 * wp.pi))
+    shape_xform = wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * wp.pi))
+    local_points = [(-0.05, -0.04, 0.35), (0.06, -0.03, 0.35), (0.0, 0.07, 0.36)]
+
+    def world_points(xform):
+        shape_to_world = wp.transform_multiply(xform, shape_xform)
+        return [wp.transform_point(shape_to_world, wp.vec3(*p)) for p in local_points]
+
+    builder = newton.ModelBuilder()
+    body = builder.add_body(xform=body_xform, mass=1.0, inertia=wp.mat33(np.eye(3)))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=body, xform=shape_xform, mesh=newton.Mesh.create_box(half, half, half), cfg=cfg)
+    _add_soft_triangle_with_edges(builder, world_points(body_xform))
+    model = builder.finalize(device=device)
+    pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+
+    for pose, xform in (("initial", body_xform), ("moved after construction", moved_xform)):
+        with test.subTest(pose=pose):
+            state.body_q.assign(wp.array([xform], dtype=wp.transform, device=device))
+            state.particle_q.assign(wp.array(world_points(xform), dtype=wp.vec3, device=device))
+            pipeline.collide(state, contacts)
+            kinds, soft_points, body_points, normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+            test.assertEqual(Counter(kinds.tolist()), Counter({"V": 3, "E": 3, "F": 1}))
+            world_to_shape = wp.transform_inverse(wp.transform_multiply(xform, shape_xform))
+            body_to_shape = wp.transform_inverse(shape_xform)
+            soft_local = np.array([wp.transform_point(world_to_shape, wp.vec3(*p)) for p in soft_points])
+            rigid_local = np.array([wp.transform_point(body_to_shape, wp.vec3(*p)) for p in body_points])
+            normals_local = np.array([wp.transform_vector(world_to_shape, wp.vec3(*n)) for n in normals])
+            exact_phi, exact_grad = _exact_cube_sdf(soft_local)
+            np.testing.assert_allclose(
+                np.einsum("ij,ij->i", normals_local, soft_local - rigid_local), exact_phi, atol=5.0e-3
+            )
+            np.testing.assert_allclose(normals_local, exact_grad, atol=2.0e-2)
+            np.testing.assert_allclose(rigid_local[:, 2], half, atol=5.0e-3)
+
+
+def test_mesh_sdf_backend_multi_world_pairs(test, device):
+    """Pair SDF mesh contacts within a world and with global shapes, never across worlds."""
+    half = _MESH_BACKEND_BOX_HALF_EXTENT
+    points = [(-0.05, -0.04, 0.35), (0.06, -0.03, 0.35), (0.0, 0.07, 0.36)]
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+
+    def world_builder(with_mesh):
+        sub = newton.ModelBuilder()
+        if with_mesh:
+            sub.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(half, half, half), cfg=cfg)
+        _add_soft_triangle_with_edges(sub, points)
+        return sub
+
+    with test.subTest(layout="per-world meshes"):
+        builder = newton.ModelBuilder()
+        builder.add_world(world_builder(True))
+        builder.add_world(world_builder(True))
+        model = builder.finalize(device=device)
+        pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+        test.assertEqual(len(pipeline._soft_sdf_mesh_shapes), 2)
+        kinds, _soft, _rigid, _normals, shapes, indices = _soft_contact_rows(contacts, state)
+        test.assertEqual(Counter(kinds.tolist()), Counter({"V": 6, "E": 6, "F": 2}))
+        particle_world = model.particle_world.numpy()
+        shape_world = model.shape_world.numpy()
+        np.testing.assert_array_equal(particle_world[indices[:, 0]], shape_world[shapes])
+
+    with test.subTest(layout="global mesh"):
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(half, half, half), cfg=cfg)
+        builder.add_world(world_builder(False))
+        builder.add_world(world_builder(False))
+        model = builder.finalize(device=device)
+        _pipeline, contacts, state = _collide_mesh_backend(model, "sdf")
+        kinds, _soft, _rigid, _normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+        test.assertEqual(Counter(kinds.tolist()), Counter({"V": 6, "E": 6, "F": 2}))
+
+
+def test_mesh_sdf_backend_nonuniform_scale(test, device):
+    """Keep SDF mesh contacts accurate under nonuniform shape scale, including vertex rows."""
+    with test.subTest(gap="outside"):
+        model = _nonuniform_box_mesh_gap_model(device, tri_x=1.08)
+        _pipeline, contacts, _state = _collide_mesh_backend(model, "sdf", gap=0.06)
+        test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
+    with test.subTest(gap="inside"):
+        model = _nonuniform_box_mesh_gap_model(device, tri_x=1.03)
+        pipeline, contacts, state = _collide_mesh_backend(model, "sdf", gap=0.06)
+        np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+        kinds, _soft_points, rigid_points, normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+        test.assertEqual(Counter(kinds.tolist()), Counter({"V": 3, "F": 1}))
+        np.testing.assert_allclose(rigid_points[:, 0], 1.0, atol=5.0e-3)
+        np.testing.assert_allclose(normals, np.broadcast_to([1.0, 0.0, 0.0], normals.shape), atol=2.0e-2)
+
+
+def test_mesh_sdf_backend_oblique_face_nonuniform_scale(test, device):
+    """Report the true distance to a face that is oblique to a nonuniform shape scale.
+
+    A cube rotated 45 degrees about z and scaled by (4, 1, 1) has a face with normal
+    ``normalize(S^-1 (1, 1, 0))``. A point 0.06 m off that face before scaling is 0.0823 m off
+    it after scaling; scaling the distance by ``|S n|`` would report 0.175 m and drop the contact.
+    """
+    cube = newton.Mesh.create_box(0.5, 0.5, 0.5)
+    c = math.sqrt(0.5)
+    rotation = np.array([[c, -c, 0.0], [c, c, 0.0], [0.0, 0.0, 1.0]])
+    rotated = newton.Mesh(
+        vertices=(np.asarray(cube.vertices) @ rotation.T).astype(np.float32), indices=np.asarray(cube.indices).copy()
+    )
+    normal = np.array([c, c, 0.0])
+    scale = np.array([4.0, 1.0, 1.0])
+    point = scale * (0.56 * normal)
+    scaled_normal = (normal / scale) / np.linalg.norm(normal / scale)
+    true_distance = 0.06 / np.linalg.norm(normal / scale)
+
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=-1, mesh=rotated, scale=tuple(scale), cfg=cfg)
+    builder.add_particle(wp.vec3(*point), wp.vec3(0.0), 0.1, radius=0.0)
+    model = builder.finalize(device=device)
+    _pipeline, contacts, state = _collide_mesh_backend(model, "sdf", gap=0.1)
+    kinds, soft_points, rigid_points, normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(kinds.tolist(), ["V"])
+    test.assertAlmostEqual(float(np.dot(normals[0], soft_points[0] - rigid_points[0])), true_distance, delta=5.0e-3)
+    np.testing.assert_allclose(normals[0], scaled_normal, atol=2.0e-2)
+    test.assertAlmostEqual(float(np.dot(rigid_points[0] - scale * (0.5 * normal), scaled_normal)), 0.0, delta=5.0e-3)
+
+
+def test_mesh_sdf_backend_negative_margin_nonuniform_scale(test, device):
+    """Keep edge and face contacts whose acceptance threshold is negative under nonuniform scale.
+
+    A negative shape margin beyond the contact gap accepts only penetrating features. The cull
+    bound must then stay below the accurate distance for points inside the shape. The scale is
+    mirrored, so the bound must also use the magnitude of each scale component.
+    """
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True, margin=-0.06)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(body=-1, mesh=newton.Mesh.create_box(0.5, 0.5, 0.5), scale=(-4.0, 1.0, 1.0), cfg=cfg)
+    # A small triangle 0.08 m inside the scaled +x face at x = 2.0.
+    _add_soft_triangle_with_edges(builder, [(1.92, -0.001, -0.001), (1.92, 0.001, -0.001), (1.92, 0.0, 0.001)])
+    model = builder.finalize(device=device)
+    _pipeline, contacts, state = _collide_mesh_backend(model, "sdf", gap=0.01)
+    kinds, soft_points, rigid_points, normals, _shapes, _indices = _soft_contact_rows(contacts, state)
+    test.assertEqual(Counter(kinds.tolist()), Counter({"V": 3, "E": 3, "F": 1}))
+    np.testing.assert_allclose(np.einsum("ij,ij->i", normals, soft_points - rigid_points), -0.08, atol=5.0e-3)
+
+
+def test_mesh_sdf_backend_compact_search_keeps_mesh_rows(test, device):
+    """Keep mesh rows when the compact search dispatches geometry-specialized kernels.
+
+    The specialized kernels process one analytic geometry type each, so a mesh sharing the pair
+    stream with a box needs its own compact kernel.
+    """
+    builder = newton.ModelBuilder()
+    half = _MESH_BACKEND_BOX_HALF_EXTENT
+    cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+    cfg.configure_sdf(force_sdf=True)
+    builder.add_shape_mesh(
+        body=-1,
+        xform=wp.transform(wp.vec3(-0.6, 0.0, 0.0), wp.quat_identity()),
+        mesh=newton.Mesh.create_box(half, half, half),
+        cfg=cfg,
+    )
+    builder.add_shape_box(
+        body=-1, xform=wp.transform(wp.vec3(0.6, 0.0, 0.0), wp.quat_identity()), hx=half, hy=half, hz=half
+    )
+    builder.add_cloth_grid(
+        pos=wp.vec3(-1.0, -0.4, 0.51),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=10,
+        dim_y=4,
+        cell_x=0.2,
+        cell_y=0.2,
+        mass=0.1,
+    )
+    model = builder.finalize(device=device)
+
+    def collide(compact):
+        patches = [
+            mock.patch(f"newton._src.{module}._SDF_COMPACTION_MIN_PAIRS", 0)
+            for module in ("sim.collide", "geometry.soft_contacts_sdf")
+        ] + [
+            mock.patch(f"newton._src.geometry.soft_contacts_sdf.{name}", 0)
+            for name in ("_SDF_SPECIALIZATION_MIN_PAIRS_PER_GEO", "_SDF_EDGE_MIXED_SPECIALIZATION_MIN_PAIRS_PER_GEO")
+        ]
+        with contextlib.ExitStack() as stack:
+            if compact:
+                for patch in patches:
+                    stack.enter_context(patch)
+            pipeline, contacts, state = _collide_mesh_backend(model, "sdf", gap=0.05)
+            wp.synchronize_device(device)
+        test.assertEqual(pipeline._soft_sdf_fallback_tids.shape[0] > 0, compact)
+        # The SDF mesh vertex pass shares the replay slots with the per-particle, edge, and face passes.
+        test.assertGreater(pipeline.soft_contact_pair_count, 0)
+        test.assertGreater(len(pipeline._soft_sdf_vertex_pairs), 0)
+        _check_soft_replay_slots(test, model, pipeline, contacts)
+        return contacts, state
+
+    fused, state = collide(compact=False)
+    compact, _state = collide(compact=True)
+    kinds, _soft_points, _rigid_points, _normals, shapes, _indices = _soft_contact_rows(compact, state)
+    for shape in (0, 1):
+        for kind in ("E", "F"):
+            test.assertGreater(int(np.count_nonzero((shapes == shape) & (kinds == kind))), 0, (shape, kind))
+    # The fused and compact kernels are separately compiled variants of the same math.
+    np.testing.assert_allclose(_sorted_soft_contact_rows(compact), _sorted_soft_contact_rows(fused), atol=1.0e-6)
+
+
+# Host-side argument validation; one device is enough.
+add_function_test(
+    TestFullSurfaceSoftContact,
+    "test_mesh_backend_rejects_unknown_value",
+    test_mesh_backend_rejects_unknown_value,
+    devices=soft_devices[:1],
+)
+add_function_test(
+    TestFullSurfaceSoftContact,
+    "test_mesh_sdf_backend_keeps_bvh_without_volume_sdf",
+    test_mesh_sdf_backend_keeps_bvh_without_volume_sdf,
+    devices=soft_devices,
+)
+for _name, _fn in (
+    (
+        "test_mesh_sdf_backend_deep_triangle_matches_exact_distance",
+        test_mesh_sdf_backend_deep_triangle_matches_exact_distance,
+    ),
+    ("test_mesh_sdf_backend_edge_crosses_one_of_two_boxes", test_mesh_sdf_backend_edge_crosses_one_of_two_boxes),
+    ("test_mesh_sdf_backend_pierced_corner_points_outward", test_mesh_sdf_backend_pierced_corner_points_outward),
+    ("test_mesh_sdf_backend_mixed_scene_routes_each_mesh", test_mesh_sdf_backend_mixed_scene_routes_each_mesh),
+    ("test_mesh_sdf_backend_moving_body_frames", test_mesh_sdf_backend_moving_body_frames),
+    ("test_mesh_sdf_backend_multi_world_pairs", test_mesh_sdf_backend_multi_world_pairs),
+    ("test_mesh_sdf_backend_nonuniform_scale", test_mesh_sdf_backend_nonuniform_scale),
+    (
+        "test_mesh_sdf_backend_oblique_face_nonuniform_scale",
+        test_mesh_sdf_backend_oblique_face_nonuniform_scale,
+    ),
+    (
+        "test_mesh_sdf_backend_negative_margin_nonuniform_scale",
+        test_mesh_sdf_backend_negative_margin_nonuniform_scale,
+    ),
+    ("test_mesh_sdf_backend_compact_search_keeps_mesh_rows", test_mesh_sdf_backend_compact_search_keeps_mesh_rows),
+):
+    # Volume SDFs are built with CUDA kernels and 3D textures.
+    add_function_test(TestFullSurfaceSoftContact, _name, _fn, devices=get_cuda_test_devices())
 
 
 # ---------------------------------------------------------------------------

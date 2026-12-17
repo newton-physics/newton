@@ -8,7 +8,7 @@ Vertex-face, face-vertex, and edge-edge pairs describe the same surface-distance
 problem at every deformable resolution. Detection reports every feature pair
 within the contact band, so solvers keep the pairs they need for penetration
 prevention. Detection records immutable feature IDs; a separate differentiable
-pass evaluates the final contacts. No intermediate contact pool is required.
+pass evaluates the final contacts. Only deterministic ordering needs intermediate feature storage.
 
 Incident-feature cones identify redundant representations of one surface patch.
 :func:`mesh_contact_valid` exposes the per-record test to solver kernels.
@@ -1217,8 +1217,97 @@ def _evaluate_mesh_contacts(
     soft_contact_normal[tid] = normal
 
 
-def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts, gap: float, data):
-    """Append mesh contacts directly to final slots and evaluate their geometry."""
+@wp.kernel(enable_backward=False)
+def _mesh_sort_keys(
+    begin: wp.array[int],
+    count: wp.array[int],
+    features: wp.array[wp.vec3i],
+    shapes: wp.array[int],
+    major: bool,
+    keys: wp.array[wp.int64],
+    order: wp.array[int],
+):
+    i = wp.tid()
+    if not major:
+        order[i] = i
+    row = order[i]
+    # Sort inactive entries to the end. The mesh block can start anywhere
+    # in the contact buffer and its extent is known only on the device.
+    key = wp.int64(0x7FFFFFFFFFFFFFFF)
+    if row >= begin[0] and row < count[0]:
+        feature = features[row]
+        if major:
+            key = (wp.int64(feature[0]) << wp.int64(32)) | wp.int64(shapes[row])
+        else:
+            key = (wp.int64(feature[1]) << wp.int64(32)) | wp.int64(feature[2])
+    keys[i] = key
+
+
+@wp.kernel(enable_backward=False)
+def _gather_mesh_features(
+    begin: wp.array[int],
+    count: wp.array[int],
+    order: wp.array[int],
+    features: wp.array[wp.vec3i],
+    shapes: wp.array[int],
+    params: wp.array[float],
+    sorted_features: wp.array[wp.vec3i],
+    sorted_shapes: wp.array[int],
+    sorted_params: wp.array[float],
+):
+    i = wp.tid()
+    if i < begin[0] or i >= count[0]:
+        return
+    src = order[i - begin[0]]
+    sorted_features[i] = features[src]
+    sorted_shapes[i] = shapes[src]
+    # Only depth probes write a parameter. Other slots can contain an old probe.
+    depth = (features[src][0] & _MESH_FEATURE_FAMILY_MASK) == _MESH_FEATURE_EE_DEPTH
+    sorted_params[i] = params[src] if depth else 0.0
+
+
+class MeshContactSorter:
+    """Order mesh features before differentiable geometry evaluation."""
+
+    def __init__(self, capacity: int, device: wp.Device):
+        self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
+        self.order = wp.empty(2 * capacity, dtype=int, device=device)
+        self.features = wp.empty(capacity, dtype=wp.vec3i, device=device)
+        self.shapes = wp.empty(capacity, dtype=int, device=device)
+        self.params = wp.zeros(capacity, dtype=float, device=device)
+
+    def sort(self, contacts: Contacts):
+        # Each feature pair emits at most one row per family and shape.
+        # Two stable passes keep full-width IDs and avoid a host count read.
+        capacity = contacts.soft_contact_max
+        bounds = [contacts._soft_contact_mesh_state, contacts.soft_contact_count]
+        for major in (False, True):
+            wp.launch(
+                _mesh_sort_keys,
+                dim=capacity,
+                inputs=[*bounds, self.features, self.shapes, major, self.keys, self.order],
+                device=contacts.device,
+                record_tape=False,
+            )
+            wp.utils.radix_sort_pairs(self.keys, self.order, capacity)
+        wp.launch(
+            _gather_mesh_features,
+            dim=capacity,
+            inputs=[*bounds, self.order, self.features, self.shapes, self.params],
+            outputs=[
+                contacts._soft_contact_mesh_features,
+                contacts.soft_contact_shape,
+                contacts._soft_contact_mesh_params,
+            ],
+            device=contacts.device,
+            record_tape=False,
+        )
+
+
+def launch_soft_mesh_contacts(
+    *, model: Model, state: State, contacts: Contacts, gap: float, data, sorter: MeshContactSorter | None = None
+):
+    """Append mesh contacts and evaluate geometry in final slot order."""
     device = model.device
     vt_pairs = data.vertex_pairs
     rigid_vertex_table, _vertex_normals, rigid_edge_table, _edge_normals = data.rigid_features
@@ -1247,6 +1336,10 @@ def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts,
     features = contacts._soft_contact_mesh_features
     params = contacts._soft_contact_mesh_params
     contact_shapes = contacts.soft_contact_shape
+    if sorter is not None:
+        if contacts.soft_contact_max != sorter.features.size:
+            raise ValueError("Deterministic mesh contacts require the pipeline's soft_contact_max.")
+        features, contact_shapes, params = sorter.features, sorter.shapes, sorter.params
     n_vt = int(vt_pairs.shape[0])
     n_tv = int(rigid_vertex_table.shape[0])
     n_ee = int(rigid_edge_table.shape[0])
@@ -1381,6 +1474,8 @@ def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts,
     )
     if contact_max == 0:
         return
+    if sorter is not None:
+        sorter.sort(contacts)
     _launch_evaluate_mesh_contacts(model, state, contacts, data)
 
 
@@ -1650,8 +1745,11 @@ class MeshContactData:
 
     @property
     def edge_edge_parallel_epsilon(self) -> float:
-        """Angular tolerance for choosing an edge cross product as a reference normal."""
-        return self.detector.edge_edge_parallel_epsilon if self.detector is not None else 1.0e-5
+        """Keep the legacy sine threshold for a shared detector with an explicit positive cutoff."""
+        if self.detector is not None and self.detector.edge_edge_parallel_epsilon > 0.0:
+            return self.detector.edge_edge_parallel_epsilon
+        # A zero squared-length cutoff must not disable the angular guard.
+        return 1.0e-5
 
     def __init__(
         self,

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .joint_blocks import JointBlockSolver
     from .sparse import SparseSCCPath
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 @wp.func_native("""
