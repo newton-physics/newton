@@ -150,6 +150,7 @@ def integrate_bodies(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_f: wp.array[wp.spatial_vector],
+    body_f_extra: wp.array[wp.spatial_vector],
     body_com: wp.array[wp.vec3],
     m: wp.array[float],
     I: wp.array[wp.mat33],
@@ -178,7 +179,11 @@ def integrate_bodies(
     # positions
     q = body_q[tid]
     qd = body_qd[tid]
-    f = body_f[tid]
+    f = wp.spatial_vector()
+    if body_f:
+        f = body_f[tid]
+    if body_f_extra:
+        f += body_f_extra[tid]
 
     # masses
     inv_mass = inv_m[tid]  # 1 / mass
@@ -1203,6 +1208,20 @@ class SolverBase:
                 external :attr:`Control.body_f <newton.Control.body_f>` input. Defaults to
                 ``None``, which uses the deprecated ``state_in.body_f``.
         """
+        self._integrate_bodies(model, state_in, state_out, dt, angular_damping, body_f=body_f)
+
+    # TODO: temporary, merge body_f_extra back into body_f once the deprecated State.body_f is removed.
+    def _integrate_bodies(
+        self,
+        model: Model,
+        state_in: State,
+        state_out: State,
+        dt: float,
+        angular_damping: float = 0.0,
+        *,
+        body_f: wp.array[wp.spatial_vector] | None = None,
+        body_f_extra: wp.array[wp.spatial_vector] | None = None,
+    ) -> None:
         if model.body_count:
             wp.launch(
                 kernel=integrate_bodies,
@@ -1211,6 +1230,7 @@ class SolverBase:
                     state_in.body_q,
                     state_in.body_qd,
                     state_in._body_f if body_f is None else body_f,
+                    body_f_extra,
                     model.body_com,
                     model.body_mass,
                     model.body_inertia,

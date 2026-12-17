@@ -241,6 +241,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.angular_damping = angular_damping
 
         self.enable_restitution = enable_restitution
+        self._body_f_sum: wp.array | None = None
         self._rigid_restitution_enabled = False
         self._refresh_rigid_restitution_enabled()
 
@@ -645,8 +646,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                 body_deltas = wp.empty_like(state_out.body_qd)
 
-                body_f_tmp = external_body_wrenches(state_in, control)
+                body_f_extra = None
                 if model.joint_count:
+                    body_f_out = None
+                    if not requires_grad:
+                        if self._body_f_sum is None:
+                            self._body_f_sum = wp.empty_like(state_out.body_qd)
+                        body_f_out = self._body_f_sum
+                    body_f_tmp = external_body_wrenches(state_in, control, out=body_f_out)
                     # Avoid accumulating joint_f into the persistent external wrench buffers.
                     if body_f_tmp is None:
                         body_f_tmp = wp.zeros(
@@ -683,7 +690,19 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
-                self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f_tmp)
+                else:
+                    body_f_tmp = state_in._body_f
+                    body_f_extra = control.body_f
+
+                self._integrate_bodies(
+                    model,
+                    state_in,
+                    state_out,
+                    dt,
+                    self.angular_damping,
+                    body_f=body_f_tmp,
+                    body_f_extra=body_f_extra,
+                )
 
                 if self.enable_restitution:
                     body_q_pre_solve = wp.clone(state_out.body_q)
