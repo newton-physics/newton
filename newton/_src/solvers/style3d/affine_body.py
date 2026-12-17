@@ -1434,7 +1434,7 @@ def init_joint_primitives(affine: "AffineBody") -> None:
 def update_joint_primitives(affine: "AffineBody") -> None:
     """Cache geometry and effective masses for this step after propagating world welds on the device."""
     model = affine.model
-    if model.joint_count:
+    if affine._has_non_free_joints:
         affine._body_fixed.zero_()
         wp.launch(
             propagate_world_fixed_bodies_kernel,
@@ -1492,9 +1492,12 @@ class AffineBody:
     """
 
     def __init__(self, model: Model) -> None:
+        self._has_non_free_joints = False
         if model.joint_count:
             # Validate topology once, before indexing the three-axis bases in Warp.
             kinds = model.joint_type.numpy()
+            # FREE joints add no constraint rows or fixed poses.
+            self._has_non_free_joints = bool((kinds != JointType.FREE).any())
             if (kinds == JointType.ROD).any():
                 raise ValueError("Style3D affine body dynamics do not support ROD joints.")
             d6 = kinds == JointType.D6
@@ -1510,8 +1513,9 @@ class AffineBody:
     def begin_augmented_lagrangian(self) -> None:
         """Clear AL multipliers for a new timestep."""
         self._orthogonality_multipliers.zero_()
-        self._joint_pair_multipliers.zero_()
-        self._joint_limit_multipliers.zero_()
+        if self._has_non_free_joints:
+            self._joint_pair_multipliers.zero_()
+            self._joint_limit_multipliers.zero_()
 
     def eval_orthogonality(
         self,
@@ -1586,7 +1590,7 @@ class AffineBody:
         Set ``assemble=False`` to refresh constraint residual caches without
         adding forces or diagonal blocks to the current linear system.
         """
-        if self.model.joint_count == 0:
+        if not self._has_non_free_joints:
             return
 
         wp.launch(
@@ -1649,7 +1653,7 @@ class AffineBody:
 
     def update_joint_multipliers(self, dt: float, rho_scale: float = 0.0) -> None:
         """Update joint structural and active-limit AL multipliers."""
-        if self.model.joint_count == 0:
+        if not self._has_non_free_joints:
             return
         wp.launch(
             update_affine_joint_multipliers_kernel,
@@ -1678,6 +1682,8 @@ class AffineBody:
             outputs=[Ax],
             device=self.model.device,
         )
+        if not self._has_non_free_joints:
+            return
         wp.launch(
             affine_joint_off_diag_multiply_kernel,
             dim=self.model.joint_count,
