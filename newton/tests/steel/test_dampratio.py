@@ -394,6 +394,58 @@ def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
     np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -expected, rtol=1e-5)
 
 
+def test_rejected_retry_applies_the_rest_of_the_notification(test, device):
+    """A ratio rejected on a DOF made dynamic still leaves the armature and inertia refreshed for the new flags."""
+    model = _model(_FLOATING, device)
+    flags = model.body_flags.numpy()
+    flags[1] |= int(newton.BodyFlags.KINEMATIC)
+    model.body_flags.assign(flags)
+    solver = SolverSteel(model)
+    flags[1] &= ~int(newton.BodyFlags.KINEMATIC)
+    model.body_flags.assign(flags)
+    armature = model.joint_armature.numpy()
+    armature[-1] = 0.03
+    model.joint_armature.assign(armature)
+    mass = model.body_mass.numpy()
+    mass[1] = 0.8
+    model.body_mass.assign(mass)
+    ke = model.joint_target_ke.numpy().copy()
+    model.joint_target_ke.assign(-ke)
+    solver._mass_update_requested.zero_()
+    changed = (
+        newton.ModelFlags.BODY_PROPERTIES
+        | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+        | newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+    )
+    with test.assertRaisesRegex(ValueError, "joint_target_ke >= 0"):
+        solver.notify_model_changed(changed)
+    np.testing.assert_array_equal(solver._mass_update_requested.numpy(), 1)
+    model.joint_target_ke.assign(ke)
+    fresh = SolverSteel(model)
+    np.testing.assert_array_equal(solver._joint_armature_device.numpy(), fresh._joint_armature_device.numpy())
+    for size in solver._size_groups:
+        np.testing.assert_array_equal(solver._R_by_size[size].numpy(), fresh._R_by_size[size].numpy())
+    np.testing.assert_array_equal(solver._body_I_m.numpy(), fresh._body_I_m.numpy())
+
+
+def test_free_joint_target_stays_out_of_the_resolution(test, device):
+    """Leave a FREE joint target and its armature out, as SolverMuJoCo builds no actuator on a FREE joint."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = _FLOATING.replace("<freejoint/>", '<freejoint name="root"/>').replace(
+        "<actuator>", '<actuator><position joint="root" kp="0" dampratio="1" armature="0.2"/>'
+    )
+    models = [_model(xml, device) for _ in range(2)]
+    solver = SolverSteel(models[0])
+    test.assertIsNone(solver._actuator_armature)
+    with test.assertWarnsRegex(newton.NewtonWarning, "cannot create actuators on free joints"):
+        SolverMuJoCo(models[1], disable_contacts=True)
+    kd = models[0].joint_target_kd.numpy()
+    np.testing.assert_array_equal(kd[:6], 0.0)
+    np.testing.assert_allclose(kd[-1], models[1].joint_target_kd.numpy()[-1], rtol=1e-5)
+    test.assertEqual(float(models[0].mujoco.actuator_biasprm.numpy()[0, 2]), 1.0)
+
+
 def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
     """A start pose away from qpos0 does not change the gains, which match SolverMuJoCo's on a twin model."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -547,6 +599,11 @@ for _name, _func in (
     ("test_fixed_tendon_armature_matches_native_compile", test_fixed_tendon_armature_matches_native_compile),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
+    (
+        "test_rejected_retry_applies_the_rest_of_the_notification",
+        test_rejected_retry_applies_the_rest_of_the_notification,
+    ),
+    ("test_free_joint_target_stays_out_of_the_resolution", test_free_joint_target_stays_out_of_the_resolution),
     ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
 ):
