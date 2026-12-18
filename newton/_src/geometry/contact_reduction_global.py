@@ -97,6 +97,10 @@ from .support_function import (
     create_triangle_prism_penetration_refiner,
     extract_shape_data,
     support_map_accelerated,
+    triangle_contains_projection,
+    triangle_seam_normal,
+    triangle_smooth_edges,
+    triangle_witness_tolerance,
 )
 from .types import GeoType
 from .utils import WARP_DETERMINISM_OFF
@@ -3212,6 +3216,9 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
                     mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
                     X_ws_a = shape_transform[shape_a]
                     shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+                    shape_data_a.smooth_edges = triangle_smooth_edges(
+                        shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
+                    )
 
             else:
                 # Mesh triangle (mesh_id already validated by midphase)
@@ -3220,6 +3227,9 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
                 mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
                 X_ws_a = shape_transform[shape_a]
                 shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+                shape_data_a.smooth_edges = triangle_smooth_edges(
+                    shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
+                )
 
             # Extract shape B data
             pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
@@ -3276,6 +3286,17 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
                     contact_normal = surface_normal / wp.sqrt(normal_length_sq)
                     contact_position = pos_b - 0.5 * sphere_radius * contact_normal
 
+                on_seam, face = triangle_seam_normal(shape_data_a, closest - pos_a, contact_normal, pos_b - pos_a)
+                if on_seam:
+                    # Only the triangle under the center owns a sphere's face
+                    # contact. Depth alone cannot detect a small overhang.
+                    if not triangle_contains_projection(
+                        shape_data_a, pos_b - pos_a, triangle_witness_tolerance(closest - pos_a)
+                    ):
+                        continue
+                    contact_normal = face
+                    contact_distance = wp.dot(pos_b - closest, face) - sphere_radius
+                    contact_position = pos_b - (sphere_radius + 0.5 * contact_distance) * contact_normal
                 if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
                     contact_data = ContactData()
                     contact_data.contact_point_center = contact_position
@@ -3324,6 +3345,7 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
                     support_func=support_map_accelerated,
                     use_precomputed_center=True,
                     penetration_refiner=penetration_refiner,
+                    resolve_triangle_seams=True,
                 )
             )(
                 shape_data_a,

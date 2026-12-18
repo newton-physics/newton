@@ -812,6 +812,7 @@ def create_solve_mpr(
                     normal = bound_normal
                     valid = False
                     retry = False
+        retry_with_box = bool(False)
         for _attempt in range(3):
             if valid or not retry:
                 break
@@ -824,19 +825,24 @@ def create_solve_mpr(
                 and minimum_depth > COLLIDE_EPSILON
                 and wp.abs(penetration - extend - minimum_depth) > COLLIDE_EPSILON
             )
-            if hit and penetration > bound_depth + extend + COLLIDE_EPSILON:
-                normal = bound_normal
-                valid = False
-                break
+            # Retries only run below the enclosing-box bound, so a deeper retry
+            # keeps the last portal normal; the box's shallowest axis may be a cap.
             if not hit or penetration > bound or wrong_depth:
+                retry_with_box = penetration > bound_depth + extend + COLLIDE_EPSILON
                 normal = last_normal
                 valid = False
                 break
             last_normal = normal
         if not valid:
-            point_a, point_b, normal, penetration, valid = solve_mpr_raycast(
-                geom_a, geom_b, orientation_b, position_b, extend, data_provider, normal, COLLIDE_EPSILON
-            )
+            # Try the box axis only if the portal ray fails to certify witnesses.
+            ray_count = 2 if retry_with_box else 1
+            for ray in range(ray_count):
+                direction = normal if ray == 0 else bound_normal
+                point_a, point_b, normal, penetration, valid = solve_mpr_raycast(
+                    geom_a, geom_b, orientation_b, position_b, extend, data_provider, direction, COLLIDE_EPSILON
+                )
+                if valid:
+                    break
         return point_a, point_b, normal, penetration, valid
 
     @wp.func
