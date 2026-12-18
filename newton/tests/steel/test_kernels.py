@@ -1105,13 +1105,17 @@ def _stream_trajectory(model, steps=60, capture=False, **solver_kwargs):
 
 
 def test_streams_and_double_buffer_step_identically(test, device, solve_mode="serial"):
-    """Match the serial single-buffer trajectory bitwise with streams and double buffering."""
+    """Match the serial single-buffer trajectory bitwise with streams and double buffering.
+
+    A captured step forks its independent per-size loops even without ``use_parallel_streams``.
+    """
     model = _scene(device)
     reference_solver, reference = _stream_trajectory(model, solve_mode=solve_mode)
-    test.assertEqual(reference_solver._size_streams, {})
     test.assertFalse(reference_solver._double_buffered)
     test.assertGreater(len(reference_solver._size_groups), 1)
+    test.assertTrue(reference_solver._size_streams)
     for options in (
+        {"capture": True},
         {"use_parallel_streams": True},
         {"double_buffer": True},
         {"use_parallel_streams": True, "double_buffer": True},
@@ -1119,7 +1123,6 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     ):
         with test.subTest(**options):
             solver, joint_q = _stream_trajectory(model, solve_mode=solve_mode, **options)
-            test.assertEqual(bool(solver._size_streams), options.get("use_parallel_streams", False))
             test.assertEqual(solver._double_buffered, options.get("double_buffer", False))
             if solver._double_buffered:
                 # Both buffer sets were cleared on the memset stream after their last use.

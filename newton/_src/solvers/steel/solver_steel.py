@@ -2897,7 +2897,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             use_parallel_streams: Run the factorization, unconstrained solve and response
                 kernels of each articulation-size group on a CUDA stream of its own, so groups
                 of different sizes overlap. Results are unchanged; CPU devices and models with
-                one size group ignore it.
+                one size group ignore it. Captured steps overlap the groups' mass-matrix
+                assembly and joint-limit rows without it.
             double_buffer: Keep two sets of the grouped mass-matrix and Jacobian buffers and
                 clear the set a step used on a separate CUDA stream, which the step joins
                 before it returns. Results are unchanged; CPU devices and the sparse mass
@@ -9354,7 +9355,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Create the per-size-group streams and the double-buffer memset stream."""
         self._size_streams = (
             {size: wp.Stream(model.device) for size in self._size_groups}
-            if self._use_parallel_streams and model.device.is_cuda and len(self._size_groups) > 1
+            if model.device.is_cuda and len(self._size_groups) > 1
             else {}
         )
         self._memset_stream = wp.Stream(model.device) if self._double_buffered else None
@@ -9390,20 +9391,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Kernels on these streams can still run when the solver is released; wait for them first.
         weakref.finalize(self, _synchronize_streams, [stream for stream in streams if stream is not None])
 
-    def _for_sizes(self):
-        """Yield factored size groups on separate streams with ``use_parallel_streams``.
+    def _for_sizes(self, sizes=None, *, independent: bool = False):
+        """Yield size groups, by default the factored ones, on separate streams with ``use_parallel_streams``.
 
-        The groups' streams wait for the work enqueued so far, and the main stream waits for
-        every group's stream once the loop ends.
+        Loops whose launches are independent per group (``independent``) also fork while a graph is
+        captured, where the forks cost nothing and the small groups' launches overlap. The groups'
+        streams wait for the work enqueued so far, and the main stream waits for every group's stream
+        once the loop ends.
         """
-        if not self._size_streams:
-            yield from self._factor_sizes
+        sizes = self._factor_sizes if sizes is None else sizes
+        fork = self._use_parallel_streams or (independent and self.model.device.is_capturing)
+        if not (self._size_streams and fork):
+            yield from sizes
             return
         main_stream = wp.get_stream(self.model.device)
         start = main_stream.record_event()
         forked = []
         try:
-            for size in self._factor_sizes:
+            for size in sizes:
                 stream = self._size_streams[size]
                 stream.wait_event(start)
                 forked.append(stream)
@@ -10986,7 +10991,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
                 block_dim=self._serial_block_dim(model.articulation_count),
             )
-        for size in self._factor_sizes:
+        for size in self._for_sizes(independent=True):
             n_arts = self._n_arts_by_size[size]
             if size == self._sparse_mass_matrix_size:
                 self._stage1_sparse_factor(state_aug, size)
@@ -11904,7 +11909,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         def launch_limits(mode):
             if self._separate_limit_sizes and mode == ROW_SLOTS_WRITE:
                 wp.copy(self._limit_starts, self._row_cursor, count=len(self._limit_starts))
-            for size in limit_sizes:
+            for size in self._for_sizes(limit_sizes, independent=True):
                 n_arts = self._n_arts_by_size[size]
                 if size == sparse_size:
                     indices = self._sparse_mass_matrix_indices
