@@ -123,11 +123,6 @@ _ANYMAL_TEXTURE_WITHOUT_UVS_WARNING_RE = (
     r"[^\n]*[/\\]base\.dae has a texture but no UVs; texture will be ignored\.\n"
     r"  parse_shapes\(link, visuals, density=0\.0, just_visual=True, visible=not hide_visuals\)\n?"
 )
-_ANYMAL_MATERIAL_BINDING_WARNING_RE = (
-    r"(?m)(?:^.*Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp "
-    r"-- Found material bindings on prim at path \([^\n]*\) but "
-    r"MaterialBindingAPI is not applied on the prim\n)+"
-)
 _EXAMPLE_ALLOW_OUTPUT_REGEXES = [
     (PXR_WORK_THREAD_LIMIT_OUTPUT_RE, "stderr"),
     (NEWTON_ASSET_DOWNLOAD_OUTPUT_RE, "stdout"),
@@ -1611,7 +1606,7 @@ add_diffsim_example_test(
     test_options_cpu={"num-frames": 1},
     use_viewer=True,
     expect_output_regexes=[(_DIFFSIM_BACKFLIP_GRADIENT_OUTPUT_RE, "stdout")],
-    allow_output_regexes=[(_ANYMAL_MATERIAL_BINDING_WARNING_RE, "stderr")],
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
 )
 
 add_diffsim_example_test(
