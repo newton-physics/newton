@@ -4177,7 +4177,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
         again; reconstruct the solver in that case. Body notifications resolve imported ``dampratio`` drives
-        left pending on DOFs that became dynamic, as construction does, and re-read the rigid-body velocity
+        left pending on DOFs that became dynamic, as construction does, after applying every other update; a
+        rejected ratio stays pending for the next body notification. They also re-read the rigid-body velocity
         limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
         solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
@@ -4256,12 +4257,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             # DOFs that became dynamic stay pending until a resolution succeeds, so a corrected retry resolves them.
             self._dampratio_pending_dofs |= (was_kinematic != 0) & (self._kinematic_dof_mask_host == 0)
             self._dampratio_pending_dofs &= self._kinematic_dof_mask_host == 0
-            if self._dampratio_pending_dofs.any():
-                resolved_damping = self._resolve_joint_target_dampratio(self._dampratio_pending_dofs)
-                if resolved_damping is not None:
-                    self.model.joint_target_kd.assign(resolved_damping[0])
-                    self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
-                self._dampratio_pending_dofs[:] = False
         if flags & (ModelFlags.BODY_PROPERTIES | dof_inertial):
             self._update_effective_armature()
             self._mass_update_requested.fill_(1)
@@ -4317,6 +4312,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
+        # Resolve after every other refresh, so a rejected ratio leaves the solver consistent with the new flags.
+        if flags & ModelFlags.BODY_PROPERTIES and self._dampratio_pending_dofs.any():
+            resolved_damping = self._resolve_joint_target_dampratio(self._dampratio_pending_dofs)
+            if resolved_damping is not None:
+                self.model.joint_target_kd.assign(resolved_damping[0])
+                self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
+            self._dampratio_pending_dofs[:] = False
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
         shape_status = None
