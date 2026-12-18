@@ -3274,5 +3274,163 @@ add_function_test(
 )
 
 
+def _build_anisotropic_chain(joint_kind: str, device):
+    inertias = [
+        [0.029744, -0.000214, -0.002658, -0.000214, 0.029822, -0.002217, -0.002658, -0.002217, 0.002435],
+        [0.005233, -0.0078, 0.004385, -0.0078, 0.027543, 0.001381, 0.004385, 0.001381, 0.029224],
+        [0.021488, 0.008684, 0.009512, 0.008684, 0.021141, -0.009704, 0.009512, -0.009704, 0.019371],
+    ]
+    coms = [(-0.0633, -0.0312, -0.1479), (0.0683, -0.0333, -0.1324), (0.027, 0.0107, -0.1322)]
+    axes = [newton.Axis.X, newton.Axis.Y, newton.Axis.X]
+
+    builder = newton.ModelBuilder()
+    parent = -1
+    joints = []
+    for k in range(3):
+        inertia = np.array(inertias[k], dtype=np.float32).reshape(3, 3)
+        body = builder.add_link(
+            mass=1.0,
+            inertia=wp.mat33(*inertia.flatten()),
+            com=wp.vec3(*coms[k]),
+            lock_inertia=True,
+        )
+        parent_pos = (0.0, 0.0, 2.0) if parent < 0 else (0.0, 0.0, -0.3)
+        parent_xform = wp.transform(parent_pos, wp.quat_identity())
+        if joint_kind == "revolute":
+            joints.append(
+                builder.add_joint_revolute(parent=parent, child=body, axis=axes[k], parent_xform=parent_xform)
+            )
+        elif joint_kind == "ball":
+            joints.append(builder.add_joint_ball(parent=parent, child=body, parent_xform=parent_xform))
+        else:
+            raise ValueError(f"Unsupported joint_kind: {joint_kind}")
+        parent = body
+
+    builder.add_articulation(joints)
+    if joint_kind == "revolute":
+        builder.joint_q[0:3] = [0.8, -0.6, 0.8]
+    return builder.finalize(device=device)
+
+
+def _total_mechanical_energy(model: newton.Model, state: newton.State) -> float:
+    q = state.body_q.numpy()
+    qd = state.body_qd.numpy()
+    mass = model.body_mass.numpy()
+    com = model.body_com.numpy()
+    inertia = model.body_inertia.numpy()
+    gravity_z = float(-model.gravity.numpy()[0, 2])
+
+    total = 0.0
+    for i in range(model.body_count):
+        rot = np.array(wp.quat_to_matrix(wp.quat(*q[i, 3:7]))).reshape(3, 3)
+        vel = qd[i, :3]
+        omega = qd[i, 3:6]
+        total += (
+            0.5 * mass[i] * float(vel @ vel)
+            + 0.5 * float(omega @ rot @ inertia[i] @ rot.T @ omega)
+            + mass[i] * gravity_z * float((q[i, :3] + rot @ com[i])[2])
+        )
+    return total
+
+
+def test_xpbd_anisotropic_revolute_chain_energy_stability(test: TestSolverXPBD, device):
+    model = _build_anisotropic_chain("revolute", device)
+    solver = newton.solvers.SolverXPBD(model, iterations=20)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    e0 = _total_mechanical_energy(model, state_0)
+    dt = 1.0 / 960.0
+    for _ in range(960 * 2):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+
+    q = state_0.body_q.numpy()
+    qd = state_0.body_qd.numpy()
+    test.assertTrue(np.all(np.isfinite(q)))
+    test.assertTrue(np.all(np.isfinite(qd)))
+
+    e_final = _total_mechanical_energy(model, state_0)
+    test.assertLessEqual(e_final - e0, 0.1)
+
+    joint_X_p = model.joint_X_p.numpy()
+    joint_X_c = model.joint_X_c.numpy()
+    joint_parent = model.joint_parent.numpy()
+    joint_child = model.joint_child.numpy()
+    for j in range(model.joint_count):
+        xp = wp.transform(*joint_X_p[j])
+        if joint_parent[j] >= 0:
+            xp = wp.transform(*q[joint_parent[j]]) * xp
+        xc = wp.transform(*q[joint_child[j]]) * wp.transform(*joint_X_c[j])
+        err = np.linalg.norm(np.array(wp.transform_get_translation(xc)) - np.array(wp.transform_get_translation(xp)))
+        test.assertLess(err, 1e-3)
+
+
+def test_xpbd_anisotropic_ball_chain_energy_stability(test: TestSolverXPBD, device):
+    model = _build_anisotropic_chain("ball", device)
+    solver = newton.solvers.SolverXPBD(model, iterations=1)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    e0 = _total_mechanical_energy(model, state_0)
+    dt = 1.0 / 960.0
+    for _ in range(960):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+
+    q = state_0.body_q.numpy()
+    qd = state_0.body_qd.numpy()
+    test.assertTrue(np.all(np.isfinite(q)))
+    test.assertTrue(np.all(np.isfinite(qd)))
+
+    e_final = _total_mechanical_energy(model, state_0)
+    test.assertLessEqual(e_final - e0, 0.1)
+
+
+def test_xpbd_anchor_block_solve_with_linear_compliance(test: TestSolverXPBD, device):
+    model = _build_anisotropic_chain("ball", device)
+    solver = newton.solvers.SolverXPBD(model, iterations=4, joint_linear_compliance=1e-5)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    e0 = _total_mechanical_energy(model, state_0)
+    dt = 1.0 / 960.0
+    for _ in range(480):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+
+    test.assertTrue(np.all(np.isfinite(state_0.body_q.numpy())))
+    test.assertTrue(np.all(np.isfinite(state_0.body_qd.numpy())))
+    test.assertLessEqual(_total_mechanical_energy(model, state_0) - e0, 0.1)
+
+
+add_function_test(
+    TestSolverXPBD,
+    "test_xpbd_anisotropic_revolute_chain_energy_stability",
+    test_xpbd_anisotropic_revolute_chain_energy_stability,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_xpbd_anisotropic_ball_chain_energy_stability",
+    test_xpbd_anisotropic_ball_chain_energy_stability,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_xpbd_anchor_block_solve_with_linear_compliance",
+    test_xpbd_anchor_block_solve_with_linear_compliance,
+    devices=devices,
+    check_output=False,
+)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
