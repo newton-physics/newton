@@ -3503,8 +3503,9 @@ class NarrowPhase:
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
                 are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`;
                 outside a graph, each wave synchronizes with the host.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, 256 to 2**30. ``None`` sizes
-                it to the device, capped by what the mesh pairs can produce.
+            mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
+                flat-contact lists together use about 20.25 bytes per edge. ``None`` sizes the
+                lists to the device, capped by the mesh pair bound when available.
         """
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
@@ -4135,7 +4136,8 @@ class NarrowPhase:
                 capacity = min(capacity, self.max_mesh_mesh_pairs * 2 * max_mesh_edges)
             capacity = max(capacity, MESH_SDF_WAVE_CHUNK_EDGES)
         wave = MeshSdfWaveData()
-        wave.chunk_offsets = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
+        # Fused and wave launches are mutually exclusive and share the pair scan buffers.
+        wave.chunk_offsets = self.mesh_mesh_block_offsets
         wave.resume = wp.zeros(_MESH_SDF_WAVE_CULL_WARPS_PER_SM * device.sm_count, dtype=wp.int32, device=device)
         wave.edge = wp.zeros(capacity, dtype=wp.vec2i, device=device)
         wave.midpoint_sdf = wp.zeros(capacity, dtype=float, device=device)
@@ -4150,7 +4152,6 @@ class NarrowPhase:
         wave.flat_capacity = max(1, capacity // 16)
         wave.flat = wp.zeros(wave.flat_capacity, dtype=wp.int32, device=device)
         wave.flat_count = wp.zeros(1, dtype=wp.int32, device=device)
-        self._mesh_sdf_wave_chunk_counts = wp.zeros(self.max_mesh_mesh_pairs + 1, dtype=wp.int32, device=device)
         return wave
 
     def _launch_mesh_sdf_waves(
@@ -4171,11 +4172,19 @@ class NarrowPhase:
         wp.launch(
             mesh_sdf_wave_chunk_counts,
             dim=self.max_mesh_mesh_pairs + 1,
-            inputs=[*pairs, shape_edge_range, recovery, self._mesh_sdf_wave_chunk_counts],
+            inputs=[*pairs, shape_edge_range, recovery, self.mesh_mesh_block_counts],
             device=device,
             record_tape=False,
         )
-        wp.utils.array_scan(self._mesh_sdf_wave_chunk_counts, wave.chunk_offsets, inclusive=False)
+        scan_block_counts(
+            self.shape_pairs_mesh_mesh_count,
+            self.mesh_mesh_block_counts,
+            wave.chunk_offsets,
+            self._mesh_mesh_scan_scratch,
+            self._mesh_mesh_scan_total,
+            device=device,
+            record_tape=False,
+        )
         wp.launch(
             mesh_sdf_wave_start, dim=wave.resume.shape[0], inputs=[*pairs, wave], device=device, record_tape=False
         )

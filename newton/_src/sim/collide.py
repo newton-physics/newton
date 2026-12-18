@@ -2399,14 +2399,16 @@ class CollisionPipeline:
                 :attr:`~newton.Model.soft_contact_max`. Pass ``False`` for a private
                 pipeline, such as a solver's internal one. Defaults to ``True``.
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list
-                instead of one fused kernel; faster when many mesh edges are near other shapes.
+                instead of one fused kernel. This can improve throughput when many mesh edges are
+                near other shapes, but the extra launches and memory traffic can slow some workloads.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
                 are no heightfields. Ignored when ``narrow_phase`` is provided. Graph capture needs
                 :func:`warp.is_conditional_graph_supported`; outside a graph, each wave synchronizes
                 with the host. Contacts equal the fused kernel's only with ``deterministic``.
                 Defaults to ``False``.
-            mesh_sdf_wave_capacity: Edges listed per wave, 20 bytes each, 256 to 2**30. ``None``
-                (default) sizes the list to the device.
+            mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
+                flat-contact lists together use about 20.25 bytes per edge. ``None`` (default)
+                sizes the lists to the device and mesh pair capacity. Only active waves allocate these lists.
 
         .. experimental::
 

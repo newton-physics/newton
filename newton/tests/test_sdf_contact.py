@@ -225,8 +225,10 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
 
 def _collide_fields(pipeline, state, contacts, *, graph=False):
     if graph:
+        # CollisionSubstepScheduler captures collision inside a conditional branch.
+        enabled = wp.ones(1, dtype=wp.int32)
         with wp.ScopedCapture() as capture:
-            pipeline.collide(state, contacts)
+            wp.capture_if(enabled, on_true=lambda: pipeline.collide(state, contacts))
         contacts.rigid_contact_count.zero_()
         wp.capture_launch(capture.graph)
     else:
@@ -237,11 +239,13 @@ def _collide_fields(pipeline, state, contacts, *, graph=False):
 
 
 def test_mesh_sdf_waves_match_fused_kernel(test, device):
-    """Mesh-SDF waves give the fused kernel's contacts, in one wave or many and with flat recovery."""
+    """Compare fused and wave contacts across chunk boundaries, conditional capture and flat recovery."""
     with wp.ScopedDevice(device):
         slab = newton.Mesh.create_box(0.5, 0.5, 0.025, compute_inertia=False)
         box = newton.Mesh.create_box(0.05, 0.05, 0.05)
-        for mesh in (slab, box):
+        # Span multiple 256-edge chunks within a single shape.
+        sphere = newton.Mesh.create_sphere(0.05, num_latitudes=12, num_longitudes=12)
+        for mesh in (slab, box, sphere):
             mesh.build_sdf(max_resolution=32)
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         for _ in range(4):
@@ -251,7 +255,7 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
             for i in range(8):
                 pos = wp.vec3((i % 2) * 0.1 - 0.05, ((i // 2) % 2) * 0.1 - 0.05, 0.048 + (i // 4) * 0.098)
                 rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.1 * i)
-                world.add_shape_mesh(world.add_body(xform=wp.transform(pos, rot)), mesh=box)
+                world.add_shape_mesh(world.add_body(xform=wp.transform(pos, rot)), mesh=sphere if i == 4 else box)
             builder.add_world(world)
         stack = builder.finalize()
 
