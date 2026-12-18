@@ -3895,7 +3895,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
         each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
-        inverse joint-space inertia (including joint, joint-actuator and fixed-tendon armature) at MuJoCo's ``qpos0``,
+        inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``,
         with kinematic DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -|kd|``) lets a later
         solver keep these gains and respect subsequent ``joint_target_kd`` edits. ``dynamic_dofs`` limits the drives
         resolved to those on the masked DOFs. The model is left unchanged; the caller publishes the result.
@@ -4008,7 +4008,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     # MuJoCo applies it in its own free joint coordinates, which Newton's do not match.
                     raise ValueError(f"SolverSteel: armature of MuJoCo actuator {row} on a FREE joint is not supported")
                 mass_matrix[art, indices, indices] += inertia
-        # MuJoCo adds a fixed tendon's armature as armature * c c^T over its DOFs, c being its joint coefficients.
+        # MuJoCo resolves against tendon armature too, which SolverSteel does not apply in its step, so no gain matches
+        # both; a driven articulation with tendon armature is rejected.
         tendon_armature = getattr(attrs, "tendon_armature", None)
         if int(model.custom_frequency_counts.get("mujoco:tendon", 0)) and tendon_armature is not None:
             driven = {
@@ -4024,33 +4025,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             has_joints = int(model.custom_frequency_counts.get("mujoco:tendon_joint", 0)) > 0
             has_wraps = int(model.custom_frequency_counts.get("mujoco:tendon_wrap", 0)) > 0
             tendon_joint = attrs.tendon_joint.numpy() if has_joints else np.zeros(0, np.int32)
-            tendon_dof = attrs.tendon_joint_dof.numpy() if has_joints else np.zeros(0, np.int32)
-            coef = attrs.tendon_coef.numpy().astype(np.float64) if has_joints else np.zeros(0)
             wrap_owner = attrs.tendon_wrap_articulation.numpy() if has_wraps else np.zeros(0, np.int32)
             for tendon in np.flatnonzero(tendon_armature != 0.0):
                 if tendon_type[tendon] != 0:
                     owners = {int(tendon_owner[tendon])}
                     owners.update(wrap_owner[int(wrap_adr[tendon]) : int(wrap_adr[tendon] + wrap_num[tendon])].tolist())
-                    if not owners.isdisjoint(driven):
-                        raise ValueError(
-                            f"SolverSteel: dampratio with spatial tendon {tendon}'s armature is not supported"
-                        )
-                    continue
-                entries = np.arange(int(joint_adr[tendon]), int(joint_adr[tendon] + joint_num[tendon]))
-                entries = entries[tendon_joint[entries] >= 0]
-                joints = tendon_joint[entries]
-                owners = set(joint_articulation[joints].tolist())
-                if owners.isdisjoint(driven):
-                    continue
-                if len(owners) != 1:
-                    raise ValueError(
-                        f"SolverSteel: dampratio with tendon {tendon}'s armature across articulations is not supported"
-                    )
-                art = owners.pop()
-                dofs = np.where(tendon_dof[entries] >= 0, tendon_dof[entries], joint_qd_start[joints])
-                c = np.zeros(mass_matrix.shape[1])
-                np.add.at(c, dofs - joint_qd_start[articulation_start[art]], coef[entries])
-                mass_matrix[art] += float(tendon_armature[tendon]) * np.outer(c, c)
+                else:
+                    joints = tendon_joint[int(joint_adr[tendon]) : int(joint_adr[tendon] + joint_num[tendon])]
+                    owners = set(joint_articulation[joints[joints >= 0]].tolist())
+                if not owners.isdisjoint(driven):
+                    raise ValueError(f"SolverSteel: dampratio beside tendon {tendon}'s armature is not supported")
         # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
         for row, base_dof, ratio in drives:
