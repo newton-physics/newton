@@ -1,0 +1,1 @@
+Keep the `dampratio` placeholder that `SolverMuJoCo` consumes nonpositive when the copied `joint_target_kd` is negative, so a later solver does not resolve a zeroed axis of the same ball or free drive again.
