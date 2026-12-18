@@ -605,7 +605,9 @@ each negative group that :meth:`~newton.ModelBuilder.add_mjcf` compiled in the c
 already used by a shape the copy can collide with is renumbered to the smallest unused negative
 group. Negative groups assigned by hand are kept, also when assigned to imported shapes after
 :meth:`~newton.ModelBuilder.add_mjcf`, and copies in separate worlds keep their groups unless
-global shapes use them. A group that also contains a hand-set shape is treated as hand-set.
+global shapes use them. A group that also contains a hand-set shape is treated as hand-set. A
+shape whose hand-assigned group equals the one :meth:`~newton.ModelBuilder.add_mjcf` compiled
+for it still counts as compiled.
 
 **Self-collision within articulations**
 
