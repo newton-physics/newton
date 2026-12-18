@@ -682,6 +682,7 @@ to twice the timestep.
 The two shapes' ``kf`` values combine with the usual priority weighting:
 the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
+Contacts of an explicit :ref:`contact pair <mujoco-contact-pairs>` ignore ``kf``.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
 ``solref``. The mapping is independent of the shape's ``solref_mode`` above,
@@ -1300,6 +1301,8 @@ currently remains single-contact for cylinder--box;
 see :ref:`Geometry Pair Contact Behavior`.
 
 
+.. _mujoco-contact-pairs:
+
 Contact pairs
 -------------
 
@@ -1710,7 +1713,8 @@ rolling friction still requires ``condim`` 6 even without torsion. The solver
 checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
 Any positive per-contact friction scale leaves zero sliding friction at zero.
 The pyramidal force-space normal gain uses the reduced ``condim``, which can
-change the normal response.
+change the normal response. Contacts of an explicit
+:ref:`contact pair <mujoco-contact-pairs>` keep the pair's ``condim`` and friction.
 
 
 Unsupported MuJoCo features

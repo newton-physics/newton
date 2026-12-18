@@ -922,6 +922,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
             friction = wp.max(pair_friction[worldid % pair_friction.shape[0], pairid], vec5(MJ_MINMU))
             friction[0] = friction[0] * friction_scale
             friction[1] = friction[1] * friction_scale
+            if not is_elliptic and condim > 1:
+                friction[0] = wp.max(MJ_MINMU, friction[0])
+                friction[1] = wp.max(MJ_MINMU, friction[1])
         elif shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
