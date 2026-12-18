@@ -1184,6 +1184,7 @@ def load_meshes_from_file(
     override_color: np.ndarray | list[float] | tuple[float, float, float] | None = None,
     override_texture: np.ndarray | str | None = None,
     compute_inertia: bool = True,
+    triangulate_obj_like_mujoco: bool = False,
 ) -> list[Mesh]:
     """Load meshes from a file using trimesh and capture texture data if present.
 
@@ -1194,6 +1195,8 @@ def load_meshes_from_file(
         override_color: Optional base color override (RGB).
         override_texture: Optional texture path/URL or image override.
         compute_inertia: If True, compute each mesh's unit-density mass properties.
+        triangulate_obj_like_mujoco: If True, split OBJ polygon faces like MuJoCo's OBJ loader instead
+            of into fans, so that faces that are not planar give MuJoCo's mass properties.
 
     Returns:
         List of Mesh objects.
@@ -1398,9 +1401,9 @@ def load_meshes_from_file(
                 category=DeprecationWarning,
                 module=r"^collada\.",
             )
-            tri = _load_trimesh(filename, force="mesh")
+            tri = _load_trimesh(filename, force="mesh", triangulate_obj_like_mujoco=triangulate_obj_like_mujoco)
     else:
-        tri = _load_trimesh(filename, force="mesh")
+        tri = _load_trimesh(filename, force="mesh", triangulate_obj_like_mujoco=triangulate_obj_like_mujoco)
     tri_meshes = tri.geometry.values() if hasattr(tri, "geometry") else [tri]
 
     meshes = []
