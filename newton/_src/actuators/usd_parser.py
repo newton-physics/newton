@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import enum
+import inspect
 import logging
 import re
 import threading
@@ -305,11 +306,11 @@ def _resolve_neural_control(kwargs: dict[str, Any]) -> type[ActuatorControlBase]
 
 
 def _accepted_arguments(cls) -> set[str] | None:
-    """Return the keywords *cls* accepts, as ``resolve_arguments({})`` returns them, or ``None`` if it needs arguments."""
-    try:
-        return set(cls.resolve_arguments({}))
-    except (ValueError, KeyError, TypeError, NotImplementedError):
+    """Return the parameters of the constructor of *cls*, or ``None`` if it takes arbitrary keywords."""
+    parameters = inspect.signature(cls).parameters.values()
+    if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters):
         return None
+    return {parameter.name for parameter in parameters if parameter.kind is not parameter.VAR_POSITIONAL}
 
 
 def _get_requirements(prim) -> list[str]:
@@ -421,8 +422,9 @@ def _load_actuator_plugins() -> None:
     with _actuator_plugins_lock:
         if _actuator_plugins["loaded"]:
             return
+        discovered = entry_points(group=ACTUATOR_ENTRY_POINT_GROUP)
         _actuator_plugins["loaded"] = True
-        for entry_point in entry_points(group=ACTUATOR_ENTRY_POINT_GROUP):
+        for entry_point in discovered:
             registry = dict(_SCHEMA_REGISTRY)
             try:
                 entry_point.load()()
@@ -497,7 +499,7 @@ def register_actuator_component(
             ``newton:`` attributes if *schema_name* is not registered with USD.
 
             Several schemas may share a namespace: each component receives the
-            attributes whose keywords its ``resolve_arguments({})`` returns.
+            attributes whose keywords are parameters of its constructor.
 
             .. experimental::
 

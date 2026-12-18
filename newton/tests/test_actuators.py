@@ -6378,7 +6378,7 @@ def Xform "World"
 
     @requires("pxr.Usd")
     def test_usd_unknown_vendor_schema_names_requirement(self):
-        """An unknown vendor schema warns with the packages the prim requires."""
+        """Report the required packages for an unknown vendor schema."""
         from pxr import UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -6393,7 +6393,7 @@ def Xform "World"
 
     @requires("pxr.Usd")
     def test_installed_actuator_package_is_discovered(self):
-        """An installed package's entry point registers its components; a failing one is logged."""
+        """Discover installed components and log failing entry points."""
         import importlib  # noqa: PLC0415
         import sys  # noqa: PLC0415
 
@@ -6432,7 +6432,7 @@ def Xform "World"
 
     @requires("pxr.Usd")
     def test_usd_registered_component_namespace(self):
-        """Components registered with a shared namespace read the attributes they accept without a USD schema definition."""
+        """Read the accepted attributes of components sharing a namespace without a USD schema definition."""
         from pxr import Sdf, UsdPhysics
 
         from newton._src.actuators import usd_parser  # noqa: PLC0415
@@ -6463,6 +6463,10 @@ def Xform "World"
             parsed = parse_actuator_prim(prim)
         self.assertEqual(parsed.control_kwargs, {"kp": 12.0, "kd": 3.0})
         self.assertEqual(parsed.component_specs, [(ClampingMaxEffort, {"max_effort": 5.0})])
+        self.assertLessEqual(
+            {"kt_estimate", "resistance_estimate", "voltage_estimate"},
+            usd_parser._accepted_arguments(ClampingCurrentDuty),
+        )
 
     @requires("pxr.Usd")
     def test_usd_registered_sensor_joint_relationship(self):

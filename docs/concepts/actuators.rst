@@ -1361,8 +1361,8 @@ With a namespace, the parser passes the authored attributes in that namespace
 to the component, e.g. ``custom:kpVel`` as ``kp_vel``. The schema then does not
 need to be registered with USD, so parsing does not depend on when USD plugins
 are loaded. Several components may share a namespace: each receives the
-attributes it accepts, as its ``resolve_arguments({})`` returns them, and the
-import warns about attributes that no component accepts. The schema names use
+attributes it accepts, i.e. the parameters of its constructor, and the import
+warns about attributes that no component accepts. The schema names use
 the vendor's own prefix, e.g. ``CustomCascadeControlAPI``; the ``Newton``
 prefix is reserved for Newton's schemas.
 
