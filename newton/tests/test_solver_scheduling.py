@@ -381,6 +381,27 @@ class TestSolverScheduling(unittest.TestCase):
                 self.assertEqual(visits, sorted(visits))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_island_order(self):
+        """List islands by ascending job count."""
+        device = wp.get_device("cuda:0")
+        # Interleaved islands of three, one and two jobs.
+        pairs = [(2, 3), (0, 1), (6, 7), (3, 4), (7, 8), (4, 5)]
+        n = len(pairs)
+        a, b = np.asarray(pairs, dtype=np.int32).T
+        g = GridColoring(n, 9, 16, device, island_start=0)
+        arrays = [wp.array(v, dtype=int, device=device) for v in ([n], np.arange(n), a, b, np.ones(n))]
+        outputs = [wp.zeros(k, dtype=int, device=device) for k in (n, n, n, 18, n)]
+        g.build(*arrays, *outputs)
+        starts, ends = g.islands.starts.numpy(), g.islands.ends.numpy()
+        sizes = []
+        for start in starts[1 : starts[0] + 1]:
+            stop = start
+            while ends[stop] >= 0:
+                stop = ends[stop]
+            sizes.append(-ends[stop] - start)
+        self.assertEqual(sizes, [1, 2, 3])
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_adaptive_island_tail(self):
         """Replay the same graph as a star grows past the island budget and shrinks again."""
         if not wp.is_conditional_graph_supported():

@@ -262,7 +262,7 @@ def _scatter(
 
 @wp.struct
 class IslandColors:
-    """One block per island. Each color ends at abs(ends[start]), negative for the last color."""
+    """One block per island, shortest first. Each color ends at abs(ends[start]), negative for the last color."""
 
     keys: wp.array[wp.int64]  # Sorted by island root in the high 32 bits.
     starts: wp.array[int]
@@ -325,8 +325,20 @@ def _tail_keys(
         order[i] = i
 
 
+# Islands are ordered by job count, counted up to this many jobs.
+_ISLAND_SIZE_BUCKETS = 64
+
+
 @wp.kernel
-def _tail_ranges(overflow: int, plan: IslandColors, limit: int, large: wp.array[int]):
+def _tail_ranges(
+    overflow: int,
+    plan: IslandColors,
+    limit: int,
+    large: wp.array[int],
+    found: wp.array[int],
+    found_size: wp.array[int],
+    bucket_counts: wp.array[int],
+):
     keys = plan.keys
     i = wp.tid()
     if keys[i] == wp.int64(9223372036854775807):
@@ -342,7 +354,13 @@ def _tail_ranges(overflow: int, plan: IslandColors, limit: int, large: wp.array[
             wp.atomic_max(large, 0, 1)
         return
     if first:
-        plan.starts[1 + wp.atomic_add(plan.starts, 0, 1)] = i
+        size = int(1)
+        while size < _ISLAND_SIZE_BUCKETS and i + size < plan.ends.shape[0] and keys[i + size] >> wp.int64(32) == root:
+            size += 1
+        island = wp.atomic_add(plan.starts, 0, 1)
+        found[island] = i
+        found_size[island] = size
+        wp.atomic_add(bucket_counts, size, 1)
     elif not serial and keys[i - 1] == keys[i]:
         return
     end = i + 1
@@ -353,6 +371,25 @@ def _tail_ranges(overflow: int, plan: IslandColors, limit: int, large: wp.array[
             return
         end += 1
     plan.ends[i] = -end
+
+
+@wp.kernel
+def _order_islands(plan: IslandColors, found: wp.array[int], found_size: wp.array[int], bucket_counts: wp.array[int]):
+    """List the islands by ascending job count, the length of each island's serial path.
+
+    Resident island blocks share their multiprocessor's issue rate. Short islands retire first and leave the long
+    serial paths a less crowded multiprocessor; in the warehouse scenes this beat longest-first and arbitrary order.
+    """
+    island = wp.tid()
+    if island >= plan.starts[0]:
+        return
+    size = found_size[island]
+    position = int(0)
+    for smaller in range(1, size):
+        position += bucket_counts[smaller]
+    # The second half counts the islands already placed in each bucket.
+    position += wp.atomic_add(bucket_counts, _ISLAND_SIZE_BUCKETS + 1 + size, 1)
+    plan.starts[1 + position] = found[island]
 
 
 class GridColoring:
@@ -432,6 +469,10 @@ class GridColoring:
             self.parent = wp.empty(nodes, dtype=int, device=device)
             self.islands = IslandColors()
             self.islands.starts = wp.zeros(nodes + 1, dtype=int, device=device)
+            # Each island's first job and size before ordering, and per size its count and placements.
+            self._found = wp.empty(nodes, dtype=int, device=device)
+            self._found_size = wp.empty(nodes, dtype=int, device=device)
+            self._size_counts = wp.zeros(2 * (_ISLAND_SIZE_BUCKETS + 1), dtype=int, device=device)
             self.islands.keys = self.keys
             self.islands.jobs = self.values
             self.islands.ends = self.scratch_values
@@ -662,6 +703,7 @@ class GridColoring:
             if self.large_island is not None:
                 self.large_island.zero_()
             self.islands.starts.zero_()
+            self._size_counts.zero_()
             wp.launch(reset_islands, dim=len(self.parent), inputs=[self.parent], device=self.device)
             wp.launch(
                 _join_tail,
@@ -692,6 +734,20 @@ class GridColoring:
             wp.launch(
                 _tail_ranges,
                 dim=self.capacity,
-                inputs=[self.colors, self.islands, self.island_limit or 0, self.large_island],
+                inputs=[
+                    self.colors,
+                    self.islands,
+                    self.island_limit or 0,
+                    self.large_island,
+                    self._found,
+                    self._found_size,
+                    self._size_counts,
+                ],
+                device=self.device,
+            )
+            wp.launch(
+                _order_islands,
+                dim=len(self._found),
+                inputs=[self.islands, self._found, self._found_size, self._size_counts],
                 device=self.device,
             )
