@@ -226,7 +226,7 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
         pipeline = newton.CollisionPipeline(builder.finalize())
         test.assertEqual(pipeline.narrow_phase.tile_size_mesh_mesh, 128)
 
-        # A single detailed environment among many small texture meshes.
+        # Small texture meshes querying one detailed environment select two-warp blocks that cull edge clusters.
         sphere = newton.Mesh.create_sphere(1.0, num_latitudes=80, num_longitudes=64)
         sphere.build_sdf(max_resolution=32)
         box.build_sdf(max_resolution=32)

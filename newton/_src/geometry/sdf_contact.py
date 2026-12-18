@@ -77,7 +77,7 @@ MESH_SDF_BLOCK_DIM = 128
 MESH_SDF_CUDA_BLOCK_DIM = 32
 MESH_SDF_CUDA_BLOCK_MAX_EDGES = 1024
 
-# One block can test a window of this many edges in one cluster pass.
+# A two-warp block tests one edge per thread, so one bounds test culls a whole pass.
 _EDGE_CLUSTER_SIZE = 64
 MESH_SDF_CLUSTER_MIN_EDGES = MESH_SDF_BLOCK_DIM * _EDGE_CLUSTER_SIZE
 

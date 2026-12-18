@@ -2219,7 +2219,6 @@ def test_collision_filter_consistent_across_broadphases(test, device):
         for name, pairs in [("EXPLICIT", pairs_explicit), ("NXN", pairs_nxn), ("SAP", pairs_sap)]:
             test.assertNotIn(excluded, pairs, f"Excluded pair {excluded} must not appear in {name} contacts")
 
-        # All broad phases must report the same set of contacting pairs
         test.assertEqual(pairs_explicit, pairs_nxn, "EXPLICIT and NXN should produce the same contact pairs")
         test.assertEqual(pairs_explicit, pairs_sap, "EXPLICIT and SAP should produce the same contact pairs")
 
