@@ -295,9 +295,9 @@ class SensorCamera:
                 .. experimental::
                     This deformable-visual option may change without a formal
                     deprecation cycle.
-            shape_group: Shape group to render, which must have a shape BVH (see
+            shape_group: Shape group to render, which must be in the shape BVH (see
                 :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
-                ``None`` for the shapes of :attr:`~newton.Model.bvh_shapes`. Requires ``backend="warp"``;
+                ``None`` for the shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`. Requires ``backend="warp"``;
                 see :ref:`shape-groups`.
         """
         self.default_clear_data: ClearData = default_clear_data if default_clear_data is not None else ClearData()

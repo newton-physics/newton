@@ -2186,7 +2186,7 @@ class TestSensorCamera(unittest.TestCase):
         self.assertEqual((lit_index, shadowed_index), (box, box))
         self.assertTrue(np.all(shadowed < lit))
 
-        with self.assertRaisesRegex(ValueError, "'markers' has no shape BVH"):
+        with self.assertRaisesRegex(ValueError, "'markers' is not in the shape BVH"):
             SensorCamera(model, shape_group="markers")
         with self.assertRaisesRegex(ValueError, "OptiX camera backend does not support shape_group"):
             SensorCamera(model, shape_group="no_markers", backend="optix")

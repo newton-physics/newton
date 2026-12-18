@@ -179,28 +179,29 @@ BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    leaf_shapes: wp.array[wp.uint32],
+    members: wp.array[wp.uint32],
     flags_mask: wp.int32,
     shape_variant_row: wp.array[wp.bool],
     shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_opacity: wp.array[wp.float32],
-    out_leaf_shapes: wp.array[wp.uint32],
+    out_leaves: wp.array[wp.uint32],
 ):
-    """Copy the leaf shapes, marking variant rows that are empty, or hold a shape with none of
+    """Copy ``members``, also marking variant rows that are empty, or hold a shape with none of
     ``flags_mask`` if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`."""
     tid = wp.tid()
-    shape = leaf_shapes[tid]
-    s = wp.int32(shape)
-    active = True
-    if shape_variant_row[s]:
-        active = shape_variant_shape[s] >= 0
-        if active and flags_mask != 0:
-            flags = shape_flags[s]
-            if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
-                flags = flags & ~_SHAPE_FLAG_VISIBLE
-            active = (flags & flags_mask) != 0
-    out_leaf_shapes[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+    shape = members[tid]
+    active = shape != BVH_SHAPE_INACTIVE
+    if active:
+        s = wp.int32(shape)
+        if shape_variant_row[s]:
+            active = shape_variant_shape[s] >= 0
+            if active and flags_mask != 0:
+                flags = shape_flags[s]
+                if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
+                    flags = flags & ~_SHAPE_FLAG_VISIBLE
+                active = (flags & flags_mask) != 0
+    out_leaves[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)
@@ -402,40 +403,37 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
 
 
 @dataclass
-class ShapeBvh:
-    """BVH over some of a model's shapes, grouped by world."""
+class ShapeBvhLeaves:
+    """Leaves of :attr:`Model.bvh_shapes <newton.Model.bvh_shapes>` that a query visits."""
 
-    shapes: wp.array[wp.uint32]
-    """Shape of each leaf."""
+    members: wp.array[wp.uint32]
+    """Shape of each BVH leaf in the query, :data:`BVH_SHAPE_INACTIVE` for the others."""
     leaves: wp.array[wp.uint32]
-    """:attr:`shapes` with variant rows that queries skip replaced by :data:`BVH_SHAPE_INACTIVE`."""
+    """:attr:`members` with the variant rows that queries skip now also marked inactive."""
     flags: int
     """:class:`~newton.ShapeFlags` a variant row must hold one of to be queried, or ``0`` for any."""
-    bvh: wp.Bvh | None = None
-    """The BVH, or ``None`` without leaves."""
-    group_roots: wp.array[wp.int32] | None = None
-    """Root of each world's leaves, shape ``[world_count + 1]`` (last slot is global); ``-1`` if none."""
+    count: int
+    """Number of member leaves."""
     world_leaves: wp.array[wp.int32] | None = None
-    """Leaf of each world's only shape, like :attr:`group_roots` (``-1`` if none), if no world has more
-    than one; ray queries then test it without traversing the BVH."""
+    """BVH leaf of each world's only member shape, shape ``[world_count + 1]`` (last slot is global;
+    ``-1`` if none), if no world has more than one; ray queries then test it without traversal."""
 
 
 def compute_shape_bvh_bounds_launch(
     model: Model,
-    leaf_shapes: wp.array[wp.uint32],
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
     groups: wp.array[wp.int32],
 ) -> None:
-    """Launch the shape BVH bounds kernel for the shapes of ``leaf_shapes`` into ``lowers``/``uppers``/``groups``."""
+    """Launch the shape BVH bounds kernel into the provided ``lowers``/``uppers``/``groups`` arrays."""
     wp.launch(
         kernel=compute_shape_bvh_bounds,
-        dim=leaf_shapes.shape[0],
+        dim=model.bvh_shape_count_enabled,
         inputs=[
-            leaf_shapes.shape[0],
+            model.bvh_shape_count_enabled,
             model.world_count + 1,
             model.shape_world,
-            leaf_shapes,
+            model.bvh_shape_enabled,
             model.shape_type,
             model.shape_scale,
             model.bvh_shape_world_transforms,

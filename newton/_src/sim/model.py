@@ -46,7 +46,7 @@ _COLLISION_EDGE_DEPRECATION_MSG = (
 if TYPE_CHECKING:
     from ..actuators.actuator import Actuator
     from ..actuators.power_supplies import PowerSupplyBase
-    from ..geometry.bvh import ShapeBvh
+    from ..geometry.bvh import ShapeBvhLeaves
     from ..geometry.optix import OptixShapes
     from ..utils.heightfield import HeightfieldData
 
@@ -1260,10 +1260,8 @@ class Model:
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
         self.bvh_shape_count_enabled: int = 0
         """Number of shapes included in the shape BVH."""
-        self._bvh_shape_bvhs: list[ShapeBvh] = []
-        """Distinct shape BVHs, :attr:`bvh_shapes` first; built by :meth:`bvh_build_shapes`."""
-        self._bvh_shape_groups: dict[str, ShapeBvh] = {}
-        """Shape BVH of each shape group built by :meth:`bvh_build_shapes`."""
+        self._bvh_shape_leaves: dict[str | None, ShapeBvhLeaves] = {}
+        """Leaves of :attr:`bvh_shapes` that queries of each shape group, or ``None`` for unlimited ones, visit."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
@@ -2395,8 +2393,8 @@ class Model:
                 Warp's device-dependent default. Must be ``None`` with ``backend="optix"``.
             shape_flags: Mask of :class:`~newton.ShapeFlags`; a shape is
                 included in the BVH if any of its flags are set in the mask.
-            shape_groups: Shape groups that get a BVH of their own, which queries limited to the
-                group traverse; see :ref:`shape-groups`. Requires ``backend="warp"``.
+            shape_groups: Shape groups that queries can be limited to; the BVH also holds their
+                shapes. See :ref:`shape-groups`. Requires ``backend="warp"``.
             backend: ``"warp"`` builds :attr:`bvh_shapes`; ``"optix"`` builds
                 :attr:`optix_shapes` (experimental).
             optix_extent: Half-width [m] of the region each world's shapes may occupy with
@@ -2430,7 +2428,6 @@ class Model:
         from ..geometry.bvh import (  # noqa: PLC0415
             BVH_SHAPE_TYPES,
             SHAPE_BOUNDS_BLOCK_DIM,
-            ShapeBvh,
             compute_bvh_group_roots,
             compute_shape_bvh_bounds_launch,
             compute_shape_local_bounds,
@@ -2482,57 +2479,81 @@ class Model:
             self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32),
         )
         supported = np.isin(self.shape_type.numpy(), BVH_SHAPE_TYPES)
-        default_leaves = np.flatnonzero(supported & ((flags & int(shape_flags)) != 0))
-        # Flags only matter to variant rows; groups with the same leaves and flags share a BVH.
+        # The BVH holds the shapes of every query; flags only matter to variant rows.
         flags_mask = -1 if self._has_variant_rows else 0
-        group_keys = {}
+        queries = {None: (supported & ((flags & int(shape_flags)) != 0), int(shape_flags) & flags_mask)}
         for name in shape_groups:
             group = self._shape_groups[name]
-            leaves = group.shapes[supported[group.shapes]].astype(np.int64)
-            group_keys[name] = (leaves.tobytes(), group.flags & flags_mask)
-        plans = dict.fromkeys([(default_leaves.tobytes(), int(shape_flags) & flags_mask), *group_keys.values()])
-
+            members = np.zeros(shape_count, dtype=bool)
+            members[group.shapes] = True
+            queries[name] = (members & supported, group.flags & flags_mask)
+        shapes = np.flatnonzero(np.logical_or.reduce([members for members, _ in queries.values()]))
+        self.bvh_shape_enabled = wp.array(shapes.astype(np.uint32), dtype=wp.uint32, device=device)
+        self.bvh_shape_count_enabled = len(shapes)
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
-        compute_shape_world_transforms_launch(self, state)
-        shape_worlds = self.shape_world.numpy()
-        shape_worlds = np.where(shape_worlds < 0, self.world_count, shape_worlds)
-        for key in plans:
-            leaves, flags_mask = key
-            shapes = wp.array(np.frombuffer(leaves, dtype=np.int64), dtype=wp.uint32, device=device)
-            shape_bvh = ShapeBvh(
-                shapes=shapes,
-                leaves=wp.empty_like(shapes) if self._has_variant_rows else shapes,
-                flags=flags_mask,
-            )
-            leaf_count = shapes.shape[0]
-            if leaf_count:
-                lowers = wp.zeros(leaf_count, dtype=wp.vec3f, device=device)
-                uppers = wp.zeros(leaf_count, dtype=wp.vec3f, device=device)
-                groups = wp.zeros(leaf_count, dtype=wp.int32, device=device)
-                compute_shape_bvh_bounds_launch(self, shapes, lowers, uppers, groups)
-                shape_bvh.bvh = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
-                shape_bvh.group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
-                wp.launch(
-                    kernel=compute_bvh_group_roots,
-                    dim=world_count_total,
-                    inputs=[shape_bvh.bvh.id, shape_bvh.group_roots],
-                    device=device,
-                )
-                leaf_worlds = shape_worlds[np.frombuffer(leaves, dtype=np.int64)]
-                if np.bincount(leaf_worlds, minlength=world_count_total).max() <= 1:
-                    world_leaves = np.full(world_count_total, -1, dtype=np.int32)
-                    world_leaves[leaf_worlds] = np.arange(leaf_count, dtype=np.int32)
-                    shape_bvh.world_leaves = wp.array(world_leaves, dtype=wp.int32, device=device)
-            plans[key] = shape_bvh
 
-        self._bvh_shape_bvhs = list(plans.values())
-        self._bvh_shape_groups = {name: plans[key] for name, key in group_keys.items()}
-        default = self._bvh_shape_bvhs[0]
-        self.bvh_shapes = default.bvh
-        self.bvh_shapes_group_roots = default.group_roots
-        self.bvh_shape_enabled = default.shapes
-        self.bvh_shape_count_enabled = default.shapes.shape[0]
+        # Each query visits the leaves of its shapes; queries with the same leaves and flags share them.
+        leaf_worlds = self.shape_world.numpy()[shapes]
+        leaf_worlds[leaf_worlds < 0] = self.world_count
+        shared = {}
+        self._bvh_shape_leaves = {}
+        for name, (members, query_flags) in queries.items():
+            is_member = members[shapes]
+            key = (is_member.tobytes(), query_flags)
+            if key not in shared:
+                shared[key] = self._query_bvh_shape_leaves(shapes, is_member, query_flags, leaf_worlds)
+            self._bvh_shape_leaves[name] = shared[key]
+
+        if self.bvh_shape_count_enabled == 0:
+            # drop any BVH from a previous build, it would index stale shapes
+            self.bvh_shapes = None
+            self.bvh_shapes_group_roots = None
+            return
+
+        compute_shape_world_transforms_launch(self, state)
+
+        lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
+        uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
+        groups = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
+        compute_shape_bvh_bounds_launch(self, lowers, uppers, groups)
+        self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
+
+        self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
+        wp.launch(
+            kernel=compute_bvh_group_roots,
+            dim=world_count_total,
+            inputs=[self.bvh_shapes.id, self.bvh_shapes_group_roots],
+            device=device,
+        )
         self._mark_inactive_bvh_shapes()
+
+    def _query_bvh_shape_leaves(
+        self, shapes: np.ndarray, is_member: np.ndarray, flags: int, leaf_worlds: np.ndarray
+    ) -> ShapeBvhLeaves:
+        """Leaves of the shape BVH, which holds ``shapes``, that a query of the shapes ``is_member`` selects visits."""
+        from ..geometry.bvh import ShapeBvhLeaves  # noqa: PLC0415
+
+        device = self.device
+        leaves = np.flatnonzero(is_member)
+        if len(leaves) == len(shapes):
+            members = self.bvh_shape_enabled
+        else:
+            members = wp.array(
+                np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32), dtype=wp.uint32, device=device
+            )
+        world_leaves = None
+        world_count_total = self.world_count + 1
+        if len(leaves) and np.bincount(leaf_worlds[leaves], minlength=world_count_total).max() <= 1:
+            table = np.full(world_count_total, -1, dtype=np.int32)
+            table[leaf_worlds[leaves]] = leaves
+            world_leaves = wp.array(table, dtype=wp.int32, device=device)
+        return ShapeBvhLeaves(
+            members=members,
+            leaves=wp.empty_like(members) if self._has_variant_rows else members,
+            flags=flags,
+            count=len(leaves),
+            world_leaves=world_leaves,
+        )
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
         """Refit the shape BVH stored on this model for the current state.
@@ -2540,9 +2561,8 @@ class Model:
         The shape BVH is built automatically by :meth:`ModelBuilder.finalize`.
         Manually populated models must call :meth:`bvh_build_shapes` first.
         Updates world-space shape transforms from ``state.body_q`` and refits
-        the BVH in place, along with the BVHs of shape groups (see :meth:`bvh_build_shapes`),
-        and marks the leaves of empty variant rows (see :meth:`select_body_variants`) so that
-        ray queries skip them.
+        the BVH in place, and marks the leaves of empty variant rows (see
+        :meth:`select_body_variants`) so that ray queries skip them.
 
         With ``backend="optix"``, refits :attr:`optix_shapes` instead, which must have been built
         with ``bvh_build_shapes(state, backend="optix")``. The OptiX refit cannot be recorded in a
@@ -2575,44 +2595,40 @@ class Model:
             return
         if self.bvh_shape_enabled is None:
             raise RuntimeError("Model.bvh_refit_shapes() requires Model.bvh_build_shapes() to have been called first.")
-        shape_bvhs = [shape_bvh for shape_bvh in self._bvh_shape_bvhs if shape_bvh.shapes.shape[0]]
-        if not shape_bvhs:
+        if self.bvh_shape_count_enabled == 0:
             return
-        if any(shape_bvh.bvh is None for shape_bvh in shape_bvhs):
+        if self.bvh_shapes is None:
             raise RuntimeError("Model.bvh_refit_shapes() requires Model.bvh_build_shapes() to have been called first.")
 
         compute_shape_world_transforms_launch(self, state)
-        for shape_bvh in shape_bvhs:
-            bvh = shape_bvh.bvh
-            compute_shape_bvh_bounds_launch(self, shape_bvh.shapes, bvh.lowers, bvh.uppers, bvh.groups)
-            bvh.refit()
+        compute_shape_bvh_bounds_launch(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers, self.bvh_shapes.groups)
+        self.bvh_shapes.refit()
         self._mark_inactive_bvh_shapes()
 
     def _mark_inactive_bvh_shapes(self) -> None:
         """Mark the BVH leaves of variant rows queries skip now, on the device so it also works in CUDA graphs."""
         from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
 
-        if not self._has_variant_rows:
+        if not self._has_variant_rows or self.bvh_shape_count_enabled == 0:
             return
         opacity = (
             self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
         )
-        for shape_bvh in self._bvh_shape_bvhs:
-            if shape_bvh.shapes.shape[0]:
-                wp.launch(
-                    mark_inactive_bvh_shapes,
-                    dim=shape_bvh.shapes.shape[0],
-                    inputs=[
-                        shape_bvh.shapes,
-                        shape_bvh.flags,
-                        self._shape_variant_row,
-                        self._shape_variant_shape,
-                        self.shape_flags,
-                        opacity,
-                    ],
-                    outputs=[shape_bvh.leaves],
-                    device=self.device,
-                )
+        for leaves in {id(leaves): leaves for leaves in self._bvh_shape_leaves.values()}.values():
+            wp.launch(
+                mark_inactive_bvh_shapes,
+                dim=self.bvh_shape_count_enabled,
+                inputs=[
+                    leaves.members,
+                    leaves.flags,
+                    self._shape_variant_row,
+                    self._shape_variant_shape,
+                    self.shape_flags,
+                    opacity,
+                ],
+                outputs=[leaves.leaves],
+                device=self.device,
+            )
 
     def _shape_group(self, name: str) -> ShapeGroup:
         """Shape group ``name``."""
@@ -2622,23 +2638,21 @@ class Model:
             raise ValueError(f"Unknown shape group {name!r}; known shape groups: {known}.")
         return group
 
-    def _shape_bvh(self, shape_group: str | None) -> ShapeBvh:
-        """Shape BVH that queries limited to ``shape_group`` traverse, or the default BVH for ``None``."""
-        if shape_group is not None:
-            self._shape_group(shape_group)
-            shape_bvh = self._bvh_shape_groups.get(shape_group)
-            if shape_bvh is None:
-                raise ValueError(
-                    f"Shape group {shape_group!r} has no shape BVH; add it to ModelBuilder.default_bvh_cfg.shape_groups "
-                    "or pass it to Model.bvh_build_shapes(shape_groups=...)."
-                )
-            return shape_bvh
-        if not self._bvh_shape_bvhs:
+    def _shape_bvh_leaves(self, shape_group: str | None) -> ShapeBvhLeaves:
+        """Leaves of :attr:`bvh_shapes` that queries limited to ``shape_group``, or unlimited for ``None``, visit."""
+        leaves = self._bvh_shape_leaves.get(shape_group)
+        if leaves is not None:
+            return leaves
+        if shape_group is None:
             raise RuntimeError(
                 "Shape queries require a shape BVH built for the queried state. ModelBuilder.finalize() builds one "
                 "for the initial state; call model.bvh_build_shapes(state) for manually populated models."
             )
-        return self._bvh_shape_bvhs[0]
+        self._shape_group(shape_group)
+        raise ValueError(
+            f"Shape group {shape_group!r} is not in the shape BVH; add it to ModelBuilder.default_bvh_cfg.shape_groups "
+            "or pass it to Model.bvh_build_shapes(shape_groups=...)."
+        )
 
     def _optix_build_shapes(self, state: State, shape_flags: ShapeFlags, extent: float | None) -> None:
         """Build :attr:`optix_shapes`; see :meth:`bvh_build_shapes`."""

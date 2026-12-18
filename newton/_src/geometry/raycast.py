@@ -1002,9 +1002,9 @@ def intersect_ray(
             The array must be on the model device and is read on every launch or graph replay. Omit it to cast
             all ``num_rays = ray_origins.shape[0]`` rays.
         enable_global_world: Whether to enable global world raycasting.
-        shape_group: Shape group to intersect, which must have a shape BVH (see
+        shape_group: Shape group to intersect, which must be in the shape BVH (see
             :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
-            ``None`` for the shapes of :attr:`~newton.Model.bvh_shapes`; see :ref:`shape-groups`.
+            ``None`` for the shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`; see :ref:`shape-groups`.
         out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
         out_normal: Optional output hit normals, shape [num_rays, 3].
@@ -1016,7 +1016,7 @@ def intersect_ray(
 
     Raises:
         ValueError: If ``backend`` is unknown, ``ray_count`` or ``shape_group`` is supplied with the OptiX
-            backend, or ``shape_group`` has no shape BVH.
+            backend, or ``shape_group`` is not in the shape BVH.
         RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
             :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
@@ -1046,8 +1046,8 @@ def intersect_ray(
         )
         return
 
-    shape_bvh = model._shape_bvh(shape_group)
-    if shape_bvh.shapes.shape[0] == 0:
+    shape_leaves = model._shape_bvh_leaves(shape_group)
+    if shape_leaves.count == 0:
         # The shape BVH was built but no shape was selected, so every active ray misses.
         if ray_count is None:
             if out_dist is not None:
@@ -1087,7 +1087,7 @@ def intersect_ray(
             )
         return
 
-    if shape_bvh.bvh is None:
+    if model.bvh_shapes is None:
         raise RuntimeError(
             "BVH raycasting requires a shape BVH built for the queried state. "
             "ModelBuilder.finalize() builds one for the initial state; call "
@@ -1099,7 +1099,7 @@ def intersect_ray(
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
     has_ray_count = ray_count is not None
-    direct = shape_bvh.world_leaves is not None
+    direct = shape_leaves.world_leaves is not None
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1180,10 +1180,10 @@ def intersect_ray(
         kernel=_intersect_ray_kernel,
         dim=ray_origins.shape[0],
         inputs=[
-            shape_bvh.bvh.id,
-            shape_bvh.group_roots,
-            shape_bvh.world_leaves,
-            shape_bvh.leaves,
+            model.bvh_shapes.id,
+            model.bvh_shapes_group_roots,
+            shape_leaves.world_leaves,
+            shape_leaves.leaves,
             model.bvh_shape_world_transforms,
             model.shape_type,
             model.shape_scale,

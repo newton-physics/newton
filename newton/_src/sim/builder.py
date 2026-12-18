@@ -1320,7 +1320,7 @@ class ModelBuilder:
         """Mask of :class:`~newton.ShapeFlags`; a shape is included in the model shape BVH if any of its flags are set in the mask."""
 
         shape_groups: tuple[str, ...] = ()
-        """Shape groups that get a shape BVH of their own, for queries limited to them; see :ref:`shape-groups`."""
+        """Shape groups that queries can be limited to, whose shapes the shape BVH also holds; see :ref:`shape-groups`."""
 
     @dataclass
     class MeshApproximationConfig:

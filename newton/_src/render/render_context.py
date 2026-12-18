@@ -92,13 +92,13 @@ class RenderContext:
             backend: ``"warp"`` or ``"optix"``.
             deformable_surface_mode: Which deformable surfaces to upload: the simulation triangles,
                 the visual meshes, or both.
-            shape_group: Shape group to render, which must have a shape BVH, or ``None`` for the
-                shapes of :attr:`~newton.Model.bvh_shapes`. Requires ``backend="warp"``.
+            shape_group: Shape group to render, which must be in the shape BVH, or ``None`` for the
+                shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`. Requires ``backend="warp"``.
         """
         if shape_group is not None:
             if backend == "optix":
                 raise ValueError("The OptiX camera backend does not support shape_group")
-            model._shape_bvh(shape_group)
+            model._shape_bvh_leaves(shape_group)
         self._model = model
         self._shape_group = shape_group
         self._deformable_surface_mode = deformable_surface_mode
@@ -542,7 +542,7 @@ class RenderContext:
         if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
 
-        shape_bvh = None
+        shape_leaves = None
         if optix is not None:
             has_shapes = optix.has_instances or bool(optix.planes)
         else:
@@ -552,9 +552,9 @@ class RenderContext:
                     "call model.bvh_build_shapes(state) for manually populated models."
                 )
             if model.shape_count > 0:
-                shape_bvh = model._shape_bvh(self._shape_group)
-            has_shapes = shape_bvh is not None and shape_bvh.shapes.shape[0] > 0
-            if has_shapes and (shape_bvh.bvh is None or shape_bvh.group_roots is None):
+                shape_leaves = model._shape_bvh_leaves(self._shape_group)
+            has_shapes = shape_leaves is not None and shape_leaves.count > 0
+            if has_shapes and (model.bvh_shapes is None or model.bvh_shapes_group_roots is None):
                 raise RuntimeError("Shape BVH is incomplete; rebuild it with model.bvh_build_shapes(state).")
 
         has_particles = (
@@ -718,13 +718,11 @@ class RenderContext:
                     view_pinhole,
                     view_clip,
                     # Shape BVH
-                    shape_bvh.shapes.shape[0] if shape_bvh is not None else 0,
-                    optix.id if optix is not None else (shape_bvh.bvh.id if has_shapes else 0),
-                    optix.world_planes.flatten()
-                    if optix is not None
-                    else (shape_bvh.group_roots if shape_bvh is not None else None),
+                    shape_leaves.count if shape_leaves is not None else 0,
+                    optix.id if optix is not None else (model.bvh_shapes.id if has_shapes else 0),
+                    optix.world_planes.flatten() if optix is not None else model.bvh_shapes_group_roots,
                     # Shapes
-                    shape_bvh.leaves if shape_bvh is not None else None,
+                    shape_leaves.leaves if shape_leaves is not None else None,
                     self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
                     model.shape_scale,
                     model.shape_color,

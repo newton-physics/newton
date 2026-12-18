@@ -162,9 +162,10 @@ which decides which shapes collide.
   evaluated when the builder is finalized or added to another builder, so they also cover shapes added after
   the group is defined.
 
-Groups merge by name when builders are combined, and a model may hold any number of them. A query of a group
-traverses a shape BVH built for that group alone, so list the queried groups in
-:attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`:
+Groups merge by name when builders are combined, and a model may hold any number of them. The shape BVH holds
+the shapes of the queried groups along with those of
+:attr:`ModelBuilder.BvhConfig.shape_flags <newton.ModelBuilder.BvhConfig.shape_flags>`, so list the queried
+groups in :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`:
 
 .. code-block:: python
 
@@ -177,12 +178,12 @@ traverses a shape BVH built for that group alone, so list the queried groups in
 
    newton.intersect_ray(model, ray_origins=..., ray_directions=..., ray_worlds=..., shape_group="terrain")
    scanner = SensorCamera(model, shape_group="lidar")
-   camera = SensorCamera(model)  # the shapes of the default shape BVH
+   camera = SensorCamera(model)  # the shapes of BvhConfig.shape_flags
 
-:meth:`Model.bvh_refit_shapes() <newton.Model.bvh_refit_shapes>` refits each group's BVH with the default one,
-at a cost proportional to the group's size. Groups with the same shapes share a BVH, and a group with at most
-one shape per world, such as a terrain, is ray cast without traversing its BVH. Queries of a group allocate
-nothing and can be captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
+A query of a group traverses the whole BVH and tests only the group's shapes, and a group with at most one shape
+per world, such as a terrain, is ray cast without traversal. Queried groups with shapes outside
+``shape_flags`` make the BVH, and so every query, larger. Queries of a group allocate nothing and can be
+captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
 (:meth:`ModelBuilder.add_body_variants() <newton.ModelBuilder.add_body_variants>`) is in the groups of all the
 variant shapes it can hold, and queries skip it while it holds no shape or, for a group defined with
 ``flags``, a shape with none of them.
