@@ -19,6 +19,7 @@ import unittest
 import uuid
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -530,6 +531,18 @@ class TestSDFDiskCachePure(unittest.TestCase):
         np.savez(npz_path, **contents)
         self.assertIsNone(_sdf_cache.try_load_sparse_data(tmp, h))
 
+    def test_cooks_before_fixed_order_signed_volume_are_miss(self) -> None:
+        # Box-mesh keys of cache format version 2, whose winding cooks could hold either threshold sign.
+        old_keys = {"parity": "9a4f632161e4b2c4ce7ce81c53a42465", "winding": "370c23b2c73891bf6011700c28343dab"}
+        new_keys = {}
+        for method, old_key in old_keys.items():
+            kwargs = _common_hash_kwargs(self.vertices, self.indices)
+            kwargs["sign_method_resolved"] = method
+            new_keys[method] = _sdf_cache.hash_inputs(**kwargs)
+            self.assertNotEqual(new_keys[method], old_key, f"{method} key of version 2 must not be reused")
+        _sdf_cache.save_sparse_data(self.cache_dir, old_keys["winding"], self._fake_sparse_data(), newton_version="old")
+        self.assertIsNone(_sdf_cache.try_load_sparse_data(self.cache_dir, new_keys["winding"]))
+
 
 # -----------------------------------------------------------------------------
 # End-to-end hit/miss test (CUDA required)
@@ -588,6 +601,26 @@ def test_disk_cache_param_change_invalidates(test, device) -> None:
         _remove_cache_dir(cache_path)
 
 
+def test_disk_cache_old_winding_cook_is_recooked(test, device) -> None:
+    """A winding cook written by cache format version 2 is not reused: the mesh is cooked again."""
+
+    cache_path = _make_cache_dir("old_winding_cook")
+    try:
+        # The version 2 writer differed from this one only in its version, which enters the key and the file.
+        with mock.patch.object(_sdf_cache, "CACHE_FORMAT_VERSION", 2):
+            _make_box_mesh().build_sdf(device=device, cache_dir=cache_path, sign_method="winding")
+        old_files = sorted(cache_path.glob("*.sdf.npz"))
+        test.assertEqual(len(old_files), 1)
+
+        with mock.patch.object(_sdf_cache, "write", wraps=_sdf_cache.write) as write:
+            _make_box_mesh().build_sdf(device=device, cache_dir=cache_path, sign_method="winding")
+        test.assertEqual(write.call_count, 1, "the version 2 cook must not be loaded")
+        files = sorted(cache_path.glob("*.sdf.npz"))
+        test.assertEqual(len(files), 2, f"expected a new cache entry, found {[p.name for p in files]}")
+    finally:
+        _remove_cache_dir(cache_path)
+
+
 # -----------------------------------------------------------------------------
 # Test class wiring
 # -----------------------------------------------------------------------------
@@ -608,6 +641,12 @@ add_function_test(
     TestSDFDiskCacheCuda,
     "test_disk_cache_param_change_invalidates",
     test_disk_cache_param_change_invalidates,
+    devices=_cuda_devices,
+)
+add_function_test(
+    TestSDFDiskCacheCuda,
+    "test_disk_cache_old_winding_cook_is_recooked",
+    test_disk_cache_old_winding_cook_is_recooked,
     devices=_cuda_devices,
 )
 

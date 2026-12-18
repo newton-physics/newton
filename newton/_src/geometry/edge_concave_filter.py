@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .sdf_utils import mesh_volume_orientation
+
 if TYPE_CHECKING:
     from .types import Mesh
 
@@ -50,19 +52,21 @@ def filter_fully_concave_edges(
         canonical = mesh._canonical_vertex_ids()
     canonical_triangles = canonical[triangles]
 
-    # Winding-number SDF construction uses this volume sign to correct a
-    # globally inverted mesh. Apply the same correction to the feature tests.
+    # Winding-number SDF construction uses this volume sign, about the same
+    # AABB center and with the same rule, to correct a globally inverted mesh.
+    # Apply the same correction to the feature tests.
     volume_origin = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
     centered_vertices = vertices - volume_origin
     v0 = centered_vertices[triangles[:, 0]]
     v1 = centered_vertices[triangles[:, 1]]
     v2 = centered_vertices[triangles[:, 2]]
     signed_volume = float(np.einsum("ij,ij->i", v0, np.cross(v1, v2)).sum() / 6.0)
+    # The diagonal floor of 1 m widens the band for small meshes: this filter
+    # only removes edges, so it stays conservative there.
     diagonal = max(mesh._aabb_diagonal(), 1.0)
-    volume_tolerance = np.finfo(np.float64).eps * diagonal**3 * max(len(triangles), 1)
-    if abs(signed_volume) <= volume_tolerance:
+    orientation = mesh_volume_orientation(signed_volume, diagonal, len(triangles))
+    if orientation == 0.0:
         return np.ascontiguousarray(edge_indices, dtype=np.int32)
-    orientation = 1.0 if signed_volume > 0.0 else -1.0
 
     if edge_slot_topology is None:
         edge_slot_topology = mesh._build_edge_slot_topology(canonical)
