@@ -9220,6 +9220,7 @@ def build_propagation_contact_rows(
 def rotate_propagation_rows_to_free_root_anchor(
     propagation_constraint_count: wp.array[int],
     propagation_max_constraints: int,
+    row_lanes: int,
     body_to_articulation: wp.array[int],
     free_root_anchor: wp.array[wp.quat],
     propagation_body_a: wp.array2d[int],
@@ -9233,17 +9234,15 @@ def rotate_propagation_rows_to_free_root_anchor(
     Their propagation velocity and response are plain copies of the generalized ones, so only the rows rotate.
     Articulated links and world-aligned anchors are skipped.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    row = tid - world * propagation_max_constraints
-    if row >= wp.min(propagation_constraint_count[world], propagation_max_constraints):
-        return
-    body_a = propagation_body_a[world, row]
-    if body_a >= 0 and body_to_articulation[body_a] >= 0:
-        _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
-    body_b = propagation_body_b[world, row]
-    if body_b >= 0 and body_to_articulation[body_b] >= 0:
-        _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
+    world, lane = wp.tid()
+    # Each lane walks its world's live rows, so the launch does not scale with the row capacity.
+    for row in range(lane, wp.min(propagation_constraint_count[world], propagation_max_constraints), row_lanes):
+        body_a = propagation_body_a[world, row]
+        if body_a >= 0 and body_to_articulation[body_a] >= 0:
+            _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
+        body_b = propagation_body_b[world, row]
+        if body_b >= 0 and body_to_articulation[body_b] >= 0:
+            _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
 
 
 @wp.func
@@ -9461,6 +9460,7 @@ def compute_propagation_effective_mass_and_rhs(
     dt: float,
     contact_speculative_scale: float,
     propagation_max_constraints: int,
+    row_lanes: int,
     temporal: bool,
     # outputs
     propagation_eff_mass_inv: wp.array2d[float],
@@ -9484,75 +9484,72 @@ def compute_propagation_effective_mass_and_rhs(
     Patch friction rows get their anchor bias. ``propagation_row_w`` receives the
     regularization weight when regularization is on.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= propagation_constraint_count[world]:
-        return
+    world, lane = wp.tid()
+    # Each lane walks its world's live rows, so the launch does not scale with the row capacity.
+    for i in range(lane, propagation_constraint_count[world], row_lanes):
+        ba = propagation_body_a[world, i]
+        bb = propagation_body_b[world, i]
+        d = pgs_cfm
+        d_unsplit = pgs_cfm
+        # Mass splitting: a sweep sees only each body's own response, so the step uses the split
+        # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
+        if ba >= 0:
+            for r in range(6):
+                exact = float(0.0)
+                value = float(0.0)
+                for c in range(6):
+                    exact += propagation_body_response[ba, r, c] * propagation_J_a[world, i, c]
+                    value += propagation_body_response_split[ba, r, c] * propagation_J_a[world, i, c]
+                d_unsplit += propagation_J_a[world, i, r] * exact
+                propagation_MiJt_a[world, i, r] = value
+                d += propagation_J_a[world, i, r] * value
+        if bb >= 0:
+            for r in range(6):
+                exact = float(0.0)
+                value = float(0.0)
+                for c in range(6):
+                    exact += propagation_body_response[bb, r, c] * propagation_J_b[world, i, c]
+                    value += propagation_body_response_split[bb, r, c] * propagation_J_b[world, i, c]
+                d_unsplit += propagation_J_b[world, i, r] * exact
+                propagation_MiJt_b[world, i, r] = value
+                d += propagation_J_b[world, i, r] * value
+        if d > 0.0:
+            propagation_eff_mass_inv[world, i] = 1.0 / d
+        else:
+            propagation_eff_mass_inv[world, i] = 0.0
 
-    ba = propagation_body_a[world, i]
-    bb = propagation_body_b[world, i]
-    d = pgs_cfm
-    d_unsplit = pgs_cfm
-    # Mass splitting: a sweep sees only each body's own response, so the step uses the split
-    # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
-    if ba >= 0:
-        for r in range(6):
-            exact = float(0.0)
-            value = float(0.0)
-            for c in range(6):
-                exact += propagation_body_response[ba, r, c] * propagation_J_a[world, i, c]
-                value += propagation_body_response_split[ba, r, c] * propagation_J_a[world, i, c]
-            d_unsplit += propagation_J_a[world, i, r] * exact
-            propagation_MiJt_a[world, i, r] = value
-            d += propagation_J_a[world, i, r] * value
-    if bb >= 0:
-        for r in range(6):
-            exact = float(0.0)
-            value = float(0.0)
-            for c in range(6):
-                exact += propagation_body_response[bb, r, c] * propagation_J_b[world, i, c]
-                value += propagation_body_response_split[bb, r, c] * propagation_J_b[world, i, c]
-            d_unsplit += propagation_J_b[world, i, r] * exact
-            propagation_MiJt_b[world, i, r] = value
-            d += propagation_J_b[world, i, r] * value
-    if d > 0.0:
-        propagation_eff_mass_inv[world, i] = 1.0 / d
-    else:
-        propagation_eff_mass_inv[world, i] = 0.0
-
-    bias = float(0.0)
-    restitution_bias = float(0.0)
-    row_w = float(1.0)
-    row_type = propagation_row_type[world, i]
-    target_velocity = propagation_target_velocity[world, i]
-    if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
-        phi = propagation_phi[world, i]
-        if phi <= 0.0 or temporal:
-            # Temporal sweeps need the split spring weight if a speculative row closes later.
-            row_w = contact_w
-        bias = contact_normal_bias(
-            phi, pgs_beta, contact_speculative_scale, dt, propagation_row_max_depenetration_velocity, world, i
-        )
-        rebound_velocity = propagation_row_rebound_velocity[world, i]
-        if rebound_velocity > 0.0 and not temporal:
-            relative_incident = (
-                propagation_contact_row_dot(propagation_J_a, propagation_J_b, propagation_body_qd, world, i, ba, bb)
-                - target_velocity
+        bias = float(0.0)
+        restitution_bias = float(0.0)
+        row_w = float(1.0)
+        row_type = propagation_row_type[world, i]
+        target_velocity = propagation_target_velocity[world, i]
+        if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+            phi = propagation_phi[world, i]
+            if phi <= 0.0 or temporal:
+                # Temporal sweeps need the split spring weight if a speculative row closes later.
+                row_w = contact_w
+            bias = contact_normal_bias(
+                phi, pgs_beta, contact_speculative_scale, dt, propagation_row_max_depenetration_velocity, world, i
             )
-            if contact_restitution_fires(phi, relative_incident, dt):
-                bias = -rebound_velocity
-                restitution_bias = bias
-                row_w = 1.0
-    elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
-        bias = propagation_phi[world, i] / dt
-    propagation_rhs[world, i] = bias - target_velocity
-    propagation_restitution_bias[world, i] = restitution_bias
-    if contact_w < 1.0:
-        if row_w < 1.0 and d != d_unsplit:
-            # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
-            row_w = _split_weight(contact_w, d, d_unsplit)
-        propagation_row_w[world, i] = row_w
+            rebound_velocity = propagation_row_rebound_velocity[world, i]
+            if rebound_velocity > 0.0 and not temporal:
+                relative_incident = (
+                    propagation_contact_row_dot(propagation_J_a, propagation_J_b, propagation_body_qd, world, i, ba, bb)
+                    - target_velocity
+                )
+                if contact_restitution_fires(phi, relative_incident, dt):
+                    bias = -rebound_velocity
+                    restitution_bias = bias
+                    row_w = 1.0
+        elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
+            bias = propagation_phi[world, i] / dt
+        propagation_rhs[world, i] = bias - target_velocity
+        propagation_restitution_bias[world, i] = restitution_bias
+        if contact_w < 1.0:
+            if row_w < 1.0 and d != d_unsplit:
+                # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
+                row_w = _split_weight(contact_w, d, d_unsplit)
+            propagation_row_w[world, i] = row_w
 
 
 @wp.kernel(enable_backward=False)
@@ -9717,6 +9714,7 @@ def compute_propagation_velocity_rhs(
     position_body_qd: wp.array2d[float],
     dt: float,
     propagation_max_constraints: int,
+    row_lanes: int,
     # outputs
     propagation_rhs: wp.array2d[float],
 ):
@@ -9727,33 +9725,30 @@ def compute_propagation_velocity_rhs(
     ``phi / dt`` and an impacting contact keeps the rebound target frozen before the
     position solve. ``position_body_qd`` holds the body twists after the position solve.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= propagation_constraint_count[world]:
-        return
-
-    target_velocity = propagation_target_velocity[world, i]
-    bias = float(0.0)
-    if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
-        restitution_bias = propagation_restitution_bias[world, i]
-        phi = propagation_phi[world, i]
-        if restitution_bias != 0.0:
-            bias = restitution_bias
-        elif phi > 0.0:
-            jv_position = propagation_contact_row_dot(
-                propagation_J_a,
-                propagation_J_b,
-                position_body_qd,
-                world,
-                i,
-                propagation_body_a[world, i],
-                propagation_body_b[world, i],
-            )
-            end_gap = phi + dt * (jv_position - target_velocity)
-            if end_gap > _CONTACT_END_GAP_SLOP:
-                bias = phi / dt
-    propagation_rhs[world, i] = bias - target_velocity
+    world, lane = wp.tid()
+    # Each lane walks its world's live rows, so the launch does not scale with the row capacity.
+    for i in range(lane, propagation_constraint_count[world], row_lanes):
+        target_velocity = propagation_target_velocity[world, i]
+        bias = float(0.0)
+        if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+            restitution_bias = propagation_restitution_bias[world, i]
+            phi = propagation_phi[world, i]
+            if restitution_bias != 0.0:
+                bias = restitution_bias
+            elif phi > 0.0:
+                jv_position = propagation_contact_row_dot(
+                    propagation_J_a,
+                    propagation_J_b,
+                    position_body_qd,
+                    world,
+                    i,
+                    propagation_body_a[world, i],
+                    propagation_body_b[world, i],
+                )
+                end_gap = phi + dt * (jv_position - target_velocity)
+                if end_gap > _CONTACT_END_GAP_SLOP:
+                    bias = phi / dt
+        propagation_rhs[world, i] = bias - target_velocity
 
 
 @wp.kernel(enable_backward=False)
@@ -9812,6 +9807,7 @@ def accumulate_propagation_warmstart_body_impulses(
     propagation_MiJt_b: wp.array3d[float],
     propagation_impulses: wp.array2d[float],
     propagation_max_constraints: int,
+    row_lanes: int,
     body_to_articulation: wp.array[int],
     is_free_rigid: wp.array[int],
     # in/out
@@ -9823,34 +9819,32 @@ def accumulate_propagation_warmstart_body_impulses(
     Tree propagation applies the pending impulses to joint velocities.
     Free-only sweeps can omit this buffer and publish the twists directly.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    row = tid - world * propagation_max_constraints
-    if row >= propagation_constraint_count[world]:
-        return
-    impulse = propagation_impulses[world, row]
-    if impulse == 0.0:
-        return
-    ba = propagation_body_a[world, row]
-    bb = propagation_body_b[world, row]
-    # Independent free bodies publish their twists directly. Only the tree
-    # walk needs the pending impulses when the cached response is disabled.
-    free_a = bool(False)
-    free_b = bool(False)
-    if is_free_rigid:
-        if ba >= 0:
-            free_a = is_free_rigid[body_to_articulation[ba]] != 0
-        if bb >= 0:
-            free_b = is_free_rigid[body_to_articulation[bb]] != 0
-    for k in range(6):
-        if ba >= 0:
-            wp.atomic_add(propagation_body_qd, ba, k, propagation_MiJt_a[world, row, k] * impulse)
-            if propagation_body_impulses and not free_a:
-                wp.atomic_add(propagation_body_impulses, ba, k, propagation_J_a[world, row, k] * impulse)
-        if bb >= 0:
-            wp.atomic_add(propagation_body_qd, bb, k, propagation_MiJt_b[world, row, k] * impulse)
-            if propagation_body_impulses and not free_b:
-                wp.atomic_add(propagation_body_impulses, bb, k, propagation_J_b[world, row, k] * impulse)
+    world, lane = wp.tid()
+    # Each lane walks its world's live rows, so the launch does not scale with the row capacity.
+    for row in range(lane, propagation_constraint_count[world], row_lanes):
+        impulse = propagation_impulses[world, row]
+        if impulse == 0.0:
+            continue
+        ba = propagation_body_a[world, row]
+        bb = propagation_body_b[world, row]
+        # Independent free bodies publish their twists directly. Only the tree
+        # walk needs the pending impulses when the cached response is disabled.
+        free_a = bool(False)
+        free_b = bool(False)
+        if is_free_rigid:
+            if ba >= 0:
+                free_a = is_free_rigid[body_to_articulation[ba]] != 0
+            if bb >= 0:
+                free_b = is_free_rigid[body_to_articulation[bb]] != 0
+        for k in range(6):
+            if ba >= 0:
+                wp.atomic_add(propagation_body_qd, ba, k, propagation_MiJt_a[world, row, k] * impulse)
+                if propagation_body_impulses and not free_a:
+                    wp.atomic_add(propagation_body_impulses, ba, k, propagation_J_a[world, row, k] * impulse)
+            if bb >= 0:
+                wp.atomic_add(propagation_body_qd, bb, k, propagation_MiJt_b[world, row, k] * impulse)
+                if propagation_body_impulses and not free_b:
+                    wp.atomic_add(propagation_body_impulses, bb, k, propagation_J_b[world, row, k] * impulse)
 
 
 @wp.kernel
