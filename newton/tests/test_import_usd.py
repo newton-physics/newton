@@ -9874,9 +9874,14 @@ def Xform "Articulation" (
         # Equalities kept native filter only an explicit collisionEnabled=false between two bodies.
         for kind in ("connect", "weld"):
             for endpoint in ("body", "world0", "world1"):
-                for collision_enabled in (None, True, False) if endpoint == "body" else (False,):
+                for collision_enabled in (None, True, False, "sampled") if endpoint == "body" else (False,):
                     with self.subTest(native=True, kind=kind, endpoint=endpoint, collision_enabled=collision_enabled):
-                        stage = build_stage(kind, 1.0, endpoint, collision_enabled, True)
+                        sampled = collision_enabled == "sampled"
+                        stage = build_stage(kind, 1.0, endpoint, None if sampled else collision_enabled, True)
+                        if sampled:
+                            # Time samples alone are not a default-time value.
+                            joint = UsdPhysics.Joint(stage.GetPrimAtPath("/World/Equality"))
+                            joint.CreateCollisionEnabledAttr().Set(True, 1.0)
                         builder = newton.ModelBuilder()
                         SolverMuJoCo.register_custom_attributes(builder)
                         result = builder.add_usd(
