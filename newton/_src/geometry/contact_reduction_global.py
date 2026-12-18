@@ -70,6 +70,7 @@ from ..utils.heightfield import HeightfieldData, get_triangle_shape_from_heightf
 from .collision_core import (
     create_compute_gjk_mpr_contacts,
     get_triangle_shape_from_mesh,
+    mesh_triangle_leaves_box_with_mesh,
 )
 from .collision_primitive import collide_sphere_sphere
 from .contact_data import (
@@ -3164,6 +3165,8 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
         support_neighbors: wp.array[int],
         shape_interior_point: wp.array[wp.vec3],
         shape_gap: wp.array[float],
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
         shape_heightfield_index: wp.array[wp.int32],
         heightfield_data: wp.array[HeightfieldData],
         heightfield_elevations: wp.array[wp.float32],
@@ -3249,6 +3252,29 @@ def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool
             # Mesh triangles were back-face culled in the midphase against an
             # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
             # stays one-sided through its extruded support function.
+
+            # A triangle that looks at the box face it is nearest to leaving
+            # through, while its whole mesh leaves through that face with less
+            # travel than the triangle's own front-side exit, is met from behind,
+            # whatever the plane test against the box's center says. Reversing its
+            # winding makes the way its mesh leaves its front side.
+            if type_a == GeoType.MESH and shape_data_b.shape_type == GeoType.BOX:
+                if mesh_triangle_leaves_box_with_mesh(
+                    shape_data_a,
+                    quat_a,
+                    pos_a,
+                    shape_data_b,
+                    quat_b,
+                    pos_b,
+                    mesh_id_a,
+                    mesh_scale_a,
+                    X_ws_a,
+                    shape_collision_aabb_lower[shape_a],
+                    shape_collision_aabb_upper[shape_a],
+                ):
+                    second_edge = shape_data_a.auxiliary
+                    shape_data_a.auxiliary = shape_data_a.scale
+                    shape_data_a.scale = second_edge
 
             # Extract margin offset for shape A (signed distance padding)
             margin_offset_a = shape_data[shape_a][3]

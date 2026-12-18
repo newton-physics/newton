@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.penetration import _box_triangle_depth
 from newton._src.geometry.support_function import _CONVEX_HULL_VALID
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
@@ -35,11 +36,13 @@ def _contacts(
     triangle=False,
     hull_box=False,
     ground=None,
+    reduce=True,
 ):
     """Return physical witnesses and box-to-mesh normals through the public pipeline.
 
     With ``hull_box``, the static box is an eight-corner convex hull instead of a box primitive.
-    ``ground`` is the static box's pose (identity by default).
+    ``ground`` is the static box's pose (identity by default). ``reduce`` selects the
+    contact-reduction path or the direct one.
     """
     ground = wp.transform_identity() if ground is None else ground
     builder = newton.ModelBuilder()
@@ -62,7 +65,7 @@ def _contacts(
     model = builder.finalize(device)
     threshold = 0 if split else 10**9
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):
-        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit", reduce_contacts=reduce)
     test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
@@ -388,18 +391,286 @@ def test_refinement_triangle_box_tilted_face(test, device):
 
     The triangle's front faces away from the box, so the front-side exit crosses the box's
     28 mm thickness, but the box can slide off the 1 mm triangle along the triangle's plane.
+    Lowered by 0.2 mm the triangle lies entirely inside the box and still slides out.
     """
     half = np.array([0.1, 0.4, 0.0139])
     vertices = np.array(
         [[-0.00907, 0.14372, 0.0139], [-0.00903, 0.144, 0.01401], [-0.00937, 0.14382, 0.01387]], dtype=np.float32
     )
-    for swap in (False, True):
-        with test.subTest(swap=swap):
+    for lowered, swap in product((0.0, 2.0e-4), (False, True)):
+        with test.subTest(lowered=lowered, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, -lowered), wp.quat_identity())
             pa, pb, normals = _contacts(
-                test, device, half, vertices, [0, 1, 2], wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True
             )
             depths = np.sum((pa - pb) * normals, axis=1)
-            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5, delta=1.0e-6)
+            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5 + lowered, delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
+def test_refinement_triangle_inside_wide_box(test, device):
+    """Keep a thin mesh pressed below a wide box's top face at its true depth.
+
+    The mesh's upper triangles lie inside the box and face its top face, tilted
+    5 degrees toward the box's center a third of a meter to the side. The center
+    is then in front of their planes although the box reaches 45 mm behind them
+    and 5 mm in front, and their only front-side exit crosses the box. The frame
+    the mesh is authored in must not matter: turned in its own frame, the same
+    plate has much looser local bounds.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    depth, tilt = 0.0075, float(np.radians(5.0))
+    frames = (
+        wp.quat_identity(),
+        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.radians(45.0))),
+        wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.4, -0.7)), float(np.radians(33.0))),
+    )
+    for (hx, hy), offset, frame, swap in product(
+        ((0.006, 0.006), (0.006, 0.055)), ((-0.12, 0.31), (0.3, -0.45)), frames, (False, True)
+    ):
+        with test.subTest(plate=(hx, hy), offset=offset, frame=tuple(frame), swap=swap):
+            plate = newton.Mesh.create_box(
+                hx, hy, 0.001, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+            )
+            # Lean the plate's upper face toward the box's center.
+            toward = -np.array(offset) / np.linalg.norm(offset)
+            rotation = wp.quat_from_axis_angle(wp.vec3(float(-toward[1]), float(toward[0]), 0.0), tilt)
+            lowest = min(float(wp.quat_rotate(rotation, wp.vec3(vertex))[2]) for vertex in plate.vertices)
+            # The same plate in the world, with its vertices turned in the mesh's frame.
+            vertices = np.array([wp.quat_rotate(frame, wp.vec3(vertex)) for vertex in plate.vertices], dtype=np.float32)
+            pose = wp.transform(
+                wp.vec3(offset[0], offset[1], half[2] - depth - lowest), rotation * wp.quat_inverse(frame)
+            )
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, plate.indices, pose, np.ones(3), swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), depth, delta=1.0e-5)
+            # Every contact pushes the mesh up out of the top face.
+            test.assertGreater(float(np.min(normals[:, 2])), np.cos(2.0 * tilt))
+            np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
+
+
+def test_refinement_triangle_inside_box_keeps_contact(test, device):
+    """Keep a contact for a closed mesh whose only candidate triangle looks out of the box.
+
+    A sliver tetrahedron has its near face inside a wide box, 5.5 to 6.5 mm below
+    the top face, and its apex just above that face, on the line from the box's
+    center through the near face. Seen from the center, the near face hides the
+    three others, so it is the only triangle the midphase keeps, and as a
+    one-sided triangle it leaves the box only through the bottom. The mesh leaves
+    through the top face, and the pair must keep a contact that pushes it there.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    tilt = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.radians(5.0)))
+    near = np.array(
+        [
+            wp.quat_rotate(tilt, wp.vec3(*corner))
+            for corner in ((-0.006, -0.006, 0.0), (0.006, -0.006, 0.0), (0.0, 0.006, 0.0))
+        ]
+    ) + np.array([-0.33, 0.0, 0.019])
+    vertices = np.vstack([near, 1.35 * near.mean(axis=0)]).astype(np.float32)
+    test.assertGreater(float(vertices[3, 2]), half[2])
+    indices = [0, 1, 2, 1, 0, 3, 2, 1, 3, 0, 2, 3]
+    # The two triangle contact kernels, with and without contact reduction, each reverse the triangle.
+    for swap, reduce in product((False, True), (True, False)):
+        with test.subTest(swap=swap, reduce=reduce):
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                half,
+                vertices,
+                indices,
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                reduce=reduce,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(np.min(vertices[:3, 2])), delta=1.0e-5)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
+def test_refinement_thin_box_on_ground_patch(test, device):
+    """Keep pushing a thin box up out of a small open ground patch under its low end.
+
+    The box is tilted 0.1 rad and its low end has sunk through the patch by more
+    than its thickness, so the patch's triangles look at the box's upper face and
+    the whole patch could leave through that face with less travel than it takes
+    to push the box back up. The box came from the front of the patch all the
+    same, and every contact must send it back: the patch reaches past the box's
+    sides, or lies behind the box's center, or both.
+    """
+    half = np.array([0.085, 0.03, 0.005])
+    height, pitch = 0.002, 0.1
+    box_pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch))
+    lowest = half[0] * np.sin(pitch) + half[2] * np.cos(pitch) - height
+    # Patch bounds, and the least depth of the deepest contact: the box's lowest
+    # corner where the patch reaches under it, 0.5 mm less where it ends 5 mm short.
+    for (x0, x1, y, deepest), swap in product(
+        (
+            (-0.03, 0.1, 0.04, lowest - 2.0e-5),  # past the box's sides and behind its center
+            (0.02, 0.1, 0.04, lowest - 2.0e-5),  # past the box's sides, not behind its center
+            (-0.03, 0.08, 0.025, lowest - 6.0e-4),  # within the box's sides, behind its center
+        ),
+        (False, True),
+    ):
+        with test.subTest(patch=(x0, x1, y), swap=swap):
+            vertices = np.array([[x0, -y, 0.0], [x1, -y, 0.0], [x1, y, 0.0], [x0, y, 0.0]], dtype=np.float32)
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                half,
+                vertices,
+                [0, 1, 2, 0, 2, 3],
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                ground=box_pose,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertGreater(float(np.max(depths)), deepest)
+            test.assertLess(float(np.max(depths)), lowest + 2.0e-5)
+            # Every contact pushes the box up: its normal points from the box down to the patch.
+            test.assertLess(float(np.max(normals[:, 2])), -0.9)
+
+
+def test_refinement_triangle_inside_box_far_from_origin(test, device):
+    """Keep a triangle resting inside a box when both are a kilometer from the origin.
+
+    The triangle's depth is measured from world coordinates, which round by 0.1 mm
+    at 1024 m, and the reach of its mesh into the box from the mesh's local frame.
+    The two differ by more than they do at the origin, where the triangle keeps
+    its front-side contact.
+    """
+    half = np.array([1.0, 1.0, 0.1])
+    vertices = np.array([[0.99, -0.2, 0.07999], [-0.99, 0.0, 0.07999], [0.99, 0.2, 0.07999]], dtype=np.float32)
+    for height, swap in product((0.0, 1024.0), (False, True)):
+        with test.subTest(height=height, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity())
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True, ground=pose
+            )
+            spacing = float(np.spacing(np.float32(height + 1.0)))
+            depths = np.sum((pa - pb) * normals, axis=1)
+            np.testing.assert_allclose(depths, half[2] - 0.07999, atol=1.0e-5 + 4.0 * spacing)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
+@wp.kernel(enable_backward=False)
+def _mesh_triangle_box_depth_kernel(
+    half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, result: wp.array[wp.vec4]
+):
+    depth, direction = _box_triangle_depth(half, first, second, third, True)
+    result[0] = wp.vec4(direction[0], direction[1], direction[2], depth)
+
+
+def test_refinement_zero_area_triangle_box_depth(test, device):
+    """Resolve a mesh triangle without area at a box face through that face, in any vertex order.
+
+    The triangle was captured in the frame of a wide box from a mesh with duplicated
+    vertices: a segment 0.02 to 0.24 mm below the top face. With fused multiply-adds
+    the cross product of its two equal edges is not zero but rounding noise along +z
+    alone, which made the segment a triangle facing the top face exactly, and its only
+    front-side exit crossed the box.
+    """
+    half = wp.vec3(0.55, 0.7, 0.025)
+    low = wp.vec3(-0.126405776, 0.311390579, 0.0247639418)
+    high = wp.vec3(-0.126712084, 0.31161353, 0.0249829292)
+    # A needle 0.1 um wide across the top face: its angle is almost zero at one
+    # vertex and a right angle at another, so every vertex has to come first once.
+    tip = wp.vec3(0.30, 0.0, 0.019)
+    base = wp.vec3(0.37, 0.0, 0.026)
+    side = wp.vec3(0.37, 1.0e-7, 0.026)
+    result = wp.zeros(1, dtype=wp.vec4, device=device)
+    for lowest, triangle in (
+        (low, (high, low, low)),
+        (low, (low, high, low)),
+        (low, (high, high, low)),
+        (tip, (tip, base, side)),
+        (tip, (base, side, tip)),
+        (tip, (side, tip, base)),
+    ):
+        with test.subTest(triangle=triangle):
+            wp.launch(_mesh_triangle_box_depth_kernel, dim=1, inputs=[half, *triangle], outputs=[result], device=device)
+            direction_depth = result.numpy()[0]
+            np.testing.assert_allclose(direction_depth[:3], [0.0, 0.0, 1.0], atol=1.0e-6)
+            test.assertAlmostEqual(float(direction_depth[3]), half[2] - lowest[2], delta=1.0e-6)
+
+
+def test_refinement_zero_area_triangle_contact(test, device):
+    """Keep the contact of a mesh triangle without area, in any vertex order.
+
+    The same captured segment through the public pipeline. With fused
+    multiply-adds, the midphase's winding test saw a rounding-noise normal that
+    pointed away from the box's center in one of the three orders and culled the
+    segment before the narrow phase could treat it as two-sided. The midphase
+    reads unscaled vertices, so a triangle that the mesh's scale flattens must be
+    classified with that scale.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    vertices = np.array(
+        [[-0.126712084, 0.31161353, 0.0249829292], [-0.126405776, 0.311390579, 0.0247639418]], dtype=np.float32
+    )
+    for order, swap, reduce in product(((0, 1, 1), (1, 1, 0), (1, 0, 1)), (False, True), (True, False)):
+        with test.subTest(order=order, swap=swap, reduce=reduce):
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                half,
+                vertices,
+                order,
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                reduce=reduce,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(vertices[1, 2]), delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+    # A triangle that only the mesh's scale flattens to a needle across the top face
+    # is the same triangle as one authored flat, and must get the same contact.
+    needle = np.array([[0.30, 0.0, 0.019], [0.37, 1.0, 0.026], [0.37, 0.0, 0.026]], dtype=np.float32)
+    flatten = np.array([1.0, 1.0e-7, 1.0])
+    for (points, scale), order, swap in product(
+        ((needle, flatten), ((needle * flatten).astype(np.float32), np.ones(3))),
+        ((0, 1, 2), (1, 2, 0), (2, 0, 1)),
+        (False, True),
+    ):
+        with test.subTest(scale=tuple(float(s) for s in scale), order=order, swap=swap):
+            pa, pb, normals = _contacts(
+                test, device, half, points, order, wp.transform_identity(), scale, swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(needle[0, 2]), delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+    # Scaled vertex by vertex, as the narrow phase scales it, this triangle has no
+    # area: its two y coordinates, one float32 step apart at 1000, both become 5.
+    # Scaling its edges instead, or fusing the scaling into the subtraction of the
+    # vertices, leaves it an area and a winding to cull it by.
+    far = np.array([[0.0, 1000.0, 1.376], [0.02, 1000.0, 1.376], [0.02, 1000.0000610351562, 1.376]], dtype=np.float32)
+    squash = np.array([1.0, 0.005, 1.0])
+    box_pose = wp.transform(wp.vec3(0.01, 5.0, 1.36), wp.quat_identity())
+    small = np.array([0.5, 0.5, 0.025])
+    for order, swap in product(((0, 1, 2), (1, 2, 0), (2, 0, 1)), (False, True)):
+        with test.subTest(squashed=order, swap=swap):
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                small,
+                far,
+                order,
+                wp.transform_identity(),
+                squash,
+                swap=swap,
+                triangle=True,
+                ground=box_pose,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), 1.36 + small[2] - 1.376, delta=2.0e-6)
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
@@ -620,6 +891,12 @@ for function in (
     test_refinement_triangle_box_tilted_rest,
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
+    test_refinement_triangle_inside_wide_box,
+    test_refinement_triangle_inside_box_keeps_contact,
+    test_refinement_thin_box_on_ground_patch,
+    test_refinement_triangle_inside_box_far_from_origin,
+    test_refinement_zero_area_triangle_box_depth,
+    test_refinement_zero_area_triangle_contact,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
     test_refinement_box_hull_depth,

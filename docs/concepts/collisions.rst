@@ -1137,7 +1137,15 @@ Uses BVH (Bounding Volume Hierarchy) queries to find nearby triangles, then gene
    performs back-face culling: when a convex shape is on the back side of a
    triangle (behind the face normal), the contact is discarded. This prevents
    shapes that tunnel through a mesh surface from being trapped by inverted
-   contact normals.
+   contact normals. A shape is behind a triangle when its center is behind the
+   triangle's plane. A triangle without area has no front side and is never
+   culled. Of the triangles that are kept, one that reaches into a box and
+   looks at the box face it is nearest to leaving through is resolved from
+   its other side when its mesh is a part pressed into that face: the whole
+   mesh is closer to the face than a contact from the triangle's front side
+   would be deep, none of it reaches past the box's other faces, and it does
+   not lie behind the box's center along the triangle's normal. Its contact
+   then pushes the mesh out through that face.
 
    Supply mesh indices in CCW order when viewed from the outside of the surface.
    If your mesh has inconsistent or clockwise winding, convex shapes may pass

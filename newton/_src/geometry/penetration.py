@@ -23,6 +23,11 @@ from .types import GeoType
 # cannot pin down fall back to the exact scan.
 _CERTIFICATE_TILT = wp.constant(0.003)
 
+# Squared ratio [unitless] of a mesh triangle's height to its longest edge
+# below which it counts as a segment or a point. Float32 cross products of
+# parallel edges reach about 1e-7 of the product of the edge lengths.
+_DEGENERATE_TRIANGLE_HEIGHT_SQ = wp.constant(1.0e-10)
+
 
 @wp.func
 def box_polyhedron_pair(a: Any, b: Any) -> bool:
@@ -64,13 +69,27 @@ def _box_triangle_axis(first: wp.vec3, second: wp.vec3, third: wp.vec3, index: i
 
 
 @wp.func
+def _triangle_has_area(edge: wp.vec3, other: wp.vec3, area: wp.vec3) -> bool:
+    """Check whether a triangle with edges ``edge`` and ``other`` from one vertex has a front side.
+
+    A triangle without area has none: ``area``, the cross product of its
+    parallel edges, is rounding noise, and can be a coordinate axis exactly.
+    Twice the area over the longest edge is the height on that edge, whichever
+    vertex comes first.
+    """
+    longest = wp.max(wp.length_sq(edge), wp.max(wp.length_sq(other), wp.length_sq(other - edge)))
+    return wp.length_sq(area) > _DEGENERATE_TRIANGLE_HEIGHT_SQ * longest * longest
+
+
+@wp.func
 def _box_triangle_depth(
     half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, one_sided: bool = False
 ) -> tuple[float, wp.vec3]:
     """Return the penetration depth of a box and a triangle of partner points.
 
-    The triangle may degenerate to a segment or a point. The returned unit
-    direction moves the triangle out of the box by the returned depth.
+    The triangle may degenerate to a segment or a point, which has no front
+    side and is treated as two-sided. The returned unit direction moves the
+    triangle out of the box by the returned depth.
     For a one-sided mesh triangle, directions must not move the box behind
     the triangle's front side, unless the box can slide off an edge of the
     triangle: a candidate that leans behind it still wins when the travel
@@ -82,7 +101,11 @@ def _box_triangle_depth(
     """
     front = wp.vec3(0.0)
     if one_sided:
-        front = wp.normalize(wp.cross(second - first, third - first))
+        edge = second - first
+        other = third - first
+        area = wp.cross(edge, other)
+        if _triangle_has_area(edge, other, area):
+            front = wp.normalize(area)
     depth = float(1.0e30)
     direction = wp.vec3(1.0, 0.0, 0.0)
     slide = float(1.0e30)
