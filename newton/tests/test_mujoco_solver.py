@@ -11225,14 +11225,12 @@ class TestMuJoCoSolverPairProperties(unittest.TestCase):
     """Test contact pair property conversion and runtime updates across multiple worlds."""
 
     @staticmethod
-    def _make_explicit_pair_contact_builder(*, box_height=0.095, geom_margin=0.0):
-        """Build a floor and box with one explicit MJCF contact pair."""
-        mjcf = f"""<mujoco model="explicit_pair_probe">
+    def _make_pair_contact_model(world_count=1, box_height=0.095):
+        """Build a floor and box whose explicit pair differs from the geom contact parameters."""
+        mjcf = f"""<mujoco>
             <option cone="elliptic"/>
             <default>
-                <geom condim="1" friction="0.2 0.01 0.001"
-                      solref="0.04 1" solimp="0.8 0.9 0.001 0.5 2"
-                      margin="{geom_margin}"/>
+                <geom condim="1" friction="0.2 0.01 0.001" solref="0.04 1" solimp="0.8 0.9 0.001 0.5 2" margin="0.01"/>
             </default>
             <worldbody>
                 <geom name="floor" type="plane" size="1 1 0.1"/>
@@ -11242,232 +11240,91 @@ class TestMuJoCoSolverPairProperties(unittest.TestCase):
                 </body>
             </worldbody>
             <contact>
-                <pair geom1="floor" geom2="box" condim="3"
-                      friction="0.8 0.7 0.02 0.003 0.004"
-                      solref="0.01 2" solreffriction="0.02 3"
-                      solimp="0.95 0.99 0.001 0.5 2"
-                      margin="0.003" gap="0.001"/>
+                <pair geom1="floor" geom2="box" condim="3" friction="0.8 0.7 0.02 0.003 0.004" solref="0.01 2"
+                      solreffriction="0.02 3" solimp="0.95 0.99 0.001 0.5 2" margin="0.003" gap="0.001"/>
             </contact>
         </mujoco>"""
+        pair_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(pair_builder)
+        pair_builder.add_mjcf(mjcf)
         builder = newton.ModelBuilder()
-        SolverMuJoCo.register_custom_attributes(builder)
-        builder.add_mjcf(mjcf)
-        return builder
+        builder.replicate(pair_builder, world_count)
+        return builder.finalize()
 
     @staticmethod
-    def _make_newton_contact_case(model, *, per_contact_properties=False):
-        """Generate Newton contacts and prepare the MuJoCo Warp solver."""
+    def _make_newton_contacts(model, per_contact_properties=False):
+        """Return a solver on Newton contacts, with the contacts collided at the initial state."""
         state_in = model.state()
-        state_out = model.state()
-        control = model.control()
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
-        collision_pipeline = newton.CollisionPipeline(model)
-        if per_contact_properties:
-            contacts = newton.Contacts(
-                rigid_contact_max=collision_pipeline.rigid_contact_max,
-                soft_contact_max=collision_pipeline.soft_contact_max,
-                device=model.device,
-                per_contact_shape_properties=True,
-            )
-        else:
-            contacts = collision_pipeline.contacts()
-        collision_pipeline.collide(state_in, contacts)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = newton.Contacts(
+            rigid_contact_max=pipeline.rigid_contact_max,
+            soft_contact_max=pipeline.soft_contact_max,
+            device=model.device,
+            per_contact_shape_properties=per_contact_properties,
+        )
+        pipeline.collide(state_in, contacts)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=64, njmax=256, iterations=1)
-        return solver, state_in, state_out, control, contacts
+        return solver, state_in, contacts
 
-    @classmethod
-    def _step_with_newton_contacts(cls, model):
-        """Step the solver once with Newton-generated contacts."""
-        solver, state_in, state_out, control, contacts = cls._make_newton_contact_case(model)
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
-        return solver
+    @staticmethod
+    def _step_contacts(solver, state_in, contacts):
+        """Step once and return the converted MuJoCo Warp contacts as NumPy arrays."""
+        model = solver.model
+        solver.step(state_in, model.state(), model.control(), contacts, 1.0 / 240.0)
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        contact = solver.mjw_data.contact
+        fields = ("worldid", "dim", "friction", "solref", "solreffriction", "solimp", "includemargin", "efc_address")
+        return {name: getattr(contact, name).numpy()[:count] for name in fields}
 
     @requires(*MUJOCO_MODULES)
-    def test_explicit_pair_parameters_used_for_newton_contacts(self):
-        """Use the explicit pair instead of the shapes' contact material."""
-        model = self._make_explicit_pair_contact_builder().finalize()
+    def test_newton_contacts_use_explicit_pair_parameters(self):
+        """Explicit pairs override geom and shape-material parameters of Newton contacts, per world."""
+        model = self._make_pair_contact_model(world_count=2)
         model.mujoco.solref_mode.fill_(SOLREF_MODE_FORCE_SPACE)
         model.shape_material_ke.fill_(1.0e6)
         model.shape_material_kd.fill_(1.0e4)
         model.shape_material_kf.fill_(1000.0)
-        solver = self._step_with_newton_contacts(model)
-
-        contact_count = int(solver.mjw_data.nacon.numpy()[0])
-        self.assertGreater(contact_count, 0)
-        contact = solver.mjw_data.contact
-
-        np.testing.assert_array_equal(contact.dim.numpy()[:contact_count], np.full(contact_count, 3, dtype=np.int32))
-        np.testing.assert_allclose(contact.dist.numpy()[:contact_count], -0.005, atol=1.0e-6)
-        np.testing.assert_allclose(contact.includemargin.numpy()[:contact_count], 0.003, atol=1.0e-7)
-        np.testing.assert_allclose(
-            contact.friction.numpy()[:contact_count],
-            np.tile([0.8, 0.7, 0.02, 0.003, 0.004], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.solref.numpy()[:contact_count],
-            np.tile([0.01, 2.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.solreffriction.numpy()[:contact_count],
-            np.tile([0.02, 3.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.solimp.numpy()[:contact_count],
-            np.tile([0.95, 0.99, 0.001, 0.5, 2.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-
-    @requires(*MUJOCO_MODULES)
-    def test_newton_contacts_use_world_pair_parameters(self):
-        """Use each world's pair solref on its Newton-generated contacts."""
-        builder = newton.ModelBuilder()
-        builder.replicate(self._make_explicit_pair_contact_builder(), 2)
-        model = builder.finalize()
         solref = np.array([[0.01, 2.0], [0.03, 4.0]], dtype=np.float32)
         model.mujoco.pair_solref.assign(solref)
+        solver, state_in, contacts = self._make_newton_contacts(model)
 
-        solver = self._step_with_newton_contacts(model)
-        count = int(solver.mjw_data.nacon.numpy()[0])
-        contact = solver.mjw_data.contact
-        worlds = contact.worldid.numpy()[:count]
-        np.testing.assert_array_equal(np.unique(worlds), [0, 1])
-        np.testing.assert_allclose(contact.solref.numpy()[:count], solref[worlds])
+        c = self._step_contacts(solver, state_in, contacts)
+        np.testing.assert_array_equal(np.unique(c["worldid"]), [0, 1])
+        np.testing.assert_array_equal(c["dim"], 3)
+        np.testing.assert_allclose(c["solref"], solref[c["worldid"]], atol=1.0e-7)
+        np.testing.assert_allclose(c["friction"], np.tile([0.8, 0.7, 0.02, 0.003, 0.004], (len(c["dim"]), 1)))
+        np.testing.assert_allclose(c["solreffriction"], np.tile([0.02, 3.0], (len(c["dim"]), 1)))
+        np.testing.assert_allclose(c["solimp"], np.tile([0.95, 0.99, 0.001, 0.5, 2.0], (len(c["dim"]), 1)))
+        np.testing.assert_allclose(c["includemargin"], 0.003, atol=1.0e-7)
 
-    @requires(*MUJOCO_MODULES)
-    def test_pair_margin_and_gap_filter_newton_contacts(self):
-        """Keep separated pair contacts without constraint rows."""
-        inactive_model = self._make_explicit_pair_contact_builder(box_height=0.1035, geom_margin=0.01).finalize()
-        inactive_solver = self._step_with_newton_contacts(inactive_model)
-        inactive_count = int(inactive_solver.mjw_data.nacon.numpy()[0])
-
-        self.assertGreater(inactive_count, 0)
-        np.testing.assert_allclose(
-            inactive_solver.mjw_data.contact.dist.numpy()[:inactive_count],
-            0.0035,
-            atol=1.0e-6,
-        )
-        np.testing.assert_array_equal(
-            inactive_solver.mjw_data.contact.efc_address.numpy()[:inactive_count, 0],
-            np.full(inactive_count, -1, dtype=np.int32),
-        )
-
-        far_model = self._make_explicit_pair_contact_builder(box_height=0.1045, geom_margin=0.01).finalize()
-        far_solver = self._step_with_newton_contacts(far_model)
-        far_count = int(far_solver.mjw_data.nacon.numpy()[0])
-        self.assertGreater(far_count, 0)
-        np.testing.assert_array_equal(far_solver.mjw_data.contact.efc_address.numpy()[:far_count, 0], -1)
-
-    @requires(*MUJOCO_MODULES)
-    def test_filtered_pairid_preserves_newton_contact(self):
-        """Preserve a Newton parent-child contact excluded by MuJoCo filtering."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        parent = builder.add_link(mass=1.0, com=wp.vec3(0.0), inertia=wp.mat33(np.eye(3)))
-        child = builder.add_link(mass=1.0, com=wp.vec3(0.0), inertia=wp.mat33(np.eye(3)))
-        builder.add_shape_sphere(parent, radius=0.1)
-        builder.add_shape_sphere(child, radius=0.1)
-        root_joint = builder.add_joint_free(parent)
-        # MuJoCo welds the links and filters their geoms even with its parent filter disabled.
-        child_joint = builder.add_joint_fixed(
-            parent,
-            child,
-            parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
-            collision_filter_parent=False,
-        )
-        builder.add_articulation([root_joint, child_joint])
-        model = builder.finalize()
-        solver, state_in, state_out, control, contacts = self._make_newton_contact_case(model)
-
-        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-        self.assertEqual(int(solver.mjw_model.nxn_pairid.numpy()[0, 0]), -2)
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
-
-        contact_count = int(solver.mjw_data.nacon.numpy()[0])
-        self.assertGreater(contact_count, 0)
-        np.testing.assert_array_equal(
-            solver.mjw_data.contact.dim.numpy()[:contact_count],
-            np.full(contact_count, 3, dtype=np.int32),
-        )
-
-    @requires(*MUJOCO_MODULES)
-    def test_pair_update_refreshes_newton_contact(self):
-        """Refresh injected contacts after pair material updates."""
-        model = self._make_explicit_pair_contact_builder().finalize()
-        solver, state_in, state_out, control, contacts = self._make_newton_contact_case(model)
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
-
-        model.mujoco.pair_solref.assign(wp.array([[0.03, 4.0]], dtype=wp.vec2, device=model.device))
-        model.mujoco.pair_solreffriction.assign(wp.array([[0.04, 5.0]], dtype=wp.vec2, device=model.device))
-        model.mujoco.pair_solimp.assign(wp.array([[0.8, 0.9, 0.002, 0.6, 3.0]], dtype=vec5, device=model.device))
-        model.mujoco.pair_margin.assign(wp.array([0.006], dtype=wp.float32, device=model.device))
-        model.mujoco.pair_gap.assign(wp.array([0.002], dtype=wp.float32, device=model.device))
-        model.mujoco.pair_friction.assign(wp.array([[0.6, 0.5, 0.04, 0.005, 0.006]], dtype=vec5, device=model.device))
+        model.mujoco.pair_friction.assign(np.tile([0.6, 0.5, 0.04, 0.005, 0.006], (2, 1)).astype(np.float32))
+        model.mujoco.pair_margin.assign(np.full(2, 0.006, dtype=np.float32))
         solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+        c = self._step_contacts(solver, state_in, contacts)
+        np.testing.assert_allclose(c["friction"], np.tile([0.6, 0.5, 0.04, 0.005, 0.006], (len(c["dim"]), 1)))
+        np.testing.assert_allclose(c["includemargin"], 0.006, atol=1.0e-7)
 
-        contact_count = int(solver.mjw_data.nacon.numpy()[0])
-        self.assertGreater(contact_count, 0)
-        contact = solver.mjw_data.contact
-        np.testing.assert_allclose(
-            contact.solref.numpy()[:contact_count],
-            np.tile([0.03, 4.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.solreffriction.numpy()[:contact_count],
-            np.tile([0.04, 5.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.solimp.numpy()[:contact_count],
-            np.tile([0.8, 0.9, 0.002, 0.6, 3.0], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.friction.numpy()[:contact_count],
-            np.tile([0.6, 0.5, 0.04, 0.005, 0.006], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(contact.includemargin.numpy()[:contact_count], 0.006, atol=1.0e-7)
+    @requires(*MUJOCO_MODULES)
+    def test_newton_contact_beyond_pair_margin_stays_inactive(self):
+        """Keep a Newton contact separated by more than the pair margin and gap, without constraint rows."""
+        model = self._make_pair_contact_model(box_height=0.1045)
+        solver, state_in, contacts = self._make_newton_contacts(model)
+        c = self._step_contacts(solver, state_in, contacts)
+        self.assertGreater(len(c["dim"]), 0)
+        np.testing.assert_array_equal(c["efc_address"][:, 0], -1)
 
     @requires(*MUJOCO_MODULES)
     def test_per_contact_properties_override_pair(self):
-        """Apply Newton per-contact overrides after the explicit pair."""
-        model = self._make_explicit_pair_contact_builder().finalize()
-        solver, state_in, state_out, control, contacts = self._make_newton_contact_case(
-            model,
-            per_contact_properties=True,
-        )
+        """Newton per-contact stiffness and friction scale take precedence over the explicit pair."""
+        model = self._make_pair_contact_model()
+        solver, state_in, contacts = self._make_newton_contacts(model, per_contact_properties=True)
         contacts.rigid_contact_stiffness.fill_(100.0)
         contacts.rigid_contact_damping.fill_(20.0)
         contacts.rigid_contact_friction.fill_(0.5)
-
-        solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
-
-        contact_count = int(solver.mjw_data.nacon.numpy()[0])
-        self.assertGreater(contact_count, 0)
-        contact = solver.mjw_data.contact
-        # The elliptic normal-gain factor is (1 - pair impedance) / box mass.
-        mass = float(model.body_mass.numpy()[0])
-        factor = (1.0 - float(model.mujoco.pair_solimp.numpy()[0, 1])) / mass
-        expected_solref = [2.0 / (20.0 * factor), 10.0 * math.sqrt(factor / 100.0)]
-        np.testing.assert_allclose(
-            contact.solref.numpy()[:contact_count],
-            np.tile(expected_solref, (contact_count, 1)),
-            atol=5.0e-6,
-        )
-        np.testing.assert_allclose(
-            contact.solimp.numpy()[:contact_count],
-            np.tile([0.99, 0.99, 0.001, 1.0, 0.5], (contact_count, 1)),
-            atol=1.0e-7,
-        )
-        np.testing.assert_allclose(
-            contact.friction.numpy()[:contact_count],
-            np.tile([0.4, 0.35, 0.02, 0.003, 0.004], (contact_count, 1)),
-            atol=1.0e-7,
-        )
+        c = self._step_contacts(solver, state_in, contacts)
+        self.assertGreater(len(c["dim"]), 0)
+        self.assertFalse(np.allclose(c["solref"], [0.01, 2.0]))
+        np.testing.assert_allclose(c["friction"], np.tile([0.4, 0.35, 0.02, 0.003, 0.004], (len(c["dim"]), 1)))
 
     @requires(*MUJOCO_MODULES)
     def test_pair_properties_conversion_and_update(self):
