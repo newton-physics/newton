@@ -402,6 +402,9 @@ repository examples spend tuning effort, not a shared solver API.
        the closure along (the normal of a tilted planar loop, an unturned hinge
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
        a live one; the default ``"world"`` builds them along fixed directions.
+       ``"eig"`` also makes a row inert below ``1e-5`` of the largest row norm
+       of its group, so near a singular configuration it can drop a weak
+       direction the tree can still move the closure along.
        ``"eig"`` can be less robust: a tilted Sarrus linkage lost kinetic
        energy with it through its straight-link configuration, so check a
        scene before switching it. On CUDA,

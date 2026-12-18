@@ -1634,11 +1634,13 @@ def test_mimic_held_at_low_iterations(test, device):
             targets[0] = 0.6
             control.joint_target_q.assign(targets)
             worst = 0.0
-            for _ in range(480):
+            for step in range(480):
                 solver.step(state_0, state_1, control, None, DT)
                 state_0, state_1 = state_1, state_0
                 q = state_0.joint_q.numpy()
-                worst = max(worst, abs(float(q[1] + q[0])))
+                residual = abs(float(q[1] + q[0]))
+                test.assertTrue(np.isfinite(residual), f"{basis}, elimination {enabled}, step {step}: {residual}")
+                worst = max(worst, residual)
             test.assertGreater(abs(float(q[0])), 0.5)
             errors.append(worst)
         with test.subTest(closure_row_basis=basis):
@@ -4358,7 +4360,8 @@ def _run_closure(builder, joint, device, steps=500, **solver_options):
         frames = _closure_frames(model, joint)
         for body_q in poses:
             gap, misalignment = _closure_metrics(frames, body_q)
-            worst_gap, worst_misalignment = max(worst_gap, gap), max(worst_misalignment, misalignment)
+            # np.max carries a NaN gap or misalignment through to the caller's bounds.
+            worst_gap, worst_misalignment = np.max((worst_gap, gap)), np.max((worst_misalignment, misalignment))
     return worst_gap, worst_misalignment, np.array(poses), solver
 
 
@@ -5446,27 +5449,30 @@ def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
 def test_closure_row_below_the_relative_floor_is_inert(test, device):
     """An eigenbasis row above the absolute floor but below ``CONNECT_ROW_REL_TOL`` of its group's largest is inert.
 
-    Point rows and REVOLUTE hinge rows of norms 100 and 5e-4 along rotated directions: the weak row is above the
-    absolute ``1e-4`` floor and below the relative ``1e-3``, so only the relative floor drops it. With every row
-    live, each unnormalized row is its stored direction applied to the input rows, to within 5% of its norm, so a stored
-    direction matches the row the kernel wrote.
+    Point rows, FIXED rotation rows and REVOLUTE hinge rows of norms 100 and 5e-4 along rotated directions: the weak
+    row is above the absolute ``1e-4`` floor and below the relative ``1e-5``, so only the relative floor drops it. With
+    every row live, each unnormalized row is its stored direction applied to the input rows, to within 5% of its norm,
+    so a stored direction matches the row the kernel wrote.
     """
     rng = np.random.default_rng(7)
-    u, v = (np.linalg.qr(rng.standard_normal((3, 3)))[0] for _ in range(2))
+    u, v, w = (np.linalg.qr(rng.standard_normal((3, 3)))[0] for _ in range(3))
     turn = np.array([[np.cos(0.4), -np.sin(0.4)], [np.sin(0.4), np.cos(0.4)]])
+    # Input directions: point and FIXED rotation rows along the world axes, hinge rows along two normals of a turned
+    # hinge.
+    world_dirs = np.zeros((CONNECT_MAX_ROWS, 3))
+    world_dirs[:6] = np.vstack((np.eye(3), np.eye(3)))
+    hinge_dirs = world_dirs.copy()
+    hinge_dirs[3:5] = u.T[:2]
     cases = {
-        "ball": (u @ np.diag([100.0, 1.0, 5.0e-4]) @ v.T, 3, [2]),
-        "revolute": (np.vstack((u @ v.T, turn @ np.diag([100.0, 5.0e-4]) @ v.T[:2])), 5, [4]),
+        "ball": (u @ np.diag([100.0, 1.0, 5.0e-4]) @ v.T, 3, [2], world_dirs),
+        "revolute": (np.vstack((u @ v.T, turn @ np.diag([100.0, 5.0e-4]) @ v.T[:2])), 5, [4], hinge_dirs),
+        "fixed": (np.vstack((u @ v.T, w @ np.diag([100.0, 1.0, 5.0e-4]) @ v.T)), 6, [5], world_dirs),
     }
 
     def ints(values):
         return wp.array(values, dtype=int, device=device)
 
-    # Input directions: point rows along the world axes, hinge rows along two normals of a turned hinge.
-    dirs_in = np.zeros((CONNECT_MAX_ROWS, 3))
-    dirs_in[:3] = np.eye(3)
-    dirs_in[3:5] = u.T[:2]
-    for name, (rows_J, rows, weak) in cases.items():
+    for name, (rows_J, rows, weak, dirs_in) in cases.items():
         # Launched with the solver's floor the weak row is inert; without a relative floor it stays live.
         for rel_tol, weak_live in ((CONNECT_ROW_REL_TOL, False), (0.0, True)):
             with test.subTest(closure=name, rel_tol=rel_tol):
