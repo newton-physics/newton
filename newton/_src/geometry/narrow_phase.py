@@ -3503,8 +3503,8 @@ class NarrowPhase:
             contact_writer_supports_speculative: Whether a custom contact writer performs exact speculative-contact
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
-                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
-                are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`;
+                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs, there
+                are no heightfields, and mesh-mesh pairs are possible. Graph capture needs :func:`warp.is_conditional_graph_supported`;
                 outside a graph, each wave synchronizes with the host. Warns with
                 :class:`~newton.NewtonWarning` when these conditions are not met.
             mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
@@ -3783,7 +3783,19 @@ class NarrowPhase:
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
             self.mesh_mesh_contacts_kernel_precomputed = mesh_kernel(True, False if split_flat else None)
             self._flat_mesh_kernels = (mesh_kernel(False, True), mesh_kernel(True, True)) if split_flat else ()
-            self._mesh_sdf_waves = mesh_sdf_waves and split_flat and not has_heightfields
+            # The int32 chunk scan must hold every pair's chunks when the edge bound is known.
+            chunk_bound = (
+                0
+                if _mesh_sdf_max_edges is None
+                else self.max_mesh_mesh_pairs * 2 * -(-_mesh_sdf_max_edges // MESH_SDF_WAVE_CHUNK_EDGES)
+            )
+            self._mesh_sdf_waves = (
+                mesh_sdf_waves
+                and split_flat
+                and not has_heightfields
+                and self.max_mesh_mesh_pairs > 0
+                and chunk_bound <= _MESH_SDF_WAVE_MAX_CAPACITY
+            )
             if self._mesh_sdf_waves:
                 # One search-and-reduce kernel spills or misses the instruction cache before Blackwell (sm_120).
                 split_contacts = device_obj.arch < 120
@@ -3815,7 +3827,8 @@ class NarrowPhase:
         if (mesh_sdf_waves or mesh_sdf_wave_capacity is not None) and not self._mesh_sdf_waves:
             warnings.warn(
                 "mesh_sdf_waves and mesh_sdf_wave_capacity have no effect here: mesh-SDF waves need "
-                "mesh_sdf_waves=True, contact reduction on CUDA, texture SDFs on every mesh, and no heightfields.",
+                "mesh_sdf_waves=True, contact reduction on CUDA, texture SDFs on every mesh, no heightfields, and "
+                "at most 2**30 edge chunks across the possible mesh-mesh pairs.",
                 NewtonWarning,
                 stacklevel=external_stacklevel(),
             )

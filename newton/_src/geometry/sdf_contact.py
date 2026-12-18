@@ -957,6 +957,7 @@ def _create_sdf_contact_funcs(
     use_texture_sdf_only: bool,
     sample_sdf: Any,
     sample_pair: Any,
+    *,
     return_parameter: bool = False,
 ):
     """Generate SDF contact functions with heightfield branches eliminated at compile time.
@@ -968,9 +969,11 @@ def _create_sdf_contact_funcs(
 
     Args:
         enable_heightfields: When False, all heightfield code paths are compiled out.
+        return_parameter: Return the edge parameter of the minimum as a fourth value.
 
     Returns:
-        The ``do_edge_sdf_collision`` function.
+        The ``do_edge_sdf_collision`` function, returning ``(distance, point, endpoint)``,
+        or ``(distance, point, endpoint, edge_parameter)`` with ``return_parameter``.
     """
 
     @wp.func
