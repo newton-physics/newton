@@ -1187,7 +1187,9 @@ def create_narrow_phase_primitive_kernel(
             elif type_a == GeoType.CYLINDER and is_cylinder_b and scale_a[2] == 0.0 and scale_b[2] == 0.0:
                 axis_a = wp.quat_rotate(quat_a, wp.vec3(0.0, 0.0, 1.0))
                 axis_b = wp.quat_rotate(quat_b, wp.vec3(0.0, 0.0, 1.0))
-                if wp.length_sq(wp.cross(axis_a, axis_b)) == 0.0:
+                # Axes that share a quaternion can still differ by rounding in a rotated scene.
+                parallel = wp.length_sq(wp.cross(axis_a, axis_b))
+                if parallel <= 1.0e-12 * wp.length_sq(axis_a) * wp.length_sq(axis_b):
                     axis = wp.normalize(axis_a)
                     delta = pos_b - pos_a
                     height = wp.dot(delta, axis)
