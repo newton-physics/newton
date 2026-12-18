@@ -663,7 +663,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 truncates particle motion against analytic contacts with static shapes in the
                 ``contacts`` passed to :meth:`step` (particle side only; body-attached shapes
                 and full-surface mesh rows that pair complete mesh primitives need this option,
-                while full-surface penetration-recovery rows are truncated like analytic contacts).
+                while full-surface penetration-recovery rows and rows from the ``"sdf"`` mesh
+                back-end are truncated like analytic contacts).
             rigid_soft_dat_use_interval_arithmetic: Selector for rigid DAT trajectory
                 truncation. ``False`` uses sampling and bisection, plus an interval
                 derivative bound that releases rows starting inside the empty band only
@@ -3429,8 +3430,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             # shape. Truncate the particle side of analytic static-shape contacts as well;
             # static shapes have no reference pose, so the given contacts suffice. Full-surface
             # rows with complete mesh primitives stay with rigid-soft DAT, whose uncertified
-            # rows freeze the particle. Mesh penetration-recovery rows carry no primitive and
-            # are truncated like analytic rows.
+            # rows freeze the particle. Mesh penetration-recovery rows and SDF mesh rows carry
+            # no primitive and are truncated like analytic rows.
             wp.launch(
                 kernel=apply_rigid_soft_truncation,
                 dim=contacts.soft_contact_max,

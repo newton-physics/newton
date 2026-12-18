@@ -284,7 +284,8 @@ contacts passed to :meth:`~newton.solvers.SolverVBD.step`. Only the particle
 side is truncated and no rigid-soft radius cap is added, so this covers
 particles found within the soft contact margin at detection. Body-attached
 shapes and full-surface mesh rows that pair complete mesh primitives are left
-to rigid-soft DAT. Penetration-recovery rows of a full-surface static mesh
+to rigid-soft DAT. Penetration-recovery rows of a full-surface static mesh,
+and its rows from the ``"sdf"`` mesh back-end, name no rigid primitive and
 are truncated like analytic contacts: a particle inside the mesh may move
 toward its surface but not deeper.
 
