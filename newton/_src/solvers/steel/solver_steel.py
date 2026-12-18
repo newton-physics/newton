@@ -13878,7 +13878,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     islands = self._grid_coloring.islands
                     jobs = _IslandJobs()
                     jobs.starts, jobs.ends = islands.starts, islands.ends
-                    jobs.jobs = wp.empty(islands.jobs.shape, dtype=wp.vec4i, device=model.device)
+                    # The second half of the sorted jobs is radix sort scratch.
+                    jobs.jobs = wp.empty(self._grid_coloring.capacity, dtype=wp.vec4i, device=model.device)
                     self._island_pass = kernel, model.body_count, 32, jobs
             else:
                 self._pgs_solve_propagation_colored_block_kernel = make_block(_COLORED_BLOCK_DIM)
@@ -14167,7 +14168,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._island_pass is not None:
             wp.launch(
                 _pack_island_jobs,
-                dim=self._island_pass[3].jobs.shape,
+                dim=self._grid_coloring.capacity,
                 inputs=[
                     self._grid_coloring.islands,
                     self._color_world_offsets,
@@ -21796,6 +21797,9 @@ def _pack_island_jobs(
 ):
     """Resolve each island job once for all sweeps, saving the tail its dependent index loads."""
     i = wp.tid()
+    # Island ranges index sorted tail jobs, at most one position per colored pair.
+    if i >= offsets[offsets.shape[0] - 1]:
+        return
     pair = islands.jobs[i]
     job = wp.vec4i(0)
     # Eager steps never build the island ranges, so check the whole index.
