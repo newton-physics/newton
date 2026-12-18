@@ -11,11 +11,6 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.narrow_phase import (
-    _REFINE_ACCELERATED_PAIRS_PER_WARP,
-    _REFINE_SHARED_PAIRS_PER_WARP,
-    _WARP_PAIR_BLOCK_DIM,
-)
 from newton._src.geometry.support_function import _CONVEX_HULL_VALID, GenericShapeData, triangle_seam_normal
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
@@ -921,36 +916,6 @@ def _sphere_points(count, seed):
     return (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
 
 
-def _check_stationary_refinement(test, model):
-    """Changing the amount of queued work must not change moving contacts."""
-    with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
-        pipeline = newton.CollisionPipeline(
-            model, broad_phase="nxn", reuse_stationary_contacts=True, contact_matching="latest"
-        )
-    phase = pipeline.narrow_phase
-    state = model.state()
-    shared = pipeline.contacts()
-    pipeline.collide(state, shared)
-    queued = int(phase.split_gjk_work_count.numpy()[1])
-    # Every warp shares its queued refinements on a short queue.
-    warps = phase._split_refine_total_num_threads // _WARP_PAIR_BLOCK_DIM
-    test.assertGreater(queued, max(_REFINE_SHARED_PAIRS_PER_WARP, _REFINE_ACCELERATED_PAIRS_PER_WARP))
-    test.assertLessEqual(queued, min(_REFINE_SHARED_PAIRS_PER_WARP, _REFINE_ACCELERATED_PAIRS_PER_WARP) * warps)
-
-    # Force the long-queue path on the identical input, without replaying cached contacts:
-    # a single refinement warp takes one pair per lane once the queue exceeds its shared limit.
-    pipeline.reset_contact_matching()
-    phase._split_refine_total_num_threads = _WARP_PAIR_BLOCK_DIM
-    serial = pipeline.contacts()
-    pipeline.collide(state, serial)
-    count = int(serial.rigid_contact_count.numpy()[0])
-    test.assertGreater(count, 0)
-    test.assertEqual(int(shared.rigid_contact_count.numpy()[0]), count)
-    for field in ("shape0", "shape1", "normal", "point0", "point1", "offset0", "offset1"):
-        name = "rigid_contact_" + field
-        np.testing.assert_array_equal(getattr(shared, name).numpy()[:count], getattr(serial, name).numpy()[:count])
-
-
 @requires("scipy")
 def test_refinement_box_hull_depth(test, device):
     """Match box-hull depths to a brute-force Minkowski-difference minimum.
@@ -1005,8 +970,6 @@ def test_refinement_box_hull_depth(test, device):
             support = model._shape_support_data.numpy()
             for _box, hull, *_rest in cases:
                 test.assertNotEqual(int(support[hull][3]) & int(_CONVEX_HULL_VALID), 0)
-            if split and vertex_count == 300:
-                _check_stationary_refinement(test, model)
             threshold = 0 if split else 10**9
             with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):
                 pipeline = newton.CollisionPipeline(model, broad_phase="explicit")

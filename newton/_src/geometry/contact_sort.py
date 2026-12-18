@@ -14,12 +14,9 @@ are filled with ``0x7FFFFFFFFFFFFFFF`` so they sort to the end.
 
 from __future__ import annotations
 
-import numpy as np
 import warp as wp
 
 from ..core.types import Devicelike
-from .contact_data import make_contact_sort_key_with_bits
-from .types import GeoType
 from .utils import WARP_DETERMINISM_OFF
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
@@ -174,8 +171,13 @@ def _backup_full_kernel(
         data.match_index_buf[i] = data.match_index[i]
 
 
-@wp.func
-def _gather_full(data: _FullContactArrays, i: int, p: int):
+@wp.kernel(enable_backward=False)
+def _gather_full_kernel(data: _FullContactArrays, perm: wp.array[wp.int32], count: wp.array[int]):
+    """Permuted write-back from scratch into live arrays."""
+    i = wp.tid()
+    if i >= count[0]:
+        return
+    p = perm[i]
     data.shape0[i] = data.shape0_buf[p]
     data.shape1[i] = data.shape1_buf[p]
     data.point0[i] = data.point0_buf[p]
@@ -192,15 +194,6 @@ def _gather_full(data: _FullContactArrays, i: int, p: int):
         data.friction[i] = data.friction_buf[p]
     if data.has_match_index != 0:
         data.match_index[i] = data.match_index_buf[p]
-
-
-@wp.kernel(enable_backward=False)
-def _gather_full_kernel(data: _FullContactArrays, perm: wp.array[wp.int32], count: wp.array[int]):
-    """Permuted write-back from scratch into live arrays."""
-    i = wp.tid()
-    if i >= count[0]:
-        return
-    _gather_full(data, i, perm[i])
 
 
 # -----------------------------------------------------------------------
@@ -405,31 +398,6 @@ class ContactSorter:
         perm = self._sort_permutation(_pair_keys_from_pairs_kernel, [data.pair_buf], contact_count, device)
         wp.launch(_gather_simple_kernel, dim=n, inputs=[data, perm, contact_count], device=device)
 
-    def _full_geometry(self, shape0, shape1, point0, point1, offset0, offset1, normal, margin0, margin1, tids):
-        """Bind the live geometric columns and the scratch used for both sorting and reuse."""
-        data = _FullContactArrays()
-        data.shape0 = shape0
-        data.shape1 = shape1
-        data.point0 = point0
-        data.point1 = point1
-        data.offset0 = offset0
-        data.offset1 = offset1
-        data.normal = normal
-        data.margin0 = margin0
-        data.margin1 = margin1
-        data.tids = tids
-        data.shape0_buf = self._full_shape0_buf
-        data.shape1_buf = self._full_shape1_buf
-        data.point0_buf = self._full_point0_buf
-        data.point1_buf = self._full_point1_buf
-        data.offset0_buf = self._full_offset0_buf
-        data.offset1_buf = self._full_offset1_buf
-        data.normal_buf = self._full_normal_buf
-        data.margin0_buf = self._full_margin0_buf
-        data.margin1_buf = self._full_margin1_buf
-        data.tids_buf = self._full_tids_buf
-        return data
-
     def sort_full(
         self,
         sort_keys: wp.array,
@@ -481,7 +449,17 @@ class ContactSorter:
         has_props = self._has_shape_props
         has_match = match_index is not None and match_index.shape[0] > 0
 
-        data = self._full_geometry(shape0, shape1, point0, point1, offset0, offset1, normal, margin0, margin1, tids)
+        data = _FullContactArrays()
+        data.shape0 = shape0
+        data.shape1 = shape1
+        data.point0 = point0
+        data.point1 = point1
+        data.offset0 = offset0
+        data.offset1 = offset1
+        data.normal = normal
+        data.margin0 = margin0
+        data.margin1 = margin1
+        data.tids = tids
         data.stiffness = (
             stiffness if has_props and stiffness is not None and stiffness.shape[0] > 0 else self._full_stiffness_buf
         )
@@ -490,6 +468,16 @@ class ContactSorter:
             friction if has_props and friction is not None and friction.shape[0] > 0 else self._full_friction_buf
         )
         data.match_index = match_index if has_match else self._full_match_index_buf
+        data.shape0_buf = self._full_shape0_buf
+        data.shape1_buf = self._full_shape1_buf
+        data.point0_buf = self._full_point0_buf
+        data.point1_buf = self._full_point1_buf
+        data.offset0_buf = self._full_offset0_buf
+        data.offset1_buf = self._full_offset1_buf
+        data.normal_buf = self._full_normal_buf
+        data.margin0_buf = self._full_margin0_buf
+        data.margin1_buf = self._full_margin1_buf
+        data.tids_buf = self._full_tids_buf
         data.stiffness_buf = self._full_stiffness_buf
         data.damping_buf = self._full_damping_buf
         data.friction_buf = self._full_friction_buf
@@ -552,153 +540,25 @@ class ContactSorter:
 
     @property
     def scratch_pos_world(self) -> wp.array:
-        """Position scratch of length ``capacity`` overwritten by :meth:`sort_full`.
+        """Transient position scratch available to sequential pipeline stages.
 
-        When stationary reuse is enabled, :class:`StationaryContacts` reads
-        the previous sorted geometry before the next sort. Reserve these
-        buffers between calls until the pipeline consumes that history.
+        Sized ``capacity`` :class:`wp.vec3`.  :meth:`sort_full` overwrites this
+        storage on every call, so it cannot hold state across frames;
+        :class:`~newton._src.geometry.contact_match.ContactMatcher` keeps its
+        previous-frame history in buffers it owns.
+
+        .. note::
+            Contents are only meaningful to the stage that wrote them, until
+            the next :meth:`sort_full` call.  Coordinate any reuse with the
+            pipeline's per-frame call order.
         """
         return self._full_point0_buf
 
     @property
     def scratch_normal(self) -> wp.array:
-        """Normal scratch overwritten by :meth:`sort_full`.
+        """Transient normal scratch available to sequential pipeline stages.
 
         Sized ``capacity`` :class:`wp.vec3`.  Companion to
         :attr:`scratch_pos_world`; see that property for usage constraints.
         """
         return self._full_normal_buf
-
-
-@wp.kernel(enable_backward=False)
-def _mark_stationary(
-    poses: wp.array[wp.transform],
-    velocities: wp.array[wp.spatial_vector],
-    last: wp.array[wp.transform],
-    stationary: wp.array[int],
-):
-    i = wp.tid()
-    # A moving sample may have generated speculative contacts even if the pose stayed fixed.
-    ready = int(stationary[i + 1] >= 0 and last[i] == poses[i])
-    stationary[i + 1] = wp.where(velocities[i] == wp.spatial_vector(), ready, -1)
-    last[i] = poses[i]
-
-
-@wp.kernel(enable_backward=False)
-def _reuse_stationary(
-    pairs: wp.array[wp.vec2i],
-    pair_count: wp.array[int],
-    bodies: wp.array[int],
-    types: wp.array[int],
-    replayable: wp.array[wp.int32],
-    stationary: wp.array[int],
-    previous_count: wp.array[int],
-    keys: wp.array[wp.int64],
-    perm: wp.array[int],
-    data: _FullContactArrays,
-    shape_bits: int,
-    sub_bits: int,
-    total_num_threads: int,
-    pending: wp.array[wp.vec2i],
-    out_keys: wp.array[wp.int64],
-    count: wp.array[int],
-):
-    # Stride over the live candidates so the launch does not scale with pair capacity.
-    n = previous_count[0]
-    for i in range(wp.tid(), wp.min(pair_count[0], pairs.shape[0]), total_num_threads):
-        pair = pairs[i]
-        pending[i] = pair
-        # A full buffer could contain a partial manifold. Regenerate the whole stream.
-        if n <= 0 or n >= out_keys.shape[0]:
-            continue
-        a = pair[0]
-        b = pair[1]
-        if a < 0 or b < 0 or stationary[bodies[a] + 1] != 1 or stationary[bodies[b] + 1] != 1:
-            continue
-        # Mesh-SDF pairs (meshes, terrain and shapes with SDF edges) go through contact
-        # reduction and planar recovery, whose per-pass state a replay would not rebuild.
-        if replayable[a] == 0 or replayable[b] == 0:
-            continue
-        # Match the primitive kernel's orientation.
-        ta = types[a]
-        tb = types[b]
-        if ta > tb:
-            a, b = b, a
-        prefix = make_contact_sort_key_with_bits(a, b, 0, shape_bits, sub_bits)
-        first = wp.lower_bound(keys, 0, n, prefix)
-        stop = first
-        while stop < n and (keys[stop] >> wp.int64(sub_bits)) == (prefix >> wp.int64(sub_bits)):
-            stop += 1
-        if stop == first:
-            continue
-
-        pending[i] = wp.vec2i(-1, -1)
-        dest = wp.atomic_add(count, 0, stop - first)
-        for k in range(first, stop):
-            j = dest + (k - first)
-            if j < out_keys.shape[0]:
-                out_keys[j] = keys[k]
-                _gather_full(data, j, perm[k])
-
-
-class StationaryContacts:
-    """Reuse the sorter's last raw manifolds before the next sort overwrites them."""
-
-    def __init__(self, model, pairs, mesh_sdf_shapes=None):
-        """``mesh_sdf_shapes`` flags the shapes whose pairs take the mesh-SDF path; by default meshes and terrain."""
-        self.pairs = wp.empty_like(pairs)
-        if mesh_sdf_shapes is None:
-            shape_type = model.shape_type.numpy()
-            mesh_sdf_shapes = (shape_type == int(GeoType.MESH)) | (shape_type == int(GeoType.HFIELD))
-        self.replayable = wp.array(~np.asarray(mesh_sdf_shapes, dtype=bool), dtype=wp.int32, device=model.device)
-        self.count = wp.zeros(1, dtype=int, device=model.device)
-        self.last = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
-        # Slot zero belongs to static world shapes (body index -1).
-        self.stationary = wp.full(model.body_count + 1, 1, dtype=int, device=model.device)
-        # One resident wave of threads (64 warps per multiprocessor) strides over the live pairs.
-        device = model.device
-        self.threads = max(1, min(len(pairs), 32 * 64 * device.sm_count if device.is_cuda else len(pairs)))
-
-    def prepare(self, sorter, state, shape_type, pairs, pair_count, writer):
-        device = pairs.device
-        wp.launch(
-            _mark_stationary,
-            dim=len(self.last),
-            inputs=[state.body_q, state.body_qd, self.last, self.stationary],
-            device=device,
-            record_tape=False,
-        )
-        data = sorter._full_geometry(
-            writer.out_shape0,
-            writer.out_shape1,
-            writer.out_point0,
-            writer.out_point1,
-            writer.out_offset0,
-            writer.out_offset1,
-            writer.out_normal,
-            writer.out_margin0,
-            writer.out_margin1,
-            writer.out_tids,
-        )
-        wp.launch(
-            _reuse_stationary,
-            dim=self.threads,
-            inputs=[
-                pairs,
-                pair_count,
-                writer.shape_body,
-                shape_type,
-                self.replayable,
-                self.stationary,
-                self.count,
-                sorter.sorted_keys_view,
-                sorter._sort_indices,
-                data,
-                writer.shape_index_bits,
-                writer.sub_key_bits,
-                self.threads,
-            ],
-            outputs=[self.pairs, writer.out_sort_key, writer.contact_count],
-            device=device,
-            record_tape=False,
-        )

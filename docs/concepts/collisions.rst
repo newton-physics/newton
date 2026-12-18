@@ -2807,35 +2807,6 @@ what it costs.
    Deterministic mode disables hydroelastic pre-pruning, so the generated
    contact set differs from the non-deterministic default.
 
-Reusing stationary contacts
----------------------------
-
-For a large scene with many resting objects, try
-``CollisionPipeline(model, broad_phase="tree", reuse_stationary_contacts=True)``.
-This experimental option skips narrow-phase work for primitive and convex
-pairs whose bodies have identical poses and zero velocity in both samples.
-The broad phase still runs. Removing a pair from the collision groups drops
-its contacts immediately. A moving neighbor still generates fresh contacts
-and can wake a sleeping stack.
-
-The pipeline reads the raw manifold from the previous sort before matching
-or sticky updates. It always regenerates mesh and heightfield contacts and
-discards a full buffer as a source of geometry. Contact reporting and
-matching remain independent options. Reuse enables deterministic sorting
-and costs one additional candidate-pair buffer plus per-body pose history.
-On CUDA, the split convex pipeline keeps using its per-thread refinement
-algorithm as the queue shrinks. A pipeline without reuse can switch to
-cooperative hull queries on short queues and produce different witnesses.
-For scenes dominated by motion, the extra work can outweigh the savings.
-
-Use generated pairs (``"tree"``, ``"sap"`` or ``"nxn"``) with
-the built-in narrow phase, packed sort keys and fixed geometry.
-After changing shape transforms, dimensions, margins or gaps, call
-:meth:`CollisionPipeline.reset_contact_matching` before the next collision
-pass. A masked reset clears the geometry cache for all worlds while the
-matching history resets only in selected worlds. Body variants,
-hydroelastic contacts and body-pair reduction are unsupported.
-
 .. _Contact Matching:
 
 Contact Matching
