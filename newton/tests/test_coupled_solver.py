@@ -753,16 +753,24 @@ class TestSolverCoupledContactsAndMPM(unittest.TestCase):
     """Test coupled contact preparation and implicit MPM integration."""
 
     def test_correct_source_preserves_backward_mpm_collider_velocity(self):
-        """Replay moving-collider contact with the same finite-difference velocity."""
+        """Replay backward collider motion and preserve history across masked resets."""
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverImplicitMPM.register_custom_attributes(world)
+        world.add_particle((0.12, 0.0, 0.0), (0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+        collider = world.add_body(is_kinematic=True)
+        world.add_shape_sphere(collider, radius=0.1)
+        destination = world.add_body(xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()))
+        world.add_shape_box(destination, hx=0.1, hy=0.1, hz=0.1)
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         SolverImplicitMPM.register_custom_attributes(builder)
-        particle = builder.add_particle((0.12, 0.0, 0.0), (0.0, 0.0, 0.0), mass=1.0, radius=0.01)
-        collider = builder.add_body(is_kinematic=True)
-        builder.add_shape_sphere(collider, radius=0.1)
-        destination = builder.add_body(xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()))
-        builder.add_shape_box(destination, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_world(world)
+        builder.add_world(world)
         model = builder.finalize(device="cpu")
+        colliders = [collider, collider + world.body_count]
+        destinations = [destination, destination + world.body_count]
+        particles = [0, 1]
         config = SolverImplicitMPM.Config(
+            separate_worlds=True,
             collider_velocity_mode="backward",
             collider_basis="pic",
             grid_type="dense",
@@ -779,14 +787,14 @@ class TestSolverCoupledContactsAndMPM(unittest.TestCase):
                 SolverCoupled.Entry(
                     "mpm",
                     lambda view: SolverImplicitMPM(view, config=config),
-                    particles=[particle],
-                    bodies=[collider],
-                    joints=[collider],
+                    particles=particles,
+                    bodies=colliders,
+                    joints=colliders,
                 ),
-                SolverCoupled.Entry("dst", SolverXPBD, bodies=[destination], joints=[destination]),
+                SolverCoupled.Entry("dst", SolverXPBD, bodies=destinations, joints=destinations),
             ],
             coupling=SolverCoupledProxy.Config(
-                proxies=[SolverCoupledProxy.Proxy("mpm", "dst", particles=[particle], proxy_relaxation=0.0)],
+                proxies=[SolverCoupledProxy.Proxy("mpm", "dst", particles=particles, proxy_relaxation=0.0)],
                 correct_source=True,
             ),
         )
@@ -795,11 +803,18 @@ class TestSolverCoupledContactsAndMPM(unittest.TestCase):
         coupled.step(state, output, control, None, dt)
         state, output = output, state
         pose = state.body_q.numpy()
-        pose[collider, 0] = 0.03
+        pose[colliders, 0] = 0.03
         state.body_q.assign(pose)
         coupled.step(state, output, control, None, dt)
-        # The collider advances 3 cm over 10 ms and pushes the particle along its normal.
-        np.testing.assert_allclose(output.particle_qd.numpy()[particle], (3.0, 0.0, 0.0), atol=1.0e-4)
+        # Each collider advances 3 cm over 10 ms and pushes its particle along the normal.
+        np.testing.assert_allclose(output.particle_qd.numpy(), [[3.0, 0.0, 0.0]] * 2, atol=1.0e-4)
+
+        # Keep both colliders at their latest poses. The masked reset must not
+        # make the unselected collider repeat its previous motion.
+        mask = wp.array([True, False, False], dtype=wp.bool, device=model.device)
+        coupled.reset(state, world_mask=mask, flags=0)
+        coupled.step(state, output, control, None, dt)
+        np.testing.assert_allclose(output.particle_qd.numpy(), 0.0, atol=1.0e-4)
 
     def test_implicit_mpm_reset_syncs_namespaced_non_in_place_state(self):
         """Verify coupled reset mirrors MPM history into the non-in-place output state."""
@@ -4621,8 +4636,10 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
             with mock.patch.object(source, "step", side_effect=fail_replay):
                 with self.assertRaisesRegex(RuntimeError, "replay failed"):
                     coupled.step(state, output, None, None, dt=0.5)
-            self.assertEqual(coupled.get_proxy_collision_state(), {("src", "dst"): counter})
+            collision_state = coupled.get_proxy_collision_state()
+            self.assertEqual(collision_state, {("src", "dst"): counter})
             self.assertEqual(pipeline.collide_calls, counter)
+            coupled.restore_proxy_collision_state(collision_state)
             coupled.step(state, output, None, None, dt=0.5)
             self.assertEqual(coupled.get_proxy_collision_state(), {("src", "dst"): counter + 1})
             self.assertEqual(pipeline.collide_calls, counter)

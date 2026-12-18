@@ -2658,11 +2658,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         A proxy body pose or velocity sync, or an iteration restart, drops the accumulated proxy-body impulses.
         Backward collider motion also needs the original previous poses on a restart.
         """
-        del dt
         flags = int(flags)
         saved_poses = self._coupling_collider_body_q_prev
+        # The coupler also sends a restart notification with dt=0 before reset().
+        # Let reset() update the previous poses for the selected worlds.
         if (
-            self.collider_velocity_mode == "backward"
+            dt != 0.0
+            and self.collider_velocity_mode == "backward"
             and saved_poses is not None
             and state.body_q is not None
             and (iteration_restart or flags & int(StateFlags.BODY_Q))

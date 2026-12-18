@@ -1062,11 +1062,17 @@ class SolverCoupledProxy(SolverCoupled):
         return {key: config.collide_counter for key, config in self._proxy_collision_configs.items()}
 
     def restore_proxy_collision_state(self, state: dict[tuple[str, str], int]) -> None:
-        """Restore host-side proxy collision cadence state."""
+        """Restore host-side proxy collision cadence state.
+
+        An unchanged counter keeps any completed detection cached for a retry.
+        """
         for key, collide_counter in state.items():
             config = self._proxy_collision_configs.get(key)
-            if config is not None:
-                config.collide_counter = int(collide_counter)
+            if config is None:
+                continue
+            counter = int(collide_counter)
+            if counter != config.collide_counter:
+                config.collide_counter = counter
                 config.refresh_pending = False
 
     def _after_entry_states_created(self) -> None:
