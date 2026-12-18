@@ -3416,6 +3416,49 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         self.assertEqual(builder.custom_attributes["test:plain_body"].values, {0: -1})
         self.assertEqual(builder.custom_attributes["test:global_body"].values, {-1: 1})
 
+    def test_collapse_fixed_joints_remaps_vector_and_default_references(self):
+        """Remap vector body/joint references per component and rows that use a body default."""
+        builder = ModelBuilder()
+        removed = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_articulation([builder.add_joint_fixed(parent=-1, child=removed)])
+        body_a = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body_b = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joint_a = builder.add_joint_revolute(parent=-1, child=body_a, axis=(0.0, 0.0, 1.0))
+        joint_b = builder.add_joint_revolute(parent=body_a, child=body_b, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([joint_a, joint_b])
+        for name, dtype, references, default in (
+            ("body_pair", wp.vec2i, "body", wp.vec2i(-1, -1)),
+            ("joint_pair", wp.vec2i, "joint", wp.vec2i(-1, -1)),
+            # Rows without a stored value use this default, which points at a body that moves.
+            ("default_body", wp.int32, "body", body_a),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=AttributeFrequency.SHAPE,
+                    dtype=dtype,
+                    default=default,
+                    namespace="test",
+                    references=references,
+                )
+            )
+        builder.add_shape_sphere(
+            body_a,
+            radius=0.1,
+            custom_attributes={
+                "test:body_pair": wp.vec2i(body_a, body_b),
+                "test:joint_pair": wp.vec2i(joint_b, -2),
+            },
+        )
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_count, 2)
+        self.assertEqual(tuple(builder.custom_attributes["test:body_pair"].values[0]), (0, 1))
+        self.assertEqual(tuple(builder.custom_attributes["test:joint_pair"].values[0]), (1, -2))
+        self.assertEqual(builder.custom_attributes["test:default_body"].values, {0: 0})
+        self.assertEqual(builder.custom_attributes["test:default_body"].default, body_a)
+
     def test_custom_attribute_loop_joint_resolver(self):
         """Declared loop joints are not reported as loops that collapsing opens."""
 

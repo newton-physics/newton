@@ -9593,37 +9593,58 @@ class ModelBuilder:
         self._curve_joint_start = [record[4] for record in curve_records]
         self._curve_joint_end = [record[5] for record in curve_records]
 
-        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+        def map_reference_indices(value: Any, remap_index: Callable[[int, Any], Any]) -> Any:
+            """Apply ``remap_index(index, leaf)`` to every integer index in a reference value."""
             if isinstance(value, bool):
                 return value
             if isinstance(value, list):
-                return [remap_object_reference(v, remap) for v in value]
+                return [map_reference_indices(v, remap_index) for v in value]
             if isinstance(value, tuple):
-                return tuple(remap_object_reference(v, remap) for v in value)
+                return tuple(map_reference_indices(v, remap_index) for v in value)
             if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.integer):
                 transformed = value.copy()
                 for index in np.ndindex(value.shape):
-                    transformed[index] = remap_object_reference(value[index], remap)
+                    transformed[index] = map_reference_indices(value[index], remap_index)
                 return transformed
             value_type = type(value)
             if wp.types.type_is_vector(value_type) and wp.types.type_is_int(value_type._wp_scalar_type_):
-                return value_type(*(remap_object_reference(v, remap) for v in value))
+                return value_type(*(map_reference_indices(v, remap_index) for v in value))
             # Covers Python int as well as Warp scalar integer types (wp.int32 etc.),
             # whose default `dtype(0)` instances are not Python ints.
             try:
                 idx = int(value)
             except (TypeError, ValueError):
                 return value
-            return remap.get(idx, -1) if idx >= 0 else value
+            return remap_index(idx, value)
 
+        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+            return map_reference_indices(value, lambda idx, leaf: remap.get(idx, -1) if idx >= 0 else leaf)
+
+        # Body references follow merges: a reference to a body that was merged into its parent
+        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
+        # Negative values are sentinels and stay unchanged.
+        def remap_body_index(idx: int, leaf: Any) -> Any:
+            if idx in body_remap or idx in body_merged_parent:
+                return remap_body_frame(idx)[0]
+            return leaf
+
+        def remap_joint_index(idx: int, leaf: Any) -> Any:
+            return leaf if idx < 0 else joint_remap.get(idx, -1)
+
+        reference_remaps = {
+            Model.AttributeFrequency.ARTICULATION: lambda value: remap_object_reference(value, articulation_remap),
+            Model.AttributeFrequency.CURVE: lambda value: remap_object_reference(value, curve_remap),
+            Model.AttributeFrequency.BODY: lambda value: map_reference_indices(value, remap_body_index),
+            Model.AttributeFrequency.JOINT: lambda value: map_reference_indices(value, remap_joint_index),
+        }
         object_remaps = {
             Model.AttributeFrequency.ARTICULATION: articulation_remap,
             Model.AttributeFrequency.CURVE: curve_remap,
         }
         for custom_attr in self.custom_attributes.values():
-            remap = object_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
-            if remap is None or self._custom_attribute_defaults_match(
-                remap_object_reference(custom_attr.default, remap), custom_attr.default
+            remap_reference = reference_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
+            if remap_reference is None or self._custom_attribute_defaults_match(
+                remap_reference(custom_attr.default), custom_attr.default
             ):
                 continue
             # Fill old rows before their indices change; leave defaults for future rows alone.
@@ -9815,39 +9836,11 @@ class ModelBuilder:
                 handler(self, handler_context)
 
         # Generic entity-reference remap for any custom attribute that points at bodies or joints.
-        # Body references follow merges: a reference to a body that was merged into its parent
-        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
-        def _remap_body_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx in body_remap or idx in body_merged_parent:
-                new_body, _ = remap_body_frame(idx)
-                return new_body
-            return value
-
-        def _remap_joint_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx == -1:
-                return value
-            return joint_remap.get(idx, -1)
-
         for custom_attr in self.custom_attributes.values():
             reference = Model._normalize_attribute_reference(custom_attr.references)
-            if reference == Model.AttributeFrequency.BODY:
-                remap_reference = _remap_body_reference
-            elif reference == Model.AttributeFrequency.JOINT:
-                remap_reference = _remap_joint_reference
-            else:
+            if reference not in (Model.AttributeFrequency.BODY, Model.AttributeFrequency.JOINT):
                 continue
+            remap_reference = reference_remaps[reference]
             if custom_attr.values is None:
                 continue
             if isinstance(custom_attr.values, dict):
