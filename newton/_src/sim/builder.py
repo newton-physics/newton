@@ -18066,16 +18066,17 @@ class ModelBuilder:
         for attribute in self.custom_attributes.values():
             if not attribute.preserve_referenced_bodies:
                 continue
-            frequency = attribute.frequency
-            count = (
-                self._custom_frequency_counts.get(frequency, 0)
-                if isinstance(frequency, str)
-                else counts.get(self._builder_frequency_key(frequency), 0)
-            )
-            if count == 0:
+            count = self._custom_attribute_row_count(attribute, counts)
+            rows = []
+            if count > 0:
+                values = attribute._values_with_defaults(count)
+                rows = values[:count] if isinstance(values, list) else [values[row] for row in range(count)]
+            if attribute.frequency == Model.AttributeFrequency.WORLD:
+                # The global row ``-1`` of a WORLD attribute can reference a body too.
+                stored = attribute.values
+                rows.append(stored.get(-1, attribute.default) if isinstance(stored, dict) else attribute.default)
+            if not rows:
                 continue
-            values = attribute._values_with_defaults(count)
-            rows = values[:count] if isinstance(values, list) else [values[row] for row in range(count)]
             try:
                 indices = np.asarray(rows, dtype=np.int64).ravel()
             except (TypeError, ValueError):
