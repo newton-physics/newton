@@ -100,7 +100,8 @@ Defaults and composition
 For joint damping and armature and geom gap and friction, precedence is:
 explicit MJCF values, inherited MJCF defaults, then builder defaults.
 Explicit zeros take precedence. Authored gravity replaces the current world or builder
-gravity after coordinate rotation; omitted gravity preserves the existing value.
+gravity after up-axis conversion; ``xform`` does not rotate it. Omitted gravity
+preserves the existing value.
 Disabling ``parse_mujoco_options`` preserves it as well. Authored sliding friction sets both Newton
 friction coefficients; omitted friction keeps the builder's static/dynamic
 pair. Authored ``condim`` sets the shape's friction mode; otherwise the builder's

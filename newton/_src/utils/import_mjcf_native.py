@@ -1222,7 +1222,6 @@ def parse_mjcf(
     if Axis.from_any(up_axis) != builder.up_axis:
         axis_rotation = quat_between_axes(up_axis, builder.up_axis)
         placement = placement * wp.transform(wp.vec3(), axis_rotation)
-    gravity_rotation = axis_rotation if override_root_xform else placement.q
     if path_resolver is not None:
         from .import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
 
@@ -1280,7 +1279,7 @@ def parse_mjcf(
     _register_native_attributes(builder)
 
     if parse_mujoco_options:
-        _import_options(builder, spec, gravity_rotation, *authored)
+        _import_options(builder, spec, axis_rotation, *authored)
     disableflags = builder.custom_attributes["mujoco:native_option_disableflags"]
     filter_parent = not bool(
         disableflags.values.get(0, disableflags.default) & mujoco.mjtDisableBit.mjDSBL_FILTERPARENT

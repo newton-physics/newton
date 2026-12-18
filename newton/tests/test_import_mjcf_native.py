@@ -1576,7 +1576,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 self.assertTrue(values["mujoco:native_option_disableflags"] & 1 << 10)
 
     def test_native_gravity(self):
-        """Apply authored gravity in the import frame while preserving unauthored world defaults."""
+        """Rotate authored gravity only by the up-axis conversion and preserve unauthored world defaults."""
         implicit = newton.ModelBuilder()
         implicit.add_mjcf("<mujoco/>", importer="native")
         implicit.up_axis = newton.Axis.Y
@@ -1605,9 +1605,7 @@ class TestImportMjcfNative(unittest.TestCase):
 
                 import_gravity("", original)
                 import_gravity('<option gravity="0 0 -3"/>', original, parse_mujoco_options=False)
-                expected = wp.vec3(0.0, -3.0, 0.0)
-                if not override:
-                    expected = wp.quat_rotate(rotation, expected)
+                expected = (0.0, -3.0, 0.0)
                 import_gravity('<option gravity="9 9 9"/><option gravity="0 0 -3"/>', expected)
                 import_gravity("", expected)
                 import_gravity('<option gravity="1 2 3"><flag gravity="disable"/></option>', (0.0, 0.0, 0.0))
