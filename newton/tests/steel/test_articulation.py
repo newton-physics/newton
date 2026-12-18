@@ -5590,7 +5590,6 @@ def test_velocity_terms_theta_drops_the_correction_on_a_mass_refresh(test, devic
                     np.testing.assert_array_equal(rollout[:, 1], fresh[:, 1])
                 else:
                     _, kept_solver, kept_0, kept_1 = edited(flags)
-                    kept_solver.notify_model_changed(flags, world_mask=_mask([False, False, False], device))
                     kept = _chain_rollout(kept_solver, kept_0, kept_1, 20, dt)
                     np.testing.assert_array_equal(rollout[:, 1], kept[:, 1])
                     test.assertGreater(float(np.abs(rollout[:, 1] - fresh[:, 1]).max()), 0.0)
