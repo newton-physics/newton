@@ -26,7 +26,7 @@ and configuration details. Runnable workflows are available in the
 `Kamino examples <https://github.com/newton-physics/newton/tree/main/newton/examples/kamino>`_.
 
 Contact matching and warm starts
--------------------------------
+--------------------------------
 
 Enabling ``contact_matching="latest"`` or ``"sticky"`` on a Newton collision
 pipeline also changes Kamino's positional contact pairing, even when matching
