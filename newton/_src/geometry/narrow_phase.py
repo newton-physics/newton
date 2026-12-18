@@ -59,7 +59,6 @@ from ..geometry.contact_data import (
     prepare_speculative_contact,
 )
 from ..geometry.contact_reduction_global import (
-    EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER,
     HASHTABLE_WARN_LOAD_PERCENT,
     GlobalContactReducer,
@@ -5023,16 +5022,11 @@ class NarrowPhase:
 
             # Export reduced contacts from hashtable
             if self.reduce_contacts:
-                # Export has only one writer lane per block, so use a wider grid than
-                # the contact-generation kernels. On CPU, tiled kernels expose one lane.
-                effective_block_dim = min(self.block_dim, EXPORT_REDUCED_CONTACTS_BLOCK_DIM)
-                export_num_blocks = max(
-                    1,
-                    EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER * self.total_num_threads // effective_block_dim,
-                )
-                wp.launch_tiled(
+                # Export is latency bound, so it runs a wider grid than the contact-generation kernels.
+                export_num_threads = EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER * self.total_num_threads
+                wp.launch(
                     kernel=self.export_reduced_contacts_kernel,
-                    dim=export_num_blocks,
+                    dim=export_num_threads,
                     inputs=[
                         self.global_contact_reducer.hashtable.keys,
                         self.global_contact_reducer.ht_values,
@@ -5046,12 +5040,12 @@ class NarrowPhase:
                         shape_data,
                         shape_gap,
                         writer_data,
-                        export_num_blocks,
-                        int(self.block_dim > 1),
+                        export_num_threads,
                         self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
-                    block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
+                    # Small blocks spread the few entries of small scenes over more SMs.
+                    block_dim=64,
                     record_tape=False,
                 )
                 if self.global_contact_reducer.deterministic:
