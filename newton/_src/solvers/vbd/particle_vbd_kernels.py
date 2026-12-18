@@ -1119,10 +1119,14 @@ def vbd_apply_particle_kinematic_targets(
         pos[particle] = target_q[particle]
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def accumulate_triangle_aerodynamic_forces(
+    pos_start: wp.array[wp.vec3],
     pos: wp.array[wp.vec3],
     vel: wp.array[wp.vec3],
+    kinematic_target_q: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
     tri_indices: wp.array2d[wp.int32],
     tri_materials: wp.array2d[float],
     forces_out: wp.array[wp.vec3],
@@ -1131,8 +1135,12 @@ def accumulate_triangle_aerodynamic_forces(
 
     Uses the same model as :class:`~newton.solvers.SolverSemiImplicit`: the drag is
     ``k_drag * area * |n . v| * v`` and the lift is ``k_lift * area * (pi/2 - angle(n, v)) * |v|^2 * n``,
-    where ``v`` is the mean velocity of the triangle's vertices and ``n`` its current unit normal.
+    where ``v`` is the mean velocity of the triangle's vertices and ``n`` its unit normal.
     Both oppose the motion and are applied to every vertex of the triangle.
+
+    ``pos_start`` holds the step-start positions, before kinematic particles move to their targets.
+    A kinematic particle contributes the velocity its target imposes this step,
+    ``(target - start) / dt``, or zero when no target is given; other particles use ``vel``.
     """
     tri = wp.tid()
 
@@ -1141,15 +1149,24 @@ def accumulate_triangle_aerodynamic_forces(
     if k_drag == 0.0 and k_lift == 0.0:
         return
 
-    i = tri_indices[tri, 0]
-    j = tri_indices[tri, 1]
-    k = tri_indices[tri, 2]
+    v_mid = wp.vec3(0.0)
+    p0 = pos_start[tri_indices[tri, 0]]
+    p1 = pos_start[tri_indices[tri, 1]]
+    p2 = pos_start[tri_indices[tri, 2]]
+    for c in range(3):
+        i = tri_indices[tri, c]
+        v = vel[i]
+        if particle_is_kinematic(particle_flags[i]):
+            v = wp.vec3(0.0)
+            if kinematic_target_q:
+                v = (pos[i] - pos_start[i]) / dt
+        v_mid += v
+    v_mid = v_mid / 3.0
 
-    n = wp.cross(pos[j] - pos[i], pos[k] - pos[i])
+    n = wp.cross(p1 - p0, p2 - p0)
     area = wp.length(n) * 0.5
     n = wp.normalize(n)
 
-    v_mid = (vel[i] + vel[j] + vel[k]) / 3.0
     v_dir = wp.normalize(v_mid)
 
     f_drag = v_mid * (k_drag * area * wp.abs(wp.dot(n, v_mid)))
@@ -1157,9 +1174,9 @@ def accumulate_triangle_aerodynamic_forces(
     f_lift = n * (k_lift * area * angle_of_attack * wp.dot(v_mid, v_mid))
 
     f = -(f_drag + f_lift)
-    wp.atomic_add(forces_out, i, f)
-    wp.atomic_add(forces_out, j, f)
-    wp.atomic_add(forces_out, k, f)
+    wp.atomic_add(forces_out, tri_indices[tri, 0], f)
+    wp.atomic_add(forces_out, tri_indices[tri, 1], f)
+    wp.atomic_add(forces_out, tri_indices[tri, 2], f)
 
 
 @wp.kernel

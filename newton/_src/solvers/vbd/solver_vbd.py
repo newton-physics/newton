@@ -1065,6 +1065,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._recovery_body = wp.zeros(model.body_count, dtype=int, device=model.device)
 
         # Initialize particle system
+        self.particle_aerodynamic_forces = None
         self._init_particle_system(
             model,
             particle_enable_self_contact,
@@ -1081,6 +1082,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_external_edge_contact_filtering_map,
             enable_fast_math,
         )
+
+        if self.particle_aerodynamic_forces is not None:
+            # The aerodynamic kernel has its own module so it keeps Warp's static record bound (three
+            # writes per triangle) instead of the particle module's attachment-sized bound.
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "fast_math": enable_fast_math},
+                module=accumulate_triangle_aerodynamic_forces.module,
+            )
 
         # Routed tendon geometry and material state are shared with XPBD; VBD
         # evaluates their force and Hessian contributions natively.
@@ -3595,6 +3604,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _apply_particle_kinematic_prologue(self, state_in: State, control: Control) -> None:
         """Record particle start positions and move kinematic particles to their targets before detection."""
+        self._aero_kinematic_target_q = control.particle_target_q
         if self.model.particle_count == 0:
             return
         wp.launch(
@@ -3627,8 +3637,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 kernel=accumulate_triangle_aerodynamic_forces,
                 dim=model.tri_count,
                 inputs=[
+                    self.particle_q_prev,
                     state_in.particle_q,
                     state_in.particle_qd,
+                    self._aero_kinematic_target_q,
+                    model.particle_flags,
+                    dt,
                     model.tri_indices,
                     model.tri_materials,
                 ],
