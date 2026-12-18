@@ -3049,8 +3049,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the derivative of the joint bias force ``c(q, qd)`` with respect to ``qd`` at the start-of-step
                 velocity ``qd_0`` and ``qd`` the velocity of the position solve (before any
                 ``velocity_iterations``), and the next step adds it times its own ``dt`` to its unconstrained
-                prediction. That step's constraint solve projects it like the rest of the prediction, with the
-                same rows as at ``0``. On a smooth trajectory at a fixed ``dt``
+                prediction. That step's constraint solve projects it like the rest of the prediction, under the
+                same constraint rules as at ``0``; rows picked from the prediction, such as velocity-limit rows,
+                follow the corrected prediction. On a smooth trajectory at a fixed ``dt``
                 the one-step delay changes the step by ``O(dt^3)``; across an impact or a ``dt`` change it is a
                 first-order term. ``0`` (the default) keeps the explicit bias and adds no work. In a linearized
                 model of a smooth trajectory at a fixed ``dt``, the weight scales the first-order frequency
