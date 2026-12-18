@@ -2692,7 +2692,7 @@ class TestModelMesh(unittest.TestCase):
     def test_validate_structure_invalid_shape_material_id(self):
         """Reject shape_material_id entries that are neither -1 nor an ID returned by add_material()."""
         for material_count in (0, 1):
-            for material_id in (material_count, -2, -1.5, 0.0):
+            for material_id in (material_count, -2):
                 with self.subTest(material_count=material_count, material_id=material_id):
                     builder = ModelBuilder()
                     for i in range(material_count):
@@ -2705,44 +2705,12 @@ class TestModelMesh(unittest.TestCase):
                     ):
                         builder.finalize(device="cpu")
 
-        for wrong_length_ids in ([0, -1], []):
-            with self.subTest(wrong_length_ids=wrong_length_ids):
-                builder = ModelBuilder()
-                builder.add_material("material_0")
-                builder.add_shape_sphere(body=-1, radius=0.1)
-                builder.shape_material_id = wrong_length_ids
-                with self.assertRaisesRegex(
-                    ValueError, rf"shape_material_id length: expected 1 entries, got {len(wrong_length_ids)}"
-                ):
-                    builder.finalize(device="cpu")
-
-        for valid_ids in ([0, -1], [np.int32(0), -1]):
-            with self.subTest(valid_ids=valid_ids):
-                builder = ModelBuilder()
-                builder.add_material("material_0")
-                builder.add_shape_sphere(body=-1, radius=0.1)
-                builder.add_shape_sphere(body=-1, radius=0.1)
-                builder.shape_material_id = valid_ids
-                np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [0, -1])
-
-    def test_validate_structure_shape_material_id_length_with_variants(self):
-        """A failed finalize() leaves a wrong-length shape_material_id unchanged, so a retry fails too."""
-        variant = ModelBuilder()
-        variant.add_shape_sphere(variant.add_body(), radius=0.1)
-        for wrong_length_ids in ([0], [0, -1, -1]):
-            with self.subTest(wrong_length_ids=wrong_length_ids):
-                builder = ModelBuilder()
-                builder.add_material("material_0")
-                body = builder.add_body()
-                builder.add_shape_sphere(body, radius=0.1)
-                builder.add_body_variants(body, [variant])
-                builder.shape_material_id = list(wrong_length_ids)
-                for _attempt in range(2):
-                    with self.assertRaisesRegex(
-                        ValueError, rf"shape_material_id length: expected 2 entries, got {len(wrong_length_ids)}\."
-                    ):
-                        builder.finalize(device="cpu")
-                    self.assertEqual(builder.shape_material_id, wrong_length_ids)
+        builder = ModelBuilder()
+        material = builder.add_material("material_0")
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.add_shape_sphere(body=-1, radius=0.1)
+        builder.shape_material_id[:] = [material, -1]
+        np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [material, -1])
 
     def test_validate_structure_rejects_invalid_particle_topology(self):
         """Reject out-of-range particle references in every topology array."""

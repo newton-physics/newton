@@ -283,8 +283,6 @@ class _VariantShapeRows:
     def __init__(self, builder: ModelBuilder):
         self.start = builder.shape_count
         """Index of the first variant shape row."""
-        material_ids = builder._shape_material_id
-        self._material_id_count = None if material_ids is None else len(material_ids)
         self.variant_sets: dict[int, _VariantSet] = {}
         """Distinct variant sets, by identity, in body order."""
         self._rows: dict[str, Any] = {}
@@ -302,11 +300,8 @@ class _VariantShapeRows:
             return
         for name in builder._shape_row_attributes():
             del getattr(builder, name)[self.start :]
-        # Restore the caller's list as it was, even if its length was invalid.
-        if self._material_id_count is None:
-            builder._shape_material_id = None
-        else:
-            del builder._shape_material_id[self._material_id_count :]
+        if builder._shape_material_id is not None:
+            del builder._shape_material_id[self.start :]
         for attribute in builder.custom_attributes.values():
             if attribute.frequency == Model.AttributeFrequency.SHAPE and isinstance(attribute.values, dict):
                 for key in [k for k in attribute.values if k >= self.start]:
