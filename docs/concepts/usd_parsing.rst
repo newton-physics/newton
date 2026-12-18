@@ -291,7 +291,8 @@ The first release deliberately supports a narrow, predictable set of inputs:
   Newton-specific 0.5 mm radius fallback (``0.0005 / metersPerUnit`` in stage units) when
   ``ModelBuilder.default_particle_radius`` has its stock value. This is Newton's fallback,
   not a volume-radius default from the proposal. To use a different radius, set
-  :attr:`newton.ModelBuilder.default_particle_radius` before ``add_usd()`` or overwrite
+  :attr:`newton.ModelBuilder.default_particle_radius` to a non-stock value before ``add_usd()``
+  (the stock 0.1 always selects the fallback) or overwrite
   :attr:`newton.ModelBuilder.particle_radius` over the soft body's particle range afterward.
   Bare TetMeshes without the simulation API continue to use the builder default directly.
 
