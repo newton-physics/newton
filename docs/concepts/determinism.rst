@@ -208,6 +208,11 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
+  Experimental ``propagation_color_order="split"`` uses atomic updates
+  and falls back to compact ordering for deterministic solves. With
+  multiple substeps, eligible split contacts can reuse Jacobians in a
+  conditional CUDA graph. Eager execution rebuilds them. Compare within
+  a tolerance when switching between eager and captured split solves.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its
   deterministic reductions cost far more than that sorting; see
   :ref:`mujoco-determinism`.

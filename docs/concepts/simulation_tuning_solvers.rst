@@ -255,7 +255,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_torsion_device``,
        ``contact_compliance``, ``parallel_tree``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
-       ``sleep_quiet_time``, ``sleep_skip_constraints``,
+       ``sleep_motion_threshold``, ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
        ``propagation_cached_response``, ``propagation_cached_response_body_max``,
        ``propagation_color_order``,
@@ -424,7 +424,7 @@ repository examples spend tuning effort, not a shared solver API.
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       step when nothing sleeps. By default an island sleeps once its bodies' speeds, checked
        at the end of each step, stay within both thresholds for
        ``sleep_quiet_time``. Articulations with nonzero drive gains or passive
        springs (nonzero ``joint_stiffness`` on a PRISMATIC, REVOLUTE or D6 tree
@@ -437,7 +437,19 @@ repository examples spend tuning effort, not a shared solver API.
        more residual motion. It also puts to sleep bodies that genuinely turn
        slower than the threshold, such as a slowly spinning ball or a box
        turning on a slippery floor, so raise it only where such motion does not
-       matter. ``articulated_contact_response``
+       matter.
+
+       For vibrating stacks, try ``enable_sleeping=True``, ``sleep_motion_threshold=0.0002`` and
+       ``sleep_quiet_time=0.2``. For bodies with positive inverse mass this
+       replaces the speed test with a displacement test. At each step the
+       solver measures how far the material of each body has moved from its
+       pose at the start of the quiet interval. Translation and rotation
+       contribute to a single mass-weighted root-mean-square distance.
+       A displacement of at least 0.2 mm at a step end restarts the island's timer.
+       Smaller oscillations can settle while a slow, steady drift that covers
+       0.2 mm at a sampled step end keeps the island awake.
+
+       ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each
@@ -457,7 +469,21 @@ repository examples spend tuning effort, not a shared solver API.
        shortens the colored sweep when one body carries contacts with
        different row counts. The saving shrinks as the world count grows, and the changed
        order can converge more slowly on stacks at a fixed iteration count, so measure the
-       full step at the target world count before switching. Both solve modes of
+       full step at the target world count before switching.
+       In large single CUDA worlds that group body pairs, experimental
+       ``propagation_color_order="compact"`` fills earlier colors with independent
+       pairs to shorten the sweep. Check stack drift at the intended iteration
+       count because this can reorder dependent contacts. Other schedules
+       use the default contact order for this setting.
+       For dense free-body stacks, experimental ``propagation_color_order="split"``
+       processes nine compact colors in sequence, then solves all remaining pairs
+       concurrently. Each body divides its mass among those pairs. Check drift and
+       settling at the target iteration count, especially on high stacks. The
+       parallel tail uses atomic velocity updates. With grouped CUDA scheduling,
+       deterministic solves, articulated response, standalone joints, island
+       scheduling, compliance and temporal iterations fall back to compact ordering.
+       Without grouped CUDA scheduling, both orders use contact order.
+       Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
        ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which
