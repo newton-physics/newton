@@ -310,6 +310,7 @@ def _write_contact_at_index(
     writer_data: ContactWriterData,
     index: int,
     normal_a_to_b: wp.vec3,
+    box_slot: int,
 ):
     """Write a previously accepted contact at a reserved output index."""
     if index >= writer_data.contact_max:
@@ -341,7 +342,7 @@ def _write_contact_at_index(
     writer_data.out_normal[index] = normal_a_to_b
     writer_data.out_margin0[index] = offset_mag_a
     writer_data.out_margin1[index] = offset_mag_b
-    writer_data.out_tids[index] = 0
+    writer_data.out_tids[index] = box_slot
 
     if writer_data.out_stiffness.shape[0] > 0:
         writer_data.out_stiffness[index] = contact_data.contact_stiffness
@@ -363,6 +364,7 @@ def write_contact(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
+    box_slot: int = 0,
 ) -> bool:
     """
     Write a contact to the output arrays using ContactData and ContactWriterData.
@@ -371,6 +373,7 @@ def write_contact(
         contact_data: ContactData struct containing contact information
         writer_data: ContactWriterData struct containing body info and output arrays
         output_index: If -1, use atomic_add to get the next available index if contact distance is less than margin. If >= 0, use this index directly and skip margin check.
+        box_slot: Packed box manifold slot, or zero for other contacts.
     """
     index = output_index
     if index < 0:
@@ -379,7 +382,7 @@ def write_contact(
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
-    _write_contact_at_index(contact_data, writer_data, index, normal)
+    _write_contact_at_index(contact_data, writer_data, index, normal, box_slot)
     return index < writer_data.contact_max
 
 
@@ -388,6 +391,7 @@ def write_contact_speculative(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
+    box_slot: int = 0,
 ) -> bool:
     """Write a present or exactly predicted contact to the output arrays."""
     contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
@@ -405,8 +409,14 @@ def write_contact_speculative(
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
-    _write_contact_at_index(contact_data, writer_data, index, normal)
+    _write_contact_at_index(contact_data, writer_data, index, normal, box_slot)
     return index < writer_data.contact_max
+
+
+# Optional manifold-writer capability. Custom writers keep the existing
+# three-argument interface and need not report whether a row was admitted.
+write_contact.accepts_box_slot = True
+write_contact_speculative.accepts_box_slot = True
 
 
 # Let the manifold builder distinguish a retained point from a rejected
@@ -3269,6 +3279,15 @@ class CollisionPipeline:
         self._reduces_body_pairs = (
             body_pair_reduction is not None and self.narrow_phase.group_contact_reducer is not None
         )
+        self._tracks_box_slots = (
+            narrow_phase is None
+            and not self._reduces_body_pairs
+            and shape_types is not None
+            and np.count_nonzero(shape_types == int(GeoType.BOX)) > 1
+        )
+        # Transfer the already allocated AABB output to the first contact
+        # buffer. Other buffers must own their own detection poses.
+        self._unbound_transforms = self.geom_transform if self._tracks_box_slots else None
         pair_capacity = self.narrow_phase.max_mesh_mesh_pairs
         if self._mesh_recovery_pair_max is not None:
             pair_capacity = min(pair_capacity, self._mesh_recovery_pair_max)
@@ -3459,6 +3478,7 @@ class CollisionPipeline:
         contacts._contact_matching_mode = self.contact_matching
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
         self._prepare_mesh_recovery(contacts)
+        self._bind_box_transforms(contacts)
         if self._soft_mesh_contact_data is not None:
             allocate_soft_mesh_contact_buffers(contacts)
             contacts._soft_contact_mesh_data = self._soft_mesh_contact_data
@@ -3687,6 +3707,20 @@ class CollisionPipeline:
             device=model.device,
         )
 
+    def _bind_box_transforms(self, contacts: Contacts):
+        """Keep the transforms produced by the AABB pass with their contact set."""
+        if not self._tracks_box_slots:
+            contacts._box_contact_slots = None
+            return
+        poses = contacts._box_detection_poses
+        if poses is None or poses.shape != self.geom_transform.shape:
+            poses = self._unbound_transforms
+            if poses is None:
+                poses = wp.zeros_like(self.geom_transform)
+            self._unbound_transforms = None
+            contacts._box_detection_poses = poses
+        contacts._box_contact_slots = contacts.rigid_contact_tids
+
     def _prepare_mesh_recovery(self, contacts):
         if self._mesh_recovery_pair_max and contacts.rigid_contact_max > 0:
             # A rejected write can still leave a claim. In deterministic mode
@@ -3778,6 +3812,9 @@ class CollisionPipeline:
             # Scalar fills preserve every -1 component and avoid slower vector tiling.
             contacts.soft_contact_rigid_indices.view(wp.int32).fill_(-1)
 
+        self._bind_box_transforms(contacts)
+        if self._tracks_box_slots:
+            self.geom_transform = contacts._box_detection_poses
         model = self.model
         # update any additional parameters
         soft_contact_gap = self.soft_contact_gap

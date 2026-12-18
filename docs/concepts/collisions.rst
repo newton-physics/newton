@@ -2049,6 +2049,21 @@ and increase it while the task behavior remains acceptable:
             solver.step(state_0, state_1, control, contacts, dt=sim_dt)
             state_0, state_1 = state_1, state_0
 
+Reusing box contacts
+^^^^^^^^^^^^^^^^^^^^
+
+With the built-in collision pipeline, :class:`~newton.solvers.SolverMuJoCo`
+can reuse ordinary box contacts with ``use_mujoco_contacts=False``. Each
+contact buffer retains the shape poses from its last collision pass.
+Under a common rigid motion, the witnesses and normal move together.
+For relative motion, the solver updates the point and normal sent to
+MuJoCo Warp. A row without a valid supporting feature is inactive.
+
+The original :class:`~newton.Contacts` buffer still describes the last
+collision pass. Reuse cannot discover new pairs or add rows. Call
+``collide()`` again when the set of touching shapes changes. Custom contact
+writers and body-pair reduction remain responsible for refreshing geometry.
+
 .. _Contact Generation:
 
 Contact Data

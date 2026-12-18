@@ -31,6 +31,8 @@ from .types import GeoType
 EPS = 0.00001
 # Upper bound [m], preserving the cleanup radius used before #4643.
 MAX_CLIP_VERTEX_MERGE_DISTANCE = 0.0031622776601683794
+# Three low bits hold a one-based emitted row (at most five).
+BOX_FACE_SLOT = wp.constant(1 << 3)
 # The tilt angle defines how much the search direction gets tilted while searching for
 # points on the contact manifold.
 TILT_ANGLE_RAD = wp.static(2.0 * math.pi / 180.0)
@@ -901,7 +903,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
     Args:
         support_func: Support mapping function for shapes that takes
                      (geometry, direction, data_provider) and returns a support point
-        writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
+        writer_func: Contact writer. Built-in writers optionally accept a
+            one-based box slot and report whether they emitted the candidate.
         post_process_contact: Function to post-process contact data
 
     Returns:
@@ -910,10 +913,17 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
     """
 
     reports_admission = getattr(writer_func, "reports_admission", False)
+    accepts_box_slot = getattr(writer_func, "accepts_box_slot", False)
 
     @wp.func
-    def write_manifold_point(contact: ContactData, writer: Any) -> bool:
-        """Use the writer's decision, including the speculative policy."""
+    def write_manifold_point(contact: ContactData, writer: Any, a: Any, b: Any, written: int, face: bool) -> bool:
+        """Assign dense slots after gap filtering, even when different pairs interleave."""
+        if wp.static(accepts_box_slot):
+            if a.shape_type == int(GeoType.BOX) and b.shape_type == int(GeoType.BOX):
+                slot = written + 1
+                if face:
+                    slot |= BOX_FACE_SLOT
+                return writer_func(contact, writer, -1, slot)
         if wp.static(reports_admission):
             return writer_func(contact, writer, -1)
         else:
@@ -1090,6 +1100,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         )
 
         loop_count = remove_zero_length_edges(m_b, loop_count, merge_distance)
+        whole_face = loop_count == 4 and m_a_count == 4 and m_b_count == 4
 
         if loop_count > 1:
             result = wp.vec4i()
@@ -1150,7 +1161,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
                 penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
-                if write_manifold_point(contact_data, writer_data):
+                if write_manifold_point(contact_data, writer_data, geom_a, geom_b, written, whole_face):
                     written += 1
                     redundant = redundant or matches
 
@@ -1355,6 +1366,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
         PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
 
+        written = int(0)
         a_count = int(0)
         b_count = int(0)
 
@@ -1678,7 +1690,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             contact_data = post_process_contact(
                 contact_data, geom_a, position_a_ws, quaternion_a_ws, geom_b, position_b_ws, quaternion_b_ws
             )
-            writer_func(contact_data, writer_data, -1)
+            write_manifold_point(contact_data, writer_data, geom_a, geom_b, written, False)
 
             count_out += 1
 
