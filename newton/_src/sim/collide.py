@@ -474,6 +474,7 @@ _BUFFER_USAGE_OPTIONS = {
     "hydroelastic_iso_subblocks_2": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
     "hydroelastic_iso_voxels": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
     "hydroelastic_face_contacts": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_contact",
+    "hydroelastic_contact_reduction_hashtable": "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor",
 }
 _BUFFER_USAGE_NAMES = tuple(_BUFFER_USAGE_OPTIONS)
 # The hydroelastic stage reports its own overflows; the pipeline only records their use.
@@ -538,6 +539,9 @@ def _record_hydroelastic_usage(
     face_count: wp.array[wp.int32],
     face_overflows: wp.array[wp.int32],
     face_capacity: int,
+    hashtable_active_slots: wp.array[wp.int32],
+    hashtable_capacity: int,
+    hashtable_insert_failures: wp.array[wp.int32],
     first_slot: int,
     usage: wp.array[wp.int32],
 ):
@@ -549,6 +553,13 @@ def _record_hydroelastic_usage(
     _record_usage(usage, first_slot + 4, voxel_count[0], voxel_count[0] > voxel_capacity)
     # Like the mesh reducer, the face buffer rolls its counter back and counts the lost faces separately.
     _record_usage(usage, first_slot + 5, face_count[0] + face_overflows[0], face_overflows[0] > 0)
+    if hashtable_capacity >= 0:
+        _record_usage(
+            usage,
+            first_slot + 6,
+            hashtable_active_slots[hashtable_capacity],
+            hashtable_insert_failures[0] > 0,
+        )
 
 
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
@@ -3149,6 +3160,10 @@ class CollisionPipeline:
               capacities scale with :attr:`HydroelasticSDF.Config.buffer_fraction
               <newton.geometry.HydroelasticSDF.Config.buffer_fraction>`, and with ``buffer_mult_broad``,
               ``buffer_mult_iso`` and ``buffer_mult_contact`` per stage.
+            - With hydroelastic contact reduction, ``hydroelastic_contact_reduction_hashtable``:
+              hashtable entries of the face-contact reduction, the face-contact capacity times
+              ``HydroelasticSDF.Config.contact_reduction_hashtable_size_factor``, at least 1024 and rounded up
+              to a power of two.
 
         .. experimental::
 
@@ -3175,13 +3190,15 @@ class CollisionPipeline:
         }
         hydro = getattr(narrow_phase, "hydroelastic_sdf", None)
         hydro_capacities = (
-            (-1,) * 6
+            (-1,) * 7
             if hydro is None
             else (
                 hydro.max_num_blocks_broad,
                 *hydro.iso_max_dims[:3],
                 hydro.max_num_iso_voxels,
                 hydro.max_num_face_contacts,
+                # Without reduction the face reducer allocates a placeholder hashtable that it does not use.
+                hydro.contact_reduction.reducer.hashtable.capacity if hydro.config.reduce_contacts else -1,
             )
         )
         capacity.update(zip(_BUFFER_USAGE_NAMES[_BUFFER_USAGE_HYDROELASTIC_SLOT:], hydro_capacities, strict=True))
@@ -3237,6 +3254,9 @@ class CollisionPipeline:
                     face_reducer.contact_count,
                     face_reducer.buffer_overflows,
                     hydro.max_num_face_contacts,
+                    face_reducer.hashtable.active_slots,
+                    capacity["hydroelastic_contact_reduction_hashtable"],
+                    face_reducer.ht_insert_failures,
                     _BUFFER_USAGE_HYDROELASTIC_SLOT,
                 ],
                 outputs=[self._buffer_usage],

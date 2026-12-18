@@ -4650,11 +4650,37 @@ def test_buffer_usage_reports_hydroelastic_stages(test, device):
     pipeline.collide(model.state(), pipeline.contacts())
     usage = pipeline.buffer_usage()
     stages = [name for name in usage if name.startswith("hydroelastic_")]
-    test.assertEqual(len(stages), 6)
+    test.assertEqual(len(stages), 7)
     for name in stages:
         test.assertGreater(usage[name]["peak"], 0, name)
         test.assertLessEqual(usage[name]["peak"], usage[name]["capacity"], name)
         test.assertEqual(usage[name]["overflow_passes"], 0, name)
+
+
+def test_buffer_usage_reports_hydroelastic_hashtable_failures(test, device):
+    """Count the passes in which the hydroelastic reduction hashtable failed an insert."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        sdf_max_resolution=16, is_hydroelastic=True, sdf_narrow_band_range=(-0.1, 0.1), gap=0.1
+    )
+    builder.add_ground_plane()
+    # 49 small cubes on the ground need more than the smallest hashtable of 1024 entries.
+    for i in range(7):
+        for j in range(7):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.3 * j, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    config = newton.geometry.HydroelasticSDF.Config(contact_reduction_hashtable_size_factor=1.0e-6)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="explicit", sdf_hydroelastic_config=config, publish_capacity=False
+    )
+    contacts = pipeline.contacts()
+    for _ in range(2):
+        pipeline.collide(model.state(), contacts)
+    usage = pipeline.buffer_usage()
+    test.assertEqual(usage["hydroelastic_face_contacts"]["overflow_passes"], 0)
+    usage = usage["hydroelastic_contact_reduction_hashtable"]
+    test.assertEqual(usage, {"peak": 1024, "capacity": 1024, "overflow_passes": 2})
 
 
 def test_buffer_usage_records_graph_replays(test, device):
@@ -5928,6 +5954,13 @@ add_function_test(
     "test_buffer_usage_reports_hydroelastic_stages",
     test_buffer_usage_reports_hydroelastic_stages,
     devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_reports_hydroelastic_hashtable_failures",
+    test_buffer_usage_reports_hydroelastic_hashtable_failures,
+    devices=get_cuda_test_devices(),
+    check_output=False,  # The hydroelastic stage prints its own overflow message.
 )
 add_function_test(
     TestContactCountEstimator,
