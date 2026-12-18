@@ -746,6 +746,15 @@ def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, 
 
 
 @wp.func
+def _joint_axis_residual_length(v: wp.vec3) -> float:
+    """Keep small, representable residuals from underflowing when squared."""
+    scale = wp.max(wp.abs(v[0]), wp.max(wp.abs(v[1]), wp.abs(v[2])))
+    if scale > 0.0 and scale < wp.static(2.0**-63):
+        return scale * wp.length(v / scale)
+    return wp.length(v)
+
+
+@wp.func
 def _has_independent_component(residual: wp.vec3, scale: wp.vec3) -> bool:
     # Allow two float32 epsilons of roundoff per component. A small component
     # with no cancellation (e.g. Y in X + 1e-8 Y) still carries information.
@@ -767,7 +776,7 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
         # Use the better separated axis to avoid amplifying roundoff before the rank test.
         separation_1 = axis_1 - wp.dot(q0, axis_1) * q0
         separation_2 = axis_2 - wp.dot(q0, axis_2) * q0
-        if wp.length_sq(separation_2) > wp.length_sq(separation_1):
+        if _joint_axis_residual_length(separation_2) > _joint_axis_residual_length(separation_1):
             swap_axes = True
             axis_1 = original_2
             axis_2 = original_1
@@ -779,7 +788,7 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
     r01 = p01 + c01
     r11 = float(0.0)
     q1 = wp.vec3(0.0)
-    length_1 = wp.length(corrected_1)
+    length_1 = _joint_axis_residual_length(corrected_1)
     scale_1 = wp.abs(axis_1) + wp.abs(q0)
     if length_1 > 0.0 and _has_independent_component(corrected_1, scale_1):
         r11 = length_1
@@ -800,7 +809,7 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
         corrected_2 = residual_22 - c12 * q1
         r02 = p02 + c02
         r12 = p12 + c12
-        length_2 = wp.length(corrected_2)
+        length_2 = _joint_axis_residual_length(corrected_2)
         # A small projection coefficient can itself be cancellation noise.
         # Bound its contribution with the full normalized basis component.
         scale_2 = wp.abs(axis_2) + wp.abs(q0) + wp.abs(q1)
@@ -1039,12 +1048,10 @@ def eval_articulation_ik(
             axis_1 = joint_axis[qd_start + 1]
             axis_2 = wp.vec3(0.0)
             # Projections are sufficient for orthogonal axes, but their axis derivatives differ from a solve.
-            orthogonal = not joint_axis_requires_grad and wp.abs(wp.dot(axis_0, axis_1)) <= 1.0e-6
+            orthogonal = not joint_axis_requires_grad and wp.dot(axis_0, axis_1) == 0.0
             if lin_axis_count == 3:
                 axis_2 = joint_axis[qd_start + 2]
-                orthogonal = (
-                    orthogonal and wp.abs(wp.dot(axis_0, axis_2)) <= 1.0e-6 and wp.abs(wp.dot(axis_1, axis_2)) <= 1.0e-6
-                )
+                orthogonal = orthogonal and wp.dot(axis_0, axis_2) == 0.0 and wp.dot(axis_1, axis_2) == 0.0
             coords = wp.vec3(0.0)
             rates = wp.vec3(0.0)
             if orthogonal:

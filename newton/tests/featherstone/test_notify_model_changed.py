@@ -76,6 +76,13 @@ class TestFeatherstoneNotifyModelChanged(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parallel angular axes"):
             newton.solvers.SolverFeatherstone(model)
 
+        self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
+        model.joint_axis.assign([[1, 0, 0], [0, 1, 0]])
+        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        model.joint_axis.assign([[1, 0, 0], [1, 0, 0]])
+        with self.assertRaisesRegex(ValueError, "parallel angular axes"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+
 
 add_function_test(
     TestFeatherstoneNotifyModelChanged,

@@ -607,7 +607,9 @@ supports skew axes in both lists. Inverse kinematics requires orthogonal
 angular axes. Solvers may impose additional restrictions, such as Kamino's
 :ref:`shared orthonormal frame <kamino-d6-joints>`. In Featherstone, two
 parallel or antiparallel angular axes need positive armature on at least
-one of the two degrees of freedom to avoid a singular joint inertia.
+one of the two degrees of freedom to avoid a singular joint inertia,
+unless mimic reduction removes the dependency. A follower contributes
+to the inertia of its reference instead of being solved independently.
 
 For skew linear axes, :func:`newton.eval_ik` recovers coordinates and rates
 by least squares. For dependent axes, only the represented motion is

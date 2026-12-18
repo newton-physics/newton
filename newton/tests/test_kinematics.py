@@ -1149,6 +1149,8 @@ def test_fk_ik_d6_linear_axes(test, device):
         "2 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0)],
         "2 nearly parallel axes": [(1.0, 0.0, 0.0), (1.0, 1.0e-3, 0.0)],
         "3 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0), (0.0, 0.6, 0.8)],
+        "tiny second axis residual": [(1.0, 0.0, 0.0), (1.0, 2**-80, 0.0)],
+        "tiny third axis residual": [(1.0, 0.0, 0.0), (1.0, 2**-80, 0.0), (1.0, 0.0, 2**-79)],
         "small independent component": [(1.0, 0.0, 0.0), (1.0, 2**-26, 0.0)],
         "2 close axes": [(1.0, 0.0, 0.0), (1.0, 2**-21, 0.0)],
         "3 close axes": [(1.0, 0.0, 0.0), (1.0, 2**-21, 0.0), (0.0, 0.0, 1.0)],
@@ -1203,6 +1205,25 @@ def test_fk_ik_d6_linear_axes(test, device):
             ik_tol = 1e-4 if name == "2 nearly parallel axes" else 1e-6
             assert_np_equal(q_ik.numpy(), q_vals, tol=ik_tol)
             assert_np_equal(qd_ik.numpy(), qd_vals, tol=ik_tol)
+
+
+def test_ik_d6_slight_skew(test, device):
+    """Recover a small cross-axis contribution with and without axis gradients."""
+    cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+    builder = newton.ModelBuilder()
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    axes = [cfg(axis=newton.Axis.X), cfg(axis=(2**-21, 1.0, 0.0))]
+    builder.add_articulation([builder.add_joint_d6(-1, child, linear_axes=axes)])
+    model = builder.finalize(device=device)
+    state = model.state()
+    state.body_q.assign([[0.0, 2**20, 0.0, 0.0, 0.0, 0.0, 1.0]])
+    state.body_qd.assign([[2**-18, 8.0, 0.0, 0.0, 0.0, 0.0]])
+    for requires_grad in (False, True):
+        with test.subTest(requires_grad=requires_grad):
+            model.joint_axis.requires_grad = requires_grad
+            newton.eval_ik(model, state, state.joint_q, state.joint_qd)
+            np.testing.assert_allclose(state.joint_q.numpy(), [-0.5, 2**20], atol=1e-7)
+            np.testing.assert_allclose(state.joint_qd.numpy(), [0.0, 8.0], atol=1e-7)
 
 
 def test_ik_d6_linear_normal(test, device):
@@ -1406,6 +1427,7 @@ add_function_test(
 
 add_function_test(TestSimKinematics, "test_fk_d6_angular_axes", test_fk_d6_angular_axes, devices=devices)
 add_function_test(TestSimKinematics, "test_fk_ik_d6_linear_axes", test_fk_ik_d6_linear_axes, devices=devices)
+add_function_test(TestSimKinematics, "test_ik_d6_slight_skew", test_ik_d6_slight_skew, devices=devices)
 add_function_test(TestSimKinematics, "test_ik_d6_linear_normal", test_ik_d6_linear_normal, devices=devices)
 add_function_test(
     TestSimKinematics, "test_ik_d6_dependent_linear_axes", test_ik_d6_dependent_linear_axes, devices=devices
