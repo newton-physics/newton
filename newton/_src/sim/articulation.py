@@ -823,6 +823,20 @@ def _solve_joint_axis_qr(R: wp.mat33, rhs: wp.vec3, axis_count: int, swap_axes: 
     return wp.vec3(q0, q1, q2)
 
 
+@wp.func
+def wrap_hinge_angle(angle: float, limit_lower: float, limit_upper: float) -> float:
+    """Return ``angle + 2*pi*k`` within pi of the middle of a limit range narrower than ``2*pi``.
+
+    A relative rotation fixes a hinge angle only modulo ``2*pi``. Angles of joints with wider or no limits are
+    returned unchanged.
+    """
+    if limit_upper - limit_lower >= 2.0 * wp.pi:
+        return angle
+    two_pi = 2.0 * wp.pi
+    middle = 0.5 * (limit_lower + limit_upper)
+    return angle + two_pi * wp.floor((middle - angle + wp.pi) / two_pi)
+
+
 @wp.kernel
 def eval_articulation_ik(
     articulation_start: wp.array[int],
@@ -843,6 +857,8 @@ def eval_articulation_ik(
     joint_dof_dim: wp.array2d[int],
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
     body_flags: wp.array[wp.int32],
     body_flag_filter: int,
     joint_q: wp.array[float],
@@ -944,6 +960,7 @@ def eval_articulation_ik(
         q_pc = wp.quat_inverse(q_p) * q_c
 
         q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, axis)
+        q = wrap_hinge_angle(q, joint_limit_lower[qd_start], joint_limit_upper[qd_start])
 
         joint_q[q_start] = q
         joint_qd[qd_start] = qd
@@ -1034,9 +1051,10 @@ def eval_articulation_ik(
                 joint_qd[qd_start + 2] = rates[2]
 
         if ang_axis_count == 1:
-            axis = joint_axis[qd_start]
+            ang_idx = qd_start + lin_axis_count
             q_pc = wp.quat_inverse(q_p) * q_c
-            q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, joint_axis[qd_start + lin_axis_count])
+            q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, joint_axis[ang_idx])
+            q = wrap_hinge_angle(q, joint_limit_lower[ang_idx], joint_limit_upper[ang_idx])
             joint_q[q_start + lin_axis_count] = q
             joint_qd[qd_start + lin_axis_count] = qd
 
@@ -1080,7 +1098,9 @@ def eval_ik(
     The input :attr:`State.body_qd` is interpreted using Newton's public body-twist
     convention ``(v_com_world, omega_world)``. For FREE, DISTANCE, and ROD joints,
     the recovered ``joint_qd`` linear entries are referenced at the child COM
-    and expressed in the joint parent frame.
+    and expressed in the joint parent frame. The angle of a revolute joint, or
+    of a D6 joint with one angular axis, whose limit range is narrower than
+    ``2*pi`` is reported within pi of the middle of that range.
 
     Args:
         model: The model to evaluate.
@@ -1129,6 +1149,8 @@ def eval_ik(
             model.joint_dof_dim,
             model.joint_q_start,
             model.joint_qd_start,
+            model.joint_limit_lower,
+            model.joint_limit_upper,
             model.body_flags,
             body_flag_filter,
         ],

@@ -24,7 +24,7 @@ from newton._src.solvers.mujoco.constants import (
     SOLREF_MODE_RAW,
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
-from newton._src.utils.import_mjcf import _load_and_expand_mjcf, parse_mjcf
+from newton._src.utils.import_mjcf import _load_and_expand_mjcf, _orient_mesh_faces, parse_mjcf
 from newton._src.utils.texture import load_texture, normalize_texture
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, has_module, requires
@@ -2383,6 +2383,69 @@ class TestImportMjcfBasic(unittest.TestCase):
                 self.assertEqual(exported.actuator_trnid[i, 0], newton_dof[actuator_target[name]])
 
 
+class TestMjcfFrameJointInertial(unittest.TestCase):
+    """``<joint>``, ``<freejoint>`` and ``<inertial>`` inside a ``<frame>`` belong to the enclosing body."""
+
+    BODY = '<mujoco><worldbody><body name="b" pos="0 0 1">{inner}<geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.05"/></body></worldbody></mujoco>'
+
+    def _build(self, inner):
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(self.BODY.format(inner=inner))
+        return builder
+
+    def test_hinge_in_frame_is_transformed(self):
+        """Rotate and offset a hinge by its enclosing frame."""
+        builder = self._build('<frame euler="90 0 0" pos="0.2 0 0"><joint name="h" type="hinge" axis="0 1 0"/></frame>')
+        self.assertEqual(builder.joint_dof_count, 1)
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 0.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.2, 0.0, 0.0], atol=1e-6)
+
+    def test_nested_frames_compose(self):
+        """Compose the transforms of nested frames for a joint."""
+        builder = self._build(
+            '<frame pos="0.1 0 0" euler="0 0 90"><frame pos="0.2 0 0">'
+            '<joint type="hinge" axis="1 0 0" pos="0 0.05 0"/></frame></frame>'
+        )
+        self.assertEqual(builder.joint_dof_count, 1)
+        # Outer frame rotates +90 deg about z: x axis -> y axis.
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 1.0, 0.0], atol=1e-6)
+        # anchor = (0.1,0,0) + Rz(90) * ((0.2,0,0) + (0,0.05,0)) = (0.05, 0.2, 0)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.05, 0.2, 0.0], atol=1e-6)
+
+    def test_joint_order_follows_document_order(self):
+        """Keep joints in document order across frames and the body."""
+        builder = self._build(
+            '<frame><joint name="x" axis="1 0 0"/></frame><joint name="y" axis="0 1 0"/>'
+            '<frame><joint name="z" axis="0 0 1"/></frame>'
+        )
+        np.testing.assert_allclose(
+            np.array([list(a) for a in builder.joint_axis]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], atol=1e-6
+        )
+
+    def test_deeply_nested_frames(self):
+        """Parse a joint under deeply nested frames without recursion errors."""
+        depth = 1500
+        builder = self._build("<frame>" * depth + '<joint type="hinge" axis="0 1 0"/>' + "</frame>" * depth)
+        self.assertEqual(builder.joint_dof_count, 1)
+
+    def test_freejoint_in_frame(self):
+        """Attach a freejoint inside a frame to the enclosing body."""
+        builder = self._build("<frame><freejoint/></frame>")
+        self.assertEqual(builder.joint_dof_count, 6)
+
+    def test_inertial_in_frame(self):
+        """Transform an inertial's position and principal axes by its frame."""
+        builder = self._build(
+            '<joint type="hinge" axis="0 1 0"/>'
+            '<frame pos="0.5 0 0" euler="0 0 90"><inertial pos="0.1 0 0" mass="3" diaginertia="0.1 0.2 0.3"/></frame>'
+        )
+        self.assertAlmostEqual(builder.body_mass[0], 3.0, places=5)
+        # com = (0.5,0,0) + Rz(90) * (0.1,0,0) = (0.5, 0.1, 0)
+        np.testing.assert_allclose(np.array(builder.body_com[0]), [0.5, 0.1, 0.0], atol=1e-6)
+        # Rz(90) swaps the x and y principal moments.
+        np.testing.assert_allclose(np.diag(np.array(builder.body_inertia[0]).reshape(3, 3)), [0.2, 0.1, 0.3], atol=1e-6)
+
+
 class TestMjcfSlideCoordinateScale(unittest.TestCase):
     """Tests for scale applied to MJCF slide coordinates."""
 
@@ -2955,6 +3018,63 @@ class TestImportMjcfMeshScale(unittest.TestCase):
     </body>
   </worldbody>
 </mujoco>""")
+
+    def test_orient_mesh_faces_counts_negative_scale_components(self):
+        """Flip MJCF faces by the parity of negative scale components, not their underflowing product."""
+        faces = np.array([0, 1, 2], dtype=np.int32)
+        for scale, flipped in (
+            ((-1e-16, 1e-16, 1e-16), True),
+            ((-1.0, -1.0, 1.0), False),
+            ((-1.0, -1.0, -1.0), True),
+            ((-1.0, 0.0, 1.0), False),
+        ):
+            with self.subTest(scale=scale):
+                result = _orient_mesh_faces(faces, np.array(scale, dtype=np.float32))
+                np.testing.assert_array_equal(result, [0, 2, 1] if flipped else [0, 1, 2])
+
+    @requires("trimesh", "scipy")
+    def test_mirrored_mesh_scale_keeps_faces_and_normals_outward(self):
+        """Keep mesh faces and normals outward under mirroring and nonuniform asset scales."""
+        # A closed tetrahedron with outward winding.
+        vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        obj = "".join(f"v {x} {y} {z}\n" for x, y, z in vertices)
+        obj += "".join(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces)
+        inline = f'vertex="{" ".join(map(str, vertices.ravel()))}" face="{" ".join(map(str, faces.ravel()))}"'
+
+        for source, scale, refpos in itertools.product(
+            ('file="mesh.obj"', inline), ("1 1 1", "-1 1 1", "-1 -1 -1", "1 1 3"), ("", 'refpos="0.1 0 0"')
+        ):
+            with self.subTest(source=source[:6], scale=scale, refpos=refpos):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with open(os.path.join(tmpdir, "mesh.obj"), "w") as f:
+                        f.write(obj)
+                    mjcf_path = os.path.join(tmpdir, "test.xml")
+                    with open(mjcf_path, "w") as f:
+                        f.write(f"""\
+<mujoco>
+  <asset>
+    <mesh name="m" {source} scale="{scale}" {refpos}/>
+  </asset>
+  <worldbody>
+    <body>
+      <geom type="mesh" mesh="m"/>
+    </body>
+  </worldbody>
+</mujoco>""")
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(mjcf_path, parse_meshes=True)
+
+                mesh = builder.shape_source[0]
+                points = np.asarray(mesh.vertices, dtype=np.float64)
+                triangles = points[np.asarray(mesh.indices).reshape(-1, 3)]
+                face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+                outward = triangles.mean(axis=1) - points.mean(axis=0)
+                self.assertTrue(np.all(np.einsum("ij,ij->i", face_normals, outward) > 0.0))
+                if mesh.normals is not None:
+                    # every vertex normal points away from the centroid of the convex mesh
+                    normals = np.asarray(mesh.normals, dtype=np.float64)
+                    self.assertTrue(np.all(np.einsum("ij,ij->i", normals, points - points.mean(axis=0)) > 0.0))
 
 
 class TestImportMjcfMeshInertia(unittest.TestCase):

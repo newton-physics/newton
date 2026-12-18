@@ -123,17 +123,45 @@ _ANYMAL_TEXTURE_WITHOUT_UVS_WARNING_RE = (
     r"[^\n]*[/\\]base\.dae has a texture but no UVs; texture will be ignored\.\n"
     r"  parse_shapes\(link, visuals, density=0\.0, just_visual=True, visible=not hide_visuals\)\n?"
 )
-_ANYMAL_MATERIAL_BINDING_WARNING_RE = (
-    r"(?m)(?:^.*Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp "
-    r"-- Found material bindings on prim at path \([^\n]*\) but "
-    r"MaterialBindingAPI is not applied on the prim\n)+"
+_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE = (
+    r"^Warning: Orthographic camera /OmniverseKit_(?:Front|Top|Right) is not supported; skipping\.\n?"
+)
+_MUJOCO_SOLVER_LIMIT_OUTPUT_RE = (
+    r"^solver iterations limit reached - please increase iterations beyond \d+\n"
+    r"To disable the print warning: m\.opt\.warn_overflow &= ~mjw\.OverflowType\.ITERATIONS "
+    r"\(or = 0 for all\)\n?"
 )
 _EXAMPLE_ALLOW_OUTPUT_REGEXES = [
     (PXR_WORK_THREAD_LIMIT_OUTPUT_RE, "stderr"),
     (NEWTON_ASSET_DOWNLOAD_OUTPUT_RE, "stdout"),
 ]
 _OutputRegexSpec = str | tuple[str, str]
+_GRAPH_CAPTURE_OUTPUT_RE = INFO_LOG_PREFIX_RE + r"Using graph capture\n?"
 _registered_examples: set[str] = set()
+
+
+def _material_binding_warning_re(prim_root: str) -> str:
+    """Match OpenUSD material-binding diagnostics below one prim root."""
+    return (
+        r"Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp -- Found material bindings on "
+        rf"prim at path \({re.escape(prim_root)}/[^\n]+\) but MaterialBindingAPI is not applied on the prim\n?"
+    )
+
+
+def _robot_policy_info_output_re(
+    robot: str,
+    asset_dir: str,
+    num_dofs: int,
+    policy_file: str,
+) -> str:
+    """Match the deterministic startup summary for one robot policy."""
+    return (
+        rf"{INFO_LOG_PREFIX_RE}Selected robot: {re.escape(robot)}\n"
+        rf"(?:{NEWTON_ASSET_DOWNLOAD_OUTPUT_RE})?"
+        rf"{INFO_LOG_PREFIX_RE}Asset directory: [^\n]*[/\\]{re.escape(asset_dir)}\n"
+        rf"{INFO_LOG_PREFIX_RE}Loaded config with {num_dofs} DOFs\n"
+        rf"{INFO_LOG_PREFIX_RE}Loading policy from: [^\n]*[/\\]{re.escape(policy_file)}\n?"
+    )
 
 
 def _build_command_line_options(test_options: dict[str, Any]) -> list:
@@ -372,6 +400,24 @@ def add_example_batch(cls: type, name: str, variants: list[dict[str, Any]]):
 
 
 class TestExampleOutputRegexes(unittest.TestCase):
+    def test_robot_policy_info_output_allows_asset_download(self):
+        """Allow a cold-cache asset download inside the startup summary."""
+        output = (
+            "Selected robot: g1_29dof\n"
+            f"Cloning https://github.com/newton-physics/newton-assets.git (ref: {'0' * 40})...\n"
+            "Successfully downloaded folder to: /tmp/newton-assets/unitree_g1\n"
+            "Asset directory: /tmp/newton-assets/unitree_g1\n"
+            "Loaded config with 43 DOFs\n"
+            "Loading policy from: /tmp/newton-assets/unitree_g1/mjw_g1_29DOF.onnx\n"
+        )
+
+        self.assertIsNotNone(
+            re.fullmatch(
+                _robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"),
+                output,
+            )
+        )
+
     def _run_example_with_stderr(self, stderr: str, allowed_prefix: str) -> unittest.TestResult:
         process_result = subprocess.CompletedProcess(
             args=[sys.executable, "-m", "newton.examples.basic.example_basic_pendulum"],
@@ -939,7 +985,51 @@ add_example_test(
 
 
 class TestClothExamples(unittest.TestCase):
-    pass
+    def test_cloth_hanging_width_and_height_mapping(self):
+        """Verify the cloth_hanging grid spans the requested width across the pinned edge and height along the cloth."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = SimpleNamespace(solver="vbd", width=12, height=24)
+        with wp.ScopedDevice("cpu"):
+            example = Example(ViewerNull(num_frames=0), args)
+            positions = example.state_0.particle_q.numpy()
+        span_x = positions[:, 0].max() - positions[:, 0].min()
+        span_y = positions[:, 1].max() - positions[:, 1].min()
+        np.testing.assert_allclose(span_x / span_y, args.width / args.height, rtol=1.0e-5)
+        np.testing.assert_allclose(span_x / args.width, span_y / args.height, rtol=1.0e-5)
+
+    def test_cloth_hanging_default_cloth_reaches_the_ground(self):
+        """Verify the default cloth_hanging cloth hangs low enough to reach the ground plane."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = Example.create_parser().parse_args([])
+
+        with wp.ScopedDevice("cpu"):
+            example = Example(ViewerNull(num_frames=0), args)
+            positions = example.state_0.particle_q.numpy()
+            flags = example.model.particle_flags.numpy()
+            shape_type = example.model.shape_type.numpy()
+            shape_transform = example.model.shape_transform.numpy()
+
+        ground = shape_transform[shape_type == int(newton.GeoType.PLANE)]
+        self.assertGreater(len(ground), 0, "the example is expected to add a ground plane")
+        ground_normal = wp.quat_rotate(wp.quat(*ground[0, 3:7]), wp.vec3(0.0, 0.0, 1.0))
+        self.assertAlmostEqual(float(ground_normal[2]), 1.0, places=6, msg="the ground plane is expected to face up")
+        ground_z = float(ground[:, 2].min())
+
+        pinned = positions[(flags & int(newton.ParticleFlags.ACTIVE)) == 0]
+        self.assertGreater(len(pinned), 0, "the example is expected to pin one edge of the cloth")
+        center = pinned.mean(axis=0)
+        edge = pinned - center
+        along = edge[np.argmax(np.linalg.norm(edge, axis=1))]
+        across = np.cross(along / np.linalg.norm(along), (0.0, 0.0, 1.0))
+        free_length = float(np.max(np.abs((positions - center) @ across)))
+        pinned_height = float(pinned[:, 2].max())
+        self.assertLessEqual(
+            pinned_height - free_length,
+            ground_z,
+            "the cloth cannot reach the ground plane",
+        )
 
 
 add_example_test(
@@ -1042,7 +1132,11 @@ add_example_test(
 )
 
 
-class TestRobotExamples(unittest.TestCase):
+class TestRobotExamples(NewtonTestCase):
+    pass
+
+
+class TestRobotExampleBehavior(unittest.TestCase):
     def test_g1_kamino_velocity_validation(self):
         """Reject moving bodies even when Warp extracts a lambda from source."""
         from newton.examples.robot.example_robot_g1 import Example  # noqa: PLC0415
@@ -1092,7 +1186,7 @@ def _test_robot_cartpole_capture_matches_eager(test, device):
 
 
 add_function_test(
-    TestRobotExamples,
+    TestRobotExampleBehavior,
     "test_robot_cartpole_capture_matches_eager",
     _test_robot_cartpole_capture_matches_eager,
     devices=cuda_test_devices,
@@ -1121,6 +1215,7 @@ add_example_test(
     devices=test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
     test_options_cpu={"num-frames": 10},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
     use_viewer=True,
 )
 add_example_test(
@@ -1128,6 +1223,7 @@ add_example_test(
     name="robot.example_robot_anymal_d",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 1, "solver": "kamino"},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
     use_viewer=True,
     test_suffix="kamino",
 )
@@ -1192,6 +1288,7 @@ add_example_test(
     name="robot.example_robot_omniwheel",
     devices=cuda_test_devices,
     test_options={"requires": MUJOCO_MODULES, "num-frames": 500},
+    allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
 add_example_test(
@@ -1230,6 +1327,10 @@ add_example_test(
     name="robot.example_robot_allegro_hand",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500, "world-count": 18},
+    allow_output_regexes=[
+        (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
+    ],
     use_viewer=True,
 )
 add_example_test(
@@ -1237,6 +1338,10 @@ add_example_test(
     name="robot.example_robot_allegro_hand",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 2, "solver": "kamino"},
+    allow_output_regexes=[
+        (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
+    ],
     use_viewer=True,
     test_suffix="kamino",
 )
@@ -1245,11 +1350,12 @@ add_example_test(
     name="robot.example_robot_panda_hydro",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 720},
+    allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
 
 
-class TestRobotPolicyExamples(unittest.TestCase):
+class TestRobotPolicyExamples(NewtonTestCase):
     pass
 
 
@@ -1265,6 +1371,10 @@ add_example_batch(
                 "robot": "g1_29dof",
             },
             "test_options_cpu": {"num-frames": 10},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [(_GRAPH_CAPTURE_OUTPUT_RE, "stdout")],
             "test_suffix": "G1_29dof",
         },
         {
@@ -1274,6 +1384,13 @@ add_example_batch(
                 "num-frames": 500,
                 "robot": "g1_23dof",
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_23dof", "unitree_g1", 37, "mjw_g1_23DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/g1"), "stderr"),
+            ],
             "test_suffix": "G1_23dof",
         },
         {
@@ -1284,6 +1401,13 @@ add_example_batch(
                 "robot": "g1_23dof",
                 "physx": True,
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_23dof", "unitree_g1", 37, "physx_g1_23DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/g1"), "stderr"),
+            ],
             "test_suffix": "G1_23dof_Physx",
         },
         {
@@ -1293,6 +1417,13 @@ add_example_batch(
                 "num-frames": 500,
                 "robot": "anymal",
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("anymal", "anybotics_anymal_c", 12, "mjw_anymal.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/anymal"), "stderr"),
+            ],
             "test_suffix": "Anymal",
         },
         {
@@ -1303,18 +1434,39 @@ add_example_batch(
                 "robot": "anymal",
                 "physx": True,
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("anymal", "anybotics_anymal_c", 12, "physx_anymal.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/anymal"), "stderr"),
+            ],
             "test_suffix": "Anymal_Physx",
         },
         {
             "devices": cuda_test_devices,
             "test_options": {"requires": ("onnx", "warp_nn", "pxr.Usd", *MUJOCO_MODULES)},
             "test_options_cuda": {"num-frames": 500, "robot": "go2"},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("go2", "unitree_go2", 12, "mjw_go2.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/go2_description"), "stderr"),
+            ],
             "test_suffix": "Go2",
         },
         {
             "devices": cuda_test_devices,
             "test_options": {"requires": ("onnx", "warp_nn", "pxr.Usd", *MUJOCO_MODULES)},
             "test_options_cuda": {"num-frames": 500, "robot": "go2", "physx": True},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("go2", "unitree_go2", 12, "physx_go2.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/go2_description"), "stderr"),
+            ],
             "test_suffix": "Go2_Physx",
         },
     ],
@@ -1522,7 +1674,7 @@ add_diffsim_example_test(
     test_options_cpu={"num-frames": 1},
     use_viewer=True,
     expect_output_regexes=[(_DIFFSIM_BACKFLIP_GRADIENT_OUTPUT_RE, "stdout")],
-    allow_output_regexes=[(_ANYMAL_MATERIAL_BINDING_WARNING_RE, "stderr")],
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
 )
 
 add_diffsim_example_test(

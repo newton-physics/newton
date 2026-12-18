@@ -34,11 +34,13 @@ from ..core.host_transform import (
     pack_warp_values,
     quat_multiply_rows,
     quat_rotate_rows,
+    quat_to_matrix,
     store_transform_rows,
     transform_inverse,
     transform_inverse_rows,
     transform_multiply,
     transform_multiply_rows,
+    transform_point,
     warp_array_from_values,
 )
 from ..core.types import (
@@ -330,6 +332,8 @@ _REPLICATE_WORLD_COUNT_DEPRECATION_MSG = (
 # dispatch through overload resolution and would initialize the Warp runtime at import.
 _IDENTITY_TRANSFORM = np.asarray(wp.transformf((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)), dtype=np.float32)
 _IDENTITY_ROTATION = np.asarray(wp.quatf(0.0, 0.0, 0.0, 1.0), dtype=np.float32)
+_IDENTITY3_F32 = np.eye(3, dtype=np.float32)
+_IDENTITY3_F32.setflags(write=False)
 
 
 _MERGE_VALIDATION_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -342,6 +346,10 @@ not show up in builder-state comparisons or survive past either builder's lifeti
 
 def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
     """Build a collision-only mesh containing each exact vertex position once."""
+    # Surface velocities are mutable per-vertex data owned by the source mesh.
+    # Preserve its topology and identity so updates reach the collision mesh.
+    if source.enable_surface_velocity:
+        return source
     vertices = source.vertices
     _, first_indices, inverse = np.unique(vertices, axis=0, return_index=True, return_inverse=True)
     if len(first_indices) == len(vertices):
@@ -573,13 +581,13 @@ def _build_convex_support_data(source: Mesh) -> _ConvexSupportData | None:
         if topology is None:
             return None
         empty = np.empty(0, dtype=np.int32)
-        return _ConvexSupportData(flags, empty, empty, edge_block)
+        return _ConvexSupportData(flags, empty, empty, edge_block, len(source.vertices))
 
     lut, offsets, neighbors = acceleration
     if topology is not None:
         offsets += len(edge_block)
         neighbors = np.concatenate((edge_block, neighbors))
-    return _ConvexSupportData(flags | _CONVEX_SUPPORT_LUT_RESOLUTION, lut, offsets, neighbors)
+    return _ConvexSupportData(flags | _CONVEX_SUPPORT_LUT_RESOLUTION, lut, offsets, neighbors, len(source.vertices))
 
 
 def _build_joint_ancestor(
@@ -10032,6 +10040,9 @@ class ModelBuilder:
         """
         if xform is None:
             xform = wp.transform()
+        elif isinstance(xform, wp.transform):
+            # Copy without unpacking all seven components.
+            xform = wp.transform(xform)
         else:
             xform = wp.transform(*xform)
         if cfg is None:
@@ -10172,7 +10183,7 @@ class ModelBuilder:
 
         if shape_mass_props is not None:
             m, c, inertia = shape_mass_props
-            com_body = wp.transform_point(xform, c)
+            com_body = transform_point(xform, c) if isinstance(c, wp.vec3) else wp.transform_point(xform, c)
             self._update_body_mass(body, m, inertia, com_body, xform.q)
 
         # Process custom attributes
@@ -11513,16 +11524,22 @@ class ModelBuilder:
                 method = "bounding_box"
 
         if method == "bounding_box":
+            # Shapes sharing a source mesh and scale, e.g. USD instances, share one box.
+            boxes: dict[tuple, tuple[Mesh, wp.transform, wp.vec3]] = {}
             for shape in shape_indices:
                 if shape in remeshed_shapes:
                     continue
                 mesh: Mesh = self.shape_source[shape]
                 scale = self.shape_scale[shape]
-                vertices = mesh.vertices * np.array([*scale])
-                tf, scale = compute_mesh_obb(vertices, allow_axis_aligned_fallback=remesh_failed)
+                key = (id(mesh), *(float(s) for s in scale))
+                if key not in boxes:
+                    # The cache holds the mesh, so its id stays unique.
+                    vertices = mesh.vertices * np.array([*scale])
+                    boxes[key] = (mesh, *compute_mesh_obb(vertices, allow_axis_aligned_fallback=remesh_failed))
+                _, tf, scale = boxes[key]
                 self.shape_type[shape] = GeoType.BOX
                 self.shape_source[shape] = None
-                self.shape_scale[shape] = scale
+                self.shape_scale[shape] = wp.vec3(scale)
                 shape_tf = self.shape_transform[shape]
                 self.shape_transform[shape] = shape_tf * tf
                 remeshed_shapes.add(shape)
@@ -14141,36 +14158,36 @@ class ModelBuilder:
     def _update_body_mass(self, i: int, m: float, inertia: Mat33, p: Vec3, q: Quat):
         if i == -1:
             return
-
-        # find new COM
-        new_mass = self.body_mass[i] + m
-
-        if new_mass == 0.0:  # no mass
+        old_mass = self.body_mass[i]
+        new_mass = old_mass + m
+        if new_mass == 0.0:
             return
-
-        new_com = (self.body_com[i] * self.body_mass[i] + p * m) / new_mass
-
-        # shift inertia to new COM
-        com_offset = new_com - self.body_com[i]
-        shape_offset = new_com - p
-
-        new_inertia = transform_inertia(
-            self.body_mass[i], self.body_inertia[i], com_offset, wp.quat_identity()
-        ) + transform_inertia(m, inertia, shape_offset, q)
-
+        # Keep host accumulation in float32, matching the builder's Warp values.
+        # The existing body tensor already uses the body frame; only the new
+        # shape tensor needs rotation before the parallel-axis shifts.
+        old_com = np.asarray(self.body_com[i], dtype=np.float32)
+        shape_com = np.asarray(p, dtype=np.float32)
+        new_com = (old_com * np.float32(old_mass) + shape_com * np.float32(m)) / np.float32(new_mass)
+        com_offset = new_com - old_com
+        shape_offset = new_com - shape_com
+        rotation = np.asarray(quat_to_matrix(q) if isinstance(q, wp.quat) else wp.quat_to_matrix(q)).reshape(3, 3)
+        identity = _IDENTITY3_F32
+        old_inertia = np.asarray(self.body_inertia[i]).reshape(3, 3)
+        shape_inertia = np.asarray(inertia).reshape(3, 3)
+        combined = (
+            old_inertia
+            + np.float32(old_mass) * (np.dot(com_offset, com_offset) * identity - np.outer(com_offset, com_offset))
+        ) + (
+            rotation @ shape_inertia @ rotation.T
+            + np.float32(m) * (np.dot(shape_offset, shape_offset) * identity - np.outer(shape_offset, shape_offset))
+        )
+        # Unpacked floats build Warp values several times faster than arrays.
+        new_inertia = wp.mat33(*combined.ravel().tolist())
         self.body_mass[i] = new_mass
         self.body_inertia[i] = new_inertia
-        self.body_com[i] = new_com
-
-        if new_mass > 0.0:
-            self.body_inv_mass[i] = 1.0 / new_mass
-        else:
-            self.body_inv_mass[i] = 0.0
-
-        if any(x for x in new_inertia):
-            self.body_inv_inertia[i] = _inverse_inertia(new_inertia)
-        else:
-            self.body_inv_inertia[i] = new_inertia
+        self.body_com[i] = wp.vec3(*new_com.tolist())
+        self.body_inv_mass[i] = 1.0 / new_mass if new_mass > 0.0 else 0.0
+        self.body_inv_inertia[i] = _inverse_inertia(combined) if np.any(combined) else new_inertia
 
     def _validate_parent_body(self, parent_body: int, child: int) -> None:
         """
@@ -16435,6 +16452,7 @@ class ModelBuilder:
 
             # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
+            shape_mesh_properties = np.zeros(n_shapes, dtype=np.int32)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
             gaussians = []
@@ -16443,6 +16461,10 @@ class ModelBuilder:
             for shape_idx, geo in enumerate(generated_shape_sources):
                 if not geo:
                     continue
+
+                # Explicit pairs can select meshes even when both collision flags are off.
+                if isinstance(geo, Mesh) and geo.enable_surface_velocity:
+                    shape_mesh_properties[shape_idx] = int(MeshProperties.SURFACE_VELOCITY)
 
                 # Replicated builders reuse geometry objects across worlds. Use
                 # identity for that fast path, but retain content hashes so distinct
@@ -16508,7 +16530,6 @@ class ModelBuilder:
             # Mesh properties consumed by the collision kernels: watertightness
             # is checked once per unique collidable mesh (content-keyed like
             # finalized_geos above); visual-only shapes are skipped.
-            shape_mesh_properties = np.zeros(n_shapes, dtype=np.int32)
             mesh_properties_by_geo_hash: dict[int, int] = {}
             collidable_mesh_indices = np.flatnonzero(
                 ((shape_type_arr == GeoType.MESH) | (shape_type_arr == GeoType.CONVEX_MESH))
@@ -16516,8 +16537,7 @@ class ModelBuilder:
             )
             if len(collidable_mesh_indices) > 0:
                 # Shapes with the same source and type have the same properties, so resolve them
-                # once per such group. A mesh without duplicate vertices is also the source of its
-                # convex hulls, which never take the surface velocity bit.
+                # once per such group.
                 group_first, shape_group = _group_rows(
                     np.fromiter(
                         map(id, map(generated_shape_sources.__getitem__, collidable_mesh_indices.tolist())),
@@ -16535,10 +16555,8 @@ class ModelBuilder:
                         if mesh_properties is None:
                             mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
                             mesh_properties_by_geo_hash[geo_hash] = mesh_properties
-                        if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
-                            mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
                         group_mesh_properties[group] = mesh_properties
-                shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
+                shape_mesh_properties[collidable_mesh_indices] |= group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
             m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)
@@ -16547,29 +16565,37 @@ class ModelBuilder:
 
             # Open-boundary bits for collision meshes queried with pseudo-normal
             # signs, packed once per unique finalized mesh.
-            from ..geometry.sdf_contact import compute_mesh_boundary_flags  # noqa: PLC0415
+            from ..geometry.sdf_contact import _compute_mesh_edge_flags, _pack_mesh_seams  # noqa: PLC0415
 
             finalized_meshes = {mesh.id: mesh for mesh in mesh_keep_alive}
             boundary_chunks = []
             boundary_offset = 0
             boundary_starts = {}
             shape_mesh_boundary_start = np.full(max(n_shapes, 1), -1, dtype=np.int32)
-            if finalized_meshes and n_shapes > 0:
-                open_mesh_indices = np.flatnonzero(
-                    (shape_type_arr == GeoType.MESH)
-                    & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
-                    & ((shape_mesh_properties & int(MeshProperties.WATERTIGHT)) == 0)
-                )
-                for shape_idx in open_mesh_indices.tolist():
-                    source = int(geo_sources[shape_idx])
-                    if source in finalized_meshes:
-                        start = boundary_starts.get(source)
-                        if start is None:
-                            flags = compute_mesh_boundary_flags(finalized_meshes[source])
-                            start = boundary_starts[source] = boundary_offset
+            colliding_mesh_indices = np.flatnonzero(
+                (shape_type_arr == GeoType.MESH) & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
+            )
+            for shape_idx in colliding_mesh_indices.tolist():
+                source = generated_shape_sources[shape_idx]
+                if not isinstance(source, Mesh):
+                    continue
+                mesh_id = int(geo_sources[shape_idx])
+                if mesh_id not in boundary_starts:
+                    closed = shape_mesh_properties[shape_idx] & int(MeshProperties.WATERTIGHT)
+                    mesh = None if closed else finalized_meshes.get(mesh_id)
+                    start = -1
+                    if mesh is not None or source._coplanar_edge_masks is None:
+                        flags, masks = _compute_mesh_edge_flags(
+                            source.vertices, source.indices, mesh, compute_seams=source._coplanar_edge_masks is None
+                        )
+                        if masks is not None:
+                            source._coplanar_edge_masks = masks
+                        if flags is not None:
+                            start = boundary_offset
                             boundary_chunks.append(flags)
                             boundary_offset += len(flags)
-                        shape_mesh_boundary_start[shape_idx] = start
+                    boundary_starts[mesh_id] = start
+                shape_mesh_boundary_start[shape_idx] = boundary_starts[mesh_id]
             m._mesh_boundary_flags = wp.array(
                 np.concatenate(boundary_chunks) if boundary_offset > 0 else np.zeros(1, dtype=np.uint8),
                 dtype=wp.uint8,
@@ -16601,7 +16627,8 @@ class ModelBuilder:
                         # its tables on the original mesh that owns the geometry.
                         owner = self.shape_source[shape_idx]
                         tables = owner._convex_support_data
-                        if tables is None:
+                        # Toggling surface velocities changes the deduplicated layout.
+                        if tables is None or tables.vertex_count != len(source.vertices):
                             tables = _build_convex_support_data(source)
                             owner._convex_support_data = tables
 
@@ -16618,6 +16645,19 @@ class ModelBuilder:
                             neighbor_offset += len(tables.neighbors)
                         support_cache[source_key] = packed
                     shape_support_data[shape_idx] = support_cache[source_key]
+
+            # Variant selection updates support metadata on the device. Include
+            # every selectable mesh here so explicit pairs can use those live rows.
+            seam_indices = (
+                np.flatnonzero(shape_type_arr == GeoType.MESH) if self._body_variants else colliding_mesh_indices
+            )
+            _pack_mesh_seams(
+                generated_shape_sources,
+                seam_indices.tolist(),
+                shape_support_data,
+                support_neighbor_chunks,
+                neighbor_offset,
+            )
 
             m._shape_support_data = wp.array(shape_support_data, dtype=wp.vec4i, device=device)
             m._convex_support_lut = wp.array(
