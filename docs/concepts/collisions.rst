@@ -1082,13 +1082,24 @@ largest reduced contact set, while only a few pairs touch at once, so it can be 
 hundreds of times larger than a run needs. To size a large batch of worlds from a
 measurement, run a few worlds through the whole scenario with automatic capacities and read
 :meth:`~newton.CollisionPipeline.buffer_usage`. It reports the peak use and the capacity
-of each limited buffer over all collision passes. If any buffer has a nonzero
+of each buffer that the pipeline allocates from this list, over all collision passes:
+broad-phase pairs, triangle pairs, mesh contact reduction and its hashtable, rigid contacts,
+and the hydroelastic stages and reduction hashtable. If any buffer has a nonzero
 ``overflow_passes`` count, increase its capacity and repeat the measurement with a new
 pipeline. An overflow can hide demand in that buffer and in downstream stages.
 
+The report does not cover all buffers. Check these separately before you scale the peaks:
+
+- Soft contacts: compare ``contacts.soft_contact_count`` with ``soft_contact_max`` after the
+  passes. The automatic soft-contact estimate is not an upper bound.
+- With ``body_pair_reduction``: read
+  :meth:`~newton.CollisionPipeline.body_pair_reduction_stats`. A nonzero
+  ``input_overflow_frames`` means that the staging buffer dropped contacts before reduction.
+
 Once the run completes without overflow, scale each peak by the world ratio, add a
 margin, and pass the results as ``rigid_contact_max``, ``max_triangle_pairs``, and
-``shape_pairs_max``:
+``shape_pairs_max``. Use the broad-phase mode of the measured run; ``shape_pairs_max`` has
+no effect in the ``"explicit"`` mode:
 
 .. code-block:: python
 
@@ -1105,6 +1116,8 @@ margin, and pass the results as ``rigid_contact_max``, ``max_triangle_pairs``, a
     )
     pipeline = newton.CollisionPipeline(
         large_model,
+        broad_phase="sap",  # the mode of the measured run
+        shape_pairs_max=max(int(scale * peak["broad_phase_pairs"]), 1),
         rigid_contact_max=int(scale * peak["rigid_contacts"]),
         max_triangle_pairs=max(int(scale * candidates), 1),
     )
@@ -1112,13 +1125,23 @@ margin, and pass the results as ``rigid_contact_max``, ``max_triangle_pairs``, a
 With hydroelastic pairs, the report also holds the stages of the hydroelastic contact
 surface. Their capacities scale together with
 :attr:`HydroelasticSDF.Config.buffer_fraction <newton.geometry.HydroelasticSDF.Config.buffer_fraction>`;
-``buffer_mult_broad`` raises the broad stage alone.
+``buffer_mult_broad`` raises the broad stage alone. The face-contact reduction hashtable
+scales with the face-contact capacity and with
+``HydroelasticSDF.Config.contact_reduction_hashtable_size_factor``.
 
-A buffer that overflows drops collision data. The hydroelastic stage reports its own
-overflows. For other buffers, the pipeline warns once per buffer from
-:meth:`~newton.CollisionPipeline.buffer_usage` and from
-:meth:`~newton.CollisionPipeline.collide` every 120 passes outside CUDA graph capture, and
-names the argument to increase.
+A buffer that overflows drops collision data. For the buffers that are not hydroelastic,
+the pipeline warns once per buffer from :meth:`~newton.CollisionPipeline.buffer_usage`, and
+from :meth:`~newton.CollisionPipeline.collide` every 120 calls outside CUDA graph capture.
+The warning names the argument to increase. The pipeline does not warn for the hydroelastic
+entries; read their ``overflow_passes`` in the report. The hydroelastic stage itself prints
+a device message for most of its overflows and warns for hashtable insert failures, but it
+can miss an overflow of the face-contact buffer.
+
+A CUDA graph replay records peaks and overflows on the device, but it does not call
+:meth:`~newton.CollisionPipeline.collide`, so it does not advance the count of calls between
+the periodic checks. If you only replay a graph, call
+:meth:`~newton.CollisionPipeline.buffer_usage` outside capture to read the report and to get
+the warning.
 
 Pipeline construction publishes the resolved rigid and soft capacities as
 ``model.rigid_contact_max`` and ``model.soft_contact_max``, which later pipelines

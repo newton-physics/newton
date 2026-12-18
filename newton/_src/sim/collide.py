@@ -3134,8 +3134,15 @@ class CollisionPipeline:
         Keep the contact-reduction hashtable below half full: fuller tables make mesh contact slow.
         This method forces a device sync; call it outside CUDA graph capture.
 
-        The hydroelastic stage reports its own overflows. For other buffers, this method and
-        :meth:`collide` (every 120 passes outside graph capture) warn once per overflowing buffer.
+        The report does not cover soft contacts or the staging buffer of ``body_pair_reduction``.
+        Compare ``Contacts.soft_contact_count`` with ``soft_contact_max``, and check
+        ``input_overflow_frames`` of :meth:`body_pair_reduction_stats`.
+
+        For the buffers that are not hydroelastic, this method and :meth:`collide` (every 120 calls
+        outside graph capture) warn once per overflowing buffer. A graph replay does not advance that
+        count of calls, so call this method to get the warning. For the hydroelastic entries, read
+        ``overflow_passes``: the hydroelastic stage reports most of its own overflows, but it can miss an
+        overflow of the face-contact buffer.
 
         Returns:
             A dict that maps each buffer this pipeline allocates to a dict of ints:
