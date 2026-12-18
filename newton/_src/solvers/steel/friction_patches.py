@@ -648,35 +648,6 @@ position always comes from the footprint's extreme."""
 
 
 @wp.kernel(enable_backward=False)
-def _list_flood_pairs(
-    capacity: int,
-    count: wp.array[int],
-    keys: wp.array[wp.int64],
-    min_contacts: int,
-    frozen_bodies: wp.array[int],
-    frame: _PatchFrame,
-    pair_list: wp.array[int],
-    pair_count: wp.array[int],
-):
-    """List the sorted body pairs with more than ``min_contacts`` contacts for :func:`_flood_regions`."""
-    start = wp.tid()
-    end = wp.min(count[0], capacity)
-    if start >= end or (start > 0 and keys[start - 1] == keys[start]):
-        return
-    key = keys[start]
-    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
-        return
-    if start + min_contacts >= end or keys[start + min_contacts] != key:
-        return
-    # Frozen pairs carry their history in :func:`_carry_frozen_pairs` and flood only if the carry fails.
-    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
-        return
-    index = wp.atomic_add(pair_count, 0, 1)
-    if index < pair_list.shape[0]:
-        pair_list[index] = start
-
-
-@wp.kernel(enable_backward=False)
 def _flood_regions(
     n_tiles: int,
     capacity: int,
@@ -697,7 +668,7 @@ def _flood_regions(
     order: owners, region links and each region's first friction location match the
     serial flood exactly. The same holds for each region's member list, collected right
     after its flood. A fixed grid of warps strides over the pairs listed by
-    :func:`_list_flood_pairs`, so the launch does not scale with contact capacity.
+    :func:`_mark_pairs`, so the launch does not scale with contact capacity.
     CUDA only; ``_build`` floods the other pairs, and all pairs on the CPU.
     """
     tile, _lane = wp.tid()
@@ -733,16 +704,32 @@ def _flood_regions(
 
 
 @wp.kernel(enable_backward=False)
-def _mark_pairs(count: wp.array[int], frozen_bodies: wp.array[int], frame: _PatchFrame, pair_end: wp.array[int]):
-    """Flag the sorted contacts that start a body pair :func:`_build` must grow."""
+def _mark_pairs(
+    count: wp.array[int],
+    frozen_bodies: wp.array[int],
+    frame: _PatchFrame,
+    pair_end: wp.array[int],
+    min_contacts: int,
+    flood_pairs: wp.array[int],
+    flood_count: wp.array[int],
+):
+    """Flag the sorted contacts that start a body pair :func:`_build` must grow.
+
+    Also list the flagged pairs with more than ``min_contacts`` contacts for :func:`_flood_regions`.
+    """
     start = wp.tid()
     end = wp.min(count[0], frame.center.shape[0])
     first = int(0)
     if start < end and (start == 0 or frame.keys[start - 1] != frame.keys[start]):
-        if frame.keys[start] != wp.int64(0x7FFFFFFFFFFFFFFF):
+        key = frame.keys[start]
+        if key != wp.int64(0x7FFFFFFFFFFFFFFF):
             # Frozen pairs carry their history in :func:`_carry_frozen_pairs`.
             if not _pair_frozen(frozen_bodies, frame, start) or frame.carry_failed[start] != 0:
                 first = 1
+                if start + min_contacts < end and frame.keys[start + min_contacts] == key:
+                    index = wp.atomic_add(flood_count, 0, 1)
+                    if index < flood_pairs.shape[0]:
+                        flood_pairs[index] = start
     pair_end[start] = first
 
 
@@ -778,15 +765,22 @@ def _build(
     dt: float,
     pair_end: wp.array[int],
     pair_start: wp.array[int],
+    warps: int,
 ):
     """One thread per sorted body pair listed by :func:`_list_pairs`; writes disjoint current/previous records.
+    Consecutive pairs share a warp, as few as spread them over ``warps`` warps: each pair grows serially,
+    so a few large pairs get a warp each, and many pairs still fill whole warps.
     Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
     With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
     failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
     member range and farthest member are stored. Other pairs flood here.
     """
-    pair = wp.tid()
-    if pair >= pair_end[pair_end.shape[0] - 1]:
+    tid = wp.tid()
+    pairs = pair_end[pair_end.shape[0] - 1]
+    per_warp = wp.clamp((pairs + warps - 1) // warps, 1, 32)
+    lane = tid % 32
+    pair = tid // 32 * per_warp + lane
+    if lane >= per_warp or pair >= pairs:
         return
     start = pair_start[pair]
     end = wp.min(count[0], frame.center.shape[0])
@@ -1590,6 +1584,11 @@ class _FrictionPatchState:
         if device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
             size = wp.utils.array_scan_temp_storage_size(capacity, int, device)
             self._pair_scan["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=device)
+        # A warp for each multiprocessor scheduler before ``_build`` packs several pairs per warp,
+        # within whole warps that cover one thread per contact.
+        launched_warps = (max(capacity, 1) + 31) // 32
+        self._build_warps = min(4 * device.sm_count, launched_warps) if device.is_cuda else launched_warps
+        self._build_threads = 32 * launched_warps
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
 
@@ -1743,23 +1742,22 @@ class _FrictionPatchState:
         # The warp-per-pair flood matches the serial one exactly; the switch exists so
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
+        self._flood_pair_count.zero_()
+        wp.launch(
+            _mark_pairs,
+            dim=self.capacity,
+            inputs=[
+                contacts.rigid_contact_count,
+                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                self.current,
+                self._pair_end,
+                _FLOOD_MIN_CONTACTS,
+                self._flood_pair_list,
+                self._flood_pair_count,
+            ],
+            device=model.device,
+        )
         if flooded:
-            self._flood_pair_count.zero_()
-            wp.launch(
-                _list_flood_pairs,
-                dim=self.capacity,
-                inputs=[
-                    self.capacity,
-                    contacts.rigid_contact_count,
-                    self.current.keys,
-                    _FLOOD_MIN_CONTACTS,
-                    frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
-                    self.current,
-                    self._flood_pair_list,
-                    self._flood_pair_count,
-                ],
-                device=model.device,
-            )
             wp.launch_tiled(
                 _flood_regions,
                 dim=[self._flood_tiles],
@@ -1777,22 +1775,11 @@ class _FrictionPatchState:
                 block_dim=32,
                 device=model.device,
             )
-        wp.launch(
-            _mark_pairs,
-            dim=self.capacity,
-            inputs=[
-                contacts.rigid_contact_count,
-                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
-                self.current,
-                self._pair_end,
-            ],
-            device=model.device,
-        )
         wp.utils.array_scan(self._pair_end, self._pair_end, inclusive=True, **self._pair_scan)
         wp.launch(_list_pairs, dim=self.capacity, inputs=[self._pair_end, self._pair_start], device=model.device)
         wp.launch(
             _build,
-            dim=self.capacity,
+            dim=self._build_threads,
             inputs=[
                 contacts.rigid_contact_count,
                 state.body_q,
@@ -1807,7 +1794,9 @@ class _FrictionPatchState:
                 dt,
                 self._pair_end,
                 self._pair_start,
+                self._build_warps,
             ],
+            block_dim=32,
             device=model.device,
         )
 
