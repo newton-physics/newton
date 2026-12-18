@@ -6418,6 +6418,9 @@ class TestImportMjcfSolverParams(unittest.TestCase):
             <geom type="sphere" size="0.1"/>
         </body>
     </worldbody>
+    <actuator>
+        <motor joint="free_joint" gear="0 0 1 0 0 0"/>
+    </actuator>
 </mujoco>
 """
         # Test with floating=False - should create a fixed joint
@@ -6442,6 +6445,7 @@ class TestImportMjcfSolverParams(unittest.TestCase):
             for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ")
         ]
         self.assertEqual(model2.mujoco.joint_dof_label, expected_free_labels)
+        self.assertEqual(model2.mujoco.actuator_trnid.numpy().tolist(), [[0, 0]])
 
         # Test with floating=None (default) - should preserve the free joint from MJCF
         builder3 = newton.ModelBuilder()
@@ -6452,6 +6456,7 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         joint_type3 = model3.joint_type.numpy()[0]
         self.assertEqual(joint_type3, newton.JointType.FREE)
         self.assertEqual(model3.mujoco.joint_dof_label, expected_free_labels)
+        self.assertEqual(model3.mujoco.actuator_trnid.numpy().tolist(), [[0, 0]])
 
     def test_geom_group_parsing(self):
         """Test parsing of geom visualization groups from MJCF."""
