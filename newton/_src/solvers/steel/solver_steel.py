@@ -13855,7 +13855,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._wide_color_passes = tuple(make_pass(width) for width in passes)
                 if self._grid_coloring is not None and self._grid_coloring.large_island is not None:
                     kernel = make_block(32, island_tail=True, grouped=True, friction_patches=True, compact_pairs=True)
-                    self._island_pass = kernel, model.body_count, 32, self._grid_coloring.islands
+                    islands = self._grid_coloring.islands
+                    jobs = _IslandJobs()
+                    jobs.starts, jobs.ends = islands.starts, islands.ends
+                    jobs.jobs = wp.empty(islands.jobs.shape, dtype=wp.vec4i, device=model.device)
+                    self._island_pass = kernel, model.body_count, 32, jobs
             else:
                 self._pgs_solve_propagation_colored_block_kernel = make_block(_COLORED_BLOCK_DIM)
         self._allocate_colored_buffers(model, rows)
@@ -14140,6 +14144,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_constraint_count],
             device=model.device,
         )
+        if self._island_pass is not None:
+            wp.launch(
+                _pack_island_jobs,
+                dim=self._island_pass[3].jobs.shape,
+                inputs=[
+                    self._grid_coloring.islands,
+                    self._color_world_offsets,
+                    self._color_world_row_order,
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                ],
+                outputs=[self._island_pass[3].jobs],
+                device=model.device,
+            )
         if self._split_tail is not None:
             wp.launch(
                 _pack_split_colors,
@@ -21683,6 +21702,25 @@ def _parallel_pair_rows(lanes: int) -> str:
     """
 
 
+@wp.func
+def _pair_job(
+    pair: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+):
+    """Return a colored pair's first row, row end and endpoints, or zero for no rows."""
+    first = starts[pair]
+    end = wp.min(count[0], body_a.shape[1])
+    if first >= 0 and first < end:
+        if pair + 1 < offsets[offsets.shape[0] - 1]:
+            end = wp.min(end, starts[pair + 1])
+        return wp.vec4i(first, end, body_a[0, first], body_b[0, first])
+    return wp.vec4i(0)
+
+
 @wp.kernel(enable_backward=False)
 def _pack_split_colors(
     offsets: wp.array[int],
@@ -21697,13 +21735,37 @@ def _pack_split_colors(
     pair = offsets[color] + i
     job = wp.vec4i(0)
     if pair < offsets[color + 1]:
-        first = starts[pair]
-        end = wp.min(count[0], body_a.shape[1])
-        if first >= 0 and first < end:
-            if pair + 1 < offsets[offsets.shape[0] - 1]:
-                end = wp.min(end, starts[pair + 1])
-            job = wp.vec4i(first, end, body_a[0, first], body_b[0, first])
+        job = _pair_job(pair, offsets, starts, count, body_a, body_b)
     jobs[color, i] = job
+
+
+@wp.struct
+class _IslandJobs:
+    """Island ranges as in :class:`IslandColors`, with each job resolved to its rows and endpoints."""
+
+    starts: wp.array[int]
+    ends: wp.array[int]
+    jobs: wp.array[wp.vec4i]
+
+
+@wp.kernel(enable_backward=False)
+def _pack_island_jobs(
+    islands: IslandColors,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    jobs: wp.array[wp.vec4i],
+):
+    """Resolve each island job once for all sweeps, saving the tail its dependent index loads."""
+    i = wp.tid()
+    pair = islands.jobs[i]
+    job = wp.vec4i(0)
+    # Eager steps never build the island ranges, so check the whole index.
+    if pair >= 0 and pair < offsets[offsets.shape[0] - 1]:
+        job = _pair_job(pair, offsets, starts, count, body_a, body_b)
+    jobs[i] = job
 
 
 @wp.struct
@@ -21846,7 +21908,9 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     skip_sibling = "++rr;" if (blocks_per_world > 1 or grouped) and friction_mode == "fixed_normal" else ""
     # Normal and tangent rows share their endpoints. Grouped work extends this
     # invariant across the whole run and keeps all four vectors in registers.
-    direct = free_pairs and not split_tail
+    # Free pairs and compact island jobs come resolved to their rows and endpoints.
+    island_jobs = island_tail and compact_pairs
+    direct = (free_pairs and not split_tail) or island_jobs
     pair_load = pair_store = row_load = ""
     row_end = "m"
     stop_unit = f"if (rr > 0 && row_type != {friction_type}) break;"
@@ -22249,7 +22313,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 """
 
     schedule_type = _SplitTail if split_tail else IslandColors if island_tail else int
-    if direct:
+    if direct and not island_jobs:
         schedule_type = wp.array[wp.vec4i]
         snippet = f"""
 #if defined(__CUDA_ARCH__)
@@ -22264,12 +22328,22 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 #endif
 """
     elif island_tail:
+        if island_jobs:
+            schedule_type = _IslandJobs
 
         def solve_jobs(lanes, rows):
-            return f"""
-            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{
+            job = (
+                """
+                const int4 job = __ldg((const int4*)schedule.jobs.data + j);
+                const int start_slot = job.x;
+                if (job.y <= start_slot) continue;"""
+                if island_jobs
+                else """
                 const int w = schedule.jobs.data[j];
-                const int start_slot = world_row_order.data[w];
+                const int start_slot = world_row_order.data[w];"""
+            )
+            return f"""
+            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{{job}
 {rows}
             }}
 """
