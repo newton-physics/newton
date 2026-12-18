@@ -95,10 +95,14 @@ Standard observables
      - Contact spatial forces in the row layout of the step's contacts
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverVBD`,
-       :class:`~newton.solvers.SolverKamino`, and :class:`~newton.solvers.SolverSteel`
+       :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverSteel`,
+       and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``SOLVER_ITERATIONS`` / ``observables.solver_iterations``
+     - Per-world iteration count of the step; see :ref:`solver_iterations_observable`
+     - :class:`~newton.solvers.SolverMuJoCo`
    * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
        ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
      - Axial tension [N], straight length [m], signed elongation [m], or activity,
@@ -253,6 +257,23 @@ bodies, including every entity of a model built without
 ``integrate_with_external_rigid_solver=True`` only particles contribute. VBD also
 records this value for every iteration; see :ref:`vbd_residual_history`.
 
+.. _solver_iterations_observable:
+
+Solver iterations
+^^^^^^^^^^^^^^^^^
+
+``SOLVER_ITERATIONS`` exposes one ``int32`` per world through
+``observables.solver_iterations``, with the same shape, world mapping, and update
+rules as :ref:`solver residuals <solver_residual_observable>`. It counts the
+iterations of the solver's main loop in the most recent step. Each solver defines
+an iteration, so compare counts only within one solver configuration.
+
+:class:`~newton.solvers.SolverMuJoCo` reports MuJoCo's ``solver_niter``. A model
+simulated as a single MuJoCo world reports in entry 0 when world 0 owns entities,
+and in the final entry otherwise. The C backend writes the array from the host, so
+graph replay does not update it, and it reports the largest per-island count
+MuJoCo exposes.
+
 .. _contact_force_observables:
 
 Contact forces
@@ -296,9 +317,9 @@ describe the contact storage layouts:
 * ``CONTACT``: the packed sum of both capacities, used by ``contact_f``. The soft
   segment begins at ``rigid_contact_max``, not at the live rigid contact count.
 
-Capacity determines allocation; live counts determine which slots can be read.
-Packed storage does not guarantee that a solver produces forces for both
-segments: only :ref:`SolverVBD <vbd_contact_forces>` writes the soft segment.
+Capacity determines allocation, and live counts determine which slots can be read.
+Only :ref:`SolverVBD <vbd_contact_forces>` and :ref:`SolverStyle3D <style3d-contact-forces>`
+can report forces in the soft segment of ``contact_f``.
 :class:`~newton.sensors.SensorContact` consumes only rigid-rigid forces, using
 ``rigid_contact_count`` and rigid shape endpoints.
 
@@ -349,11 +370,11 @@ consumer needs to transform the contact points back to world coordinates.
 VBD contact forces
 ^^^^^^^^^^^^^^^^^^
 
-Unlike the other solvers, :class:`~newton.solvers.SolverVBD` also fills the soft segment of
-``contact_f`` with contacts between particles and rigid shapes. It exports one wrench per contact
-record it solves -- body-body
-contacts, and rigid-soft particle, edge, and face records against rigid shapes -- through
-:attr:`~newton.solvers.SolverBase.Observables.contact_f`:
+Like :ref:`SolverStyle3D <style3d-contact-forces>`, :class:`~newton.solvers.SolverVBD`
+reports particle-shape contacts in the soft segment of ``contact_f``. VBD also
+reports contacts between rigid shapes and soft edges or faces in this segment.
+For each body-body or rigid-soft contact record it solves, VBD writes one wrench
+to :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
 
 1. Create the :class:`~newton.CollisionPipeline` and its contacts, then request
    ``SolverBase.ObservableKind.CONTACT_F`` with ``solver.observables(contacts=contacts, kinds=...)``. This allocates the entire
@@ -485,9 +506,8 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either. Stepping with the deprecated
-``update_data_interval`` set to a value other than 1 raises
-:class:`ValueError` when it is requested.
+``enable_sleeping=True`` either. Stepping without the joint state in
+``state_in_flags`` raises :class:`ValueError` when it is requested.
 
 The constants are strings, so literal names work too:
 
@@ -773,9 +793,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
-stage enabled after its first request, so omitting those observables does not
-necessarily avoid that internal computation on subsequent steps.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------
