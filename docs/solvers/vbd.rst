@@ -260,7 +260,8 @@ time:
 Apply both material APIs. Use ``newton:vbd:rod:twistRelaxationRatio`` or
 ``newton:vbd:rod:stretchRelaxationRatio`` for twist or axial stretch.
 With a ``newton-usd-schemas`` release that does not define these properties,
-declare the relaxation properties as ``custom float4``. With the standard zero
+declare the relaxation properties as ``custom float4``. Author at least one
+valid property to use registered defaults for omitted fields. With zero
 defaults, all-zero coefficients stay in the cable metadata without creating a
 material row. A welded cable uses the first curve's material in
 sorted prim-path order. The importer warns if registered material attributes

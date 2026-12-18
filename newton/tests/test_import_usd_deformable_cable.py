@@ -431,40 +431,48 @@ class TestUSDDeformableCable(unittest.TestCase):
             builder.add_usd(stage)
         self.assertIn("differing rod material attributes", logs.output[0])
 
+        second.RemoveProperty("newton:axis")
+        second.RemoveProperty("newton:batch")
+        second.CreateAttribute("newton:batch", Sdf.ValueTypeNames.Int).Set(1)
+        with self.assertLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING") as logs:
+            builder.add_usd(stage)
+        self.assertIn("differing rod material attributes", logs.output[-1])
+        first.RemoveProperty("newton:batch")
+        first.CreateAttribute("newton:batch", Sdf.ValueTypeNames.Int).Set(1)
+        with self.assertRaisesRegex(TypeError, "MaterialA.newton:batch must be a string"):
+            builder.add_usd(stage)
+
     def test_cable_relaxation_material_per_import(self):
         """Keep materials with the same prim path in different imports independent."""
         from pxr import Gf, Sdf
 
         builder = newton.ModelBuilder()
         newton.solvers.SolverVBD.register_custom_attributes(builder)
-        # The first material still needs a binding when its nonzero values match the registered defaults.
+        # Omitted and explicitly matching bend ratios produce identical values.
         builder.custom_attributes["vbd:rod_material_relaxation_time"].default = wp.vec4(1, 0, 0, 0)
         builder.custom_attributes["vbd:rod_material_bend_relaxation_ratio"].default = wp.vec4(0.25, 0, 0, 0)
-        for ratio, author_zero in ((0.25, True), (0.5, False)):
+        for ratio in (None, 0.25, 0.5):
             stage = _deformable_stage()
             curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)]).GetPrim()
             material = _bind_deformable_material(stage, curve, "/World/Material").GetPrim()
             material.AddAppliedSchema("NewtonVbdCurvesMaterialAPI")
-            material.CreateAttribute("newton:vbd:rod:relaxationTime", Sdf.ValueTypeNames.Float4).Set(
-                Gf.Vec4f(1, 0, 0, 0)
-            )
-            material.CreateAttribute("newton:vbd:rod:bendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
-                Gf.Vec4f(ratio, 0, 0, 0)
-            )
-            if author_zero:
+            if ratio is None:
+                # The omitted time and bend ratio come from the registered defaults.
                 material.CreateAttribute("newton:vbd:rod:stretchRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
                     Gf.Vec4f(0)
+                )
+            else:
+                material.CreateAttribute("newton:vbd:rod:bendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
+                    Gf.Vec4f(ratio, 0, 0, 0)
                 )
             builder.add_usd(stage)
         # A new default applies only to the material that omitted the stretch ratio.
         builder.custom_attributes["vbd:rod_material_stretch_relaxation_ratio"].default = wp.vec4(2, 0, 0, 0)
         model = builder.finalize(device="cpu")
-        np.testing.assert_array_equal(model.vbd.rod_material_stretch_relaxation_ratio.numpy()[:, 0], [0, 2])
+        np.testing.assert_array_equal(model.vbd.rod_material_stretch_relaxation_ratio.numpy()[:, 0], [0, 2, 2])
         rods = model.joint_type.numpy() == newton.JointType.ROD
-        np.testing.assert_array_equal(model.joint_rod_material.numpy()[rods], [0, 1])
-        np.testing.assert_array_equal(
-            model.vbd.rod_material_bend_relaxation_ratio.numpy(), [[0.25, 0.0, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0]]
-        )
+        np.testing.assert_array_equal(model.joint_rod_material.numpy()[rods], [0, 1, 2])
+        np.testing.assert_array_equal(model.vbd.rod_material_bend_relaxation_ratio.numpy()[:, 0], [0.25, 0.25, 0.5])
 
     def test_cable_self_collision_flag(self):
         """Verify that an authored newton:selfCollisionEnabled overrides enable_self_collisions per curve."""

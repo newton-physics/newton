@@ -1783,8 +1783,11 @@ def evaluate_rod_stretch_shear_force_hessian(
 
     k_s = k_diag[0]
     k_z = k_diag[2]
-    h_s = k_s
-    h_z = k_z
+    # Split off the frame-invariant elastic term before adding smaller material tangents.
+    # Subtracting it from the rounded total can erase damping or relaxation on the parent arm.
+    k_iso = wp.min(k_s, k_z) if is_parent else 0.0
+    h_s = k_s - k_iso
+    h_z = k_z - k_iso
     if visco_gain > 0.0:
         psi[2] += visco_center_force + visco_gain * (u[2] - visco_center)
         h_z += visco_gain
@@ -1805,14 +1808,11 @@ def evaluate_rod_stretch_shear_force_hessian(
     axial = wp.outer(t, t)
     # Add the stiffness difference in the stiffer subspace to reduce cancellation.
     stiff_projector = wp.where(h_z >= h_s, axial, identity - axial)
-    K_eff = wp.min(h_s, h_z) * identity + wp.abs(h_z - h_s) * stiff_projector
-    H_ll = K_eff
+    K_material = wp.min(h_s, h_z) * identity + wp.abs(h_z - h_s) * stiff_projector
+    H_ll = K_material
     if is_parent:
-        # Isotropic elastic energy is frame-invariant, so it takes the parent-anchor arm that
-        # evaluate_linear_constraint_force_hessian also uses; min() extracts the largest such block
-        # leaving a PSD remainder. Damping and relaxation keep the material arm because their references are frozen.
-        k_iso = wp.min(k_s, k_z)
-        K_material = K_eff - k_iso * identity
+        # Only isotropic elasticity uses the parent anchor. Frozen references use the material arm.
+        H_ll = K_material + k_iso * identity
         r_elastic = x_p - com_w
         rx_material = wp.skew(r)
         H_al = k_iso * wp.skew(r_elastic) + rx_material * K_material
@@ -1820,8 +1820,8 @@ def evaluate_rod_stretch_shear_force_hessian(
         H_aa = H_aa + wp.transpose(rx_material) * K_material * rx_material
     else:
         rx = wp.skew(r)
-        H_al = rx * K_eff
-        H_aa = wp.transpose(rx) * K_eff * rx
+        H_al = rx * K_material
+        H_aa = wp.transpose(rx) * K_material * rx
 
     torque = wp.cross(r, force)
     return force, torque, H_ll, H_al, H_aa

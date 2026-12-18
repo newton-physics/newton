@@ -4761,6 +4761,16 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
     visco_gain = wp.where(with_relaxation, k_shear, 0.0)
     damping = float(3.0)
     dt = float(0.25)
+    if wp.tid() == 2:
+        # Isolate the material arm when the small gain rounds away in the total stiffness.
+        parent_pose = wp.transform_identity()
+        parent_com = wp.vec3(0.0)
+        X_wp = wp.transform_identity()
+        X_wc = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+        k_shear = 9.0e7
+        k_stretch = 9.0e7
+        visco_gain = 1.0
+        damping = 0.0
 
     X_wc_prev = wp.transform(
         x_c + wp.vec3(-0.04, 0.06, 0.03),
@@ -4785,6 +4795,9 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
         visco_gain,
         0.02,
     )
+    if wp.tid() == 2:
+        errors[wp.tid()] = wp.vec2(H_al[1, 2] + 1.0, H_aa[1, 1] - 1.0)
+        return
 
     identity = wp.identity(3, float)
     t = wp.quat_rotate(wp.transform_get_rotation(X_wp), wp.vec3(0.0, 0.0, 1.0))
@@ -6583,10 +6596,10 @@ def _notify_joint_dof_properties_refreshes_rod_structural_k(test, device):
 
 def _split_cable_parent_hessian_separates_elastic_and_damping_arms(test, device):
     """Verify equilibrium elasticity, damping, and relaxation use their intended parent lever arms."""
-    errors = wp.zeros(2, dtype=wp.vec2, device=device)
+    errors = wp.zeros(3, dtype=wp.vec2, device=device)
     wp.launch(
         _eval_rod_stretch_shear_parent_hessian_error,
-        dim=2,
+        dim=3,
         outputs=[errors],
         device=device,
     )

@@ -693,7 +693,6 @@ def _read_rod_material(
 
     metadata = {}
     overrides = {}
-    needs_row = False
     for attr in attributes:
         name = attr.usd_attribute_name
         prop = prim.GetAttribute(name) if name and name != "*" else None
@@ -716,9 +715,10 @@ def _read_rod_material(
             continue
         metadata[attr.key if name == "*" else name] = tuple(value) if isinstance(value, wp.vec4) else value
         overrides[attr.key] = value
-        if np.count_nonzero(value) or np.count_nonzero(getattr(attr.default, "value", attr.default)):
-            needs_row = True
-    # Keep explicit zeros on bound rows so later default edits affect only omitted properties.
+    # Keep explicit zeros on bound rows. Omitted columns inherit their registered defaults.
+    needs_row = any(np.count_nonzero(v) for v in overrides.values()) or any(
+        np.count_nonzero(getattr(attr.default, "value", attr.default)) for attr in attributes
+    )
     return _CableRodMaterial(str(prim.GetPath()), overrides if needs_row else {}, metadata)
 
 
@@ -1181,19 +1181,27 @@ def _deformable_prepare_cable_topology(
                     )
                 )
         rod.rest_quaternions = rest_quaternions
-        rod_materials = [_get_cable_rod_material(ctx, curve_recs[p].prim) for p in comp_paths]
-        representative = rod_materials[0]
+        representative = _get_cable_rod_material(ctx, curve_recs[comp_paths[0]].prim)
+        rod_materials = [representative]
         overrides = representative.overrides if representative else {}
-        for material in rod_materials[1:]:
+        mismatch = False
+        for path in comp_paths[1:]:
+            try:
+                material = _get_cable_rod_material(ctx, curve_recs[path].prim)
+            except (TypeError, ValueError, OverflowError) as exc:
+                # A discarded material cannot change the selected row or abort the weld.
+                logger.warning("Ignoring rod material on '%s': %s", path, exc)
+                material = None
+                mismatch = True
+            rod_materials.append(material)
             other = material.overrides if material else {}
-            if _rod_materials_match(builder, overrides, other):
-                continue
+            mismatch = mismatch or not _rod_materials_match(builder, overrides, other)
+        if mismatch:
             logger.warning(
                 "cable graph '%s': welded curves have differing rod material attributes; using '%s' for the whole component.",
                 cid,
                 comp_paths[0],
             )
-            break
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
