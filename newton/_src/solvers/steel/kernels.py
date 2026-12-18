@@ -6806,28 +6806,34 @@ def snapshot_row_warmstart(
     row_parent: wp.array2d[int],
     has_contacts: int,
     constraint_count: wp.array[int],
+    row_lanes: int,
     # outputs
     prev_impulses: wp.array2d[float],
     prev_row_type: wp.array2d[int],
     prev_row_parent: wp.array2d[int],
 ):
-    """Save one row family's impulses and row layout; a step without contacts carries nothing."""
-    world, row = wp.tid()
+    """Save one row family's impulses and row layout; a step without contacts carries nothing.
+
+    Each of a world's ``row_lanes`` threads walks its rows with that stride.
+    """
+    world, lane = wp.tid()
+    stop = impulses.shape[1]
     if constraint_count:
-        count = constraint_count[world]
         # Only stored contact slots can seed a normal. The gather also probes
         # its next two rows for tangents, even when the last normal stood alone.
-        if row >= count:
-            if row - count < 2:
+        stop = wp.min(constraint_count[world] + 2, stop)
+    for row in range(lane, stop, row_lanes):
+        if constraint_count:
+            if row >= constraint_count[world]:
                 prev_row_type[world, row] = -1
-            return
-    prev_impulses[world, row] = impulses[world, row]
-    if has_contacts != 0:
-        prev_row_type[world, row] = row_type[world, row]
-        prev_row_parent[world, row] = row_parent[world, row]
-    else:
-        prev_row_type[world, row] = -1
-        prev_row_parent[world, row] = -1
+                continue
+        prev_impulses[world, row] = impulses[world, row]
+        if has_contacts != 0:
+            prev_row_type[world, row] = row_type[world, row]
+            prev_row_parent[world, row] = row_parent[world, row]
+        else:
+            prev_row_type[world, row] = -1
+            prev_row_parent[world, row] = -1
 
 
 @wp.kernel
@@ -9271,6 +9277,7 @@ def count_propagation_joint_split(
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
     propagation_max_constraints: int,
+    row_lanes: int,
     body_to_joint: wp.array[int],
     joint_parent: wp.array[int],
     max_depth: int,
@@ -9281,33 +9288,30 @@ def count_propagation_joint_split(
     propagation_joint_split: wp.array[int],
 ):
     """Count descendants with rows per joint, weighted by row count for temporal sweeps."""
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= wp.min(propagation_constraint_count[world], propagation_max_constraints):
-        return
-    for side in range(2):
-        body = propagation_body_a[world, i]
-        if side == 1:
-            body = propagation_body_b[world, i]
-        if body < 0:
-            continue
-        if temporal_free_rigid:
-            art = body_to_articulation[body]
-            if art < 0 or temporal_free_rigid[art] != 0:
+    world, lane = wp.tid()
+    for i in range(lane, wp.min(propagation_constraint_count[world], propagation_max_constraints), row_lanes):
+        for side in range(2):
+            body = propagation_body_a[world, i]
+            if side == 1:
+                body = propagation_body_b[world, i]
+            if body < 0:
                 continue
-        previous = wp.atomic_add(propagation_body_split_seen, body, 1)
-        if previous != 0 and not temporal_free_rigid:
-            continue
-        joint = body_to_joint[body]
-        for _depth in range(max_depth):
-            if joint < 0:
-                break
-            wp.atomic_add(propagation_joint_split, joint, 1)
-            parent = joint_parent[joint]
-            joint = -1
-            if parent >= 0:
-                joint = body_to_joint[parent]
+            if temporal_free_rigid:
+                art = body_to_articulation[body]
+                if art < 0 or temporal_free_rigid[art] != 0:
+                    continue
+            previous = wp.atomic_add(propagation_body_split_seen, body, 1)
+            if previous != 0 and not temporal_free_rigid:
+                continue
+            joint = body_to_joint[body]
+            for _depth in range(max_depth):
+                if joint < 0:
+                    break
+                wp.atomic_add(propagation_joint_split, joint, 1)
+                parent = joint_parent[joint]
+                joint = -1
+                if parent >= 0:
+                    joint = body_to_joint[parent]
 
 
 @wp.kernel

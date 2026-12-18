@@ -2062,9 +2062,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         m = _articulated_stacks()
 
         def run(lanes):
-            pipe = newton.CollisionPipeline(
-                m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
-            )
+            pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")
             contacts = pipe.contacts()
             solver = SolverSteel(
                 m,
@@ -2074,6 +2072,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 propagation_color_order="compact",
                 iterations=4,
                 velocity_iterations=1,
+                contact_warmstart=True,
                 propagation_constraint_max=131072,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
             )

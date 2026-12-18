@@ -9833,10 +9833,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             )
         for impulses, row_type, row_parent, prev_impulses, prev_type, prev_parent, count in families:
+            lanes = impulses.shape[1] if count is None else self._propagation_row_lanes
             wp.launch(
                 snapshot_row_warmstart,
-                dim=impulses.shape,
-                inputs=[impulses, row_type, row_parent, has_contacts, count],
+                dim=(impulses.shape[0], lanes),
+                inputs=[impulses, row_type, row_parent, has_contacts, count, lanes],
                 outputs=[prev_impulses, prev_type, prev_parent],
                 device=model.device,
             )
@@ -14335,12 +14336,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_joint_split.zero_()
             wp.launch(
                 count_propagation_joint_split,
-                dim=self._world_count * self._propagation_max_constraints,
+                dim=(self._world_count, self._propagation_row_lanes),
                 inputs=[
                     self._propagation_constraint_count,
                     self._propagation_body_a,
                     self._propagation_body_b,
                     self._propagation_max_constraints,
+                    self._propagation_row_lanes,
                     self._body_to_joint,
                     model.joint_parent,
                     self._propagation_split_max_depth,
