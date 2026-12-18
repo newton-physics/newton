@@ -15497,10 +15497,23 @@ def _get_joint_limit_warp_kernel(
     # Each signed basis vector starts with first_dof zeros. Forward substitution
     # preserves them, but the backward solve must still update the root response.
     # Read the diagonal from the output to avoid dynamic indexing of the local vector.
-    solve = ""
+    solve = stage = stage_decl = ""
     if limit_width and size <= _FUSED_LIMIT_MAX_DOFS:
+        # Stage the factor once per warp; the lanes then read it on chip, broadcast.
+        stage_decl = f"""
+    __shared__ float s_factor[{warps_per_block}][{size * size}];
+    float* L = s_factor[threadIdx.x >> 5];
+    bool staged = false;
+"""
+        stage = f"""
+        if (active_mask != 0u && !staged && row_slot_mode != {int(ROW_SLOTS_COUNT)}) {{
+            const float* factor = factors.data + {offset64("group_idx", size * size)};
+            for (int e = lane; e < {size * size}; e += 32) L[e] = factor[e];
+            staged = true;
+            __syncwarp(MASK);
+        }}
+"""
         solve = f"""
-                const float* L = factors.data + {offset64("group_idx", size * size)};
                 float y[{size}];
                 const float sign = side == 0 ? 1.0f : -1.0f;
                 #pragma unroll
@@ -15530,6 +15543,7 @@ def _get_joint_limit_warp_kernel(
     const int articulation = group_to_art.data[group_idx];
     const int world = art_to_world.data[articulation];
     const int dof_start = articulation_dof_start.data[articulation];
+{stage_decl}
     for (int base = {2 * first_dof}; base < {2 * size}; base += 32) {{
         const int candidate = base + lane;
         const int local_dof = candidate >> 1;
@@ -15547,6 +15561,7 @@ def _get_joint_limit_warp_kernel(
 
         const unsigned active_mask = __ballot_sync(MASK, active != 0);
         const int active_count = __popc(active_mask);
+{stage}
         int first_slot = 0;
         if (lane == 0 && active_count != 0) {{
             if (row_slot_mode == {int(ROW_SLOTS_ATOMIC)}) {{
