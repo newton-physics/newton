@@ -1463,7 +1463,8 @@ add_function_test(
 
 
 def test_trisolve_past_shared_memory_falls_back_to_loop(test, device):
-    """Solve a chain whose tiled triangular solve exceeds shared memory with the per-articulation kernel."""
+    """Solve a chain whose tiled triangular solve exceeds shared memory with the per-articulation kernel, also for the
+    velocity-terms correction."""
     # The smallest chain whose float32 factor alone exceeds the device's per-block limit.
     dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
     builder = newton.ModelBuilder()
@@ -1486,16 +1487,21 @@ def test_trisolve_past_shared_memory_falls_back_to_loop(test, device):
     model = builder.finalize(device=device)
     with test.assertRaisesRegex(ValueError, f"trisolve_kernel='tiled' .* DOF size {dofs}"):
         _star_solver(model, {"trisolve_kernel": "tiled"}, enable_joint_limits=False)
-    results = []
-    for overrides in ({}, {"trisolve_kernel": "loop"}):
-        solver = _star_solver(model, overrides, enable_joint_limits=False)
-        test.assertFalse(solver._execution_plan.use_tiled_trisolve(dofs))
-        state_0, state_1, control = model.state(), model.state(), model.control()
-        solver.step(state_0, state_1, control, None, 1.0 / 120.0)
-        results.append(state_1.joint_qd.numpy())
-    test.assertTrue(np.all(np.isfinite(results[0])))
-    test.assertGreater(float(np.max(np.abs(results[0]))), 0.0)
-    np.testing.assert_array_equal(results[0], results[1])
+    # At velocity_terms_theta 0.5 the third step also solves the delayed correction with the same factors.
+    for theta, steps in ((0.0, 1), (0.5, 3)):
+        with test.subTest(velocity_terms_theta=theta):
+            results = []
+            for overrides in ({}, {"trisolve_kernel": "loop"}):
+                solver = _star_solver(model, overrides, enable_joint_limits=False, velocity_terms_theta=theta)
+                test.assertFalse(solver._execution_plan.use_tiled_trisolve(dofs))
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                for _ in range(steps):
+                    solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+                    state_0, state_1 = state_1, state_0
+                results.append(state_0.joint_qd.numpy())
+            test.assertTrue(np.all(np.isfinite(results[0])))
+            test.assertGreater(float(np.max(np.abs(results[0]))), 0.0)
+            np.testing.assert_array_equal(results[0], results[1])
 
 
 class TestSteelTriangularSolve(unittest.TestCase):
