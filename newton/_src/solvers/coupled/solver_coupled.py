@@ -1830,7 +1830,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for frequency, count in model.custom_frequency_counts.items():
             rows = selected[frequency]
             world = None
-            for attribute in projections_by_frequency.get(frequency, ()):
+            # Order by the declared world attribute ``<frequency>_world`` before other world references.
+            owner_name = f"{frequency}_world"
+            for attribute in sorted(
+                projections_by_frequency.get(frequency, ()), key=lambda attribute: attribute.name != owner_name
+            ):
                 if attribute.references != model.AttributeFrequency.WORLD:
                     continue
                 value = self._model_attribute_value(attribute.name)

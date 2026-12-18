@@ -788,6 +788,34 @@ class TestEqualityConstraints(unittest.TestCase):
         model = builder.finalize()
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
 
+    def test_collapse_fixed_joints_keeps_negative_joint_sentinels_active(self):
+        """Keep joint equalities active when an endpoint is any negative "no joint" sentinel."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+
+        root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        root_joint = builder.add_joint_revolute(parent=-1, child=root, axis=wp.vec3(0.0, 1.0, 0.0))
+        merged = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        fixed_joint = builder.add_joint_fixed(parent=root, child=merged)
+        target = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        target_joint = builder.add_joint_revolute(parent=root, child=target, axis=wp.vec3(0.0, 0.0, 1.0))
+        builder.add_articulation([root_joint, fixed_joint, target_joint])
+
+        for joint2 in (-1, -2):
+            builder.add_custom_values(
+                **{
+                    "mujoco:equality_constraint_type": int(newton.solvers.SolverMuJoCo.EqType.JOINT),
+                    "mujoco:equality_constraint_joint1": target_joint,
+                    "mujoco:equality_constraint_joint2": joint2,
+                    "mujoco:equality_constraint_enabled": True,
+                    "mujoco:equality_constraint_world": 0,
+                }
+            )
+
+        builder.collapse_fixed_joints(verbose=False)
+
+        self.assertEqual([_eq_value(builder, "equality_constraint_enabled", row) for row in range(2)], [True, True])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

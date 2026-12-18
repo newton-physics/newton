@@ -5013,6 +5013,43 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
             view = coupled.view("dst")
             np.testing.assert_array_equal(view.item_count.numpy(), np.array([11.0], dtype=np.float32))
 
+    def test_compacted_world_frequency_orders_by_declared_world_attribute(self):
+        """Order compacted rows by the declared world attribute, not the first world reference."""
+        builder = newton.ModelBuilder()
+        builder.add_custom_frequency(
+            newton.ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+        )
+        # Register a secondary world reference before the declared owner.
+        for name, references in (("item_peer_world", "world"), ("item_body", "body"), ("item_world", "world")):
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name=name, frequency="test:item", dtype=wp.int32, namespace="test", references=references
+                )
+            )
+        for world in range(2):
+            builder.begin_world()
+            for _ in range(2):
+                body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                builder.add_custom_values(
+                    **{"test:item_body": body, "test:item_world": world, "test:item_peer_world": 1 - world}
+                )
+            builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0, 2]),
+                SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1, 3]),
+            ],
+        )
+
+        view = coupled.view("dst")
+        self.assertEqual(view.test.item_count, 2)
+        np.testing.assert_array_equal(view.test.item_body.numpy(), [0, 1])
+        np.testing.assert_array_equal(view.test.item_world.numpy(), [0, 1])
+        np.testing.assert_array_equal(view.test.item_world_start.numpy(), [0, 1, 2, 2])
+
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""
 

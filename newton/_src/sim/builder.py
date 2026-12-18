@@ -3010,8 +3010,9 @@ class ModelBuilder:
                 raise ValueError(f"World attribute '{world_key}' must be assigned to Model")
             if Model._normalize_attribute_reference(attribute.references) != Model.AttributeFrequency.WORLD:
                 raise ValueError(f"World attribute '{world_key}' must declare references='world'")
-            if not wp.types.type_is_int(attribute.dtype):
-                raise ValueError(f"World attribute '{world_key}' must use an integer dtype")
+            if attribute.dtype not in (wp.int8, wp.int16, wp.int32, wp.int64):
+                # Unsigned columns cannot store the global world -1.
+                raise ValueError(f"World attribute '{world_key}' must use a signed integer dtype")
             result.append((frequency_key, attribute))
         return result
 
@@ -3024,14 +3025,26 @@ class ModelBuilder:
         except (TypeError, ValueError):
             array = None
         if array is not None and array.ndim == 1 and array.dtype.kind in "iu":
-            return array.tolist()
-        for row, world in enumerate(worlds):
-            if not self._is_integer_scalar(world):
+            values = array.tolist()
+        else:
+            for row, world in enumerate(worlds):
+                if not self._is_integer_scalar(world):
+                    raise ValueError(
+                        f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
+                        f"of custom frequency '{frequency_key}'"
+                    )
+            values = [int(world) for world in worlds]
+        if values:
+            # The published column must hold the validated worlds without wrapping.
+            info = np.iinfo(wp.dtype_to_numpy(attribute.dtype))
+            lowest, highest = min(values), max(values)
+            if lowest < info.min or highest > info.max:
+                bad = lowest if lowest < info.min else highest
                 raise ValueError(
-                    f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
-                    f"of custom frequency '{frequency_key}'"
+                    f"World attribute '{attribute.key}' has world {bad} at row {values.index(bad)}, "
+                    f"which its dtype {attribute.dtype.__name__} cannot represent"
                 )
-        return [int(world) for world in worlds]
+        return values
 
     def _finalize_custom_frequency_world_starts(self, model: Model) -> None:
         """Publish ``<name>_count`` and ``<name>_world_start`` for frequencies with a world attribute."""
@@ -9944,14 +9957,15 @@ class ModelBuilder:
             old_joint1 = _at(joint1_values, i, joint1_attr.default)
             old_joint2 = _at(joint2_values, i, joint2_attr.default)
 
-            if old_joint1 != -1 and old_joint1 not in joint_remap:
+            # Negative joints are "no joint" sentinels, as in the solver; only removed joints disable a row.
+            if old_joint1 >= 0 and old_joint1 not in joint_remap:
                 if verbose:
                     logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint1)
                 while len(enabled_values) <= i:
                     enabled_values.append(None)
                 enabled_values[i] = False
 
-            if old_joint2 != -1 and old_joint2 not in joint_remap:
+            if old_joint2 >= 0 and old_joint2 not in joint_remap:
                 if verbose:
                     logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint2)
                 while len(enabled_values) <= i:
