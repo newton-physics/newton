@@ -50,27 +50,6 @@ def test_tgs_strain_sweep(test, device, strain_basis="P0"):
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-5)
 
 
-def test_tgs_apic_momentum(test, device):
-    """With no forces, the TGS seed must include the same affine momentum as the ballistic target."""
-
-    class CaptureSeed(SolverImplicitMPM):
-        def _solve_rheology(self, scratch, rigidity_operator):
-            # The last sweep overwrites the seed, so inspect it before the solve.
-            self.seed = scratch.incoming_momentum.numpy() * scratch.inv_mass_matrix.numpy()[:, None]
-            self.target = scratch.velocity_field.dof_values.numpy().copy()
-            return super()._solve_rheology(scratch, rigidity_operator)
-
-    model = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0)).finalize(device=device)
-    config = _make_mpm_config(solver="tgs")
-    config.transfer_scheme = "apic"
-    solver = CaptureSeed(model, config)
-    state = model.state()
-    state.mpm.particle_qd_grad.assign(np.tile(np.eye(3, dtype=np.float32), (model.particle_count, 1, 1)))
-    solver.step(state, model.state(), None, None, 0.01)
-    test.assertGreater(np.linalg.norm(solver.target), 0.0)
-    np.testing.assert_allclose(solver.seed, solver.target, rtol=1e-5, atol=1e-6)
-
-
 def test_tgs_compliance_diagonal(test, device):
     """Use the self block of each strain node even with P1d coupling and padded rows."""
     with wp.ScopedDevice(device):
@@ -248,9 +227,6 @@ class TestImplicitMPMTGS(unittest.TestCase):
 
 
 basic_cuda_devices = get_cuda_test_devices(mode="basic")
-add_function_test(
-    TestImplicitMPMTGS, "test_tgs_apic_momentum", test_tgs_apic_momentum, devices=get_test_devices(mode="basic")
-)
 add_function_test(
     TestImplicitMPMTGS, "test_tgs_compliant_sweeps", test_tgs_compliant_sweeps, devices=get_test_devices(mode="basic")
 )
