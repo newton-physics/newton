@@ -815,10 +815,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Whether ``SOLVER_RESIDUAL`` can be computed for this configuration.
 
         Limited to the integrators verified to leave ``qacc`` as the constraint solve returned it
-        (Euler and implicitfast), and on MuJoCo Warp to the sparse mass-matrix layout. Sleeping is
-        excluded: the step in which a tree falls asleep zeroes its ``qacc`` after the constraint solve
-        while its force arrays stay, so the residual of that step would be spurious. Noslip is excluded
-        too: it rebuilds ``qacc`` from the updated constraint forces, so the expression measures force
+        (Euler and implicitfast). Sleeping is excluded: the step in which a tree falls asleep zeroes its
+        ``qacc`` after the constraint solve while its force arrays stay, so the residual of that step would
+        be spurious. Noslip is excluded too: it rebuilds ``qacc`` from the updated constraint forces, so the expression measures force
         balance and not convergence of the solve.
         """
         if self.enable_sleeping:
@@ -827,14 +826,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if int(options.noslip_iterations) > 0:
             return False
         integrator = options.integrator
-        if int(integrator) not in (
+        return int(integrator) in (
             int(self._mujoco.mjtIntegrator.mjINT_EULER),
             int(self._mujoco.mjtIntegrator.mjINT_IMPLICITFAST),
-        ):
-            return False
-        if self.use_mujoco_cpu:
-            return True
-        return self.mjw_data.M.ndim == 2
+        )
 
     def observables(
         self, kinds: Iterable[str], *, contacts: Contacts | None = None, requires_grad: bool | None = None
@@ -891,7 +886,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if not self._supports_solver_residual():
             raise ValueError(
                 "SOLVER_RESIDUAL is unsupported for the current solver options (integrator other than Euler or "
-                "implicitfast, noslip_iterations > 0, sleeping, or a dense MuJoCo Warp mass matrix); the options "
+                "implicitfast, noslip_iterations > 0, or sleeping); the options "
                 "changed after the observables were allocated."
             )
 

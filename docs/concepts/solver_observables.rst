@@ -244,7 +244,7 @@ Entries follow the Newton world each MuJoCo world simulates, as for the overflow
 :meth:`~newton.ModelBuilder.begin_world` report in their own entries. A single MuJoCo world whose bodies are all
 global, such as a model built directly on a builder without any of those, reports in the final (global) entry and
 leaves entry ``0`` zero, so read the maximum over all entries instead of indexing ``0``. The
-observable requires the Euler or implicitfast integrator, and on MuJoCo Warp the sparse mass-matrix layout
+observable requires the Euler or implicitfast integrator
 and no ``enable_sleeping``: the step in which a tree falls asleep zeroes its acceleration after the solve, so the
 value would be wrong for that step. It also requires ``noslip_iterations=0``: noslip rebuilds the acceleration from
 the updated constraint forces, so the expression then measures force balance and not convergence of the solve. It is

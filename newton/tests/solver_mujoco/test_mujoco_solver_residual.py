@@ -153,9 +153,8 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
     def test_reports_per_world(self):
         """Report one residual per world in that world's entry, independent of the other worlds."""
         speeds = (1.0, 0.5, 0.2)
-        residual = _first_step_residual(
-            _build_model(3, fall_speeds=speeds), _make_solver(_build_model(3, fall_speeds=speeds), iterations=1)
-        )
+        model = _build_model(3, fall_speeds=speeds)
+        residual = _first_step_residual(model, _make_solver(model, iterations=1))
         self.assertEqual(residual.shape, (4,))
         self.assertEqual(residual[3], 0.0)  # global world simulates no dynamics
         self.assertTrue(np.all(residual[:3] > 1.0e-3))
