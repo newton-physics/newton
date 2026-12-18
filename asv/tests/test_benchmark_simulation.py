@@ -783,6 +783,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.time_teleop_loop",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_p95_loop_ms",
             "simulation.bench_kamino.FastMetricsDRLegs.track_mean_world_step_time",
+            "setup.bench_model.FastInitializeViewerGL.time_initialize_renderer",
             "simulation.bench_viewer.FastViewerGL.time_rendering_frame",
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
@@ -835,17 +836,19 @@ class TestSimulationBenchmarks(unittest.TestCase):
                     self.assertEqual(pr_gate_repeat(full_repeat), full_repeat)
 
     def test_pr_gate_sample_counts_can_reach_significance(self):
-        """Avoid six samples per revision, where ASV never reports a change."""
+        """Sample ViewerGL across processes and avoid ASV's six-sample blind spot."""
         patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
         checked = 0
         for benchmark in self._discover_benchmarks(pr_gate=True):
             name, repeat = benchmark["name"], benchmark["repeat"]
             if ".time_" not in name or not any(pattern.search(name) for pattern in patterns):
                 continue
-            if not isinstance(repeat, int) or repeat <= 0:
-                continue  # ASV picks the sample count at run time.
-            checked += 1
             with self.subTest(benchmark=name):
+                if "ViewerGL." in name:
+                    self.assertEqual((benchmark["rounds"], repeat), (2, 2))
+                if not isinstance(repeat, int) or repeat <= 0:
+                    continue  # ASV picks the sample count at run time.
+                checked += 1
                 # At 6 vs 6 the smallest Mann-Whitney p-value, 2/924, exceeds ASV's 0.002 threshold.
                 self.assertNotEqual(repeat * benchmark["rounds"], 6)
         self.assertGreater(checked, 0)

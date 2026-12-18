@@ -1900,16 +1900,18 @@ class TestMenagerie_AgilexPiper(TestMenagerieMJCF):
     """AgileX PIPER bimanual arm."""
 
     robot_folder = "agilex_piper"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_ArxL5(TestMenagerieMJCF):
     """ARX L5 arm."""
 
     robot_folder = "arx_l5"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_Dynamixel2r(TestMenagerieMJCF):
@@ -2040,8 +2042,9 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     """UFACTORY xArm 7 arm."""
 
     robot_folder = "ufactory_xarm7"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_UniversalRobotsUr5e(TestMenagerieMJCF):
@@ -2083,15 +2086,36 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper."""
 
     robot_folder = "robotiq_2f85"
+    num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (5.7e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
+    fk_enabled = True
+    backfill_model = True
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper v4."""
 
     robot_folder = "robotiq_2f85_v4"
-    skip_reason = "mujoco_warp: implicit integrators and fluid model not implemented"
+    num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (7.6e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: the CONNECT anchors on body2 match MuJoCo's to ~1.5e-8, the rounding of
+    # the float32 joint frames they derive from, but the stiff finger linkage amplifies
+    # that to ~6e-5 in qvel within 20 steps, so dynamics starts from native's anchors.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
+
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_ShadowDexee(TestMenagerieMJCF):

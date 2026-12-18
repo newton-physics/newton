@@ -682,6 +682,7 @@ to twice the timestep.
 The two shapes' ``kf`` values combine with the usual priority weighting:
 the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
+Contacts of an explicit :ref:`contact pair <mujoco-contact-pairs>` ignore ``kf``.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
 ``solref``. The mapping is independent of the shape's ``solref_mode`` above,
@@ -1300,6 +1301,8 @@ currently remains single-contact for cylinder--box;
 see :ref:`Geometry Pair Contact Behavior`.
 
 
+.. _mujoco-contact-pairs:
+
 Contact pairs
 -------------
 
@@ -1309,6 +1312,13 @@ contact overrides. They are implemented through the MuJoCo
 parsed into MuJoCo's geom-pair contact structures by
 ``SolverMuJoCo._init_pairs``. To author a pair programmatically, use
 ``add_contact_pair`` from :doc:`newton.solvers.mujoco </api/newton_solvers_mujoco>`.
+
+With ``use_mujoco_contacts=False``, an explicit pair sets the ``condim``,
+friction, ``solref``, ``solreffriction``, ``solimp``, and margin of the
+contacts that Newton's collision pipeline emits for its two geoms, in place of
+the geom and shape-material values. Newton's per-contact stiffness, damping,
+and friction scale still apply. The pair does not create contacts: Newton's
+collision settings decide which contacts exist.
 
 
 Multi-world support
@@ -1523,6 +1533,15 @@ all solvers and content already added to the shared builder. Inside
 outside a world, the global/default gravity is changed. A later import
 with ``gravity="enable"`` does not restore the previous gravity vector.
 
+An authored ``<option gravity="x y z"/>`` takes precedence the same way: it
+replaces the gravity of the builder (or of the current world inside
+``begin_world()`` / ``end_world()``) rather than being added to it. The vector
+is rotated from the MJCF up axis into the builder's up axis and then by the
+``xform`` passed to ``add_mjcf()``; with ``override_root_xform=True`` only the
+up-axis rotation applies. Pass ``parse_mujoco_options=False`` to ignore the
+``<option>`` gravity, or set ``ModelBuilder.gravity`` after the import, to keep
+a different value.
+
 .. _mujoco-sleeping:
 
 Sleeping
@@ -1703,7 +1722,8 @@ rolling friction still requires ``condim`` 6 even without torsion. The solver
 checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
 Any positive per-contact friction scale leaves zero sliding friction at zero.
 The pyramidal force-space normal gain uses the reduced ``condim``, which can
-change the normal response.
+change the normal response. Contacts of an explicit
+:ref:`contact pair <mujoco-contact-pairs>` keep the pair's ``condim`` and friction.
 
 
 Unsupported MuJoCo features

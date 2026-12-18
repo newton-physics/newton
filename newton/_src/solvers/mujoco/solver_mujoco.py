@@ -5187,6 +5187,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         every world. A value of -1 indicates an unmapped slot.
 
         Shape [nworld, npair], dtype int32."""
+        self.mjc_actuator_to_newton_actuator: wp.array2d[wp.int32] | None = None
+        """Mapping from MuJoCo ``[world, actuator]`` to Newton ``mujoco:actuator`` row.
+
+        A value of -1 marks a ``JOINT_TARGET`` actuator without an authored ``mujoco:actuator`` row.
+
+        Shape [nworld, nu], dtype int32."""
         self.body_free_qd_start: wp.array[wp.int32] | None = None
         """Per-body mapping to the free-joint qd_start index (or -1 if not free)."""
 
@@ -5210,8 +5216,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # so notify_model_changed() only records device work during capture.
         self._notify_ref_q: wp.array[float] | None = None
         self._notify_ref_qd: wp.array[float] | None = None
-        self._notify_ref_body_q: wp.array[wp.transform] | None = None
-        self._notify_ref_body_qd: wp.array[wp.spatial_vector] | None = None
+        self._body_tree_joint: wp.array[wp.int32] | None = None
+        """Incoming articulation joint of each body, ``-1`` for none, shape ``[body_count]``."""
         # MuJoCo actuators whose dampratio placeholder is resolved on every constants refresh.
         self._dampratio_actuators: list[int] | None = None
         self._dampratio_actuator_ids: wp.array[wp.int32] | None = None
@@ -6378,6 +6384,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.geom_friction,
                 self.mjw_model.geom_margin,
                 self.mjw_model.geom_gap,
+                self.mjw_model.nxn_pairid if self.mjw_model.npair else None,
+                self.mjw_model.pair_dim,
+                self.mjw_model.pair_solref,
+                self.mjw_model.pair_solreffriction,
+                self.mjw_model.pair_solimp,
+                self.mjw_model.pair_margin,
+                self.mjw_model.pair_friction,
                 # Newton shape-material force-space inputs (issue #2009)
                 model.shape_material_ke,
                 model.shape_material_kd,
@@ -6896,6 +6909,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.body_free_qd_start,
                 self.mjc_actuator_ctrl_source,
                 self.mjc_actuator_to_newton_idx,
+                self.mjc_actuator_to_newton_actuator,
                 self.mjc_actuator_to_newton_target_q_idx,
                 self.mjc_actuator_to_target_q_axis_idx,
                 self.mjc_actuator_to_newton_ball_jnt,
@@ -6908,7 +6922,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 (target_q.shape[0] if target_q is not None else 0) // nworld,
                 model.joint_coord_count // nworld,
                 model.joint_dof_count // nworld,
-                mujoco_ctrl.shape[0] // nworld if mujoco_ctrl is not None else 0,
                 d.ctrl,
                 nbody,
                 nu,
@@ -6990,7 +7003,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Get mujoco.ctrl (None if not available - won't be accessed if no CTRL_DIRECT actuators)
             mujoco_ctrl_ns = getattr(control, "mujoco", None)
             mujoco_ctrl = getattr(mujoco_ctrl_ns, "ctrl", None) if mujoco_ctrl_ns is not None else None
-            ctrls_per_world = mujoco_ctrl.shape[0] // nworld if mujoco_ctrl is not None and nworld > 0 else 0
 
             mujoco_attrs = getattr(model, "mujoco", None)
             dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
@@ -7001,6 +7013,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 inputs=[
                     self.mjc_actuator_ctrl_source,
                     self.mjc_actuator_to_newton_idx,
+                    self.mjc_actuator_to_newton_actuator,
                     self.mjc_actuator_to_newton_target_q_idx,
                     self.mjc_actuator_to_target_q_axis_idx,
                     self.mjc_actuator_to_newton_ball_jnt,
@@ -7016,7 +7029,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     target_q_per_world,
                     coords_per_world,
                     dofs_per_world,
-                    ctrls_per_world,
                     joints_per_world,
                     None,
                     self.mj_q_start,
@@ -10293,10 +10305,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
-        # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
-        actuator_effort_limited = np.zeros((model.world_count, len(mjc_actuator_ctrl_source_list)), dtype=np.int32)
-        jt_has_forcerange_rows = get_custom_attribute("actuator_has_forcerange")
-        actuators_per_world = max(model.custom_frequency_counts.get("mujoco:actuator", 0) // model.world_count, 1)
         for actuator, (ctrl_source, newton_idx) in enumerate(
             zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True)
         ):
@@ -10309,11 +10317,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 info = joint_target_ranges.get((dof, is_position))
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
-                if ball_joint >= 0:
-                    actuator_effort_limited[:, actuator] = 1
-                    if info is not None and jt_has_forcerange_rows is not None:
-                        rows = np.arange(model.world_count) * actuators_per_world + info["actuator_idx"]
-                        actuator_effort_limited[:, actuator] = jt_has_forcerange_rows[rows] == 0
             elif newton_idx >= 0:
                 actuator_custom_attr_idx[actuator] = newton_idx
 
@@ -10349,6 +10352,27 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dtype=wp.int32,
                 device=model.device,
             )
+            # Global and unmapped (-1) rows are the same in every world.
+            actuator_rows = np.tile(actuator_custom_attr_idx, (model.world_count if separate_worlds else 1, 1))
+            actuator_world = get_custom_attribute("actuator_world")
+            if len(actuator_rows) > 1 and actuator_world is not None:
+                world_rows = np.flatnonzero(actuator_world >= 0)
+                world_rows = world_rows[np.argsort(actuator_world[world_rows], kind="stable")]
+                world_rows = world_rows.reshape(len(actuator_rows), -1)
+                rank = np.zeros(len(actuator_world), dtype=np.int32)
+                rank[world_rows] = np.arange(world_rows.shape[1])
+                per_world = actuator_custom_attr_idx >= 0
+                per_world[per_world] = actuator_world[actuator_custom_attr_idx[per_world]] >= 0
+                actuator_rows[:, per_world] = world_rows[:, rank[actuator_custom_attr_idx[per_world]]]
+            self.mjc_actuator_to_newton_actuator = wp.array(actuator_rows, dtype=wp.int32, device=model.device)
+            # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
+            ball = np.asarray(mjc_actuator_to_newton_ball_jnt_list) >= 0
+            actuator_effort_limited = np.zeros_like(actuator_rows)
+            actuator_effort_limited[:, ball] = 1
+            has_forcerange = get_custom_attribute("actuator_has_forcerange")
+            authored = ball & (actuator_custom_attr_idx >= 0)
+            if has_forcerange is not None:
+                actuator_effort_limited[:, authored] = has_forcerange[actuator_rows[:, authored]] == 0
         else:
             self.mjc_actuator_ctrl_source = None
             self.mjc_actuator_to_newton_idx = None
@@ -10356,6 +10380,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mjc_actuator_to_target_q_axis_idx = None
             self.mjc_actuator_to_newton_ball_jnt = None
             self.mjc_actuator_to_newton_actuator_idx = None
+            self.mjc_actuator_to_newton_actuator = None
             self._mjc_actuator_effort_limited = None
 
         # MuJoCo has no prescribed DOFs. A weld to the world without stiffness or damping
@@ -11285,8 +11310,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         device = self.model.device
         self._notify_ref_q = wp.zeros(self.model.joint_coord_count, dtype=wp.float32, device=device)
         self._notify_ref_qd = wp.zeros(self.model.joint_dof_count, dtype=wp.float32, device=device)
-        self._notify_ref_body_q = wp.zeros(self.model.body_count, dtype=wp.transform, device=device)
-        self._notify_ref_body_qd = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=device)
+        joint_child = self.model.joint_child.numpy()
+        tree_joints = np.flatnonzero(self.model.joint_articulation.numpy() >= 0)
+        body_tree_joint = np.full(self.model.body_count, -1, dtype=np.int32)
+        body_tree_joint[joint_child[tree_joints]] = tree_joints
+        self._body_tree_joint = wp.array(body_tree_joint, dtype=wp.int32, device=device)
 
         self.connect_constraint_X_rel = wp.zeros(self.mjc_eq_to_newton_eq.shape, dtype=wp.transform, device=device)
 
@@ -12005,42 +12033,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         return ref_q
 
-    @staticmethod
-    def _compute_body_poses_at_qref(
-        model: Model,
-        ref_q: wp.array,
-        ref_qd: wp.array | None = None,
-        ref_body_q: wp.array | None = None,
-        ref_body_qd: wp.array | None = None,
-    ) -> wp.array:
-        """Compute body transforms at the reference joint configuration.
-
-        Runs :func:`newton.eval_fk` with the given ``ref_q`` and zero
-        velocities to obtain world-space body transforms at the reference
-        pose.
-
-        Args:
-            model: The Newton :class:`Model`.
-            ref_q: Reference joint coordinates [m or rad],
-                ``wp.array[wp.float32]``, shape ``[joint_coord_count]``.
-
-        Returns:
-            Body transforms at the reference pose [m],
-            ``wp.array[wp.transform]``, shape ``[body_count]``.
-        """
-        if ref_qd is None:
-            ref_qd = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-        if ref_body_q is None:
-            ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
-        if ref_body_qd is None:
-            ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
-
-        ref_state = State()
-        ref_state.body_q = ref_body_q
-        ref_state.body_qd = ref_body_qd
-        eval_fk(model, ref_q, ref_qd, ref_state)
-        return ref_body_q
-
     def _notify_connect_constraints_changed(
         self,
         update_anchor_rel_xform_at_ref_pose: bool,
@@ -12063,13 +12055,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if update_anchor_rel_xform_at_ref_pose:
             ref_q = SolverMuJoCo._build_ref_q(model, self._notify_ref_q)
-            ref_body_q = SolverMuJoCo._compute_body_poses_at_qref(
-                model,
-                ref_q,
-                self._notify_ref_qd,
-                self._notify_ref_body_q,
-                self._notify_ref_body_qd,
-            )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
                 inputs=[
@@ -12078,12 +12063,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     model.mujoco.equality_constraint_type,
                     model.mujoco.equality_constraint_body1,
                     model.mujoco.equality_constraint_body2,
+                    self._body_tree_joint,
                     model.joint_type,
                     model.joint_parent,
                     model.joint_child,
                     model.joint_X_p,
                     model.joint_X_c,
-                    ref_body_q,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_axis,
+                    ref_q,
+                    self._notify_ref_qd,
                     update_joint_anchors,
                 ],
                 outputs=[self.connect_constraint_X_rel],
@@ -12856,7 +12847,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         JOINT_TARGET gains come from joint arrays; control and authored force ranges come from actuator attributes.
         """
-        if self.mjc_actuator_ctrl_source is None or self.mjc_actuator_to_newton_actuator_idx is None:
+        if self.mjc_actuator_ctrl_source is None or self.mjc_actuator_to_newton_actuator is None:
             return
 
         nu = self.mjc_actuator_ctrl_source.shape[0]
@@ -12890,14 +12881,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return
 
         nworld = self.mjw_model.actuator_biasprm.shape[0]
-        actuators_per_world = actuator_gainprm.shape[0] // nworld if nworld > 0 else actuator_gainprm.shape[0]
 
         wp.launch(
             update_actuator_properties_kernel,
             dim=(nworld, nu),
             inputs=[
                 self.mjc_actuator_ctrl_source,
-                self.mjc_actuator_to_newton_actuator_idx,
+                self.mjc_actuator_to_newton_actuator,
                 actuator_ctrl_type,
                 actuator_gainprm,
                 actuator_biasprm,
@@ -12908,7 +12898,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 actuator_actrange,
                 actuator_gear,
                 actuator_cranklength,
-                actuators_per_world,
             ],
             outputs=[
                 self.mjw_model.actuator_gainprm,
