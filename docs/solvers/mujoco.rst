@@ -1344,9 +1344,7 @@ same three-phase cycle:
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
    and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
-   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
-   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
-   separate launches. When
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
    converted before the integrator runs.
 2. **Integrate.** ``mujoco_warp`` steps the MuJoCo model forward by ``dt``.
@@ -1354,6 +1352,29 @@ same three-phase cycle:
    populates the output ``State`` from the integrated MuJoCo data.
    Kinematic roots pass through unchanged from ``state_in`` (see
    `Kinematic links and fixed roots`_).
+
+Substeps that only feed the next substep can skip parts of this cycle with
+``step(..., state_in_flags=..., state_out_flags=...)``: the joint and force
+push, the joint pull, and the forward kinematics. MuJoCo then continues from its
+own state, and the caller keeps the Newton state consistent. See
+:meth:`~newton.solvers.SolverMuJoCo.step` for what each flag skips and what the
+caller must provide. With MuJoCo contacts, a typical substep loop reads everything
+on its first substep and writes everything on its last:
+
+.. code-block:: python
+
+   for substep in range(substeps):
+       first, last = substep == 0, substep == substeps - 1
+       solver.step(
+           state_0,
+           state_1,
+           control,
+           contacts,
+           dt,
+           state_in_flags=newton.StateFlags.ALL if first else newton.StateFlags.NONE,
+           state_out_flags=newton.StateFlags.ALL if last else newton.StateFlags.NONE,
+       )
+       state_0, state_1 = state_1, state_0
 
 Request ``CONTACT_F`` with ``solver.observables(..., contacts=contacts)`` and pass
 the container to ``solver.step(..., observables=observables)``. Forces are written
