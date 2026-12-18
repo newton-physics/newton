@@ -1707,34 +1707,20 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
         - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
 
-        This method also registers two per-DoF model attributes for load-dependent Coulomb
-        friction on revolute joints, which the PADMM and SCC backends support:
+        Two per-DoF :class:`~newton.Model` attributes configure
+        :ref:`load-dependent Coulomb friction <kamino-load-dependent-friction>` on revolute
+        joints, which the PADMM and SCC backends support:
 
-        - ``joint_friction_load`` [m], default ``0``: friction torque per unit radial force,
-          e.g. ``mu * r`` for a pin of radius ``r`` turning in a bushing with friction
-          coefficient ``mu``. It must be finite and nonnegative. A step's friction bound is
-          ``joint_friction + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
-          where ``F_r`` is the magnitude of the joint's reaction force normal to its axis in the
-          previous step. Axial force and bending moments do not contribute. A positive value
-          creates the friction constraint even when :attr:`~newton.Model.joint_friction` is not
-          positive, and a negative :attr:`~newton.Model.joint_friction` then counts as zero.
-          ``F_r`` is zero in a step from a state without joint constraint forces, such as a new
-          state or one that :meth:`reset` wrote, so only ``joint_friction`` bounds that step.
+        - ``joint_friction_load`` [m], default ``0``: friction torque per unit radial force on
+          the joint. It must be finite and nonnegative.
         - ``joint_friction_radial_force_limit`` [N], default ``inf``: largest radial force that
           ``joint_friction_load`` multiplies. It must be positive.
 
-        This is a bearing model with a coefficient in meters, separate from
-        ``steel:joint_friction_load_coefficient`` of :class:`~newton.solvers.SolverSteel`, which
-        follows the PhysX articulation law ``c (|F| + |T|)`` over the full transmitted force and
-        torque; each solver reads only its own attribute.
-
-        Set the attributes through the builder's custom attributes or assign them on the
-        finalized model. After editing them on a model that a solver already uses, call
-        :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`,
-        which validates the new values. The MJCF importer reads ``joint_friction_load`` and
-        ``joint_friction_radial_force_limit`` attributes on ``<joint>`` elements. No USD
-        attribute is defined for them yet. The LOX backend only accepts a zero
-        ``joint_friction_load``.
+        A step's friction bound is
+        ``joint_friction + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
+        where ``F_r`` is the joint's reaction force normal to its axis in the previous step.
+        After editing either attribute on a model that a solver already uses, call
+        :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`.
 
         .. experimental::
 
@@ -1792,17 +1778,26 @@ class SolverKamino(SolverBase, CouplingInterface):
                 )
             )
         # Load-dependent joint friction
-        for name, default in (("joint_friction_load", 0.0), ("joint_friction_radial_force_limit", float("inf"))):
-            builder.add_custom_attribute(
-                ModelBuilder.CustomAttribute(
-                    name=name,
-                    notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
-                    assignment=Model.AttributeAssignment.MODEL,
-                    frequency=Model.AttributeFrequency.JOINT_DOF,
-                    dtype=wp.float32,
-                    default=default,
-                )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_load",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=0.0,
             )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_radial_force_limit",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=float("inf"),
+            )
+        )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(

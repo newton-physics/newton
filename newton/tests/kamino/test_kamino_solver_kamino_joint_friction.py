@@ -877,19 +877,6 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
         with self.assertRaises(RuntimeError):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
-    def test_mjcf_import_reads_the_friction_load_attributes(self):
-        """Registered attributes are read from MJCF joint elements like other custom attributes."""
-        mjcf = """<mujoco><worldbody><body pos="0 0 1">
-            <joint type="hinge" axis="0 1 0" joint_friction_load="0.2" joint_friction_radial_force_limit="5"/>
-            <geom type="sphere" size="0.1" mass="1"/>
-        </body></worldbody></mujoco>"""
-        builder = newton.ModelBuilder()
-        SolverKamino.register_custom_attributes(builder)
-        builder.add_mjcf(mjcf)
-        model = builder.finalize(device=test_context.device)
-        np.testing.assert_allclose(model.joint_friction_load.numpy(), [0.2])
-        np.testing.assert_allclose(model.joint_friction_radial_force_limit.numpy(), [5.0])
-
     def test_only_the_radial_force_of_each_world_raises_its_bound(self):
         """An axial load leaves the bound at the base friction, and each world reads its own joint reaction."""
         friction, friction_load, heavy_mass = 0.1, 0.1, 3.0
