@@ -1149,6 +1149,9 @@ def test_fk_ik_d6_linear_axes(test, device):
         "2 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0)],
         "2 nearly parallel axes": [(1.0, 0.0, 0.0), (1.0, 1.0e-3, 0.0)],
         "3 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0), (0.0, 0.6, 0.8)],
+        "small independent component": [(1.0, 0.0, 0.0), (1.0, 2**-26, 0.0)],
+        "2 close axes": [(1.0, 0.0, 0.0), (1.0, 2**-21, 0.0)],
+        "3 close axes": [(1.0, 0.0, 0.0), (1.0, 2**-21, 0.0), (0.0, 0.0, 1.0)],
         "3 independent axes with small volume": [(1.0, 0.0, 0.0), (1.0, 8e-4, 0.0), (1.0, 0.0, 8e-4)],
         "3 left-handed axes": [(1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)],
     }
@@ -1246,6 +1249,7 @@ def test_ik_d6_dependent_linear_axes(test, device):
     cases = {
         "parallel": ([x, x], 1),
         "repeated": ([x, y, x], 2),
+        "tilted duplicate": ([(1.0, 3.0, 0.0), (1.0, 0.0, 1.0), (1.0, 3.0, 0.0)], 2),
         "early duplicate": ([x, x, y], 1),
         "coplanar": ([x, y, (0.6, 0.8, 0.0)], 2),
         "coplanar nearly parallel": ([(5.0, 6.0, 0.02), (5.0, 6.0, -0.02), (0.0, 0.0, 1.0)], 1),
@@ -1286,6 +1290,16 @@ devices = get_test_devices()
 
 
 class TestSimKinematics(unittest.TestCase):
+    def test_d6_zero_axis(self):
+        """Reject zero axes before D6 factorization."""
+        cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+        for kind in ("linear_axes", "angular_axes"):
+            with self.subTest(kind=kind):
+                builder = newton.ModelBuilder()
+                axes = [cfg(axis=(0.0, 0.0, 0.0)), cfg(axis=newton.Axis.X)]
+                with self.assertRaisesRegex(ValueError, "nonzero"):
+                    builder.add_joint_d6(-1, builder.add_link(), **{kind: axes})
+
     def test_d6_axis_count_limit(self):
         """Reject more than three linear or angular D6 axes."""
         cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
@@ -1293,8 +1307,12 @@ class TestSimKinematics(unittest.TestCase):
             with self.subTest(kind=kind):
                 builder = newton.ModelBuilder()
                 child = builder.add_link()
+                axes = [cfg(axis=a) for a in (newton.Axis.X, newton.Axis.Y, newton.Axis.Z)]
+                kwargs = {kind: [*axes, cfg(axis=(0.6, 0.8, 0.0))]}
+                if kind == "angular_axes":
+                    kwargs["linear_axes"] = axes
                 with self.assertRaisesRegex(ValueError, "at most 3 linear and 3 angular axes"):
-                    builder.add_joint_d6(-1, child, **{kind: [cfg(axis=newton.Axis.X) for _ in range(4)]})
+                    builder.add_joint_d6(-1, child, **kwargs)
 
 
 add_function_test(TestSimKinematics, "test_fk_ik", test_fk_ik, devices=devices)

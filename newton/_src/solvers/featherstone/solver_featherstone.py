@@ -177,7 +177,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
         Raises:
             ValueError: If ``model`` contains a :attr:`~newton.JointType.ROD`
-                joint, or active mimic reduction contains a pair outside the
+                joint, a dynamic two-axis D6 rotation has parallel axes
+                without armature, or active mimic reduction contains a pair outside the
                 same assigned articulation.
         """
         if model._has_rod_joints and JointType.ROD in model.joint_type.numpy():  # pyright: ignore[reportPrivateUsage]
@@ -291,6 +292,24 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             joint_type = model.joint_type.numpy()
             joint_parent = model.joint_parent.numpy()
             joint_child = model.joint_child.numpy()
+            # Parallel angular columns make the joint inertia singular without armature.
+            d6 = np.flatnonzero(joint_type == int(JointType.D6))
+            if d6.size:
+                dims = model.joint_dof_dim.numpy()[d6]
+                dynamic_pair = (dims[:, 1] == 2) & ~kinematic_mask[joint_child[d6]]
+                pairs = d6[dynamic_pair]
+                if pairs.size:
+                    first = model.joint_qd_start.numpy()[pairs] + dims[dynamic_pair, 0]
+                    armature = model.joint_armature.numpy()
+                    axes = model.joint_axis.numpy()
+                    parallel = np.all(np.cross(axes[first], axes[first + 1]) == 0.0, axis=1)
+                    singular = parallel & (armature[first] == 0.0) & (armature[first + 1] == 0.0)
+                    if np.any(singular):
+                        raise ValueError(
+                            f"D6 joint {pairs[singular][0]} has parallel angular axes. "
+                            "SolverFeatherstone requires positive armature on at least one of them."
+                        )
+
             descendant_free_distance_mask = (
                 (joint_type == int(JointType.FREE)) | (joint_type == int(JointType.DISTANCE))
             ) & (joint_parent >= 0)

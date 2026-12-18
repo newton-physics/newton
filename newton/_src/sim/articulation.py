@@ -746,7 +746,15 @@ def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, 
 
 
 @wp.func
-def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count: int, rank_tolerance: float):
+def _has_independent_component(residual: wp.vec3, scale: wp.vec3) -> bool:
+    # Allow two float32 epsilons of roundoff per component. A small component
+    # with no cancellation (e.g. Y in X + 1e-8 Y) still carries information.
+    bound = wp.static(2.0**-22) * scale
+    return wp.abs(residual[0]) > bound[0] or wp.abs(residual[1]) > bound[1] or wp.abs(residual[2]) > bound[2]
+
+
+@wp.func
+def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count: int):
     """Factor joint axes with pivoting and reorthogonalization; zero Q columns mark dependent axes."""
     # Keep intermediate values separate for Warp's reverse mode.
     r00 = wp.length(axis_0)
@@ -772,7 +780,8 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
     r11 = float(0.0)
     q1 = wp.vec3(0.0)
     length_1 = wp.length(corrected_1)
-    if length_1 > rank_tolerance:
+    scale_1 = wp.abs(axis_1) + wp.abs(q0)
+    if length_1 > 0.0 and _has_independent_component(corrected_1, scale_1):
         r11 = length_1
         q1 = corrected_1 / length_1
 
@@ -792,7 +801,10 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
         r02 = p02 + c02
         r12 = p12 + c12
         length_2 = wp.length(corrected_2)
-        if length_2 > rank_tolerance:
+        # A small projection coefficient can itself be cancellation noise.
+        # Bound its contribution with the full normalized basis component.
+        scale_2 = wp.abs(axis_2) + wp.abs(q0) + wp.abs(q1)
+        if length_2 > 0.0 and _has_independent_component(corrected_2, scale_2):
             r22 = length_2
             q2 = corrected_2 / length_2
 
@@ -801,11 +813,11 @@ def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count
 
 @wp.func
 def _d6_linear_qr(joint_axis: wp.array[wp.vec3], axis_start: int, axis_count: int):
-    """Load slide axes for the shared factorization with the existing linear rank tolerance."""
+    """Factor normalized slide axes, allowing two float32 epsilons for projection roundoff."""
     axis_2 = wp.vec3(0.0)
     if axis_count == 3:
         axis_2 = joint_axis[axis_start + 2]
-    return _joint_axis_qr(joint_axis[axis_start], joint_axis[axis_start + 1], axis_2, axis_count, 1.0e-6)
+    return _joint_axis_qr(joint_axis[axis_start], joint_axis[axis_start + 1], axis_2, axis_count)
 
 
 @wp.func
@@ -1101,6 +1113,11 @@ def eval_ik(
     and expressed in the joint parent frame. The angle of a revolute joint, or
     of a D6 joint with one angular axis, whose limit range is narrower than
     ``2*pi`` is reported within pi of the middle of that range.
+
+    D6 linear coordinates and rates use a least-squares projection for skew
+    axes. For dependent axes, pivoting selects independent axes and sets
+    redundant entries to zero. D6 angular recovery requires orthogonal axes.
+    See :ref:`d6-joint-conventions` for the numerical rank convention.
 
     Args:
         model: The model to evaluate.

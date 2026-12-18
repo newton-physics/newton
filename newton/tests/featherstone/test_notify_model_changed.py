@@ -61,7 +61,20 @@ def test_notify_body_inertial_properties(test, device):
 
 
 class TestFeatherstoneNotifyModelChanged(unittest.TestCase):
-    pass
+    def test_parallel_d6_axes_require_armature(self):
+        """Reject singular angular columns when a D6 joint loses its armature."""
+        builder = newton.ModelBuilder()
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        axes = [newton.ModelBuilder.JointDofConfig(axis=(x, 0, 0), armature=0.1) for x in (1, -1)]
+        joint = builder.add_joint_d6(-1, child, angular_axes=axes)
+        builder.add_articulation([joint])
+        model = builder.finalize(device="cpu")
+        solver = newton.solvers.SolverFeatherstone(model)
+        model.joint_armature.zero_()
+        with self.assertRaisesRegex(ValueError, "parallel angular axes"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+        with self.assertRaisesRegex(ValueError, "parallel angular axes"):
+            newton.solvers.SolverFeatherstone(model)
 
 
 add_function_test(

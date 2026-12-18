@@ -7345,8 +7345,11 @@ class ModelBuilder:
         if angular_axes is None:
             angular_axes = []
 
-        if joint_type == JointType.D6 and (len(linear_axes) > 3 or len(angular_axes) > 3):
-            raise ValueError("JointType.D6 supports at most 3 linear and 3 angular axes.")
+        if joint_type == JointType.D6:
+            if len(linear_axes) > 3 or len(angular_axes) > 3:
+                raise ValueError("JointType.D6 supports at most 3 linear and 3 angular axes.")
+            if any(wp.length_sq(dof.axis) == 0.0 for dof in (*linear_axes, *angular_axes)):
+                raise ValueError("JointType.D6 requires nonzero axes.")
 
         if joint_type in (JointType.BALL, JointType.FREE, JointType.DISTANCE, JointType.ROD):
             if any(dim.rest_q not in (None, 0.0) for dim in angular_axes):
@@ -8120,7 +8123,8 @@ class ModelBuilder:
     ) -> int:
         """Add a joint with ordered translation and rotation axes.
 
-        Each axis contributes one scalar coordinate. Translation comes first,
+        Each list accepts up to three nonzero axes, each contributing one
+        scalar coordinate. Translation comes first,
         followed by intrinsic rotations in the supplied order. See
         :ref:`d6-joint-conventions` for the coordinate and rate conventions.
 
