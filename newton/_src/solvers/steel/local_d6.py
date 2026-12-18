@@ -1224,6 +1224,8 @@ class LocalD6:
                 m.joint_dof_dim,
                 m.joint_q_start,
                 m.joint_qd_start,
+                m.joint_limit_lower,
+                m.joint_limit_upper,
                 m.body_flags,
                 BodyFlags.ALL,
             ],
