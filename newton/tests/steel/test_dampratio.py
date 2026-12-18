@@ -3,6 +3,8 @@
 
 """SolverSteel resolves imported MJCF ``dampratio`` drives like MuJoCo's compiler."""
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -184,6 +186,24 @@ def test_negative_damping_keeps_the_ratio_consumed(test, device):
                 model.joint_target_kd.assign(kd)
                 SolverSteel(model)
                 np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
+
+
+def test_negative_damping_exports_as_damping(test, device):
+    """Export a consumed placeholder with a negative kd as nonpositive damping, which MuJoCo does not read as a ratio."""
+    import mujoco
+
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    model = _model(_FLOATING, device)
+    kd = model.joint_target_kd.numpy()
+    kd[-1] = -1.0
+    model.joint_target_kd.assign(kd)
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "model.xml")
+        with test.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="INFO"):
+            SolverMuJoCo(model, disable_contacts=True, save_to_mjcf=path)
+        exported = mujoco.MjModel.from_xml_path(path)
+    np.testing.assert_allclose(exported.actuator_biasprm[:, 2], -1.0)
 
 
 def test_fixed_tendon_armature_matches_native_compile(test, device):
@@ -461,6 +481,7 @@ for _name, _func in (
     ),
     ("test_negative_damping_keeps_the_ratio_consumed", test_negative_damping_keeps_the_ratio_consumed),
     ("test_fixed_tendon_armature_matches_native_compile", test_fixed_tendon_armature_matches_native_compile),
+    ("test_negative_damping_exports_as_damping", test_negative_damping_exports_as_damping),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
     (
