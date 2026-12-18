@@ -519,6 +519,8 @@ def _record_buffer_usage(
         _record_usage(usage, 3, hashtable_active_slots[hashtable_capacity], hashtable_insert_failures[0] > 0)
     count = contact_count[0]
     _record_usage(usage, 4, count, count > contact_capacity)
+    # The Contacts buffer can change between passes, so keep the capacity this pass checked.
+    usage[usage.shape[0] - 1] = contact_capacity
 
 
 @wp.kernel(enable_backward=False)
@@ -3048,8 +3050,11 @@ class CollisionPipeline:
         # _get_soft_self_contact_detector).
         self._soft_self_contact_detector: TriMeshCollisionDetector | None = None
 
-        # Peak need and overflowing passes of each capacity-limited buffer, kept on the device; see buffer_usage().
-        self._buffer_usage = wp.zeros(2 * len(_BUFFER_USAGE_NAMES), dtype=wp.int32, device=device)
+        # Peak need and overflowing passes of each capacity-limited buffer, then the rigid-contact capacity of
+        # the latest pass, kept on the device; see buffer_usage().
+        buffer_usage = np.zeros(2 * len(_BUFFER_USAGE_NAMES) + 1, dtype=np.int32)
+        buffer_usage[-1] = self.rigid_contact_max
+        self._buffer_usage = wp.array(buffer_usage, dtype=wp.int32, device=device)
         self._buffer_usage_capacity = self._buffer_usage_capacities()
         self._buffer_usage_reported: set[str] = set()
         self._buffer_usage_poll_interval = _BUFFER_USAGE_POLL_INTERVAL
@@ -3126,7 +3131,8 @@ class CollisionPipeline:
 
             - ``peak``: the most entries one pass needed. Above ``capacity`` when the buffer overflowed.
               For the hashtable, the most entries in use; it can also fail an insert before it is full.
-            - ``capacity``: the allocated entries.
+            - ``capacity``: the allocated entries. For ``rigid_contacts``, the capacity of the
+              :class:`~newton.Contacts` buffer of the latest pass, also when that pass was a graph replay.
             - ``overflow_passes``: passes that dropped data in this buffer.
 
             The buffers and the arguments that set their capacities:
@@ -3184,7 +3190,6 @@ class CollisionPipeline:
     def _record_buffer_usage(self, contacts: Contacts) -> None:
         """Record this pass's buffer use on the device and check it on the host every few passes."""
         capacity = self._buffer_usage_capacity
-        capacity["rigid_contacts"] = contacts.rigid_contact_max
         narrow_phase = self.narrow_phase
         # Absent buffers get a placeholder counter, which the kernel does not read.
         placeholder = contacts.rigid_contact_count
@@ -3250,6 +3255,8 @@ class CollisionPipeline:
         report = {}
         for slot, name in enumerate(_BUFFER_USAGE_NAMES):
             capacity = self._buffer_usage_capacity[name]
+            if name == "rigid_contacts":
+                capacity = usage[-1]
             if capacity >= 0:
                 report[name] = {
                     "peak": int(usage[2 * slot]),

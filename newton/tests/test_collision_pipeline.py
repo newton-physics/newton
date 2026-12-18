@@ -4674,6 +4674,29 @@ def test_buffer_usage_records_graph_replays(test, device):
     test.assertGreater(usage["peak"], 8)
 
 
+def test_buffer_usage_reports_replayed_contact_capacity(test, device):
+    """Report the rigid-contact capacity that the latest pass checked, also when it was a graph replay."""
+    model = _resting_mesh_worlds(device, 2)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, verify_buffers=False, publish_capacity=False)
+    small = newton.Contacts(8, 0, device=device)
+    large = pipeline.contacts()
+    pipeline.collide(state, small)
+    with wp.ScopedCapture(device) as capture:
+        pipeline.collide(state, small)
+    # Capture does not run the pass. An eager pass with a larger buffer, then a replay that checks the
+    # captured small buffer.
+    pipeline.collide(state, large)
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 1 passes"):
+        usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage["capacity"], pipeline.rigid_contact_max)
+    wp.capture_launch(capture.graph)
+    usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage["overflow_passes"], 2)
+    test.assertEqual(usage["capacity"], 8)
+    test.assertGreater(usage["peak"], usage["capacity"])
+
+
 def test_sdf_edge_pairs_get_mesh_pair_budget(test, device):
     """Budget pairs routed to the SDF path, except box-box, at the mesh-pair cap in the automatic capacity."""
     mesh = newton.Mesh.create_box(0.5, 0.5, 0.5, duplicate_vertices=False, compute_inertia=False)
@@ -5910,6 +5933,12 @@ add_function_test(
     TestContactCountEstimator,
     "test_buffer_usage_records_graph_replays",
     test_buffer_usage_records_graph_replays,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_reports_replayed_contact_capacity",
+    test_buffer_usage_reports_replayed_contact_capacity,
     devices=get_cuda_test_devices(),
 )
 
