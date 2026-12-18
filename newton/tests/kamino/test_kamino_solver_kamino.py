@@ -2415,8 +2415,51 @@ class TestSolverKaminoImpl(NewtonTestCase):
         # Check that state was correctly preserved or reset based on mask
         assert_states_close_masked(model, state_n, state_n_reset_ref, state_n_stepped_ref, world_mask)
 
+    def test_pipeline_matching_dispatch(self):
+        """Use pipeline misses only for positional container warm starts that opt in."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        builder.add_ground_plane()
+        model = builder.finalize(device=self.default_device)
+        for mode, method, use_matching, pipeline_mode, expect_map in (
+            ("containers", "key_and_position", True, "latest", True),
+            ("containers", "key_and_position", False, "latest", False),
+            ("containers", "key_and_position", True, "disabled", False),
+            ("containers", "geom_pair_net_force", True, "latest", False),
+            ("internal", "key_and_position", True, "latest", False),
+            ("none", "key_and_position", True, "latest", False),
+        ):
+            with self.subTest(mode=mode, method=method, use_matching=use_matching, pipeline_mode=pipeline_mode):
+                config = SolverKamino.Config()
+                config.padmm.warmstart_mode = mode
+                config.padmm.contact_warmstart_method = method
+                solver = SolverKamino(model, config=config, use_pipeline_contact_matching=use_matching)
+                pipeline = newton.CollisionPipeline(model, contact_matching=pipeline_mode)
+                contacts = pipeline.contacts()
+                state_in, state_out = model.state(), model.state()
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, 1e-3)
+                self.assertEqual(solver._contacts_kamino.data.matched_slots is not None, expect_map)
+                if mode != "containers":
+                    continue
+
+                # Keep the point stationary so Kamino's position search succeeds even on a pipeline miss.
+                pipeline.collide(state_in, contacts)
+                if contacts.rigid_contact_match_index is not None:
+                    contacts.rigid_contact_match_index.fill_(-1)
+                native = solver._contacts_kamino
+                solver._convert_newton_contacts(state_in, contacts, native, 1e-3)
+                impl = solver._solver_kamino
+                impl._ws_contacts.warmstart(impl._model, impl._data, native)
+                reaction = native.reaction.numpy()[0, 2]
+                if expect_map:
+                    self.assertEqual(reaction, 0.0)
+                else:
+                    self.assertGreater(reaction, 0.0)
+
     def test_pipeline_match_history(self):
-        """Test resetting the contacts warmstarting cache for select worlds."""
+        """Preserve pipeline match history across selective resets and invalidate skipped or failed solves."""
         single = newton.ModelBuilder()
         body = single.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
         single.add_shape_sphere(body, radius=0.1)
@@ -2433,7 +2476,8 @@ class TestSolverKaminoImpl(NewtonTestCase):
         solver.step(state_in, state_out, None, contacts, 1e-3)
         solver.reset(
             state_out,
-            world_mask=wp.array([True, False, False], dtype=wp.bool, device=model.device),
+            # The final mask entry selects the global world, which Kamino ignores.
+            world_mask=wp.array([True] + [False] * model.world_count, dtype=wp.bool, device=model.device),
             config=SolverKamino.ResetConfig.preserve(),
         )
 

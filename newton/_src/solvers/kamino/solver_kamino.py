@@ -1042,6 +1042,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         config: Config | None = None,
         *,
         collision_pipeline: CollisionPipeline | None = None,
+        use_pipeline_contact_matching: bool = True,
     ):
         """
         Constructs a Kamino solver for the given model and optional configurations.
@@ -1059,6 +1060,11 @@ class SolverKamino(SolverBase, CouplingInterface):
                 Optional Newton collision pipeline owned and run by the solver inside
                 :meth:`step`: at the start of the step with the ``"euler"`` integrator,
                 and at the mid-point with ``"moreau"``.
+            use_pipeline_contact_matching:
+                Use pipeline matches for positional contact warm starts when available.
+                Set to ``False`` to retain Kamino's position search while other consumers
+                use pipeline matching. Applies only to positional container warm starts;
+                the configured force redistribution and fallback strategies still apply.
 
         Raises:
             ValueError: If the ``"moreau"`` integrator is selected without ``collision_pipeline``.
@@ -1152,12 +1158,6 @@ class SolverKamino(SolverBase, CouplingInterface):
         # NOTE: Without any capacity, the converted contacts only count the dropped ones.
         self._contacts_kamino = self._contacts_converted if sum(world_max_contacts) > 0 else None
 
-        self._contact_match_map = None
-        if self._contacts_kamino is not None:
-            self._contact_match_map = self._kamino.ContactMatchMap(
-                model.device, self._contacts_kamino.model_max_contacts_host, rigid_contact_max
-            )
-
         # Run the owned pipeline at the mid-point when integrating with Moreau-Jean
         midpoint_detection = collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0
         self._pipeline_detector = None
@@ -1171,6 +1171,17 @@ class SolverKamino(SolverBase, CouplingInterface):
             config=self._config,
             midpoint_detection=midpoint_detection,
         )
+
+        self._contact_match_map = None
+        if (
+            self._contacts_kamino is not None
+            and use_pipeline_contact_matching
+            and self._solver_kamino.uses_positional_contact_warmstart
+            and (collision_pipeline is None or collision_pipeline.contact_matching != "disabled")
+        ):
+            self._contact_match_map = self._kamino.ContactMatchMap(
+                model.device, self._contacts_kamino.model_max_contacts_host, rigid_contact_max
+            )
 
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
             from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
@@ -1497,8 +1508,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         are converted to Kamino's internal format and used directly.
 
         Positional contact warm starts use :attr:`Contacts.rigid_contact_match_index` when the
-        pipeline enables matching. Otherwise Kamino searches by position. The configured
-        warm-start strategy still controls force redistribution.
+        pipeline enables matching and ``use_pipeline_contact_matching`` is true. Otherwise
+        Kamino searches by position. The configured warm-start strategy still controls
+        force redistribution.
 
         Args:
             state_in: The input state.

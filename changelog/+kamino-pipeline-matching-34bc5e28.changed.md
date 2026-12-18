@@ -1,1 +1,1 @@
-Kamino now uses collision pipeline matches for positional contact warm starts when matching is enabled. The configured warm-start strategy still controls force redistribution.
+Kamino now uses collision pipeline matches for positional contact warm starts when matching is enabled. Set `use_pipeline_contact_matching=False` to retain Kamino's position search. The configured warm-start strategy still controls force redistribution.

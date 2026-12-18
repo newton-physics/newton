@@ -292,7 +292,9 @@ class ContactMatchMap:
     def update(self, contacts: ContactsKamino, stream: int) -> None:
         """Record the source slots for the newly solved contact set, or invalidate them with stream zero."""
         if stream == 0:
-            self._previous_stream.zero_()
+            # A graph captured before the first matched solve can replay after it.
+            if self._next_stream > 1 or self._previous_stream.device.is_capturing:
+                self._previous_stream.zero_()
             return
         # Slots omitted by Kamino's conversion must remain unmapped for the next solve.
         self._previous_slots.fill_(-1)
@@ -490,12 +492,11 @@ def _warmstart_contacts_from_geom_pair_net_force(
     contact_reaction_new: wp.array[wp.vec3f],
     contact_velocity_new: wp.array[wp.vec3f],
 ):
-    """
-    Match current contacts to previous timestep contacts using geom-pair keys and relative distance.
+    """Distribute each geometry pair's cached net force uniformly over its current contacts.
 
-    For each current contact, finds matching contact from previous step by:
-    1. Binary search on sorted keys (O(log n))
-    2. Use the pipeline match when supplied, otherwise search the pair by position.
+    Project each share into the current contact's friction cone and initialize
+    its velocity from the relative body motion. Pairs without cached contacts
+    start with zero reaction and velocity.
     """
     # Retrieve the contact index as the thread index
     cid = wp.tid()
