@@ -5549,6 +5549,53 @@ def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, 
     np.testing.assert_array_equal(np.asarray(captured), fresh[1::2, 0])
 
 
+def test_velocity_terms_theta_drops_the_correction_on_a_mass_refresh(test, device):
+    """Drop the delayed correction of the notified worlds when a model change refreshes the mass matrix.
+
+    The correction was solved with the old inertia. After world 0's tip mass or hinge armature of two spinning
+    floating chains changes and is notified, world 0 steps like a fresh solver started from the same state, bit
+    for bit; with a one-world mask, world 1 keeps its correction and steps like the same solver without a notice.
+    """
+    dt = 0.002
+
+    def edited(flags):
+        model, state_0, state_1 = _two_floating_chains(device)
+        solver = _chain_solver(model)
+        for _ in range(15):
+            solver.step(state_0, state_1, None, None, dt)
+            solver.step(state_1, state_0, None, None, dt)
+        if flags == newton.ModelFlags.BODY_INERTIAL_PROPERTIES:
+            for name in ("body_mass", "body_inertia"):
+                values = getattr(model, name).numpy()
+                values[1] *= 3.0
+                getattr(model, name).assign(values)
+            inv_mass = model.body_inv_mass.numpy()
+            inv_mass[1] = 1.0 / model.body_mass.numpy()[1]
+            model.body_inv_mass.assign(inv_mass)
+        else:
+            armature = model.joint_armature.numpy()
+            armature[6] = 0.05
+            model.joint_armature.assign(armature)
+        return model, solver, state_0, state_1
+
+    for flags in (newton.ModelFlags.BODY_INERTIAL_PROPERTIES, newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES):
+        for mask in (None, [True, False, False]):
+            with test.subTest(flags=flags.name, world_mask=mask):
+                model, solver, state_0, state_1 = edited(flags)
+                solver.notify_model_changed(flags, world_mask=None if mask is None else _mask(mask, device))
+                fresh = _chain_rollout(_chain_solver(model), _copy_state(model, state_0), model.state(), 20, dt)
+                rollout = _chain_rollout(solver, state_0, state_1, 20, dt)
+                np.testing.assert_array_equal(rollout[:, 0], fresh[:, 0])
+                if mask is None:
+                    np.testing.assert_array_equal(rollout[:, 1], fresh[:, 1])
+                else:
+                    _, kept_solver, kept_0, kept_1 = edited(flags)
+                    kept_solver.notify_model_changed(flags, world_mask=_mask([False, False, False], device))
+                    kept = _chain_rollout(kept_solver, kept_0, kept_1, 20, dt)
+                    np.testing.assert_array_equal(rollout[:, 1], kept[:, 1])
+                    test.assertGreater(float(np.abs(rollout[:, 1] - fresh[:, 1]).max()), 0.0)
+
+
 def _spinning_slider(device, joint_q=None):
     """A hub turning about z on a fixed base, with a radial slider; with sleeping at loose thresholds."""
     b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -9.81))
@@ -5789,6 +5836,12 @@ add_function_test(
     TestSteelVelocityTermsTheta,
     "test_velocity_terms_theta_reset_drops_the_delayed_correction",
     test_velocity_terms_theta_reset_drops_the_delayed_correction,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_drops_the_correction_on_a_mass_refresh",
+    test_velocity_terms_theta_drops_the_correction_on_a_mass_refresh,
     devices=get_test_devices(),
 )
 add_function_test(

@@ -4096,6 +4096,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
         also discard the anchors of the bodies whose collision geometry changed, in every world.
+        With ``velocity_terms_theta`` above ``0``, every change that requests a mass-matrix refresh
+        also drops the delayed velocity-terms correction of the worlds selected by ``world_mask``.
 
         Joint, joint DOF (including the DOF inertial, force and reference-pose flags), body
         inertial and shape notifications run on the device without host synchronization, apart
@@ -4128,8 +4130,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)`` in the :meth:`reset`
                 layout, selecting the worlds whose model data changed. Only their warm-start
-                impulses are discarded; cached model data is refreshed for every world. ``None``
-                discards the warm-start impulses of every world.
+                impulses and delayed velocity-terms corrections are discarded; cached model data is
+                refreshed for every world. ``None`` discards them in every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
         if (
@@ -4216,6 +4218,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
+        mass_refresh = (
+            ModelFlags.JOINT_PROPERTIES
+            | dof_inertial
+            | dof_force
+            | ModelFlags.BODY_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+        )
+        if self._ivt_buffers is not None and flags & mass_refresh:
+            # The delayed correction was solved with the old inertia; the next step starts without it.
+            wp.launch(
+                forget_published_velocity,
+                dim=self.model.joint_dof_count,
+                inputs=[
+                    self._ivt_buffers["dof_art"],
+                    self._articulation_model_world,
+                    world_mask,
+                    int(self.model.world_count),
+                ],
+                outputs=[self._ivt_buffers["qd_published"]],
+                device=self.model.device,
+            )
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
         shape_status = None
