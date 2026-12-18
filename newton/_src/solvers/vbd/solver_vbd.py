@@ -511,12 +511,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
-                trajectory reference is refreshed only when detection runs. With ``rigid_soft_enable_dat``
-                off, DAT also truncates particle motion against analytic contacts with static
-                shapes in the ``contacts`` passed to :meth:`step` (particle side only; body-attached shapes
-                and full-surface mesh rows that pair complete mesh primitives are left to
-                ``rigid_soft_enable_dat``, while full-surface penetration-recovery rows are truncated
-                like analytic contacts).
+                trajectory reference is refreshed only when detection runs.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
@@ -663,6 +658,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Sampling and bisection alone can miss a rigid trajectory that crosses and
                 returns between samples; enable the experimental interval path to certify
                 the complete rigid trajectory.
+
+                With this option off and ``particle_enable_self_contact`` on, DAT still
+                truncates particle motion against analytic contacts with static shapes in the
+                ``contacts`` passed to :meth:`step` (particle side only; body-attached shapes
+                and full-surface mesh rows that pair complete mesh primitives need this option,
+                while full-surface penetration-recovery rows are truncated like analytic contacts).
             rigid_soft_dat_use_interval_arithmetic: Selector for rigid DAT trajectory
                 truncation. ``False`` uses sampling and bisection, plus an interval
                 derivative bound that releases rows starting inside the empty band only
