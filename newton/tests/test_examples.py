@@ -955,7 +955,51 @@ add_example_test(
 
 
 class TestClothExamples(unittest.TestCase):
-    pass
+    def test_cloth_hanging_width_and_height_mapping(self):
+        """Verify the cloth_hanging grid spans the requested width across the pinned edge and height along the cloth."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = SimpleNamespace(solver="vbd", width=12, height=24)
+        with wp.ScopedDevice("cpu"):
+            example = Example(ViewerNull(num_frames=0), args)
+            positions = example.state_0.particle_q.numpy()
+        span_x = positions[:, 0].max() - positions[:, 0].min()
+        span_y = positions[:, 1].max() - positions[:, 1].min()
+        np.testing.assert_allclose(span_x / span_y, args.width / args.height, rtol=1.0e-5)
+        np.testing.assert_allclose(span_x / args.width, span_y / args.height, rtol=1.0e-5)
+
+    def test_cloth_hanging_default_cloth_reaches_the_ground(self):
+        """Verify the default cloth_hanging cloth hangs low enough to reach the ground plane."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = Example.create_parser().parse_args([])
+
+        with wp.ScopedDevice("cpu"):
+            example = Example(ViewerNull(num_frames=0), args)
+            positions = example.state_0.particle_q.numpy()
+            flags = example.model.particle_flags.numpy()
+            shape_type = example.model.shape_type.numpy()
+            shape_transform = example.model.shape_transform.numpy()
+
+        ground = shape_transform[shape_type == int(newton.GeoType.PLANE)]
+        self.assertGreater(len(ground), 0, "the example is expected to add a ground plane")
+        ground_normal = wp.quat_rotate(wp.quat(*ground[0, 3:7]), wp.vec3(0.0, 0.0, 1.0))
+        self.assertAlmostEqual(float(ground_normal[2]), 1.0, places=6, msg="the ground plane is expected to face up")
+        ground_z = float(ground[:, 2].min())
+
+        pinned = positions[(flags & int(newton.ParticleFlags.ACTIVE)) == 0]
+        self.assertGreater(len(pinned), 0, "the example is expected to pin one edge of the cloth")
+        center = pinned.mean(axis=0)
+        edge = pinned - center
+        along = edge[np.argmax(np.linalg.norm(edge, axis=1))]
+        across = np.cross(along / np.linalg.norm(along), (0.0, 0.0, 1.0))
+        free_length = float(np.max(np.abs((positions - center) @ across)))
+        pinned_height = float(pinned[:, 2].max())
+        self.assertLessEqual(
+            pinned_height - free_length,
+            ground_z,
+            "the cloth cannot reach the ground plane",
+        )
 
 
 add_example_test(
