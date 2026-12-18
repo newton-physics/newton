@@ -17,7 +17,7 @@ from ..geometry.sdf_texture import (
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
-from ..geometry.types import GeoType
+from ..geometry.types import GeoType, Mesh
 from ..utils.heightfield import HeightfieldData, sample_sdf_grad_heightfield, sample_sdf_heightfield
 from .broad_phase_common import check_aabb_overlap, check_aabb_sweep
 from .collision_core import sat_box_intersection
@@ -29,7 +29,8 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
-from .utils import WARP_DETERMINISM_OFF
+from .support_function import _MESH_COPLANAR_EDGES
+from .utils import WARP_DETERMINISM_OFF, scan_with_total
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -305,25 +306,99 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     Returns:
         Per-face boundary bits, shape [face_count], uint8.
     """
-    faces = mesh.indices.numpy().reshape(-1, 3)
+    flags, _ = _compute_mesh_edge_flags(mesh.points.numpy(), mesh.indices.numpy(), mesh, compute_seams=False)
+    return flags
+
+
+def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
+    """Append one coplanar edge mask per triangle of each distinct mesh to the support topology."""
+    packed = {}
+    for index in mesh_indices:
+        source = sources[index]
+        if not isinstance(source, Mesh):
+            continue
+        key = hash(source)
+        if key not in packed:
+            # Collision meshes normally share the boundary sweep. An explicit
+            # pair can also route a mesh that needed no boundary data.
+            if source._coplanar_edge_masks is None:
+                _, source._coplanar_edge_masks = _compute_mesh_edge_flags(
+                    source.vertices, source.indices, None, compute_seams=True
+                )
+            masks = source._coplanar_edge_masks
+            packed[key] = (-1, -1, -1, 0)
+            if np.any(masks):
+                packed[key] = (-1, -1, offset, _MESH_COPLANAR_EDGES)
+                chunks.append(masks)
+                offset += len(masks)
+        metadata[index] = packed[key]
+
+
+def _compute_mesh_edge_flags(
+    vertices: np.ndarray, indices: np.ndarray, mesh: wp.Mesh | None, *, compute_seams: bool
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Share the exact edge grouping between boundary and coplanar seam detection.
+
+    Closed meshes omit the boundary sweep by passing no Warp mesh.
+    """
+    faces = indices.reshape(-1, 3)
+    masks = np.zeros(len(faces), dtype=np.int32) if compute_seams else None
     if len(faces) == 0:
-        return np.zeros(0, dtype=np.uint8)
+        return np.zeros(0, dtype=np.uint8), masks
     # Adding zero folds -0 into +0, matching the kernels' exact position test.
-    points = np.ascontiguousarray(mesh.points.numpy() + np.float32(0.0))
+    points = np.ascontiguousarray(vertices + np.float32(0.0))
     _, position_id = np.unique(points.view(np.dtype((np.void, points.strides[0]))).ravel(), return_inverse=True)
     position_count = int(position_id.max()) + 1
     corners = position_id.reshape(-1)[faces].astype(np.int64)
-    opposite = np.array([[1, 2], [0, 2], [0, 1]])
-    slot_edges = np.sort(corners[:, opposite], axis=2).reshape(-1, 2)
-    _, first_slot, slot_edge = np.unique(
-        slot_edges[:, 0] * position_count + slot_edges[:, 1], return_index=True, return_inverse=True
-    )
-    edges = slot_edges[first_slot]
-    # Edges shared by two faces are closed. The rest, including degenerate
-    # edges, take the coverage sweep that also resolves split seams.
-    slot_face = np.repeat(np.arange(len(faces), dtype=np.int64), 3)
-    edge_faces = np.unique(slot_edge * len(faces) + slot_face) // len(faces)
-    face_count = np.bincount(edge_faces, minlength=len(edges))
+    # Slot i is the directed edge opposite vertex i.
+    opposite = np.array([[1, 2], [2, 0], [0, 1]])
+    start = corners[:, opposite[:, 0]].ravel()
+    end = corners[:, opposite[:, 1]].ravel()
+    keys = np.minimum(start, end) * position_count + np.maximum(start, end)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+    counts = np.diff(np.r_[starts, len(order)])
+    first_slot = order[starts]
+
+    if compute_seams:
+        pairs = starts[counts == 2]
+        first, second = order[pairs], order[pairs + 1]
+        a, b = first // 3, second // 3
+        v = points.astype(np.float64)
+        origin = v[faces[:, 0]]
+        ab = v[faces[:, 1]] - origin
+        ac = v[faces[:, 2]] - origin
+        normals = np.cross(ab, ac)
+        offset = v[indices.ravel()[second]] - origin[a]
+        # Baked rotations round each vertex to float32. Bound cancellation
+        # componentwise so nonuniform scaling multiplies both sides by the
+        # same absolute determinant, even for a very shallow crease.
+        volume = np.einsum("ij,ij->i", normals[a], offset)
+        extent = np.maximum(np.abs(ab), np.abs(ac))
+        bound = np.einsum("ij,ij->i", np.abs(normals[a]), np.maximum(extent[a], np.abs(offset)))
+        flat = (
+            (start[first] == end[second])
+            & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
+            & (np.abs(volume) <= 8.0 * np.finfo(np.float32).eps * bound)
+        )
+        for slots in (first[flat], second[flat]):
+            # Seam bits index the edge starting at each vertex.
+            np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3))
+    if mesh is None:
+        return None, masks
+
+    slot_edge = np.empty_like(order)
+    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
+    edges = np.column_stack((start[first_slot], end[first_slot]))
+    # Slots of the same degenerate triangle are consecutive in a stable sort.
+    # Count each face once even when two of its edges coincide.
+    face_count = counts
+    if np.any(start == end):
+        sorted_faces = order // 3
+        unique_face = np.r_[True, sorted_faces[1:] != sorted_faces[:-1]]
+        unique_face[starts] = True
+        face_count = np.add.reduceat(unique_face, starts)
     candidates = np.flatnonzero((face_count < 2) | (edges[:, 0] == edges[:, 1]))
     open_edge = np.zeros(len(edges), dtype=bool)
     if len(candidates) > 0:
@@ -341,7 +416,7 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     open_vertex = np.zeros(position_count, dtype=bool)
     open_vertex[edges[open_edge].reshape(-1)] = True
     flags = open_edge[slot_edge].reshape(-1, 3) @ np.array([1, 2, 4]) + open_vertex[corners] @ np.array([8, 16, 32])
-    return flags.astype(np.uint8)
+    return flags.astype(np.uint8), masks
 
 
 @wp.func
@@ -1244,6 +1319,10 @@ def compute_mesh_mesh_edge_counts(
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
+    min_edges_per_block: int,
+    minimum_edges_per_block: wp.array[wp.int32],
     edge_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int64],
     total_num_threads: int,
@@ -1263,6 +1342,7 @@ def compute_mesh_mesh_edge_counts(
         has_hfield = (pair_encoded[0] & SHAPE_PAIR_HFIELD_BIT) != 0
         pair = wp.vec2i(pair_encoded[0] & SHAPE_PAIR_INDEX_MASK, pair_encoded[1])
         pair_edges = int(0)
+        minimum_edges = min_edges_per_block
         for mode in range(2):
             is_hfield = has_hfield and mode == 0
             shape_idx = pair[mode]
@@ -1271,6 +1351,15 @@ def compute_mesh_mesh_edge_counts(
                 pair_edges += get_edge_count(GeoType.HFIELD, wp.vec2i(-1, 0), hfd)
             else:
                 pair_edges += shape_edge_range[shape_idx][1]
+                if not has_hfield:
+                    sdf_index = shape_sdf_index[shape_idx]
+                    if sdf_index < 0 or sdf_index >= texture_sdf_table.shape[0]:
+                        minimum_edges = wp.min(minimum_edges, 64)
+                    elif texture_sdf_table[sdf_index].coarse_texture.width == 0:
+                        minimum_edges = wp.min(minimum_edges, 64)
+        # BVH edge searches are expensive enough to benefit from finer work
+        # assignment. Texture and heightfield pairs use the launch's default budget.
+        minimum_edges_per_block[i] = minimum_edges
         edge_counts[i] = wp.int32(pair_edges)
         total += wp.int64(pair_edges)
     if total > wp.int64(0):
@@ -1281,10 +1370,10 @@ def compute_mesh_mesh_edge_counts(
 def compute_block_counts_from_weights(
     total_weight_arr: wp.array[wp.int64],
     weights: wp.array[wp.int32],
+    minimum_edges_per_block: wp.array[wp.int32],
     pair_count_arr: wp.array[int],
     max_pairs: int,
     target_blocks: int,
-    min_weight_per_block: int,
     block_counts: wp.array[wp.int32],
     total_num_threads: int,
 ):
@@ -1292,16 +1381,19 @@ def compute_block_counts_from_weights(
 
     Reads the scalar total weight to compute the adaptive
     ``weight_per_block`` threshold, then assigns each active pair a block
-    count proportional to its weight. ``min_weight_per_block`` is the
-    smallest chunk a block receives.
+    count proportional to its weight and its per-pair minimum chunk size.
     """
     pair_count = wp.min(pair_count_arr[0], max_pairs)
-    weight = total_weight_arr[0]
+    total_weight = total_weight_arr[0]
+    share = total_weight
     if target_blocks > 0:
-        weight = wp.max(wp.int64(min_weight_per_block), weight // wp.int64(target_blocks))
-    # Individual weights are int32. A larger chunk needs only one block.
-    chunk = int(wp.clamp(weight, wp.int64(1), wp.int64(2147483647)))
+        share = total_weight // wp.int64(target_blocks)
     for i in range(wp.tid(), pair_count, total_num_threads):
+        weight = total_weight
+        if target_blocks > 0:
+            weight = wp.max(wp.int64(minimum_edges_per_block[i]), share)
+        # Individual weights are int32. A larger chunk needs only one block.
+        chunk = int(wp.clamp(weight, wp.int64(1), wp.int64(2147483647)))
         block_counts[i] = 1 + (wp.max(weights[i], 1) - 1) // chunk
 
 
@@ -1321,27 +1413,70 @@ def mesh_pair_for_block(offsets: wp.array[wp.int32], pair_count: int, block_coun
     return lo
 
 
+@wp.kernel(enable_backward=False)
+def store_block_offsets_total(
+    pair_count_arr: wp.array[int],
+    max_pairs: int,
+    total: wp.array[int],
+    block_offsets: wp.array[wp.int32],
+):
+    """Store the block total after the active pairs' offsets, where the contact kernels look it up."""
+    block_offsets[wp.max(wp.min(pair_count_arr[0], max_pairs), 0)] = wp.int32(total[0])
+
+
+def scan_block_counts(
+    pair_count_arr: wp.array[int],
+    block_counts: wp.array[wp.int32],
+    block_offsets: wp.array[wp.int32],
+    scan_scratch: wp.array[wp.int64],
+    scan_total: wp.array[int],
+    device: str | None = None,
+    record_tape: bool = True,
+) -> None:
+    """Exclusively scan the active pairs' block counts into ``block_offsets``, total included.
+
+    The scan allocates nothing, so it can run inside any CUDA graph capture, including the
+    conditional bodies of a collision schedule.
+    """
+    max_pairs = block_counts.shape[0] - 1
+    scan_with_total(
+        block_counts[:max_pairs], block_offsets[:max_pairs], pair_count_arr, scan_total, scratch=scan_scratch
+    )
+    wp.launch(
+        store_block_offsets_total,
+        dim=1,
+        inputs=[pair_count_arr, max_pairs, scan_total],
+        outputs=[block_offsets],
+        device=device,
+        record_tape=record_tape,
+    )
+
+
 def compute_mesh_mesh_block_offsets_scan(
     shape_pairs_mesh_mesh: wp.array[wp.vec2i],
     shape_pairs_mesh_mesh_count: wp.array[int],
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int64],
     total_num_threads: int,
+    scan_scratch: wp.array[wp.int64],
+    scan_total: wp.array[int],
     device: str | None = None,
     record_tape: bool = True,
     min_edges_per_block: int = 2 * MESH_SDF_BLOCK_DIM,
 ) -> None:
-    """Compute mesh-mesh block offsets using parallel kernels and array_scan.
+    """Compute mesh-mesh block offsets using parallel kernels and an allocation-free scan.
 
     Runs a three-stage parallel pipeline: per-pair edge counts and scalar
     accumulation, adaptive block counts, then an exclusive scan into
-    ``block_offsets``. A pair with more edges than ``min_edges_per_block``
-    can be split over several blocks.
+    ``block_offsets`` (see :func:`scan_block_counts`). The default chunk size
+    is ``min_edges_per_block``; BVH pairs can use smaller chunks.
     """
     n = block_counts.shape[0]
     launch_threads = min(n, total_num_threads)
@@ -1355,6 +1490,10 @@ def compute_mesh_mesh_block_offsets_scan(
             shape_edge_range,
             shape_heightfield_index,
             heightfield_data,
+            shape_sdf_index,
+            texture_sdf_table,
+            min_edges_per_block,
+            block_offsets,  # temporary per-pair work budgets until the final scan
             block_counts,  # reuse as temp storage for edge counts
             total_edge_count,
             launch_threads,
@@ -1369,18 +1508,20 @@ def compute_mesh_mesh_block_offsets_scan(
         inputs=[
             total_edge_count,
             block_counts,  # still holds per-pair edge counts, including heightfield edges
+            block_offsets,  # per-pair minimum edges per block from the first stage
             shape_pairs_mesh_mesh_count,
             shape_pairs_mesh_mesh.shape[0],
             target_blocks,
-            min_edges_per_block,
-            block_offsets,  # reuse as temp for block counts
+            block_counts,  # each pair's block count replaces its edge count
             launch_threads,
         ],
         device=device,
         record_tape=record_tape,
     )
     # Step 3: exclusive scan of block counts → block_offsets
-    wp.utils.array_scan(block_offsets, block_offsets, inclusive=False)
+    scan_block_counts(
+        shape_pairs_mesh_mesh_count, block_counts, block_offsets, scan_scratch, scan_total, device, record_tape
+    )
 
 
 @wp.func

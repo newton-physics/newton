@@ -1584,7 +1584,7 @@ def test_model_mesh_properties_track_watertight(test, device):
 
 
 def test_model_mesh_properties_shared_source(test, device):
-    """Verify that shapes sharing one mesh get their properties by shape type, and the shapes between keep theirs."""
+    """Preserve surface velocity metadata independently of collision flags and watertightness."""
     closed_vertices, closed_faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     open_vertices, open_faces = _make_open_square()
     # The box has no duplicate vertices, so its convex hulls collide against this same mesh object.
@@ -1603,19 +1603,16 @@ def test_model_mesh_properties_shared_source(test, device):
     model = builder.finalize(device=device)
 
     mesh_properties = model._shape_mesh_properties.numpy()
-    test.assertEqual(int(mesh_properties[mesh_first]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
-    test.assertEqual(int(mesh_properties[hull_first]), MeshProperties.WATERTIGHT)
-    test.assertEqual(int(mesh_properties[sphere]), 0)
-    test.assertEqual(int(mesh_properties[hull_again]), MeshProperties.WATERTIGHT)
-    test.assertEqual(int(mesh_properties[visual_shape]), 0)
-    test.assertEqual(int(mesh_properties[open_shape]), 0)
-    test.assertEqual(int(mesh_properties[mesh_again]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+    moving_properties = MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY
+    np.testing.assert_array_equal(mesh_properties[[mesh_first, hull_first, hull_again, mesh_again]], moving_properties)
+    test.assertEqual(mesh_properties[visual_shape], MeshProperties.SURFACE_VELOCITY)
+    np.testing.assert_array_equal(mesh_properties[[sphere, open_shape]], 0)
 
 
 def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     vertices, faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
 
-    mesh = _CountingMesh(vertices, faces, compute_inertia=False)
+    mesh = _CountingMesh(vertices, faces, compute_inertia=False, enable_surface_velocity=True)
     cfg = newton.ModelBuilder.ShapeConfig(
         density=0.0,
         has_shape_collision=False,
@@ -1630,6 +1627,7 @@ def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     mesh_properties = model._shape_mesh_properties.numpy()
     test.assertFalse(int(mesh_properties[shape]) & MeshProperties.WATERTIGHT)
     test.assertEqual(mesh.watertight_query_count, 0)
+    test.assertIsNone(CollisionPipeline(model).contacts().rigid_contact_surface_velocity)
 
 
 def test_resolve_mesh_sign_method_from_properties(test, device):
@@ -1932,15 +1930,22 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
         if scene == "heightfield_box":
             first = builder.add_shape_heightfield(heightfield=heightfield, cfg=cfg)
         elif scene == "mesh_box":
-            mesh = newton.Mesh.create_box(1.0, 1.0, 0.1)
-            first = builder.add_shape_mesh(-1, mesh=mesh, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1)), cfg=cfg)
+            # A tilted box over the diagonal also exercises coplanar edge metadata.
+            vertices = [(-0.2, -0.2, 0), (0.2, -0.2, 0), (0.2, 0.2, 0), (-0.2, 0.2, 0)]
+            mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+            first = builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
         elif scene == "plane_mesh":
             first = builder.add_ground_plane()
         else:
             first = builder.add_shape_capsule(-1, radius=0.1, half_height=0.5, xform=capsule_xform, cfg=cfg)
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09)))
+        pose = wp.transform(wp.vec3(0.0, 0.0, 0.09))
+        if scene == "mesh_box":
+            pose = wp.transform((0.0, 0.0, 0.002), wp.quat_rpy(0.0, 0.1, 0.0))
+        body = builder.add_body(xform=pose)
         if scene == "plane_mesh":
             second = builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1), cfg=cfg)
+        elif scene == "mesh_box":
+            second = builder.add_shape_box(body, hx=0.085, hy=0.03, hz=0.005)
         else:
             second = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
@@ -1966,6 +1971,9 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(model.state(), contacts)
                 contact_counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+                if scene == "mesh_box":
+                    normals = contacts.rigid_contact_normal.numpy()[: contact_counts[-1]]
+                    np.testing.assert_allclose(normals[:, :2], 0.0, atol=1e-5)
             test.assertGreater(contact_counts[0], 0)
             test.assertEqual(contact_counts[1], contact_counts[0])
 
@@ -3857,6 +3865,9 @@ class TestShapePairsMaxScaling(unittest.TestCase):
                 contacts = pipeline.contacts()
 
                 self.assertEqual(pipeline.narrow_phase.max_mesh_mesh_pairs, 1)
+                # A mesh-only pipeline still needs reducer capacity, but can skip
+                # the mesh-versus-convex triangle buffer and its kernels.
+                self.assertIsNone(pipeline.narrow_phase.triangle_pairs)
                 pipeline.collide(model.state(), contacts)
                 self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
@@ -4450,7 +4461,78 @@ def test_mesh_convex_midphase_queries_margin_shell(test, device):
     test.assertGreater(contact_count, 0)
 
 
-def test_rigid_mesh_contacts_export_surface_velocity(test, device):
+def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
+    """Find the same triangles with one thread per query as with one tiled block per query."""
+    rng = np.random.default_rng(3)
+    cfg = newton.ModelBuilder.ShapeConfig(margin=0.002, gap=0.004)
+    builder = newton.ModelBuilder()
+    # A wavy plate, plus a wall whose bounds cover queries that touch none of its triangles.
+    n = 12
+    gx, gy = np.meshgrid(np.linspace(-1.5, 1.5, n + 1), np.linspace(-1.5, 1.5, n + 1))
+    plate = np.c_[gx.ravel(), gy.ravel(), 0.02 * np.sin(4.0 * gx.ravel()) * np.cos(3.0 * gy.ravel())]
+    quads = np.array(
+        [
+            (j * (n + 1) + i, j * (n + 1) + i + 1, (j + 1) * (n + 1) + i + 1, (j + 1) * (n + 1) + i)
+            for j in range(n)
+            for i in range(n)
+        ]
+    )
+    indices = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    builder.add_shape_mesh(body=-1, mesh=newton.Mesh(plate.astype(np.float32), indices.astype(np.int32)), cfg=cfg)
+    wall = newton.Mesh.create_box(0.02, 1.5, 0.3, compute_inertia=False)
+    builder.add_shape_mesh(body=-1, xform=wp.transform((1.5, 0.0, 0.3), wp.quat_identity()), mesh=wall, cfg=cfg)
+    hull = newton.Mesh.create_cylinder(0.03, 0.01, compute_inertia=False)
+    for k in range(64):
+        x, y = rng.uniform(-1.45, 1.45, 2)
+        q = wp.quat_rpy(*rng.uniform(-0.4, 0.4, 3))
+        body = builder.add_body(xform=wp.transform((x, y, rng.uniform(0.0, 0.08)), q))
+        kind = k % 4
+        if kind == 0:
+            builder.add_shape_sphere(body, radius=0.03, cfg=cfg)
+        elif kind == 1:
+            builder.add_shape_box(body, hx=0.03, hy=0.02, hz=0.025, cfg=cfg)
+        elif kind == 2:
+            builder.add_shape_cylinder(body, radius=0.03, half_height=0.04, cfg=cfg)
+        else:
+            builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+    # A slab over much of the plate overlaps too many triangles for one thread.
+    slab = builder.add_body(xform=wp.transform((0.0, 0.0, 0.03), wp.quat_identity()))
+    builder.add_shape_box(slab, hx=0.8, hy=0.8, hz=0.01, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=8192)
+    narrow = pipeline.narrow_phase
+    contacts = pipeline.contacts()
+
+    def triangles(blocks):
+        narrow.num_tile_blocks = blocks
+        pipeline.collide(state, contacts)
+        pair_count = int(narrow.shape_pairs_mesh_count.numpy()[0])
+        count = int(narrow.triangle_pairs_count.numpy()[0])
+        found = {tuple(t) for t in narrow.triangle_pairs.numpy()[:count]}
+        test.assertEqual(len(found), count)
+        return pair_count, found
+
+    blocks = 2
+    pair_count, per_thread = triangles(blocks)
+    # Past one query per block, the per-thread kernel runs and defers the slab to a warp.
+    test.assertGreater(pair_count, blocks)
+    deferred = int(narrow._midphase_deferred_count.numpy()[0])
+    test.assertGreater(deferred, 0)
+    test.assertLess(deferred, pair_count)
+    # Give the narrow launch one warp per pair, including the slab.
+    ratio = narrow._midphase_narrow_ratio
+    direct_count, direct = triangles((pair_count + ratio - 1) // ratio)
+    test.assertEqual(direct_count, pair_count)
+    test.assertEqual(int(narrow._midphase_deferred_count.numpy()[0]), 0)
+    test.assertEqual(direct, per_thread)
+    tiled_pair_count, tiled = triangles(pair_count)
+    test.assertEqual(tiled_pair_count, pair_count)
+    test.assertGreater(len(per_thread), 0)
+    test.assertEqual(per_thread, tiled)
+
+
+def test_rigid_mesh_contacts_export_surface_velocity(test, device, convex=False):
     """Transform and export a varying mesh velocity field at contacts."""
     vertices = np.array(
         [
@@ -4462,6 +4544,11 @@ def test_rigid_mesh_contacts_export_surface_velocity(test, device):
         dtype=np.float32,
     )
     indices = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+    if convex:
+        hull = newton.Mesh.create_box(1.0, 1.0, 0.1, duplicate_vertices=True)
+        vertices = hull.vertices.copy()
+        vertices[:, 2] -= 0.1
+        indices = hull.indices
     mesh = newton.Mesh(vertices, indices, compute_inertia=False, enable_surface_velocity=True)
     mesh_xform = wp.transform(
         wp.vec3(0.4, -0.3, 0.0),
@@ -4472,7 +4559,10 @@ def test_rigid_mesh_contacts_export_surface_velocity(test, device):
     velocity_local = vertices.copy()
 
     builder = newton.ModelBuilder()
-    mesh_shape = builder.add_shape_mesh(body=-1, xform=mesh_xform, mesh=mesh, scale=mesh_scale)
+    add_mesh = builder.add_shape_convex_hull if convex else builder.add_shape_mesh
+    mesh_shape = add_mesh(body=-1, xform=mesh_xform, mesh=mesh, scale=mesh_scale)
+    disabled_cfg = builder.ShapeConfig(has_shape_collision=False, has_particle_collision=False)
+    disabled_shape = add_mesh(body=-1, xform=mesh_xform, mesh=mesh, scale=mesh_scale, cfg=disabled_cfg)
     sphere_body = builder.add_body(xform=wp.transform(wp.vec3(*contact_point_world[:2], 0.09), wp.quat_identity()))
     sphere_shape = builder.add_shape_sphere(
         body=sphere_body,
@@ -4481,23 +4571,27 @@ def test_rigid_mesh_contacts_export_surface_velocity(test, device):
     model = builder.finalize(device=device)
     mesh.mesh.velocities.assign(velocity_local)
 
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
-    contacts = pipeline.contacts()
-    pipeline.collide(model.state(), contacts)
+    pairs = wp.array([(disabled_shape, sphere_shape)], dtype=wp.vec2i, device=device)
+    for mode, selected, filtered in (("nxn", mesh_shape, None), ("explicit", disabled_shape, pairs)):
+        pipeline = newton.CollisionPipeline(model, broad_phase=mode, shape_pairs_filtered=filtered)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
 
-    count = int(contacts.rigid_contact_count.numpy()[0])
-    test.assertGreater(count, 0)
-    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
-    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
-    point0 = contacts.rigid_contact_point0.numpy()[:count]
-    point1 = contacts.rigid_contact_point1.numpy()[:count]
-    contact_velocity = contacts.rigid_contact_surface_velocity.numpy()[:count]
-    for i in range(count):
-        mesh_point = point1[i] if shape1[i] == mesh_shape else point0[i]
-        expected_mesh_velocity = mesh_point - np.array([0.4, -0.3, 0.0], dtype=np.float32)
-        expected = expected_mesh_velocity if shape1[i] == mesh_shape else -expected_mesh_velocity
-        test.assertIn(sphere_shape, (shape0[i], shape1[i]))
-        np.testing.assert_allclose(contact_velocity[i], expected, atol=1.0e-6)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+        shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+        point0 = contacts.rigid_contact_point0.numpy()[:count]
+        point1 = contacts.rigid_contact_point1.numpy()[:count]
+        test.assertIsNotNone(contacts.rigid_contact_surface_velocity)
+        contact_velocity = contacts.rigid_contact_surface_velocity.numpy()[:count]
+        for i in range(count):
+            mesh_point = point1[i] if shape1[i] == selected else point0[i]
+            expected_mesh_velocity = mesh_point - np.array([0.4, -0.3, 0.0], dtype=np.float32)
+            expected = expected_mesh_velocity if shape1[i] == selected else -expected_mesh_velocity
+            test.assertIn(sphere_shape, (shape0[i], shape1[i]))
+            test.assertIn(selected, (shape0[i], shape1[i]))
+            np.testing.assert_allclose(contact_velocity[i], expected, atol=1.0e-6)
 
 
 add_function_test(
@@ -4505,6 +4599,15 @@ add_function_test(
     "test_rigid_mesh_contacts_export_surface_velocity",
     test_rigid_mesh_contacts_export_surface_velocity,
     devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestMeshConvexMidphase,
+    "test_rigid_convex_contacts_export_surface_velocity",
+    test_rigid_mesh_contacts_export_surface_velocity,
+    devices=get_test_devices(),
+    convex=True,
 )
 
 
@@ -6003,6 +6106,14 @@ add_function_test(
     TestMeshConvexMidphase,
     "test_mesh_convex_midphase_queries_margin_shell",
     test_mesh_convex_midphase_queries_margin_shell,
+    devices=get_cuda_test_devices(),
+    check_output=False,
+)
+
+add_function_test(
+    TestMeshConvexMidphase,
+    "test_mesh_convex_midphase_per_thread_matches_tiled",
+    test_mesh_convex_midphase_per_thread_matches_tiled,
     devices=get_cuda_test_devices(),
     check_output=False,
 )

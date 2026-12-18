@@ -1682,6 +1682,13 @@ Example (mesh SDF workflow):
 
 The builder's ``rigid_gap`` (default 0.1) applies to shapes without explicit ``gap``. Alternatively, use ``builder.default_shape_cfg.gap``.
 
+For small parts, the default pair gap of 0.2 m can trigger expensive BVH
+queries between many separated meshes. Choose the gap based on the detection
+distance you need and how far the surfaces can move toward each other between
+collision updates. For example, if a 4 mm pair gap is sufficient, set
+``builder.rigid_gap = 0.002`` before adding both shapes. For varying speeds,
+consider :ref:`speculative-contacts`.
+
 .. _speculative-contacts:
 
 Speculative contacts (velocity-adapted gaps)
@@ -2847,8 +2854,9 @@ argument on :class:`~CollisionPipeline` selects one of three modes:
   travelling with one body's translation, then overwrite
   each matched contact's body-frame contact points (``point0``/``point1``),
   offsets (``offset0``/``offset1``), and world-frame ``normal`` with the
-  saved previous-frame values when the contact is penetrating and the saved
-  witnesses remain within the position threshold of the fresh witnesses.
+  saved previous-frame values when the margin-adjusted gap is at most the
+  position threshold and both saved witnesses remain within that threshold
+  of the fresh witnesses.
   The remaining contact fields
   (``shape0``/``shape1``, ``margin0``/``margin1``) are either key-derived
   or per-shape constants and so are already identical for a matched
@@ -2942,7 +2950,10 @@ narrow-phase geometry. A travelling contact can retain its match index and
 solver history even when its material witnesses move around a rolling or
 spinning body. If either transported witness lies farther than
 ``contact_matching_pos_threshold`` from its fresh contact point, replay keeps
-the fresh geometry. Matched separated contacts also keep fresh geometry.
+the fresh geometry. It also keeps fresh geometry when the gap along the fresh
+normal, after subtracting both contact margins, exceeds that same threshold.
+Lowering this threshold also narrows the matching radius and the allowed
+witness drift, so contacts can lose their friction history sooner.
 The retained geometry becomes the saved history for the next frame.
 A contact is reported as broken when neither matching rule accepts a previous
 contact or the normal threshold fails. One-to-one matching can also reject a
