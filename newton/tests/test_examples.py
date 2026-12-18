@@ -2149,6 +2149,13 @@ add_example_test(
 )
 add_example_test(
     TestMultiphysicsExamples,
+    name="multiphysics.example_franka_bottle_squeeze",
+    devices=cuda_test_devices,
+    test_options={"num-frames": 60, "requires": ("git", "trimesh", "collada")},
+    use_viewer=True,
+)
+add_example_test(
+    TestMultiphysicsExamples,
     name="multiphysics.example_franka_cable_ik_pick_place",
     devices=cuda_test_devices,
     test_options={"requires": ("git", "trimesh", "collada", *MUJOCO_MODULES)},

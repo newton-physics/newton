@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
+from ...core.reset import mesh_reset_worlds
 from ...core.reset import reset_world_selected as _reset_world_selected
 from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
@@ -422,6 +423,10 @@ class SolverEntry:
     attribute_local_to_global: dict[Model.AttributeFrequency | str, wp.array]
     attribute_owned_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]]
     in_place: bool
+    mesh_state_attributes: tuple[str, ...] = ()
+    mesh_history_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]] = field(
+        default_factory=dict
+    )
     state_0: State | None = None
     state_1: State | None = None
     state_tmp: State | None = None
@@ -454,6 +459,8 @@ _RESET_RECONCILABLE_FREQUENCIES = frozenset(
     {
         Model.AttributeFrequency.BODY,
         Model.AttributeFrequency.PARTICLE,
+        Model.AttributeFrequency.TRIANGLE,
+        Model.AttributeFrequency.EDGE,
         Model.AttributeFrequency.JOINT,
         Model.AttributeFrequency.SHAPE,
         Model.AttributeFrequency.JOINT_COORD,
@@ -599,7 +606,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
         self._reset_state_attributes = self._build_reset_state_attributes()
+        self._mesh_state_attributes = {
+            name: frequency
+            for name, (frequency, _) in self._reset_state_attributes.items()
+            if frequency in (model.AttributeFrequency.TRIANGLE, model.AttributeFrequency.EDGE)
+        }
         self._reset_input_attributes = self._build_reset_input_attributes()
+        self._mesh_world_conflicts: dict[Model.AttributeFrequency, np.ndarray] = {}
         self._reset_row_world = self._build_reset_row_world_maps()
         self._full_reset_world_mask = wp.ones(model.world_count + 1, dtype=wp.bool, device=model.device)
         self._entry_configs = list(entries)
@@ -625,6 +638,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._shape_owner = self._build_owner_map(model.shape_count, [e.shapes for e in self._entry_configs])
 
         self._build_entries()
+        self._required_mesh_state = {
+            name: (
+                model._attribute_frequency_count(self._mesh_state_attributes[name]),
+                _nested_attribute_value(entry.state_0, name).dtype,
+            )
+            for entry in self._entries.values()
+            for name in entry.mesh_state_attributes
+        }
+        self._nondifferentiable_mesh_state = {
+            name
+            for entry in self._entries.values()
+            if getattr(entry.solver, "_coupling_mesh_state_requires_no_grad", False)
+            for name in entry.mesh_state_attributes
+        }
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -698,6 +725,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             name: frequency for name, (frequency, flag) in self._reset_state_attributes.items() if flag is not None
         }
         attributes.update(_RESET_FORCE_INPUT_FREQUENCIES)
+        attributes.update(self._mesh_state_attributes)
         return attributes
 
     @staticmethod
@@ -731,6 +759,15 @@ class SolverCoupled(SolverBase, CouplingInterface):
         result = {}
         for item_frequency in required:
             count = int(model._attribute_frequency_count(item_frequency))
+            if item_frequency in (frequency.TRIANGLE, frequency.EDGE):
+                if count:
+                    indices = model.tri_indices if item_frequency == frequency.TRIANGLE else model.edge_indices
+                    worlds, conflicts = mesh_reset_worlds(indices, model.particle_world)
+                    result[item_frequency] = worlds
+                    self._mesh_world_conflicts[item_frequency] = conflicts
+                else:
+                    result[item_frequency] = wp.empty(0, dtype=wp.int32, device=model.device)
+                continue
             row_world = direct.get(item_frequency)
             if isinstance(row_world, wp.array):
                 result[item_frequency] = row_world
@@ -776,6 +813,50 @@ class SolverCoupled(SolverBase, CouplingInterface):
             local = [mapping[int(index)] for index in indices if mapping[int(index)] >= 0]
         return wp.array(local, dtype=int, device=self.model.device)
 
+    def _mesh_vertex_owners(self) -> dict[Model.AttributeFrequency, np.ndarray]:
+        """Map mesh corners to entry indices once, independent of masses, flags and proxy visibility."""
+        if not self._mesh_state_attributes:
+            return {}
+        model = self.model
+        owners = np.asarray(self._particle_owner, dtype=np.int32)
+        result = {}
+        for frequency in set(self._mesh_state_attributes.values()):
+            if not model._attribute_frequency_count(frequency):
+                continue
+            indices = model.tri_indices if frequency == model.AttributeFrequency.TRIANGLE else model.edge_indices
+            corners = indices.numpy()
+            # Distinguish absent boundary corners from real but unassigned particles (-1).
+            result[frequency] = np.where(corners < 0, -2, owners[np.maximum(corners, 0)])
+        return result
+
+    def _set_mesh_view_ownership(
+        self,
+        view: ModelView,
+        entry_index: int,
+        frequency: Model.AttributeFrequency,
+        owners: np.ndarray,
+        global_ids: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Set view-local history masks and return full and history ownership for reset and step."""
+        owners = owners[global_ids]
+        mine = owners == entry_index
+        touches = mine.any(axis=1) & (global_ids >= 0)
+        shared = touches & ((owners >= 0) & ~mine).any(axis=1)
+        # Unassigned vertices are fixed in the view. A wholly unassigned row stays with the parent.
+        owned = touches & ~shared
+        kind = "triangle" if frequency == Model.AttributeFrequency.TRIANGLE else "edge"
+        object.__setattr__(view, f"_{kind}_state_owned", wp.array(owned, dtype=wp.bool, device=self.model.device))
+        # Boundary edges with missing opposite corners cannot form bending hinges.
+        split = np.flatnonzero(shared & (owners != -2).all(axis=1))
+        object.__setattr__(view, f"_{kind}_state_split", split)
+        # Particle views retain the full triangle and edge order. Share the
+        # parent reset map, validating only histories managed by this entry.
+        conflicts = self._mesh_world_conflicts[frequency]
+        reset_worlds = self._reset_row_world[frequency], conflicts[owned[conflicts]]
+        object.__setattr__(view, f"_{kind}_state_worlds", reset_worlds)
+        full = owned & (owners != -1).all(axis=1)
+        return full, owned
+
     def _build_entries(self) -> None:
         model = self.model
         device = model.device
@@ -787,6 +868,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         any_body_owner = any(owner >= 0 for owner in self._body_owner)
         any_particle_owner = any(owner >= 0 for owner in self._particle_owner)
         any_joint_owner = any(owner >= 0 for owner in self._joint_owner)
+        mesh_vertex_owners = self._mesh_vertex_owners()
 
         for idx, cfg in enumerate(self._entry_configs):
             self._solver_order.append(cfg.name)
@@ -885,9 +967,29 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 for frequency, projection in attribute_projections.items()
             }
             attribute_owned_rows = {}
+            mesh_history_rows = {}
             for frequency in self._reset_row_world:
                 projection = attribute_projections.get(frequency)
                 if projection is None:
+                    continue
+                if frequency in mesh_vertex_owners and projection.local_to_global:
+                    global_ids = np.asarray(projection.local_to_global, dtype=np.int32)
+                    full, owned = self._set_mesh_view_ownership(
+                        view, idx, frequency, mesh_vertex_owners[frequency], global_ids
+                    )
+                    # Keep full ownership for generic reset attributes. Reuse their
+                    # scatter indices when the history covers exactly the same rows.
+                    selections = [(full, attribute_owned_rows)]
+                    if not np.array_equal(full, owned):
+                        selections.append((owned, mesh_history_rows))
+                    for mask, rows in selections:
+                        local = np.flatnonzero(mask)
+                        if not local.size:
+                            continue
+                        rows[frequency] = (
+                            wp.array(local, dtype=int, device=device),
+                            wp.array(global_ids[local], dtype=int, device=device),
+                        )
                     continue
                 owned_pairs = []
                 for global_id in self._entry_owned_rows(cfg, frequency, joint_q_indices, joint_qd_indices):
@@ -943,7 +1045,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 attribute_projections=attribute_projections,
                 attribute_local_to_global=attribute_local_to_global,
                 attribute_owned_rows=attribute_owned_rows,
+                mesh_history_rows=mesh_history_rows,
                 in_place=bool(cfg.in_place),
+                mesh_state_attributes=getattr(solver, "_coupling_mesh_state_attributes", ()),
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
@@ -2952,6 +3056,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             state_in: Parent-model state to distribute into entry-local states.
             dt: Time step metadata forwarded to coupling input-state hooks.
         """
+        self._validate_mesh_state(state_in, "state_in", check_grad=False)
         self._distribute_state(state_in, dt=dt)
         self._entry_output_state_valid = False
 
@@ -2964,7 +3069,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """Reset coupled sub-solvers and clear coupled-solver transient state.
 
         Generic reconciliation of registered ``STATE`` attributes is limited
-        to body, particle, joint, shape, joint-coordinate, joint-DOF, and
+        to body, particle, triangle, edge, joint, shape, joint-coordinate, joint-DOF, and
         joint-constraint frequencies, whose rows have explicit entry
         ownership. Other frequencies require coupler-specific parent
         reconciliation.
@@ -2982,15 +3087,28 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if state is None:
             raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
+        reset_positions = flags is None or bool(flags & StateFlags.PARTICLE_Q)
+        self._validate_mesh_state(state, "state", check_grad=reset_positions)
 
         output_state_was_valid = self._entry_output_state_valid
         reset_world_mask = self._full_reset_world_mask if world_mask is None else world_mask
         self._distribute_reset_state(state, reset_world_mask)
         for entry in self._entries.values():
             entry.solver.reset(entry.state_0, world_mask=world_mask, flags=flags)
-            self._sync_entry_reset_state(entry, reset_world_mask, flags)
 
         self._reconcile_reset_state(state, reset_world_mask, flags)
+        for entry in self._entries.values():
+            # Only the merged parent has both the owners' resets and the
+            # original unassigned rows. Refresh partial views before mirroring
+            # their input to the output buffer.
+            if (
+                reset_positions
+                and self._required_mesh_state
+                and entry.particle_indices.size < self.model.particle_count
+            ):
+                self._distribute_mesh_state(state, entry, reset_world_mask=reset_world_mask)
+            self._sync_entry_reset_state(entry, reset_world_mask, flags)
+
         self._reset_coupling_state(state, world_mask=world_mask, flags=flags)
         if world_mask is None:
             self._clear_entry_contact_buffers()
@@ -3020,6 +3138,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        if self._required_mesh_state:
+            self._validate_mesh_state(state_in, "state_in")
+            if state_out is not state_in:
+                self._validate_mesh_state(state_out, "state_out")
         self._distribute_state(state_in, dt=dt)
         self._active_observables = observables
         try:
@@ -3028,6 +3150,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             self._active_observables = None
         # External force inputs are never written to the output state.
         _copy_state(state_in, state_out, copy_forces=False)
+        if state_in is not state_out:
+            for name in self._mesh_state_attributes:
+                src = _nested_attribute_value(state_in, name)
+                dst = _nested_attribute_value(state_out, name)
+                if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                    wp.copy(dst, src)
         self._reconcile_state(state_out)
         if observables is not None:
             self._reconcile_observables(observables)
@@ -3097,9 +3225,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         world_mask: wp.array[wp.bool],
         src: wp.array[Any],
         dst: wp.array[Any],
+        *,
+        mesh_history: bool = False,
     ) -> None:
         """Copy selected entry-owned rows into a parent state."""
         owned_rows = entry.attribute_owned_rows.get(frequency)
+        if mesh_history:
+            owned_rows = entry.mesh_history_rows.get(frequency, owned_rows)
         row_world = self._reset_row_world.get(frequency)
         if owned_rows is None or row_world is None:
             return
@@ -3249,6 +3381,49 @@ class SolverCoupled(SolverBase, CouplingInterface):
             notify_flags |= _sync_free_root_joint_state(entry, entry.state_0)
             self._notify_input_state_update(entry, notify_flags, iteration_restart=True)
 
+    def _validate_mesh_state(self, state: State, label: str, *, check_grad: bool = True) -> None:
+        """Check active parent histories before modifying any reusable entry buffers."""
+        for name, (count, dtype) in self._required_mesh_state.items():
+            value = _nested_attribute_value(state, name)
+            if (
+                not isinstance(value, wp.array)
+                or value.shape != (count,)
+                or value.dtype != dtype
+                or value.device != self.model.device
+            ):
+                raise ValueError(
+                    f"{label} requires mesh history '{name}' with shape ({count},) and dtype {dtype.__name__} "
+                    f"on {self.model.device}."
+                )
+            if check_grad and value.requires_grad and name in self._nondifferentiable_mesh_state:
+                raise ValueError(f"Mesh history '{name}' in {label} does not support differentiation.")
+
+        # Entry buffers inherit model flags, so they cannot detect a parent state's gradient request.
+        if check_grad and self._nondifferentiable_mesh_state:
+            if state.particle_q is not None and state.particle_q.requires_grad:
+                raise ValueError(f"Active mesh history does not support differentiation of {label}.particle_q.")
+
+    def _distribute_mesh_state(
+        self, state_in: State, entry: SolverEntry, *, reset_world_mask: wp.array[wp.bool] | None = None
+    ) -> None:
+        """Gather active history for a step or refresh selected rows in all views after reset."""
+        # A proxy can expose another entry's history even if its own solver never reads it.
+        names = entry.mesh_state_attributes if reset_world_mask is None else self._required_mesh_state
+        world_mask = self._full_reset_world_mask if reset_world_mask is None else reset_world_mask
+        for name in names:
+            src = _nested_attribute_value(state_in, name)
+            dst = _nested_attribute_value(entry.state_0, name)
+            if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                self._launch_reset_view_kernel(
+                    _copy_reset_view_rows_kernel,
+                    entry,
+                    self._mesh_state_attributes[name],
+                    world_mask,
+                    True,
+                    src,
+                    dst,
+                )
+
     def _distribute_state(
         self,
         state_in: State,
@@ -3260,6 +3435,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+            if entry.mesh_state_attributes:
+                self._distribute_mesh_state(state_in, entry)
             self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:
@@ -3267,6 +3444,18 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             if entry.state_1 is None:
                 continue
+            for name in entry.mesh_state_attributes:
+                src = _nested_attribute_value(entry.state_1, name)
+                dst = _nested_attribute_value(state_out, name)
+                if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                    self._launch_reset_owned_scatter(
+                        entry,
+                        self._mesh_state_attributes[name],
+                        self._full_reset_world_mask,
+                        src,
+                        dst,
+                        mesh_history=True,
+                    )
             if entry.body_indices.shape[0] > 0 and entry.state_1.body_q is not None and state_out.body_q is not None:
                 wp.launch(
                     _scatter_body_state_mapped,
@@ -3348,7 +3537,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 dst = _nested_attribute_value(state_out, name)
                 if not isinstance(src, wp.array) or not isinstance(dst, wp.array):
                     continue
-                self._launch_reset_owned_scatter(entry, frequency, world_mask, src, dst)
+                self._launch_reset_owned_scatter(
+                    entry, frequency, world_mask, src, dst, mesh_history=name in entry.mesh_state_attributes
+                )
 
     # ------------------------------------------------------------------
     # Generic proxy implementation
