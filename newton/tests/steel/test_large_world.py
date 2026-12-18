@@ -696,6 +696,35 @@ class TestSteelLocalD6(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, field):
                 solver.step(state, out, control, None, 0.01)
 
+    def test_local_joint_rejects_static_endpoints(self):
+        """Fixed and kinematic links have no response, so local joints cannot attach to them."""
+        options = {"articulated_contact_response": "propagation", "local_d6": "ordered"}
+        for kind in ("fixed", "kinematic"):
+            with self.subTest(kind=kind):
+                b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                if kind == "fixed":
+                    parent = b.add_link()
+                    b.add_articulation([b.add_joint_fixed(-1, parent)])
+                else:
+                    parent = b.add_body(is_kinematic=True)
+                child = b.add_body()
+                b.add_joint_d6(parent, child)
+                with self.assertRaisesRegex(ValueError, "dynamic endpoints"):
+                    SolverSteel(b.finalize(device="cpu"), **options)
+
+        # A retarget onto a kinematic free body detaches the joint instead.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a, c = b.add_body(), b.add_body()
+        carrier = b.add_body(is_kinematic=True)
+        joint = b.add_joint_d6(a, c)
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, **options)
+        state = m.state()
+        endpoints = wp.array([(a, carrier)] * m.joint_count, dtype=wp.vec2i, device=m.device)
+        self.assertFalse(solver.set_local_joint_endpoints(state, endpoints).numpy()[joint])
+        endpoints = wp.array([(a, c)] * m.joint_count, dtype=wp.vec2i, device=m.device)
+        self.assertTrue(solver.set_local_joint_endpoints(state, endpoints).numpy()[joint])
+
     def test_local_joint_islands(self):
         """Joints sharing a link see prior impulses even when the tree walk is deferred."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -904,6 +933,7 @@ class TestSteelLocalD6(unittest.TestCase):
         self.assertTrue(status.numpy()[-1])
         wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0, 1])
+        group = m.shape_collision_group.numpy()[-1]
         active.assign(np.array([True, True, False]))
         solver.set_articulation_activity(a, active)
         self.assertTrue(m.joint_enabled.numpy()[-1])
@@ -912,13 +942,13 @@ class TestSteelLocalD6(unittest.TestCase):
         for _ in range(8):
             wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(a.body_q.numpy()[2], saved)
-        self.assertNotEqual(m.shape_collision_group.numpy()[-1], 0)
+        self.assertEqual(m.shape_collision_group.numpy()[-1], group)
         self.assertFalse(
             solver.set_local_joint_endpoints(a, wp.array(endpoints, dtype=wp.vec2i, device=m.device)).numpy()[-1]
         )
         active.fill_(True)
         solver.set_articulation_activity(a, active)
-        self.assertNotEqual(m.shape_collision_group.numpy()[-1], 0)
+        self.assertEqual(m.shape_collision_group.numpy()[-1], group)
         wp.capture_launch(capture.graph)
         self.assertTrue(solver._sleeping.body_awake.numpy()[2])
         for _ in range(20):
@@ -1020,6 +1050,11 @@ class TestSteelLocalD6(unittest.TestCase):
         np.testing.assert_array_equal(result.numpy()[-3:], False)
         np.testing.assert_allclose(out.body_qd.numpy()[:, 0], [0.01, 0, 0, 0, 0, 0], atol=2e-6)
         np.testing.assert_array_equal(m.joint_enabled.numpy()[-3:], True)
+        # A valid request reattaches the rejected joints.
+        data[-3:] = [[0, 1], [2, 3], [1, 2]]
+        pairs.assign(data)
+        np.testing.assert_array_equal(step().numpy()[-3:], True)
+        np.testing.assert_allclose(out.body_qd.numpy()[:, 0], [0.0025] * 4 + [0, 0], atol=2e-6)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_local_hinge_fan(self):
@@ -1271,6 +1306,8 @@ class TestSteelRuntimeMembership(unittest.TestCase):
                     for index in (1, 0):
                         active = wp.array([index == 0, index == 1], dtype=bool, device=device)
                         solver.set_articulation_activity(a, active)
+                        # The edit keeps the approach speed, so only the row can stop the joint.
+                        self.assertAlmostEqual(a.joint_qd.numpy()[index], -0.1, delta=1.0e-7)
                         solver.step(a, z, control, None, 0.01)
                         solver.check_constraint_capacity()
                         velocity = z.joint_qd.numpy()[index]

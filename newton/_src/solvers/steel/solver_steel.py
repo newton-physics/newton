@@ -2955,6 +2955,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Both local modes support optional position stops on free axes.
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
+                Both endpoints must be dynamic; anchor fixed links to the world (-1). Kinematic
+                endpoints are rejected because local rows do not include prescribed motion.
                 Tree-owned D6 joints retain their generalized coordinates.
                 With ``"islands"``, group later colors by shared links and defer tree propagation
                 until the batch ends. Different links of one tree may need more iterations.
@@ -4837,6 +4839,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         with ``local_d6_child_trees``. World anchors stay fixed. The original joint frames,
         drives, limits and collision exclusions remain in effect. Author movable
         attachments with ``collision_filter_parent=False``.
+
+        Kinematic bodies are not valid endpoints.
 
         Call once before capturing the solve or include the edits in the graph.
         Invalid requests disable the joint and leave its previous endpoints in

@@ -802,6 +802,9 @@ class LocalD6:
         for a, b in zip(parents, children, strict=True):
             if owner[b] < 0 or (a >= 0 and owner[a] < 0):
                 raise ValueError("local_d6 requires articulated or free endpoints")
+            # Fixed and kinematic links have no response rows or slots in the body map.
+            if plan.response_dof_count[owner[b]] == 0 or (a >= 0 and plan.response_dof_count[owner[a]] == 0):
+                raise ValueError("local_d6 requires dynamic endpoints; anchor fixed links to the world (-1)")
             if a >= 0 and (a == b or plan.articulation_world[owner[a]] != plan.articulation_world[owner[b]]):
                 raise ValueError("local_d6 requires distinct links in the same world")
         pairs = list(zip(parents.tolist(), children.tolist(), strict=True))
@@ -824,11 +827,12 @@ class LocalD6:
                     or art >= m.articulation_count
                     or art == parent
                     or plan.is_free_rigid[art]
+                    or plan.response_dof_count[art] == 0
                     or plan.articulation_world[art] != plan.articulation_world[child]
                     for art in choices
                 ):
                     raise ValueError(
-                        "local_d6_child_trees requires non-free child trees distinct from the parent in the same world"
+                        "local_d6_child_trees requires dynamic, non-free child trees distinct from the parent in the same world"
                     )
                 resources[i] = (parent, *choices)
         groups = color_constraints(resources)
@@ -852,6 +856,9 @@ class LocalD6:
         attached = np.zeros(m.joint_count, dtype=bool)
         attached[indices] = True
         self.attached = wp.array(attached, dtype=bool, device=m.device)
+        # Retargets may move an endpoint only between dynamic free bodies.
+        free = (plan.is_free_rigid != 0) & (plan.response_dof_count > 0)
+        self.free = wp.array(free.astype(np.int32), dtype=wp.int32, device=m.device)
         self.use_runs = batch_links
         for group in groups:
             trees = {}
@@ -1022,7 +1029,7 @@ class LocalD6:
                 self.candidates,
                 endpoints,
                 s._body_to_articulation,
-                s._is_free_rigid,
+                self.free,
                 s._articulation_model_world,
                 s._slot_bodies,
                 m.joint_q_start,

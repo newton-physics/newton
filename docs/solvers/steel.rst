@@ -260,6 +260,8 @@ Standalone and temporary joints
 
 Author a D6 joint after the owning trees. Leave it out of
 ``add_articulation`` and pass ``local_d6="ordered"`` with propagation enabled.
+Both endpoints must be dynamic: anchor a fixed link to the world (parent -1);
+kinematic endpoints are not supported.
 Empty axis lists lock both frames. Add an angular axis for a hinge
 or a linear axis for a slider. Set the joint's entry in ``model.joint_enabled``
 on the device before stepping to attach or release it during graph replay.
