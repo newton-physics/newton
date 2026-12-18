@@ -123,6 +123,14 @@ _ANYMAL_TEXTURE_WITHOUT_UVS_WARNING_RE = (
     r"[^\n]*[/\\]base\.dae has a texture but no UVs; texture will be ignored\.\n"
     r"  parse_shapes\(link, visuals, density=0\.0, just_visual=True, visible=not hide_visuals\)\n?"
 )
+_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE = (
+    r"^Warning: Orthographic camera /OmniverseKit_(?:Front|Top|Right) is not supported; skipping\.\n?"
+)
+_MUJOCO_SOLVER_LIMIT_OUTPUT_RE = (
+    r"^solver iterations limit reached - please increase iterations beyond \d+\n"
+    r"To disable the print warning: m\.opt\.warn_overflow &= ~mjw\.OverflowType\.ITERATIONS "
+    r"\(or = 0 for all\)\n?"
+)
 _EXAMPLE_ALLOW_OUTPUT_REGEXES = [
     (PXR_WORK_THREAD_LIMIT_OUTPUT_RE, "stderr"),
     (NEWTON_ASSET_DOWNLOAD_OUTPUT_RE, "stdout"),
@@ -1080,7 +1088,11 @@ add_example_test(
 )
 
 
-class TestRobotExamples(unittest.TestCase):
+class TestRobotExamples(NewtonTestCase):
+    pass
+
+
+class TestRobotExampleBehavior(unittest.TestCase):
     def test_g1_kamino_velocity_validation(self):
         """Reject moving bodies even when Warp extracts a lambda from source."""
         from newton.examples.robot.example_robot_g1 import Example  # noqa: PLC0415
@@ -1130,7 +1142,7 @@ def _test_robot_cartpole_capture_matches_eager(test, device):
 
 
 add_function_test(
-    TestRobotExamples,
+    TestRobotExampleBehavior,
     "test_robot_cartpole_capture_matches_eager",
     _test_robot_cartpole_capture_matches_eager,
     devices=cuda_test_devices,
@@ -1159,6 +1171,7 @@ add_example_test(
     devices=test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
     test_options_cpu={"num-frames": 10},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
     use_viewer=True,
 )
 add_example_test(
@@ -1166,6 +1179,7 @@ add_example_test(
     name="robot.example_robot_anymal_d",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 1, "solver": "kamino"},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
     use_viewer=True,
     test_suffix="kamino",
 )
@@ -1230,6 +1244,7 @@ add_example_test(
     name="robot.example_robot_omniwheel",
     devices=cuda_test_devices,
     test_options={"requires": MUJOCO_MODULES, "num-frames": 500},
+    allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
 add_example_test(
@@ -1268,6 +1283,10 @@ add_example_test(
     name="robot.example_robot_allegro_hand",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500, "world-count": 18},
+    allow_output_regexes=[
+        (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
+    ],
     use_viewer=True,
 )
 add_example_test(
@@ -1275,6 +1294,10 @@ add_example_test(
     name="robot.example_robot_allegro_hand",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 2, "solver": "kamino"},
+    allow_output_regexes=[
+        (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
+    ],
     use_viewer=True,
     test_suffix="kamino",
 )
@@ -1283,6 +1306,7 @@ add_example_test(
     name="robot.example_robot_panda_hydro",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 720},
+    allow_output_regexes=[(_MUJOCO_SOLVER_LIMIT_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )
 

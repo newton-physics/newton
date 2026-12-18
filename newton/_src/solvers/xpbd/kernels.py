@@ -1356,6 +1356,24 @@ def solve_body_joints(
     elif type == JointType.FIXED or type == JointType.PRISMATIC or type == JointType.REVOLUTE or type == JointType.D6:
         # handle angular constraints
 
+        # The relative rotation fixes a hinge angle only modulo 2 pi, so measure it within pi of a reference instead
+        # of within pi of zero; turning the child frame about the twist axis shifts only the twist error.
+        angle_ref = 0.0
+        if ang_axis_count == 1:
+            ref_idx = axis_start + lin_axis_count
+            lower = joint_limit_lower[ref_idx]
+            upper = joint_limit_upper[ref_idx]
+            if upper - lower < 2.0 * wp.pi:
+                # every angle in the range reads correctly
+                angle_ref = 0.5 * (lower + upper)
+            elif lower <= -wp.pi and upper >= wp.pi:
+                # follow the drive target, keeping the limits out of reach as they are from zero
+                if joint_target_ke[ref_idx] > 0.0:
+                    angle_ref = joint_target_q[target_axis_start + lin_axis_count]
+                angle_ref = wp.clamp(angle_ref, lower + wp.pi, upper - wp.pi)
+            # otherwise a limit within pi of zero stays enforceable near zero
+            q_c = q_c * wp.quat_from_axis_angle(twist_axis, -angle_ref)
+
         # make quats lie in same hemisphere
         if wp.dot(q_p, q_c) < 0.0:
             q_c *= -1.0
@@ -1408,7 +1426,7 @@ def solve_body_joints(
             grad_1 *= scale
             grad_2 *= scale
 
-        errs = wp.vec3(err_0, err_1, err_2)
+        errs = wp.vec3(err_0 + twist_axis[0] * angle_ref, err_1, err_2)
         grad_x = wp.vec3(grad_0[0], grad_1[0], grad_2[0])
         grad_y = wp.vec3(grad_0[1], grad_1[1], grad_2[1])
         grad_z = wp.vec3(grad_0[2], grad_1[2], grad_2[2])
