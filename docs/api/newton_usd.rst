@@ -53,6 +53,9 @@ resolution that importers share.
    has_attribute
    resolve_mass_properties
    type_to_warp
+   validate_cable_curves
+   validate_cloth_mesh
+   validate_tetmesh
    value_to_warp
 
 .. rubric:: Constants

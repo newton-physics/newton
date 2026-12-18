@@ -33,6 +33,7 @@ from ._src.usd.utils import (
     type_to_warp,
     value_to_warp,
 )
+from ._src.usd.validation import validate_cable_curves, validate_cloth_mesh, validate_tetmesh
 
 __all__ = [
     "DEFORMABLE_LEGACY_NAMESPACES",
@@ -54,6 +55,9 @@ __all__ = [
     "has_applied_api_schema",
     "has_attribute",
     "type_to_warp",
+    "validate_cable_curves",
+    "validate_cloth_mesh",
+    "validate_tetmesh",
     "value_to_warp",
 ]
 
