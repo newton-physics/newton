@@ -1,0 +1,1 @@
+Fix `SolverSteel` failing to launch its first step when an articulation is too large for the tiled triangular solve in shared memory (above 157 DOFs at 99 KiB per block); it now falls back to the per-articulation solve.
