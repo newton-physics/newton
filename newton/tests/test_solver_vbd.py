@@ -2852,6 +2852,17 @@ def _anchored_soft_contacts_hold_static_load(test, device, full_surface, substep
             test.assertLess(abs(held[0] - settled[0]), 2.0e-5, f"substeps={count}")
 
 
+def _anchored_soft_contacts_hold_near_friction_cone(test, device, full_surface):
+    """Anchored soft contacts hold 0.9 mu * N with 10 iterations and one solver step per collision pass.
+
+    A friction cone from the normal load at the end of the previous step let this block slide 130 mm in
+    0.7 s: at 10 iterations the tangential solve delivers only 0.84 of the cone it is given.
+    """
+    with wp.ScopedDevice(device):
+        settled, held = _soft_block_on_tilted_box(0.9, full_surface, True, 5, (0.4, 0.6))
+    test.assertLess(abs(held[0] - settled[0]), 2.0e-5)
+
+
 def _anchored_soft_contacts_slide_beyond_friction_cone(test, device):
     """Anchored soft contacts slide like fresh ones once the tangential load exceeds mu * N."""
     with wp.ScopedDevice(device):
@@ -8212,6 +8223,20 @@ add_function_test(
     devices=devices,
     full_surface=True,
     substeps=(5,),
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contacts_hold_near_friction_cone",
+    _anchored_soft_contacts_hold_near_friction_cone,
+    devices=devices,
+    full_surface=False,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contacts_hold_near_friction_cone_full_surface",
+    _anchored_soft_contacts_hold_near_friction_cone,
+    devices=devices,
+    full_surface=True,
 )
 add_function_test(
     TestSolverVBD,
