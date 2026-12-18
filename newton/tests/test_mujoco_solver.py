@@ -11029,18 +11029,22 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 <position joint="a" kp="10" {forcerange}/>
             </actuator>
         </mujoco>"""
-        for authored_world in (0, 1):
-            with self.subTest(authored_world=authored_world):
+        for authored_world, global_row in itertools.product((0, 1), (False, True)):
+            with self.subTest(authored_world=authored_world, global_row=global_row):
                 builder = newton.ModelBuilder()
+                site = builder.add_site(-1) if global_row else -1
                 for world in range(2):
                     builder.begin_world()
                     builder.add_mjcf(mjcf.format(forcerange='forcerange="-2 2"' if world == authored_world else ""))
                     builder.end_world()
+                    if global_row and world == 0:
+                        # A global actuator row between the worlds' rows.
+                        mujoco.add_actuator_motor(builder, mujoco.ActuatorTarget.site(site), gear=(1.0, 0, 0, 0, 0, 0))
                 model = builder.finalize()
                 solver = SolverMuJoCo(model, disable_contacts=True)
                 model.joint_effort_limit.fill_(5.0)
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-                forcerange = solver.mjw_model.actuator_forcerange.numpy()
+                forcerange = solver.mjw_model.actuator_forcerange.numpy()[:, :3]
                 # The authoring world keeps [-2, 2]; the other world follows the effort limit.
                 np.testing.assert_allclose(forcerange[authored_world], [[-2.0, 2.0]] * 3)
                 np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]] * 3)
