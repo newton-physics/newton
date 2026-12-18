@@ -1900,16 +1900,18 @@ class TestMenagerie_AgilexPiper(TestMenagerieMJCF):
     """AgileX PIPER bimanual arm."""
 
     robot_folder = "agilex_piper"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_ArxL5(TestMenagerieMJCF):
     """ARX L5 arm."""
 
     robot_folder = "arx_l5"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_Dynamixel2r(TestMenagerieMJCF):
@@ -2042,13 +2044,7 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     robot_folder = "ufactory_xarm7"
     num_steps = 20
     fk_enabled = True
-    fk_tolerance = 5e-6  # float32 precision (max diff ~1.8e-6 in xquat on GPU)
     backfill_model = True
-    # eq_data: SolverMuJoCo derives the gripper's CONNECT anchors on body2 from float32
-    # body poses at the reference pose, while MuJoCo compiles them in double. The
-    # ~4e-7 offset passes model comparison (1e-6) but moves the stiff finger linkage
-    # by ~2e-4 in qvel within 20 steps, so dynamics starts from native's anchors.
-    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
 
 
 class TestMenagerie_UniversalRobotsUr5e(TestMenagerieMJCF):
@@ -2096,8 +2092,6 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
     dynamics_tolerance = 5e-5
     fk_enabled = True
     backfill_model = True
-    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
-    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):
         # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
@@ -2114,7 +2108,9 @@ class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
     dynamics_tolerance = 5e-5
     fk_enabled = True
     backfill_model = True
-    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
+    # eq_data: the CONNECT anchors on body2 match MuJoCo's to ~1.5e-8, the rounding of
+    # the float32 joint frames they derive from, but the stiff finger linkage amplifies
+    # that to ~6e-5 in qvel within 20 steps, so dynamics starts from native's anchors.
     backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
 
     def _align_models(self, newton_solver, native_mjw_model, mj_model):

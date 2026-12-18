@@ -5216,8 +5216,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # so notify_model_changed() only records device work during capture.
         self._notify_ref_q: wp.array[float] | None = None
         self._notify_ref_qd: wp.array[float] | None = None
-        self._notify_ref_body_q: wp.array[wp.transform] | None = None
-        self._notify_ref_body_qd: wp.array[wp.spatial_vector] | None = None
+        self._body_tree_joint: wp.array[wp.int32] | None = None
+        """Incoming articulation joint of each body, ``-1`` for none, shape ``[body_count]``."""
         # MuJoCo actuators whose dampratio placeholder is resolved on every constants refresh.
         self._dampratio_actuators: list[int] | None = None
         self._dampratio_actuator_ids: wp.array[wp.int32] | None = None
@@ -11310,8 +11310,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         device = self.model.device
         self._notify_ref_q = wp.zeros(self.model.joint_coord_count, dtype=wp.float32, device=device)
         self._notify_ref_qd = wp.zeros(self.model.joint_dof_count, dtype=wp.float32, device=device)
-        self._notify_ref_body_q = wp.zeros(self.model.body_count, dtype=wp.transform, device=device)
-        self._notify_ref_body_qd = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=device)
+        joint_child = self.model.joint_child.numpy()
+        tree_joints = np.flatnonzero(self.model.joint_articulation.numpy() >= 0)
+        body_tree_joint = np.full(self.model.body_count, -1, dtype=np.int32)
+        body_tree_joint[joint_child[tree_joints]] = tree_joints
+        self._body_tree_joint = wp.array(body_tree_joint, dtype=wp.int32, device=device)
 
         self.connect_constraint_X_rel = wp.zeros(self.mjc_eq_to_newton_eq.shape, dtype=wp.transform, device=device)
 
@@ -12030,42 +12033,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         return ref_q
 
-    @staticmethod
-    def _compute_body_poses_at_qref(
-        model: Model,
-        ref_q: wp.array,
-        ref_qd: wp.array | None = None,
-        ref_body_q: wp.array | None = None,
-        ref_body_qd: wp.array | None = None,
-    ) -> wp.array:
-        """Compute body transforms at the reference joint configuration.
-
-        Runs :func:`newton.eval_fk` with the given ``ref_q`` and zero
-        velocities to obtain world-space body transforms at the reference
-        pose.
-
-        Args:
-            model: The Newton :class:`Model`.
-            ref_q: Reference joint coordinates [m or rad],
-                ``wp.array[wp.float32]``, shape ``[joint_coord_count]``.
-
-        Returns:
-            Body transforms at the reference pose [m],
-            ``wp.array[wp.transform]``, shape ``[body_count]``.
-        """
-        if ref_qd is None:
-            ref_qd = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-        if ref_body_q is None:
-            ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
-        if ref_body_qd is None:
-            ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
-
-        ref_state = State()
-        ref_state.body_q = ref_body_q
-        ref_state.body_qd = ref_body_qd
-        eval_fk(model, ref_q, ref_qd, ref_state)
-        return ref_body_q
-
     def _notify_connect_constraints_changed(
         self,
         update_anchor_rel_xform_at_ref_pose: bool,
@@ -12088,13 +12055,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if update_anchor_rel_xform_at_ref_pose:
             ref_q = SolverMuJoCo._build_ref_q(model, self._notify_ref_q)
-            ref_body_q = SolverMuJoCo._compute_body_poses_at_qref(
-                model,
-                ref_q,
-                self._notify_ref_qd,
-                self._notify_ref_body_q,
-                self._notify_ref_body_qd,
-            )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
                 inputs=[
@@ -12103,12 +12063,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     model.mujoco.equality_constraint_type,
                     model.mujoco.equality_constraint_body1,
                     model.mujoco.equality_constraint_body2,
+                    self._body_tree_joint,
                     model.joint_type,
                     model.joint_parent,
                     model.joint_child,
                     model.joint_X_p,
                     model.joint_X_c,
-                    ref_body_q,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_axis,
+                    ref_q,
+                    self._notify_ref_qd,
                     update_joint_anchors,
                 ],
                 outputs=[self.connect_constraint_X_rel],

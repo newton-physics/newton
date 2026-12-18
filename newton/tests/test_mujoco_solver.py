@@ -4964,6 +4964,63 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
         expected = rot(body2_xform).T @ (rot(body1_xform) @ anchor1 + p1 - p2)
         np.testing.assert_allclose(anchor2, expected, atol=1.0e-5)
 
+    def test_connect_anchor_precision_deep_in_chain(self):
+        """Anchors of bodies deep in a chain keep the precision of their local offsets, as in MuJoCo."""
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+
+        # A chain several meters long, whose world poses lose single precision on the way out.
+        parent = -1
+        for _ in range(12):
+            link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_joint_revolute(
+                parent,
+                link,
+                parent_xform=wp.transform(wp.vec3(0.31, 0.17, 0.23), wp.quat_rpy(0.3, -0.5, 0.7)),
+                axis=(0.0, 0.0, 1.0),
+            )
+            parent = link
+        leaf_xforms = (
+            wp.transform(wp.vec3(0.0123, -0.0456, 0.0789), wp.quat_rpy(0.2, 0.1, -0.3)),
+            wp.transform(wp.vec3(-0.0311, 0.0172, 0.0411), wp.quat_rpy(-0.4, 0.25, 0.15)),
+        )
+        leaves = []
+        for xform in leaf_xforms:
+            leaf = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_joint_revolute(parent, leaf, parent_xform=xform, axis=(1.0, 0.0, 0.0))
+            leaves.append(leaf)
+        builder.add_articulation(list(range(builder.joint_count)))
+
+        anchor1 = np.array([0.015, 0.015, 0.015])
+        constraint = _add_equality_constraint(
+            builder,
+            constraint_type=SolverMuJoCo.EqType.CONNECT,
+            body1=leaves[0],
+            body2=leaves[1],
+            anchor=wp.vec3(*anchor1),
+        )
+
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+
+        mjc_eq = np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == constraint)[0]
+        anchor2 = solver.mjw_model.eq_data.numpy()[0, mjc_eq, 3:6]
+
+        # float64 reference from the float32 leaf frames in their common parent
+        def rot(xform):
+            x, y, z, w = np.array(xform, dtype=np.float32)[3:].astype(np.float64)
+            return np.array(
+                [
+                    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                ]
+            )
+
+        p1, p2 = (np.array(xform, dtype=np.float32)[:3].astype(np.float64) for xform in leaf_xforms)
+        expected = rot(leaf_xforms[1]).T @ (rot(leaf_xforms[0]) @ anchor1 + p1 - p2)
+        np.testing.assert_allclose(anchor2, expected, rtol=0.0, atol=2.0e-8)
+
     def test_connect_reference_anchors_use_free_joint_coordinates(self):
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
@@ -5014,9 +5071,6 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
 
         ref_q = SolverMuJoCo._build_ref_q(model)
         np.testing.assert_allclose(ref_q.numpy(), model.joint_q.numpy(), atol=1.0e-6)
-        ref_body_q = SolverMuJoCo._compute_body_poses_at_qref(model, ref_q).numpy()
-        assert_np_equal(ref_body_q[body1], np.array(body1_xform), tol=1.0e-5)
-        assert_np_equal(ref_body_q[body2], np.array(body2_xform), tol=1.0e-5)
 
     def test_eq_solver_parameters_conversion_and_update(self):
         """Convert and export equality solver parameters, then update them independently."""
