@@ -217,7 +217,7 @@ class TestMergeNegativeCollisionGroups(unittest.TestCase):
                 source.add_body(),
                 radius=0.1,
                 cfg=ModelBuilder.ShapeConfig(collision_group=group),
-                custom_attributes={"mujoco:collision_mask_domain": 0} if is_compiled else None,
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
             )
         return source
 
@@ -305,6 +305,34 @@ class TestMergeNegativeCollisionGroups(unittest.TestCase):
         builder.add_builder(mixed)
         self.assertEqual(builder.shape_collision_group, [-1, -1, -2, -1, -1, -3])
 
+    def test_merge_keeps_negative_collision_groups_set_on_imported_shapes(self):
+        """Keep a negative group assigned by hand to a shape imported with add_mjcf."""
+        part = ModelBuilder()
+        part.add_mjcf(
+            """<mujoco><worldbody><body name="wheel" pos="0 0 0.1"><freejoint/>
+            <geom name="wheel" type="sphere" size="0.1"/></body></worldbody></mujoco>"""
+        )
+        # The wheel shares the ground's group, so it must not touch the ground.
+        part.shape_collision_group[0] = -1
+
+        builder = ModelBuilder()
+        builder.add_ground_plane(cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.replicate(part, 2)
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -1])
+        model = builder.finalize(device="cpu")
+        self.assertFalse(any(0 in (int(a), int(b)) for a, b in model.shape_contact_pairs.numpy()))
+
+        # A group renumbered by a merge still counts as compiled when the result is merged again.
+        source = self._negative_group_source((-1,), (True,))
+        builder = ModelBuilder()
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -2])
+        twice = ModelBuilder()
+        twice.add_builder(builder)
+        twice.add_builder(builder)
+        self.assertEqual(twice.shape_collision_group, [-1, -2, -1, -3])
+
     def test_add_builder_into_itself_renumbers_compiled_negative_collision_groups(self):
         """Read the source groups from before the merge when a builder is merged into itself."""
         builder = ModelBuilder()
@@ -314,7 +342,7 @@ class TestMergeNegativeCollisionGroups(unittest.TestCase):
                 -1,
                 radius=0.1,
                 cfg=ModelBuilder.ShapeConfig(collision_group=group),
-                custom_attributes={"mujoco:collision_mask_domain": 0} if is_compiled else None,
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
             )
         builder.add_builder(builder)
         # The compiled -1 moves away from the original; the hand-set -2 stays shared.

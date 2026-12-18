@@ -4653,8 +4653,6 @@ class ModelBuilder:
             else:
                 destination.extend(source * copy_count)
 
-        self._renumber_merged_negative_collision_groups(builder, worlds, int(bases["shape"]), counts["shape"])
-
         self.joint_dof_count += copy_count * counts["joint_dof"]
         self.joint_coord_count += copy_count * counts["joint_coord"]
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
@@ -4703,6 +4701,8 @@ class ModelBuilder:
                 if has_batteries:
                     self._merge_builder_batteries(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
+        # After the custom attribute merge, so the copies can record renumbered groups.
+        self._renumber_merged_negative_collision_groups(builder, worlds, int(bases["shape"]), counts["shape"])
 
     def _model_value_key(self, attribute: CustomAttribute) -> int:
         """Return the value key of a ``ONCE`` or ``WORLD`` attribute in the current world context.
@@ -6671,9 +6671,9 @@ class ModelBuilder:
         :meth:`add_mjcf` compiled in ``builder`` and that is already used by a shape the copy can
         collide with (a shape in the current world or a global shape, or any shape when merging
         outside a world context) is renumbered to the smallest unused negative group, so merged
-        assets do not suppress each other's contacts. Negative groups assigned by hand, unused
-        negative groups, positive groups and group 0 are kept. A group that also contains a hand-set
-        shape is treated as hand-set.
+        assets do not suppress each other's contacts. Negative groups assigned by hand (also to
+        shapes imported by :meth:`add_mjcf`), unused negative groups, positive groups and group 0 are
+        kept. A group that also contains a hand-set shape is treated as hand-set.
 
         To add many copies of the same builder to the current world, call
         :meth:`replicate` with ``separate_worlds=False`` instead of calling this method in
@@ -6715,23 +6715,26 @@ class ModelBuilder:
     ) -> None:
         """Renumber negative collision groups compiled by :meth:`add_mjcf` that are already in use.
 
-        Only groups whose shapes all have ``mujoco:collision_mask_domain`` set move; groups assigned by
-        hand are kept. A copy can collide with the shapes in its own world and with global shapes, or
-        with every shape when the copy is global. This reads the current groups of those shapes added
+        Only groups whose shapes all still have the group recorded in
+        ``mujoco:compiled_collision_group`` move; groups assigned by hand are kept, also on imported
+        shapes. A copy can collide with the shapes in its own world and with global shapes, or with
+        every shape when the copy is global. This reads the current groups of those shapes added
         before the merge. Each compiled negative group of ``builder`` that such a shape already uses,
         including earlier copies of this merge, moves to the smallest negative group unused in that
-        scope and in the copy. Only the first ``shape_count`` shapes of ``builder`` are read, since
-        merging a builder into itself has already appended the copies.
+        scope and in the copy, and the copy records its new group. Only the first ``shape_count``
+        shapes of ``builder`` are read, since merging a builder into itself has already appended the
+        copies.
         """
         source = np.asarray(builder.shape_collision_group[:shape_count], dtype=np.int64)
         negative = source < 0
-        domain = builder.custom_attributes.get("mujoco:collision_mask_domain")
-        if not negative.any() or domain is None or not domain.values:
+        recorded = builder.custom_attributes.get("mujoco:compiled_collision_group")
+        if not negative.any() or recorded is None or not recorded.values:
             return
         compiled = np.zeros(len(source), dtype=bool)
-        items = domain.values.items() if isinstance(domain.values, dict) else enumerate(domain.values)
+        items = recorded.values.items() if isinstance(recorded.values, dict) else enumerate(recorded.values)
         for shape, value in items:
-            compiled[shape] = value is not None and int(value) >= 0
+            if shape < shape_count and value is not None:
+                compiled[shape] = int(value) == source[shape]
         magnitudes, inverse = np.unique(-source[negative], return_inverse=True)
         magnitude_list = magnitudes.tolist()
         movable = set(magnitude_list) - set((-source[negative & ~compiled]).tolist())
@@ -6788,6 +6791,12 @@ class ModelBuilder:
         merged[:, negative] = -claimed[:, inverse]
         # Replication may hold the groups in an array; slice assignment of a list fits either.
         self.shape_collision_group[shape_start : shape_start + merged.size] = merged.ravel().tolist()
+        # Record the new groups so the copies still count as compiled when merged again.
+        moved = np.flatnonzero(negative & compiled)
+        copied = shape_start + np.arange(len(worlds))[:, None] * shape_count + moved
+        recorded_values = self.custom_attributes["mujoco:compiled_collision_group"].values
+        for shape, group in zip(copied.ravel().tolist(), merged[:, moved].ravel().tolist(), strict=True):
+            recorded_values[shape] = group
 
     def _adopt_builder_gravity(self, builder: ModelBuilder) -> None:
         """Take over ``builder``'s gravity for the current world context after merging it."""
