@@ -732,8 +732,9 @@ Filter pairs are automatically populated in several cases:
   (world ``-1``). For joints to the world, :class:`~newton.ModelBuilder` enables this filter by default
   for fixed joints only. The same rule applies when copying a builder into a scene.
 - **Body filter pairs**: :meth:`~ModelBuilder.add_body_collision_filter_pair` filters two bodies
-  like a filtering joint between them, without the joint and its weld groups. USD imports it for
-  MuJoCo equalities with ``physics:collisionEnabled=false`` that are kept as equalities
+  like a filtering loop-closure joint between them would, without the joint. USD import adds one
+  for each MuJoCo CONNECT or WELD equality between two bodies that authors
+  ``physics:collisionEnabled=false`` and is kept as an equality
   (``convert_mjc_equality_constraints=False``).
 - **Disabled self-collision**: All shape pairs within an articulation when ``enable_self_collisions=False``
 - **USD filtered pairs**: Pairs defined by ``physics:filteredPairs`` relationships in USD files

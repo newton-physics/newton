@@ -2650,12 +2650,12 @@ class ModelBuilder:
         self._shape_collision_filter_pairs.append((min(shape_a, shape_b), max(shape_a, shape_b)))
 
     def add_body_collision_filter_pair(self, body_a: int, body_b: int) -> None:
-        """Filter collisions between two bodies as a filtering joint between them would, without the joint.
+        """Filter collisions between two bodies as a filtering loop-closure joint between them would, without the joint.
 
         The filter also covers shapes added to either body later, and it follows the bodies through
         :meth:`add_builder`, :meth:`add_world`, :meth:`replicate`, and :meth:`collapse_fixed_joints`.
-        Shapes whose :attr:`ShapeConfig.collision_filter_parent` is ``False`` keep colliding. Unlike a
-        joint, the pair does not join weld groups.
+        Shapes whose :attr:`ShapeConfig.collision_filter_parent` is ``False`` keep colliding, and the
+        bodies' weld groups are not filtered.
 
         Args:
             body_a: First body index.
