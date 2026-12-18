@@ -2988,46 +2988,54 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertEqual(parameters["parallel_tree"].kind, inspect.Parameter.KEYWORD_ONLY)
 
     def test_complete_finger_levels_and_serial_group(self):
-        """Schedule every finger segment, parents before children, and keep serial trees in one-lane groups."""
+        """Schedule every finger segment, parents before children, and keep serial trees in a one-lane band."""
         model = _build_fingers(include_chain=True)
         plan = _SteelTreePlan.build(model, _tree_ends(model))
         self.assertIsNotNone(plan)
-        self.assertTrue(any(group.lanes > 1 for group in plan.groups))
-        self.assertTrue(any(group.lanes == 1 for group in plan.groups))
+        # Rows are ordered by width; each band starts on a fresh warp and holds only its width.
+        np.testing.assert_array_equal(plan.lanes, np.sort(plan.lanes))
+        self.assertEqual(plan.lanes[0], 1)
+        self.assertGreater(plan.lanes[-1], 1)
+        bands = plan.bands.numpy()
+        widths, counts = np.unique(plan.lanes, return_counts=True)
+        np.testing.assert_array_equal(bands[:, 1], np.cumsum(counts))
+        np.testing.assert_array_equal(bands[:, 2], widths)
+        warps = -(-counts * widths // 32)
+        np.testing.assert_array_equal(bands[:, 0], np.cumsum(warps) - warps)
+        self.assertEqual(plan.warps, int(warps.sum()))
         seen = []
         parents = model.joint_parent.numpy()
         children = model.joint_child.numpy()
         starts = model.articulation_start.numpy()
-        for group in plan.groups:
-            offsets = group.level_offsets.numpy()
-            segment_offsets = group.segment_offsets.numpy()
-            joints = group.segment_joints.numpy()
-            child_offsets = group.child_offsets.numpy()
-            child_segments = group.child_segments.numpy()
-            for row, articulation in enumerate(group.articulations.numpy()):
-                visited = set()
-                for level in range(group.max_levels):
-                    previous_levels = visited.copy()
-                    for segment in range(offsets[row, level], offsets[row, level + 1]):
-                        segment_joints = joints[segment_offsets[segment] : segment_offsets[segment + 1]]
-                        first_parent = int(parents[segment_joints[0]])
-                        if first_parent >= 0:
-                            self.assertIn(first_parent, previous_levels)
-                        for joint in segment_joints:
-                            if parents[joint] >= 0:
-                                self.assertIn(int(parents[joint]), visited)
-                            visited.add(int(children[joint]))
-                            seen.append(int(joint))
-                        child_ids = child_segments[child_offsets[segment] : child_offsets[segment + 1]]
-                        child_starts = [int(joints[segment_offsets[child]]) for child in child_ids]
-                        self.assertEqual(child_starts, sorted(child_starts, reverse=True))
-                        for child in child_starts:
-                            self.assertEqual(int(parents[child]), int(children[segment_joints[-1]]))
-                if articulation < 3:
-                    self.assertEqual([int(offsets[row, level + 1] - offsets[row, level]) for level in range(2)], [1, 4])
-                    first, last = offsets[row, 0], offsets[row, 2]
-                    np.testing.assert_array_equal(np.diff(segment_offsets[first : last + 1]), [1, 4, 4, 4, 4])
-                    self.assertEqual(len(visited), int(starts[articulation + 1] - starts[articulation]))
+        offsets = plan.level_offsets.numpy()
+        segment_offsets = plan.segment_offsets.numpy()
+        joints = plan.segment_joints.numpy()
+        child_offsets = plan.child_offsets.numpy()
+        child_segments = plan.child_segments.numpy()
+        for row, articulation in enumerate(plan.articulations.numpy()):
+            visited = set()
+            for level in range(plan.max_levels):
+                previous_levels = visited.copy()
+                for segment in range(offsets[row, level], offsets[row, level + 1]):
+                    segment_joints = joints[segment_offsets[segment] : segment_offsets[segment + 1]]
+                    first_parent = int(parents[segment_joints[0]])
+                    if first_parent >= 0:
+                        self.assertIn(first_parent, previous_levels)
+                    for joint in segment_joints:
+                        if parents[joint] >= 0:
+                            self.assertIn(int(parents[joint]), visited)
+                        visited.add(int(children[joint]))
+                        seen.append(int(joint))
+                    child_ids = child_segments[child_offsets[segment] : child_offsets[segment + 1]]
+                    child_starts = [int(joints[segment_offsets[child]]) for child in child_ids]
+                    self.assertEqual(child_starts, sorted(child_starts, reverse=True))
+                    for child in child_starts:
+                        self.assertEqual(int(parents[child]), int(children[segment_joints[-1]]))
+            if articulation < 3:
+                self.assertEqual([int(offsets[row, level + 1] - offsets[row, level]) for level in range(2)], [1, 4])
+                first, last = offsets[row, 0], offsets[row, 2]
+                np.testing.assert_array_equal(np.diff(segment_offsets[first : last + 1]), [1, 4, 4, 4, 4])
+                self.assertEqual(len(visited), int(starts[articulation + 1] - starts[articulation]))
         self.assertEqual(sorted(seen), list(range(model.joint_count)))
 
     def test_comb_retains_joint_levels_when_chain_compression_adds_rounds(self):
@@ -3056,15 +3064,12 @@ class TestSteelTreePlan(unittest.TestCase):
 
         plan = _SteelTreePlan.build(model, _tree_ends(model))
         self.assertIsNotNone(plan)
-        self.assertEqual(len(plan.groups), 1)
-        group = plan.groups[0]
-        self.assertEqual(group.lanes, 4)
-        self.assertEqual(group.max_levels, len(joint_widths))
-        np.testing.assert_array_equal(np.diff(group.level_offsets.numpy()[0]), joint_widths)
-        np.testing.assert_array_equal(
-            np.diff(group.segment_offsets.numpy()), np.ones(model.joint_count, dtype=np.int32)
-        )
-        self.assertEqual(sorted(group.segment_joints.numpy().tolist()), list(range(model.joint_count)))
+        np.testing.assert_array_equal(plan.lanes, [4])
+        np.testing.assert_array_equal(plan.bands.numpy(), [[0, 1, 4, len(joint_widths)]])
+        self.assertEqual(plan.max_levels, len(joint_widths))
+        np.testing.assert_array_equal(np.diff(plan.level_offsets.numpy()[0]), joint_widths)
+        np.testing.assert_array_equal(np.diff(plan.segment_offsets.numpy()), np.ones(model.joint_count, dtype=np.int32))
+        self.assertEqual(sorted(plan.segment_joints.numpy().tolist()), list(range(model.joint_count)))
 
     def test_serial_and_unsafe_topologies_fall_back(self):
         """Return no plan for wholly serial, aliased and cross-articulation topologies."""
@@ -3093,7 +3098,7 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertTrue(np.any(ends < starts[1:]))
         plan = _SteelTreePlan.build(model, ends)
         self.assertIsNotNone(plan)
-        scheduled = np.sort(np.concatenate([group.segment_joints.numpy() for group in plan.groups]))
+        scheduled = np.sort(plan.segment_joints.numpy())
         tree = np.concatenate([np.arange(starts[art], ends[art]) for art in range(model.articulation_count)])
         np.testing.assert_array_equal(scheduled, tree)
         # A loop-trimmed range of a tree also keeps its plan; the trimmed joint is not scheduled.
@@ -3102,7 +3107,7 @@ class TestSteelTreePlan(unittest.TestCase):
         ends[0] -= 1
         plan = _SteelTreePlan.build(model, ends)
         self.assertIsNotNone(plan)
-        scheduled = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
+        scheduled = plan.segment_joints.numpy()
         self.assertNotIn(int(ends[0]), scheduled.tolist())
 
     def test_shared_topologies_match_per_articulation_schedules(self):
@@ -3111,15 +3116,14 @@ class TestSteelTreePlan(unittest.TestCase):
         ends = SolverSteel(model)._articulation_joint_end.numpy()
         plan = _SteelTreePlan.build(model, ends)
         starts = model.articulation_start.numpy()
-        group = plan.groups[0]
-        self.assertEqual(group.articulation_count, model.articulation_count)
-        offsets = group.level_offsets.numpy()
-        segment_offsets = group.segment_offsets.numpy()
-        joints = group.segment_joints.numpy()
-        child_offsets = group.child_offsets.numpy()
-        child_segments = group.child_segments.numpy()
+        self.assertEqual(plan.articulation_count, model.articulation_count)
+        offsets = plan.level_offsets.numpy()
+        segment_offsets = plan.segment_offsets.numpy()
+        joints = plan.segment_joints.numpy()
+        child_offsets = plan.child_offsets.numpy()
+        child_segments = plan.child_segments.numpy()
         first = None
-        for row in range(group.articulation_count):
+        for row in range(plan.articulation_count):
             lo, hi = offsets[row, 0], offsets[row, -1]
             layout = (
                 np.diff(offsets[row]),
@@ -3143,8 +3147,8 @@ def test_serial_selection_skips_tree_setup(test, device):
                 solver = SolverSteel(model, **options)
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
-            test.assertEqual(solver._tree_net_wrenches, ())
-            test.assertEqual(solver._tree_composite_launches, ())
+            test.assertIsNone(solver._tree_net_wrench)
+            test.assertIsNone(solver._tree_composite_launch)
             state = model.state()
             solver._prepare_augmented_state(state)
             solver._stage7_update_kinematics(state)
@@ -3160,12 +3164,12 @@ def test_explicit_parallel_preserves_eligibility_fallback(test, device):
         solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
-    test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
-    test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
+    test.assertTrue(np.any(solver._tree_plan.lanes > 1))
+    test.assertEqual(solver._tree_net_wrench.shape[0], solver._tree_plan.segment_offsets.shape[0] - 1)
     model = _build_model(device, chain=True)[0]
     solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
-    test.assertEqual(solver._tree_net_wrenches, ())
+    test.assertIsNone(solver._tree_net_wrench)
 
 
 def test_backward_torques_with_live_forces_and_passive_terms(test, device):
@@ -3195,8 +3199,8 @@ def test_backward_torques_with_live_forces_and_passive_terms(test, device):
                     state.body_f.assign(wrench)
                     controls[index].joint_f.assign(seed * (1.0 + force_phase))
                     solver._joint_tau.fill_(-123.25)
-                    for scratch in solver._tree_net_wrenches:
-                        scratch.fill_(-123.25)
+                    if solver._tree_net_wrench is not None:
+                        solver._tree_net_wrench.fill_(-123.25)
                     solver._stage1_joint_tau(state, solver, following[index], controls[index], 1.0 / 240.0)
                 for name in ("_body_ft_s", "_joint_tau", "_drive_dof_K"):
                     np.testing.assert_allclose(
@@ -3383,7 +3387,7 @@ def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
                 array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
             solvers = [_solver(model, enabled=value) for value in (False, True)]
             serial, tree = solvers
-            test.assertTrue(tree._tree_composite_launches)
+            test.assertIsNotNone(tree._tree_composite_launch)
             states = [model.state() for _ in solvers]
             outputs = [model.state() for _ in solvers]
             control = model.control()
