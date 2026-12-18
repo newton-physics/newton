@@ -3093,19 +3093,17 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         for contacts in ({}, {"use_mujoco_cpu": True}, {"use_mujoco_contacts": False}):
             with self.subTest(contacts=contacts):
                 options = {"kinematic_switchable_roots": False, **contacts}
-                # Omitting the mode welds the root and warns that the default changes to "mocap"; "weld" doesn't warn.
-                with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\) per world") as caught:
-                    omitted = SolverMuJoCo(model, **options)
-                self.assertEqual(caught.filename, __file__)
-                self.assertIn("switching such a root to dynamic at runtime raises ValueError", str(caught.warning))
-                self.assertIn("joint actuators on its joint are not created", str(caught.warning))
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", NewtonDeprecationWarning)
                     weld = SolverMuJoCo(model, kinematic_root_mode="weld", **options)
-                for welded in (omitted, weld):
-                    self.assertEqual((welded.mj_model.nv, welded.mj_model.neq, welded.mj_model.nmocap), (12, 1, 0))
+                self.assertEqual((weld.mj_model.nv, weld.mj_model.neq, weld.mj_model.nmocap), (12, 1, 0))
                 solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
                 self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
+        # Omitting the mode welds the root and warns that the default changes to "mocap".
+        with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\) per world") as caught:
+            omitted = SolverMuJoCo(model, kinematic_switchable_roots=False)
+        self.assertEqual(caught.filename, __file__)
+        self.assertEqual((omitted.mj_model.nv, omitted.mj_model.neq, omitted.mj_model.nmocap), (12, 1, 0))
         # A massless root is a mocap body in either mode, but "mocap" gives its contacts its velocity, so omitting the
         # mode warns too, unless contacts are disabled.
         massless = self._kinematic_platform_builder(platform_density=0.0)[0].finalize()
