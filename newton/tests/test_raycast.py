@@ -898,7 +898,7 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         model.bvh_refit_shapes(state, backend="optix")
         shapes = model.optix_shapes
         masks = shapes.instances.numpy()["visibility_mask"]
-        np.testing.assert_array_equal(masks[np.argsort(shapes.instance_shapes.numpy())], [255, 0])
+        np.testing.assert_array_equal(masks[np.argsort(shapes.instance_shapes.numpy())], [1, 0])
         test.assertEqual(shapes.out_of_cell.numpy()[0], 1)
         old_shapes = weakref.ref(shapes)
         del shapes
@@ -1129,6 +1129,63 @@ def test_intersect_ray_global_world(test: TestRaycast, device: str, backend: str
     )
 
 
+def test_intersect_ray_spaced_worlds(test: TestRaycast, device: str, backend: str = "warp"):
+    """Rays keep their precision when worlds are far apart and a wide global shape spans them (issue #6162)."""
+    world_count, spacing, lift = 64, 20.0, 1.0e-4
+    rng = np.random.default_rng(0)
+    centers = np.zeros((world_count, 3), dtype=np.float32)
+    centers[:, 0] = (np.arange(world_count) % 8 - 3.5) * spacing
+    centers[:, 1] = (np.arange(world_count) // 8 - 3.5) * spacing
+    quats = rng.normal(size=(world_count, 4))
+    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
+    world = newton.ModelBuilder()
+    world.add_shape_box(body=-1, hx=0.2, hy=0.2, hz=0.1)
+    builder = newton.ModelBuilder()
+    for center, quat in zip(centers, quats, strict=True):
+        builder.add_world(world, xform=wp.transform(wp.vec3(*center.tolist()), wp.quat(*quat.tolist())))
+    ground = builder.add_shape_box(
+        body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, -10.0), wp.quat_identity()), hx=200.0, hy=200.0, hz=1.0
+    )
+    model = builder.finalize(device=device)
+    if backend == "optix":
+        model.bvh_build_shapes(model.state(), backend="optix")
+        # The cell holds one world, not the layout or the global box.
+        test.assertLess(model.optix_shapes.extent, 1.0 + 1e-6)
+
+    rotations = np.array([np.array(wp.quat_to_matrix(wp.quat(*q.tolist()))).reshape(3, 3) for q in quats])
+    # From each box's top face: a ray lifted off it and pointing away, then a ray down onto it.
+    away = np.array([0.3, 0.2, 1.0]) / np.linalg.norm([0.3, 0.2, 1.0])
+    origins = np.concatenate(
+        [
+            centers + rotations @ np.array([0.05, 0.03, 0.1 + lift]),
+            centers + rotations @ np.array([0.05, 0.03, 0.6]),
+            [[centers[0, 0] + 2.0, centers[0, 1], 0.0]],
+        ]
+    )
+    directions = np.concatenate([rotations @ away, rotations @ np.array([0.0, 0.0, -1.0]), [[0.0, 0.0, -1.0]]])
+    worlds = np.concatenate([np.arange(world_count), np.arange(world_count), [0]])
+    out_dist = wp.empty(len(origins), dtype=float, device=device)
+    out_shape_id = wp.empty(len(origins), dtype=wp.int32, device=device)
+    newton.intersect_ray(
+        model,
+        backend=backend,
+        ray_origins=wp.array(origins.astype(np.float32), dtype=wp.vec3, device=device),
+        ray_directions=wp.array(directions.astype(np.float32), dtype=wp.vec3, device=device),
+        ray_worlds=wp.array(worlds.astype(np.int32), dtype=wp.int32, device=device),
+        enable_global_world=True,
+        out_dist=out_dist,
+        out_shape_id=out_shape_id,
+    )
+
+    dist, shape_id = out_dist.numpy(), out_shape_id.numpy()
+    # World i's box is shape i. Rays that leave it may hit the ground, but never the box itself.
+    test.assertFalse(np.any(shape_id[:world_count] == np.arange(world_count)))
+    np.testing.assert_array_equal(shape_id[world_count:-1], np.arange(world_count))
+    np.testing.assert_allclose(dist[world_count:-1], 0.5, atol=1e-3)
+    test.assertEqual(shape_id[-1], ground)
+    np.testing.assert_allclose(dist[-1], 9.0, atol=1e-3)
+
+
 def test_intersect_ray_heightfield_uses_finalize_bvh(test: TestRaycast, device: str, backend: str = "warp"):
     builder = newton.ModelBuilder()
     heightfield = Heightfield(data=np.zeros((2, 2), dtype=np.float32), nrow=2, ncol=2, hx=1.0, hy=1.0)
@@ -1291,6 +1348,7 @@ for test_func in (
     test_intersect_ray,
     test_intersect_ray_global_world,
     test_intersect_ray_heightfield_uses_finalize_bvh,
+    test_intersect_ray_spaced_worlds,
     test_intersect_ray_world_planes,
 ):
     add_function_test(
@@ -1303,6 +1361,7 @@ for test_func in (
     )
 add_function_test(TestRaycast, "test_intersect_ray_global_world", test_intersect_ray_global_world, devices=devices)
 add_function_test(TestRaycast, "test_intersect_ray_world_planes", test_intersect_ray_world_planes, devices=devices)
+add_function_test(TestRaycast, "test_intersect_ray_spaced_worlds", test_intersect_ray_spaced_worlds, devices=devices)
 add_function_test(
     TestRaycast,
     "test_intersect_ray_includes_collision_shapes_on_request",
