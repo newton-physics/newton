@@ -303,9 +303,10 @@ stepping. In standalone VBD, restore history with ``state.assign(source)`` only
 when both States have the same array layout. Restore after any
 :meth:`~newton.solvers.SolverVBD.reset` and before the first step of a rebuilt solver.
 A new solver starts with fresh constraint multipliers and Dahl history, which can
-change the subsequent trajectory. Transient twist tracks crossings of :math:`\pm\pi` as long as the
-change stays below half a turn per joint between sampled poses and within a
-step. The equilibrium twist spring uses the principal angle.
+change the subsequent trajectory. To track twist across :math:`\pm\pi`, keep
+each joint's twist change safely below half a turn between sampled poses and
+within each step. Near half a turn, float32 rounding can reverse the inferred
+direction. The equilibrium twist spring uses the principal angle.
 
 **Precision.** History uses float64 to retain small changes under preload.
 The body solve uses float32. VBD rejects a relaxing mode if the reciprocal

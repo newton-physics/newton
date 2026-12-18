@@ -7091,6 +7091,8 @@ class TestCable(unittest.TestCase):
         self.assertEqual(plain_model.rod_material_count, 0)
         self.assertIsNone(plain_model.joint_rod_material)
         _, joints = builder.add_rod(rod=rod, rod_material_id=material, bend_stiffness=1.0)
+        with self.assertRaisesRegex(ValueError, "separate source builder"):
+            builder.add_builder(builder)
         batch = newton.ModelBuilder()
         batch.add_rod_material()
         batch.add_builder(builder, label_prefix="template")

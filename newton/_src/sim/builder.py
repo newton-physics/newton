@@ -4305,6 +4305,8 @@ class ModelBuilder:
         label_prefixes: Sequence[str | None],
         array_backed: bool = False,
     ) -> None:
+        if builder is self and self._joint_rod_bindings:
+            raise ValueError("Copying joints with rod materials requires a separate source builder.")
         if builder.up_axis != self.up_axis:
             raise ValueError("Cannot add a builder with a different up axis.")
 
