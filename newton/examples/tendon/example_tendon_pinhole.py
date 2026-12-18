@@ -98,20 +98,16 @@ class Example:
                     guide_type=TendonGuideType.PINHOLE,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis,
-                    compliance=1.0e-6,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=right,
                     guide_type=TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, 0.10),
                     axis=axis,
-                    compliance=1.0e-6,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            compliance=6.88e-7,
+            damping=0.145,
         )
 
         builder.add_ground_plane()
@@ -125,9 +121,10 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
         self.contacts = self.collision_pipeline.contacts()
 
         if self.viewer is not None:

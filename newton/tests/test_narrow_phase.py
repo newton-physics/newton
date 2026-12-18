@@ -244,33 +244,6 @@ def distance_point_to_plane(point, plane_pos, plane_normal):
     return np.dot(point - plane_pos, plane_normal)
 
 
-def distance_point_to_ellipsoid(point, ellipsoid_pos, ellipsoid_rot, semi_axes):
-    """Calculate approximate distance from a point to an ellipsoid surface.
-
-    Args:
-        point: Point to check (world space)
-        ellipsoid_pos: Ellipsoid center position
-        ellipsoid_rot: Ellipsoid rotation matrix (3x3)
-        semi_axes: Semi-axes (a, b, c) along local x, y, z
-
-    Returns:
-        Approximate distance to ellipsoid surface
-    """
-    # Transform point to ellipsoid local coordinates
-    local_point = np.dot(ellipsoid_rot.T, point - ellipsoid_pos)
-
-    # Scale to unit sphere
-    a, b, c = semi_axes
-    scaled_point = local_point / np.array([a, b, c])
-
-    # Distance from unit sphere surface
-    dist_to_unit_sphere = np.linalg.norm(scaled_point) - 1.0
-
-    # Approximate distance (this is not exact but good enough for tests)
-    avg_scale = (a + b + c) / 3.0
-    return dist_to_unit_sphere * avg_scale
-
-
 def check_surface_reconstruction(contact_pos, normal, penetration_depth, dist_func_a, dist_func_b, tolerance=0.08):
     """Verify that contact position is at midpoint between surfaces.
 
@@ -321,7 +294,7 @@ class _NarrowPhaseSetupMixin:
             - type: GeoType value
             - transform: (position, quaternion) tuple
             - data: scale/size as vec3, thickness as float
-            - source: mesh pointer (default 0)
+            - source: Warp mesh ID (default 0)
             - cutoff: contact margin (default 0.0)
 
         Returns:
@@ -384,7 +357,7 @@ class _NarrowPhaseSetupMixin:
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(len(geom_list), -1, dtype=wp.int32),  # shape_sdf_index
@@ -394,12 +367,13 @@ class _NarrowPhaseSetupMixin:
             wp.full(len(geom_list), wp.vec3i(4, 4, 4), dtype=wp.vec3i),  # shape_voxel_resolution
         )
 
-    def _run_narrow_phase(self, geom_list, pairs, **launch_kwargs):
+    def _run_narrow_phase(self, geom_list, pairs, *, max_contacts=None, **launch_kwargs):
         """Run narrow phase on given geometry and pairs.
 
         Args:
             geom_list: List of geometry descriptions
             pairs: List of (i, j) tuples indicating which geometries to test
+            max_contacts: Output capacity, defaulting to ten contacts per pair.
 
         Returns:
             Tuple of (contact_count, contact_pairs, positions, normals, penetrations, tangents)
@@ -421,7 +395,8 @@ class _NarrowPhaseSetupMixin:
         candidate_pair = wp.array(np.array(pairs, dtype=np.int32).reshape(-1, 2), dtype=wp.vec2i)
         candidate_pair_count = wp.array([len(pairs)], dtype=wp.int32)
 
-        max_contacts = len(pairs) * 10
+        if max_contacts is None:
+            max_contacts = len(pairs) * 10
         contact_pair = wp.zeros(max_contacts, dtype=wp.vec2i)
         contact_position = wp.zeros(max_contacts, dtype=wp.vec3)
         contact_normal = wp.zeros(max_contacts, dtype=wp.vec3)
@@ -535,7 +510,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             max_triangle_pairs=8,
             reduce_contacts=False,
             has_meshes=False,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_max=20,
             verify_buffers=False,
             shape_aabb_lower=wp.zeros(4, dtype=wp.vec3),
@@ -561,7 +536,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             max_triangle_pairs=8,
             reduce_contacts=False,
             has_meshes=True,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_max=20,
             verify_buffers=False,
             shape_aabb_lower=wp.zeros(4, dtype=wp.vec3),
@@ -589,7 +564,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             shape_types=wp.full(shape_count, int(GeoType.SPHERE), dtype=wp.int32),
             shape_data=wp.array(geom_data, dtype=wp.vec4),
             shape_transform=wp.array(transforms, dtype=wp.transform),
-            shape_source=wp.zeros(shape_count, dtype=wp.uint64),
+            shape_source=wp.zeros(shape_count, dtype=wp.handle),
             shape_sdf_index=wp.full(shape_count, -1, dtype=wp.int32),
             shape_gap=wp.zeros(shape_count, dtype=wp.float32),
             shape_collision_radius=wp.ones(shape_count, dtype=wp.float32),
@@ -615,7 +590,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             max_triangle_pairs=8,
             reduce_contacts=False,
             has_meshes=False,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_max=20,
             verify_buffers=False,
             shape_aabb_lower=wp.zeros(shape_count, dtype=wp.vec3),
@@ -627,9 +602,9 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
         np.testing.assert_array_equal(pairs, [(2, 3), (1 << 20, (1 << 20) + 1)])
         self.assertEqual(self.narrow_phase._contact_sorter._key_bit_count, 3 + 2 * 21)
 
-    def test_deterministic_sort_keys_reject_more_than_2_20_shapes(self):
-        """Reject shape counts the deterministic sort key can't hold instead of aliasing them."""
-        shape_count = (1 << 20) + 1
+    def test_deterministic_sort_keys_split_past_2_20_mesh_shapes(self):
+        """Sort by a separate pair key when shape indices and the 23-bit sub-key don't fit in one key."""
+        shape_count = (1 << 20) + 2
         kwargs = {
             "max_candidate_pairs": 2,
             "max_triangle_pairs": 8,
@@ -638,21 +613,40 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             "contact_max": 20,
             "verify_buffers": False,
         }
-        aabbs = {
-            "shape_aabb_lower": wp.zeros(shape_count, dtype=wp.vec3),
-            "shape_aabb_upper": wp.ones(shape_count, dtype=wp.vec3),
-        }
-        with self.assertRaisesRegex(ValueError, "at most 1048576 shapes"):
-            NarrowPhase(deterministic=True, **kwargs, **aabbs)
-        NarrowPhase(deterministic=False, **kwargs, **aabbs)
+        self.narrow_phase = NarrowPhase(
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **kwargs,
+            shape_aabb_lower=wp.zeros(shape_count, dtype=wp.vec3),
+            shape_aabb_upper=wp.ones(shape_count, dtype=wp.vec3),
+        )
+        sorter = self.narrow_phase._contact_sorter
+        self.assertEqual(sorter.pair_shape_index_bits, 21)
+        self.assertEqual(sorter._key_bit_count, 23)
 
+        pairs = self._launch_spheres_past_2_20()
+
+        np.testing.assert_array_equal(pairs, [(2, 3), (1 << 20, (1 << 20) + 1)])
+        np.testing.assert_array_equal(
+            sorter.sorted_keys_view.numpy()[:2], [(2 << 21) | 3, ((1 << 20) << 21) | ((1 << 20) + 1)]
+        )
+
+    def test_deterministic_sort_keys_check_launch_shape_count(self):
+        """Reject a launch with more shapes than the sort key was sized for."""
+        kwargs = {
+            "max_candidate_pairs": 2,
+            "max_triangle_pairs": 8,
+            "reduce_contacts": False,
+            "has_meshes": True,
+            "contact_max": 20,
+            "verify_buffers": False,
+        }
         # Without AABBs the shape count is known only at launch.
-        self.narrow_phase = NarrowPhase(deterministic=True, **kwargs)
+        self.narrow_phase = NarrowPhase(deterministic=wp.DeterministicMode.RUN_TO_RUN, **kwargs)
         with self.assertRaisesRegex(ValueError, "20-bit shape indices.*pass shape_aabb_lower"):
             self._launch_spheres_past_2_20()
 
         self.narrow_phase = NarrowPhase(
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             **kwargs,
             shape_aabb_lower=wp.zeros(2, dtype=wp.vec3),
             shape_aabb_upper=wp.ones(2, dtype=wp.vec3),
@@ -1684,7 +1678,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             ],
             dtype=wp.vec4,
         )
-        geom_source = wp.zeros(3, dtype=wp.uint64)
+        geom_source = wp.zeros(3, dtype=wp.handle)
         shape_sdf_index = wp.full(3, -1, dtype=wp.int32)
         geom_collision_radius = wp.array([1e6, 0.2, 0.2], dtype=wp.float32)
         shape_flags = wp.full(3, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32)  # Collision enabled, no hydroelastic
@@ -1923,6 +1917,51 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
     def test_mesh_mesh_scaled_separated_positive_penetration(self):
         """Scaled mesh-mesh contacts should stay positive when truly separated."""
         self._assert_mesh_mesh_scaled_separated_positive_penetration(self.narrow_phase)
+
+    def test_mesh_mesh_at_gap_with_sub_ulp_margins(self):
+        """Both mesh-SDF routes admit equality after adding the two margins."""
+        device = wp.get_device()
+        half_size = 2.0**-10
+        gap = 0.125
+        # Each margin is half an ulp of the pair gap, so adding either one
+        # to the gap first rounds it away. Their sum is exactly one ulp.
+        margin = 2.0**-27
+        mesh = newton.Mesh.create_box(half_size, half_size, half_size, duplicate_vertices=False)
+        mesh_id = mesh.finalize()
+        edges = wp.array(mesh.edges, dtype=wp.vec2i, device=device)
+        ranges = wp.array([(0, len(mesh.edges))] * 2, dtype=wp.vec2i, device=device)
+        shape = {"type": GeoType.MESH, "source": mesh_id, "cutoff": 0.5 * gap, "data": ([1.0] * 3, margin)}
+        for reduce_contacts in (False, True):
+            self.narrow_phase = NarrowPhase(
+                max_candidate_pairs=1, max_triangle_pairs=64, reduce_contacts=reduce_contacts, device=device
+            )
+            for extra, expected in ((0.0, True), (2.0 * margin, False)):
+                with self.subTest(reduce_contacts=reduce_contacts, extra=extra):
+                    x = 2.0 * half_size + gap + 2.0 * margin + extra
+                    shifted = {**shape, "transform": ([x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])}
+                    count, *_ = self._run_narrow_phase(
+                        [shape, shifted], [(0, 1)], max_contacts=64, mesh_edge_indices=edges, shape_edge_range=ranges
+                    )
+                    self.assertEqual(count > 0, expected)
+
+        # The rounded pair gap can exceed the two independently expanded
+        # AABBs, even when one shape has zero margin.
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(
+            -1,
+            mesh=mesh,
+            xform=wp.transform(wp.vec3(-gap - half_size, 0, 0)),
+            cfg=builder.ShapeConfig(gap=gap, margin=0.0),
+        )
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_shape_mesh(body, mesh=mesh, cfg=builder.ShapeConfig(density=0.0, gap=3 * 2.0**-28, margin=2.0**-30))
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+        state, contacts = model.state(), pipeline.contacts()
+        for separation, expected in ((2.0**-26, True), (2.0**-25, False)):
+            state.body_q.assign([wp.transform(wp.vec3(half_size + separation, 0, 0))])
+            pipeline.collide(state, contacts)
+            self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]) > 0, expected)
 
     def test_mesh_mesh_scaled_separated_positive_penetration_no_reduction(self):
         """Scaled mesh-mesh separation should stay positive when reduction is disabled."""
@@ -2276,7 +2315,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(n, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32),
@@ -2538,7 +2577,11 @@ class TestBufferOverflowWarnings(unittest.TestCase):
 
     @unittest.skipUnless(_cuda_available, "Split GJK/MPR is enabled only on CUDA")
     def test_split_convex_launch_uses_one_warp_blocks(self):
-        """Launch each split-convex work block with exactly one CUDA warp."""
+        """Launch split-convex work in one-warp blocks with the narrow phase's thread count.
+
+        The latency-bound GJK queries need every resident warp; one-warp blocks
+        must not also cut the launched threads to a quarter.
+        """
         narrow_phase = NarrowPhase(
             max_candidate_pairs=5000,
             candidate_pair_work_estimate=4096,
@@ -2548,10 +2591,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
         )
 
         self.assertEqual(narrow_phase.split_convex_block_dim, 32)
-        self.assertEqual(
-            narrow_phase.split_convex_total_num_threads,
-            narrow_phase.split_convex_block_dim * narrow_phase.num_tile_blocks,
-        )
+        self.assertEqual(narrow_phase.split_convex_total_num_threads, narrow_phase.total_num_threads)
 
     @unittest.skipUnless(_cuda_available, "Split GJK/MPR is enabled only on CUDA")
     def test_split_convex_launch_uses_full_blocks_without_support_acceleration(self):
@@ -2896,7 +2936,7 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
         inds = np.array([0, 1, 2, 0, 2, 3], dtype=np.int32)
         return verts, inds
 
-    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02):
+    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02, *, mesh_last=False):
         """Drop a sphere onto a unit quad with the given mesh_scale and return contact count.
 
         Returns a tuple ``(contact_count, normals, penetrations)`` for further validation.
@@ -2922,6 +2962,9 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
                     "cutoff": gap,
                 },
             ]
+
+            if mesh_last:
+                geom_list.reverse()
 
             (
                 geom_types,
@@ -2994,6 +3037,17 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
     def test_uniform_scale_sanity(self):
         """Sanity: uniform mesh scale (1, 1, 1) must produce contacts (regression baseline)."""
         self._assert_sphere_above_quad_contacts((1.0, 1.0, 1.0), (0.0, 0.0), "uniform 1x1x1")
+
+    def test_mesh_shape_index_can_exceed_pair_capacity_without_support_metadata(self):
+        """Produce contacts without support metadata for a mesh beyond the candidate pair capacity."""
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                self.narrow_phase = NarrowPhase(
+                    max_candidate_pairs=1, max_triangle_pairs=2, reduce_contacts=reduce_contacts, device="cpu"
+                )
+                count, normals, _ = self._run_mesh_vs_sphere((1.0, 1.0, 1.0), (0.25, -0.25, 0.25), mesh_last=True)
+                self.assertGreater(count, 0)
+                np.testing.assert_allclose(normals[:, 2], 1.0, atol=1.0e-6)
 
     def test_sphere_on_coplanar_triangle_seam_has_single_contact(self):
         """Merge duplicate triangle contacts for a sphere on a coplanar seam."""

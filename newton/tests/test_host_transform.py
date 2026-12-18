@@ -11,6 +11,7 @@ from newton._src.core.host_transform import (
     pack_transforms,
     pack_warp_values,
     quat_rotate_rows,
+    quat_to_matrix,
     store_transform_rows,
     transform_add_translation,
     transform_assign,
@@ -73,6 +74,8 @@ class TestHostTransform(unittest.TestCase):
         )
         np.testing.assert_allclose(transform_point(self.transform, point), wp.transform_point(self.transform, point))
         np.testing.assert_allclose(transform_vector(self.transform, point), wp.transform_vector(self.transform, point))
+        # Both paths call the same native builtin.
+        np.testing.assert_array_equal(quat_to_matrix(self.transform.q), wp.quat_to_matrix(self.transform.q))
 
     def test_non_contiguous_inputs(self):
         """Accept strided matrix and transform inputs."""
@@ -137,6 +140,11 @@ class TestHostTransform(unittest.TestCase):
         matrices = [wp.mat33(*range(9)), wp.mat33(*range(9, 18))]
         array = warp_array_from_values(matrices, wp.mat33, device="cpu")
         np.testing.assert_array_equal(array.numpy(), wp.array(matrices, dtype=wp.mat33, device="cpu").numpy())
+
+        # Scalar Warp values have no shape to join and fall back to wp.array.
+        scalars = [wp.float32(1.5), wp.float32(2.0)]
+        self.assertIsNone(join_warp_values(scalars, wp.float32))
+        np.testing.assert_array_equal(warp_array_from_values(scalars, wp.float32, device="cpu").numpy(), [1.5, 2.0])
 
         pair = (wp.vec3(1.0, 2.0, 3.0), wp.quat_identity())
         np.testing.assert_array_equal(pack_transforms([self.transform, pair]), [self.transform, wp.transform(*pair)])

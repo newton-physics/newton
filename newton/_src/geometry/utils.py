@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import warnings
 from collections import defaultdict
@@ -14,6 +15,7 @@ import warp as wp
 
 from ..core.types import Vec3
 from ..exceptions import NewtonWarning
+from ..utils.deprecation import external_stacklevel, warn_deprecation
 from .inertia import compute_inertia_mesh
 from .types import (
     GeoType,
@@ -21,56 +23,8 @@ from .types import (
     Mesh,
 )
 
-
-# Warp kernel for inertia-based OBB computation
-@wp.kernel(enable_backward=False)
-def compute_obb_candidates(
-    vertices: wp.array[wp.vec3],
-    base_quat: wp.quat,
-    volumes: wp.array2d[float],
-    transforms: wp.array2d[wp.transform],
-    extents: wp.array2d[wp.vec3],
-):
-    """Compute OBB candidates for different rotations around principal axes."""
-    angle_idx, axis_idx = wp.tid()
-    num_angles_per_axis = volumes.shape[0]
-
-    # Compute rotation angle around one of the principal axes (X=0, Y=1, Z=2)
-    angle = float(angle_idx) * (2.0 * wp.pi) / float(num_angles_per_axis)
-
-    # Select the standard basis vector for the current axis
-    local_axis = wp.vec3(0.0, 0.0, 0.0)
-    local_axis[axis_idx] = 1.0
-
-    # Create incremental rotation around principal axis
-    incremental_quat = wp.quat_from_axis_angle(local_axis, angle)
-
-    # Compose rotations: first rotate into principal frame, then apply incremental rotation
-    quat = base_quat * incremental_quat
-
-    # Initialize bounds
-    min_bounds = wp.vec3(1e10, 1e10, 1e10)
-    max_bounds = wp.vec3(-1e10, -1e10, -1e10)
-
-    # Compute bounds for all vertices
-    num_verts = vertices.shape[0]
-    for i in range(num_verts):
-        rotated = wp.quat_rotate(quat, vertices[i])
-        min_bounds = wp.min(min_bounds, rotated)
-        max_bounds = wp.max(max_bounds, rotated)
-
-    # Compute extents and volume
-    box_extents = (max_bounds - min_bounds) * 0.5
-    volume = box_extents[0] * box_extents[1] * box_extents[2]
-
-    # Compute center in rotated space and transform back
-    center = (max_bounds + min_bounds) * 0.5
-    world_center = wp.quat_rotate_inv(quat, center)
-
-    # Store results
-    volumes[angle_idx, axis_idx] = volume
-    extents[angle_idx, axis_idx] = box_extents
-    transforms[angle_idx, axis_idx] = wp.transform(world_center, wp.quat_inverse(quat))
+# Finite reach used for unbounded plane collision bounds [m].
+_INFINITE_PLANE_EXTENT = wp.constant(1.0e6)
 
 
 def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | None) -> float:
@@ -102,7 +56,8 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
             vertices = np.asarray(src.vertices, dtype=np.float64)
             aabb_lo, aabb_hi = vertices.min(axis=0), vertices.max(axis=0)
         extent = (aabb_hi - aabb_lo) * np.abs(np.asarray(scale, dtype=np.float64))
-        return float(0.5 * np.linalg.norm(extent))
+        # np.linalg.norm of a float64 vector, without its dispatch overhead.
+        return 0.5 * math.sqrt(extent.dot(extent))
     elif geo_type == GeoType.PLANE:
         # Use magnitudes for the finite-vs-infinite check so that legacy callers that
         # pass negative components still classify correctly. The infinite-plane sentinel
@@ -110,7 +65,7 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
         if abs(scale[0]) > 0.0 and abs(scale[1]) > 0.0:
             return float(np.linalg.norm(np.abs(np.asarray(scale)))) * 0.5
         else:
-            return 1.0e6
+            return _INFINITE_PLANE_EXTENT
     elif geo_type == GeoType.HFIELD:
         # Heightfield bounding sphere centered at the shape origin.
         # X/Y are symmetric ([-hx, +hx], [-hy, +hy]), but Z spans [min_z, max_z]
@@ -201,6 +156,16 @@ def compute_inertia_box(
     if volume < 1e-12:
         return wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()
 
+    return _principal_inertia_box(volume, com, inertia)
+
+
+def _principal_inertia_box(
+    volume: float, com: np.ndarray | wp.vec3, inertia: np.ndarray | wp.mat33
+) -> tuple[wp.vec3, wp.vec3, wp.quat]:
+    """Compute the equivalent inertia box like :func:`compute_inertia_box`, without its volume cutoff.
+
+    The caller must ensure ``volume`` is positive.
+    """
     inertia = np.array(inertia).reshape(3, 3)
     eigvals, eigvecs = np.linalg.eigh(inertia)
 
@@ -227,165 +192,57 @@ def compute_inertia_box(
     return wp.vec3(*np.array(com)), wp.vec3(*half_extents), rotation
 
 
-def compute_pca_obb(vertices: np.ndarray) -> tuple[wp.transform, wp.vec3]:
-    """Compute the oriented bounding box of a set of vertices.
+def _read_meshio(filename: str):
+    """Read a mesh file with meshio, which exits the process when no reader accepts the file."""
+    import meshio
 
-    Args:
-        vertices: A numpy array of shape (N, 3) containing the vertex positions.
-
-    Returns:
-        A tuple containing:
-        - transform: The transform of the oriented bounding box
-        - extents: The half-extents of the box along its principal axes
-    """
-    if len(vertices) == 0:
-        return wp.transform_identity(), wp.vec3(0.0, 0.0, 0.0)
-    if len(vertices) == 1:
-        return wp.transform(wp.vec3(vertices[0]), wp.quat_identity()), wp.vec3(0.0, 0.0, 0.0)
-
-    # Center the vertices
-    center = np.mean(vertices, axis=0)
-    centered_vertices = vertices - center
-
-    # Compute covariance matrix with handling for degenerate cases
-    if len(vertices) < 3:
-        # For 2 points, create a line-aligned OBB
-        direction = centered_vertices[1] if len(vertices) > 1 else np.array([1, 0, 0])
-        direction = direction / np.linalg.norm(direction) if np.linalg.norm(direction) > 1e-6 else np.array([1, 0, 0])
-        # Create orthogonal basis
-        if abs(direction[0]) < 0.9:
-            perpendicular = np.cross(direction, [1, 0, 0])
-        else:
-            perpendicular = np.cross(direction, [0, 1, 0])
-        perpendicular = perpendicular / np.linalg.norm(perpendicular)
-        third = np.cross(direction, perpendicular)
-        eigenvectors = np.column_stack([direction, perpendicular, third])
-    else:
-        cov_matrix = np.cov(centered_vertices.T)
-        eigenvalues, eigenvectors = np.linalg.eigh(cov_matrix)
-        # Sort by eigenvalues in descending order
-        sorted_indices = np.argsort(eigenvalues)[::-1]
-        eigenvalues = eigenvalues[sorted_indices]
-        eigenvectors = eigenvectors[:, sorted_indices]
-
-        # Ensure right-handed coordinate system
-        if np.linalg.det(eigenvectors) < 0:
-            eigenvectors[:, 2] *= -1
-
-    # Project vertices onto principal axes
-    projected = centered_vertices @ eigenvectors
-
-    # Compute extents
-    min_coords = np.min(projected, axis=0)
-    max_coords = np.max(projected, axis=0)
-    extents = (max_coords - min_coords) / 2.0
-
-    # Calculate the center in the projected coordinate system
-    center_offset = (max_coords + min_coords) / 2.0
-    # Transform the center offset back to the original coordinate system
-    center = center + center_offset @ eigenvectors.T
-
-    # Convert rotation matrix to quaternion
-    # The rotation matrix should transform from the original coordinate system to the principal axes
-    # eigenvectors is the rotation matrix from original to principal axes
-    rotation_matrix = eigenvectors
-
-    # Convert to quaternion using Warp's quat_from_matrix function
-    # First convert numpy array to Warp matrix
-    orientation = wp.quat_from_matrix(wp.mat33(rotation_matrix))
-
-    return wp.transform(wp.vec3(center), orientation), wp.vec3(extents)
+    try:
+        return meshio.read(filename)
+    except (Exception, SystemExit) as e:
+        raise ValueError(f"meshio could not read mesh file '{filename}'.") from e
 
 
-def compute_inertia_obb(
-    vertices: np.ndarray,
-    num_angle_steps: int = 360,
-) -> tuple[wp.transform, wp.vec3]:
-    """
-    Compute oriented bounding box using inertia-based principal axes.
+def _read_meshio_surface(filename: str) -> tuple[np.ndarray, np.ndarray]:
+    """Read the triangles of a mesh file with meshio, and only the vertices they use."""
+    mesh = _read_meshio(filename)
+    triangles = mesh.get_cells_type("triangle")
+    if len(triangles) == 0:
+        raise ValueError(f"Mesh file '{filename}' contains no triangles.")
+    if triangles.min() < 0 or triangles.max() >= len(mesh.points):
+        raise ValueError(f"Mesh file '{filename}' has triangles that reference missing vertices.")
+    used, triangles = np.unique(triangles, return_inverse=True)
+    return mesh.points[used], triangles.reshape(-1, 3)
 
-    This method provides more stable results than PCA for symmetric objects:
-    1. Computes convex hull of the input vertices
-    2. Computes inertia tensor of the hull and extracts principal axes
-    3. Uses Warp kernels to test rotations around each principal axis
-    4. Returns the OBB with minimum volume
 
-    Args:
-        vertices: Array of shape (N, 3) containing the vertex positions
-        num_angle_steps: Number of angle steps to test per axis (default: 360)
+# trimesh reads these meshio formats itself, and keeps their materials and UVs.
+_TRIMESH_FORMATS = frozenset({".obj", ".off", ".ply", ".stl"})
 
-    Returns:
-        Tuple of (transform, extents)
-    """
-    if len(vertices) == 0:
-        return wp.transform_identity(), wp.vec3(0.0, 0.0, 0.0)
 
-    if len(vertices) == 1:
-        return wp.transform(wp.vec3(vertices[0]), wp.quat_identity()), wp.vec3(0.0, 0.0, 0.0)
+def _reads_with_meshio(filename: str) -> bool:
+    """Whether meshio, not trimesh, reads this format; trimesh 5 deprecates forwarding files to meshio."""
+    extension = os.path.splitext(filename)[1].lower()
+    if extension in _TRIMESH_FORMATS:
+        return False
+    try:
+        import meshio
+    except ImportError:
+        return False
+    return extension in meshio.extension_to_filetypes
 
-    # Step 1: Compute convex hull
-    hull_vertices, hull_faces = remesh_convex_hull(vertices, maxhullvert=0)  # 0 = no limit
-    hull_indices = hull_faces.flatten()
 
-    # Step 2: Compute mesh inertia
-    _mass, com, inertia_tensor, _volume = compute_inertia_mesh(
-        density=1.0,  # Unit density
-        vertices=hull_vertices.tolist(),
-        indices=hull_indices.tolist(),
-        is_solid=True,
-    )
+def _load_trimesh(filename: str, **kwargs):
+    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default."""
+    import trimesh
 
-    # Adjust vertices to be centered at COM
-    center = np.array(com)
-    centered_vertices = hull_vertices - center
-
-    # Convert inertia tensor to numpy array for diagonalization
-    inertia = np.array(inertia_tensor).reshape(3, 3)
-
-    # Get principal axes by diagonalizing inertia tensor
-    eigenvalues, eigenvectors = np.linalg.eigh(inertia)
-
-    # Sort by eigenvalues in ascending order (largest inertia = smallest dimension)
-    # This helps with consistent ordering
-    sorted_indices = np.argsort(eigenvalues)
-    eigenvectors = eigenvectors[:, sorted_indices]
-
-    # Ensure no reflection in the transformation
-    if np.linalg.det(eigenvectors) < 0:
-        eigenvectors[:, 2] *= -1
-
-    principal_axes = eigenvectors
-
-    # Convert principal axes rotation matrix to quaternion
-    # The principal_axes matrix transforms from world to principal frame
-    base_quat = wp.quat_from_matrix(wp.mat33(principal_axes.T.flatten()))
-
-    # Step 3: Warp kernel search
-    # Allocate 2D arrays: (num_angle_steps, 3 axes)
-    vertices_wp = wp.array(centered_vertices, dtype=wp.vec3)
-    volumes = wp.zeros((num_angle_steps, 3), dtype=float)
-    transforms = wp.zeros((num_angle_steps, 3), dtype=wp.transform)
-    extents = wp.zeros((num_angle_steps, 3), dtype=wp.vec3)
-
-    # Launch kernel with 2D dimensions
-    wp.launch(
-        compute_obb_candidates,
-        dim=(num_angle_steps, 3),
-        inputs=[vertices_wp, base_quat, volumes, transforms, extents],
-    )
-
-    # Find minimum volume
-    volumes_host = volumes.numpy()
-    best_idx = np.unravel_index(np.argmin(volumes_host), volumes_host.shape)
-
-    # Get results
-    best_transform = transforms.numpy()[best_idx]
-    best_extents = extents.numpy()[best_idx]
-
-    # Adjust transform to account for original center
-    best_transform[0:3] += center
-
-    return wp.transform(*best_transform), wp.vec3(*best_extents)
+    if _reads_with_meshio(filename):
+        vertices, triangles = _read_meshio_surface(filename)
+        return trimesh.Trimesh(vertices=vertices, faces=triangles)
+    try:
+        # Let materials and textures sit outside the mesh directory.
+        resolver = trimesh.resolvers.FilePathResolver(filename, allow_anywhere=True)
+    except TypeError:  # trimesh 4 has no such restriction
+        resolver = None
+    return trimesh.load(filename, resolver=resolver, **kwargs)
 
 
 def load_mesh(filename: str, method: str | None = None):
@@ -405,11 +262,8 @@ def load_mesh(filename: str, method: str | None = None):
 
     def load_mesh_with_method(method):
         if method == "meshio":
-            import meshio
-
-            m = meshio.read(filename)
-            mesh_points = np.array(m.points)
-            mesh_indices = np.array(m.cells[0].data, dtype=np.int32)
+            mesh_points, mesh_indices = _read_meshio_surface(filename)
+            mesh_indices = mesh_indices.astype(np.int32)
         elif method == "openmesh":
             import openmesh
 
@@ -422,9 +276,7 @@ def load_mesh(filename: str, method: str | None = None):
             mesh_points, mesh_indices = pcu.load_mesh_vf(filename)
             mesh_indices = mesh_indices.flatten()
         else:
-            import trimesh
-
-            m = trimesh.load(filename)
+            m = _load_trimesh(filename)
             if hasattr(m, "geometry"):
                 # Combine scene parts with their node transforms applied;
                 # raw vertices are in node-local space.
@@ -452,6 +304,49 @@ def load_mesh(filename: str, method: str | None = None):
         if mesh is None or len(mesh[0]) == 0:
             raise ValueError(f"Failed to load mesh using method {method}")
         return mesh
+
+
+_PLY_TYPES = {"char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2", "int": "i4", "uint": "u4", "float": "f4"}
+_PLY_TYPES |= {"int8": "i1", "uint8": "u1", "int16": "i2", "uint16": "u2", "int32": "i4", "uint32": "u4"}
+_PLY_TYPES |= {"int64": "i8", "uint64": "u8", "float32": "f4", "double": "f8", "float64": "f8"}
+_PLY_BYTE_ORDERS = {"ascii": "", "binary_little_endian": "<", "binary_big_endian": ">"}
+
+
+def _read_ply_vertices(filename: str) -> dict[str, np.ndarray]:
+    """Read the per-vertex properties of a PLY file, which must store its vertices first."""
+    with open(filename, "rb") as file:
+        order, count, fields, in_vertices = None, None, [], False
+        try:
+            if file.readline().split() != [b"ply"]:
+                raise KeyError("ply")
+            for line in iter(file.readline, b""):
+                tokens = line.decode("ascii").split()
+                if tokens[:1] == ["end_header"]:
+                    break
+                if tokens[:1] == ["format"]:
+                    order = _PLY_BYTE_ORDERS[tokens[1]]
+                elif tokens[:1] == ["element"]:
+                    in_vertices = count is None
+                    if in_vertices and tokens[1] != "vertex":
+                        raise KeyError(tokens[1])
+                    count = int(tokens[2]) if in_vertices else count
+                elif tokens[:1] == ["property"] and in_vertices:
+                    fields.append((tokens[2], order + _PLY_TYPES[tokens[1]]))
+            else:
+                raise IndexError("end_header")
+            if order == "":
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # NumPy warns about missing data; the shape check reports it
+                    table = np.loadtxt(file, dtype=np.float32, max_rows=count, ndmin=2)
+                if table.shape != (count, len(fields)):
+                    raise IndexError("data")
+                return {name: table[:, i] for i, (name, _) in enumerate(fields)}
+            table = np.fromfile(file, dtype=fields, count=count)
+            if len(table) != count:
+                raise IndexError("data")
+            return {name: table[name] for name, _ in fields}
+        except (IndexError, KeyError, TypeError, ValueError) as e:
+            raise ValueError(f"'{filename}' is not a PLY file with a complete vertex table.") from e
 
 
 def visualize_meshes(
@@ -985,10 +880,7 @@ def remesh_mesh(
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
     if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
-        if recompute_inertia:
-            mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
+        mesh._replace_geometry(vertices, indices, recompute_inertia=recompute_inertia)
     else:
         return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
     return mesh
@@ -1258,3 +1150,39 @@ def scan_with_total(
 
 
 __all__ = ["compute_shape_radius", "load_mesh", "visualize_meshes"]
+
+# Module options for collision kernels: they select their own deterministic mechanism through the collision
+# pipeline's ``deterministic`` argument, and Warp's deterministic lowering rejects some of them.
+WARP_DETERMINISM_OFF = {"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+
+
+def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None, owner: str) -> wp.DeterministicMode:
+    """Resolve a collision ``deterministic`` argument to ``RUN_TO_RUN`` or ``NOT_GUARANTEED``.
+
+    ``None`` inherits ``wp.config.deterministic``; a ``bool`` is deprecated. Collision
+    detection supports at most ``RUN_TO_RUN``: an explicit ``GPU_TO_GPU`` raises and an
+    inherited one warns and runs ``RUN_TO_RUN``.
+    """
+    # DeterministicMode is an IntEnum, so check bool first: RUN_TO_RUN == True.
+    if isinstance(deterministic, bool):
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+        warn_deprecation(
+            f"{owner}(deterministic={deterministic}) is deprecated in Newton 1.9; "
+            f"pass deterministic=wp.DeterministicMode.{mode.name} instead."
+        )
+        return mode
+    if deterministic is None:
+        inherited = wp.config.deterministic
+        if inherited == wp.DeterministicMode.GPU_TO_GPU:
+            warnings.warn(
+                f"wp.config.deterministic is GPU_TO_GPU; {owner} supports at most RUN_TO_RUN and runs that mode.",
+                NewtonWarning,
+                stacklevel=external_stacklevel(),
+            )
+            return wp.DeterministicMode.RUN_TO_RUN
+        return inherited
+    if not isinstance(deterministic, wp.DeterministicMode):
+        raise TypeError(f"deterministic must be a warp.DeterministicMode or None, got {deterministic!r}")
+    if deterministic == wp.DeterministicMode.GPU_TO_GPU:
+        raise ValueError(f"{owner} supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
+    return deterministic

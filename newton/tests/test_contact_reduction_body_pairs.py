@@ -15,9 +15,9 @@ The tests here assert both halves of the contract:
 
 * the registered count drops on multi-shape pairs (and why: interior points of
   a single flat patch are the ones discarded), and
-* the allocation stamp and solver gate keep reduced rows away from solvers
-  that do not declare support. SolverSteel's settling conformance lives in
-  ``newton/tests/steel/test_contact_reduction.py``.
+* ordinary reduced rows work across Newton-contact consumers, solver-owned
+  pipelines, and coupled streams. SolverSteel's settling conformance lives
+  in ``newton/tests/steel/test_contact_reduction.py``.
 """
 
 import unittest
@@ -27,10 +27,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.contact_reduction_body_pairs import (
-    BodyPairReduction,
-    build_reduction_group_pair_bound,
-)
+from newton._src.geometry.contact_reduction_body_pairs import build_reduction_group_pair_bound
 from newton._src.geometry.contact_reduction_global import (
     GROUP_CELL_COORD_MAX,
     _group_pos_key,
@@ -40,6 +37,8 @@ from newton._src.geometry.contact_reduction_global import (
 from newton._src.sim.contacts import Contacts
 from newton.geometry import HydroelasticSDF
 from newton.solvers.experimental.coupled import SolverCoupled
+from newton.tests.steel._fixtures import printf_capture_is_reliable
+from newton.tests.unittest_utils import MUJOCO_MODULES, StdOutCapture, requires
 
 DT = 1.0 / 240.0
 
@@ -155,6 +154,45 @@ def _same_articulation_scissor(builder):
         )
     builder.add_articulation(joints)
     return base
+
+
+def _plate_stack_model(worlds, plates, grid=4, half_thickness=0.01, tile=0.02):
+    """Replicated flush stacks of plates on a ground plane; each plate is one body of ``grid x grid`` boxes."""
+    template = newton.ModelBuilder()
+    offset = (grid - 1) * tile
+    for k in range(plates):
+        body = template.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, half_thickness * (2 * k + 1)), wp.quat_identity()), mass=1.0
+        )
+        for i in range(grid):
+            for j in range(grid):
+                template.add_shape_box(
+                    body,
+                    xform=wp.transform(wp.vec3(2 * tile * i - offset, 2 * tile * j - offset, 0.0), wp.quat_identity()),
+                    hx=tile,
+                    hy=tile,
+                    hz=half_thickness,
+                )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 2.0, 0.0))
+    builder.add_ground_plane()
+    return builder.finalize(device=wp.get_device())
+
+
+def _collide_capturing_output(pipeline, state, contacts, passes=1):
+    """Run collision passes and return the device printf output they produce, or ``None`` where it is not captured."""
+    check_output = printf_capture_is_reliable()
+    wp.synchronize()
+    capture = StdOutCapture()
+    if check_output:
+        capture.begin()
+    try:
+        for _ in range(passes):
+            pipeline.collide(state, contacts)
+        wp.synchronize()
+    finally:
+        output = capture.end() if check_output else None
+    return output
 
 
 def _sphere_grid_body(builder, pos, n=5, spacing=0.05, radius=0.01, mass=1.0, center_dz=0.0):
@@ -280,7 +318,7 @@ def _make_pipeline(model, reduce_body_pairs, *, reduce_mesh_contacts=True, body_
     pipeline = newton.CollisionPipeline(
         model,
         broad_phase="nxn",
-        deterministic=deterministic,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         reduce_contacts=reduce_mesh_contacts,
         body_pair_reduction=(
             newton.CollisionPipeline.BodyPairReductionConfig(**config_kwargs) if reduce_body_pairs else None
@@ -395,9 +433,100 @@ def _undamped(solver):
 class TestBodyPairReductionCounts(unittest.TestCase):
     """Registered contacts drop to patch-descriptive sets on multi-shape pairs."""
 
+    def test_default_reduction_is_scale_independent(self):
+        """Reduce uniformly scaled compound boxes without a length parameter or cell clamping."""
+        counts = []
+        for scale in (0.01, 1.0, 100.0):
+            builder = newton.ModelBuilder()
+            cfg = builder.default_shape_cfg.copy()
+            cfg.gap = 0.0
+            cfg.margin = 0.0
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.52 * scale), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.5 * scale, hy=0.5 * scale, hz=0.5 * scale, cfg=cfg)
+            for i in range(12):
+                for j in range(12):
+                    builder.add_shape_box(
+                        body,
+                        xform=wp.transform(
+                            ((i - 5.5) * scale / 12, (j - 5.5) * scale / 12, -0.5 * scale),
+                            wp.quat_identity(),
+                        ),
+                        hx=scale / 24,
+                        hy=scale / 24,
+                        hz=0.0201 * scale,
+                        cfg=cfg,
+                    )
+            builder.add_ground_plane(cfg=cfg)
+            model = builder.finalize(device=wp.get_device())
+            pipeline = _make_pipeline(model, True)
+            contacts = pipeline.contacts()
+            state = model.state()
+            pipeline.collide(state, contacts)
+            counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+            self.assertLess(counts[-1], 12 * 12 * 4)
+            self.assertEqual(pipeline._body_pair_reducer.stats()["cell_clamp_events"], 0)
+            points = _world_points0(model, state, contacts) / scale
+            np.testing.assert_allclose(points[:, :2].min(axis=0), (-0.5, -0.5), atol=1e-5)
+            np.testing.assert_allclose(points[:, :2].max(axis=0), (0.5, 0.5), atol=1e-5)
+        self.assertEqual(counts, [counts[0]] * len(counts))
+
+    def test_default_preserves_shallower_interior_patch(self):
+        """Keep a separate shallow touching pad when it shares a reduction cell with a deeper patch."""
+        builder = newton.ModelBuilder()
+        cfg = builder.default_shape_cfg.copy()
+        cfg.gap = 0.0
+        cfg.margin = 0.0
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5199), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5, cfg=cfg)
+        for x, y in ((-0.04, -0.04), (-0.04, 0.04), (0.04, -0.04), (0.04, 0.04)):
+            builder.add_shape_box(
+                body,
+                xform=wp.transform((x, y, -0.5), wp.quat_identity()),
+                hx=0.005,
+                hy=0.005,
+                hz=0.02,
+                cfg=cfg,
+            )
+        pad = builder.add_shape_box(
+            body,
+            xform=wp.transform((0.02, 0.02, -0.49995), wp.quat_identity()),
+            hx=0.001,
+            hy=0.001,
+            hz=0.02,
+            cfg=cfg,
+        )
+        builder.add_ground_plane(cfg=cfg)
+        model = builder.finalize(device=wp.get_device())
+        pipeline = _make_pipeline(model, True)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        n, s0, s1, *_ = _contact_snapshot(contacts)
+        self.assertGreater(n, 0)
+        self.assertTrue(np.any((s0 == pad) | (s1 == pad)), "shallower touching pad lost every contact")
+        self.assertGreater(pipeline._body_pair_reducer.stats()["coverage_fallback_contacts"], 0)
+
+    def test_default_reduces_margin_surface_contacts(self):
+        """Reduce a flat sphere patch whose margin surfaces extend beyond its core bounds."""
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.margin = 0.001
+        _sphere_grid_body(builder, (0.0, 0.0, 0.0095), n=9, spacing=0.03)
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        state = model.state()
+        pipeline = _make_pipeline(model, True)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        stats = pipeline._body_pair_reducer.stats()
+        self.assertEqual(stats["sum_contacts_in"], 81)
+        self.assertGreater(stats["sum_contacts_kept"], 0)
+        self.assertLess(stats["sum_contacts_kept"], stats["sum_contacts_in"])
+        points = _world_points0(model, state, contacts)
+        np.testing.assert_allclose(points[:, :2].min(axis=0), (-0.12, -0.12), atol=1e-6)
+        np.testing.assert_allclose(points[:, :2].max(axis=0), (0.12, 0.12), atol=1e-6)
+
     def test_stats_doc_tracks_packed_cell_range(self):
         """Keep the public clamp telemetry contract aligned with its bit layout."""
-        self.assertIn(f"+/-{GROUP_CELL_COORD_MAX} range", BodyPairReduction.stats.__doc__)
+        self.assertIn(f"+/-{GROUP_CELL_COORD_MAX} range", newton.CollisionPipeline.body_pair_reduction_stats.__doc__)
 
     def _grid_on_plane(self, reduce_body_pairs):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -616,7 +745,10 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
 
         def mesh_and_other_rows(body_pair_reduction):
             pipeline = newton.CollisionPipeline(
-                model, broad_phase="nxn", deterministic=True, body_pair_reduction=body_pair_reduction
+                model,
+                broad_phase="nxn",
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                body_pair_reduction=body_pair_reduction,
             )
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
@@ -647,7 +779,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
             pipeline = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 reduce_contacts=False,
                 body_pair_reduction=body_pair_reduction,
             )
@@ -699,7 +831,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
             pipeline = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 rigid_contact_max=rigid_contact_max,
                 reduce_contacts=reduce_contacts,
                 body_pair_reduction=body_pair_reduction,
@@ -772,7 +904,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             sdf_hydroelastic_config=HydroelasticSDF.Config(),
         )
@@ -825,7 +957,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=False,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
         )
         contacts = pipeline.contacts()
@@ -840,31 +972,33 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         sorted_pipe.collide(state, sorted_contacts)
         self.assertEqual(kept_set(sorted_contacts), first)
 
-    def test_unvalidated_solver_rejected_at_step(self):
-        """A solver without body-pair reduction support refuses a reduced buffer.
-
-        Reduced buffers are stamped; every in-repo solver that has not been
-        conformance-tested calls ``_require_unreduced_contacts`` at the top of
-        ``step`` and must raise rather than consume contacts whose depth
-        convention it might disagree with.
-        """
-        model = self._foot_model()
-        state_0, state_1 = model.state(), model.state()
+    def test_builtin_solvers_consume_reduced_contacts(self):
+        """Resolve a penetrating compound patch with the shared collision buffer across rigid solvers."""
+        builder = newton.ModelBuilder()
+        _sphere_grid_body(builder, (0.0, 0.0, 0.0095))
+        builder.add_ground_plane()
+        builder.color()
+        model = builder.finalize(device=wp.get_device())
         pipeline = _make_pipeline(model, True)
         contacts = pipeline.contacts()
-        pipeline.collide(state_0, contacts)
         for solver in (
             newton.solvers.SolverSemiImplicit(model),
-            # XPBD decides whether a contact is active after predicting body
-            # poses.  Pre-prediction spatial winners are therefore not a sound
-            # class-wide contract, even if selected settling examples match.
             newton.solvers.SolverXPBD(model),
+            newton.solvers.SolverFeatherstone(model),
+            newton.solvers.SolverVBD(model, iterations=4),
         ):
             with self.subTest(solver=type(solver).__name__):
-                with self.assertRaisesRegex(ValueError, "supports_body_pair_reduced_contacts"):
-                    solver.step(state_0, state_1, model.control(), contacts, DT)
-        self.assertFalse(newton.solvers.SolverXPBD.supports_body_pair_reduced_contacts)
-        self.assertTrue(newton.solvers.SolverSteel.supports_body_pair_reduced_contacts)
+                state_0, state_1 = model.state(), model.state()
+                pipeline.collide(state_0, contacts)
+                n = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(n, 0)
+                self.assertLess(n, 25)
+                initial_z = float(state_0.body_q.numpy()[0, 2])
+                state_0.clear_forces()
+                solver.step(state_0, state_1, model.control(), contacts, DT)
+                pose = state_1.body_q.numpy()[0]
+                self.assertTrue(np.isfinite(pose).all())
+                self.assertGreater(float(pose[2]), initial_z - 0.9 * 9.81 * DT * DT)
 
     def test_coupled_entry_contacts_keep_the_stamp(self):
         """Carry the reduction stamp into a coupled entry's filtered contacts, refreshed per source."""
@@ -885,8 +1019,85 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         plain = plain_pipeline.contacts()
         plain_pipeline.collide(state, plain)
         self.assertTrue(coupled.entry_contacts("all", reduced).rigid_contact_body_pair_reduced)
+        out = model.state()
+        coupled.step(state, out, model.control(), reduced, DT)
+        self.assertTrue(np.isfinite(out.body_q.numpy()).all())
         self.assertFalse(coupled.entry_contacts("all", plain).rigid_contact_body_pair_reduced)
         self.assertTrue(coupled.entry_contacts("all", reduced).rigid_contact_body_pair_reduced)
+
+    def test_coupled_entry_contacts_keep_the_fallback_flag(self):
+        """Mirror the source pass's fallback flag into a coupled entry's filtered contacts, cached or refreshed."""
+        model = _plate_stack_model(worlds=2, plates=8)
+        state = model.state()
+        separated = model.state()
+        body_q = separated.body_q.numpy()
+        body_q[:, 2] += 1.0 + 0.5 * np.arange(len(body_q))
+        separated.body_q.assign(body_q)
+        coupled = SolverCoupled(
+            model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="all", solver=newton.solvers.SolverSemiImplicit, bodies=list(range(model.body_count))
+                )
+            ],
+        )
+        pipeline = _make_pipeline(model, True, rigid_contact_max=65536, body_pair_hashtable_size_factor=1e-6)
+        contacts = pipeline.contacts()
+
+        def filtered_flag(source):
+            filtered = coupled.entry_contacts("all", source)
+            self.assertIsNot(filtered, source)
+            return int(filtered.body_pair_reduction_fallback.numpy()[0])
+
+        # A fallback pass, a cached reuse of it, a pass that fits, then a fallback pass again.
+        _collide_capturing_output(pipeline, state, contacts)
+        self.assertEqual(int(contacts.body_pair_reduction_fallback.numpy()[0]), 1)
+        self.assertEqual(filtered_flag(contacts), 1)
+        self.assertEqual(filtered_flag(contacts), 1)
+        pipeline.collide(separated, contacts)
+        self.assertEqual(int(contacts.body_pair_reduction_fallback.numpy()[0]), 0)
+        self.assertEqual(filtered_flag(contacts), 0)
+        pipeline.collide(state, contacts)
+        self.assertEqual(filtered_flag(contacts), 1)
+        # A different source buffer refreshes the cached entry buffer and its flag.
+        other = pipeline.contacts()
+        pipeline.collide(separated, other)
+        self.assertEqual(filtered_flag(other), 0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_mujoco_consumes_reduced_newton_contacts(self):
+        """Resolve a penetrating compound patch through MuJoCo Warp's Newton contact adapter."""
+        if not wp.get_device().is_cuda:
+            self.skipTest("MuJoCo Warp requires CUDA")
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        _sphere_grid_body(builder, (0.0, 0.0, 0.0095))
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        pipeline = _make_pipeline(model, True)
+        contacts = pipeline.contacts()
+        state, out = model.state(), model.state()
+        pipeline.collide(state, contacts)
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=64, njmax=256)
+        solver.step(state, out, model.control(), contacts, DT)
+        self.assertTrue(np.isfinite(out.body_q.numpy()).all())
+        self.assertGreater(float(out.body_q.numpy()[0, 2]), 0.0095 - 0.9 * 9.81 * DT * DT)
+
+    def test_kamino_consumes_reduced_newton_contacts(self):
+        """Resolve a penetrating compound patch through Kamino's Newton contact adapter."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverKamino.register_custom_attributes(builder)
+        _sphere_grid_body(builder, (0.0, 0.0, 0.0095))
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        pipeline = _make_pipeline(model, True)
+        contacts = pipeline.contacts()
+        state, out = model.state(), model.state()
+        pipeline.collide(state, contacts)
+        solver = newton.solvers.SolverKamino(model, config=newton.solvers.SolverKamino.Config())
+        solver.step(state, out, model.control(), contacts, DT)
+        self.assertTrue(np.isfinite(out.body_q.numpy()).all())
+        self.assertGreater(float(out.body_q.numpy()[0, 2]), 0.0095 - 0.9 * 9.81 * DT * DT)
 
     def test_config_is_fixed_at_construction(self):
         """Reject reassigning the pipeline's body-pair configuration after construction."""
@@ -894,15 +1105,24 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         with self.assertRaises(AttributeError):
             pipeline.body_pair_reduction = None
 
-    def test_unsupported_solver_cannot_own_a_reducing_pipeline(self):
-        """Reject an owned reducing pipeline at construction, before the first step detects into it."""
+    def test_vbd_owns_a_reducing_pipeline(self):
+        """Support a penetrating foot using reduced contacts from a solver-owned pipeline."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        _cylinder_foot(builder, (0.0, 0.0, 0.020))
+        _cylinder_foot(builder, (0.0, 0.0, 0.0149))
         builder.add_ground_plane()
         builder.color()
         model = builder.finalize(device=wp.get_device())
-        with self.assertRaisesRegex(ValueError, "body-pair contact reduction"):
-            newton.solvers.SolverVBD(model, collision_pipeline=_make_pipeline(model, True))
+        pipeline = _make_pipeline(model, True)
+        solver = newton.solvers.SolverVBD(model, collision_pipeline=pipeline, iterations=4)
+        state, out = model.state(), model.state()
+        initial_z = float(state.body_q.numpy()[0, 2])
+        solver.step(state, out, model.control(), None, DT)
+        stats = pipeline._body_pair_reducer.stats()
+        self.assertGreater(stats["total_frames"], 0)
+        self.assertLess(stats["sum_contacts_kept"], stats["sum_contacts_in"])
+        self.assertTrue(np.isfinite(out.body_q.numpy()).all())
+        # Without contact, semi-implicit gravity drops the foot by g * dt**2.
+        self.assertGreater(float(out.body_q.numpy()[0, 2]), initial_z - 0.5 * 9.81 * DT * DT)
 
 
 class TestBodyPairReductionMultiPatch(unittest.TestCase):
@@ -1003,6 +1223,19 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
         self.assertEqual(stats["probe_failures"], 0)
         self.assertLess(stats["max_contacts_kept"], stats["max_contacts_in"])
 
+    def test_automatic_coverage_sizes_for_bin_and_cell_fan_out(self):
+        """Fit flush multi-box stacks at the default factor: a pair spans several bins, voxels and layers."""
+        model = _plate_stack_model(worlds=2, plates=8)
+        state = model.state()
+        pipeline = _make_pipeline(model, True, rigid_contact_max=65536)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        stats = pipeline.body_pair_reduction_stats()
+        self.assertEqual(stats["input_overflow_frames"], 0)
+        self.assertEqual(stats["fallback_frames"], 0)
+        self.assertEqual(int(contacts.body_pair_reduction_fallback.numpy()[0]), 0)
+        self.assertLess(stats["sum_contacts_kept"], stats["sum_contacts_in"])
+
     def _scene(self, n_bodies):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         for k in range(n_bodies):
@@ -1082,8 +1315,9 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
     def test_size_factor_scales_the_derived_capacity(self):
         """Scale the derived capacity by ``hashtable_size_factor``."""
         model = self._scene(24)
-        small = _make_pipeline(model, True, body_pair_hashtable_size_factor=1.0)
-        large = _make_pipeline(model, True, body_pair_hashtable_size_factor=8.0)
+        # A wide stage keeps both requests below the staging cap.
+        small = _make_pipeline(model, True, rigid_contact_max=1 << 17, body_pair_hashtable_size_factor=1.0)
+        large = _make_pipeline(model, True, rigid_contact_max=1 << 17, body_pair_hashtable_size_factor=8.0)
         self.assertGreater(
             large._body_pair_reducer.describe()["hashtable_capacity_request"],
             small._body_pair_reducer.describe()["hashtable_capacity_request"],
@@ -1096,6 +1330,49 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
 
 class TestBodyPairReductionGrouping(unittest.TestCase):
     """Contacts may only compete when merging them cannot change the physics."""
+
+    def test_automatic_grid_refreshes_materials_and_local_bounds(self):
+        """Refresh split materials and moved colliders without replacing captured grid arrays."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0199), wp.quat_identity()))
+        for x in (-0.1, 0.1):
+            builder.add_shape_box(
+                body, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()), hx=0.02, hy=0.02, hz=0.02
+            )
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        pipeline = _make_pipeline(model, True)
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        reducer = pipeline.narrow_phase.group_contact_reducer
+        pointer = reducer.group_lower.ptr
+        graph = None
+        if model.device.is_cuda:
+            with wp.ScopedCapture(device=model.device) as capture:
+                pipeline.collide(state, contacts)
+            graph = capture.graph
+        mu = model.shape_material_mu.numpy()
+        mu[1] = 0.9
+        model.shape_material_mu.assign(mu)
+        transforms = model.shape_transform.numpy()
+        transforms[1, 0] = 0.5
+        model.shape_transform.assign(transforms)
+        margins = model.shape_margin.numpy()
+        margins[1] = 0.003
+        model.shape_margin.assign(margins)
+        pipeline.refresh_body_pair_reduction_groups()
+        self.assertEqual(reducer.group_lower.ptr, pointer)
+        groups = reducer.shape_group.numpy()
+        self.assertNotEqual(groups[0], groups[1])
+        np.testing.assert_allclose(reducer.group_lower.numpy()[groups[1]], (0.477, -0.023, -0.023), atol=1e-7)
+        if graph is not None:
+            wp.capture_launch(graph)
+        else:
+            pipeline.collide(state, contacts)
+        _n, s0, s1, *_ = _contact_snapshot(contacts)
+        self.assertTrue(np.any((s0 == 0) | (s1 == 0)))
+        self.assertTrue(np.any((s0 == 1) | (s1 == 1)))
 
     def _pad_body(self, mu_pad, mu_ring):
         """One body: a 5x5 low-mu sphere grid with one center pad sphere of mu_pad.
@@ -1245,8 +1522,8 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
     def test_material_attributes_select_the_split(self):
         """Split groups on exactly the per-shape attributes the config names.
 
-        ``None`` uses every per-shape custom attribute the model registers, so
-        the Steel torsion pad stays separate; an empty tuple merges it back into
+        ``None`` uses every per-shape custom array attribute the model registers,
+        so the Steel torsion pad stays separate; an empty tuple merges it back into
         the body's group; an unknown name is rejected.
         """
         model, state, pad = self._torsion_pad_model(0.05)
@@ -1294,6 +1571,33 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
             )
         merged = _collide_once(model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=())
         self.assertEqual(self._pad_contact_count(merged, inner), 0, "the scene does not exercise the split")
+
+    def test_string_attribute_keeps_groups(self):
+        """Merge shapes that differ only in a string attribute, such as a name, unless it is named."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="shape_label",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=str,
+                default="",
+                namespace="test",
+            )
+        )
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0195), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.02, custom_attributes={"test:shape_label": "outer"})
+        inner = builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, custom_attributes={"test:shape_label": "inner"})
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        merged = _collide_once(model, state, True, body_pair_cell_size=10.0)
+        self.assertEqual(self._pad_contact_count(merged, inner), 0, "a string attribute split the group")
+        named = _collide_once(
+            model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=("test:shape_label",)
+        )
+        self.assertGreater(self._pad_contact_count(named, inner), 0, "the scene does not exercise the split")
 
     def test_swapped_endpoints_share_one_group(self):
         """Merge one physical patch whose contacts arrive with both endpoint orders.
@@ -1360,9 +1664,11 @@ class TestBodyPairReductionSafety(unittest.TestCase):
             reduced = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 rigid_contact_max=8,
-                body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
+                # Keep all eight admitted candidates in one cell so this tests
+                # overflow reporting and actual reduction of the partial stage.
+                body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(cell_size=10.0),
             )
         contacts = reduced.contacts()
         reduced.collide(state, contacts)
@@ -1399,8 +1705,8 @@ class TestBodyPairReductionSafety(unittest.TestCase):
 
         Per-contact fail-open would let CUDA scheduling decide which groups get
         the last table entries -- a scheduling-dependent kept set. Exceeding
-        the budget must instead fall back for the whole frame: every contact
-        kept, which is deterministic, and counted in telemetry.
+        the budget must instead fall back for the whole frame: every staged
+        contact written unreduced, which is deterministic, and counted in telemetry.
         """
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         rng = np.random.default_rng(9)
@@ -1416,7 +1722,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1425,7 +1731,10 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         # a size factor small enough to hit the 1024-entry floor: 1200 groups cannot fit
         pipeline = _make_pipeline(model, True, body_pair_hashtable_size_factor=1e-6)
         contacts = pipeline.contacts()
-        pipeline.collide(state, contacts)
+        output = _collide_capturing_output(pipeline, state, contacts)
+        if output is not None:
+            self.assertIn("hashtable_size_factor", output)
+        self.assertEqual(int(contacts.body_pair_reduction_fallback.numpy()[0]), 1)
         n_red = int(contacts.rigid_contact_count.numpy()[0])
         stats = pipeline._body_pair_reducer.stats()
         self.assertEqual(n_red, n_base, "saturated frame must keep the whole unreduced set")
@@ -1439,6 +1748,36 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         self.assertEqual(stats["total_frames"], 1)
         self.assertEqual(stats["sum_contacts_in"], n_base)
         self.assertEqual(stats["sum_contacts_kept"], n_base)
+
+    def test_saturation_is_flagged_and_warned_once(self):
+        """Flag every saturated pass on the contact stream and warn once; a large factor clears both."""
+        model = _plate_stack_model(worlds=2, plates=8)
+        state = model.state()
+        small = _make_pipeline(model, True, rigid_contact_max=65536, body_pair_hashtable_size_factor=1e-6)
+        contacts = small.contacts()
+        output = _collide_capturing_output(small, state, contacts, passes=2)
+        stats = small.body_pair_reduction_stats()
+        self.assertEqual(stats["fallback_frames"], 2)
+        self.assertEqual(int(contacts.body_pair_reduction_fallback.numpy()[0]), 1)
+        self.assertEqual(int(contacts._reduction_overflow.numpy()[0]), 0, "a fallback pass loses no contact")
+        self.assertEqual(int(small.narrow_phase.group_contact_reducer.group_fallback.numpy()[1]), 1, "warned flag")
+        if output is not None:
+            self.assertEqual(output.count("Increase BodyPairReductionConfig.hashtable_size_factor"), 1, output)
+
+        # The fallback writes the staged contacts unreduced, so a small buffer still overflows.
+        tight = _make_pipeline(model, True, rigid_contact_max=32, body_pair_hashtable_size_factor=1e-6)
+        tight_contacts = tight.contacts()
+        _collide_capturing_output(tight, state, tight_contacts)
+        self.assertEqual(int(tight_contacts.body_pair_reduction_fallback.numpy()[0]), 1)
+        self.assertEqual(int(tight_contacts._reduction_overflow.numpy()[0]), 1)
+
+        large = _make_pipeline(model, True, rigid_contact_max=65536, body_pair_hashtable_size_factor=8.0)
+        large_contacts = large.contacts()
+        output = _collide_capturing_output(large, state, large_contacts)
+        self.assertEqual(large.body_pair_reduction_stats()["fallback_frames"], 0)
+        self.assertEqual(int(large_contacts.body_pair_reduction_fallback.numpy()[0]), 0)
+        if output is not None:
+            self.assertNotIn("hashtable_size_factor", output)
 
     def test_buffer_stamp_must_match_pipeline(self):
         """Pair stamped buffers with reducing pipelines only, at the reducer's own capacity.
@@ -1515,7 +1854,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1549,7 +1888,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1583,7 +1922,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         state = model.state()
         pipeline = _make_pipeline(model, True)
         contacts = pipeline.contacts()
-        raw = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        raw = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         raw_contacts = raw.contacts()
         observed_in = 0
         observed_kept = 0
@@ -1667,7 +2006,7 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
             newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 contact_matching="sticky",
                 body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             )
@@ -1769,8 +2108,8 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
         self.assertEqual(_full_contact_rows(contacts_b), expected)
         self.assertTrue(contacts_a.rigid_contact_body_pair_reduced)
 
-    def test_unsupported_solver_rejects_stamped_buffer_in_capture(self):
-        """Reject a stamped buffer when an unsupported solver step is captured, as when it runs eagerly."""
+    def test_semi_implicit_consumes_reduced_contacts_in_capture(self):
+        """Replay collision and a semi-implicit step using the same reduced contact buffer."""
         device = wp.get_device()
         if not device.is_cuda:
             self.skipTest("CUDA graph capture requires a CUDA device")
@@ -1779,14 +2118,15 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
         pipeline = _make_pipeline(model, True)
         contacts = pipeline.contacts()
         solver = newton.solvers.SolverSemiImplicit(model)
-        capture = wp.ScopedCapture(device)
-        capture.__enter__()
-        try:
+        control = model.control()
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, DT)
+        with wp.ScopedCapture(device) as capture:
+            state_0.clear_forces()
             pipeline.collide(state_0, contacts)
-            with self.assertRaisesRegex(ValueError, "supports_body_pair_reduced_contacts"):
-                solver.step(state_0, state_1, model.control(), contacts, DT)
-        finally:
-            capture.__exit__(None, None, None)
+            solver.step(state_0, state_1, control, contacts, DT)
+        wp.capture_launch(capture.graph)
+        self.assertTrue(np.isfinite(state_1.body_q.numpy()).all())
 
     def test_reducer_launches_stay_off_the_tape(self):
         """Record no reducer bookkeeping launches on an active autodiff tape.
@@ -1817,7 +2157,7 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             requires_grad=True,
         )
