@@ -14545,14 +14545,18 @@ class TestImportMjcfMocapBodies(unittest.TestCase):
         self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target").values[0]), remapped_eq_jnt)
         self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target_kind").values[0]), 1)
 
-        # Equality weld to a standalone (non-articulated) FREE world root must not merge the dynamic body.
+        # Equality weld between the roots of two separate articulations must not merge the dynamic body.
         standalone_builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(standalone_builder)
         unit_inertia = wp.mat33(np.eye(3, dtype=np.float32))
         kin_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, is_kinematic=True, label="kin_root")
-        standalone_builder.add_joint_fixed(parent=-1, child=kin_body, label="kin_fixed")
+        standalone_builder.add_articulation(
+            [standalone_builder.add_joint_fixed(parent=-1, child=kin_body, label="kin_fixed")]
+        )
         dyn_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, label="dyn_root")
-        standalone_builder.add_joint_free(parent=-1, child=dyn_body, label="dyn_free")
+        standalone_builder.add_articulation(
+            [standalone_builder.add_joint_free(parent=-1, child=dyn_body, label="dyn_free")]
+        )
         weld_jnt = standalone_builder.add_joint_fixed(parent=kin_body, child=dyn_body, label="eq_weld")
         standalone_builder.add_custom_values(
             **{

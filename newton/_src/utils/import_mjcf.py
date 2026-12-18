@@ -2928,7 +2928,7 @@ def parse_mjcf(
         )
         has_inertial_definition = any(e.tag == "inertial" for e, _, _ in body_frame_children)
         has_joint_definition = any(e.tag in ("joint", "freejoint") for e, _, _ in body_frame_children)
-        mocap_raw = body_attrib.get("mocap", defaults.get("body", {}).get("mocap", "false")).strip().lower()
+        mocap_raw = body_attrib.get("mocap", "false").strip().lower()
         if mocap_raw not in ("true", "false", "1", "0"):
             raise ValueError(f"MJCF body '{body_name}' mocap must be 'true' or 'false'; got {mocap_raw!r}.")
         is_mocap_body = mocap_raw in ("true", "1")
