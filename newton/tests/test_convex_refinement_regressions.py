@@ -11,6 +11,11 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.narrow_phase import (
+    _REFINE_ACCELERATED_PAIRS_PER_WARP,
+    _REFINE_SHARED_PAIRS_PER_WARP,
+    _WARP_PAIR_BLOCK_DIM,
+)
 from newton._src.geometry.support_function import _CONVEX_HULL_VALID, GenericShapeData, triangle_seam_normal
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
@@ -927,12 +932,15 @@ def _check_stationary_refinement(test, model):
     shared = pipeline.contacts()
     pipeline.collide(state, shared)
     queued = int(phase.split_gjk_work_count.numpy()[1])
-    test.assertGreater(queued, 0)
-    test.assertLessEqual(queued, phase._refine_shared_limit)
+    # Every warp shares its queued refinements on a short queue.
+    warps = phase._split_refine_total_num_threads // _WARP_PAIR_BLOCK_DIM
+    test.assertGreater(queued, max(_REFINE_SHARED_PAIRS_PER_WARP, _REFINE_ACCELERATED_PAIRS_PER_WARP))
+    test.assertLessEqual(queued, min(_REFINE_SHARED_PAIRS_PER_WARP, _REFINE_ACCELERATED_PAIRS_PER_WARP) * warps)
 
-    # Force the long-queue path on the identical input, without replaying cached contacts.
+    # Force the long-queue path on the identical input, without replaying cached contacts:
+    # a single refinement warp takes one pair per lane once the queue exceeds its shared limit.
     pipeline.reset_contact_matching()
-    phase._refine_shared_limit = 0
+    phase._split_refine_total_num_threads = _WARP_PAIR_BLOCK_DIM
     serial = pipeline.contacts()
     pipeline.collide(state, serial)
     count = int(serial.rigid_contact_count.numpy()[0])
