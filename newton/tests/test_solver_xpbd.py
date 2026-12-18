@@ -3342,7 +3342,8 @@ def test_xpbd_anisotropic_revolute_chain_energy_stability(test: TestSolverXPBD, 
 
     e0 = _total_mechanical_energy(model, state_0)
     dt = 1.0 / 960.0
-    for _ in range(960 * 2):
+    # main exceeds the 0.1 J threshold at ~0.98 s (+8.8 J at 1 s), so 1.05 s is enough to catch the regression.
+    for _ in range(1008):
         solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
 
@@ -3376,7 +3377,8 @@ def test_xpbd_anisotropic_ball_chain_energy_stability(test: TestSolverXPBD, devi
 
     e0 = _total_mechanical_energy(model, state_0)
     dt = 1.0 / 960.0
-    for _ in range(960):
+    # main exceeds the 0.1 J threshold within ~0.04 s (+5 J at 0.05 s), so 0.1 s is enough to catch the regression.
+    for _ in range(96):
         solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
 
@@ -3391,14 +3393,15 @@ def test_xpbd_anisotropic_ball_chain_energy_stability(test: TestSolverXPBD, devi
 
 def test_xpbd_anchor_block_solve_with_linear_compliance(test: TestSolverXPBD, device):
     model = _build_anisotropic_chain("ball", device)
-    solver = newton.solvers.SolverXPBD(model, iterations=4, joint_linear_compliance=1e-5)
+    solver = newton.solvers.SolverXPBD(model, iterations=1, joint_linear_compliance=1e-8)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
     e0 = _total_mechanical_energy(model, state_0)
     dt = 1.0 / 960.0
-    for _ in range(480):
+    # with 1e-8 compliance main exceeds the 0.1 J threshold within ~0.05 s; 1e-5 compliance does not diverge on main.
+    for _ in range(96):
         solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
 

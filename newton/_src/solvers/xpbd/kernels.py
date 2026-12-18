@@ -1820,10 +1820,11 @@ def compute_anchor_block_correction(
     if wp.determinant(K_norm) > 1e-12:
         return -(wp.inverse(K_norm) * err) * (inv_trace / dt)
 
-    p0 = -err[0] / (dt * K[0, 0]) if K[0, 0] > 0.0 else 0.0
-    p1 = -err[1] / (dt * K[1, 1]) if K[1, 1] > 0.0 else 0.0
-    p2 = -err[2] / (dt * K[2, 2]) if K[2, 2] > 0.0 else 0.0
-    return wp.vec3(p0, p1, p2)
+    # Ill-conditioned K: solve a Tikhonov-regularized coupled system instead of falling back to
+    # per-axis diagonal updates, which can amplify the anchor error for strongly anisotropic K.
+    reg = 1.0e-6
+    K_reg = K_norm + wp.mat33(reg, 0.0, 0.0, 0.0, reg, 0.0, 0.0, 0.0, reg)
+    return -(wp.inverse(K_reg) * err) * (inv_trace / dt)
 
 
 @wp.func
