@@ -4581,12 +4581,23 @@ def test_buffer_usage_primitive_scene(test, device):
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model, publish_capacity=False)
     contacts = pipeline.contacts()
-    pipeline.collide(model.state(), contacts)
+    state = model.state()
+    pipeline.collide(state, contacts)
     usage = pipeline.buffer_usage()
     test.assertEqual(set(usage), {"broad_phase_pairs", "rigid_contacts"})
     test.assertEqual(usage["rigid_contacts"]["capacity"], _estimate_rigid_contact_max(model))
     test.assertEqual(usage["rigid_contacts"]["peak"], int(contacts.rigid_contact_count.numpy()[0]))
     test.assertGreater(usage["rigid_contacts"]["peak"], 0)
+
+    # A quieter pass with the boxes apart and in the air keeps the earlier peaks.
+    body_q = state.body_q.numpy()
+    body_q[:, 0] = 5.0 * np.arange(len(body_q))
+    body_q[:, 2] += 5.0
+    state.body_q.assign(body_q)
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+    test.assertLess(int(pipeline.broad_phase_pair_count.numpy()[0]), usage["broad_phase_pairs"]["peak"])
+    test.assertEqual(pipeline.buffer_usage(), usage)
 
 
 def test_buffer_overflow_warns(test, device):
