@@ -603,8 +603,9 @@ Builders number negative groups independently. When :meth:`~newton.ModelBuilder.
 :meth:`~newton.ModelBuilder.add_world`, or :meth:`~newton.ModelBuilder.replicate` merges a builder,
 each negative group that :meth:`~newton.ModelBuilder.add_mjcf` compiled in the copy and that is
 already used by a shape the copy can collide with is renumbered to the smallest unused negative
-group. Negative groups assigned by hand are kept, and copies in separate worlds keep their groups
-unless global shapes use them. A group that also contains a hand-set shape is treated as hand-set.
+group. Negative groups assigned by hand are kept, also when assigned to imported shapes after
+:meth:`~newton.ModelBuilder.add_mjcf`, and copies in separate worlds keep their groups unless
+global shapes use them. A group that also contains a hand-set shape is treated as hand-set.
 
 **Self-collision within articulations**
 
