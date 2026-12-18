@@ -331,10 +331,11 @@ I changed friction or stiffness on an object and nothing happened. Why?
 A contact combines the parameters of both shapes, and the rule depends on the
 solver:
 
-- :class:`~newton.solvers.SolverMuJoCo`: an explicit contact pair, such as an
-  MJCF ``<pair>``, overrides both shapes (see :ref:`mujoco-contact-pairs`).
-  Otherwise, if one shape has a higher ``mujoco:geom_priority``, its friction, ``condim``, ``solref``, and ``solimp``
-  define the contact alone. At equal priority, friction and ``condim`` take the
+- :class:`~newton.solvers.SolverMuJoCo`: with ``use_mujoco_contacts=True``,
+  an explicit contact pair, such as an MJCF ``<pair>``, overrides both shapes
+  (see :ref:`mujoco-contact-pairs`).
+  Otherwise, if one shape has a higher ``mujoco:geom_priority``, its friction,
+  ``condim``, ``solref``, and ``solimp`` define the contact alone. At equal priority, friction and ``condim`` take the
   larger value of the two shapes. ``solref`` and ``solimp`` are averaged when
   both shapes use the standard (time constant, damping ratio) ``solref``
   format; if either uses the direct (negative) format, ``solref`` takes the
