@@ -271,6 +271,11 @@ class TestSolverScheduling(unittest.TestCase):
         dense = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=8)
         self.assertEqual(dense, (skewed[0],) * 8 + (1,))
         self.assertEqual(wide_color_blocks(1024, block_size=32, parallel_colors=0, variable_colors=4), (1,))
+        # One resident wave bounds the busiest colors, never below the regular grid.
+        capped = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=4, resident_blocks=3008)
+        self.assertEqual(capped, (3008,) * 4 + (512,) * 4 + (1,))
+        floor = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_colors=4, resident_blocks=100)
+        self.assertEqual(floor, regular)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grid_schedule(self):

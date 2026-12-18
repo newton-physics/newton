@@ -108,16 +108,29 @@ def island_color_runs(colors: Iterable[Iterable[int]], *, max_colors: int | None
 
 
 def wide_color_blocks(
-    items: int, *, block_size: int, parallel_colors: int, variable_colors: int = 0
+    items: int,
+    *,
+    block_size: int,
+    parallel_colors: int,
+    variable_colors: int = 0,
+    resident_blocks: int | None = None,
 ) -> tuple[int, ...]:
-    """Launch a bounded grid per wide color and retain one block for the ordered tail."""
+    """Launch a bounded grid per wide color and retain one block for the ordered tail.
+
+    ``resident_blocks``, the blocks the device runs at once, caps the busiest colors' grid at one wave.
+    """
     if items <= block_size or block_size <= 0 or parallel_colors < 0 or variable_colors < 0:
         raise ValueError("Expected multiple blocks and a nonnegative color count")
     blocks = min(512, (items + block_size - 1) // block_size)
     # For longest-first jobs distributed across blocks before lanes, spread
-    # the busiest colors across more warps.
+    # the busiest colors across more warps. Every block of a dense color
+    # carries long jobs, so blocks past one wave wait for a whole job instead
+    # of filling idle lanes.
+    busy = blocks * 8
+    if resident_blocks is not None:
+        busy = max(blocks, min(busy, resident_blocks))
     prefix = min(parallel_colors, variable_colors)
-    return (blocks * 8,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
+    return (busy,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
 
 
 def can_capture_condition(device: wp.Device) -> bool:

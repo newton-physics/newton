@@ -13837,6 +13837,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_size=32,
                     parallel_colors=island_start or head,
                     variable_colors=head if compact else variable_colors,
+                    # A 32-thread sweep block of up to 128 registers a thread keeps 16 blocks resident
+                    # on each multiprocessor's 64K registers.
+                    resident_blocks=16 * model.device.sm_count if model.device.is_cuda else None,
                 )
 
                 def make_pass(width):
