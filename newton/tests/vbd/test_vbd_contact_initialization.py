@@ -230,6 +230,33 @@ def test_contact_initialization_preserves_self_contact_momentum(test, device):
     test.assertGreater(float(dz[half:].mean() - dz[:half].mean()), 1.0e-6)
     np.testing.assert_allclose(solver.inertia.numpy()[:, 2] - x[:, 2], free, atol=1.0e-9)
 
+    # Make the lower sheet kinematic. A common lateral speed produces no slip,
+    # and reaching the same support height from below must give the same load.
+    flags = model.particle_flags.numpy().copy()
+    flags[:half] |= int(newton.ParticleFlags.KINEMATIC)
+    model.particle_flags.assign(flags)
+    control = model.control()
+    control.particle_target_q.assign(x)
+
+    def predict_on_support(speed):
+        start = x.copy()
+        start[:half, 0] -= speed * _DT
+        start[:half, 2] -= speed * _DT
+        velocity = np.zeros_like(x)
+        velocity[half:, 0] = speed
+        state_in.particle_q.assign(start)
+        state_in.particle_qd.assign(velocity)
+        solver._apply_particle_kinematic_prologue(state_in, control)
+        solver._collision_detection_penetration_free(state_in)
+        solver._initialize_particles(state_in, state_out, None, _DT)
+        return solver.particle_displacements.numpy().copy()
+
+    resting = predict_on_support(0.0)
+    moving = predict_on_support(0.1)
+    np.testing.assert_array_equal(moving[:half], 0.0)
+    np.testing.assert_allclose(moving[half:, 0], 0.1 * _DT, atol=1.0e-8)
+    np.testing.assert_allclose(moving[half:, 2], resting[half:, 2], atol=1.0e-8)
+
 
 def test_contact_initialization_keeps_overflowed_edge_pairs(test, device):
     """Each stored self-contact candidate gets one predictor row, even when an edge list overflows."""
@@ -276,6 +303,7 @@ def test_contact_initialization_keeps_overflowed_edge_pairs(test, device):
     predictor = solver._contact_predictor
     predictor.buffer.count.zero_()
     predictor.buffer.degree.zero_()
+    predictor.inverse_mass.assign(model.particle_inv_mass)
     solver.particle_self_contact_margin = 1.0
     predictor.collect_self_contacts(solver, state.particle_q)
     test.assertEqual(int(predictor.buffer.count.numpy()[0]), int(vertex_counts.sum()) + len(unique))

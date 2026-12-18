@@ -49,6 +49,9 @@ def _append_contact(
     stiffness: float,
     friction: float,
     surface_displacement: wp.vec3,
+    x: wp.array[wp.vec3],
+    x_prev: wp.array[wp.vec3],
+    inverse_mass: wp.array[float],
     buffer: _ContactBuffer,
 ):
     index = wp.atomic_add(buffer.count, 0, 1)
@@ -59,13 +62,19 @@ def _append_contact(
     row.gap = gap
     row.stiffness = stiffness
     row.friction = friction
-    row.surface_displacement = surface_displacement
-    buffer.rows[index] = row
-    buffer.impulses[index] = wp.vec3()
+    prescribed = wp.vec3()
     for j in range(4):
         particle = particles[j]
         if particle >= 0 and weights[j] != 0.0:
             wp.atomic_add(buffer.degree, particle, 1)
+            if inverse_mass[particle] == 0.0:
+                prescribed += weights[j] * (x[particle] - x_prev[particle])
+    # The gap already uses the kinematic targets. Include only their tangential
+    # travel in slip. Projection subtracts the surface motion from the free step.
+    tangent = prescribed - normal * wp.dot(normal, prescribed)
+    row.surface_displacement = surface_displacement - tangent
+    buffer.rows[index] = row
+    buffer.impulses[index] = wp.vec3()
 
 
 @wp.func
@@ -73,6 +82,9 @@ def _append_self_contact(
     particles: wp.vec4i,
     weights: wp.vec4,
     separation: wp.vec3,
+    x: wp.array[wp.vec3],
+    x_prev: wp.array[wp.vec3],
+    inverse_mass: wp.array[float],
     displacement: wp.array[wp.vec3],
     margin: float,
     stiffness: float,
@@ -87,7 +99,9 @@ def _append_self_contact(
             relative_displacement += weights[j] * displacement[particles[j]]
         if distance <= margin or distance + wp.dot(n, relative_displacement) < margin:
             gradient, hessian = evaluate_self_contact_force_norm(distance, margin, stiffness)
-            _append_contact(particles, weights, n, gradient / hessian, hessian, friction, wp.vec3(), buffer)
+            _append_contact(
+                particles, weights, n, gradient / hessian, hessian, friction, wp.vec3(), x, x_prev, inverse_mass, buffer
+            )
 
 
 @wp.func
@@ -105,6 +119,8 @@ def _collect_self_contacts(
     triangles: wp.array2d[int],
     edges: wp.array2d[int],
     x: wp.array[wp.vec3],
+    x_prev: wp.array[wp.vec3],
+    inverse_mass: wp.array[float],
     displacement: wp.array[wp.vec3],
     margin: float,
     stiffness: float,
@@ -126,6 +142,9 @@ def _collect_self_contacts(
                 wp.vec4i(i, a, b, c),
                 wp.vec4(1.0, -bary[0], -bary[1], -bary[2]),
                 separation,
+                x,
+                x_prev,
+                inverse_mass,
                 displacement,
                 margin,
                 stiffness,
@@ -151,6 +170,9 @@ def _collect_self_contacts(
                 wp.vec4i(a, b, c, d),
                 wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1]),
                 separation,
+                x,
+                x_prev,
+                inverse_mass,
                 displacement,
                 margin,
                 stiffness,
@@ -169,6 +191,8 @@ def _collect_rigid_contacts(
     contact_normal: wp.array[wp.vec3],
     surface_velocity: wp.array[wp.vec3],
     x: wp.array[wp.vec3],
+    x_prev: wp.array[wp.vec3],
+    inverse_mass: wp.array[float],
     displacement: wp.array[wp.vec3],
     radius: wp.array[float],
     margin: wp.array[float],
@@ -236,6 +260,9 @@ def _collect_rigid_contacts(
             hessian,
             friction[k],
             travel,
+            x,
+            x_prev,
+            inverse_mass,
             buffer,
         )
 
@@ -371,6 +398,8 @@ class ContactPredictor:
                 model.tri_indices,
                 model.edge_indices,
                 x,
+                solver.particle_q_prev,
+                self.inverse_mass,
                 solver.particle_displacements,
                 solver.particle_self_contact_margin,
                 model.soft_contact_ke,
@@ -418,6 +447,8 @@ class ContactPredictor:
                     contacts.soft_contact_normal,
                     contacts.soft_contact_body_vel,
                     state_in.particle_q,
+                    solver.particle_q_prev,
+                    self.inverse_mass,
                     displacement,
                     model.particle_radius,
                     model.shape_margin,

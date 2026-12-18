@@ -562,6 +562,9 @@ static and kinematic shapes. With ``integrate_with_external_rigid_solver=True``,
 the predictor also uses the motion of dynamic bodies prescribed by the
 input and output poses. Each row uses its signed gap, contact normal,
 inverse masses, local stiffness and the regularized Coulomb friction law.
+For kinematic particles, the gap already accounts for the target positions.
+The predictor uses their tangential travel during the step to compute slip
+and keeps their inverse masses at zero.
 For example, a single particle of mass :math:`m` with predicted normal
 displacement :math:`u` toward a stationary plane (negative for approach)
 and signed gap :math:`g` has an implicit normal correction of
