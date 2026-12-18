@@ -21,6 +21,7 @@ newton.geometry
    DeformableVisuals
    GaussianBinding
    HydroelasticSDF
+   MaterialPairProperties
    NarrowPhase
    ParticleSurface
    TriMeshCollisionInfo

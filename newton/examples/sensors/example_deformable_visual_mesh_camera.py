@@ -21,6 +21,7 @@ Runs:
 
 import argparse
 import atexit
+import logging
 import math
 import subprocess
 from pathlib import Path
@@ -31,6 +32,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.sensors import SensorCamera
+
+logger = logging.getLogger(__name__)
 
 
 class _CameraRecorder:
@@ -88,7 +91,7 @@ class _CameraRecorder:
                 str(stream_output),
             ]
             self._processes[stream_mode] = subprocess.Popen(command, stdin=subprocess.PIPE)
-            print(f"Recording {stream_mode} camera view to {stream_output}")
+            logger.info("Recording %s camera view to %s", stream_mode, stream_output)
 
         atexit.register(lambda: self.close(raise_on_error=False))
 
@@ -460,7 +463,7 @@ class Example:
         self.camera_rays = self.camera_sensor.compute_camera_rays_pinhole(
             self.camera_width,
             self.camera_height,
-            camera_fov=fov,
+            fov=fov,
             device=self.model.device,
         )
         self.camera_transforms = wp.array(

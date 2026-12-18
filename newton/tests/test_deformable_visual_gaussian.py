@@ -643,7 +643,7 @@ class TestDeformableVisualGaussianUSDImport(unittest.TestCase):
                 ),
             )
             np.testing.assert_array_equal(render_model.shape_source_ptr.numpy(), shape_sources)
-            rays = sensor.compute_camera_rays_pinhole(16, 16, device=render_model.device, camera_fov=math.radians(40))
+            rays = sensor.compute_camera_rays_pinhole(16, 16, device=render_model.device, fov=math.radians(40))
             cameras = wp.array(
                 [wp.transform(wp.vec3(0.4, 0.4, 3), wp.quat_identity())], dtype=wp.transform, device=render_model.device
             )
@@ -723,6 +723,40 @@ class TestDeformableVisualGaussianUSDImport(unittest.TestCase):
 
 class TestDeformableVisualGaussianEvaluation(unittest.TestCase):
     """Reusable current Gaussian transforms and scales."""
+
+    def test_rotated_first_copy_keeps_prototype_bind_frame(self):
+        """Share Gaussian bind data even when the first copy is rotated and translated."""
+        source = newton.ModelBuilder()
+        for point in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)):
+            source.add_particle(point, (0, 0, 0), 1.0)
+        source.add_tetrahedron(0, 1, 2, 3)
+        source.add_triangle(0, 1, 2)
+        center = np.array([0.3, 0.2, 0.1])
+        scales = np.array([0.04, 0.08, 0.12])
+        field = newton.Gaussian(positions=[center], scales=[scales])
+        source.add_deformable_visual_gaussian(
+            field, binding=newton.geometry.GaussianBinding.Tetrahedron(tet_range=(0, 1))
+        )
+        source.add_deformable_visual_gaussian(
+            field,
+            binding=newton.geometry.GaussianBinding.Triangle(
+                tri_range=(0, 1), parent=[0], weights=np.array([[0.5, 0.3, 0.2]])
+            ),
+        )
+        xforms = [wp.transform((3, -2, 1), wp.quat(0.5, 0.5, 0.5, 0.5)), wp.transform()]
+        builder = newton.ModelBuilder()
+        builder.replicate(source, 2, xforms=xforms)
+        model = builder.finalize(device="cpu")
+        visuals = newton.geometry.DeformableVisuals(model).update(model.state())
+        for visual in model.deformable_visual_gaussians:
+            with self.subTest(world=visual.world, kind=visual.kind):
+                placement = np.asarray(xforms[visual.world])
+                rotation = _quat_matrix(placement[3:])
+                transform = visuals.get_gaussian_transforms(visual).numpy()[0]
+                np.testing.assert_allclose(transform[:3], rotation @ center + placement[:3], atol=1e-6)
+                axes = _quat_matrix(transform[3:]) @ np.diag(visuals.get_gaussian_scales(visual).numpy()[0])
+                np.testing.assert_allclose(axes @ axes.T, rotation @ np.diag(scales**2) @ rotation.T, atol=1e-6)
+                np.testing.assert_allclose(model.shape_transform.numpy()[visual.shape], placement, atol=1e-6)
 
     def test_triangle_binding_preserves_thickness(self):
         """Mix surface and volume bindings across worlds, including captured updates."""
@@ -942,7 +976,7 @@ class TestDeformableVisualGaussianSensor(unittest.TestCase):
         model = builder.finalize(device="cpu")
         sensor = SensorCamera(model, default_render_config=SensorCamera.RenderConfig(enable_particles=False))
         self.assertEqual(sensor._render_context._render_state.num_gaussians, 2)
-        rays = sensor.compute_camera_rays_pinhole(48, 32, camera_fov=math.radians(55), device="cpu")
+        rays = sensor.compute_camera_rays_pinhole(48, 32, fov=math.radians(55), device="cpu")
         cameras = wp.array([wp.transform(wp.vec3(0, 0, 2), wp.quat_identity())], dtype=wp.transform, device="cpu")
         rgb = sensor.allocate_image_color_hdr(1, 48, 32)
         sensor.update(model.state(), cameras, rays, hdr_color_image=rgb)
@@ -986,9 +1020,7 @@ class TestDeformableVisualGaussianSensor(unittest.TestCase):
         )
         width = 32
         height = 32
-        camera_rays = sensor.compute_camera_rays_pinhole(
-            width, height, device=model.device, camera_fov=math.radians(40.0)
-        )
+        camera_rays = sensor.compute_camera_rays_pinhole(width, height, device=model.device, fov=math.radians(40.0))
         target = corners[3]
         camera_transforms = wp.array(
             [wp.transformf(wp.vec3f(float(target[0]), float(target[1]), 2.0), wp.quat_identity())],
@@ -1034,9 +1066,7 @@ class TestDeformableVisualGaussianSensor(unittest.TestCase):
         )
         width = 32
         height = 32
-        camera_rays = sensor.compute_camera_rays_pinhole(
-            width, height, device=model.device, camera_fov=math.radians(40.0)
-        )
+        camera_rays = sensor.compute_camera_rays_pinhole(width, height, device=model.device, fov=math.radians(40.0))
         camera_transforms = wp.array(
             [wp.transformf(wp.vec3f(float(center[0, 0]), float(center[0, 1]), 2.0), wp.quat_identity())],
             dtype=wp.transformf,
@@ -1125,9 +1155,7 @@ class TestDeformableVisualGaussianSensor(unittest.TestCase):
                     ),
                 )
                 width = height = 32
-                camera_rays = sensor.compute_camera_rays_pinhole(
-                    width, height, device=device, camera_fov=math.radians(40.0)
-                )
+                camera_rays = sensor.compute_camera_rays_pinhole(width, height, device=device, fov=math.radians(40.0))
                 camera = wp.transformf(wp.vec3f(float(center[0, 0]), float(center[0, 1]), 2.0), wp.quat_identity())
                 camera_transforms = wp.array([camera, camera], dtype=wp.transformf, device=device)
                 depth_image = sensor.allocate_image_depth(model.world_count, width, height)

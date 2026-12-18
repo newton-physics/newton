@@ -6,6 +6,7 @@ name: GPU Unit Tests on AWS EC2 (Reusable)
 #   - merge_queue_aws_gpu.yml (for merge groups)
 #   - push_aws_gpu.yml (for pushes to main/release branches)
 #   - scheduled_nightly.yml (for nightly multi-GPU tests)
+#   - minimum_deps_tests.yml and warp_nightly_tests.yml (for the nightly dependency sets)
 
 # Workflow configuration variables
 env:
@@ -20,6 +21,8 @@ env:
   AWS_ROLE_ARN: arn:aws:iam::968945269301:role/newton-physics-newton-ec2-github-runner-role
   AWS_ROLE_DURATION: 7200
   AWS_RUNNER_RESOURCE_TAG: newton-github-runner
+  # What the tests install: locked (uv.lock), minimum-deps, or warp-nightly.
+  DEPENDENCY_SET: ${{ inputs.dependency-set || 'locked' }}
   # Codecov only tracks main, so other runs skip coverage collection and the
   # report artifact. pull_request_target runs on the base ref, so the event
   # check is required. Keep in sync with the codecov-upload job condition.
@@ -57,6 +60,11 @@ on:
         description: 'Normalized workflow trigger category'
         required: true
         type: string
+      dependency-set:
+        description: 'Dependencies to test against: locked, minimum-deps, or warp-nightly'
+        required: false
+        type: string
+        default: 'locked'
     secrets:
       GH_PERSONAL_ACCESS_TOKEN:
         required: true
@@ -134,7 +142,7 @@ jobs:
           resource-tag: ${{ env.AWS_RUNNER_RESOURCE_TAG }}
           volume-size: ${{ env.AWS_VOLUME_SIZE }}
           volume-type: ${{ env.AWS_VOLUME_TYPE }}
-          workload: gpu-unit-tests
+          workload: ${{ env.DEPENDENCY_SET == 'locked' && 'gpu-unit-tests' || format('{0}-tests', env.DEPENDENCY_SET) }}
           trigger-category: ${{ inputs.trigger-category }}
 
       - name: Require a registered runner
@@ -147,6 +155,8 @@ jobs:
     name: Execute GPU Unit Tests on AWS EC2
     needs: start-runner # required to start the main job when the runner is ready
     runs-on: ${{ needs.start-runner.outputs.label }} # run the job on the newly created runner
+    # Leave room for the 90 min test limit below; the runner watchdog terminates instances 120 min after launch.
+    timeout-minutes: 100
     permissions:
       contents: read
     outputs:
@@ -173,6 +183,38 @@ jobs:
       - name: Set up Python
         run: uv python install
 
+      # The nightly sets replace the locked environment before anything imports it.
+      - name: Select dependency set
+        run: |
+          test_args=""
+          case "$DEPENDENCY_SET" in
+            locked)
+              uv_run="uv run --extra dev --extra torch-cu13 --extra rtx"
+              ;;
+            minimum-deps)
+              uv sync --extra dev --extra rtx --resolution lowest-direct
+              echo "Resolved dependency versions:"
+              uv tree --depth 1 --frozen
+              # Without `--no-sync`, `uv run` re-resolves to `highest` and the floors stop applying.
+              uv_run="uv run --no-sync"
+              ;;
+            warp-nightly)
+              uv lock -P warp-lang --prerelease allow
+              uv_run="uv run --extra dev --extra torch-cu13"
+              test_args="--deprecation-allowlist scripts/ci/deprecation_allowlists/warp_nightly.txt"
+              ;;
+            *)
+              echo "::error::Unknown dependency set '$DEPENDENCY_SET'."
+              exit 1
+              ;;
+          esac
+          {
+            echo "UV_RUN=$uv_run"
+            echo "TEST_ARGS=$test_args"
+            # GPU hosts skip CPU example variants by default; the nightly sets keep them.
+            if [ "$DEPENDENCY_SET" != locked ]; then echo "NEWTON_TEST_CPU_EXAMPLES=1"; fi
+          } >> "$GITHUB_ENV"
+
       - name: Detect GPU architecture
         id: gpu-arch
         run: |
@@ -183,12 +225,17 @@ jobs:
           echo "warp-cache-key-prefix=warp-kernels-gpu-$sm-" >> "$GITHUB_OUTPUT"
           echo "driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1)" >> "$GITHUB_OUTPUT"
 
+      # Without a CUDA device the suite skips the GPU tests and still passes.
+      - name: Verify that Warp sees a CUDA device
+        run: $UV_RUN python -c "import warp as wp; assert wp.is_cuda_available(), 'Warp cannot see a CUDA device'"
+
       # Warp kernel binaries are architecture-specific, so each GPU type keeps its own cache.
       # Post-submit (push) runs start cold to catch stale-cache issues without
-      # slowing the merge queue.
+      # slowing the merge queue. The nightly sets install other versions than the
+      # caches are keyed on, so they run without both caches.
       - name: Restore Warp kernel cache
         id: restore-warp-cache
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && env.DEPENDENCY_SET == 'locked'
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
         with:
           path: /actions-runner/.cache/warp
@@ -200,9 +247,10 @@ jobs:
         run: df -h
 
       # The first OVRTX renderer otherwise spends minutes compiling Vulkan shaders
-      # in the driver. OVRTX 0.6 moved the writable cache out of its installed package.
+      # in the driver.
       - name: Locate OVRTX shader cache
         id: ovrtx-shader-cache
+        if: env.DEPENDENCY_SET == 'locked'
         env:
           GPU_ARCH: ${{ steps.gpu-arch.outputs.sm }}
           GPU_DRIVER: ${{ steps.gpu-arch.outputs.driver }}
@@ -212,17 +260,12 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
 
-          import ovrtx
-
           renderer_version = version("ovrtx")
-          if renderer_version.startswith("0.5."):
-              shader_cache = Path(ovrtx.__file__).parent / "bin/cache/nv_shadercache"
-          else:
-              cache_root = Path(os.environ.get("XDG_CACHE_HOME", ""))
-              if not cache_root.is_absolute():
-                  cache_root = Path.home() / ".cache"
-              release = ".".join(renderer_version.split(".")[:3])
-              shader_cache = cache_root / "ovrtx" / release / "nv_shadercache"
+          cache_root = Path(os.environ.get("XDG_CACHE_HOME", ""))
+          if not cache_root.is_absolute():
+              cache_root = Path.home() / ".cache"
+          release = ".".join(renderer_version.split(".")[:3])
+          shader_cache = cache_root / "ovrtx" / release / "nv_shadercache"
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               print(f"OVRTX_SHADER_CACHE={shader_cache}", file=output)
@@ -237,6 +280,7 @@ jobs:
       # post-submit runs restore it too: the driver validates its own entries.
       - name: Restore OVRTX shader cache
         id: restore-ovrtx-shader-cache
+        if: env.DEPENDENCY_SET == 'locked'
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
         with:
           path: ${{ env.OVRTX_SHADER_CACHE }}
@@ -267,7 +311,7 @@ jobs:
           # sys.monitoring coverage core: avoids settrace overhead in unmeasured code
           COVERAGE_CORE: "sysmon"
         # Bound the host memory that workers accumulate over a run.
-        run: uv run --extra dev --extra torch-cu13 --extra rtx -m newton.tests --strict-warnings --parallel-timeout 5400 --max-tasks-per-child 10 --no-cache-clear --junit-report-xml rspec.xml ${{ env.UPLOAD_TO_CODECOV == 'true' && '--coverage --coverage-xml coverage.xml' || '' }}
+        run: $UV_RUN -m newton.tests --strict-warnings --parallel-timeout 5400 --max-tasks-per-child 10 --no-cache-clear --junit-report-xml rspec.xml $TEST_ARGS ${{ env.UPLOAD_TO_CODECOV == 'true' && env.DEPENDENCY_SET == 'locked' && '--coverage --coverage-xml coverage.xml' || '' }}
 
       - name: Stop CUDA MPS
         if: always() && steps.cuda-mps.outputs.pipe-directory != ''
@@ -276,7 +320,7 @@ jobs:
         run: echo quit | timeout --kill-after=5s 30s nvidia-cuda-mps-control
 
       - name: Save OVRTX shader cache
-        if: github.event_name != 'merge_group' && steps.restore-ovrtx-shader-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'merge_group' && env.DEPENDENCY_SET == 'locked' && steps.restore-ovrtx-shader-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
         with:
           path: ${{ env.OVRTX_SHADER_CACHE }}
@@ -285,7 +329,7 @@ jobs:
       # Merge queue caches are scoped to throwaway gh-readonly-queue refs.
       # Cache keys are immutable, so cold runs only save when the key is new.
       - name: Save Warp kernel cache
-        if: github.event_name != 'merge_group' && steps.restore-warp-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'merge_group' && env.DEPENDENCY_SET == 'locked' && steps.restore-warp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
         with:
           path: /actions-runner/.cache/warp
@@ -303,11 +347,22 @@ jobs:
           show: "fail"
 
       - name: Upload coverage artifact
-        if: ${{ !cancelled() && env.UPLOAD_TO_CODECOV == 'true' }}
+        if: ${{ !cancelled() && env.UPLOAD_TO_CODECOV == 'true' && env.DEPENDENCY_SET == 'locked' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: coverage-gpu
           path: coverage.xml
+          retention-days: 1
+          overwrite: true
+
+      # The nightly sets report test results to Codecov instead of coverage.
+      - name: Upload test results artifact
+        if: ${{ !cancelled() && env.DEPENDENCY_SET != 'locked' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: test-results
+          path: rspec.xml
           retention-days: 1
           overwrite: true
 
@@ -414,6 +469,7 @@ jobs:
             newton
       - name: Download coverage artifact
         id: download-coverage
+        if: env.DEPENDENCY_SET == 'locked'
         continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
@@ -432,6 +488,24 @@ jobs:
           flags: gpu
           plugins: noop
           override_commit: ${{ inputs.ref || github.sha }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Download test results artifact
+        id: download-test-results
+        if: env.DEPENDENCY_SET != 'locked'
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: test-results
+      - name: Upload test results to Codecov
+        if: ${{ steps.download-test-results.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          disable_search: true
+          fail_ci_if_error: true
+          files: ./rspec.xml
+          flags: ${{ env.DEPENDENCY_SET == 'minimum-deps' && 'minimum-deps-nightly' || 'warp-nightly' }}
+          report_type: test_results
           token: ${{ secrets.CODECOV_TOKEN }}
 
   stop-runner:

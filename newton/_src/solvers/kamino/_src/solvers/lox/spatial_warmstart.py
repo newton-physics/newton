@@ -11,8 +11,6 @@ reactions of LOX spatial contacts: it matches the detected contacts of a time st
 to those of the previous step by geometry pair and body-local position, on the device.
 """
 
-from __future__ import annotations
-
 import warp as wp
 
 from ...geometry.keying import KeySorter, binary_search_find_range_start
@@ -28,7 +26,7 @@ __all__ = ["WarmstarterAngularContacts"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
