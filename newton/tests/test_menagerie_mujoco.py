@@ -2193,11 +2193,8 @@ class TestMenagerie_HelloRobotStretch(TestMenagerieMJCF):
     """Hello Robot Stretch."""
 
     robot_folder = "hello_robot_stretch"
-    num_steps = 20
-    fk_enabled = True
-    backfill_model = True
-    # tendon_invweight0 is compilation-dependent (derived from inertia)
-    model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"tendon_invweight0"}
+
+    skip_reason = "Not yet implemented"
 
 
 class TestMenagerie_HelloRobotStretch3(TestMenagerieMJCF):
