@@ -3135,6 +3135,57 @@ def test_split_support_resists_twist(test, device):
     test.assertAlmostEqual((2.0 - float(states[0].body_qd.numpy()[0][5])) / expected, 1.0, delta=0.05)
 
 
+def test_contact_with_another_body_keeps_equal_shares(test, device):
+    """A body in contact with another free body keeps equal anchor shares on its static region: a plate partly on a
+    free box, and an end-loaded plate with a free box resting on its other end."""
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, density=1000.0)
+    for case in ("moving_support", "resting_load"):
+        with test.subTest(case=case):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            if case == "moving_support":
+                # Static slab under x in [-0.6, 0.1]; a free box on a static base under x in [0.2, 0.6].
+                slab = wp.transform(wp.vec3(-0.25, 0.0, 0.05), wp.quat_identity())
+                builder.add_shape_box(-1, xform=slab, hx=0.35, hy=0.2, hz=0.05, cfg=cfg)
+                base = wp.transform(wp.vec3(0.4, 0.0, -0.45), wp.quat_identity())
+                builder.add_shape_box(-1, xform=base, hx=0.2, hy=0.2, hz=0.05, cfg=cfg)
+                other = builder.add_body(xform=wp.transform(wp.vec3(0.4, 0.0, -0.15), wp.quat_identity()))
+                builder.add_shape_box(other, hx=0.2, hy=0.2, hz=0.25, cfg=cfg)
+                plate = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.12), wp.quat_identity()))
+                builder.add_shape_box(plate, hx=0.5, hy=0.05, hz=0.02, cfg=cfg)
+            else:
+                builder.add_ground_plane(cfg=cfg)
+                plate = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+                builder.add_shape_box(plate, hx=0.5, hy=0.05, hz=0.02, cfg=cfg)
+                weight = wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity())
+                heavy = newton.ModelBuilder.ShapeConfig(mu=0.5, density=20000.0)
+                builder.add_shape_box(plate, xform=weight, hx=0.05, hy=0.05, hz=0.02, cfg=heavy)
+                other = builder.add_body(xform=wp.transform(wp.vec3(-0.4, 0.0, 0.09), wp.quat_identity()))
+                builder.add_shape_box(other, hx=0.05, hy=0.05, hz=0.05, cfg=heavy)
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+            for _ in range(10):
+                pipeline.collide(states[0], contacts)
+                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+                states.reverse()
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            weights = solver._friction_patches.view.weight.numpy()[:count]
+            body = model.shape_body.numpy()
+            pairs = np.stack(
+                [
+                    body[contacts.rigid_contact_shape0.numpy()[:count]],
+                    body[contacts.rigid_contact_shape1.numpy()[:count]],
+                ]
+            )
+            static_plate = (weights > 0.0) & (pairs.min(axis=0) < 0) & (pairs.max(axis=0) == plate)
+            test.assertEqual(int(np.count_nonzero(static_plate)), 2)
+            # The plate's center of mass locates the resultant of all its supports, not of its static region alone.
+            np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][static_plate], 0.5)
+
+
 class TestSteelFrictionAnchorLoadSplit(unittest.TestCase):
     pass
 
@@ -3145,6 +3196,7 @@ for _fn in (
     test_end_loaded_anchor_shares_follow_the_center_of_pressure,
     test_split_support_keeps_equal_shares,
     test_split_support_resists_twist,
+    test_contact_with_another_body_keeps_equal_shares,
 ):
     add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
 

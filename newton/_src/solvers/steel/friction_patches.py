@@ -16,16 +16,17 @@ support is one region of static geometry, with a friction budget, the shares
 follow the region's center of pressure, the point where its normal resultant
 acts, estimated as the projection of the body's center of mass. The estimate
 neglects the load transfer of friction acting below the center of mass (about mu h at
-saturation, h its height) and of loads resting on the body.
+saturation, h its height).
 They split the budget by the lever rule along the span, clamped to [0, 1], and
 the locations move across the span onto the estimate, so a pure slide's
 friction resultant acts there instead of at the locations' midpoint. Loads
 centered within ``_SHARE_TOLERANCE`` keep equal shares and unmoved locations,
 and so does a center of mass outside the members' extent along and across the
-span. Articulation links and rod segments (whose joints carry load), regions
-between two moving bodies (grasps, stacks) and bodies on two or more static
-regions (a plate across two tables, where the center of mass locates only their
-combined resultant) have no such estimate and keep equal shares. Neither the
+span. Articulation links and rod segments (whose joints carry load), bodies in
+contact with another moving body (grasps, stacks, a plate partly on a moving
+support) and bodies on two or more static regions (a plate across two tables,
+where the center of mass locates only their combined resultant) have no such
+estimate and keep equal shares. Neither the
 centering nor the move applies when the two anchors' sampled surface velocities
 differ (a turning surface): the rows read those samples at the contacts.
 
@@ -768,7 +769,10 @@ def _count_static_supports(
     frame: _PatchFrame,
     support_count: wp.array[int],
 ):
-    """Count, per contact-held body, its sorted pairs with static geometry that hold an eligible contact."""
+    """Count, per contact-held body, its sorted pairs with static geometry that hold an eligible contact.
+
+    A pair with another body that holds one counts two for each split body in it, so that body keeps equal shares.
+    """
     start = wp.tid()
     end = wp.min(count[0], frame.center.shape[0])
     if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
@@ -776,19 +780,23 @@ def _count_static_supports(
     key = frame.keys[start]
     if key == wp.int64(0x7FFFFFFFFFFFFFFF):
         return
-    body = frame.body_a[frame.indices[start]]
-    other = frame.body_b[frame.indices[start]]
-    if body < 0:
-        body = other
-    elif other >= 0:
+    body_a = frame.body_a[frame.indices[start]]
+    body_b = frame.body_b[frame.indices[start]]
+    a_counts = body_a >= 0 and body_a < split_bodies.shape[0] and split_bodies[body_a] != 0
+    b_counts = body_b >= 0 and body_b < split_bodies.shape[0] and split_bodies[body_b] != 0
+    if not a_counts and not b_counts:
         return
-    if body < 0 or body >= split_bodies.shape[0] or split_bodies[body] == 0:
-        return
+    weight = 1
+    if body_a >= 0 and body_b >= 0:
+        weight = 2
     for j in range(start, end):
         if frame.keys[j] != key:
             return
         if frame.eligible[frame.indices[j]] != 0:
-            wp.atomic_add(support_count, body, 1)
+            if a_counts:
+                wp.atomic_add(support_count, body_a, weight)
+            if b_counts:
+                wp.atomic_add(support_count, body_b, weight)
             return
 
 
@@ -1103,8 +1111,8 @@ def _build(
         # Only a body held by contacts alone (no joint but a free one) on a single static region, with a friction
         # budget. There the projected center of mass estimates the center of pressure (neglecting friction load
         # transfer), and every device computes it alike. Joint loads move it away from there (an articulation link, a
-        # rod segment), and so do loads from a second moving body (a grasp, a stack); on two static regions it locates
-        # only their combined resultant. The solved normal impulses of redundant contacts do not fix it either: their
+        # rod segment), and so does any eligible contact with another body (a grasp, a stack, a second support that
+        # moves); on two static regions it locates only their combined resultant. The solved normal impulses of redundant contacts do not fix it either: their
         # split is the solver's and differs with summation order. All those regions keep equal shares and their anchors.
         if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
             pressure_body = body_a
