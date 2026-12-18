@@ -87,7 +87,8 @@ feature type, shape and feature IDs before geometry evaluation. Allocate
 sufficient contact capacity for all candidates. An overflowing mesh buffer
 contains an incomplete set of contacts and cannot guarantee repeatability.
 
-Contact matching (``contact_matching`` other than ``"disabled"``) implies
+Contact matching (``contact_matching`` other than ``"disabled"``) or
+``reuse_stationary_contacts=True`` implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
 ``GPU_TO_GPU``: passing it raises :class:`ValueError`, and inheriting it from

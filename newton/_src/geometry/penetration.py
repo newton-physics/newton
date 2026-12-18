@@ -186,12 +186,13 @@ def _box_hull_frame(
 @wp.func
 def _box_hull_partial(
     a: Any, b: Any, rotation: wp.quat, position: wp.vec3, provider: Any, edge_block: int, lane: int, lanes: int
-) -> tuple[wp.vec3, wp.vec3, wp.vec3, float]:
+) -> tuple[wp.vec3, wp.vec3, wp.vec3, float, int]:
     """Scan every ``lanes``-th hull vertex and edge for :func:`_box_hull_depth`.
 
     Returns the extreme vertex projections onto the box axes and the
     shallowest hull-face or edge-pair axis, in the hull frame. Lanes combine
-    by componentwise max, min, and the minimum depth.
+    by componentwise max, min, and the minimum depth. The winning edge
+    breaks equal-depth ties in serial scan order.
     """
     mesh_scale, mesh_id, half, _mesh_rotation, box_axes, offset, _side = _box_hull_frame(a, b, rotation, position)
     mesh = wp.mesh_get(mesh_id)
@@ -209,6 +210,7 @@ def _box_hull_partial(
     depth = float(1.0e30)
     normal = wp.vec3(1.0, 0.0, 0.0)
     edges = provider.support_neighbors
+    best_edge = int(2147483647)
     for edge in range(lane, edges[edge_block], lanes):
         record = edge_block + 1 + 4 * edge
         p0 = wp.cw_mul(mesh.points[edges[record]], mesh_scale)
@@ -237,7 +239,8 @@ def _box_hull_partial(
                 if candidate_depth < depth:
                     depth = candidate_depth
                     normal = m
-    return upper, lower, normal, depth
+                    best_edge = edge
+    return upper, lower, normal, depth, best_edge
 
 
 @wp.func
@@ -270,11 +273,11 @@ def _box_hull_depth(
     intersecting edge arcs are their own vertices, so no axis needs a support
     query: the cost is one pass over the vertices plus one over the edges.
     """
-    upper, lower, normal, depth = _box_hull_partial(a, b, rotation, position, provider, edge_block, 0, 1)
+    upper, lower, normal, depth, _edge = _box_hull_partial(a, b, rotation, position, provider, edge_block, 0, 1)
     return _box_hull_finish(a, b, rotation, position, upper, lower, normal, depth)
 
 
-def create_solve_box_penetration(support: Any):
+def create_solve_box_penetration(support: Any, *, serial_order: bool = False):
     """Find minimum depth for a box against a box, triangle, or convex mesh.
 
     Box and triangle pairs use the closed-form separating-axis test. Mesh
@@ -451,14 +454,22 @@ def create_solve_box_penetration(support: Any):
         # cooperative edge scan below. Every lane evaluates it, so a support
         # function shared by the warp sees uniform control flow.
         packed = provider.shape_support_data[hull.shape_index][3]
-        if (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
+        # Serial refinement tries the partner points even for small hulls.
+        if wp.static(serial_order) or (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
             ok, normal, depth = cheap_certificate(a, b, rotation, position, provider, hint)
             if ok or depth < 0.0:
                 return True, normal, depth
-        upper, lower, normal, depth = _box_hull_partial(a, b, rotation, position, provider, edge_block, lane, lanes)
+        upper, lower, normal, depth, edge = _box_hull_partial(
+            a, b, rotation, position, provider, edge_block, lane, lanes
+        )
         upper = wp.tile_reduce(wp.max, wp.tile(upper, preserve_type=True))[0]
         lower = wp.tile_reduce(wp.min, wp.tile(lower, preserve_type=True))[0]
-        best = wp.tile_argmin(wp.tile(depth))[0]
+        if wp.static(serial_order):
+            # Lanes visit interleaved edges, so the earliest edge can be on any lane.
+            minimum = wp.tile_min(wp.tile(depth))[0]
+            best = wp.tile_argmin(wp.tile(wp.where(depth == minimum, edge, 2147483647)))[0]
+        else:
+            best = wp.tile_argmin(wp.tile(depth))[0]
         normal = wp.tile(normal, preserve_type=True)[best]
         depth = wp.tile_min(wp.tile(depth))[0]
         normal, depth = _box_hull_finish(a, b, rotation, position, upper, lower, normal, depth)

@@ -294,6 +294,18 @@ def _process_single_sap_pair(
     shape1 = pair[0]
     shape2 = pair[1]
 
+    # Most sweep intervals separate on another axis. Reject those before fetching body and filter data.
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+
+    if not check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        return
+
     if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
         return
 
@@ -304,22 +316,7 @@ def _process_single_sap_pair(
     if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
         return
 
-    # Check if margins are provided (empty array means AABBs are pre-expanded)
-    gap1 = 0.0
-    gap2 = 0.0
-    if shape_gap.shape[0] > 0:
-        gap1 = shape_gap[shape1]
-        gap2 = shape_gap[shape2]
-
-    if check_aabb_overlap_moving(
-        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
-    ):
-        write_pair(
-            pair,
-            candidate_pair,
-            candidate_pair_count,
-            max_candidate_pair,
-        )
+    write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
 
 
 @wp.func
@@ -499,17 +496,17 @@ def _sap_broadphase_kernel(
         return
 
     # Reuse interval lookups only when the original threads would loop.
-    chunk_size = 4
+    # Amortize searches over longer runs when every thread has at least a full chunk.
+    chunk_size = wp.where(nsweep_in <= total_work_packages // 12, 12, 4)
     chunk_base = tid * chunk_size
     chunk_stride = nsweep_in * chunk_size
     while chunk_base < total_work_packages:
         flat_id = binary_search(sap_cumulative_sum_in, chunk_base, 0, total_intervals)
         chunk_offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        while chunk_offset < chunk_size:
+        chunk_end = wp.min(chunk_size, total_work_packages - chunk_base)
+        while chunk_offset < chunk_end:
             workid = chunk_base + chunk_offset
             chunk_offset += 1
-            if workid >= total_work_packages:
-                continue
             if sap_cumulative_sum_in[flat_id] <= workid:
                 flat_id = binary_search(sap_cumulative_sum_in, workid, flat_id + 1, total_intervals)
             _process_sap_work_package(

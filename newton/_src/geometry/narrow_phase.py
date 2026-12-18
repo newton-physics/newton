@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import Any
 
 import warp as wp
@@ -84,6 +84,7 @@ from ..geometry.heightfield_recovery import (
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MESH_SDF_CLUSTER_MIN_EDGES,
     MESH_SDF_CUDA_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_MAX_EDGES,
     _mesh_bounds_overlap,
@@ -91,6 +92,8 @@ from ..geometry.sdf_contact import (
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
+    mesh_edge_cluster_bounds,
+    mesh_pair_for_block,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -1574,11 +1577,14 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     post_process_contact: Any = None,
     speculative: bool = False,
     warp_shared: bool = True,
+    ordered_refinement: bool = False,
 ):
     """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels.
 
     Without ``warp_shared`` no pair is solved by a whole warp, and the
-    refine kernel compiles only the per-lane refinement.
+    refine kernel compiles only the per-lane refinement. With
+    ``ordered_refinement`` a short queue shares only the box-hull axis scan,
+    keeping support queries and tie breaking independent of queue length.
     """
     if support_func is None:
         support_func = support_map
@@ -1587,12 +1593,14 @@ def create_narrow_phase_kernels_gjk_mpr_split(
 
     support_funcs = create_support_map_function(support_func, use_precomputed_center=True)
     solve_mpr = create_solve_mpr(
-        support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
+        support_func,
+        _support_funcs=support_funcs,
+        depth_certificate=partial(create_solve_box_penetration, serial_order=ordered_refinement),
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     # Warp-cooperative solvers handle one pair per warp: the many support
     # queries of a pair scan its hull vertices across all lanes.
-    if warp_shared:
+    if warp_shared and not ordered_refinement:
         warp_support = create_warp_cooperative_support(support_func)
         warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True, roll_sides=True)
         warp_solve_mpr = create_solve_mpr(
@@ -2132,7 +2140,13 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
         kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
-        wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+        options = WARP_DETERMINISM_OFF
+        if refine_overlap and ordered_refinement:
+            kernel_module += "_ordered"
+            # Different FMA contractions in the serial and warp scans can
+            # change a near-tied normal and invalidate a warm-start match.
+            options = {**options, "fuse_fp": False}
+        wp.set_module_options(options, module=kernel_module)
 
         @wp.kernel(enable_backward=False, module=kernel_module)
         def narrow_phase_gjk_kernel(
@@ -2152,6 +2166,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             shape_collision_aabb_lower: wp.array[wp.vec3],
             shape_collision_aabb_upper: wp.array[wp.vec3],
             total_num_threads: int,
+            shared_limit: int,
             query_results: wp.array[ConvexQueryResult],
             gjk_work_items: wp.array[int],
             gjk_work_count: wp.array[int],
@@ -2203,9 +2218,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 num_work_items = wp.min(gjk_work_items.shape[0] - num_distance, gjk_work_count[1])
                 lane = tid % _WARP_PAIR_BLOCK_DIM
                 num_warps = total_num_threads / _WARP_PAIR_BLOCK_DIM
-                shared = wp.static(warp_shared) and (
-                    num_work_items <= wp.static(_REFINE_SHARED_PAIRS_PER_WARP) * num_warps
-                )
+                shared = wp.static(warp_shared) and num_work_items <= shared_limit
                 group_size = _WARP_PAIR_BLOCK_DIM
                 if shared:
                     group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
@@ -2225,6 +2238,8 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                         hull = _warp_sized_hull(pair[0], shape_types, shape_source) or _warp_sized_hull(
                             pair[1], shape_types, shape_source
                         )
+                        if wp.static(ordered_refinement):
+                            hull = hull and (shape_types[pair[0]] == GeoType.BOX or shape_types[pair[1]] == GeoType.BOX)
                         if wp.static(warp_shared) and shared and hull:
                             own_hull = 1
                     hull_lanes = _warp_ballot(own_hull)
@@ -2781,7 +2796,7 @@ def compute_mesh_plane_vert_counts(
     shape_pairs_mesh_plane_count: wp.array[int],
     shape_source: wp.array[wp.handle],
     vert_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
 ):
     """Compute per-pair vertex counts in parallel for mesh-plane pairs.
@@ -2798,7 +2813,7 @@ def compute_mesh_plane_vert_counts(
         if mesh_id:
             pair_verts = wp.mesh_get(mesh_id).points.shape[0]
         vert_counts[i] = wp.int32(pair_verts)
-        wp.atomic_add(total_vert_count, 0, pair_verts)
+        wp.atomic_add(total_vert_count, 0, wp.int64(pair_verts))
 
 
 def compute_mesh_plane_block_offsets_scan(
@@ -2808,7 +2823,7 @@ def compute_mesh_plane_block_offsets_scan(
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
     device: str | None = None,
     record_tape: bool = True,
@@ -3010,16 +3025,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
         # Grid stride loop over (pair, sub-block) combos for multi-block load balancing.
         for combo_idx in range(block_id, total_combos, total_num_blocks):
-            # Binary search block_offsets to find the pair for this block
-            lo = int(0)
-            hi = int(pair_count)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if block_offsets[mid + 1] <= combo_idx:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            pair_idx = int(lo)
+            pair_idx = mesh_pair_for_block(block_offsets, pair_count, total_combos, combo_idx)
             pair_block_start = block_offsets[pair_idx]
             block_in_pair = combo_idx - pair_block_start
             blocks_for_pair = block_offsets[pair_idx + 1] - pair_block_start
@@ -3264,6 +3270,7 @@ class NarrowPhase:
     _tetrahedron_separation = False
     # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
     _warp_shared_pairs = True
+    _ordered_refinement = False
 
     def __init__(
         self,
@@ -3298,6 +3305,8 @@ class NarrowPhase:
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
         _mesh_sdf_max_edges: int | None = None,
+        _mesh_sdf_mean_edges: float | None = None,
+        _mesh_edge_centers: wp.array[wp.vec4] | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -3493,22 +3502,25 @@ class NarrowPhase:
         # Dense mesh queries benefit from wider cooperative result batches;
         # heightfields only use lane zero and retain the leaner launch.
         self.tile_size_mesh_convex = 1 if device_obj.is_cpu else (128 if has_heightfields else 256)
-        # One-warp blocks on CUDA when every mesh-SDF shape has at most
-        # ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges (see
-        # ``MESH_SDF_CUDA_BLOCK_DIM``). ``_mesh_sdf_max_edges`` is the
-        # largest edge count of a routed shape; None (unknown) and
-        # heightfields keep 128-thread blocks. The tile-stack overflow
-        # margin (``STACK_CAPACITY = 2 * MESH_SDF_BLOCK_DIM``) holds for any
-        # block size up to ``MESH_SDF_BLOCK_DIM``. The mesh-mesh launches
-        # scale their block count by ``mesh_mesh_block_scale`` to keep the
-        # thread count.
-        use_warp_mesh_blocks = (
-            device_obj.is_cuda
-            and not has_heightfields
-            and _mesh_sdf_max_edges is not None
-            and _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
+        # Keep BVH witness traversal out of the texture kernel. Replay only
+        # blocks that encounter a flat interior sample.
+        split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+        cluster_edges = (
+            split_flat and _mesh_edge_centers is not None and (_mesh_sdf_max_edges or 0) >= MESH_SDF_CLUSTER_MIN_EDGES
         )
-        self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM if use_warp_mesh_blocks else MESH_SDF_BLOCK_DIM
+        # Keep a fixed thread budget. Small meshes benefit from one warp per
+        # pair. Use two warps when many small meshes share a large texture
+        # environment so a block can cull an entire edge cluster at once.
+        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
+        if device_obj.is_cuda and not has_heightfields and _mesh_sdf_max_edges is not None:
+            if _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES:
+                self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM
+            elif (
+                cluster_edges
+                and _mesh_sdf_mean_edges is not None
+                and _mesh_sdf_mean_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
+            ):
+                self.tile_size_mesh_mesh = 2 * MESH_SDF_CUDA_BLOCK_DIM
         assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
             "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
         )
@@ -3598,6 +3610,7 @@ class NarrowPhase:
                 post_process_contact=split_post_process,
                 speculative=speculative,
                 warp_shared=self._warp_shared_pairs,
+                ordered_refinement=self._ordered_refinement and self._warp_shared_pairs,
             )
         else:
             self.narrow_phase_mpr_kernel = None
@@ -3628,9 +3641,11 @@ class NarrowPhase:
                 self.mesh_plane_contacts_kernel = create_narrow_phase_process_mesh_plane_contacts_kernel(
                     writer_func,
                 )
-            # Keep the BVH witness traversal out of the ordinary texture kernel.
-            # Replay only blocks that encountered a flat interior sample.
-            split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+            self._cluster_edges = None
+            self._edge_cluster_bounds = None
+            if cluster_edges:
+                self._cluster_edges = _mesh_edge_centers
+                self._edge_cluster_bounds = mesh_edge_cluster_bounds(_mesh_edge_centers)
 
             def mesh_kernel(precomputed, flat_pass):
                 return create_narrow_phase_process_mesh_mesh_contacts_kernel(
@@ -3643,6 +3658,7 @@ class NarrowPhase:
                     use_identity_sdf_scale=self.mesh_sdf_identity_scale_only,
                     deterministic_reduction=deterministic,
                     flat_pass=flat_pass,
+                    cluster_edges=precomputed and self._edge_cluster_bounds is not None,
                 )
 
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
@@ -3699,7 +3715,10 @@ class NarrowPhase:
         # Counters live in one consolidated array for efficient zeroing.
         with wp.ScopedDevice(device):
             has_mesh_like = has_meshes or has_heightfields
-            n = 0  # counter index
+            # A mesh contributes once per pair. Keep both 64-bit totals aligned
+            # at the start so the fused int32 counter reset also clears them.
+            has_weights = has_meshes and self.reduce_contacts
+            n = 4 if has_weights else 0
             gjk_idx = n
             n += 1
             split_gjk_idx = n if self.split_gjk_mpr else None
@@ -3710,8 +3729,6 @@ class NarrowPhase:
             n += 2 if has_mesh_like else 0  # mesh_like pairs, triangle pairs
             mesh_only_idx = n if has_meshes else None
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
-            mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
-            n += 2 if mesh_weight_idx is not None else 0  # mesh-plane vertices, mesh-mesh edges
             c = wp.zeros(n, dtype=wp.int32, device=device)
             self._counter_array = c
 
@@ -3730,12 +3747,9 @@ class NarrowPhase:
             self.triangle_pairs_count = c[mesh_like_idx + 1 : mesh_like_idx + 2] if has_mesh_like else None
             self.shape_pairs_mesh_plane_count = c[mesh_only_idx : mesh_only_idx + 1] if has_meshes else None
             self.mesh_plane_vertex_total_count = c[mesh_only_idx + 1 : mesh_only_idx + 2] if has_meshes else None
-            self.mesh_plane_total_weight = (
-                c[mesh_weight_idx : mesh_weight_idx + 1] if mesh_weight_idx is not None else None
-            )
-            self.mesh_mesh_total_weight = (
-                c[mesh_weight_idx + 1 : mesh_weight_idx + 2] if mesh_weight_idx is not None else None
-            )
+            weights = c[:4].reshape((2, 2)).view(wp.vec2i).view(wp.int64) if has_weights else None
+            self.mesh_plane_total_weight = weights[:1] if has_weights else None
+            self.mesh_mesh_total_weight = weights[1:] if has_weights else None
             self.shape_pairs_mesh_mesh_count = c[mesh_only_idx + 2 : mesh_only_idx + 3] if has_meshes else None
 
             # Pair and work buffers
@@ -3889,6 +3903,9 @@ class NarrowPhase:
             )
         else:
             self._split_refine_total_num_threads = self.split_convex_total_num_threads
+        self._refine_shared_limit = _REFINE_SHARED_PAIRS_PER_WARP * (
+            self._split_refine_total_num_threads // _WARP_PAIR_BLOCK_DIM
+        )
         # One warp per candidate pair, up to 64 warps per SM, the most any
         # architecture keeps resident; the block scheduler then balances the
         # uneven pair costs, and further pairs grid-stride.
@@ -4005,8 +4022,14 @@ class NarrowPhase:
                     self.split_manifold_work_items,
                     self.split_manifold_work_count,
                 ]
-                distance_inputs = [convex_pairs, *common_inputs, self.split_convex_total_num_threads, *queue_inputs]
-                refine_inputs = [convex_pairs, *common_inputs, self._split_refine_total_num_threads, *queue_inputs]
+                distance_inputs = [convex_pairs, *common_inputs, self.split_convex_total_num_threads, 0, *queue_inputs]
+                refine_inputs = [
+                    convex_pairs,
+                    *common_inputs,
+                    self._split_refine_total_num_threads,
+                    self._refine_shared_limit,
+                    *queue_inputs,
+                ]
                 # Refinements and separated queries use disjoint queue segments
                 # and results, so their latency tails overlap on two streams.
                 main_stream = wp.get_stream(device)
@@ -4842,6 +4865,7 @@ class NarrowPhase:
                         shape_edge_range,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
+                        self._edge_cluster_bounds if mesh_edge_centers is self._cluster_edges else None,
                         reducer_data,
                         self.num_mesh_mesh_blocks,
                     ]
@@ -5333,7 +5357,10 @@ class NarrowPhase:
 class _PipelineNarrowPhase(NarrowPhase):
     """Build kernel variants selected from the pipeline's collision topology."""
 
-    def __init__(self, *, tetrahedron_separation: bool, warp_shared_pairs: bool, **kwargs):
+    def __init__(
+        self, *, tetrahedron_separation: bool, warp_shared_pairs: bool, ordered_refinement: bool = False, **kwargs
+    ):
         self._tetrahedron_separation = tetrahedron_separation
         self._warp_shared_pairs = warp_shared_pairs
+        self._ordered_refinement = ordered_refinement
         super().__init__(**kwargs)

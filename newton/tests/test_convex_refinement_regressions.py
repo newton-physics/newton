@@ -519,6 +519,33 @@ def _sphere_points(count, seed):
     return (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
 
 
+def _check_stationary_refinement(test, model):
+    """Changing the amount of queued work must not change moving contacts."""
+    with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", reuse_stationary_contacts=True, contact_matching="latest"
+        )
+    phase = pipeline.narrow_phase
+    state = model.state()
+    shared = pipeline.contacts()
+    pipeline.collide(state, shared)
+    queued = int(phase.split_gjk_work_count.numpy()[1])
+    test.assertGreater(queued, 0)
+    test.assertLessEqual(queued, phase._refine_shared_limit)
+
+    # Force the long-queue path on the identical input, without replaying cached contacts.
+    pipeline.reset_contact_matching()
+    phase._refine_shared_limit = 0
+    serial = pipeline.contacts()
+    pipeline.collide(state, serial)
+    count = int(serial.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    test.assertEqual(int(shared.rigid_contact_count.numpy()[0]), count)
+    for field in ("shape0", "shape1", "normal", "point0", "point1", "offset0", "offset1"):
+        name = "rigid_contact_" + field
+        np.testing.assert_array_equal(getattr(shared, name).numpy()[:count], getattr(serial, name).numpy()[:count])
+
+
 @requires("scipy")
 def test_refinement_box_hull_depth(test, device):
     """Match box-hull depths to a brute-force Minkowski-difference minimum.
@@ -573,6 +600,8 @@ def test_refinement_box_hull_depth(test, device):
             support = model._shape_support_data.numpy()
             for _box, hull, *_rest in cases:
                 test.assertNotEqual(int(support[hull][3]) & int(_CONVEX_HULL_VALID), 0)
+            if split and vertex_count == 300:
+                _check_stationary_refinement(test, model)
             threshold = 0 if split else 10**9
             with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):
                 pipeline = newton.CollisionPipeline(model, broad_phase="explicit")

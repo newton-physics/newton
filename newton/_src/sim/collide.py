@@ -34,11 +34,12 @@ from ..geometry.contact_reduction_body_pairs import (
     build_reduction_groups,
 )
 from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
-from ..geometry.contact_sort import ContactSorter
+from ..geometry.contact_sort import ContactSorter, StationaryContacts
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
+from ..geometry.sdf_contact import MESH_SDF_CLUSTER_MIN_EDGES
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -727,6 +728,18 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
 
 
 compute_shape_aabbs = _create_shape_aabb_kernel()
+
+
+@wp.kernel(enable_backward=False)
+def _mask_collision_groups(
+    shape_body: wp.array[int],
+    groups: wp.array[int],
+    body_active: wp.array[int],
+    masked_groups: wp.array[int],
+):
+    i = wp.tid()
+    body = shape_body[i]
+    masked_groups[i] = 0 if body >= 0 and body_active[body] == 0 else groups[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -2127,6 +2140,7 @@ class CollisionPipeline:
         shape_pairs_max: int | None = None,
         deterministic: wp.DeterministicMode | None = None,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
+        reuse_stationary_contacts: bool = False,
         contact_matching_pos_threshold: float = 0.0005,
         contact_matching_normal_dot_threshold: float = 0.995,
         contact_report: bool = False,
@@ -2318,6 +2332,16 @@ class CollisionPipeline:
                 .. experimental::
 
                     The ``"sticky"`` mode may change without prior notice.
+            reuse_stationary_contacts: Experimental reuse of primitive and convex contacts between
+                stationary bodies. Enables deterministic sorting and retains one additional candidate
+                pair buffer. Use with generated broad-phase pairs and fixed geometry. Call
+                :meth:`reset_contact_matching` after editing geometry, margins or gaps. The pipeline
+                still checks the current candidate pairs, matches contacts and reports events.
+                Split convex queries use per-thread refinement even for short queues.
+
+                .. experimental::
+
+                    The ``reuse_stationary_contacts`` option may change without prior notice.
             contact_matching_pos_threshold: World-space distance threshold [m].
                 In latest mode, compare the previous and current contact midpoints
                 ``0.5 * (world(point0) + world(point1))``; movement beyond the
@@ -2414,8 +2438,8 @@ class CollisionPipeline:
             )
 
         deterministic_mode = resolve_deterministic_mode(deterministic, "CollisionPipeline")
-        # Any non-disabled matching mode implies deterministic sorting.
-        if matching_enabled:
+        # Both matching and stationary replay use the sorted contact stream.
+        if matching_enabled or reuse_stationary_contacts:
             deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
         deterministic = deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
 
@@ -2589,7 +2613,12 @@ class CollisionPipeline:
                         shape_world, shape_flags=shape_flags, sort_type="auto", device=device
                     )
                 else:
-                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
+                    self.broad_phase = _BroadPhaseImplicitTree(
+                        shape_world,
+                        shape_flags=shape_flags,
+                        excluded=model.shape_collision_filter_pairs_array(),
+                        device=device,
+                    )
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)
@@ -2636,6 +2665,8 @@ class CollisionPipeline:
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
             mesh_sdf_max_edges = None
+            mesh_sdf_mean_edges = None
+            cluster_edge_centers = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
             if hasattr(model, "shape_type") and model.shape_type is not None:
@@ -2717,7 +2748,15 @@ class CollisionPipeline:
                         (route_types != int(GeoType.HFIELD))
                         & ((route_types == int(GeoType.MESH)) | (shape_edge_range[:, 1] > 0))
                     )
-                    mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
+                    edge_counts = shape_edge_range[mesh_sdf_shapes, 1]
+                    mesh_sdf_max_edges = int(edge_counts.max(initial=0))
+                    if edge_counts.size:
+                        mesh_sdf_mean_edges = float(edge_counts.mean())
+                        # Clusters pay off when a large environment is queried by small meshes.
+                        # Uniformly dense pairs rarely reject whole clusters. The extra
+                        # cluster logic also slows short chunks that bypass culling.
+                        if edge_counts.min() < MESH_SDF_CLUSTER_MIN_EDGES:
+                            cluster_edge_centers = model._mesh_edge_centers
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
                         has_texture_sdf = _volume_sdf_mask(shape_sdf_index, coarse_textures)
@@ -2945,6 +2984,9 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                # Reuse shortens the queue as objects settle. Keep moving hulls on
+                # the same support search and edge order across that transition.
+                ordered_refinement=reuse_stationary_contacts and split_gjk_mpr,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
@@ -2953,6 +2995,8 @@ class CollisionPipeline:
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
                 _mesh_sdf_max_edges=mesh_sdf_max_edges,
+                _mesh_sdf_mean_edges=mesh_sdf_mean_edges,
+                _mesh_edge_centers=cluster_edge_centers,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
@@ -3014,6 +3058,10 @@ class CollisionPipeline:
         with wp.ScopedDevice(device):
             self.broad_phase_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
             self.broad_phase_shape_pairs = wp.zeros(self.shape_pairs_max, dtype=wp.vec2i, device=device)
+            # The first masked call can be captured, then an eager call can precede replay.
+            self._masked_collision_groups = (
+                wp.empty_like(model.shape_collision_group) if self.broad_phase_mode != "explicit" else None
+            )
             self.geom_data = wp.zeros(shape_count, dtype=wp.vec4, device=device)
             self.geom_transform = wp.zeros(shape_count, dtype=wp.transform, device=device)
             # Updated in place by Model.select_body_variants(); skipped for models without variants.
@@ -3196,6 +3244,18 @@ class CollisionPipeline:
         else:
             self._sort_key_array = wp.zeros(0, dtype=wp.int64, device=device)
             self._contact_sorter = None
+
+        self._stationary_contacts = None
+        if reuse_stationary_contacts:
+            if using_expert_components or self.broad_phase_mode == "explicit" or body_pair_reduction is not None:
+                raise ValueError(
+                    "reuse_stationary_contacts requires generated pairs and the standard per-shape pipeline"
+                )
+            if per_contact_props or self._contact_sort_split_pair_key or model._has_variant_rows or dynamic_shape_scale:
+                raise ValueError(
+                    "reuse_stationary_contacts requires packed keys, fixed geometry and no hydroelastic contacts"
+                )
+            self._stationary_contacts = StationaryContacts(model, self.broad_phase_shape_pairs)
 
         self.contact_matching = contact_matching
         self._matching_enabled = matching_enabled
@@ -3627,6 +3687,7 @@ class CollisionPipeline:
                 model device with shape ``(model.world_count + 1,)``. The final
                 entry selects global entities whose world index is ``-1``. If
                 ``None``, clear all previous-frame contact history immediately.
+                Stationary geometry is always invalidated in all worlds.
         """
         world_mask = normalize_reset_world_mask(
             world_mask,
@@ -3635,6 +3696,8 @@ class CollisionPipeline:
         )
         if self._contact_matcher is not None:
             self._contact_matcher.reset(world_mask)
+        if self._stationary_contacts is not None:
+            self._stationary_contacts.count.zero_()
 
     @staticmethod
     def _build_excluded_pairs(model: Model) -> wp.array[wp.vec2i] | None:
@@ -3670,6 +3733,7 @@ class CollisionPipeline:
         *,
         soft_self_contact: bool = False,
         dt: float | None = None,
+        body_active: wp.array[int] | None = None,
     ):
         """Run the collision pipeline using NarrowPhase.
 
@@ -3704,7 +3768,35 @@ class CollisionPipeline:
                 contacts are enabled. ``0.0`` disables velocity adaptation for
                 this call. Ignored when speculative contacts are disabled. See
                 :ref:`Speculative contacts <speculative-contacts>`.
+            body_active: Optional int32 mask on the model device, shape ``[body_count]``.
+                Zero excludes the body's shapes from rigid pairs for this call.
+                World shapes and soft contacts are unaffected. Update the same
+                array in place between CUDA graph replays.
+
+                .. experimental::
+
+                    The ``body_active`` option may change without prior notice.
         """
+        if body_active is not None and (
+            body_active.dtype != wp.int32
+            or body_active.shape != (self.model.body_count,)
+            or body_active.device != self.device
+        ):
+            raise ValueError("body_active must be an int32 array of length body_count on the model device")
+
+        if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
+            raise ValueError(
+                "CollisionPipeline has contact_matching enabled but the "
+                "Contacts buffer was created without contact_matching. "
+                "Use pipeline.contacts() to create a compatible buffer."
+            )
+
+        if self.contact_report and contacts.rigid_contact_new_indices is None:
+            raise ValueError(
+                "CollisionPipeline has contact_report enabled but the Contacts "
+                "buffer was created without contact_report=True. "
+                "Use pipeline.contacts() to create a compatible buffer."
+            )
         if contacts.rigid_contact_body_pair_reduced != self._reduces_body_pairs:
             raise ValueError(
                 "body-pair-reduced Contacts buffers and pipelines with body_pair_reduction must be used together; "
@@ -3836,16 +3928,29 @@ class CollisionPipeline:
             )
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
-        broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
+        broad_phase_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
         if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree):
+            groups = model.shape_collision_group
+            if body_active is not None:
+                # Generated broad phases already exclude group zero. Preserve the model
+                # groups for unmasked calls and pipelines sharing this model.
+                wp.launch(
+                    _mask_collision_groups,
+                    dim=model.shape_count,
+                    inputs=[model.shape_body, groups, body_active],
+                    outputs=[self._masked_collision_groups],
+                    device=self.device,
+                    record_tape=False,
+                )
+                groups = self._masked_collision_groups
             world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
-                broad_phase_speculative_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
+                broad_phase_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
                 None,  # AABBs are pre-expanded, no additional margin needed
-                model.shape_collision_group,
+                groups,
                 *world_args,
                 model.shape_count,
                 self.broad_phase_shape_pairs,
@@ -3857,9 +3962,11 @@ class CollisionPipeline:
                 filter_pairs=self.shape_pairs_excluded,
                 num_filter_pairs=self.shape_pairs_excluded_count,
                 skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
-                **broad_phase_speculative_kwargs,
+                **broad_phase_kwargs,
             )
         else:  # BroadPhaseExplicit
+            if body_active is not None:
+                broad_phase_kwargs["body_active"] = body_active
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
@@ -3873,7 +3980,7 @@ class CollisionPipeline:
                 include_static_kinematic_pairs=self.include_static_kinematic_pairs,
                 device=self.device,
                 skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
-                **broad_phase_speculative_kwargs,
+                **broad_phase_kwargs,
             )
 
         # Create ContactWriterData struct for custom contact writing
@@ -3945,8 +4052,19 @@ class CollisionPipeline:
             )
         if self._reduces_body_pairs:
             narrow_phase_extension_kwargs.update(body_q=state.body_q, shape_body=model.shape_body)
+        pairs = self.broad_phase_shape_pairs
+        if self._stationary_contacts is not None:
+            # Preparing the replay advances pose history. Only a completed sort can
+            # publish matching geometry for those poses, including after a failed call.
+            try:
+                self._stationary_contacts.prepare(
+                    self._contact_sorter, state, model.shape_type, pairs, self.broad_phase_pair_count, writer_data
+                )
+            finally:
+                self._stationary_contacts.count.zero_()
+            pairs = self._stationary_contacts.pairs
         launch_narrow_phase(
-            candidate_pair=self.broad_phase_shape_pairs,
+            candidate_pair=pairs,
             candidate_pair_count=self.broad_phase_pair_count,
             shape_types=model.shape_type,
             shape_data=self.geom_data,
@@ -3995,13 +4113,6 @@ class CollisionPipeline:
                 record_tape=False,
             )
 
-        if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
-            raise ValueError(
-                "CollisionPipeline has contact_matching enabled but the "
-                "Contacts buffer was created without contact_matching. "
-                "Use pipeline.contacts() to create a compatible buffer."
-            )
-
         if self.deterministic and self._contact_sorter is not None:
             self._contact_sorter.sort_full(
                 self._sort_key_array,
@@ -4021,6 +4132,9 @@ class CollisionPipeline:
                 friction=contacts.rigid_contact_friction,
                 device=self.device,
             )
+
+        if self._stationary_contacts is not None:
+            wp.copy(self._stationary_contacts.count, contacts.rigid_contact_count)
 
         # Match the sorted stream against the previous frame: entry i belongs to
         # final row i, and its value is a row of the previous sorted stream.
@@ -4104,12 +4218,6 @@ class CollisionPipeline:
         # overwrites _prev_count and the report needs the old value.
         if self._contact_matcher is not None:
             if self._contact_matcher.has_report:
-                if contacts.rigid_contact_new_indices is None:
-                    raise ValueError(
-                        "CollisionPipeline has contact_report enabled but the Contacts "
-                        "buffer was created without contact_report=True. "
-                        "Use pipeline.contacts() to create a compatible buffer."
-                    )
                 self._contact_matcher.build_report(
                     contacts.rigid_contact_match_index,
                     contacts.rigid_contact_count,

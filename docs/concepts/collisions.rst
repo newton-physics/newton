@@ -783,17 +783,17 @@ without enumerating pairs. The explicit pair array,
 access, normally when creating an explicit collision pipeline. SAP, tree, and
 NxN do not request this array. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
-pairs SAP and NxN can emit.
+pairs SAP, tree and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
 ``model.shape_contact_pairs`` disables the model's shape-contact pairs for
 explicit pipelines.
 
-SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+SAP, tree and NxN pipelines ignore an assigned ``model.shape_contact_pairs``:
 they still generate contacts, including hydroelastic contacts, for every pair
 that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
 estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
-when combining an assigned array with SAP or NxN.
+when combining an assigned array with SAP, tree or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -2799,6 +2799,35 @@ what it costs.
 
    Deterministic mode disables hydroelastic pre-pruning, so the generated
    contact set differs from the non-deterministic default.
+
+Reusing stationary contacts
+---------------------------
+
+For a large scene with many resting objects, try
+``CollisionPipeline(model, broad_phase="tree", reuse_stationary_contacts=True)``.
+This experimental option skips narrow-phase work for primitive and convex
+pairs whose bodies have identical poses and zero velocity in both samples.
+The broad phase still runs. Removing a pair from the collision groups drops
+its contacts immediately. A moving neighbor still generates fresh contacts
+and can wake a sleeping stack.
+
+The pipeline reads the raw manifold from the previous sort before matching
+or sticky updates. It always regenerates mesh and heightfield contacts and
+discards a full buffer as a source of geometry. Contact reporting and
+matching remain independent options. Reuse enables deterministic sorting
+and costs one additional candidate-pair buffer plus per-body pose history.
+On CUDA, the split convex pipeline keeps using its per-thread refinement
+algorithm as the queue shrinks. A pipeline without reuse can switch to
+cooperative hull queries on short queues and produce different witnesses.
+For scenes dominated by motion, the extra work can outweigh the savings.
+
+Use generated pairs (``"tree"``, ``"sap"`` or ``"nxn"``) with
+the built-in narrow phase, packed sort keys and fixed geometry.
+After changing shape transforms, dimensions, margins or gaps, call
+:meth:`CollisionPipeline.reset_contact_matching` before the next collision
+pass. A masked reset clears the geometry cache for all worlds while the
+matching history resets only in selected worlds. Body variants,
+hydroelastic contacts and body-pair reduction are unsupported.
 
 .. _Contact Matching:
 
