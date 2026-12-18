@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from enum import IntFlag
@@ -12,11 +13,12 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
-from ...sim import Contacts, Control, Model, ModelBuilder, State
+from ...sim import Contacts, Control, Model, ModelBuilder, ModelFlags, State, StateFlags
 from ..solver import SolverBase
+from . import affine_body as affine_body_kernels
 from . import contact as contact_kernels
 from . import kernels as style3d_kernels
-from .affine_body import AffineBody
+from .affine_body import AffineBody, update_joint_primitives
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
 from .collision import kernels as collision_kernels
@@ -35,7 +37,7 @@ from .kernels import (
     prepare_jacobi_preconditioner_kernel,
     update_velocity_kernel,
 )
-from .linear_solver import PcgSolver, SparseMatrixELL
+from .linear_solver import NonZeroEntry, PcgSolver, SparseMatrixELL
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
@@ -76,12 +78,22 @@ def _warn_legacy_internal_attribute(
 
 
 class SolverStyle3D(SolverBase):
-    r"""Implicit solver for cloth and free rigid bodies using affine body dynamics.
+    r"""Implicit solver for cloth and rigid bodies using affine body dynamics.
 
     Select :attr:`Dynamics.DEFORMABLE` (the default), :attr:`Dynamics.AFFINE_BODY`,
     or :attr:`Dynamics.ALL` to advance cloth, rigid bodies, or both together.
-    Joint constraints are not supported. See the :doc:`Style3D solver guide
-    </solvers/style3d>` for setup, rigidity, and contact parameters.
+    Affine bodies use one point pair per enabled ball joint and two per revolute joint.
+    Each enabled prismatic joint uses four point-segment constraints on two parallel lines.
+    Segment bounds follow the model's prismatic limits, including one-sided and unlimited travel.
+    World welds fix dynamic descendants up to the first kinematic body.
+    Other fixed joints use three non-collinear point pairs.
+    D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
+    behave as fixed joints. Revolute and D6 coordinate limits and distance-joint
+    intervals activate normal-only penalties outside their bounds. Prismatic, revolute, and D6 joints
+    support position, velocity, combined position/velocity, and direct effort drives. Their
+    generalized armature is included in the implicit joint-coordinate inertia.
+    See the :doc:`Style3D solver guide </solvers/style3d>` for joint
+    support, setup, rigidity, and contact parameters.
 
     With affine body dynamics enabled, rigid-rigid and particle-rigid contacts
     use a normal penalty, closing-only damping, and Coulomb-limited viscous friction.
@@ -175,7 +187,10 @@ class SolverStyle3D(SolverBase):
         """Advance deformable particles, including cloth."""
 
         AFFINE_BODY = 1 << 1
-        """Advance rigid bodies using affine body dynamics."""
+        """Advance rigid bodies using affine body dynamics.
+
+        The model-wide restriction on active kinematic particles still applies.
+        """
 
         ALL = DEFORMABLE | AFFINE_BODY
         """Enable all supported dynamics.
@@ -202,7 +217,7 @@ class SolverStyle3D(SolverBase):
         """
 
         iterations: int = 10
-        """Number of non-linear iterations per step. Must be at least 1."""
+        """Number of nonlinear iterations per step. Must be at least 1."""
 
         linear_iterations: int = 10
         """Number of iterations per PCG solve, capped by PCG capacity (999 by default).
@@ -216,9 +231,22 @@ class SolverStyle3D(SolverBase):
         affine_rigidity_ratio: float = 1e2
         """Dimensionless SO(3) stiffness ratio relative to mean directional inertia.
 
-        Zero disables the penalty. See :doc:`/solvers/style3d` for the stiffness
+        Zero disables the user penalty; the augmented-Lagrangian term remains
+        active when ``augmented_lagrangian_rho_scale`` is positive. See
+        :doc:`/solvers/style3d` for the stiffness
         formula and its distinction from contact stiffness.
         """
+
+        joint_stiffness_ratio: float = 1e2
+        """Dimensionless joint penalty ratio relative to the constraint's reference mass or inertia.
+
+        Revolute axis alignment uses the reduced transverse inertia of the two bodies.
+        Zero disables the user penalty. The augmented-Lagrangian term remains active when
+        ``augmented_lagrangian_rho_scale`` is positive.
+        """
+
+        augmented_lagrangian_rho_scale: float = 1e1
+        """Scale applied to the effective-mass-based AL penalty parameter; zero disables AL."""
 
         drag_spring_stiff: float = 1e2
         """Stiffness of the mouse-dragging spring [N/m]."""
@@ -232,6 +260,11 @@ class SolverStyle3D(SolverBase):
     Edit fields or replace this object with a :class:`Config` between calls
     to :meth:`step`. Captured CUDA graphs must be recaptured after changes.
     """
+
+    @property
+    def dynamics(self) -> Dynamics:
+        """Dynamics selected at construction. Create a new solver to change the selection."""
+        return self._dynamics
 
     @property
     def linear_iterations(self) -> int:
@@ -313,6 +346,10 @@ class SolverStyle3D(SolverBase):
         _warn_legacy_internal_attribute("linear_solver")
         return self._linear_solver
 
+    def _legacy_particle_view(self, buffer: wp.array) -> wp.array:
+        # Warp rejects slices along a zero-length dimension.
+        return buffer[: self._particle_count] if buffer.size else buffer
+
     @property
     def pd_non_diags(self) -> SparseMatrixELL:
         """Read-only legacy access to the particle PD off-diagonal matrix.
@@ -322,8 +359,13 @@ class SolverStyle3D(SolverBase):
         """
         _warn_legacy_internal_attribute("pd_non_diags")
         matrix = SparseMatrixELL()
-        matrix.num_nz = self._pd_off_diag.num_nz[: self._particle_count]
-        matrix.nz_ell = self._pd_off_diag.nz_ell[:, : self._particle_count]
+        matrix.num_nz = self._legacy_particle_view(self._pd_off_diag.num_nz)
+        entries = self._pd_off_diag.nz_ell
+        if self._particle_count:
+            matrix.nz_ell = entries[:, : self._particle_count]
+        else:
+            # The rigid-only ELL buffer has no rows. Preserve its strides without slicing it.
+            matrix.nz_ell = wp.empty((0, 0), dtype=entries.dtype, strides=entries.strides, device=self.device)
         return matrix
 
     @property
@@ -334,7 +376,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("pd_diags")
-        return self._pd_diag[: self._particle_count]
+        return self._legacy_particle_view(self._pd_diag)
 
     @property
     def dx(self) -> wp.array[wp.vec3]:
@@ -344,7 +386,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("dx")
-        return self._dx[: self._particle_count]
+        return self._legacy_particle_view(self._dx)
 
     @property
     def rhs(self) -> wp.array[wp.vec3]:
@@ -354,7 +396,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("rhs")
-        return self._rhs[: self._particle_count]
+        return self._legacy_particle_view(self._rhs)
 
     @property
     def x_prev(self) -> wp.array[wp.vec3]:
@@ -364,7 +406,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_prev")
-        return self._x_prev[: self._particle_count]
+        return self._legacy_particle_view(self._x_prev)
 
     @property
     def x_inertia(self) -> wp.array[wp.vec3]:
@@ -374,7 +416,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_inertia")
-        return self._x_inertia[: self._particle_count]
+        return self._legacy_particle_view(self._x_inertia)
 
     @property
     def static_A_diags(self) -> wp.array[float]:
@@ -384,7 +426,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("static_A_diags")
-        return self._A_diag_base[: self._particle_count]
+        return self._legacy_particle_view(self._A_diag_base)
 
     @property
     def inv_A_diags(self) -> wp.array[wp.mat33]:
@@ -394,7 +436,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("inv_A_diags")
-        return self._inv_A_diag[: self._particle_count]
+        return self._legacy_particle_view(self._inv_A_diag)
 
     @property
     def A_diags(self) -> wp.array[wp.mat33]:
@@ -404,7 +446,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("A_diags")
-        return self._A_diag[: self._particle_count]
+        return self._legacy_particle_view(self._A_diag)
 
     @property
     def drag_pos(self) -> wp.array[wp.vec3]:
@@ -483,7 +525,11 @@ class SolverStyle3D(SolverBase):
                 a configuration is combined with legacy keyword options.
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
-            ValueError: If ``dynamics`` contains unsupported flags.
+            NotImplementedError: If any active particle in the model has
+                :attr:`~newton.ParticleFlags.KINEMATIC`, even with :attr:`Dynamics.AFFINE_BODY`.
+            ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
+                are selected for a model with ROD joints or D6 joints with more than
+                three linear or three angular axes.
         """
 
         legacy_options = {
@@ -522,7 +568,7 @@ class SolverStyle3D(SolverBase):
         self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         self._style3d_attr = getattr(model, "style3d", None)
-        self.dynamics = dynamics
+        self._dynamics = dynamics
         self.config = config
 
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
@@ -540,7 +586,6 @@ class SolverStyle3D(SolverBase):
 
         # Fixed PD matrix
         self._pd_off_diag = SparseMatrixELL()
-        self._pd_diag = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
         self._precompute(model)
 
         # Non-linear equation variables
@@ -573,6 +618,38 @@ class SolverStyle3D(SolverBase):
         self._drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
 
     @override
+    def reset(
+        self,
+        state: State,
+        world_mask: wp.array[wp.bool] | None = None,
+        flags: StateFlags | int | None = None,
+    ) -> None:
+        """Discard affine history for selected bodies without modifying the supplied state."""
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._affine_body is None or (flags is not None and not (flags & StateFlags.BODY)):
+            return
+        if world_mask is None:
+            self._affine_body._last_body_q.zero_()
+        else:
+            wp.launch(
+                affine_body_kernels.clear_affine_history_kernel,
+                dim=self._affine_body_count,
+                inputs=[self.model.body_world, world_mask],
+                outputs=[self._affine_body._last_body_q],
+                device=self.device,
+            )
+
+    @override
+    def notify_model_changed(self, flags: ModelFlags | int) -> None:
+        """Invalidate affine history when a body's frame or mass distribution changes."""
+        if self._affine_body is not None and flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES):
+            self._affine_body._last_body_q.zero_()
+
+    @override
+    def _non_graphable_model_flags(self) -> int:
+        return 0
+
+    @override
     def step(
         self,
         state_in: State,
@@ -593,18 +670,18 @@ class SolverStyle3D(SolverBase):
         from ``state_in``, including zero-mass kinematic bodies. Other zero-mass
         body outputs and bodies outside the selected dynamics remain caller-owned.
 
-        With affine body dynamics enabled, kinematic bodies predict their contact
+        With affine body dynamics enabled, kinematic bodies predict their end-of-step
         poses from ``state_in.body_q`` and ``state_in.body_qd`` alone, including
         zero-mass kinematic bodies. Gravity, forces, and torques do not affect
-        this prediction. Predicted poses are used only for contacts and are not
-        written to ``state_out``. The external driver supplies the prescribed
+        this prediction. Contacts and joint primitives evaluate their geometry
+        at these predicted poses. The external driver supplies the prescribed
         input poses and consistent velocities before each step. See
         :ref:`style3d-externally-driven-bodies` for the prediction rules.
 
         Args:
             state_in: Input :class:`newton.State`.
             state_out: Output :class:`newton.State` with the final state.
-            control: :class:`newton.Control` input (currently unused).
+            control: Joint drive targets and applied efforts. If None, use model defaults.
             contacts: :class:`newton.Contacts` used for collision response.
             dt: Time step in seconds.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
@@ -612,12 +689,24 @@ class SolverStyle3D(SolverBase):
                 configuration. See :ref:`style3d-contact-forces` for conventions and supported rows.
 
         Raises:
-            ValueError: If :attr:`Config.iterations` is less than 1. Neither
-                input nor output state is modified in this case.
+            ValueError: If :attr:`Config.iterations` is less than one, a
+                stiffness ratio is non-finite or negative, or
+                ``augmented_lagrangian_rho_scale`` is non-finite or negative.
+                Neither input nor output state is modified in this case.
         """
         self._apply_module_options()
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
+        for name, ratio in (
+            ("affine_rigidity_ratio", self.config.affine_rigidity_ratio),
+            ("joint_stiffness_ratio", self.config.joint_stiffness_ratio),
+        ):
+            if not math.isfinite(ratio) or ratio < 0.0:
+                raise ValueError(f"Config.{name} must be finite and nonnegative, got {ratio}.")
+        rho_scale = self.config.augmented_lagrangian_rho_scale
+        if not math.isfinite(rho_scale) or rho_scale < 0.0:
+            raise ValueError(f"Config.augmented_lagrangian_rho_scale must be finite and nonnegative, got {rho_scale}.")
+
         # Reject incompatible contacts before validate_observables records their layout.
         self._require_unreduced_contacts(contacts)
         if self._particle_count and isinstance(contacts, Contacts):
@@ -630,6 +719,8 @@ class SolverStyle3D(SolverBase):
             return
 
         self._to_internal_state(state_in, dt)
+        if self._affine_body is not None:
+            self._affine_body.begin_augmented_lagrangian()
         particle_q = self._x[: self._particle_count] if self._particle_count else None
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
@@ -689,6 +780,14 @@ class SolverStyle3D(SolverBase):
                 # Warp cannot insert a conditional or manage reduction scratch in a foreign capture.
                 conditional_correction = False
                 primary_dot = self._linear_solver.dot
+
+        if self._affine_body is not None:
+            affine_x = self._x[self._particle_count :]
+            affine_rhs = self._rhs[self._particle_count :]
+            affine_diag = self._A_diag[self._particle_count :]
+            affine_inertia = self._x_inertia[self._particle_count :]
+            affine_prev = self._x_prev[self._particle_count :]
+
         for _iter in range(self.config.iterations):
             wp.launch(
                 init_rhs_kernel,
@@ -770,12 +869,26 @@ class SolverStyle3D(SolverBase):
             if self._particle_count:
                 self._A_diag[: self._particle_count].zero_()
             if self._affine_body is not None:
+                # Orthogonality initializes the affine diagonal; joints add to it.
                 self._affine_body.eval_orthogonality(
-                    self._x[self._particle_count :],
-                    self._rhs[self._particle_count :],
-                    self._A_diag[self._particle_count :],
+                    affine_x,
+                    affine_rhs,
+                    affine_diag,
                     self.config.affine_rigidity_ratio,
                     dt,
+                    rho_scale,
+                )
+                self._affine_body.eval_joints(
+                    affine_x,
+                    affine_inertia,
+                    affine_rhs,
+                    affine_diag,
+                    self.config.joint_stiffness_ratio,
+                    dt,
+                    x_prev=affine_prev,
+                    control=control,
+                    body_qd=state_in.body_qd,
+                    rho_scale=rho_scale,
                 )
 
             if self._contact is not None:
@@ -831,6 +944,24 @@ class SolverStyle3D(SolverBase):
                 outputs=[self._x, self._dx],
                 device=self.device,
             )
+
+            # Multipliers are reset at each timestep. Only update them for a subsequent solve.
+            if self._affine_body is not None and rho_scale > 0.0 and _iter + 1 < self.config.iterations:
+                self._affine_body.update_orthogonality_multipliers(affine_x, dt, rho_scale)
+                self._affine_body.eval_joints(
+                    affine_x,
+                    affine_inertia,
+                    affine_rhs,
+                    affine_diag,
+                    self.config.joint_stiffness_ratio,
+                    dt,
+                    x_prev=affine_prev,
+                    control=control,
+                    body_qd=state_in.body_qd,
+                    rho_scale=rho_scale,
+                    assemble=False,
+                )
+                self._affine_body.update_joint_multipliers(dt, rho_scale)
 
         if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
             contact_f = observables.contact_f
@@ -986,7 +1117,14 @@ class SolverStyle3D(SolverBase):
 
     def _precompute(self, model: Model):
         with wp.ScopedTimer("SolverStyle3D::precompute()"):
-            if self._particle_count > 0 and (
+            if self._particle_count == 0:
+                # Affine couplings are matrix-free. PCG only needs zero counts for these rows.
+                self._pd_diag = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
+                self._pd_off_diag.num_nz = wp.zeros(self._dof_block_count, dtype=int, device=self.device)
+                self._pd_off_diag.nz_ell = wp.empty((0, self._dof_block_count), dtype=NonZeroEntry, device=self.device)
+                return
+
+            if (
                 not hasattr(model, "style3d")
                 or not hasattr(model.style3d, "tri_aniso_ke")
                 or not hasattr(model.style3d, "edge_rest_area")
@@ -997,35 +1135,34 @@ class SolverStyle3D(SolverBase):
                     "Call SolverStyle3D.register_custom_attributes() before building the model."
                 )
 
-            if self._particle_count > 0:
-                tri_indices = model.tri_indices.numpy()
-                tri_poses = model.tri_poses.numpy().tolist()
-                tri_areas = model.tri_areas.numpy().tolist()
-                edge_indices = model.edge_indices.numpy()
-                edge_bending_properties = model.edge_bending_properties.numpy().tolist()
-                tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
-                edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
-                edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
+            tri_indices = model.tri_indices.numpy()
+            tri_poses = model.tri_poses.numpy().tolist()
+            tri_areas = model.tri_areas.numpy().tolist()
+            edge_indices = model.edge_indices.numpy()
+            edge_bending_properties = model.edge_bending_properties.numpy().tolist()
+            tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
+            edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
+            edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
 
             def assemble(max_neighbors):
                 """Assemble from scratch so failed attempts never contribute partial entries."""
                 matrix = PDMatrixBuilder(self._dof_block_count, max_neighbor=max_neighbors)
-                if self._particle_count > 0:
-                    matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
-                    matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
+                matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
+                matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
                 return matrix
 
             try:
                 pd_matrix_builder = assemble(32)
             except ValueError:
                 # Only overflowing meshes pay for counting stretch and bending connections.
-                if self._particle_count > 0:
-                    max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
-                    pd_matrix_builder = assemble(max_neighbors)
+                max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
+                pd_matrix_builder = assemble(max_neighbors)
             self._pd_diag, self._pd_off_diag.num_nz, self._pd_off_diag.nz_ell = pd_matrix_builder.finalize(self.device)
 
     def _to_internal_state(self, state: State, dt: float):
         """Populate internal solver state and refresh flags for all DOF blocks."""
+        if self._affine_body is not None:
+            update_joint_primitives(self._affine_body)
         if self._particle_count > 0:
             wp.copy(self._x, state.particle_q, count=self._particle_count)
             wp.copy(self._v, state.particle_qd, count=self._particle_count)
@@ -1039,6 +1176,7 @@ class SolverStyle3D(SolverBase):
                     self.model.particle_flags,
                     self.model.body_mass,
                     self.model.body_flags,
+                    self._affine_body._body_fixed if self._affine_body is not None else None,
                 ],
                 outputs=[self._particle_flags],
                 device=self.device,
@@ -1061,7 +1199,7 @@ class SolverStyle3D(SolverBase):
     def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
         """Configure deterministic accumulation and record bounds for the solver kernels."""
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
-        for module in (style3d_kernels, collision_kernels, contact_kernels):
+        for module in (style3d_kernels, affine_body_kernels, collision_kernels, contact_kernels):
             self._set_module_options(
                 {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
             )
