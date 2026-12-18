@@ -564,7 +564,7 @@ class TriMeshCollisionDetector:
         external_edge_edge_filtering_map: dict | None = None,
         triangle_triangle_collision_buffer_pre_alloc=8,
         triangle_triangle_collision_buffer_max_alloc=256,
-        edge_edge_parallel_epsilon=1e-5,
+        edge_edge_parallel_epsilon=0.0,
         collision_detection_block_size: int | None = None,
         collision_info: TriMeshCollisionInfo | None = None,
         init_collision_info: bool = False,

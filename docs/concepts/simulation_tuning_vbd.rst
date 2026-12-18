@@ -124,7 +124,7 @@ can inherit ``model.vbd`` settings.
        with rigid-soft DAT.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
-       start. Always pass it together with the gap.
+       start.
      - Visible gaps between layers are too small; see
        :ref:`vbd-margin-gap-guide`.
      - Rest neighbours beyond the topological filter push each other when it
