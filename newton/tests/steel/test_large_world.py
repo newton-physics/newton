@@ -2084,6 +2084,8 @@ class TestSteelLargeWorld(unittest.TestCase):
                 solver.step(s0, s1, ctrl, contacts, 1.0 / 120)
             # Each of the 32 lanes walks dozens of rows.
             self.assertGreater(solver._propagation_constraint_count.numpy()[0], 32 * 32)
+            # Only the two joints of each tree get re-referenced subspaces, not the free boxes.
+            self.assertEqual(len(solver._propagation_tree_joints), 2 * 128)
             return a.body_qd.numpy(), solver._propagation_impulses.numpy()
 
         for default, narrow in zip(run(None), run(32), strict=True):

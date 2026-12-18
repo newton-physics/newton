@@ -13219,6 +13219,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._has_dense_contact_candidates = not self._propagation_same_articulation_rows and bool(
             np.any((np.diff(articulation_start) > 1) & responding_non_free)
         )
+        # Only the trees read re-referenced motion subspaces. Free rigid bodies keep their own path.
+        tree_arts = np.flatnonzero(responding_non_free)
+        self._propagation_tree_joints = wp.array(
+            np.concatenate([np.arange(articulation_start[a], articulation_start[a + 1]) for a in tree_arts] or [[]]),
+            dtype=int,
+            device=model.device,
+        )
         joint_parent = model.joint_parent.numpy()
         joint_child = model.joint_child.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
@@ -14326,8 +14333,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             wp.launch(
                 flatten_propagation_joint_S,
-                dim=model.joint_count,
-                inputs=[model.joint_child, model.joint_qd_start, state_aug._joint_S_s, self._propagation_body_com_rel],
+                dim=len(self._propagation_tree_joints),
+                inputs=[
+                    self._propagation_tree_joints,
+                    model.joint_child,
+                    model.joint_qd_start,
+                    state_aug._joint_S_s,
+                    self._propagation_body_com_rel,
+                ],
                 outputs=[self._propagation_joint_S_flat],
                 device=model.device,
             )

@@ -10418,6 +10418,7 @@ def compute_propagation_body_com_rel(
 
 @wp.kernel
 def flatten_propagation_joint_S(
+    joints: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
     joint_S_s: wp.array[wp.spatial_vector],
@@ -10425,8 +10426,8 @@ def flatten_propagation_joint_S(
     # outputs
     propagation_joint_S_flat: wp.array2d[float],
 ):
-    """Re-reference each joint motion subspace from the articulation origin to the child's center of mass."""
-    joint = wp.tid()
+    """Re-reference each tree joint's motion subspace from the articulation origin to the child's center of mass."""
+    joint = joints[wp.tid()]
     child = joint_child[joint]
     if child < 0:
         return
