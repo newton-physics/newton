@@ -11140,6 +11140,8 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "tendon_compliance",
             "tendon_damping",
             "tendon_segment_material_length",
+            # MuJoCo does not consume rod material bindings.
+            "joint_rod_material",
         }
     )
 
