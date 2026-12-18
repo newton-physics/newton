@@ -50,7 +50,7 @@ class ModelFlags(IntEnum):
     """Indicates actuator property updates: gains, biases, limits, etc."""
 
     JOINT_DOF_FORCE_PROPERTIES = 1 << 9
-    """Indicates joint force updates: friction, damping, target gains/modes, effort limits, passive stiffness, and limit coefficients/bounds. Excludes armature and reference poses."""
+    """Indicates joint force updates: friction, damping, target gains/modes, effort limits, passive stiffness, limit coefficients/bounds, and rod material coefficients and bindings. Excludes armature and reference poses."""
 
     JOINT_DOF_INERTIAL_PROPERTIES = 1 << 10
     """Indicates joint_armature updates. MuJoCo recomputes constants; use at reset or for domain randomization rather than every step."""

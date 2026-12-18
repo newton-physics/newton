@@ -13,10 +13,10 @@ Success criteria:
 - It is expected that the behavior is slightly different with every solver.
 
 Runs:
-- `python -m newton.examples cloth_hanging --width 128 --height 16 --solver semi_implicit`
-- `python -m newton.examples cloth_hanging --width 128 --height 16 --solver style3d`
-- `python -m newton.examples cloth_hanging --width 128 --height 16 --solver xpbd`
-- `python -m newton.examples cloth_hanging --width 128 --height 16 --solver vbd`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver semi_implicit`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver style3d`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver xpbd`
+- `python -m newton.examples cloth_hanging --width 16 --height 128 --solver vbd`
 """
 
 import warp as wp
@@ -72,8 +72,10 @@ class Example:
             "pos": wp.vec3(0.0, 0.0, 4.0),
             "rot": wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi * 0.5),
             "vel": wp.vec3(0.0, 0.0, 0.0),
-            "dim_x": self.sim_width,
-            "dim_y": self.sim_height,
+            # The grid is rotated 90 degrees about z, so dim_x runs along the cloth
+            # from the pinned edge to the free edge, and dim_y runs across the pinned edge.
+            "dim_x": self.sim_height,
+            "dim_y": self.sim_width,
             "cell_x": 0.1,
             "cell_y": 0.1,
             "mass": 0.1,
@@ -196,8 +198,9 @@ class Example:
             )
 
         min_x = -float(self.sim_width) * 0.11
+        max_y = float(self.sim_height) * 0.11
         p_lower = wp.vec3(min_x, -4.0, -1.8)
-        p_upper = wp.vec3(0.1, 7.0, 4.0)
+        p_upper = wp.vec3(0.1, max_y, 4.0)
         newton.examples.test_particle_state(
             self.state_0,
             "particles are within a reasonable volume",
@@ -220,8 +223,10 @@ class Example:
             choices=["semi_implicit", "style3d", "xpbd", "vbd"],
             default="vbd",
         )
-        parser.add_argument("--width", type=int, default=64, help="Cloth resolution in x.")
-        parser.add_argument("--height", type=int, default=32, help="Cloth resolution in y.")
+        parser.add_argument("--width", type=int, default=32, help="Cloth resolution across the pinned edge.")
+        parser.add_argument(
+            "--height", type=int, default=64, help="Cloth resolution from the pinned edge to the free edge."
+        )
         return parser
 
 

@@ -116,7 +116,9 @@ def _make_rcm_batch_kernels(dtype):
     """
     module_name = f"rcm_batch_kernels_{getattr(dtype, '__name__', str(dtype))}"
     module = wp.get_module(module_name)
-    module.options.update({"enable_backward": False, "default_grid_stride": False})
+    module.options.update(
+        {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+    )
 
     @wp.kernel(module=module)
     def prepare_reorder_kernel(
@@ -517,6 +519,8 @@ def create_rcm_batch_launch(
     """
     if perm_flat.dtype != wp.int32:
         raise TypeError(f"perm_flat must be wp.int32; got {perm_flat.dtype}")
+    if max_dim == 0:
+        return lambda: None
     dtype = A_flat.dtype
 
     if device is None:

@@ -97,6 +97,27 @@ def integrate_particles(
     v_new[tid] = v1
 
 
+@wp.kernel
+def predict_kinematic_particle_velocities(
+    x: wp.array[wp.vec3],
+    v: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    target_q: wp.array[wp.vec3],
+    v_out: wp.array[wp.vec3],
+):
+    """Copy ``v`` and give kinematic particles the velocity :func:`integrate_particles` imposes this step."""
+    tid = wp.tid()
+    if particle_is_kinematic(particle_flags[tid]):
+        x0 = x[tid]
+        x1 = x0
+        if target_q:
+            x1 = target_q[tid]
+        v_out[tid] = (x1 - x0) / dt
+    else:
+        v_out[tid] = v[tid]
+
+
 @wp.func
 def integrate_rigid_body(
     q: wp.transform,
@@ -347,6 +368,9 @@ class SolverBase:
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
 
+        SOLVER_ITERATIONS = "solver_iterations"
+        """Per-world iteration count of the most recent step; see :ref:`solver_iterations_observable`."""
+
         TENDON_SEGMENT_TENSION = "tendon_segment_tension"
         """Total transmitted axial tension [N], including damping; zero under compression."""
 
@@ -488,6 +512,17 @@ class SolverBase:
         convergence. Each solver documents its definition and units; values are
         comparable only within one solver configuration. See
         :ref:`solver_residual_observable`.
+        """
+
+        solver_iterations: wp.array[wp.int32] | None = field(  # noqa: RUF009
+            dtype=wp.int32, frequency=Model.AttributeFrequency.WORLD
+        )
+        """Per-world iteration count of the latest step, shape ``(world_count + 1,)``.
+
+        The final entry is global world ``-1``, as in per-world reset masks.
+        Counts the iterations of the solver's main iterative loop; each solver
+        documents what one iteration is, so counts are comparable only within
+        one solver configuration. See :ref:`solver_iterations_observable`.
         """
 
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
@@ -721,6 +756,7 @@ class SolverBase:
                 slots retain their defaults.
         """
         self.model = model
+        self._particle_qd_force_work: wp.array[wp.vec3] | None = None
         self._module_options: dict[Any, dict[str, Any]] = {}
         self._applied_module_options_revision = -1
 
@@ -1227,6 +1263,61 @@ class SolverBase:
                 device=model.device,
             )
 
+    def _allocate_particle_qd_force_work(self) -> None:
+        """Allocate the non-differentiable :meth:`_particle_force_state` buffer up front.
+
+        Solvers that use :meth:`_particle_force_state` call this from ``__init__`` so that graph
+        capture never has to allocate it, like their other non-differentiable work buffers.
+        """
+        model = self.model
+        if model.particle_count:
+            self._particle_qd_force_work = wp.empty(model.particle_count, dtype=wp.vec3, device=model.device)
+
+    def _particle_force_state(self, state_in: State, control: Control | None, dt: float) -> State:
+        """Return the state that explicit particle force kernels should read.
+
+        :meth:`integrate_particles` moves kinematic particles to
+        :attr:`Control.particle_target_q <newton.Control.particle_target_q>` with velocity
+        ``(target - x) / dt``, or holds them with zero velocity. Velocity-dependent forces evaluated
+        from ``state_in.particle_qd`` would see the previous step's velocity of such a particle, so
+        its neighbors would feel its damping one step late. This returns a shallow copy of
+        ``state_in`` whose ``particle_qd`` is a solver-owned buffer holding that imposed velocity
+        for kinematic particles and ``state_in.particle_qd`` for all others; ``state_in`` itself is
+        not modified.
+
+        Args:
+            state_in: The input state of the step.
+            control: The control of the step, providing kinematic particle targets.
+            dt: The time step [s].
+
+        Returns:
+            A state to pass to the particle force kernels, or ``state_in`` when the model has no
+            particles.
+        """
+        model = self.model
+        if not model.particle_count or state_in.particle_qd is None or model.particle_flags is None:
+            return state_in
+        requires_grad = state_in.requires_grad
+        particle_qd = None if requires_grad else self._particle_qd_force_work
+        if particle_qd is None or particle_qd.shape[0] != model.particle_count:
+            # Differentiable steps use a new buffer that the tape keeps alive for the adjoint.
+            particle_qd = wp.empty(
+                model.particle_count, dtype=wp.vec3, device=model.device, requires_grad=requires_grad
+            )
+            if not requires_grad:
+                self._particle_qd_force_work = particle_qd
+        target_q = None if control is None else control.particle_target_q
+        wp.launch(
+            kernel=predict_kinematic_particle_velocities,
+            dim=model.particle_count,
+            inputs=[state_in.particle_q, state_in.particle_qd, model.particle_flags, dt, target_q],
+            outputs=[particle_qd],
+            device=model.device,
+        )
+        force_state = copy(state_in)
+        force_state.particle_qd = particle_qd
+        return force_state
+
     def _raise_if_kinematic_particles(self) -> None:
         """Raise ``NotImplementedError`` if any active particle sets :attr:`~newton.ParticleFlags.KINEMATIC`."""
         model = self.model
@@ -1368,8 +1459,10 @@ class SolverBase:
         * ``ModelFlags.JOINT_DOF_PROPERTIES``: Full joint DOF update, including
           force, armature, and reference-pose properties (legacy behavior).
         * ``ModelFlags.JOINT_DOF_FORCE_PROPERTIES``: Joint friction, damping,
-          target gains/modes, effort limits, passive stiffness, or limit
-          coefficients/bounds have changed.
+          target gains/modes, effort limits, passive stiffness, limit
+          coefficients/bounds, or rod material coefficients and bindings have
+          changed. VBD preserves the input State's relaxation history.
+          See :ref:`vbd-cable-relaxation` for stress-free initialization.
         * ``ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES``: Joint armature has changed.
         * ``ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES``: Joint reference poses
           or spring references have changed, including Rod rest rotations in

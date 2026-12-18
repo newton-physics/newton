@@ -315,9 +315,13 @@ def eval_joint_mimic_coordinate(
                 coordinate = coordinates[angular_component]
                 angular_covector = covectors[angular_component]
 
+    # Linear coordinates are measured along parent-frame axes, so parent
+    # rotation also changes them through the joint offset x_err. The parent
+    # lever arm therefore ends at the child anchor; this matches eval_fk joint
+    # velocities and keeps the parent and child wrenches equal and opposite.
     r_p = wp.vec3(0.0)
     if parent >= 0:
-        r_p = wp.transform_get_translation(X_wp) - wp.transform_point(pose_p, body_com[parent])
+        r_p = wp.transform_get_translation(X_wc) - wp.transform_point(pose_p, body_com[parent])
     r_c = wp.transform_get_translation(X_wc) - wp.transform_point(pose_c, body_com[child])
 
     gradient_parent = wp.spatial_vector(-linear_axis, -wp.cross(r_p, linear_axis) - angular_covector)

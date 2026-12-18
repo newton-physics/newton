@@ -4,6 +4,7 @@
 """Mass-matrix assembly, diagonal mass, refresh cadence and model notifications of SolverSteel."""
 
 import gc
+import math
 import unittest
 import weakref
 
@@ -217,33 +218,42 @@ _DENSE_LOOP_KERNELS = {
 
 def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device):
     """Detect independent fixed-base branches, and keep coupled topologies off the diagonal path."""
-    solver = SolverSteel(_build_fixed_base_star_model(device), articulation_constraint_max=16)
+    solver = SolverSteel(
+        _build_fixed_base_star_model(device), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(solver._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(solver._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(solver._sparse_mass_matrix_size)
     # A serial chain couples every DOF, and pinned kernels disable the selection.
-    chain = SolverSteel(_build_chain_model(device, num_links=3), articulation_constraint_max=16)
+    chain = SolverSteel(
+        _build_chain_model(device, num_links=3), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(chain._diagonal_mass_sizes, frozenset())
     pinned = _star_solver(
-        _build_fixed_base_star_model(device), {"cholesky_kernel": "loop"}, articulation_constraint_max=16
+        _build_fixed_base_star_model(device),
+        {"cholesky_kernel": "loop"},
+        enable_joint_limits=False,
+        articulation_constraint_max=16,
     )
     test.assertEqual(pinned._diagonal_mass_sizes, frozenset())
     # The DOFs of one multi-DOF joint are coupled.
-    ball = SolverSteel(_build_fixed_base_star_model(device, num_branches=4, ball_branch=True))
+    ball = SolverSteel(
+        _build_fixed_base_star_model(device, num_branches=4, ball_branch=True), enable_joint_limits=False
+    )
     test.assertEqual(ball._diagonal_mass_sizes, frozenset())
 
 
 def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
     """Match the dense reference while selecting independent branch solves."""
     model = _build_fixed_base_star_model(device)
-    optimized = SolverSteel(model, articulation_constraint_max=16)
+    optimized = SolverSteel(model, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertEqual(optimized._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(optimized._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(optimized._cholesky_kernels_by_size[16])
     test.assertIsNone(optimized._triangular_solve_kernels_by_size[16])
     test.assertIsNone(optimized._hinv_jt_kernels_by_size[16])
 
-    reference = _star_solver(model, _DENSE_LOOP_KERNELS, articulation_constraint_max=16)
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertFalse(reference._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(reference._sparse_mass_matrix_size)
 
@@ -302,7 +312,13 @@ def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     runs = []
     for skip in (False, True):
         model = _build_fixed_base_star_model(device, num_branches=3, ground=True)
-        solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, articulation_constraint_max=64)
+        solver = SolverSteel(
+            model,
+            enable_joint_limits=False,
+            enable_sleeping=True,
+            sleep_quiet_time=0.05,
+            articulation_constraint_max=64,
+        )
         test.assertTrue(solver._execution_plan.use_diagonal_mass(3))
         solver._sleeping.skip_dynamics = skip
         pipeline = newton.CollisionPipeline(model)
@@ -1442,6 +1458,55 @@ add_function_test(
     TestSteelResponseDiagonal,
     "test_tiled_response_diagonal_matches_dense_reference",
     test_tiled_response_diagonal_matches_dense_reference,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_trisolve_past_shared_memory_falls_back_to_loop(test, device):
+    """Solve a chain whose tiled triangular solve exceeds shared memory with the per-articulation kernel."""
+    # The smallest chain whose float32 factor alone exceeds the device's per-block limit.
+    dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
+    builder = newton.ModelBuilder()
+    no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+    parent, joints = -1, []
+    for i in range(dofs):
+        link = builder.add_link(xform=wp.transform((0.05 * i + 0.025, 0.0, 2.0), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.025, hy=0.01, hz=0.01, cfg=no_collision)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                link,
+                axis=(0.0, 1.0, 0.0) if i % 2 == 0 else (0.0, 0.0, 1.0),
+                parent_xform=wp.transform((0.0, 0.0, 2.0) if parent < 0 else (0.025, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((-0.025, 0.0, 0.0), wp.quat_identity()),
+            )
+        )
+        parent = link
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, f"trisolve_kernel='tiled' .* DOF size {dofs}"):
+        _star_solver(model, {"trisolve_kernel": "tiled"}, enable_joint_limits=False)
+    results = []
+    for overrides in ({}, {"trisolve_kernel": "loop"}):
+        solver = _star_solver(model, overrides, enable_joint_limits=False)
+        test.assertFalse(solver._execution_plan.use_tiled_trisolve(dofs))
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+        results.append(state_1.joint_qd.numpy())
+    test.assertTrue(np.all(np.isfinite(results[0])))
+    test.assertGreater(float(np.max(np.abs(results[0]))), 0.0)
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+class TestSteelTriangularSolve(unittest.TestCase):
+    pass
+
+
+# The tiled triangular solve runs on CUDA only.
+add_function_test(
+    TestSteelTriangularSolve,
+    "test_trisolve_past_shared_memory_falls_back_to_loop",
+    test_trisolve_past_shared_memory_falls_back_to_loop,
     devices=get_cuda_test_devices(),
 )
 
