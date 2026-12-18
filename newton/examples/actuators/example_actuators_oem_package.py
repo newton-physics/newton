@@ -7,28 +7,28 @@ Shows how an actuator vendor ships its own actuator model as a Python package, s
 can simulate USD assets with it after ``pip install``. A fictional vendor
 publishes the package ``custom_actuator_package/``, which contains:
 
-- ``custom_actuator/generatedSchema.usda`` and ``plugInfo.json``: the USD API schema
-  ``CustomCascadeControlAPI`` with its attributes in the ``custom:`` namespace.
 - ``custom_actuator/control_cascade.py``: ``CustomCascadeControl``, a subclass of
   :class:`newton.actuators.ActuatorControlBase` with a cascaded position and velocity loop.
-- ``custom_actuator/__init__.py``: ``register()``, which registers the schema with Newton's
-  actuator parser through :func:`newton.actuators.register_actuator_component`.
+- ``custom_actuator/__init__.py``: ``register()``, which registers the USD API schema
+  ``CustomCascadeControlAPI`` with Newton's actuator parser through
+  :func:`newton.actuators.register_actuator_component`, with its parameters in the ``custom:``
+  attribute namespace.
 - ``pyproject.toml``: the ``newton.actuators`` entry point naming ``register()``.
+- ``custom_actuator/plugInfo.json`` and ``generatedSchema.usda``: optional, a codeless USD schema
+  of ``CustomCascadeControlAPI`` for authoring tools. Newton does not need it.
 
-The vendor uploads the package to SimReady, and the user installs it from there, e.g. with
-``pip install --index-url <SimReady index> custom-actuator``. Newton then finds the package by its
-entry point: it registers the USD schema on ``import newton`` and calls ``register()`` before it
-imports the first actuator from USD. The user never imports the package.
+The user installs the package, e.g. from the vendor's or SimReady's package index. Newton then
+finds the package by its entry point and calls ``register()`` before it imports the first
+actuator from USD. The user never imports the package.
 
-The vendor also publishes the calibrated servos as the USD asset ``custom_servos.usda``, separate from
-any robot. Each servo applies ``CustomCascadeControlAPI`` together with Newton's
-``NewtonMaxEffortClampingAPI`` and names the package in ``customData`` ``newton:requires``:
-without it, Newton reports the ``pip install`` command. The user attaches a servo to a joint of
-their own robot, here a UR10, by adding an actuator prim that references the servo and targets
-the joint. The servos come in three sizes, ``ServoL``, ``ServoM`` and ``ServoS``, like the
-joints of the UR10. The user also replaces the robot's own joint drives with the servos and
-sets each joint's armature to the reflected rotor inertia of its servo. The code of this
-example is exactly what the user writes.
+The vendor also publishes the calibrated servos as the USD asset ``custom_servos.usda``. Each
+servo applies ``CustomCascadeControlAPI`` together with Newton's ``NewtonMaxEffortClampingAPI``
+and names the package in ``customData`` ``newton:requires``, so that applications know what to
+install. The user attaches a servo to a joint of their own robot, here a UR10, by adding an actuator prim
+that references the servo and targets the joint. The servos come in three sizes, ``ServoL``,
+``ServoM`` and ``ServoS``, like the joints of the UR10. The user also replaces the robot's own
+joint drives with the servos and sets each joint's armature to the reflected rotor inertia of
+its servo. The code of this example is exactly what the user writes.
 
 The UR10 tracks sinusoidal trajectories of all six joints against gravity.
 
@@ -36,7 +36,7 @@ Success criteria:
 - All joints follow their targets with an error below 0.02 rad after the first second.
 - The robot stays above the ground.
 
-Runs (the first command stands in for the install from SimReady):
+Runs (the first command stands in for the install from a package index):
 - `pip install newton/examples/actuators/custom_actuator_package`
 - `python -m newton.examples actuators_oem_package`
 """

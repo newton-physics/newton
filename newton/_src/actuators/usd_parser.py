@@ -10,9 +10,9 @@ import threading
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib.metadata import entry_points
 from typing import Any
 
-from newton._src.usd._plugins import ACTUATOR_ENTRY_POINT_GROUP, actuator_entry_points, check_requirement
 from newton._src.usd.utils import _resolve_asset_path, get_applied_api_schemas
 
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
@@ -223,23 +223,26 @@ def _read_schema_attrs(prim, schema_name: str) -> dict[str, Any]:
 
 
 def _read_authored_attrs(prim, schema_props: set[str] | None) -> dict[str, Any]:
-    """Return the authored attributes in *schema_props*, or all ``newton:`` attributes for ``None``, as snake_case kwargs.
+    """Return the authored ``newton:`` attributes in *schema_props*, or all of them for ``None``, as snake_case kwargs."""
+    return _read_namespace_attrs(prim, "newton", schema_props)
 
-    The keyword of an attribute is its name without the first namespace, e.g. ``kpVel`` of
-    ``custom:kpVel``, so schemas of other packages may use their own namespace.
+
+def _read_namespace_attrs(prim, namespace: str, schema_props: set[str] | None = None) -> dict[str, Any]:
+    """Return the authored attributes in *namespace*, limited to *schema_props* if given, as snake_case kwargs.
+
+    The keyword of an attribute is its name without the namespace, e.g. ``kp_vel`` of ``custom:kpVel``.
     """
     from pxr import Sdf, Usd
 
     kwargs: dict[str, Any] = {}
-    props = prim.GetAuthoredPropertiesInNamespace("newton") if schema_props is None else prim.GetAuthoredProperties()
-    for prop in props:
+    for prop in prim.GetAuthoredPropertiesInNamespace(namespace):
         if not isinstance(prop, Usd.Attribute):
             continue
         if schema_props is not None and prop.GetName() not in schema_props:
             continue
         if not prop.IsValid() or not prop.HasAuthoredValue():
             continue
-        camel = prop.GetName().split(":", 1)[-1]
+        camel = prop.GetName().removeprefix(namespace + ":")
         val = prop.Get()
         if isinstance(val, Sdf.AssetPath):
             val = _resolve_asset_path(val, prim, prop)
@@ -258,6 +261,8 @@ class _SchemaEntry:
     and raise :class:`ValueError`.
     """
     kind: ComponentKind
+    namespace: str | None = None
+    """Attribute namespace of the component's parameters, or ``None`` to read them by the USD schema definition."""
 
 
 _NEURAL_CONTROL_TYPES: dict[str, type[ActuatorControlBase]] = {
@@ -299,72 +304,20 @@ def _resolve_neural_control(kwargs: dict[str, Any]) -> type[ActuatorControlBase]
     return resolved_cls
 
 
+def _accepted_arguments(cls) -> set[str] | None:
+    """Return the keywords *cls* accepts, as ``resolve_arguments({})`` returns them, or ``None`` if it needs arguments."""
+    try:
+        return set(cls.resolve_arguments({}))
+    except (ValueError, KeyError, TypeError, NotImplementedError):
+        return None
+
+
 def _get_requirements(prim) -> list[str]:
     """Return the packages an actuator prim requires, authored as ``customData`` ``newton:requires``."""
     requirements = prim.GetCustomDataByKey("newton:requires")
     if requirements is None:
         return []
     return [requirements] if isinstance(requirements, str) else [str(r) for r in requirements]
-
-
-def _check_requirements(prim, unknown_schemas: list[str]) -> None:
-    """Raise if a package the prim requires is outdated, or missing while some of its schemas are unknown."""
-    problems = []
-    requirements = _get_requirements(prim)
-    for requirement in requirements:
-        installed, problem = check_requirement(requirement)
-        if problem is not None and (installed or unknown_schemas):
-            problems.append(problem)
-    if unknown_schemas and requirements and not problems:
-        raise ValueError(
-            f"Actuator prim '{prim.GetPath()}' applies {unknown_schemas}, which neither Newton nor a loaded package provides, "
-            f"although the required packages {requirements} are installed; see the logged errors of the actuator packages"
-        )
-    if problems:
-        unknown = f" applies {unknown_schemas}, which no loaded package provides, and" if unknown_schemas else ""
-        raise ValueError(f"Actuator prim '{prim.GetPath()}'{unknown} " + "; ".join(problems))
-    unknown_schemas = [schema for schema in unknown_schemas if not _is_registered_schema(schema.split(":", 1)[0])]
-    if unknown_schemas:
-        logger.warning(
-            "Actuator prim '%s' applies unknown schemas %s, which are ignored; install the package that provides "
-            "them, or author customData 'newton:requires' to name it",
-            prim.GetPath(),
-            unknown_schemas,
-        )
-
-
-def _check_unread_attributes(prim, schemas: list[str]) -> None:
-    """Raise if *schemas* lack a USD schema definition and the prim authors attributes only such a definition would read.
-
-    Without a definition only ``newton:`` attributes are read, so the parameters of a schema in its own
-    namespace would be silently dropped.
-    """
-    from pxr import Usd
-
-    if not schemas:
-        return
-    registry = Usd.SchemaRegistry()
-    known: set[str] = set()
-    for schema in get_applied_api_schemas(prim):
-        definition = registry.FindAppliedAPIPrimDefinition(schema)
-        if definition is not None:
-            known.update(definition.GetPropertyNames())
-    unread = sorted(
-        prop.GetName()
-        for prop in prim.GetAuthoredAttributes()
-        if ":" in prop.GetName() and not prop.GetName().startswith("newton:") and prop.GetName() not in known
-    )
-    if not unread:
-        return
-    message = (
-        f"Actuator prim '{prim.GetPath()}' authors {unread}, which are not read because the USD schemas {schemas} "
-        "were not registered with USD before the first stage was opened; install the package that provides them "
-        "and import newton before opening any stage"
-    )
-    if not _get_requirements(prim):
-        logger.warning(message)
-        return
-    raise ValueError(message)
 
 
 def _get_relationship_targets(prim, name: str) -> list[str]:
@@ -451,6 +404,10 @@ _POWER_SUPPLY_REGISTRY: dict[str, type[PowerSupplyBase]] = {
 }
 
 
+ACTUATOR_ENTRY_POINT_GROUP = "newton.actuators"
+"""Entry point group of actuator packages. Each entry point names a function without arguments that
+registers the package's components with :func:`register_actuator_component`."""
+
 _actuator_plugins = {"loaded": False}
 _actuator_plugins_lock = threading.RLock()
 
@@ -465,7 +422,7 @@ def _load_actuator_plugins() -> None:
         if _actuator_plugins["loaded"]:
             return
         _actuator_plugins["loaded"] = True
-        for entry_point in actuator_entry_points():
+        for entry_point in entry_points(group=ACTUATOR_ENTRY_POINT_GROUP):
             registry = dict(_SCHEMA_REGISTRY)
             try:
                 entry_point.load()()
@@ -518,24 +475,38 @@ def register_actuator_component(
     schema_name: str,
     component_class: type | Callable[[dict[str, Any]], type],
     kind: ComponentKind,
+    *,
+    namespace: str | None = None,
 ) -> None:
     """Register a USD API schema for actuator parsing.
 
     Args:
         schema_name: USD API schema token (e.g. ``"MyCustomControlAPI"``).
-            Must be registered with :class:`pxr.Usd.SchemaRegistry`.
+            Must be registered with :class:`pxr.Usd.SchemaRegistry` unless
+            *namespace* is given.
         component_class: Concrete class, or a callable that receives
             the parsed kwargs dict and returns the concrete class.
             A callable may also validate kwargs and raise
             :class:`ValueError`.
         kind: Whether this schema is a control, clamping, command interface, sensor, etc.
+        namespace: Attribute namespace of the component's parameters, e.g. ``"custom"``
+            for ``custom:kpVel``, which is passed as ``kp_vel``. The parameters are
+            then read from the authored attributes in this namespace, also when
+            *schema_name* is not registered with USD. When ``None``, they are the
+            authored attributes of the USD schema definition, or all authored
+            ``newton:`` attributes if *schema_name* is not registered with USD.
 
-    If *schema_name* is already registered with another class or kind, a
-    warning is emitted and the existing entry is overwritten, also entries of
-    installed actuator packages.
+            Several schemas may share a namespace: each component receives the
+            attributes whose keywords its ``resolve_arguments({})`` returns.
+
+            .. experimental::
+
+    If *schema_name* is already registered with another class, kind or
+    namespace, a warning is emitted and the existing entry is overwritten, also
+    entries of installed actuator packages.
     """
     _load_actuator_plugins()
-    entry = _SchemaEntry(component_class=component_class, kind=kind)
+    entry = _SchemaEntry(component_class=component_class, kind=kind, namespace=namespace)
     if _SCHEMA_REGISTRY.get(schema_name) == entry:
         return
     if schema_name in _SCHEMA_REGISTRY:
@@ -639,11 +610,6 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             f"{SchemaNames.DC_MOTOR_CLAMPING}; apply only {SchemaNames.EFFORT_SPEED_CLAMPING}"
         )
 
-    _check_requirements(
-        prim,
-        [schema for schema in applied_schemas if schema not in _SCHEMA_REGISTRY and schema not in _NEWTON_SCHEMAS],
-    )
-
     control_class = None
     control_kwargs: dict[str, Any] = {}
     control_schema_registered = True
@@ -653,20 +619,31 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
     motor_class: type | None = None
     motor_kwargs: dict[str, Any] | None = None
     detected: list[str] = []
+    namespace_attrs: dict[str, set[str]] = {}
+    read_attrs: set[tuple[str, str]] = set()
 
     for schema_name in applied_schemas:
         entry = _SCHEMA_REGISTRY.get(schema_name)
         if entry is None:
-            if schema_name.startswith("Newton") and schema_name not in _BASE_SCHEMAS:
+            if schema_name not in _BASE_SCHEMAS:
+                if schema_name in _NEWTON_SCHEMAS:
+                    hint = ""
+                elif requirements := _get_requirements(prim):
+                    hint = f"; the prim requires the packages {requirements}"
+                else:
+                    hint = "; install the actuator package that provides it"
                 warnings.warn(
-                    f"Actuator prim '{prim.GetPath()}' has unknown actuator schema '{schema_name}'; it is ignored",
+                    f"Actuator prim '{prim.GetPath()}' has unknown actuator schema '{schema_name}'; it is ignored{hint}",
                     NewtonWarning,
                     stacklevel=2,
                 )
             continue
         detected.append(schema_name)
 
-        kwargs = _read_schema_attrs(prim, schema_name)
+        if entry.namespace is None:
+            kwargs = _read_schema_attrs(prim, schema_name)
+        else:
+            kwargs = _read_namespace_attrs(prim, entry.namespace)
         if schema_name in _BIAS_SCHEMAS and "const_effort" in kwargs:
             const_effort = kwargs.pop("const_effort")
             if "bias" not in kwargs:
@@ -701,6 +678,13 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             except ValueError as exc:
                 raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from None
 
+        if entry.namespace is not None:
+            namespace_attrs.setdefault(entry.namespace, set(kwargs))
+            accepted = _accepted_arguments(cls)
+            if accepted is not None:
+                kwargs = {name: value for name, value in kwargs.items() if name in accepted}
+            read_attrs.update((entry.namespace, name) for name in kwargs)
+
         for name in getattr(cls, "JOINT_PARAMS", ()):
             head, *rest = name.split("_")
             relationship = "newton:" + head + "".join(part.title() for part in rest)
@@ -719,7 +703,7 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                 )
             control_class = cls
             control_kwargs = kwargs
-            control_schema_registered = _is_registered_schema(schema_name)
+            control_schema_registered = entry.namespace is not None or _is_registered_schema(schema_name)
         else:
             if entry.kind is ComponentKind.SENSOR:
                 if sensor_class is not None:
@@ -740,9 +724,18 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                 clamping_classes.append(cls)
             component_specs.append((cls, kwargs))
 
-    _check_unread_attributes(
-        prim, [schema for schema in detected if schema not in _NEWTON_SCHEMAS and not _is_registered_schema(schema)]
+    unread = sorted(
+        f"{namespace}: {name}"
+        for namespace, names in namespace_attrs.items()
+        for name in names
+        if (namespace, name) not in read_attrs
     )
+    if unread:
+        warnings.warn(
+            f"Actuator prim '{prim.GetPath()}' authors attributes that no component accepts, which are ignored: {unread}",
+            NewtonWarning,
+            stacklevel=2,
+        )
 
     if control_class is None:
         raise ValueError(

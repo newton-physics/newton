@@ -1326,21 +1326,25 @@ the same base and declares ``input_space = OutputSpace.DUTY``; its
 Actuator packages
 ~~~~~~~~~~~~~~~~~
 
-An actuator vendor ships custom components and their USD schemas as a Python
-package, so that users only install it to simulate USD assets that apply the
-schemas, e.g. assets from SimReady. The package contains:
+.. experimental::
+
+   Discovery of actuator packages may change without prior notice.
+
+An actuator vendor can ship custom components as a Python package. Once the
+package is installed, Newton imports USD assets that apply its schemas, without
+the user importing the package. The package contains:
 
 * The components, e.g. a subclass of :class:`ActuatorControlBase`.
-* A codeless USD schema plugin: ``plugInfo.json`` and ``generatedSchema.usda``
-  in the directory of the package's top-level module. Each schema is a
-  single-apply API schema for ``NewtonActuator`` prims that includes the
-  matching base, e.g. ``NewtonActuatorControlBaseAPI`` for a control. Its
-  attributes may use the vendor's own namespace: the parser passes
-  ``custom:kpVel`` to the component as ``kp_vel``. The schema names use the
-  vendor's own prefix, e.g. ``CustomCascadeControlAPI``; the ``Newton`` prefix
-  is reserved for Newton's schemas.
 * A function without arguments that calls :func:`register_actuator_component`
-  for each schema.
+  for each schema, with the attribute namespace of its parameters:
+
+  .. code-block:: python
+
+     def register():
+         register_actuator_component(
+             "CustomCascadeControlAPI", CustomCascadeControl, ComponentKind.CONTROL, namespace="custom"
+         )
+
 * An entry point in the ``newton.actuators`` group that names this function:
 
   .. code-block:: toml
@@ -1348,15 +1352,30 @@ schemas, e.g. assets from SimReady. The package contains:
      [project.entry-points."newton.actuators"]
      custom_actuator = "custom_actuator:register"
 
-On ``import newton``, Newton registers the USD schema plugin of each installed
-package with USD, which must happen before the first stage is opened. Before it
-parses the first actuator prim, or when an application registers a component,
-Newton calls each registration function, so registrations of the application
-take precedence. A package that fails to load is skipped and logged.
+Before it parses the first actuator prim, or when an application registers a
+component, Newton calls each registration function, so registrations of the
+application take precedence. A package that fails to load is skipped and
+logged.
 
-A vendor publishes its calibrated actuators as a USD asset separate from any
-robot. Each actuator prim names the package it needs in its ``customData`` and
-has no target:
+With a namespace, the parser passes the authored attributes in that namespace
+to the component, e.g. ``custom:kpVel`` as ``kp_vel``. The schema then does not
+need to be registered with USD, so parsing does not depend on when USD plugins
+are loaded. Several components may share a namespace: each receives the
+attributes it accepts, as its ``resolve_arguments({})`` returns them, and the
+import warns about attributes that no component accepts. The schema names use
+the vendor's own prefix, e.g. ``CustomCascadeControlAPI``; the ``Newton``
+prefix is reserved for Newton's schemas.
+
+Optionally, the package can also contain a codeless USD schema plugin,
+``plugInfo.json`` and ``generatedSchema.usda``, so that authoring tools such as
+Isaac Sim show the attributes with their types, defaults and documentation.
+Newton does not need it and does not register it; an application registers it
+with USD before USD is first used, e.g. through the ``PXR_PLUGINPATH_NAME``
+environment variable.
+
+A vendor can publish its calibrated actuators as a USD asset of their own.
+Each actuator prim can name the packages it requires in its ``customData``, so
+that applications know what to install:
 
 .. code-block:: usda
 
@@ -1385,24 +1404,11 @@ targets the joint. Local opinions override the referenced values:
        rel newton:targets = </World/Arm/Shoulder>
    }
 
-If an applied schema is unknown and the required package is not installed,
-or if an installed package does not match the required version, the import
-raises an error with the ``pip install`` command that fixes it. If the
-environment variable ``NEWTON_ACTUATOR_PACKAGE_INDEX`` names a package index,
-e.g. SimReady's trusted index, the command installs from it; the index never
-comes from the asset. If a required package is installed but fails to provide
-the schemas the prim applies, the import raises an error as well. Requirements
-with a direct URL are rejected.
-
-For a user, the workflow is:
-
-1. Download the robot and the vendor's actuator assets, e.g. from SimReady, and
-   attach the actuators to the robot's joints as shown above.
-2. Import the robot with :meth:`ModelBuilder.add_usd`. If the required package
-   is missing, the error names the ``pip install`` command, e.g.
-   ``pip install --index-url "$NEWTON_ACTUATOR_PACKAGE_INDEX" 'custom-actuator>=0.1'``.
-3. Run that command once, then import the robot again. Newton finds the package
-   by itself; the user never imports it.
+If an actuator prim applies a schema that neither Newton nor an installed
+package provides, the import warns, naming the required packages, and ignores
+the schema. Newton does not check the requirements. Installing packages,
+and choosing the package index to install them from, is left to the
+application, e.g. Isaac Sim or Isaac Lab.
 
 The example ``python -m newton.examples actuators_oem_package`` contains such a
 package for a fictional vendor, with a cascaded servo control, and attaches its

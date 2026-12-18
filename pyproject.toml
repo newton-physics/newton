@@ -73,9 +73,6 @@ importers = [
 
     # Newton USD Schemas
     "newton-usd-schemas>=0.9.0",
-
-    # Version checks of the actuator packages that USD assets require
-    "packaging>=23.0",
 ]
 
 # Remeshing dependencies (for SurfaceReconstructor)
