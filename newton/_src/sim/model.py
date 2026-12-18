@@ -2479,29 +2479,34 @@ class Model:
             self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32),
         )
         supported = np.isin(self.shape_type.numpy(), BVH_SHAPE_TYPES)
-        # The BVH holds the shapes of every query; flags only matter to variant rows.
-        flags_mask = -1 if self._has_variant_rows else 0
-        queries = {None: (supported & ((flags & int(shape_flags)) != 0), int(shape_flags) & flags_mask)}
+        # The BVH holds the shapes of every query.
+        queries = {None: (supported & ((flags & int(shape_flags)) != 0), int(shape_flags))}
         for name in shape_groups:
             group = self._shape_groups[name]
             members = np.zeros(shape_count, dtype=bool)
             members[group.shapes] = True
-            queries[name] = (members & supported, group.flags & flags_mask)
+            queries[name] = (members & supported, group.flags)
         shapes = np.flatnonzero(np.logical_or.reduce([members for members, _ in queries.values()]))
         self.bvh_shape_enabled = wp.array(shapes.astype(np.uint32), dtype=wp.uint32, device=device)
         self.bvh_shape_count_enabled = len(shapes)
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
 
-        # Each query visits the leaves of its shapes; queries with the same leaves and flags share them.
+        # Each query tests the leaves of its shapes; flags only matter to its variant rows, which refits
+        # mark. Queries with the same leaves, and flags if they have variant rows, share them.
         leaf_worlds = self.shape_world.numpy()[shapes]
         leaf_worlds[leaf_worlds < 0] = self.world_count
+        is_variant_leaf = np.zeros(shape_count, dtype=bool)
+        if self._has_variant_rows:
+            is_variant_leaf[self._variant_row_shapes.numpy()] = True
+        is_variant_leaf = is_variant_leaf[shapes]
         shared = {}
         self._bvh_shape_leaves = {}
         for name, (members, query_flags) in queries.items():
             is_member = members[shapes]
-            key = (is_member.tobytes(), query_flags)
+            variant_leaves = np.flatnonzero(is_member & is_variant_leaf)
+            key = (is_member.tobytes(), query_flags if len(variant_leaves) else 0)
             if key not in shared:
-                shared[key] = self._query_bvh_shape_leaves(shapes, is_member, query_flags, leaf_worlds)
+                shared[key] = self._query_bvh_shape_leaves(shapes, is_member, variant_leaves, key[1], leaf_worlds)
             self._bvh_shape_leaves[name] = shared[key]
 
         if self.bvh_shape_count_enabled == 0:
@@ -2528,31 +2533,28 @@ class Model:
         self._mark_inactive_bvh_shapes()
 
     def _query_bvh_shape_leaves(
-        self, shapes: np.ndarray, is_member: np.ndarray, flags: int, leaf_worlds: np.ndarray
+        self, shapes: np.ndarray, is_member: np.ndarray, variant_leaves: np.ndarray, flags: int, leaf_worlds: np.ndarray
     ) -> ShapeBvhLeaves:
-        """Leaves of the shape BVH, which holds ``shapes``, that a query of the shapes ``is_member`` selects visits."""
+        """Leaves of the shape BVH, which holds ``shapes``, that a query of the leaves ``is_member`` tests."""
         from ..geometry.bvh import ShapeBvhLeaves  # noqa: PLC0415
 
         device = self.device
-        leaves = np.flatnonzero(is_member)
-        if len(leaves) == len(shapes):
-            members = self.bvh_shape_enabled
+        member_leaves = np.flatnonzero(is_member)
+        if len(member_leaves) == len(shapes) and not len(variant_leaves):
+            leaves = self.bvh_shape_enabled
         else:
-            members = wp.array(
-                np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32), dtype=wp.uint32, device=device
-            )
+            leaves = wp.array(np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32), dtype=wp.uint32, device=device)
         world_leaves = None
         world_count_total = self.world_count + 1
-        if len(leaves) and np.bincount(leaf_worlds[leaves], minlength=world_count_total).max() <= 1:
+        if len(member_leaves) and np.bincount(leaf_worlds[member_leaves], minlength=world_count_total).max() <= 1:
             table = np.full(world_count_total, -1, dtype=np.int32)
-            table[leaf_worlds[leaves]] = leaves
+            table[leaf_worlds[member_leaves]] = member_leaves
             world_leaves = wp.array(table, dtype=wp.int32, device=device)
+        variant_rows = None
+        if len(variant_leaves):
+            variant_rows = wp.array(variant_leaves.astype(np.int32), dtype=wp.int32, device=device)
         return ShapeBvhLeaves(
-            members=members,
-            leaves=wp.empty_like(members) if self._has_variant_rows else members,
-            flags=flags,
-            count=len(leaves),
-            world_leaves=world_leaves,
+            leaves=leaves, count=len(member_leaves), world_leaves=world_leaves, variant_leaves=variant_rows, flags=flags
         )
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
@@ -2609,19 +2611,22 @@ class Model:
         """Mark the BVH leaves of variant rows queries skip now, on the device so it also works in CUDA graphs."""
         from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
 
-        if not self._has_variant_rows or self.bvh_shape_count_enabled == 0:
+        shape_leaves = {
+            id(leaves): leaves for leaves in self._bvh_shape_leaves.values() if leaves.variant_leaves is not None
+        }
+        if not shape_leaves:
             return
         opacity = (
             self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
         )
-        for leaves in {id(leaves): leaves for leaves in self._bvh_shape_leaves.values()}.values():
+        for leaves in shape_leaves.values():
             wp.launch(
                 mark_inactive_bvh_shapes,
-                dim=self.bvh_shape_count_enabled,
+                dim=leaves.variant_leaves.shape[0],
                 inputs=[
-                    leaves.members,
+                    leaves.variant_leaves,
                     leaves.flags,
-                    self._shape_variant_row,
+                    self.bvh_shape_enabled,
                     self._shape_variant_shape,
                     self.shape_flags,
                     opacity,

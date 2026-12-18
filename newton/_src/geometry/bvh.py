@@ -174,34 +174,31 @@ def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""Shape BVH leaf entry of a variant row that ray queries skip; see :meth:`Model.select_body_variants`."""
+"""Shape BVH leaf entry that ray queries skip, of a shape outside the query or an inactive variant row."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    members: wp.array[wp.uint32],
+    variant_leaves: wp.array[wp.int32],
     flags_mask: wp.int32,
-    shape_variant_row: wp.array[wp.bool],
+    bvh_shape_enabled: wp.array[wp.uint32],
     shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_opacity: wp.array[wp.float32],
-    out_leaves: wp.array[wp.uint32],
+    leaves: wp.array[wp.uint32],
 ):
-    """Copy ``members``, also marking variant rows that are empty, or hold a shape with none of
-    ``flags_mask`` if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`."""
-    tid = wp.tid()
-    shape = members[tid]
-    active = shape != BVH_SHAPE_INACTIVE
-    if active:
-        s = wp.int32(shape)
-        if shape_variant_row[s]:
-            active = shape_variant_shape[s] >= 0
-            if active and flags_mask != 0:
-                flags = shape_flags[s]
-                if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
-                    flags = flags & ~_SHAPE_FLAG_VISIBLE
-                active = (flags & flags_mask) != 0
-    out_leaves[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+    """Mark the variant row leaves of a query that are empty, or hold a shape with none of ``flags_mask``
+    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
+    leaf = variant_leaves[wp.tid()]
+    shape = bvh_shape_enabled[leaf]
+    s = wp.int32(shape)
+    active = shape_variant_shape[s] >= 0
+    if active and flags_mask != 0:
+        flags = shape_flags[s]
+        if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
+            flags = flags & ~_SHAPE_FLAG_VISIBLE
+        active = (flags & flags_mask) != 0
+    leaves[leaf] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)
@@ -406,17 +403,17 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
 class ShapeBvhLeaves:
     """Leaves of :attr:`Model.bvh_shapes <newton.Model.bvh_shapes>` that a query visits."""
 
-    members: wp.array[wp.uint32]
-    """Shape of each BVH leaf in the query, :data:`BVH_SHAPE_INACTIVE` for the others."""
     leaves: wp.array[wp.uint32]
-    """:attr:`members` with the variant rows that queries skip now also marked inactive."""
-    flags: int
-    """:class:`~newton.ShapeFlags` a variant row must hold one of to be queried, or ``0`` for any."""
+    """Shape of each BVH leaf the query tests, :data:`BVH_SHAPE_INACTIVE` for the others."""
     count: int
-    """Number of member leaves."""
-    world_leaves: wp.array[wp.int32] | None = None
-    """BVH leaf of each world's only member shape, shape ``[world_count + 1]`` (last slot is global;
+    """Number of BVH leaves of the query's shapes."""
+    world_leaves: wp.array[wp.int32] | None
+    """BVH leaf of each world's only shape of the query, shape ``[world_count + 1]`` (last slot is global;
     ``-1`` if none), if no world has more than one; ray queries then test it without traversal."""
+    variant_leaves: wp.array[wp.int32] | None
+    """BVH leaves of the query's variant rows, which :meth:`Model.bvh_refit_shapes` marks, or ``None``."""
+    flags: int
+    """:class:`~newton.ShapeFlags` a variant row must hold one of to be tested, or ``0`` for any."""
 
 
 def compute_shape_bvh_bounds_launch(

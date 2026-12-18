@@ -109,8 +109,7 @@ def resolve_shape_groups(
     # Shapes share few distinct group tuples, so test names per tuple rather than per shape.
     codes: dict[tuple[str, ...], int] = {}
     shape_code = np.fromiter((codes.setdefault(g, len(codes)) for g in shape_groups), np.int32, shape_count)
-    assigned = {name: None for groups in codes for name in groups}
-    known = {**assigned, **dict.fromkeys(rules)}
+    known = dict.fromkeys([*(name for groups in codes for name in groups), *rules])
     resolved: dict[str, np.ndarray] = {}
 
     def resolve(name: str) -> np.ndarray:
