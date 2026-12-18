@@ -2520,6 +2520,8 @@ class CollisionPipeline:
         self.model = model
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
         self._mesh_recovery_pair_max = None
+        # Shapes whose pairs take the mesh-SDF path; stationary replay leaves those pairs to it.
+        self._mesh_sdf_shapes = None
         self.shape_count = shape_count
         self.device = device
         self._compute_shape_aabbs = compute_shape_aabbs
@@ -2817,6 +2819,7 @@ class CollisionPipeline:
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
                 planar_sdf_capacity = capacity(planar_sdf_mask)
+                self._mesh_sdf_shapes = capacity(mesh_sdf_pair_mask)
                 if model._texture_sdf_data is not None:
                     # Both shapes need textures, and at least one must be an
                     # eligible probe. Dense meshes cannot use recovery storage.
@@ -3294,7 +3297,7 @@ class CollisionPipeline:
                 raise ValueError(
                     "reuse_stationary_contacts requires packed keys, fixed geometry and no hydroelastic contacts"
                 )
-            self._stationary_contacts = StationaryContacts(model, self.broad_phase_shape_pairs)
+            self._stationary_contacts = StationaryContacts(model, self.broad_phase_shape_pairs, self._mesh_sdf_shapes)
 
         self.contact_matching = contact_matching
         self._matching_enabled = matching_enabled

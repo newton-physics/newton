@@ -14,6 +14,7 @@ are filled with ``0x7FFFFFFFFFFFFFFF`` so they sort to the end.
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ..core.types import Devicelike
@@ -589,6 +590,7 @@ def _reuse_stationary(
     pair_count: wp.array[int],
     bodies: wp.array[int],
     types: wp.array[int],
+    replayable: wp.array[wp.int32],
     stationary: wp.array[int],
     previous_count: wp.array[int],
     keys: wp.array[wp.int64],
@@ -613,11 +615,13 @@ def _reuse_stationary(
         b = pair[1]
         if a < 0 or b < 0 or stationary[bodies[a] + 1] != 1 or stationary[bodies[b] + 1] != 1:
             continue
-        # Match the primitive kernel's orientation. Mesh and terrain contacts use separate reducers.
+        # Mesh-SDF pairs (meshes, terrain and shapes with SDF edges) go through contact
+        # reduction and planar recovery, whose per-pass state a replay would not rebuild.
+        if replayable[a] == 0 or replayable[b] == 0:
+            continue
+        # Match the primitive kernel's orientation.
         ta = types[a]
         tb = types[b]
-        if ta == GeoType.MESH or tb == GeoType.MESH or ta == GeoType.HFIELD or tb == GeoType.HFIELD:
-            continue
         if ta > tb:
             a, b = b, a
         prefix = make_contact_sort_key_with_bits(a, b, 0, shape_bits, sub_bits)
@@ -640,8 +644,13 @@ def _reuse_stationary(
 class StationaryContacts:
     """Reuse the sorter's last raw manifolds before the next sort overwrites them."""
 
-    def __init__(self, model, pairs):
+    def __init__(self, model, pairs, mesh_sdf_shapes=None):
+        """``mesh_sdf_shapes`` flags the shapes whose pairs take the mesh-SDF path; by default meshes and terrain."""
         self.pairs = wp.empty_like(pairs)
+        if mesh_sdf_shapes is None:
+            shape_type = model.shape_type.numpy()
+            mesh_sdf_shapes = (shape_type == int(GeoType.MESH)) | (shape_type == int(GeoType.HFIELD))
+        self.replayable = wp.array(~np.asarray(mesh_sdf_shapes, dtype=bool), dtype=wp.int32, device=model.device)
         self.count = wp.zeros(1, dtype=int, device=model.device)
         self.last = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
         # Slot zero belongs to static world shapes (body index -1).
@@ -679,6 +688,7 @@ class StationaryContacts:
                 pair_count,
                 writer.shape_body,
                 shape_type,
+                self.replayable,
                 self.stationary,
                 self.count,
                 sorter.sorted_keys_view,
