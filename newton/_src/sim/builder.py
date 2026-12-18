@@ -18072,6 +18072,49 @@ class ModelBuilder:
         pairs = pairs[(body_a != body_b) & ~np.isin(codes, direct_codes)]
         return np.sort(pairs, axis=1)
 
+    def _equality_collision_filter_pairs(self) -> np.ndarray:
+        """Shape pairs filtered by equality constraints with collision filtering enabled, shape [pair_count, 2]."""
+        empty = np.empty((0, 2), dtype=np.int64)
+        eq_count = self._equality_constraint_count
+        if eq_count == 0 or self.body_count == 0 or self.shape_count == 0:
+            return empty
+        filter_attr = self.custom_attributes.get("mujoco:equality_constraint_collision_filter")
+        if filter_attr is None or not filter_attr.values:
+            return empty
+        filter_values = self._eq_list("equality_constraint_collision_filter")
+        if not any(filter_values):
+            return empty
+        body1_values = self._eq_list("equality_constraint_body1")
+        body2_values = self._eq_list("equality_constraint_body2")
+        pairs: list[tuple[int, int]] = []
+        seen_body_pairs: set[tuple[int, int]] = set()
+        for i, should_filter in enumerate(filter_values):
+            if not should_filter:
+                continue
+            b1 = int(body1_values[i])
+            b2 = int(body2_values[i])
+            if b1 < 0 or b2 < 0 or b1 == b2:
+                continue
+            body_pair = (b1, b2) if b1 < b2 else (b2, b1)
+            if body_pair in seen_body_pairs:
+                continue
+            seen_body_pairs.add(body_pair)
+            shapes1 = [s for s in self.body_shapes.get(b1, ()) if self._shape_filters_parent(s)]
+            if not shapes1:
+                continue
+            shapes2 = [s for s in self.body_shapes.get(b2, ()) if self._shape_filters_parent(s)]
+            if not shapes2:
+                continue
+            for s1 in shapes1:
+                for s2 in shapes2:
+                    if s1 < s2:
+                        pairs.append((s1, s2))
+                    elif s2 < s1:
+                        pairs.append((s2, s1))
+        if not pairs:
+            return empty
+        return np.asarray(pairs, dtype=np.int64).reshape((-1, 2))
+
     def _build_shape_collision_filter_packed(self) -> np.ndarray:
         """Build the canonical filter store handed to :class:`Model`.
 
@@ -18107,6 +18150,9 @@ class ModelBuilder:
         weld_pairs = self._weld_group_filter_pairs()
         if weld_pairs.shape[0]:
             chunks.append(weld_pairs)
+        eq_pairs = self._equality_collision_filter_pairs()
+        if eq_pairs.shape[0]:
+            chunks.append(eq_pairs)
         if not chunks:
             return np.empty(0, dtype=np.int64)
         all_pairs = np.concatenate(chunks, axis=0)

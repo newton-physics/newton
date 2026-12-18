@@ -221,6 +221,16 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
     )
     builder.add_custom_attribute(
         ca(
+            name="equality_constraint_collision_filter",
+            frequency=eq_freq,
+            assignment=model_assignment,
+            dtype=wp.bool,
+            default=False,
+            namespace="mujoco",
+        )
+    )
+    builder.add_custom_attribute(
+        ca(
             name="equality_constraint_world",
             frequency=eq_freq,
             assignment=model_assignment,
@@ -327,6 +337,7 @@ def _add_equality_constraint(
     *,
     tendon1: int = -1,
     tendon2: int = -1,
+    collision_filter: bool = False,
     validate_custom_attributes: bool = False,
 ) -> int:
     """Append a row to the ``mujoco:equality_constraint`` custom-attribute frequency on ``builder``.
@@ -352,6 +363,7 @@ def _add_equality_constraint(
             custom attributes to assign at the new index.
         tendon1: Index of the first tendon for tendon coupling.
         tendon2: Index of the second tendon for tendon coupling (-1 for none).
+        collision_filter: Whether to filter collisions between ``body1`` and ``body2``.
         validate_custom_attributes: Reject managed-column overrides and validate extras before appending.
 
     Returns:
@@ -378,6 +390,7 @@ def _add_equality_constraint(
         "mujoco:equality_constraint_polycoef": list(polycoef) if polycoef else [0.0, 0.0, 0.0, 0.0, 0.0],
         "mujoco:equality_constraint_label": label or "",
         "mujoco:equality_constraint_enabled": enabled,
+        "mujoco:equality_constraint_collision_filter": bool(collision_filter),
         "mujoco:equality_constraint_world": builder.current_world,
     }
     if constraint_type == EqType.TENDON:

@@ -9871,6 +9871,138 @@ def Xform "Articulation" (
                     mujoco.mj_forward(solver.mj_model, solver.mj_data)
                     self.assertEqual(solver.mj_data.ncon, 0 if filtered else 1)
 
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_mjc_equality_native_collision_filtering(self):
+        """Honor explicit physics:collisionEnabled=false on native-only MuJoCo USD equalities."""
+        import mujoco
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        def build_stage(kind, endpoint, collision_enabled, scene_filter_parent=None):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
+            if scene_filter_parent is not None:
+                scene = UsdPhysics.Scene.Define(stage, "/physicsScene")
+                scene.GetPrim().CreateAttribute("mjc:flag:filterparent", Sdf.ValueTypeNames.Bool).Set(
+                    scene_filter_parent
+                )
+
+            if endpoint == "body":
+                for name, x in (("A", 0.0), ("B", 0.05)):
+                    body = UsdGeom.Xform.Define(stage, f"/World/{name}")
+                    body.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    sphere = UsdGeom.Sphere.Define(stage, f"/World/{name}/Shape")
+                    sphere.CreateRadiusAttr(0.1)
+                    UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World/A", "/World/B")
+            else:
+                static = UsdGeom.Sphere.Define(stage, "/World/Static")
+                static.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(static.GetPrim())
+                body = UsdGeom.Xform.Define(stage, "/World/Body")
+                body.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.0, 0.0))
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                sphere = UsdGeom.Sphere.Define(stage, "/World/Body/Shape")
+                sphere.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World", "/World/Body") if endpoint == "world0" else ("/World/Body", "/World")
+
+            if kind == "connect":
+                joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityConnectAPI"
+            else:
+                joint = UsdPhysics.FixedJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityWeldAPI"
+            joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+            joint.CreateBody0Rel().SetTargets([targets[0]])
+            joint.CreateBody1Rel().SetTargets([targets[1]])
+            joint.CreateExcludeFromArticulationAttr(True)
+            if collision_enabled is not None:
+                joint.CreateCollisionEnabledAttr(collision_enabled)
+            return stage
+
+        for kind in ("connect", "weld"):
+            for collision_enabled in (None, False, True):
+                with self.subTest(kind=kind, collision_enabled=collision_enabled):
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    result = builder.add_usd(
+                        build_stage(kind, "body", collision_enabled, scene_filter_parent=True),
+                        convert_mjc_equality_constraints=False,
+                    )
+                    self.assertNotIn("/World/Equality", result["path_joint_map"])
+                    model = builder.finalize(device="cpu")
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                    authored = [i for i, target in enumerate(solver.mjc_eq_to_newton_eq.numpy()[0]) if target >= 0]
+                    self.assertEqual(len(authored), 1)
+                    expected = 0 if collision_enabled is False else 1
+                    for active in (True, False):
+                        solver.mj_data.eq_active[authored[0]] = active
+                        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                        self.assertEqual(solver.mj_data.ncon, expected)
+
+            # World-facing native equalities do not filter against unrelated static shapes.
+            for endpoint in ("world0", "world1"):
+                with self.subTest(kind=kind, endpoint=endpoint):
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    result = builder.add_usd(
+                        build_stage(kind, endpoint, False),
+                        convert_mjc_equality_constraints=False,
+                    )
+                    self.assertNotIn("/World/Equality", result["path_joint_map"])
+                    model = builder.finalize(device="cpu")
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                    mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                    self.assertEqual(solver.mj_data.ncon, 1)
+
+            # Filtering survives adding shapes after import, add_builder composition, and add_world replication.
+            with self.subTest(kind=kind, composed="add_builder"):
+                sub = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(sub)
+                result = sub.add_usd(
+                    build_stage(kind, "body", False),
+                    convert_mjc_equality_constraints=False,
+                )
+                body_a = result["path_body_map"]["/World/A"]
+                sub.add_shape_sphere(body_a, radius=0.1)
+
+                composed = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(composed)
+                composed.add_builder(sub)
+                body_offset = composed.body_count
+                composed.add_builder(sub, xform=wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat_identity()))
+                composed.add_shape_sphere(body_offset + body_a, radius=0.1)
+
+                model = composed.finalize(device="cpu")
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                self.assertEqual(solver.mj_data.ncon, 0)
+
+            with self.subTest(kind=kind, composed="add_world"):
+                sub = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(sub)
+                result = sub.add_usd(
+                    build_stage(kind, "body", False),
+                    convert_mjc_equality_constraints=False,
+                )
+                body_a = result["path_body_map"]["/World/A"]
+                body_b = result["path_body_map"]["/World/B"]
+
+                multi = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(multi)
+                multi.add_world(sub)
+                body_offset = multi.body_count
+                multi.add_world(sub)
+                extra_shape = multi.add_shape_sphere(body_offset + body_a, radius=0.1)
+                model = multi.finalize(device="cpu")
+                filter_pairs = set(model.shape_collision_filter_pairs)
+                for b_shape in model.body_shapes[body_offset + body_b]:
+                    pair = (min(extra_shape, b_shape), max(extra_shape, b_shape))
+                    self.assertIn(pair, filter_pairs)
+
     @requires("pxr.Usd")
     def test_mjc_equality_connect_site_parsing(self):
         """Test that MjcEqualityConnectAPI on a spherical joint is parsed as a connect equality constraint."""

@@ -2679,6 +2679,11 @@ def parse_usd(
                             label=joint_path,
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
+                            collision_filter=body0_idx != -1
+                            and body1_idx != -1
+                            and body0_idx != body1_idx
+                            and _joints._collision_enabled_authored(joint_prim)
+                            and not joint_desc.collisionEnabled,
                         )
                 else:
                     local_rot0 = usd.value_to_warp(joint_desc.localPose0Orientation)
@@ -2727,6 +2732,11 @@ def parse_usd(
                             label=joint_path,
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
+                            collision_filter=body0_idx != -1
+                            and body1_idx != -1
+                            and body0_idx != body1_idx
+                            and _joints._collision_enabled_authored(joint_prim)
+                            and not joint_desc.collisionEnabled,
                         )
                 continue
 
