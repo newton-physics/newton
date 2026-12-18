@@ -47,7 +47,6 @@ class _SleepState:
         self.body_nodes = wp.array(body_nodes, dtype=int, device=device)
         self.body_prescribed = wp.array(prescribed.astype(np.int32), dtype=int, device=device)
         self.contact_response_mask = wp.clone(solver._body_has_response_dofs)
-        self._no_lagged_acceleration = wp.zeros(0, dtype=float, device=device)
         # Solver steps finished, on the device so captured steps count during replay.
         self.step_stamp = wp.zeros(1, dtype=int, device=device)
         # Last reported linear force [N] of each contact, and the step and contact set it was reported for.
@@ -674,7 +673,7 @@ class _SleepState:
                 state_out.joint_qd,
                 state_aug._joint_qdd,
                 self.solver._v_out,
-                self._no_lagged_acceleration if ivt_buffers is None else ivt_buffers["lag_acc"],
+                None if ivt_buffers is None else ivt_buffers["lag_acc"],
             ],
             device=device,
         )
@@ -1281,7 +1280,7 @@ def _freeze_dofs(
         qdd[i] = 0.0
         v[i] = 0.0
         # The delayed velocity-terms correction came from the discarded motion.
-        if lagged.shape[0] > 0:
+        if lagged:
             lagged[i] = 0.0
 
 
