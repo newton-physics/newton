@@ -4902,6 +4902,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ccd_iterations: Maximum CCD iterations. If None, uses model custom attribute or MuJoCo's default (35).
             sdf_iterations: Maximum surface-polish iterations per SDF contact candidate (MuJoCo caps it at 3; 0 skips polishing). If None, uses model custom attribute or MuJoCo's default (10).
             sdf_initpoints: Ignored.
+
+                .. deprecated:: 1.10
+                    Passing any value is deprecated; MuJoCo 4.2 ignores ``sdf_initpoints``.
             noslip_iterations: Maximum noslip solver iterations; 0 disables the noslip solver. If None, uses model custom attribute or MuJoCo's default (0).
             noslip_tolerance: Noslip solver tolerance for early termination. If None, uses model custom attribute or MuJoCo's default (1e-6).
             solver: Solver type. Can be "cg" or "newton", or their corresponding MuJoCo integer constants. If None, uses model custom attribute or Newton's default ("newton").
