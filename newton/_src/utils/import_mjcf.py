@@ -55,7 +55,7 @@ from .import_utils import (
     sanitize_xml_content,
     should_show_collider,
 )
-from .mesh import load_meshes_from_file
+from .mesh import _normalize_rows, _scale_mirrors, load_meshes_from_file
 
 logger = logging.getLogger(__name__)
 
@@ -356,10 +356,17 @@ def _apply_mesh_ref_pose(
     ).reshape(3, 3)
     vertices = ((vertices - refpos) @ rotation) * scaling
     if normals is not None:
-        normals = (normals @ rotation) / scaling
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            normals = _normalize_rows((normals @ rotation) / np.asarray(scaling, dtype=np.float64))
     return vertices, normals
+
+
+def _orient_mesh_faces(faces: np.ndarray, scaling: np.ndarray) -> np.ndarray:
+    """Reverse the triangle winding when ``scaling`` mirrors the mesh, keeping faces outward."""
+    if not _scale_mirrors(scaling):
+        return faces
+    faces = np.asarray(faces)
+    return faces.reshape(-1, 3)[:, [0, 2, 1]].reshape(faces.shape)
 
 
 def _undo_mesh_ref_pose(
@@ -809,6 +816,9 @@ def parse_mjcf(
             See :ref:`custom_attributes` for details on custom attributes. If False (default), position/velocity
             actuators use :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.JOINT_TARGET` mode where control comes
             from :attr:`newton.Control.joint_target_q` and :attr:`newton.Control.joint_target_qd`.
+            When multiple position actuators share one joint target, the last supplies both gains.
+            A velocity actuator takes precedence for damping regardless of order. Use ``ctrl_direct=True``
+            to keep independent actuator controls in MuJoCo.
             A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator is folded into the
             joint-target drive, so the targets stay in joint units: the actuator is imported with unit gear, ``kp``,
             ``kv``, ``damping`` and ``armature`` are scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange``
@@ -1491,7 +1501,7 @@ def parse_mjcf(
                 transformed_meshes.append(
                     Mesh(
                         vertices=vertices,
-                        indices=mesh.indices,
+                        indices=_orient_mesh_faces(mesh.indices, scaling),
                         normals=normals,
                         uvs=mesh.uvs,
                         compute_inertia=mesh.has_inertia and compute_exact,
@@ -1514,7 +1524,9 @@ def parse_mjcf(
             vertices, normals, mesh_asset["refpos"], mesh_asset["refquat"], scaling
         )
 
-        if faces is None:
+        if faces is not None:
+            faces = _orient_mesh_faces(faces, scaling)
+        else:
             hull_vertices, faces = remesh_convex_hull(vertices, maxhullvert=maxhullvert)
             if normals is not None or texcoords is not None:
                 source_index_by_vertex = {}
@@ -1765,6 +1777,7 @@ def parse_mjcf(
     ):
         shape_builder = builder if target_builder is None else target_builder
         shapes = []
+        name_key = (label_prefix, body_name, just_visual)
         for geo_count, geom in enumerate(geoms):
             geom_class = geom.attrib.get("class")
             if geom_class is not None and is_ignored_class(geom_class):
@@ -1773,7 +1786,19 @@ def parse_mjcf(
             geom_attrib = merge_attrib(geom_defaults.get("geom", {}), geom.attrib, tag="geom")
 
             raw_geom_name = geom.attrib.get("name")
-            geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}{'_visual' if just_visual else ''}")
+            geom_name = geom_attrib.get("name")
+            if geom_name is None:
+                # Keep the usual index unless another list (e.g. a <frame>) or an authored geom has the label.
+                taken = used_geom_names.setdefault(label_prefix, set())
+                suffix = "_visual" if just_visual else ""
+                geom_name = f"{body_name}_geom_{geo_count}{suffix}"
+                if geom_name in taken:
+                    # Otherwise take the lowest unused index; every index below the hint is taken.
+                    index = next_geom_index.get(name_key, 0)
+                    while (geom_name := f"{body_name}_geom_{index}{suffix}") in taken:
+                        index += 1
+                    next_geom_index[name_key] = index + 1
+                taken.add(geom_name)
             geom_type = geom_attrib.get("type", "sphere")
             fit_to_mesh = False
             if "mesh" in geom_attrib:
@@ -2811,6 +2836,48 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    def gather_frame_children(body, tags: tuple[str, ...], defaults: dict, childclass: str | None):
+        """Collect ``tags`` elements written directly in ``body`` or inside nested ``<frame>`` elements.
+
+        MuJoCo folds a ``<frame>`` into its children at compile time, so a ``<joint>``, ``<freejoint>`` or
+        ``<inertial>`` inside a frame belongs to the enclosing body.
+
+        Returns:
+            A list of ``(element, frame_xform, element_defaults)`` tuples in document order. ``frame_xform`` is the
+            unscaled transform of the enclosing frames relative to the body (``None`` for direct children).
+        """
+        found = []
+
+        # Iterative depth-first walk in document order (no recursion, so deeply nested frames are fine).
+        stack = [(iter(body), None, defaults, childclass)]
+        while stack:
+            children, node_xform, node_defaults, node_class = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop()
+                continue
+            if child.tag in tags:
+                found.append((child, node_xform, node_defaults))
+            elif child.tag == "frame":
+                frame_class = child.get("childclass") or node_class
+                frame_defaults = resolve_class_defaults(frame_class, node_defaults)
+                local = wp.transform(parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib))
+                stack.append(
+                    (iter(child), local if node_xform is None else node_xform * local, frame_defaults, frame_class)
+                )
+        return found
+
+    def authored_geom_names(elements) -> set[str]:
+        """Names of the geoms in elements and their nested frames, which all share one label prefix."""
+        names = set()
+        # A stack, not recursion, so deeply nested frames cannot hit the recursion limit.
+        stack = list(elements)
+        while stack:
+            element = stack.pop()
+            names.update(geom.attrib["name"] for geom in element.findall("geom") if "name" in geom.attrib)
+            stack.extend(element.findall("frame"))
+        return names
+
     def parse_body(
         body,
         parent,
@@ -2851,8 +2918,11 @@ def parse_mjcf(
         body_attrib = body.attrib
         body_name = body_attrib.get("name", f"body_{builder.body_count}")
         body_name = sanitize_name(body_name)
-        has_inertial_definition = body.find("inertial") is not None
-        has_joint_definition = body.find("joint") is not None or body.find("freejoint") is not None
+        body_frame_children = gather_frame_children(
+            body, ("joint", "freejoint", "inertial"), defaults, body.get("childclass") or childclass
+        )
+        has_inertial_definition = any(e.tag == "inertial" for e, _, _ in body_frame_children)
+        has_joint_definition = any(e.tag in ("joint", "freejoint") for e, _, _ in body_frame_children)
         if (
             inertia_from_geom == "false"
             and not ignore_inertial_definitions
@@ -2867,6 +2937,7 @@ def parse_mjcf(
             infer_body_inertia_from_geoms = True
         # Build XPath-style hierarchical label path for this body
         body_label_path = f"{parent_label_path}/{body_name}" if parent_label_path else body_name
+        used_geom_names.setdefault(body_label_path, set()).update(authored_geom_names([body]))
         body_pos = parse_vec(body_attrib, "pos", (0.0, 0.0, 0.0))
         body_ori = parse_orientation(body_attrib)
 
@@ -2910,17 +2981,27 @@ def parse_mjcf(
         # Builder DOF array -> value for an MJCF free joint.
         free_dof_values: dict[str, float] = {}
 
-        freejoint = body.find("freejoint")
-        if freejoint is not None:
+        freejoint_entry = next(((e, x, d) for e, x, d in body_frame_children if e.tag == "freejoint"), None)
+        if freejoint_entry is not None:
+            freejoint = freejoint_entry[0]
             # <freejoint> is a <joint type="free"> that takes no default classes.
             authored_freejoint_name = freejoint.attrib.get("name")
             freejoint_name = authored_freejoint_name or f"{body_name}_freejoint"
             joint_attribs = [({**freejoint.attrib, "type": "free", "name": freejoint_name}, authored_freejoint_name)]
         else:
-            joint_attribs = [
-                (resolve_element_attrib(joint, "joint", defaults), joint.attrib.get("name"))
-                for joint in body.findall("joint")
-            ]
+            joint_attribs = []
+            for joint, frame_xform, joint_defaults in body_frame_children:
+                if joint.tag != "joint":
+                    continue
+                attrib = resolve_element_attrib(joint, "joint", joint_defaults)
+                if frame_xform is not None:
+                    # Express the joint in the body frame by applying the enclosing <frame> transforms.
+                    attrib = dict(attrib)
+                    pos = wp.transform_point(frame_xform, wp.vec3(*parse_vec(attrib, "pos", (0.0, 0.0, 0.0))))
+                    axis = wp.quat_rotate(frame_xform.q, wp.vec3(*parse_vec(attrib, "axis", (0.0, 0.0, 1.0))))
+                    attrib["pos"] = f"{pos[0]!r} {pos[1]!r} {pos[2]!r}"
+                    attrib["axis"] = f"{axis[0]!r} {axis[1]!r} {axis[2]!r}"
+                joint_attribs.append((attrib, joint.attrib.get("name")))
 
         # Multiple MJCF joints in a body are combined into one Newton joint whose DOFs
         # are ordered linear-first, independent of MJCF declaration order. Per-DOF
@@ -3396,9 +3477,12 @@ def parse_mjcf(
                 _parse_cameras_impl(defaults, body_name, link, cameras, label_prefix=body_label_path)
 
         if not infer_body_inertia_from_geoms and not ignore_inertial_definitions and has_inertial_definition:
-            inertial = body.find("inertial")
-            if "inertial" in defaults:
-                inertial_attrib = merge_attrib(defaults["inertial"], inertial.attrib)
+            # MuJoCo keeps the last <inertial> when the body and its frames hold several.
+            inertial, inertial_frame_xform, inertial_defaults = next(
+                entry for entry in reversed(body_frame_children) if entry[0].tag == "inertial"
+            )
+            if "inertial" in inertial_defaults:
+                inertial_attrib = merge_attrib(inertial_defaults["inertial"], inertial.attrib)
             else:
                 inertial_attrib = inertial.attrib
             # overwrite inertial parameters if defined
@@ -3406,6 +3490,8 @@ def parse_mjcf(
             inertial_rot = parse_orientation(inertial_attrib)
 
             inertial_frame = wp.transform(inertial_pos, inertial_rot)
+            if inertial_frame_xform is not None:
+                inertial_frame = wp.transform(inertial_frame_xform.p * scale, inertial_frame_xform.q) * inertial_frame
             com = inertial_frame.p
             if inertial_attrib.get("diaginertia") is not None:
                 diaginertia = parse_vec(inertial_attrib, "diaginertia", (0.0, 0.0, 0.0))
@@ -3843,9 +3929,11 @@ def parse_mjcf(
     # Used to resolve equality constraints and actuators that reference entities by their short name.
     body_name_to_idx: dict[str, int] = {}
     site_name_to_idx: dict[str, int] = {}
-    # Spatial tendons need exact authored names within this import, without label aliases.
+    # Spatial tendons and contact pairs need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
+    # Per name stem, the lowest index that may still be unused (every index below it is taken).
+    next_geom_index: dict[tuple[str, str, bool], int] = {}
     joint_name_to_idx: dict[str, int] = {}
     raw_joint_name_to_idx: dict[str, int] = {}
 
@@ -3854,6 +3942,9 @@ def parse_mjcf(
 
     # Build the root label path: "{model_name}/worldbody" or just "worldbody"
     root_label_path = f"{articulation_label}/worldbody" if articulation_label else "worldbody"
+    # Geom names taken per label prefix. Authored ones are added before any name is generated, since a
+    # generated "{body}_geom_{i}" must not repeat one that comes later; parse_body adds each body's.
+    used_geom_names = {root_label_path: authored_geom_names(root.findall("worldbody"))}
 
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)
     for world in root.findall("worldbody"):
@@ -3972,8 +4063,14 @@ def parse_mjcf(
     # Only parse contact pairs if custom attributes are registered
     has_pair_attrs = "mujoco:pair_geom1" in builder.custom_attributes
 
+    # Authored geom names, also of geoms that are not imported (e.g. through ignore_classes).
+    file_geom_names = {geom.attrib["name"] for geom in root.iter("geom") if "name" in geom.attrib}
+
     def _find_shape_idx(name: str) -> int | None:
         """Look up shape index by name, supporting hierarchical labels (e.g. "prefix/geom_name")."""
+        # An authored name means only that geom, if imported: a site or generated label elsewhere can end the same way.
+        if name in file_geom_names:
+            return raw_geom_name_to_idx.get(name)
         for idx in range(start_shape_count, len(builder.shape_label)):
             label = builder.shape_label[idx]
             if label == name or label.endswith(f"/{name}"):
@@ -4517,7 +4614,7 @@ def parse_mjcf(
                             # overwriting it with this position actuator's kv, since the velocity actuator's
                             # kv takes precedence for velocity control.
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
-                        elif current_mode == int(JointTargetMode.NONE):
+                        elif current_mode in (int(JointTargetMode.NONE), int(JointTargetMode.POSITION)):
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
                             builder.joint_target_kd[dof_idx] = kv
 
