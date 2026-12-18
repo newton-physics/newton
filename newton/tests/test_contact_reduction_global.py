@@ -754,6 +754,8 @@ def test_export_reduced_contacts_kernel(test, device):
 
     # Fewer threads than slots, so each thread walks several entries.
     total_threads = 5
+    # The marked-contact scan walks every reserved ID, up to about 1 << 20.
+    marked_threads = 128
 
     def launch_export(reducer, packing):
         wp.launch(
@@ -780,8 +782,8 @@ def test_export_reduced_contacts_kernel(test, device):
         if packing:
             wp.launch(
                 export_marked_kernel,
-                dim=total_threads,
-                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
+                dim=marked_threads,
+                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, marked_threads],
                 device=device,
             )
 
