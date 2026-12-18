@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import warp as wp
@@ -148,58 +149,56 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
     return compute_box_bounds(transform, extent)
 
 
+BVH_SHAPE_TYPES = (
+    GeoType.PLANE,
+    GeoType.HFIELD,
+    GeoType.SPHERE,
+    GeoType.CAPSULE,
+    GeoType.ELLIPSOID,
+    GeoType.CYLINDER,
+    GeoType.BOX,
+    GeoType.MESH,
+    GeoType.CONE,
+    GeoType.CONVEX_MESH,
+    GeoType.GAUSSIAN,
+)
+"""Shape types the shape BVH holds."""
+
+_BVH_SHAPE_TYPE_BITS = wp.constant(wp.int32(sum(1 << int(shape_type) for shape_type in BVH_SHAPE_TYPES)))
+
+
 @wp.func
 def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
-    if shape_type == GeoType.BOX:
-        return True
-    if shape_type == GeoType.CAPSULE:
-        return True
-    if shape_type == GeoType.CYLINDER:
-        return True
-    if shape_type == GeoType.ELLIPSOID:
-        return True
-    if shape_type == GeoType.PLANE:
-        return True
-    if shape_type == GeoType.SPHERE:
-        return True
-    if shape_type == GeoType.CONE:
-        return True
-    if shape_type == GeoType.MESH:
-        return True
-    if shape_type == GeoType.CONVEX_MESH:
-        return True
-    if shape_type == GeoType.HFIELD:
-        return True
-    if shape_type == GeoType.GAUSSIAN:
-        return True
-    return False
+    """Whether the shape BVH holds shapes of ``shape_type``, one of :data:`BVH_SHAPE_TYPES`."""
+    return ((_BVH_SHAPE_TYPE_BITS >> shape_type) & 1) != 0
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""BVH leaf entry of an empty variant row in ``Model._bvh_shape_active_leaves``; ray queries skip it."""
+"""Shape BVH leaf entry that ray queries skip, of a shape outside the query or an inactive variant row."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    bvh_shape_leaves: wp.array[wp.uint32],
-    shape_variant_row: wp.array[wp.bool],
+    variant_leaves: wp.array[wp.int32],
+    flags_mask: wp.int32,
+    bvh_shape_enabled: wp.array[wp.uint32],
+    shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
-    shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
-    out_shape_enabled: wp.array[wp.uint32],
+    leaves: wp.array[wp.uint32],
 ):
-    """Copy the BVH leaf shapes, replacing variant rows that :func:`compute_enabled_shapes` would
-    exclude now, such as empty or fully transparent rows, by :data:`BVH_SHAPE_INACTIVE`."""
-    tid = wp.tid()
-    shape = bvh_shape_leaves[tid]
+    """Mark the variant row leaves of a query that are empty, or hold a shape with none of ``flags_mask``
+    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
+    leaf = variant_leaves[wp.tid()]
+    shape = bvh_shape_enabled[leaf]
     s = wp.int32(shape)
-    active = True
-    if shape_variant_row[s]:
+    active = shape_variant_shape[s] >= 0
+    if active and flags_mask != 0:
         flags = shape_flags[s]
         if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
             flags = flags & ~_SHAPE_FLAG_VISIBLE
-        active = (flags & shape_flags_mask) != 0
-    out_shape_enabled[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+        active = (flags & flags_mask) != 0
+    leaves[leaf] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)
@@ -398,6 +397,23 @@ def compute_particle_bvh_bounds(
 def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.int32]):
     tid = wp.tid()
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
+
+
+@dataclass
+class ShapeBvhLeaves:
+    """Leaves of :attr:`Model.bvh_shapes <newton.Model.bvh_shapes>` that a query visits."""
+
+    leaves: wp.array[wp.uint32]
+    """Shape of each BVH leaf the query tests, :data:`BVH_SHAPE_INACTIVE` for the others."""
+    count: int
+    """Number of BVH leaves of the query's shapes."""
+    world_leaves: wp.array[wp.int32] | None
+    """BVH leaf of each world's only shape of the query, shape ``[world_count + 1]`` (last slot is global;
+    ``-1`` if none), if no world has more than one; ray queries then test it without traversal."""
+    variant_leaves: wp.array[wp.int32] | None
+    """BVH leaves of the query's variant rows, which :meth:`Model.bvh_refit_shapes` marks, or ``None``."""
+    flags: int
+    """:class:`~newton.ShapeFlags` a variant row must hold one of to be tested, or ``0`` for any."""
 
 
 def compute_shape_bvh_bounds_launch(

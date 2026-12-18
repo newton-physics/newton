@@ -144,6 +144,50 @@ link filters are matched against the final path component of each label.
    # list of indices: explicit selection
    SensorFrameTransform(model, shapes=[0, 3, 7], reference_sites=[1])
 
+.. _shape-groups:
+
+Shape Groups
+------------
+
+Ray casts and cameras often need only some shapes: a height scanner hits the terrain, and a camera skips
+collision proxies. A **shape group** is a named set of shapes that such queries can be limited to. It is
+unrelated to :attr:`ModelBuilder.ShapeConfig.collision_group <newton.ModelBuilder.ShapeConfig.collision_group>`,
+which decides which shapes collide.
+
+- Assign shapes to groups with :attr:`ModelBuilder.ShapeConfig.groups <newton.ModelBuilder.ShapeConfig.groups>`.
+  In MJCF, ``add_mjcf(..., geom_groups_as_shape_groups=True)`` puts each geom in ``"mujoco_group_<g>"`` of its
+  ``group`` ``g``.
+- Define a group by criteria with :meth:`ModelBuilder.add_shape_group() <newton.ModelBuilder.add_shape_group>`:
+  :class:`~newton.ShapeFlags`, :ref:`labels <label-matching>`, other groups, and exclusions. Criteria are
+  evaluated when the builder is finalized or added to another builder, so they also cover shapes added after
+  the group is defined.
+
+Groups merge by name when builders are combined, and a model may hold any number of them. The shape BVH holds
+the shapes of the queried groups along with those of
+:attr:`ModelBuilder.BvhConfig.shape_flags <newton.ModelBuilder.BvhConfig.shape_flags>`, so list the queried
+groups in :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`:
+
+.. code-block:: python
+
+   builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(groups=("terrain",)))
+   builder.replicate(env, world_count)
+   builder.add_shape_group("robot", shapes="*/Robot/*")
+   builder.add_shape_group("lidar", flags=newton.ShapeFlags.COLLIDE_SHAPES, exclude_groups=["robot"])
+   builder.default_bvh_cfg.shape_groups = ("terrain", "lidar")
+   model = builder.finalize()
+
+   newton.intersect_ray(model, ray_origins=..., ray_directions=..., ray_worlds=..., shape_group="terrain")
+   scanner = SensorCamera(model, shape_group="lidar")
+   camera = SensorCamera(model)  # the shapes of BvhConfig.shape_flags
+
+A query of a group traverses the whole BVH and tests only the group's shapes, and a group with at most one shape
+per world, such as a terrain, is ray cast without traversal. A queried group with shapes outside
+``shape_flags`` adds them to the BVH, which every query traverses. Queries of a group allocate nothing and can be
+captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
+(:meth:`ModelBuilder.add_body_variants() <newton.ModelBuilder.add_body_variants>`) is in the groups of all the
+variant shapes it can hold, and queries skip it while it holds no shape or, for a group defined with
+``flags``, a shape with none of them.
+
 Camera Images
 -------------
 

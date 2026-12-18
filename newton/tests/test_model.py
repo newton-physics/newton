@@ -437,6 +437,7 @@ class TestModelBuilderBvhConstructor(unittest.TestCase):
         builder.default_bvh_cfg.gaussian_constructor = "sah"
         builder.default_bvh_cfg.shape_constructor = "lbvh"
         builder.default_bvh_cfg.shape_flags = newton.ShapeFlags.VISIBLE | newton.ShapeFlags.COLLIDE_SHAPES
+        builder.default_bvh_cfg.shape_groups = ("terrain",)
 
         # A closed mesh needs no open-edge sweep, which would query the mocked Warp mesh.
         mesh = newton.Mesh(
@@ -467,6 +468,7 @@ class TestModelBuilderBvhConstructor(unittest.TestCase):
             model,
             bvh_constructor="lbvh",
             shape_flags=newton.ShapeFlags.VISIBLE | newton.ShapeFlags.COLLIDE_SHAPES,
+            shape_groups=("terrain",),
         )
 
     def test_gaussian_finalize_forwards_bvh_constructor_to_warp_bvh(self):
