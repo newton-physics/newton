@@ -553,6 +553,10 @@ _NVMAX_DEPRECATION_MSG = (
     "SolverMuJoCo nvmax is deprecated in Newton 1.10 and ignored; MuJoCo Warp solves only the awake "
     "islands of sleeping worlds and needs no active-DOF capacity. Remove its use."
 )
+_SDF_INITPOINTS_DEPRECATION_MSG = (
+    "SolverMuJoCo sdf_initpoints and the mujoco:sdf_initpoints custom attribute are deprecated in "
+    "Newton 1.10 and ignored, as MuJoCo 4.2 ignores sdf_initpoints. Remove their use."
+)
 
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
@@ -4897,7 +4901,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ls_iterations: Number of line search iterations for the solver. If None, uses model custom attribute or MuJoCo's default (50).
             ccd_iterations: Maximum CCD iterations. If None, uses model custom attribute or MuJoCo's default (35).
             sdf_iterations: Maximum surface-polish iterations per SDF contact candidate (MuJoCo caps it at 3; 0 skips polishing). If None, uses model custom attribute or MuJoCo's default (10).
-            sdf_initpoints: Deprecated by MuJoCo and ignored by its SDF collision; passed through unchanged. If None, uses model custom attribute or MuJoCo's default (40).
+            sdf_initpoints: Ignored.
             noslip_iterations: Maximum noslip solver iterations; 0 disables the noslip solver. If None, uses model custom attribute or MuJoCo's default (0).
             noslip_tolerance: Noslip solver tolerance for early termination. If None, uses model custom attribute or MuJoCo's default (1e-6).
             solver: Solver type. Can be "cg" or "newton", or their corresponding MuJoCo integer constants. If None, uses model custom attribute or Newton's default ("newton").
@@ -5007,6 +5011,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             warnings.warn(_UPDATE_DATA_INTERVAL_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         if nvmax is not None:
             warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        if sdf_initpoints is not None:
+            warnings.warn(_SDF_INITPOINTS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         if separate_worlds is not None:
             warnings.warn(_SEPARATE_WORLDS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         super().__init__(model)
@@ -5405,7 +5411,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ls_iterations=ls_iterations,
                 ccd_iterations=ccd_iterations,
                 sdf_iterations=sdf_iterations,
-                sdf_initpoints=sdf_initpoints,
                 noslip_iterations=noslip_iterations,
                 noslip_tolerance=noslip_tolerance,
                 cone=cone,
@@ -7829,7 +7834,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ls_iterations: int | None = None,
         ccd_iterations: int | None = None,
         sdf_iterations: int | None = None,
-        sdf_initpoints: int | None = None,
         noslip_iterations: int | None = None,
         noslip_tolerance: float | None = None,
         njmax: int | None = None,  # number of constraints per world
@@ -8060,8 +8064,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ccd_iterations = int(mujoco_attrs.ccd_iterations.numpy()[0])
         if sdf_iterations is None and mujoco_attrs and hasattr(mujoco_attrs, "sdf_iterations"):
             sdf_iterations = int(mujoco_attrs.sdf_iterations.numpy()[0])
-        if sdf_initpoints is None and mujoco_attrs and hasattr(mujoco_attrs, "sdf_initpoints"):
-            sdf_initpoints = int(mujoco_attrs.sdf_initpoints.numpy()[0])
+        if mujoco_attrs and hasattr(mujoco_attrs, "sdf_initpoints") and mujoco_attrs.sdf_initpoints.numpy()[0] != 40:
+            warnings.warn(_SDF_INITPOINTS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=3)
         if noslip_iterations is None and mujoco_attrs and hasattr(mujoco_attrs, "noslip_iterations"):
             noslip_iterations = int(mujoco_attrs.noslip_iterations.numpy()[0])
         if noslip_tolerance is None and mujoco_attrs and hasattr(mujoco_attrs, "noslip_tolerance"):
@@ -8118,8 +8122,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             spec.option.ccd_iterations = ccd_iterations
         if sdf_iterations is not None:
             spec.option.sdf_iterations = sdf_iterations
-        if sdf_initpoints is not None:
-            spec.option.sdf_initpoints = sdf_initpoints
         if noslip_iterations is not None:
             spec.option.noslip_iterations = noslip_iterations
         if noslip_tolerance is not None:
