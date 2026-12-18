@@ -506,7 +506,8 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either.
+``enable_sleeping=True`` either. Stepping without the joint state in
+``state_in_flags`` raises :class:`ValueError` when it is requested.
 
 The constants are strings, so literal names work too:
 
