@@ -5,8 +5,6 @@
 KAMINO: Math Operations
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import numpy as np
@@ -540,7 +538,7 @@ def compute_body_pose_update_with_logmap(
 
     # Compute configuration update equations
     r_i_n = r_i + dt * v_i
-    q_i_n = quat_exp(dt * omega_i) * q_i
+    q_i_n = wp.normalize(quat_exp(dt * omega_i) * q_i)
     p_i_n = wp.transformf(r_i_n, q_i_n)
 
     # Return the new pose and twist

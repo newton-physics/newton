@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
@@ -12,11 +13,26 @@ from enum import IntEnum
 from types import MappingProxyType
 from typing import Any, ClassVar
 
+import numpy as np
 import warp as wp
 
 from ..core.reset import normalize_reset_world_mask
+from ..exceptions import NewtonWarning
 from ..geometry import ParticleFlags
-from ..sim import BodyFlags, CollisionPipeline, Contacts, Control, Model, ModelBuilder, ModelFlags, State, StateFlags
+from ..sim import (
+    BodyFlags,
+    CollisionPipeline,
+    Contacts,
+    Control,
+    Model,
+    ModelBuilder,
+    ModelFlags,
+    ShapeFrictionMode,
+    State,
+    StateFlags,
+)
+from ..sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ..utils.deprecation import external_stacklevel
 
 
 def _set_module_options_if_changed(options: dict[str, Any], module: Any) -> bool:
@@ -25,6 +41,12 @@ def _set_module_options_if_changed(options: dict[str, Any], module: Any) -> bool
         wp.set_module_options(options, module=module)
         return True
     return False
+
+
+@wp.func
+def particle_is_kinematic(flags: wp.int32) -> bool:
+    k = wp.int32(ParticleFlags.ACTIVE) | wp.int32(ParticleFlags.KINEMATIC)
+    return (flags & k) == k
 
 
 @wp.kernel
@@ -38,6 +60,7 @@ def integrate_particles(
     gravity: wp.array[wp.vec3],
     dt: float,
     v_max: float,
+    target_q: wp.array[wp.vec3],
     x_new: wp.array[wp.vec3],
     v_new: wp.array[wp.vec3],
 ):
@@ -46,6 +69,13 @@ def integrate_particles(
 
     if (particle_flags[tid] & ParticleFlags.ACTIVE) == 0:
         x_new[tid] = x0
+        return
+    if particle_flags[tid] & ParticleFlags.KINEMATIC:
+        x1 = x0
+        if target_q:
+            x1 = target_q[tid]
+        x_new[tid] = x1
+        v_new[tid] = (x1 - x0) / dt
         return
 
     v0 = v[tid]
@@ -65,6 +95,27 @@ def integrate_particles(
 
     x_new[tid] = x1
     v_new[tid] = v1
+
+
+@wp.kernel
+def predict_kinematic_particle_velocities(
+    x: wp.array[wp.vec3],
+    v: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    target_q: wp.array[wp.vec3],
+    v_out: wp.array[wp.vec3],
+):
+    """Copy ``v`` and give kinematic particles the velocity :func:`integrate_particles` imposes this step."""
+    tid = wp.tid()
+    if particle_is_kinematic(particle_flags[tid]):
+        x0 = x[tid]
+        x1 = x0
+        if target_q:
+            x1 = target_q[tid]
+        v_out[tid] = (x1 - x0) / dt
+    else:
+        v_out[tid] = v[tid]
 
 
 @wp.func
@@ -224,6 +275,41 @@ _CONTACT_FREQUENCIES = frozenset(
 )
 
 
+@wp.func
+def contact_friction_mode(shape_material_friction_mode: wp.array[wp.int32], shape_a: int, shape_b: int) -> int:
+    """Return the :class:`~newton.ShapeFrictionMode` bits of a rigid contact, the union of its shapes' modes."""
+    if not shape_material_friction_mode:
+        return int(ShapeFrictionMode.SLIDING)
+    if shape_a < 0 and shape_b < 0:
+        return int(ShapeFrictionMode.SLIDING)
+    mode = int(0)
+    if shape_a >= 0:
+        mode = shape_material_friction_mode[shape_a]
+    if shape_b >= 0:
+        mode = mode | shape_material_friction_mode[shape_b]
+    return mode
+
+
+def warn_unsupported_friction_modes(model: Model, solver_name: str) -> None:
+    """Warn once when shapes enable torsional or rolling friction, for solvers that apply neither."""
+    if not model.shape_count or model.shape_material_friction_mode is None:
+        return
+    enabled = int(np.bitwise_or.reduce(model.shape_material_friction_mode.numpy()))
+    components = [
+        name
+        for name, bit in (("torsional", FRICTION_TORSIONAL_BIT), ("rolling", FRICTION_ROLLING_BIT))
+        if enabled & bit
+    ]
+    if not components:
+        return
+    warnings.warn(
+        f"{solver_name} does not support {' and '.join(components)} friction; contacts of the shapes that "
+        "enable it use sliding friction only.",
+        NewtonWarning,
+        stacklevel=external_stacklevel(),
+    )
+
+
 def _contact_row_count(frequency: Model.AttributeFrequency, contacts: Contacts) -> int:
     """Return the rows a contact-indexed array needs to follow the layout of ``contacts``."""
     if frequency == Model.AttributeFrequency.CONTACT_RIGID:
@@ -281,6 +367,21 @@ class SolverBase:
 
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
+
+        SOLVER_ITERATIONS = "solver_iterations"
+        """Per-world iteration count of the most recent step; see :ref:`solver_iterations_observable`."""
+
+        TENDON_SEGMENT_TENSION = "tendon_segment_tension"
+        """Total transmitted axial tension [N], including damping; zero under compression."""
+
+        TENDON_SEGMENT_LENGTH = "tendon_segment_length"
+        """Length of the straight segment between its current attachment points [m]."""
+
+        TENDON_SEGMENT_ELONGATION = "tendon_segment_elongation"
+        """Straight segment length minus its current material rest length [m]; negative when slack."""
+
+        TENDON_SEGMENT_ACTIVE = "tendon_segment_active"
+        """Whether the authored segment slot represents a segment on the current route."""
 
         def __init_subclass__(cls, **kwargs: Any) -> None:
             """Reject invalid or conflicting kind declarations when a subclass is defined."""
@@ -381,6 +482,26 @@ class SolverBase:
         )
         """Contact forces [N, N·m], shape ``(rigid_contact_max + soft_contact_max,)`` of the allocation contacts."""
 
+        tendon_segment_tension: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Total transmitted axial tension [N], including damping; zero under compression. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_length: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Length of the straight segment between its current attachment points [m]. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_elongation: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Straight segment length minus its current material rest length [m]; negative when slack. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_active: wp.array[wp.bool] | None = field(  # noqa: RUF009
+            dtype=wp.bool, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Whether the authored segment slot represents a segment on the current route. Shape ``(tendon_segment_count,)``."""
+
         solver_residual: wp.array[wp.float32] | None = field(  # noqa: RUF009
             dtype=wp.float32, frequency=Model.AttributeFrequency.WORLD
         )
@@ -391,6 +512,17 @@ class SolverBase:
         convergence. Each solver documents its definition and units; values are
         comparable only within one solver configuration. See
         :ref:`solver_residual_observable`.
+        """
+
+        solver_iterations: wp.array[wp.int32] | None = field(  # noqa: RUF009
+            dtype=wp.int32, frequency=Model.AttributeFrequency.WORLD
+        )
+        """Per-world iteration count of the latest step, shape ``(world_count + 1,)``.
+
+        The final entry is global world ``-1``, as in per-world reset masks.
+        Counts the iterations of the solver's main iterative loop; each solver
+        documents what one iteration is, so counts are comparable only within
+        one solver configuration. See :ref:`solver_iterations_observable`.
         """
 
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
@@ -505,10 +637,6 @@ class SolverBase:
                 if declarations[kind][1].frequency in _CONTACT_FREQUENCIES
             }
 
-        def _has_contact_observables(self) -> bool:
-            """Identify containers that request contact-indexed arrays."""
-            return bool(self._contact_fields())
-
         def contacts_for_kind(self, kind: str) -> Contacts | None:
             """Return the contacts the array of ``kind`` was last produced with.
 
@@ -590,7 +718,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` opts in; passing
+    Currently only :class:`~newton.solvers.SolverVBD` and
+    :class:`~newton.solvers.SolverKamino` opt in; passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
@@ -627,6 +756,7 @@ class SolverBase:
                 slots retain their defaults.
         """
         self.model = model
+        self._particle_qd_force_work: wp.array[wp.vec3] | None = None
         self._module_options: dict[Any, dict[str, Any]] = {}
         self._applied_module_options_revision = -1
 
@@ -1091,22 +1221,29 @@ class SolverBase:
         state_out: State,
         dt: float,
         *,
+        control: Control | None = None,
         particle_f: wp.array[wp.vec3] | None = None,
     ) -> None:
         """
         Integrate the particles of the model.
+
+        Particles flagged :attr:`~newton.ParticleFlags.KINEMATIC` move to
+        :attr:`Control.particle_target_q <newton.Control.particle_target_q>`, or hold
+        their position if no target is given.
 
         Args:
             model: The model to integrate.
             state_in: The input state.
             state_out: The output state.
             dt: The time step (typically in seconds).
+            control: Optional control providing kinematic particle targets.
             particle_f: Total particle forces [N] to integrate, shape (particle_count,).
                 Solvers pass a scratch buffer here when they add internal forces to the
                 external :attr:`State.particle_f <newton.State.particle_f>` input. Defaults to
                 ``None``, which uses ``state_in.particle_f``.
         """
         if model.particle_count:
+            target_q = None if control is None else control.particle_target_q
             wp.launch(
                 kernel=integrate_particles,
                 dim=model.particle_count,
@@ -1120,10 +1257,75 @@ class SolverBase:
                     model.gravity,
                     dt,
                     model.particle_max_velocity,
+                    target_q,
                 ],
                 outputs=[state_out.particle_q, state_out.particle_qd],
                 device=model.device,
             )
+
+    def _allocate_particle_qd_force_work(self) -> None:
+        """Allocate the non-differentiable :meth:`_particle_force_state` buffer up front.
+
+        Solvers that use :meth:`_particle_force_state` call this from ``__init__`` so that graph
+        capture never has to allocate it, like their other non-differentiable work buffers.
+        """
+        model = self.model
+        if model.particle_count:
+            self._particle_qd_force_work = wp.empty(model.particle_count, dtype=wp.vec3, device=model.device)
+
+    def _particle_force_state(self, state_in: State, control: Control | None, dt: float) -> State:
+        """Return the state that explicit particle force kernels should read.
+
+        :meth:`integrate_particles` moves kinematic particles to
+        :attr:`Control.particle_target_q <newton.Control.particle_target_q>` with velocity
+        ``(target - x) / dt``, or holds them with zero velocity. Velocity-dependent forces evaluated
+        from ``state_in.particle_qd`` would see the previous step's velocity of such a particle, so
+        its neighbors would feel its damping one step late. This returns a shallow copy of
+        ``state_in`` whose ``particle_qd`` is a solver-owned buffer holding that imposed velocity
+        for kinematic particles and ``state_in.particle_qd`` for all others; ``state_in`` itself is
+        not modified.
+
+        Args:
+            state_in: The input state of the step.
+            control: The control of the step, providing kinematic particle targets.
+            dt: The time step [s].
+
+        Returns:
+            A state to pass to the particle force kernels, or ``state_in`` when the model has no
+            particles.
+        """
+        model = self.model
+        if not model.particle_count or state_in.particle_qd is None or model.particle_flags is None:
+            return state_in
+        requires_grad = state_in.requires_grad
+        particle_qd = None if requires_grad else self._particle_qd_force_work
+        if particle_qd is None or particle_qd.shape[0] != model.particle_count:
+            # Differentiable steps use a new buffer that the tape keeps alive for the adjoint.
+            particle_qd = wp.empty(
+                model.particle_count, dtype=wp.vec3, device=model.device, requires_grad=requires_grad
+            )
+            if not requires_grad:
+                self._particle_qd_force_work = particle_qd
+        target_q = None if control is None else control.particle_target_q
+        wp.launch(
+            kernel=predict_kinematic_particle_velocities,
+            dim=model.particle_count,
+            inputs=[state_in.particle_q, state_in.particle_qd, model.particle_flags, dt, target_q],
+            outputs=[particle_qd],
+            device=model.device,
+        )
+        force_state = copy(state_in)
+        force_state.particle_qd = particle_qd
+        return force_state
+
+    def _raise_if_kinematic_particles(self) -> None:
+        """Raise ``NotImplementedError`` if any active particle sets :attr:`~newton.ParticleFlags.KINEMATIC`."""
+        model = self.model
+        if not model.particle_count or model.particle_flags is None:
+            return
+        kinematic = int(ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC)
+        if ((model.particle_flags.numpy() & kinematic) == kinematic).any():
+            raise NotImplementedError(f"{type(self).__name__} does not support ParticleFlags.KINEMATIC particles.")
 
     def reset(
         self,
@@ -1283,8 +1485,14 @@ class SolverBase:
           properties have changed.
         * ``ModelFlags.ACTUATOR_PROPERTIES``: Actuator gains, biases, limits,
           or force properties have changed.
+        * ``ModelFlags.PARTICLE_PROPERTIES``: Particle flags, masses, radii, or
+          per-particle solver attributes have changed, for example particles
+          activated or deactivated at runtime. Solvers that read these arrays
+          directly may ignore it; solvers that derive data from them refresh
+          it, on the device where possible, so that this notification can be
+          issued every step and recorded in a CUDA graph.
 
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>`
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
         returns the flags that cover an edited attribute, and
         :meth:`is_notify_model_changed_graphable` tells whether a notification
         can be captured in a CUDA graph.
@@ -1348,16 +1556,18 @@ class SolverBase:
         return ~0
 
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
-        """Update a legacy Contacts object with forces from the solver state.
+        """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        .. deprecated:: 1.7
-
-            Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
-            and pass the resulting container to :meth:`step` instead.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`,
+        implement this method. Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
+        and pass the resulting container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.
             state: Optional simulation state, used by some solvers.
+
+        Raises:
+            NotImplementedError: If the solver has no native contact detection.
         """
         raise NotImplementedError()
 

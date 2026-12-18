@@ -14,7 +14,8 @@ from functools import cache
 
 import warp as wp
 
-from ...core.joints import JointActuationType, JointCorrectionMode, JointDoFType
+from ......geometry.heightfield_recovery import heightfield_recovery_speed
+from ...core.joints import D6JointAxes, JointActuationType, JointCorrectionMode, JointDoFType
 from ...core.math import compute_body_pose_update_with_logmap, contact_wrench_matrix_from_points
 from ...core.types import mat36f, mat66f, vec6f
 from ...geometry.contacts import ContactMode
@@ -65,7 +66,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -459,6 +460,8 @@ def _load_contacts(
     contacts_model_max: wp.int32,
     contacts_wid: wp.array[wp.int32],
     contacts_cid: wp.array[wp.int32],
+    contacts_gid: wp.array[wp.vec2i],
+    shape_types: wp.array[wp.int32],
     contacts_bid_AB: wp.array[wp.vec2i],
     contacts_position_A: wp.array[wp.vec3f],
     contacts_position_B: wp.array[wp.vec3f],
@@ -530,6 +533,8 @@ def _load_contacts(
     if bid_b_global >= 0:
         velocity_previous += b_jacobian @ body_velocity_begin[bid_b_global]
     gap = contacts_gapfunc[cid][3]
+    gids = contacts_gid[cid]
+    recovery_speed = heightfield_recovery_speed(shape_types, gids[0], gids[1])
     material = contacts_material[cid]
     dt = model_time_dt[wid]
     stiffness = wp.float32(0.0)
@@ -544,7 +549,7 @@ def _load_contacts(
     normal_bias = wp.float32(0.0)
     if stiffness > 0.0:
         fraction = compute_contact_recovery_fraction(stiffness, damping, dt)
-        normal_bias = compute_contact_penetration_bias(gap, dt, fraction)
+        normal_bias = wp.max(-recovery_speed, compute_contact_penetration_bias(gap, dt, fraction))
         normal_bias -= compute_contact_velocity_target(
             wp.max(gap, 0.0), velocity_previous[2], 0.0, dt, stabilization_fraction, dead_zone
         )
@@ -554,9 +559,11 @@ def _load_contacts(
     elif use_restitution:
         # The in-kernel restitution replaces the static restitution target; the
         # bias then only recovers penetration.
-        normal_bias = compute_contact_penetration_bias(gap, dt, stabilization_fraction)
+        normal_bias = wp.max(-recovery_speed, compute_contact_penetration_bias(gap, dt, stabilization_fraction))
         restitution[destination] = wp.vec4f(gap, velocity_previous[2], material[1], dt)
     else:
+        if stabilization_fraction > 0.0:
+            gap = wp.max(gap, -recovery_speed * dt / stabilization_fraction)
         normal_bias = -compute_contact_velocity_target(
             gap, velocity_previous[2], material[1], dt, stabilization_fraction, dead_zone
         )
@@ -641,11 +648,11 @@ def _load_dynamic_rows(
     sparse_jacobian_data: wp.array[vec6f],
     sparse_dof_jacobian_data: wp.array[vec6f],
     data_joints_m_j: wp.array[wp.float32],
-    data_joints_dq_b_j: wp.array[wp.float32],
+    data_joints_h_j: wp.array[wp.float32],
     dynamic_effort_index: wp.array[wp.int32],
     effort_value_index: wp.array[wp.int32],
-    data_joints_inv_m_a: wp.array[wp.float32],
-    data_joints_dq_b_a: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
+    data_joints_h_a: wp.array[wp.float32],
     model_joints_a_j: wp.array[wp.float32],
     model_joints_k_p_j: wp.array[wp.float32],
     model_joints_dof_act_types: wp.array[wp.int32],
@@ -674,21 +681,23 @@ def _load_dynamic_rows(
         jacobian_b[row] = _load_sparse_jacobian_row(sparse_b_index[row], sparse_jacobian_data)
     source = value_index[row]
     dof = dof_index[row]
+    # NOTE: Read the inertias and momenta, since the dual problem built for the solution
+    # metrics overwrites the compliances and velocity biases with bounded values
     inertia = wp.float32(0.0)
-    velocity = wp.float32(0.0)
+    momentum = wp.float32(0.0)
     if source >= 0:
         inertia = data_joints_m_j[source]
-        velocity = data_joints_dq_b_j[source]
+        momentum = data_joints_h_j[source]
     bounded = dynamic_effort_index[row]
     if bounded >= 0:
         effort_source = effort_value_index[bounded]
-        actuator_inverse_inertia = data_joints_inv_m_a[effort_source]
-        if actuator_inverse_inertia > 0.0:
-            actuator_inertia = 1.0 / actuator_inverse_inertia
-            velocity = (inertia * velocity + actuator_inertia * data_joints_dq_b_a[effort_source]) / (
-                inertia + actuator_inertia
-            )
+        actuator_inertia = data_joints_m_a[effort_source]
+        if actuator_inertia > 0.0:
+            momentum += data_joints_h_a[effort_source]
             inertia += actuator_inertia
+    velocity = wp.float32(0.0)
+    if inertia > 0.0:
+        velocity = momentum / inertia
     effective_inertia[row] = inertia
     mode = model_joints_dof_act_types[dof]
     free_velocity[row] = velocity
@@ -702,8 +711,9 @@ def _load_dynamic_rows(
             or mode == JointActuationType.POSITION_VELOCITY_FORCE
         ):
             gradient = model_joints_k_d_j[dof] + dt * model_joints_k_p_j[dof]
-        beta = inertia * velocity
-        effort_intercept[bounded] = (beta - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[dof]
+        effort_intercept[bounded] = (momentum - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[
+            dof
+        ]
         effort_slope[bounded] = gradient
         effort_impulse_bound[bounded] = dt * model_joints_tau_j_max[dof]
 
@@ -1025,7 +1035,8 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
     The candidate twist blends the global and projected twists of the joint bodies. The exact
     joint residual at the candidate poses corrects the linearized residual of the three
     positional rows of fixed, revolute, and spherical joints, expressed in the frozen joint
-    frame of their Jacobian; the correction of the other rows relaxes to zero. A non-finite
+    frame of their Jacobian. It also corrects the locked translations of D6 joints in their
+    parent anchor frame. The correction of the other rows relaxes to zero. A non-finite
     update fails the world and stops the update of the joint.
     """
 
@@ -1037,6 +1048,7 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
         rotation_tolerance: wp.float32,
         model_joints_wid: wp.array[wp.int32],
         model_joints_dof_type: wp.array[wp.int32],
+        model_joints_d6_axes: wp.array[D6JointAxes],
         model_joints_coords_offset: wp.array[wp.int32],
         model_joints_dofs_offset: wp.array[wp.int32],
         model_joints_kinematic_cts_offset: wp.array[wp.int32],
@@ -1128,6 +1140,8 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
         )
         wp.static(make_write_joint_data(correction))(
             dof_type,
+            model_joints_d6_axes,
+            jid,
             row_begin,
             model_joints_dofs_offset[jid],
             model_joints_coords_offset[jid],
@@ -1151,6 +1165,11 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
             frozen_separation = wp.quat_rotate_inv(frozen_frame, separation)
             for axis in range(3):
                 candidate_residual[row_begin + axis] = frozen_separation[axis]
+        position_rows = int(0)
+        if full_position_block:
+            position_rows = 3
+        elif dof_type == JointDoFType.D6:
+            position_rows = 3 - model_joints_d6_axes[jid].linear_count
 
         # Update the multipliers of the joint rows, and the multiplier impulses on its bodies
         residual_max = wp.float32(0.0)
@@ -1175,8 +1194,17 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
                 joint_rotation_dead_zone,
             )
             feedback_residual = linear_residual
-            if full_position_block and row - row_begin < 3:
+            if row - row_begin < position_rows:
                 feedback_residual = candidate_residual[row]
+                if dof_type == JointDoFType.D6:
+                    # Keep the bounded recovery and add only the geometric
+                    # error beyond the unbounded first-order prediction.
+                    raw_linear_residual = frozen_residual[row]
+                    if bid_a >= 0:
+                        raw_linear_residual += dt * wp.dot(row_jacobian_a, twist_a)
+                    if bid_b >= 0:
+                        raw_linear_residual += dt * wp.dot(row_jacobian_b, twist_b)
+                    feedback_residual = linear_residual + candidate_residual[row] - raw_linear_residual
             defect = proximal_defect[row]
             defect += proximal_relaxation * (feedback_residual - linear_residual - defect)
             update_residual = linear_residual + defect
