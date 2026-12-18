@@ -5,6 +5,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -13,6 +14,7 @@ import newton
 from newton._src.solvers.kamino._src.core.types import vec6f
 from newton._src.solvers.kamino._src.linalg.core import DenseLinearOperatorData, DenseSquareMultiLinearInfo
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm_solver import LLTBlockedRCMSolver
+from newton._src.solvers.kamino._src.solvers.scc import sparse
 from newton._src.solvers.kamino._src.solvers.scc.sparse import (
     _build_sparse_bilateral_pairs,
     _build_sparse_bilateral_row_nzb_topology,
@@ -46,6 +48,45 @@ def _assemble(
 class TestKaminoSparseTopology(NewtonTestCase):
     def setUp(self):
         setup_test_output(self)
+
+    def test_reuse_identical_bilateral_layouts(self):
+        """Reuse grouping for matching layouts and preserve pair order and offsets."""
+
+        def ints(values):
+            return wp.array(values, dtype=wp.int32, device="cpu")
+
+        coords = [(1, 6), (0, 0), (0, 6), (1, 0), (2, 0)]
+        first_pairs = [(0, 0, 1, 3, 3, 5), (0, 0, 1, 4, 4, 2)]
+        cases = (
+            (coords, 2, [(1, 0, 1, 8, 10, 12), (1, 0, 1, 9, 11, 9)], 2),
+            (coords[::-1], 2, [(1, 0, 1, 9, 11, 13), (1, 0, 1, 8, 12, 10)], 4),
+            (coords, 1, [], 2),
+        )
+        for second_coords, second_joint_count, second_pairs, grouped_count in cases:
+            with self.subTest(coords=second_coords, joint_count=second_joint_count):
+                jacobian = SimpleNamespace(
+                    nzb_start=ints([2, 9, 14]),
+                    nzb_coords=ints([(-1, -1)] * 2 + coords + [(-1, -1)] * 2 + second_coords),
+                )
+                problem = SimpleNamespace(
+                    delassus=SimpleNamespace(constraint_jacobian=jacobian),
+                    data=SimpleNamespace(njc=ints([2, second_joint_count])),
+                )
+                path = SimpleNamespace(
+                    device=wp.get_device("cpu"),
+                    jacobians=SimpleNamespace(joint_constraint_nzb_count=ints([5, 5])),
+                    model=SimpleNamespace(info=SimpleNamespace(bodies_offset=ints([3, 8, 10]))),
+                )
+                with mock.patch.object(sparse, "group_bilateral_pairs", wraps=group_bilateral_pairs) as group:
+                    _build_sparse_bilateral_pairs(path, problem)
+
+                expected_pairs = first_pairs + second_pairs
+                actual_pairs = np.stack([array.numpy() for array in path.bilateral_nzb_pairs], axis=1)
+                np.testing.assert_array_equal(actual_pairs, expected_pairs)
+                np.testing.assert_array_equal(
+                    path.bilateral_entry_starts.numpy(), list(range(0, len(expected_pairs) + 1, 2))
+                )
+                self.assertEqual(len(group.call_args.args[0][0]), grouped_count)
 
     def test_preserve_block_order_across_worlds(self):
         """Preserve block ordering, bounded rows, and empty worlds in cached topology."""
