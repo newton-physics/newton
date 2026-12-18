@@ -5184,12 +5184,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         Shape [nworld, npair], dtype int32."""
         self.mjc_actuator_to_newton_actuator: wp.array2d[wp.int32] | None = None
-        """Mapping from MuJoCo ``[world, actuator]`` to Newton ``mujoco:actuator`` row index.
+        """Mapping from MuJoCo ``[world, actuator]`` to Newton ``mujoco:actuator`` row.
 
-        Entries are ``-1`` for synthesized ``JOINT_TARGET`` drives that were created from joint
-        target modes without an authored ``mujoco:actuator`` row.
+        A value of -1 marks a ``JOINT_TARGET`` actuator without an authored ``mujoco:actuator`` row.
 
-        Shape ``[nworld, nu]``, dtype ``int32``."""
+        Shape [nworld, nu], dtype int32."""
         self.body_free_qd_start: wp.array[wp.int32] | None = None
         """Per-body mapping to the free-joint qd_start index (or -1 if not free)."""
 
@@ -7937,10 +7936,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "flex particles into world 0."
                 )
 
-        actuator_world_rows: tuple[np.ndarray, np.ndarray] | None = None
         # Validate model compatibility with separate_worlds mode
         if separate_worlds:
-            actuator_world_rows = self._validate_model_for_separate_worlds(model, particle_world)
+            self._validate_model_for_separate_worlds(model, particle_world)
             if self.enable_sleeping and model.world_count > 1:
                 dofs_per_world = model.joint_dof_count // model.world_count
                 joint_qd = model.joint_qd.numpy().reshape(model.world_count, dofs_per_world)
@@ -10168,6 +10166,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dtype=wp.int32,
                 device=model.device,
             )
+            # Global and unmapped (-1) rows are the same in every world.
+            actuator_rows = np.tile(actuator_custom_attr_idx, (model.world_count if separate_worlds else 1, 1))
+            actuator_world = get_custom_attribute("actuator_world")
+            if len(actuator_rows) > 1 and actuator_world is not None:
+                world_rows = np.flatnonzero(actuator_world >= 0)
+                world_rows = world_rows[np.argsort(actuator_world[world_rows], kind="stable")]
+                world_rows = world_rows.reshape(len(actuator_rows), -1)
+                rank = np.zeros(len(actuator_world), dtype=np.int32)
+                rank[world_rows] = np.arange(world_rows.shape[1])
+                per_world = actuator_custom_attr_idx >= 0
+                per_world[per_world] = actuator_world[actuator_custom_attr_idx[per_world]] >= 0
+                actuator_rows[:, per_world] = world_rows[:, rank[actuator_custom_attr_idx[per_world]]]
+            self.mjc_actuator_to_newton_actuator = wp.array(actuator_rows, dtype=wp.int32, device=model.device)
         else:
             self.mjc_actuator_ctrl_source = None
             self.mjc_actuator_to_newton_idx = None
@@ -10175,6 +10186,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mjc_actuator_to_target_q_axis_idx = None
             self.mjc_actuator_to_newton_ball_jnt = None
             self.mjc_actuator_to_newton_actuator_idx = None
+            self.mjc_actuator_to_newton_actuator = None
             self._mjc_actuator_effort_limited = None
 
         # MuJoCo has no prescribed DOFs. A weld to the world without stiffness or damping
@@ -10611,29 +10623,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         else:
                             mjc_pair_to_newton_pair_np[:, mjc_pair_index] = world_rows[:, pair_row_rank[newton_pair]]
                 self.mjc_pair_to_newton_pair = wp.array(mjc_pair_to_newton_pair_np, dtype=wp.int32)
-
-            # Create mjc_actuator_to_newton_actuator: MuJoCo[world, actuator] -> Newton mujoco:actuator row
-            nu = self.mj_model.nu
-            mjc_actuator_to_newton_actuator_np = np.full((nworld, nu), -1, dtype=np.int32)
-            if nu > 0:
-                if nworld <= 1:
-                    mjc_actuator_to_newton_actuator_np[0, :] = actuator_custom_attr_idx
-                elif actuator_world_rows is not None:
-                    actuator_world_np, world_rows = actuator_world_rows
-                    row_rank = np.full(len(actuator_world_np), -1, dtype=np.int32)
-                    if world_rows.shape[1] > 0:
-                        row_rank[world_rows] = np.arange(world_rows.shape[1], dtype=np.int32)
-                    for mjc_act, newton_act in enumerate(actuator_custom_attr_idx):
-                        row = int(newton_act)
-                        if row < 0:
-                            continue
-                        if int(actuator_world_np[row]) < 0:
-                            mjc_actuator_to_newton_actuator_np[:, mjc_act] = row
-                        else:
-                            rank = int(row_rank[row])
-                            if rank >= 0:
-                                mjc_actuator_to_newton_actuator_np[:, mjc_act] = world_rows[:, rank]
-            self.mjc_actuator_to_newton_actuator = wp.array(mjc_actuator_to_newton_actuator_np, dtype=wp.int32)
 
             if separate_worlds:
                 nworld = model.world_count
@@ -12778,9 +12767,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return np.arange(model.world_count)
         return np.array([self._option_world])
 
-    def _validate_model_for_separate_worlds(
-        self, model: Model, particle_world: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    def _validate_model_for_separate_worlds(self, model: Model, particle_world: np.ndarray) -> None:
         """Validate that the Newton model is compatible with MuJoCo's separate_worlds mode.
 
         MuJoCo's separate_worlds mode creates identical copies of a single MuJoCo model
@@ -12800,11 +12787,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Args:
             model: The Newton model to validate.
             particle_world: World index of each particle, or empty without flexes.
-
-        Returns:
-            ``(actuator_world, rows)`` when ``world_count > 1`` and ``model.mujoco.actuator_world``
-            is present, where ``rows`` has shape ``[world_count, rows_per_world]`` in authored
-            order; ``None`` otherwise.
 
         Raises:
             ValueError: If the model is not compatible with separate_worlds mode.
@@ -12863,9 +12845,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Skip homogeneity checks for single-world models
         if world_count <= 1:
-            return None
+            return
 
-        actuator_world_rows: tuple[np.ndarray, np.ndarray] | None = None
         actuator_world_attribute = getattr(model.mujoco, "actuator_world", None)
         if actuator_world_attribute is not None:
             # Group once in actuator order; these fields are not batched by MuJoCo-Warp.
@@ -12885,7 +12866,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             f"(mujoco:{name}) across worlds."
                         )
             dcmotor.validate_worlds(model, rows, dcmotor_type=SolverMuJoCo.CtrlType.DCMOTOR)
-            actuator_world_rows = (actuator_world, rows)
 
         # --- Check entity count homogeneity ---
         # Count entities per world (excluding global shapes)
@@ -13181,5 +13161,3 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "SolverMuJoCo requires homogeneous worlds. "
                             f"Fixed tendon layout, joint/DoF targets, or coefficients in world {w} differ from world 0."
                         )
-
-        return actuator_world_rows

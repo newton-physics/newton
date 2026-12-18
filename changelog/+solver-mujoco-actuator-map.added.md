@@ -1,1 +1,1 @@
-Expose `SolverMuJoCo.mjc_actuator_to_newton_actuator` (`[nworld, nu]`) mapping compiled MuJoCo actuators to per-world `mujoco:actuator` rows, and use it in control and actuator-property synchronization across worlds.
+Add `SolverMuJoCo.mjc_actuator_to_newton_actuator`, the per-world mapping from MuJoCo actuators to `mujoco:actuator` rows.
