@@ -728,6 +728,29 @@ def _flood_regions(
     )
 
 
+@wp.kernel(enable_backward=False)
+def _mark_pairs(count: wp.array[int], frozen_bodies: wp.array[int], frame: _PatchFrame, pair_end: wp.array[int]):
+    """Flag the sorted contacts that start a body pair :func:`_build` must grow."""
+    start = wp.tid()
+    end = wp.min(count[0], frame.center.shape[0])
+    first = int(0)
+    if start < end and (start == 0 or frame.keys[start - 1] != frame.keys[start]):
+        if frame.keys[start] != wp.int64(0x7FFFFFFFFFFFFFFF):
+            # Frozen pairs carry their history in :func:`_carry_frozen_pairs`.
+            if not _pair_frozen(frozen_bodies, frame, start) or frame.carry_failed[start] != 0:
+                first = 1
+    pair_end[start] = first
+
+
+@wp.kernel(enable_backward=False)
+def _list_pairs(pair_end: wp.array[int], pair_start: wp.array[int]):
+    """Store each flagged pair start at its rank in the inclusive scan of the flags."""
+    i = wp.tid()
+    rank = pair_end[i]
+    if rank != wp.where(i > 0, pair_end[i - 1], 0):
+        pair_start[rank - 1] = i
+
+
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
 # branch saves when a batch of small worlds floods every pair here.
@@ -743,29 +766,27 @@ def _build(
     previous_q: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
     shape_radius: wp.array[float],
-    frozen_bodies: wp.array[int],
     frame: _PatchFrame,
     prev: _PatchFrame,
     patches: FrictionPatches,
     flooded: int,
     contact_surface_velocity: wp.array[wp.vec3],
     dt: float,
+    pair_end: wp.array[int],
+    pair_start: wp.array[int],
 ):
-    """One thread per sorted body pair; writes disjoint current/previous records.
+    """One thread per sorted body pair listed by :func:`_list_pairs`; writes disjoint current/previous records.
     Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
     With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
     failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
     member range and farthest member are stored. Other pairs flood here.
     """
-    start = wp.tid()
+    pair = wp.tid()
+    if pair >= pair_end[pair_end.shape[0] - 1]:
+        return
+    start = pair_start[pair]
     end = wp.min(count[0], frame.center.shape[0])
-    if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
-        return
     key = frame.keys[start]
-    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
-        return
-    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
-        return
     stop = start + 1
     while stop < end and frame.keys[stop] == key:
         stop += 1
@@ -1547,6 +1568,13 @@ class _FrictionPatchState:
         self._flood_pair_list = wp.zeros(pair_capacity, dtype=int, device=device)
         self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
+        # Body pair starts in sorted order, so ``_build`` launches no idle warps between pairs.
+        self._pair_end = wp.zeros(capacity, dtype=int, device=device)
+        self._pair_start = wp.zeros(capacity, dtype=int, device=device)
+        self._pair_scan = {}
+        if device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+            size = wp.utils.array_scan_temp_storage_size(capacity, int, device)
+            self._pair_scan["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=device)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
 
@@ -1733,6 +1761,19 @@ class _FrictionPatchState:
                 device=model.device,
             )
         wp.launch(
+            _mark_pairs,
+            dim=self.capacity,
+            inputs=[
+                contacts.rigid_contact_count,
+                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
+                self.current,
+                self._pair_end,
+            ],
+            device=model.device,
+        )
+        wp.utils.array_scan(self._pair_end, self._pair_end, inclusive=True, **self._pair_scan)
+        wp.launch(_list_pairs, dim=self.capacity, inputs=[self._pair_end, self._pair_start], device=model.device)
+        wp.launch(
             _build,
             dim=self.capacity,
             inputs=[
@@ -1741,13 +1782,14 @@ class _FrictionPatchState:
                 self.previous_q,
                 model.shape_transform,
                 model.shape_collision_radius,
-                frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
                 self.current,
                 self.previous,
                 self.view,
                 int(flooded),
                 contacts.rigid_contact_surface_velocity,
                 dt,
+                self._pair_end,
+                self._pair_start,
             ],
             device=model.device,
         )
