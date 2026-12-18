@@ -46,8 +46,7 @@ GPU Memory
 Newton has no fixed GPU memory requirement: memory use depends on the scene
 and grows roughly linearly with the number of worlds. Each process also needs
 a fixed amount for the CUDA context and compiled kernels, typically under
-1 GiB. The table below gives rough figures for typical scenes, measured as the
-peak device memory of the whole process with ``--viewer null``. Treat them as
+1 GiB. The table below gives rough figures for typical scenes. Treat them as
 orders of magnitude; they change with solver settings and between versions.
 
 .. list-table::
@@ -64,8 +63,8 @@ orders of magnitude; they change with solver settings and between versions.
      - ~0.4 MiB
      - 16,384 worlds: ~6.5 GiB
    * - Cloth and robot: Franka arm and a 6.4k-vertex T-shirt with
-       :class:`~solvers.SolverVBD` (the ``cloth_franka`` scene, one copy per
-       world)
+       :class:`~solvers.SolverVBD` (the single-world ``cloth_franka`` scene,
+       copied with :meth:`ModelBuilder.replicate`)
      - ~0.7 GiB
      - ~55 MiB
      - 256 worlds: ~14 GiB
