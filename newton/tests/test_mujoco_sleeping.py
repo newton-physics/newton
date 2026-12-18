@@ -136,11 +136,13 @@ class TestMuJoCoSleeping(unittest.TestCase):
         return state_0, state_1
 
     def test_sleeping_disabled_by_default(self):
-        _, solver, *_ = self._make_sim()
+        model, solver, *_ = self._make_sim()
         sleep_bit = int(solver._mujoco.mjtEnableBit.mjENBL_SLEEP)
 
         self.assertFalse(solver.enable_sleeping)
         self.assertEqual(int(solver.mj_model.opt.enableflags) & sleep_bit, 0)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "nvmax is deprecated"):
+            self.assertEqual(solver.nvmax, model.joint_dof_count)
 
     def test_sleeping_configuration_reaches_mujoco_warp(self):
         _, solver, *_ = self._make_sim(enable_sleeping=True, sleep_tolerance=0.025)

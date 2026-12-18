@@ -780,14 +780,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._update_data_interval = value
 
     @property
-    def nvmax(self) -> int | None:
-        """The ``nvmax`` value passed to the constructor.
+    def nvmax(self) -> int:
+        """The ``nvmax`` value passed to the constructor, or the MuJoCo DOF count if none was.
 
         .. deprecated:: 1.10
             Reading or assigning this attribute warns; MuJoCo Warp ignores ``nvmax``.
         """
         warnings.warn(_NVMAX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        return self._nvmax
+        return self.mj_model.nv if self._nvmax is None else self._nvmax
 
     @nvmax.setter
     def nvmax(self, value: int | None) -> None:
