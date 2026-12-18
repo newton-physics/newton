@@ -8,6 +8,8 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
+from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
 from newton._src.solvers.kamino._src.solvers.scc.kernels import _compute_scc_status_residuals
 from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
     COMPACT_SCHUR_PGS_BLOCK_DIM,
@@ -22,11 +24,14 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
     _prepare_full_sparse_unilateral_schur as kernel,
 )
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCStatus
+from newton.tests.kamino import setup_test_output, setup_tests
 from newton.tests.kamino.utils.make import make_row_storage
+from newton.tests.unittest_utils import NewtonTestCase
 
 
-class TestKaminoCompactSchur(unittest.TestCase):
+class TestKaminoCompactSchur(NewtonTestCase):
     def setUp(self):
+        setup_test_output(self)
         if not wp.get_cuda_device_count():
             self.skipTest("Compact tile and warp kernels require CUDA")
         self.device = wp.get_cuda_devices()[0]
@@ -159,6 +164,14 @@ class TestKaminoCompactSchur(unittest.TestCase):
                     "enable_compact_schur": True,
                     "block_iteration": 0,
                 }
+                # No decoupled joint rows
+                data.update(
+                    zip(
+                        ("has_coupled_rows", "coupled_row", "coupled_coef", "jacobian_row_scale"),
+                        SparseDecoupledRows(self.device).disabled_inputs(data["problem_P"]),
+                        strict=True,
+                    )
+                )
                 results = []
                 for kernels in (
                     (_solve_scc_sparse_inequalities_pgs_cooperative,),
@@ -196,7 +209,10 @@ class TestKaminoCompactSchur(unittest.TestCase):
                     np.testing.assert_array_equal(results[1][0][inactive], initial[inactive])
 
 
-class TestKaminoSmallBilateralInverse(unittest.TestCase):
+class TestKaminoSmallBilateralInverse(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_matches_dense_solve(self):
         """Invert partial-tile blocks and apply them, keeping the old solution for inactive worlds."""
         if not wp.get_cuda_device_count():
@@ -256,9 +272,19 @@ class TestKaminoSmallBilateralInverse(unittest.TestCase):
         np.testing.assert_allclose(lambdas.numpy(), scale * expected, rtol=1e-4, atol=1e-4)
 
 
-class TestKaminoFullSchurAssembly(unittest.TestCase):
+class TestKaminoFullSchurAssembly(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_dense_oracle(self):
         """Cover mixed row types, capacity boundaries, and inactive worlds."""
+        self._check_dense_oracle(decoupled=False)
+
+    def test_dense_oracle_with_decoupled_joint_rows(self):
+        """Add the joint-space couplings of decoupled bounded joint rows to the compact operator and velocities."""
+        self._check_dense_oracle(decoupled=True)
+
+    def _check_dense_oracle(self, decoupled: bool):
         rng = np.random.default_rng(123)
         cases = [
             (33, 3, 2, 2, 16),
@@ -301,6 +327,9 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 "compact_q",
                 "body_space",
                 "solution_lambdas",
+                "coupled_row",
+                "coupled_coef",
+                "jacobian_row_scale",
             )
         }
         expected_s, expected_q = [], []
@@ -357,11 +386,31 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
             p, vf, eta, lambdas, q = rng.normal(size=(5, n + nu)).astype(np.float32)
             body = rng.normal(size=12).astype(np.float32)
             schur = rng.normal(size=n * stride).astype(np.float32)
+            # With decoupling, each bounded row couples to a joint dynamics row and to another
+            # bounded row, relative to their entries of the row-scaled impulses.
+            coupled_row = np.full((n + nu, 2), -1, dtype=np.int32)
+            coupled_coef = np.zeros((n + nu, 2), dtype=np.float32)
+            row_scale = np.ones(n + nu, dtype=np.float32)
+            if decoupled:
+                row_scale = rng.uniform(0.01, 1.5, size=n + nu).astype(np.float32)
+                for row in range(nb):
+                    coupled_row[n + row, 0] = row % n
+                    if row ^ 1 < nb:
+                        coupled_row[n + row, 1] = n + (row ^ 1)
+                    coupled_coef[n + row] = rng.normal(size=2) * (coupled_row[n + row] >= 0)
+            coupling = np.zeros((nu, nu))
+            coupled_velocity = np.zeros(nu)
+            for row in range(nb):
+                for col, coef in zip(coupled_row[n + row], coupled_coef[n + row], strict=True):
+                    if col >= 0:
+                        coupled_velocity[row] += coef * row_scale[col] * lambdas[col]
+                    if col >= n:
+                        coupling[row, col - n] += coef * row_scale[col]
             expected_matrix, expected_velocity = schur.copy(), q.copy()
             if 0 < nu <= 512 and nu * nu <= n * stride:
-                operator = (weighted @ jacobian.T) * p[None, n:] + np.diag(eta[n:])
+                operator = (weighted @ jacobian.T) * p[None, n:] + np.diag(eta[n:]) + coupling
                 expected_matrix[: nu * nu] -= operator.T.ravel()
-                expected_velocity[n:] = weighted @ body + eta[n:] * lambdas[n:] + vf[n:]
+                expected_velocity[n:] = weighted @ body + eta[n:] * lambdas[n:] + vf[n:] + coupled_velocity
             expected_s.extend(expected_matrix)
             expected_q.extend(expected_velocity)
             for name, values in (
@@ -372,13 +421,18 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 ("compact_q", q),
                 ("body_space", body),
                 ("compact_schur", schur),
+                ("coupled_row", coupled_row),
+                ("coupled_coef", coupled_coef),
+                ("jacobian_row_scale", row_scale),
             ):
                 data[name].extend(values)
 
         for device in wp.get_devices():
-            arrays = {}
+            arrays = {"has_coupled_rows": wp.bool(decoupled)}
             for arg in kernel.adj.args:
                 name = arg.label
+                if name in arrays:
+                    continue
                 if name == "workers_per_world":
                     arrays[name] = 128
                 else:
@@ -406,7 +460,10 @@ class TestKaminoFullSchurAssembly(unittest.TestCase):
                 reference_s, reference_q = actual_s, actual_q
 
 
-class TestSCCResiduals(unittest.TestCase):
+class TestSCCResiduals(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
     def test_cooperative_matches_serial(self):
         """Preserve all status fields across ragged worlds and constraint types."""
         if not wp.get_cuda_device_count():
@@ -483,3 +540,9 @@ class TestSCCResiduals(unittest.TestCase):
                 residual = abs(velocities[vector_offsets[2]])
                 self.assertEqual(outputs[1]["r_b"][2], residual)
                 self.assertEqual(outputs[1]["r_d"][2], residual)
+
+
+if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
+    unittest.main()

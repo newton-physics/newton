@@ -10,13 +10,14 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
 
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
-from ..utils.deprecation import deprecate_nonkeyword_arguments
+from ..utils.color import ColorSpace, color_linear_to_srgb
+from ..utils.texture import _read_texture_file, _TextureLoadError, linear_texture_to_srgb
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,120 @@ except ImportError:
     Usd = None
     UsdGeom = None
     UsdShade = None
+
+
+# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
+# material is given this rather than left for ModelBuilder's per-shape debug palette, which
+# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
+# match the colours that are resolved from a material.
+_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
+# Slack for UVs that overshoot the outer tile bounds slightly, such as u = -1e-5 from an exporter.
+_UDIM_UV_TOLERANCE = 1.0e-4
+# Roundoff slack when choosing tiles, so UVs inside a tile near its edge never select a neighbor.
+_UDIM_TILE_EPSILON = 1.0e-6
+
+
+class _UdimTexture(NamedTuple):
+    """An authored texture whose concrete files depend on the mesh's transformed UVs."""
+
+    path: str
+    color_space: ColorSpace
+
+    def apply_to(self, meshes: Sequence[Mesh], sample_uvs: Sequence[np.ndarray | None] | None = None) -> set[int]:
+        """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform.
+
+        Args:
+            meshes: Meshes whose material uses this texture.
+            sample_uvs: Per-mesh UVs that choose the tiles for a mesh carrying no UVs, for example
+                because the caller did not request them, or ``None``.
+
+        Returns:
+            The ``id`` of each mesh that received the atlas. The others keep no texture.
+        """
+        tol, eps = _UDIM_UV_TOLERANCE, _UDIM_TILE_EPSILON
+        spans = []
+        for index, mesh in enumerate(meshes):
+            uvs = mesh.uvs if mesh.uvs is not None or sample_uvs is None else sample_uvs[index]
+            if uvs is None or len(uvs) == 0:
+                logger.debug("Skipping UDIM texture %s for a mesh without UVs.", self.path)
+                continue
+            matrix = np.asarray(mesh.texture_transform)
+            uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2) @ matrix[:, :2].T + matrix[:, 2]
+            lower, upper = uv.min(axis=0), uv.max(axis=0)
+            if not (np.all(lower >= -tol) and upper[0] <= 10 + tol and upper[1] <= 1 + tol):
+                logger.warning("Skipping UDIM texture %s: mesh UVs extend outside tiles 1001-1010.", self.path)
+                continue
+            # A right edge exactly on an integer still belongs to the tile on its left.
+            left = min(9, max(0, math.floor(lower[0] + eps)))
+            right = max(left, min(9, math.ceil(upper[0] - eps) - 1))
+            spans.append((mesh, range(left, right + 1)))
+
+        textured = set()
+        if spans:
+            atlas = self._build_atlas(sorted({column for _, span in spans for column in span}))
+            if atlas is not None:
+                image, first, count, missing = atlas
+                for mesh, span in spans:
+                    if missing.isdisjoint(span):
+                        matrix = np.array(mesh.texture_transform)
+                        matrix[0, 2] -= first
+                        matrix[0] /= count
+                        mesh.texture_transform = matrix
+                        mesh.texture = image
+                        textured.add(id(mesh))
+        return textured
+
+    def _build_atlas(self, columns: list[int]) -> tuple[np.ndarray, int, int, set[int]] | None:
+        """Load the given tile columns into one read-only horizontal image.
+
+        Returns:
+            The image, its first column, its column count, and the columns that failed to load,
+            or ``None`` if no tile loaded.
+        """
+        first = columns[0]
+        count = columns[-1] - first + 1
+        atlas = None
+        missing = set()
+        mismatched = []
+        for column in columns:
+            tile = UsdShade.UdimUtils.ReplaceUdimPattern(self.path, str(1001 + column))
+            # A tile that fails to load is skipped asset content, so it is logged rather than warned.
+            try:
+                pixels = _read_texture_file(tile)
+            except _TextureLoadError as exc:
+                logger.warning("Skipping UDIM tile for meshes that sample it: %s", exc)
+                pixels = None
+            if pixels is None:
+                missing.add(column)
+                continue
+            if atlas is None:
+                h, w = pixels.shape[:2]
+                scale = min(1.0, 4096 / max(w * count, h))
+                width, height = max(1, int(w * scale)), max(1, int(h * scale))
+                atlas = np.zeros((height, width * count, 4), dtype=np.uint8)
+            elif pixels.shape[:2] != (h, w):
+                mismatched.append(tile)
+            if pixels.shape[:2] != (height, width):
+                from PIL import Image
+
+                pixels = np.asarray(Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS))
+            x = (column - first) * width
+            atlas[:, x : x + width] = (
+                linear_texture_to_srgb(pixels) if self.color_space == ColorSpace.LINEAR else pixels
+            )
+
+        if mismatched:
+            logger.warning(
+                "UDIM tiles %s differ in size from the first loaded tile of %s; resampling them to %dx%d.",
+                ", ".join(mismatched),
+                self.path,
+                width,
+                height,
+            )
+        if atlas is None:
+            return None
+        atlas.setflags(write=False)
+        return atlas, first, count, missing
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
@@ -281,7 +396,6 @@ def get_mesh(
 ) -> tuple[Mesh, np.ndarray | None, np.ndarray]: ...
 
 
-@deprecate_nonkeyword_arguments
 def get_mesh(
     source: Usd.Prim | Usd.Stage | str | os.PathLike[str] | None = None,
     *,
@@ -316,6 +430,8 @@ def get_mesh(
     not evaluated or retained; viewers receive final triangles and normals.
     Use ``load_normals=False`` for geometry-only loading without normal-driven
     vertex splitting.
+
+    When the mesh has faces, points that no face references are dropped.
 
     Example:
 
@@ -402,9 +518,9 @@ def get_mesh(
             ``source_point_indices`` is an int32 array with one entry per output
             vertex, indexing the original USD ``points`` array. Split vertices
             repeat their source point index; an unchanged vertex layout returns
-            ``arange(point_count)``. This lets
-            callers map other per-point data, such as bind poses, to the loaded
-            mesh. Only supported for a single ``UsdGeom.Mesh`` prim with no
+            ``arange(point_count)`` without the points that no face references.
+            This lets callers map other per-point data, such as bind poses, to
+            the loaded mesh. Only supported for a single ``UsdGeom.Mesh`` prim with no
             ``root_path``.
 
             .. experimental::
@@ -731,6 +847,24 @@ def get_mesh(
             uvs = uvs[vertex_indices]
         faces = np.arange(len(vertex_indices), dtype=np.int32).reshape(-1, 3)
 
+    # Points no face references would enter hulls and bounds. Mesh rejects invalid indices below.
+    if faces.size and faces.min() >= 0 and faces.max() < len(points):
+        used = np.zeros(len(points), dtype=bool)
+        used[faces] = True
+        if not used.all():
+            if normals is not None and len(normals) == len(points):
+                normals = normals[used]
+            if (
+                uvs is not None
+                and len(uvs) == len(points)
+                and not (preserve_facevarying_uvs and uvs_interpolation == UsdGeom.Tokens.faceVarying)
+            ):
+                uvs = uvs[used]
+            if return_source_point_indices:
+                source_point_indices = source_point_indices[used]
+            points = points[used]
+            faces = (np.cumsum(used, dtype=np.int32) - 1)[faces]
+
     if return_uv_indices and uvs is not None and uv_indices is None:
         uv_indices = faces.reshape(-1)
 
@@ -741,6 +875,7 @@ def get_mesh(
         )
 
     material_props = resolve_material_properties_for_prim(prim) if load_visual_materials else {}
+    texture = material_props.get("texture")
 
     visual_topology = points is not source_points
     mesh_out = Mesh(
@@ -752,13 +887,17 @@ def get_mesh(
         compute_inertia=compute_inertia and not visual_topology,
         color=material_props.get("color"),
         opacity=material_props.get("opacity"),
-        texture=material_props.get("texture"),
+        texture=None if isinstance(texture, _UdimTexture) else texture,
         metallic=material_props.get("metallic"),
         roughness=material_props.get("roughness"),
         texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         if material_props.get("texture_transform") is None
         else material_props["texture_transform"],
     )
+    if isinstance(texture, _UdimTexture):
+        # The tiles depend on the material's UVs even when the caller does not request them.
+        sample_uvs = [_udim_sample_uvs(prim)] if uvs is None and not load_uvs else None
+        texture.apply_to([mesh_out], sample_uvs)
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
 
@@ -1525,6 +1664,31 @@ def _resolve_material_uv_primvar_name(prim: Usd.Prim) -> str | None:
         if name:
             return name
     return None
+
+
+def _udim_sample_uvs(prim: Usd.Prim) -> np.ndarray | None:
+    """Return the material-selected UVs that the mesh's faces reference, without loading them onto a mesh.
+
+    UDIM tile selection uses these when the caller does not load UVs. Per-point UVs that no face
+    references are dropped, as UV loading drops them, so they cannot widen the tile span.
+
+    Args:
+        prim: Mesh prim whose UVs choose the tiles.
+
+    Returns:
+        UV coordinates with shape (N, 2), or ``None`` if the mesh has no UV primvar.
+    """
+    primvar = _find_uv_primvar(prim)
+    values = primvar.ComputeFlattened() if primvar else None
+    if values is None:
+        return None
+    uvs = np.asarray(values, dtype=np.float64).reshape(-1, 2)
+    if primvar.GetInterpolation() in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
+        indices = UsdGeom.Mesh(prim).GetFaceVertexIndicesAttr().Get()
+        if indices is not None and len(indices) > 0:
+            indices = np.asarray(indices)
+            uvs = uvs[np.unique(indices[(indices >= 0) & (indices < len(uvs))])]
+    return uvs
 
 
 def _find_uv_primvar(prim: Usd.Prim):

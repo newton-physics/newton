@@ -158,23 +158,22 @@ class _SimulationCopy:
         deterministic: bool,
         color: tuple[float, float, float],
     ):
-        """Build the scene on a ground plane with its shapes tinted ``color`` and create the solver and pipeline."""
+        """Build the scene on a ground plane with its shapes tinted ``color`` and create the solver and pipeline.
+
+        Tints ``scene`` in place.
+        """
         self.layer_id = layer_id
+        scene.shape_color = [color] * scene.shape_count
+        scene.shape_opacity = [COPY_OPACITY] * scene.shape_count
         builder = newton.ModelBuilder()
         # The ground plane takes its gap from this builder.
         builder.rigid_gap = scene.rigid_gap
-        builder.replicate(scene, 1)
-        for shape in range(builder.shape_count):
-            builder.shape_color[shape] = color
-            builder.shape_opacity[shape] = COPY_OPACITY
         builder.add_ground_plane()
+        builder.replicate(scene, 1)
         self.model = builder.finalize()
-        self.solver = SolverSteel(
-            self.model,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
-            **solver_options,
-        )
-        self.collision_pipeline = newton.CollisionPipeline(self.model, deterministic=deterministic)
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+        self.solver = SolverSteel(self.model, deterministic=mode, **solver_options)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, deterministic=mode)
         self.contacts = self.collision_pipeline.contacts()
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()

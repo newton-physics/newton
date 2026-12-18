@@ -11,7 +11,8 @@ import warp as wp
 
 import newton
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.unittest_utils import NewtonTestCase
 
 _TIME_STEP = 0.01
 _ROD_BACKENDS = ("lox", "scc", "padmm")
@@ -81,7 +82,7 @@ def _linearly_implicit_twist_reference(
 
 
 def _make_config(backend: str) -> SolverKamino.Config:
-    config = SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False)
+    config = SolverKamino.Config(dynamics_solver=backend)
     if backend == "lox":
         config.lox.max_iterations = 80
     return config
@@ -146,11 +147,13 @@ def _run_rod_cases(cases: list[dict[str, float | str]], device: wp.DeviceLike, b
     return state_next.body_qd.numpy()
 
 
-class TestSolverKaminoRods(unittest.TestCase):
+class TestSolverKaminoRods(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
+
+        setup_test_output(self)
 
     def _step_rod(
         self, model: newton.Model, backend: str, body_q=None, body_qd=None, control: newton.Control | None = None
@@ -256,7 +259,11 @@ class TestSolverKaminoRods(unittest.TestCase):
                     body_poses=SolverKamino.ResetConfig.Preserve(),
                     body_velocities=SolverKamino.ResetConfig.Preserve(),
                 )
+                reference_q = state_previous.joint_q.numpy()
+                reference_q[3:7] *= -1.0
+                state_previous.joint_q.assign(reference_q)
                 solver.reset(state_previous, config=reset_config)
+                np.testing.assert_allclose(state_previous.joint_q.numpy()[3:7], reference_q[3:7], atol=1.0e-6)
                 newton.eval_ik(model, state_previous, joint_q, joint_qd)
                 np.testing.assert_allclose(state_previous.joint_qd.numpy(), joint_qd.numpy(), atol=1.0e-5)
 
@@ -461,7 +468,6 @@ class TestSolverKaminoRods(unittest.TestCase):
         model = builder.finalize(device=self.default_device)
 
         config = SolverKamino.Config.from_model(model, dynamics_solver="lox")
-        config.use_collision_detector = False
         solver = SolverKamino(model, config=config)
         state_previous, state_next, control = model.state(), model.state(), model.control()
         velocities = state_previous.body_qd.numpy()
@@ -480,4 +486,6 @@ class TestSolverKaminoRods(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
     unittest.main(verbosity=2)

@@ -77,10 +77,38 @@ class TestMuJoCoFlex(unittest.TestCase):
         # The soft grid's surface triangles are covered by its 3D flex, so the 2D flex holds only the cloth.
         np.testing.assert_array_equal(mj_model.flex_vertnum, [8, 9, 3])
         np.testing.assert_array_equal(mj_model.flex_elemnum, [5, 8, 2])
-        np.testing.assert_allclose(mj_model.flex_edgestiffness, [0.0, 0.0, 50.0])
-        np.testing.assert_allclose(mj_model.flex_edgedamping, [0.0, 0.0, 0.5])
+        # The default discrete integrator has no edge stiffness or damping, so the rope's edges are constrained.
+        np.testing.assert_array_equal(mj_model.flex_edgeequality, [0, 0, 1])
+        np.testing.assert_array_equal(mj_model.flex_edgestiffness, 0.0)
+        np.testing.assert_array_equal(mj_model.flex_edgedamping, 0.0)
         # Every particle except the pinned rope end has three slide DOFs.
         self.assertEqual(mj_model.nv, 3 * (model.particle_count - 1))
+
+        # Other integrators keep the spring stiffness and damping.
+        mj_model = SolverMuJoCo(model, integrator="euler").mj_model
+        self.assertEqual(mj_model.neq, 0)
+        np.testing.assert_allclose(mj_model.flex_edgestiffness, [0.0, 0.0, 50.0])
+        np.testing.assert_allclose(mj_model.flex_edgedamping, [0.0, 0.0, 0.5])
+
+        # A flex constrains all of its edges, so a spring without stiffness in it is reported.
+        model.spring_stiffness.assign([0.0, 50.0])
+        with self.assertWarnsRegex(newton.NewtonWarning, "without stiffness"):
+            self.assertEqual(SolverMuJoCo(model).mj_model.neq, 1)
+
+    def test_flexes_keep_a_mask_bit_beside_many_collision_groups(self):
+        """Build flexes beside collision groups that fill all 32 mask bits on their own."""
+        builder = _builder()
+        for group in range(1, 33):
+            body = builder.add_body()
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(9):
+                builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+        _add_rope(builder, 2.0)
+
+        mj_model = SolverMuJoCo(builder.finalize()).mj_model
+
+        self.assertNotEqual(mj_model.flex_contype[0], 0)
+        self.assertFalse(np.any(mj_model.geom_contype & mj_model.flex_contype[0]))
 
     def test_cloth_falls_onto_ground_in_each_world(self):
         """Replicated cloths rest on the ground while a massless particle stays pinned."""
@@ -117,54 +145,49 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[:, :pinned, 2], 0.02, atol=5.0e-3)
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
 
-    def test_cloth_rests_on_ground_with_default_gap(self):
-        """A cloth rests on a default ground plane, or the solver warns where MuJoCo Warp sinks it by the gap."""
-        import mujoco_warp
-
-        builder = newton.ModelBuilder()
-        builder.add_cloth_grid(
-            pos=wp.vec3(0.0, 0.0, 0.1),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            dim_x=2,
-            dim_y=2,
-            cell_x=0.1,
-            cell_y=0.1,
-            mass=0.01,
-            tri_ke=1.0e3,
-            tri_ka=1.0e3,
-            particle_radius=0.02,
-        )
-        builder.add_ground_plane()
-        model = builder.finalize()
-
-        if tuple(int(v) for v in mujoco_warp.__version__.split(".")[:3]) <= (4, 0, 1):
-            with self.assertWarnsRegex(newton.NewtonWarning, "sink into planes"):
-                SolverMuJoCo(model)
-            return
-        solver = SolverMuJoCo(model)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        for _ in range(150):
-            solver.step(state_0, state_1, control, None, 2.0e-3)
-            state_0, state_1 = state_1, state_0
-        np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
-
     def test_particle_forces_accelerate_flex_particles(self):
-        """``State.particle_f`` accelerates the particle it is applied to."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        _add_rope(builder, 0.0)
-        model = builder.finalize()
-        solver = SolverMuJoCo(model)
+        """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = newton.ModelBuilder()
+                _add_rope(builder, 0.0)
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                model.set_gravity((0.0, 0.0, -2.0), world=-1)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
 
-        state_0, state_1 = model.state(), model.state()
-        state_0.particle_f.assign(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32))
-        dt = 1.0e-3
-        solver.step(state_0, state_1, model.control(), None, dt)
-        # The spring is at rest, so only the applied force accelerates the last particle.
-        np.testing.assert_allclose(
-            state_1.particle_qd.numpy(), [[0.0, 0.0, 0.0]] * 2 + [[0.0, 0.0, dt / 0.01]], atol=1.0e-6
-        )
+                state_0, state_1 = model.state(), model.state()
+                state_0.particle_f.assign(
+                    np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+                )
+                dt = 1.0e-3
+                solver.step(state_0, state_1, model.control(), None, dt)
+                # The springs are at rest and the first particle is pinned, so the applied force accelerates
+                # only the last particle.
+                gravity_qd = -2.0 * dt
+                np.testing.assert_allclose(
+                    state_1.particle_qd.numpy(),
+                    [[0.0, 0.0, 0.0], [0.0, 0.0, gravity_qd], [0.0, 0.0, gravity_qd + dt / 0.01]],
+                    atol=1.0e-6,
+                )
+
+    def test_global_flex_gravity_mismatch_fails(self):
+        """Reject different gravity for dynamic global flex particles and world 0 in one MuJoCo world."""
+
+        def make_model(world_gravity, pinned=False):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -2.0))
+            _add_rope(builder, 0.0)
+            if pinned:
+                builder.particle_mass[:] = [0.0] * builder.particle_count
+            builder.begin_world(gravity=world_gravity)
+            _add_rope(builder, 1.0)
+            builder.end_world()
+            return builder.finalize(device="cpu")
+
+        with self.assertRaisesRegex(ValueError, "one gravity"):
+            SolverMuJoCo(make_model((0.0, 0.0, -5.0)), use_mujoco_cpu=True)
+        # Equal gravity, and a global world without dynamic flex particles, stay supported.
+        SolverMuJoCo(make_model((0.0, 0.0, -2.0)), use_mujoco_cpu=True)
+        SolverMuJoCo(make_model((0.0, 0.0, -5.0), pinned=True), use_mujoco_cpu=True)
 
     def test_authored_flexes_keep_settings_in_each_world(self):
         """Authored flexes keep their settings per world, and the remaining elements are grouped automatically."""
@@ -192,7 +215,10 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_array_equal(model.mujoco.tri_flex.numpy().reshape(2, -1)[:, 0], [0, 2])
         np.testing.assert_array_equal(model.mujoco.spring_flex.numpy(), [1, 1, 3, 3])
 
-        solver = SolverMuJoCo(model)
+        # MuJoCo's default discrete integrator rejects authored edge stiffness.
+        with self.assertRaisesRegex(ValueError, "edge stiffness"):
+            SolverMuJoCo(model)
+        solver = SolverMuJoCo(model, integrator="euler")
         mj_model = solver.mj_model
         np.testing.assert_array_equal(mj_model.flex_dim, [2, 2, 1])
         self.assertEqual(solver._mujoco.mj_id2name(mj_model, solver._mujoco.mjtObj.mjOBJ_FLEX, 0), "sheet")
@@ -236,7 +262,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         builder = _builder()
         below = [builder.add_particle((0.1 * i - 0.2, 0.0, 0.1), (0.0, 0.0, 0.0), 0.0, radius=0.01) for i in range(5)]
         for a, b in itertools.pairwise(below):
-            builder.add_spring(a, b, 1.0e3, 0.0, 0.0)
+            builder.add_spring(a, b, 0.0, 0.0, 0.0)
         above = [builder.add_particle((0.0, 0.1 * i - 0.2, 0.2), (0.0, 0.0, 0.0), 0.01, radius=0.01) for i in range(5)]
         start = builder.spring_count
         for a, b in itertools.pairwise(above):
@@ -292,7 +318,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         mj_model = solver.mj_model
         np.testing.assert_array_equal(mj_model.flex_dim, [2, 1])
         self.assertEqual(mj_model.flex_elemnum[1], model.spring_count)
-        np.testing.assert_allclose(mj_model.flex_edgestiffness[1], 10.0)
+        self.assertEqual(mj_model.flex_edgeequality[1], 1)
         self.assertEqual(mj_model.flex_contype[1], 0)
         self.assertEqual(mj_model.flex_conaffinity[1], 0)
 
@@ -362,7 +388,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         ground = builder.add_ground_plane()
         model = builder.finalize()
         solver = SolverMuJoCo(model)
-        sensor = newton.sensors.SensorContact(model, sensing_shapes=[ground], request_contact_attributes=False)
+        sensor = newton.sensors.SensorContact(model, sensing_shapes=[ground])
         contacts = newton.Contacts(solver.get_max_contact_count(), 0, device=model.device)
         observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
 

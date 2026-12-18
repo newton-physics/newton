@@ -22,7 +22,7 @@ import warp as wp
 from newton._src.geometry.support_function import GeoTypeEx, _has_verified_hull
 from newton._src.math import orthonormal_basis
 
-from .contact_data import ContactData
+from .contact_data import ContactData, contact_separation
 from .mpr import create_support_map_function
 from .types import GeoType
 
@@ -435,11 +435,31 @@ def trim_in_place(
 
 
 @wp.func
+def line_side_radius(geom: Any, feature_count: int, radius_eff: float) -> float:
+    """Radius [m] about the line of a capsule's or cylinder's side feature, else zero.
+
+    Args:
+        geom: Shape data of the feature's shape.
+        feature_count: Number of vertices of the contact feature.
+        radius_eff: Minkowski radius [m] split off a capsule's core, else zero.
+    """
+    if feature_count == 2:
+        if geom.shape_type == int(GeoType.CAPSULE):
+            # The collision core may stand in for the capsule; its sides curve with the full radius.
+            return wp.max(geom.scale[0], radius_eff)
+        if geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0:
+            return geom.scale[0]
+    return 0.0
+
+
+@wp.func
 def trim_all_in_place(
     trim_poly: wp.array[wp.vec2],
     trim_poly_count: int,
     loop: wp.array[wp.vec2],
     loop_count: int,
+    trim_radius: float,
+    loop_radius: float,
 ) -> int:
     """
     Trim a polygon using all edges of another polygon (Sutherland-Hodgman clipping).
@@ -451,6 +471,10 @@ def trim_all_in_place(
         trim_poly_count: Number of vertices in the trimming polygon.
         loop: Array of vertices in the loop to be trimmed (2D).
         loop_count: Number of vertices in the loop.
+        trim_radius: Radius [m] with which a line feature of ``trim_poly``
+            curves away across its line, such as a cylinder side; zero for
+            sharp edges and polygons.
+        loop_radius: Same as ``trim_radius``, for ``loop``.
 
     Returns:
         New number of vertices in the trimmed loop.
@@ -464,9 +488,18 @@ def trim_all_in_place(
         # whose spacing grows as the crossing angle decreases.
         start = loop[0]
         end = loop[1]
-        if trim_poly_count == 2:
+        other_start = trim_poly[0]
+        other_end = trim_poly[1]
+        other_radius = trim_radius
+        if trim_poly_count == 2 and (loop_count != 2 or trim_radius <= loop_radius):
+            # Two lines clip the more curved one, and its contacts keep their
+            # witnesses on it. The flatter feature's witnesses then lie on its
+            # tangent plane off its line, within EPS of its surface (see below).
             start = trim_poly[0]
             end = trim_poly[1]
+            other_start = loop[0]
+            other_end = loop[1]
+            other_radius = loop_radius
         direction = end - start
         length_sq = wp.length_sq(direction)
         if length_sq <= EPS * EPS:
@@ -474,8 +507,6 @@ def trim_all_in_place(
         lo = float(0.0)
         hi = float(1.0)
         if trim_poly_count == 2 and loop_count == 2:
-            other_start = loop[0]
-            other_end = loop[1]
             other_direction = other_end - other_start
             # The pair already has a GJK/MPR contact. Project parallel
             # supporting lines onto a shared tangent to tolerate normal error.
@@ -486,6 +517,15 @@ def trim_all_in_place(
             other_length_sq = wp.length_sq(other_direction)
             cross = direction[0] * other_direction[1] - direction[1] * other_direction[0]
             if other_length_sq > 0.0 and wp.abs(cross) > 1.0e-6 * wp.sqrt(length_sq * other_length_sq):
+                # A skew segment can project past the other barrel's rim.
+                # Bound the witnesses along that axis as well.
+                along = wp.dot(direction, other_direction)
+                if other_radius > 0.0 and along != 0.0:
+                    projection = wp.dot(other_start - start, other_direction)
+                    lower = projection / along
+                    upper = (projection + other_length_sq) / along
+                    lo = wp.max(lo, wp.min(lower, upper))
+                    hi = wp.min(hi, wp.max(lower, upper))
                 # Keep separation within EPS of its closest value so normal
                 # error does not drop nearly parallel contacts.
                 inv_other_length = 1.0 / wp.sqrt(other_length_sq)
@@ -498,8 +538,15 @@ def trim_all_in_place(
                 closest = float(0.0)
                 if separation_lo * separation_hi > 0.0:
                     closest = wp.min(wp.abs(separation_lo), wp.abs(separation_hi))
-                band_lo = (-(closest + EPS) - offset) / slope
-                band_hi = (closest + EPS - offset) / slope
+                # Sharp edges part as fast as their lines. A rounded side
+                # only curves away, by offset^2 / (2 radius), so its tangent-
+                # plane error grows by at most EPS from the closest point.
+                # The true gap between the features grows even more slowly.
+                width = closest + EPS
+                if other_radius > 0.0:
+                    width = wp.sqrt(closest * closest + 2.0 * other_radius * EPS)
+                band_lo = (-width - offset) / slope
+                band_hi = (width - offset) / slope
                 overlap = (hi - lo) * wp.sqrt(length_sq)
                 lo = wp.max(lo, wp.min(band_lo, band_hi))
                 hi = wp.min(hi, wp.max(band_lo, band_hi))
@@ -820,8 +867,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         is_line_side = geom.shape_type == int(GeoType.CAPSULE) or (
             geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0
         )
-        if is_line_side and wp.abs(normal[2]) <= 1.0e-4:
-            # Allow GJK/MPR normal error in rotated frames. Radial
+        if is_line_side and wp.abs(normal[2]) < SIN_TILT_ANGLE:
+            # The perturbed directions reach both ends of the side, also for
+            # nearly parallel axes and GJK/MPR normal error. Radial
             # perturbations must not turn a side segment into a polygon.
             radial = wp.normalize(wp.vec3(normal[0], normal[1], 0.0)) * geom.scale[0]
             point[0] = radial[0]
@@ -829,6 +877,36 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             # A zero axial perturbation must choose an endpoint as well.
             point[2] = geom.scale[1] if direction[2] >= 0.0 else -geom.scale[1]
         return point
+
+    @wp.func
+    def edge_spans_witness(
+        start: wp.vec2,
+        end: wp.vec2,
+        deepest_depth: float,
+        deepest_center: wp.vec3,
+        tangent_x: wp.vec3,
+        tangent_y: wp.vec3,
+        projector_a: BodyProjector,
+        projector_b: BodyProjector,
+        normal: wp.vec3,
+    ) -> bool:
+        """Check whether an interior edge point reproduces the deepest center and depth."""
+        edge = end - start
+        length_sq = wp.length_sq(edge)
+        along = -wp.dot(start, edge)
+        cross = start[0] * edge[1] - start[1] * edge[0]
+        # The tangent plane is centered at the deepest witness. Measure lateral
+        # error relative to the length of the candidate support edge.
+        if along <= 0.0 or along >= length_sq or cross * cross > 1.0e-8 * length_sq * length_sq:
+            return False
+        # Projection onto either supporting plane is affine along the edge.
+        tangent_point = start + (along / length_sq) * edge
+        point = deepest_center + tangent_point[0] * tangent_x + tangent_point[1] * tangent_y
+        point_a = body_projector_project(projector_a, point, normal)
+        point_b = body_projector_project(projector_b, point, normal)
+        center_error = 0.5 * (point_a + point_b) - deepest_center
+        depth_error = wp.dot(point_b - point_a, normal) - deepest_depth
+        return wp.length_sq(center_error) <= 1.0e-8 * length_sq and depth_error * depth_error <= 1.0e-10 * length_sq
 
     @wp.func
     def extract_4_point_contact_manifolds(
@@ -853,7 +931,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         position_b: wp.vec3,
         quaternion_a: wp.quat,
         quaternion_b: wp.quat,
-    ) -> tuple[int, float]:
+        deepest_depth: float,
+    ) -> tuple[int, bool]:
         """
         Extract up to 4 contact points from two convex contact polygons and write them immediately.
 
@@ -884,9 +963,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             quaternion_b: Orientation of shape B (for post_process_contact).
 
         Returns:
-            Tuple of (loop_count, normal_dot) where:
-            - loop_count: Number of valid contact points written (0-4)
-            - normal_dot: Absolute dot product of polygon normals
+            Number of clipped points written (0-4) and whether the deepest witness is still needed.
         """
 
         normal_dot = wp.abs(wp.dot(projector_a.normal, projector_b.normal))
@@ -903,7 +980,15 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             MAX_CLIP_VERTEX_MERGE_DISTANCE,
         )
 
-        loop_count = trim_all_in_place(m_a, m_a_count, m_b, m_b_count)
+        redundant = bool(False)
+        loop_count = trim_all_in_place(
+            m_a,
+            m_a_count,
+            m_b,
+            m_b_count,
+            line_side_radius(geom_a, m_a_count, contact_template.radius_eff_a),
+            line_side_radius(geom_b, m_b_count, contact_template.radius_eff_b),
+        )
 
         loop_count = remove_zero_length_edges(m_b, loop_count, merge_distance)
 
@@ -915,6 +1000,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
+            # Store which clipped endpoints penetrate without keeping projected points
+            # live across the contact writer. Each bit corresponds to a polygon vertex.
+            penetrating_mask = int(0)
             for i in range(loop_count):
                 ia = int(result[i])
 
@@ -938,12 +1026,37 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_data = post_process_contact(
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
+                penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
                 writer_func(contact_data, writer_data, -1)
+
+            # Two penetrating endpoints are required to support the deepest point.
+            if (
+                (penetrating_mask & (penetrating_mask - 1)) != 0
+                and should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            ):
+                for i in range(loop_count):
+                    j = (i + 1) % loop_count
+                    if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:
+                        if edge_spans_witness(
+                            m_b[int(result[i])],
+                            m_b[int(result[j])],
+                            deepest_depth,
+                            center_local,
+                            cross_vector_1,
+                            cross_vector_2,
+                            projector_a,
+                            projector_b,
+                            normal_local,
+                        ):
+                            redundant = True
+                            break
         else:
             normal_dot = 0.0
             loop_count = 0
 
-        return loop_count, normal_dot
+        return loop_count, should_include_deepest_contact(normal_dot) and not redundant
 
     @wp.func
     def point_in_contact_polygon(
@@ -1218,7 +1331,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         feature_b_flat = not planar_b or contact_feature_supports_anchor(plane_tracker_b, p_b)
         if a_count < 2 or b_count < 2 or not feature_a_flat or not feature_b_flat:
             count_out = 0
-            normal_dot = 0.0
+            include_deepest = True
             # A tessellated feature that is not flat to EPS can still rest on a
             # verified face. Its sampled support points then give exact
             # vertex-face contacts instead of a single deepest contact.
@@ -1317,9 +1430,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 )
             if not valid_planes:
                 count_out = 0
-                normal_dot = 0.0
+                include_deepest = True
             else:
-                num_manifold_points, normal_dot = extract_4_point_contact_manifolds(
+                num_manifold_points, include_deepest = extract_4_point_contact_manifolds(
                     a_buffer,
                     a_count,
                     b_buffer,
@@ -1341,10 +1454,11 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     position_b_ws,
                     quaternion_a_ws,
                     quaternion_b_ws,
+                    wp.dot(p_b - p_a, normal),
                 )
                 count_out = wp.min(num_manifold_points, 4)
 
-        if should_include_deepest_contact(normal_dot) or count_out == 0:
+        if include_deepest or count_out == 0:
             deepest_center_local = 0.5 * (p_a + p_b)
             deepest_signed_distance = wp.dot(p_b - p_a, normal)
 

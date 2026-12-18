@@ -137,7 +137,7 @@ def _get_sparse_contact_response_kernel(
 #if defined(__CUDA_ARCH__)
             __syncwarp(MASK);
 #endif
-            const int factor_base = group * 36;
+            const long long factor_base = (long long)group * 36;
             for (int node = lane; node < 6; node += stride) {
                 auto value = wp::vec3(0.0f);
                 for (int column = 0; column <= node; ++column) {
@@ -201,7 +201,7 @@ def _get_sparse_contact_response_kernel(
 #if defined(__CUDA_ARCH__)
             __syncwarp(MASK);
 #endif
-            const int factor_base = group * inverse_factor.shape[1];
+            const long long factor_base = (long long)group * inverse_factor.shape[1];
             for (int node = lane; node < $N; node += stride) {
                 const unsigned long long bit = 1ull << node;
                 if ((mask & bit) == 0) continue;
@@ -463,7 +463,7 @@ def _get_sparse_contact_response_kernel(
     const int dofs = inverse_permutation.shape[0];
     const int capacity = row_type.shape[1];
     const int support_capacity = row_dof.shape[2];
-    const int factor_base = group * inverse_factor.shape[1];
+    const long long factor_base = (long long)group * inverse_factor.shape[1];
     for (int base = 0; base < 2 * dofs; base += width) {
         const int candidate = base + lane;
         const int local_dof = candidate >> 1;
