@@ -119,28 +119,31 @@ class Example:
         # finalize model
         self.model = builder.finalize()
 
-        self.imu = newton.sensors.SensorIMU(self.model, self.imu_sites, request_state_attributes=False)
+        self.imu = newton.sensors.SensorIMU(self.model, self.imu_sites)
 
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
             solver_config.scc.max_alternating_iterations = 8
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
+            )
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, njmax=100)
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
+            )
+            self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.collision_pipeline = newton.CollisionPipeline(
-            self.model,
-            rigid_contact_max=self.solver.get_max_contact_count() if self.solver_type == "mujoco" else None,
-            soft_contact_max=0,
-        )
-        self.contacts = self.collision_pipeline.contacts()
         observable_kinds = self.imu.solver_observable_kinds | {newton.solvers.SolverBase.ObservableKind.CONTACT_F}
         self.solver_observables = self.solver.observables(kinds=observable_kinds, contacts=self.contacts)
         self.imu_observables = self.solver_observables.select(self.imu.solver_observable_kinds)
@@ -174,7 +177,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 # Sample IMU every substep; export viewer contact forces only on the last.
                 observables=self.solver_observables if substep == self.sim_substeps - 1 else self.imu_observables,

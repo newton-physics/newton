@@ -7,7 +7,7 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import warp as wp
@@ -15,7 +15,6 @@ import warp as wp
 from ..core.types import Axis, Devicelike, Vec2, Vec3, override
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..utils.color import ColorSpace
-from ..utils.deprecation import deprecate_nonkeyword_arguments
 from ..utils.texture import compute_texture_hash
 
 if TYPE_CHECKING:
@@ -132,6 +131,16 @@ class GeoType(enum.IntEnum):
         return self in {GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD}
 
 
+class _ConvexSupportData(NamedTuple):
+    flags: int
+    lut: np.ndarray
+    vertex_offsets: np.ndarray
+    neighbors: np.ndarray
+    # Vertex count of the collision layout the tables index. Deduplication can
+    # shrink it, unless surface velocities keep the source mesh's vertices.
+    vertex_count: int = -1
+
+
 class Mesh:
     """
     Represents a triangle mesh for collision and simulation.
@@ -147,7 +156,10 @@ class Mesh:
 
     Attributes:
         mass [kg]: Mesh mass in local coordinates, computed with density 1.0 when
-            ``compute_inertia`` is ``True``.
+            ``compute_inertia`` is ``True``. :attr:`mass`, :attr:`com` and
+            :attr:`inertia` are computed at construction and are not refreshed
+            when :attr:`vertices` or :attr:`indices` change; call
+            :meth:`compute_mass_properties` after a geometry edit.
         com [m]: Mesh center of mass in local coordinates.
         inertia [kg*m^2]: Mesh inertia tensor about :attr:`com` in local coordinates.
         enable_surface_velocity: If True, rigid contacts sample the finalized Warp
@@ -175,7 +187,10 @@ class Mesh:
     MAX_HULL_VERTICES = 64
     """Default maximum vertex count for convex hull approximation."""
 
-    @deprecate_nonkeyword_arguments
+    # Older serialized meshes have no instance attribute for this lazy cache.
+    _convex_support_data: _ConvexSupportData | None = None
+    _coplanar_edge_masks: np.ndarray | None = None
+
     def __init__(
         self,
         vertices: Sequence[Vec3] | np.ndarray,
@@ -226,8 +241,6 @@ class Mesh:
                 default so ordinary mesh contacts incur no surface-velocity query
                 cost.
         """
-        from .inertia import compute_inertia_mesh  # noqa: PLC0415
-
         self._vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         self._indices = self._normalize_indices(indices)
         self._validate_indices(self._vertices, self._indices)
@@ -265,13 +278,34 @@ class Mesh:
         self.sdf = sdf
 
         if compute_inertia:
-            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
-                1.0, self._vertices, self._indices, is_solid=is_solid
-            )
+            self.compute_mass_properties()
         else:
             self.inertia = wp.mat33(np.eye(3))
             self.mass = 1.0
             self.com = wp.vec3()
+
+    def compute_mass_properties(self) -> None:
+        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` from the current geometry.
+
+        The mass properties are computed at density 1.0, using :attr:`is_solid`,
+        and :attr:`has_inertia` is set to ``True``. The constructor calls this
+        when ``compute_inertia`` is ``True``. Assigning or editing
+        :attr:`vertices` or :attr:`indices` does not refresh the mass
+        properties, so call this method after a geometry edit, as with
+        :meth:`build_sdf`.
+
+        Raises:
+            ValueError: If the current :attr:`indices` are not valid triangle
+                connectivity for :attr:`vertices` (e.g. after an in-place edit);
+                the cached mass properties are left unchanged.
+        """
+        from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+        self._validate_indices(self._vertices, self._indices)
+        self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+            1.0, self._vertices, self._indices, is_solid=self.is_solid
+        )
+        self.has_inertia = True
 
     @staticmethod
     def _normalize_indices(indices: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -308,11 +342,24 @@ class Mesh:
         if idx_max >= vertex_count:
             raise ValueError(f"indices contains index {idx_max} which exceeds vertex count {vertex_count}.")
 
-    def _replace_geometry(self, vertices: Sequence[Vec3] | np.ndarray, indices: Sequence[int] | np.ndarray) -> None:
+    def _replace_geometry(
+        self,
+        vertices: Sequence[Vec3] | np.ndarray,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        recompute_inertia: bool = False,
+    ) -> None:
         """Replace vertices and indices as one validated geometry update."""
         normalized_vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         normalized_indices = self._normalize_indices(indices)
         self._validate_indices(normalized_vertices, normalized_indices)
+        if recompute_inertia:
+            from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+                1.0, normalized_vertices, normalized_indices, is_solid=self.is_solid
+            )
+            self.has_inertia = True
         self._vertices = normalized_vertices
         self._indices = normalized_indices
         self.invalidate_cache()
@@ -704,6 +751,11 @@ class Mesh:
     ) -> "Mesh":
         """Create a procedural terrain mesh from terrain blocks.
 
+        .. deprecated:: 1.10
+            Generate terrain vertices and indices in your own code and pass them to
+            :class:`Mesh`, or use :meth:`create_heightfield` or :class:`Heightfield`
+            for elevation-grid terrain.
+
         Args:
             grid_size: Terrain grid size as ``(rows, cols)``.
             block_size [m]: Terrain block dimensions as ``(width, length)``.
@@ -717,6 +769,13 @@ class Mesh:
         Returns:
             A terrain mesh.
         """
+        warnings.warn(
+            "Mesh.create_terrain() is deprecated and will be removed in a future release. Generate terrain "
+            "vertices and indices in your own code and pass them to Mesh(), or use Mesh.create_heightfield() "
+            "or Heightfield for elevation-grid terrain.",
+            NewtonDeprecationWarning,
+            stacklevel=2,
+        )
         from .terrain_generator import create_mesh_terrain  # noqa: PLC0415
 
         vertices, indices = create_mesh_terrain(
@@ -806,7 +865,8 @@ class Mesh:
         """
         Create a copy of this mesh, optionally with new vertices or indices.
 
-        Mesh data is copied independently; the SDF is shared when ``vertices`` and ``indices`` are omitted.
+        Mesh data is copied independently, except that a read-only texture array is shared; the SDF is
+        shared when ``vertices`` and ``indices`` are omitted.
 
         Args:
             vertices: New vertices to use (default: current vertices).
@@ -835,9 +895,10 @@ class Mesh:
             uvs=self.uvs.copy() if self.uvs is not None else None,
             color=self.color,
             opacity=self.opacity,
+            # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
             texture=self._texture
-            if isinstance(self._texture, str)
-            else (self._texture.copy() if self._texture is not None else None),
+            if self._texture is None or isinstance(self._texture, str) or not self._texture.flags["W"]
+            else self._texture.copy(),
             roughness=self._roughness,
             metallic=self._metallic,
             texture_transform=self._texture_transform,
@@ -1179,7 +1240,7 @@ class Mesh:
     def invalidate_cache(self) -> None:
         """Invalidate all cached data derived from the mesh geometry.
 
-        Drops the cached mesh hash, edge data, watertightness flag, and the
+        Drops the cached mesh hash, edge data, convex support tables, watertightness flag, and the
         finalized Warp meshes returned by :meth:`finalize`, so they are
         recomputed from the current :attr:`vertices` and :attr:`indices` on
         next access.
@@ -1188,6 +1249,9 @@ class Mesh:
         method automatically. Call it explicitly after modifying those arrays
         in place (e.g. ``mesh.vertices[0] = ...``), which bypasses the
         property setters and would otherwise leave stale cached data.
+        This method does not recompute :attr:`mass`, :attr:`com` or
+        :attr:`inertia`; call :meth:`compute_mass_properties` after a geometry
+        edit to refresh them.
         Also call this after modifying :attr:`normals` or :attr:`uvs` in place
         to invalidate the rendering identity.
         """
@@ -1197,6 +1261,8 @@ class Mesh:
         self._edges = None
         self._canonical_ids = None
         self._collision_edges = None
+        self._convex_support_data = None
+        self._coplanar_edge_masks = None
         self._is_watertight = None
         self._finalized_meshes = {}
 
@@ -1209,6 +1275,13 @@ class Mesh:
 
     @property
     def vertices(self):
+        """Vertex positions [m], shape ``(N, 3)``.
+
+        Assigning new vertices invalidates the cached geometry data; editing the
+        array in place does not (see :meth:`invalidate_cache`). Neither refreshes
+        :attr:`mass`, :attr:`com` or :attr:`inertia`; call
+        :meth:`compute_mass_properties` for that.
+        """
         return self._vertices
 
     @vertices.setter
@@ -1220,6 +1293,11 @@ class Mesh:
 
     @property
     def indices(self):
+        """Flattened triangle vertex indices, shape ``(3 * M,)``.
+
+        Assigning new indices invalidates the cached geometry data as assigning
+        :attr:`vertices` does, and likewise leaves the mass properties unchanged.
+        """
         return self._indices
 
     @indices.setter
@@ -1657,9 +1735,11 @@ class Mesh:
         *,
         requires_grad: bool = False,
         bvh_constructor: str | None = None,
-    ) -> wp.uint64:
+    ) -> wp.handle:
         """
         Construct a simulation-ready Warp Mesh object from the mesh data and return its ID.
+
+        Declare a ``wp.handle`` parameter when passing the returned ID to a Warp kernel.
 
         The Warp Mesh is cached per device, so repeated calls (e.g. when the same
         geometry object is shared by several builders through
@@ -1854,7 +1934,6 @@ class TetMesh:
         }
     )
 
-    @deprecate_nonkeyword_arguments
     def __init__(
         self,
         vertices: Sequence[Vec3] | np.ndarray,
@@ -2109,18 +2188,13 @@ class TetMesh:
         frequency is ambiguous or cannot be inferred emit a warning and are
         omitted without preventing the TetMesh from loading.
 
-        Material-attribute namespaces (deprecated default): with ``compat_namespaces=None``
-        (the default) the legacy vendor namespaces (``omniphysics:`` / ``physxDeformableBody:``)
-        are read off any bound material, matching the pre-canonical behavior. That default is
-        deprecated and emits a ``DeprecationWarning`` when it is load-bearing: the bound material
-        authors vendor-namespaced deformable attributes, or canonical ``physics:`` attributes
-        without ``PhysicsVolumeDeformableMaterialAPI`` (API-applied canonical or render-only
-        materials do not warn); a future
-        release will default to canonical ``physics:``-only. Pass ``compat_namespaces=()`` to adopt
-        the canonical-only behavior now -- moduli are then read only from a material that applies
-        ``PhysicsVolumeDeformableMaterialAPI`` -- or pass an explicit list (e.g.
-        ``newton.usd.DEFORMABLE_LEGACY_NAMESPACES``) to keep reading vendor namespaces without the
-        warning.
+        Material-attribute namespaces: by default, only canonical ``physics:`` attributes are
+        read, moduli from a material that applies ``PhysicsVolumeDeformableMaterialAPI`` and
+        density also from one that applies ``UsdPhysicsMaterialAPI``. Omitting
+        ``compat_namespaces`` warns when this ignores attributes authored on the bound material.
+        Pass an explicit list (e.g. ``newton.usd.DEFORMABLE_LEGACY_NAMESPACES``) to read the
+        canonical and the listed vendor namespaces off any bound material.
+        One deprecated exception to the default is described under ``compat_namespaces``.
 
         Example:
 
@@ -2140,8 +2214,13 @@ class TetMesh:
             prim: The USD prim to load the tetrahedral mesh from.
             compat_namespaces: Vendor attribute namespaces accepted as a fallback to the canonical
                 ``physics:`` material attributes, lifting the ``PhysicsVolumeDeformableMaterialAPI``
-                gate. ``None`` (the default) selects the deprecated legacy namespaces; pass ``()`` for
-                canonical-only.
+                gate. ``None`` (the default) and ``()`` are canonical-only; only ``None`` warns
+                about ignored attributes.
+
+                .. deprecated:: 1.9
+                    ``None`` still reads vendor-namespaced values without a ``physics:`` counterpart
+                    from a material that applies ``PhysicsVolumeDeformableMaterialAPI``. A future
+                    release ignores them.
 
         Returns:
             A :class:`newton.TetMesh` with vertex positions and tet connectivity.
@@ -2213,9 +2292,9 @@ class TetMesh:
                 **kwargs,
             )
 
-        import meshio
+        from .utils import _read_meshio  # noqa: PLC0415
 
-        m = meshio.read(filename)
+        m = _read_meshio(filename)
 
         # Find tetrahedral cells
         tet_indices = None
@@ -2594,15 +2673,9 @@ class Gaussian:
         opacities: wp.array[wp.float32]
         sh_coeffs: wp.array2d[wp.float32]
         sh_color_space: wp.int32
-        bvh_id: wp.uint64
+        bvh_id: wp.handle
         min_response: wp.float32
         sorting_mode: wp.int32
-
-    _WARP_DATA_DEPRECATION_MSG = (
-        "Gaussian.warp_data is deprecated in Newton 1.6; use the Gaussian.Data object returned by "
-        "Gaussian.finalize() instead."
-    )
-    _WARP_BVH_DEPRECATION_MSG = "Gaussian.warp_bvh is deprecated in Newton 1.6; use Gaussian.bvh instead."
 
     def __init__(
         self,
@@ -2637,9 +2710,7 @@ class Gaussian:
                 (default: :attr:`SortingMode.RAY_HIT_DISTANCE`).
             sh_color_space: Color space of evaluated SH radiance. Defaults to
                 sRGB (display-encoded); pass :attr:`~newton.utils.ColorSpace.LINEAR`
-                for scene-linear radiance. Only :class:`~newton.sensors.SensorCamera`
-                honors this; the deprecated :class:`~newton.sensors.SensorTiledCamera`
-                ignores it.
+                for scene-linear radiance.
         """
 
         self._positions = np.ascontiguousarray(np.asarray(positions, dtype=np.float32).reshape(-1, 3))
@@ -2757,36 +2828,6 @@ class Gaussian:
         """
         return self._warp_bvh
 
-    @property
-    def warp_data(self) -> "Gaussian.Data | None":
-        """Deprecated alias for the finalized Warp Gaussian data.
-
-        .. deprecated:: 1.6
-            Use the :class:`Data` object returned by :meth:`finalize` instead.
-        """
-        warnings.warn(self._WARP_DATA_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        return self._warp_data
-
-    @warp_data.setter
-    def warp_data(self, value: "Gaussian.Data | None") -> None:
-        warnings.warn(self._WARP_DATA_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        self._warp_data = value
-
-    @property
-    def warp_bvh(self) -> wp.Bvh | None:
-        """Deprecated alias for :attr:`bvh`.
-
-        .. deprecated:: 1.6
-            Use :attr:`bvh` instead.
-        """
-        warnings.warn(self._WARP_BVH_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        return self._warp_bvh
-
-    @warp_bvh.setter
-    def warp_bvh(self, value: wp.Bvh | None) -> None:
-        warnings.warn(self._WARP_BVH_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        self._warp_bvh = value
-
     def _find_sh_degree(self) -> int:
         """Spherical harmonics degree (0-3), inferred from *sh_coeffs* shape."""
         c = self._sh_coeffs.shape[1]
@@ -2810,7 +2851,7 @@ class Gaussian:
             Gaussian.Data struct containing the Warp arrays.
         """
 
-        from ..sensors.sensor_camera_render.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
+        from ..render.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
 
         with wp.ScopedDevice(device):
             warp_data = Gaussian.Data()
@@ -2851,7 +2892,7 @@ class Gaussian:
         Raises:
             RuntimeError: If :meth:`finalize` has not been called yet.
         """
-        from ..sensors.warp_raytrace.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
+        from ..render.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
 
         if self._warp_bvh is None or self._warp_data is None:
             raise RuntimeError("Gaussian.bvh_refit() requires Gaussian.finalize() to have been called first.")
@@ -2876,7 +2917,7 @@ class Gaussian:
         (``scale_0..2``, stored as log-scale), opacities (logit-space),
         and SH coefficients (``f_dc_*``, ``f_rest_*``). Converts log-scale
         and logit-opacity to linear values. SH radiance is treated as sRGB
-        unless ``sh_color_space`` says otherwise. Requires Open3D 0.20 or newer.
+        unless ``sh_color_space`` says otherwise.
 
         Args:
             filename: Path to a ``.ply`` file in standard 3DGS format.
@@ -2888,46 +2929,35 @@ class Gaussian:
         Returns:
             A new :class:`Gaussian` instance.
         """
-        import open3d as o3d
+        from .utils import _read_ply_vertices  # noqa: PLC0415
 
-        if tuple(int(part) for part in o3d.__version__.split(".")[:2]) < (0, 20):
-            raise ImportError(f"Gaussian.create_from_ply requires open3d>=0.20, found {o3d.__version__}")
+        attrs = _read_ply_vertices(filename)
 
-        pcd = o3d.t.io.read_point_cloud(filename)
-        point_attrs = {name: np.asarray(tensor.numpy(), dtype=np.float32) for name, tensor in pcd.point.items()}
+        def columns(prefix: str) -> np.ndarray | None:
+            names = sorted((n for n in attrs if n.startswith(prefix)), key=lambda n: int(n[len(prefix) :]))
+            return np.stack([attrs[n] for n in names], axis=1).astype(np.float32) if names else None
 
-        positions = point_attrs.get("positions")
-        if positions is None:
-            raise ValueError("PLY Gaussian point cloud is missing required 'positions' attribute")
-        positions = np.ascontiguousarray(positions.reshape(-1, 3))
-        count = positions.shape[0]
+        if not all(axis in attrs for axis in "xyz"):
+            raise ValueError(f"PLY file '{filename}' has no vertex positions.")
+        positions = np.stack([attrs[axis] for axis in "xyz"], axis=1).astype(np.float32)
 
-        rotations = None
-        if "rot" in point_attrs:
-            # Open3D stores quaternions as wxyz.
-            rotations = np.ascontiguousarray(point_attrs["rot"].reshape(count, 4)[:, [1, 2, 3, 0]])
+        rotations = columns("rot_")
+        if rotations is not None:
+            rotations = rotations[:, [1, 2, 3, 0]]  # stored as wxyz
             rotations /= np.maximum(np.linalg.norm(rotations, axis=1, keepdims=True), 1e-12)
 
-        scales = None
-        if "scale" in point_attrs:
-            scales = point_attrs["scale"].reshape(count, 3)
-            # Open3D converts scales to linear only when all 3DGS attributes are present.
-            if not all(name in point_attrs for name in ("opacity", "rot", "f_dc")):
-                scales = np.exp(scales)
-            scales = np.ascontiguousarray(scales)
+        scales = columns("scale_")
+        if scales is not None:
+            scales = np.exp(scales)
 
         opacities = None
-        if "opacity" in point_attrs:
-            opacities = 1.0 / (1.0 + np.exp(-point_attrs["opacity"].reshape(-1)))
+        if "opacity" in attrs:
+            opacities = 1.0 / (1.0 + np.exp(-attrs["opacity"].astype(np.float32)))
 
-        sh_coeffs = None
-        if "f_dc" in point_attrs:
-            sh_coeffs = point_attrs["f_dc"].reshape(count, 3)
-            if "f_rest" in point_attrs:
-                # Open3D stores f_rest basis-major (N, K, 3); restore the file's channel-major order.
-                sh_rest = point_attrs["f_rest"].reshape(count, -1, 3).transpose(0, 2, 1).reshape(count, -1)
-                sh_coeffs = np.concatenate([sh_coeffs, sh_rest], axis=1)
-            sh_coeffs = np.ascontiguousarray(sh_coeffs)
+        sh_coeffs = columns("f_dc_")
+        sh_rest = columns("f_rest_")
+        if sh_coeffs is not None and sh_rest is not None:
+            sh_coeffs = np.concatenate([sh_coeffs, sh_rest], axis=1)
 
         return Gaussian(
             positions=positions,

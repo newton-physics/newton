@@ -6,12 +6,17 @@
 import math
 import unittest
 from functools import partial
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.contact_data import CONTACT_SORT_CONVEX_SUB_KEY_BITS, CONTACT_SORT_SUB_KEY_BITS
+from newton._src.geometry.contact_data import (
+    CONTACT_SORT_CONVEX_SUB_KEY_BITS,
+    CONTACT_SORT_SUB_KEY_BITS,
+    contact_sort_key_layout,
+)
 from newton._src.geometry.contact_match import _CLAIM_SENTINEL, MATCH_BROKEN, MATCH_NOT_FOUND, ContactMatcher
 from newton._src.geometry.contact_sort import ContactSorter
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -590,11 +595,11 @@ def test_contact_report_broken_indices(test, device):
 
 
 def test_deterministic_implied(test, device):
-    """Any non-disabled contact_matching mode should imply deterministic=True."""
+    """Any non-disabled contact_matching mode should imply deterministic=RUN_TO_RUN."""
     with wp.ScopedDevice(device):
         model, _state = _build_simple_scene(device)
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="latest")
-        test.assertTrue(pipeline.deterministic)
+        test.assertEqual(pipeline.deterministic, wp.DeterministicMode.RUN_TO_RUN)
         test.assertEqual(pipeline.contact_matching, "latest")
         test.assertEqual(pipeline._contact_sort_sub_key_bits, CONTACT_SORT_CONVEX_SUB_KEY_BITS)
 
@@ -653,7 +658,7 @@ def test_matching_disabled_no_allocation(test, device):
     """DISABLED mode: match_index and report arrays should be None."""
     with wp.ScopedDevice(device):
         model, _state = _build_simple_scene(device)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         test.assertIsNone(contacts.rigid_contact_match_index)
         test.assertIsNone(contacts.rigid_contact_new_indices)
@@ -785,7 +790,7 @@ def test_match_index_reset_without_matcher(test, device):
         count = _collide_once(matching, state, contacts)
         test.assertTrue(np.all(contacts.rigid_contact_match_index.numpy()[:count] >= 0))
 
-        plain = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        plain = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         count = _collide_once(plain, state, contacts)
         test.assertGreater(count, 0)
         test.assertEqual(contacts.contact_matching_mode, "disabled")
@@ -906,7 +911,11 @@ def test_pipeline_sorter_omits_unused_simple_scratch(test, device):
         model, state = _build_simple_scene(device)
         for mode in ("disabled", "latest", "sticky"):
             pipeline = newton.CollisionPipeline(
-                model, broad_phase="nxn", deterministic=True, contact_matching=mode, rigid_contact_max=64
+                model,
+                broad_phase="nxn",
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                contact_matching=mode,
+                rigid_contact_max=64,
             )
             sorter = pipeline._contact_sorter
             unused_scratch = (
@@ -953,6 +962,180 @@ def test_sorter_simple_layout_remains_available(test, device):
         np.testing.assert_array_equal(pairs.numpy()[:3], ((1, 2), (2, 3), (3, 4)))
         np.testing.assert_array_equal(positions.numpy()[:3, 0], (1.0, 2.0, 3.0))
         np.testing.assert_array_equal(penetration.numpy()[:3], (1.0, 2.0, 3.0))
+
+
+def _sort_full_with(sorter, keys, count, shape0, shape1, device):
+    """Run ``sort_full`` on copies of the given columns; return the sorted shapes and original rows."""
+    capacity = shape0.shape[0]
+    cols = {
+        "shape0": wp.array(shape0, dtype=wp.int32, device=device),
+        "shape1": wp.array(shape1, dtype=wp.int32, device=device),
+        "point0": wp.zeros(capacity, dtype=wp.vec3, device=device),
+        "point1": wp.zeros(capacity, dtype=wp.vec3, device=device),
+        "offset0": wp.zeros(capacity, dtype=wp.vec3, device=device),
+        "offset1": wp.zeros(capacity, dtype=wp.vec3, device=device),
+        "normal": wp.zeros(capacity, dtype=wp.vec3, device=device),
+        "margin0": wp.zeros(capacity, dtype=float, device=device),
+        "margin1": wp.zeros(capacity, dtype=float, device=device),
+        "tids": wp.array(np.arange(capacity, dtype=np.int32), device=device),
+    }
+    sorter.sort_full(
+        wp.array(keys, dtype=wp.int64, device=device), wp.array((count,), dtype=wp.int32, device=device), **cols
+    )
+    return cols["shape0"].numpy()[:count], cols["shape1"].numpy()[:count], cols["tids"].numpy()[:count]
+
+
+def test_sorter_pair_pass_matches_packed_order(test, device):
+    """A sub-key pass plus a stable pair-key pass orders contacts like one packed-key pass."""
+    with wp.ScopedDevice(device):
+        _check_sorter_pair_pass_matches_packed_order(test, device)
+
+
+def _check_sorter_pair_pass_matches_packed_order(test, device):
+    rng = np.random.default_rng(7)
+    capacity, count, shape_bits, sub_bits = 96, 80, 4, 3
+    shape0 = rng.integers(0, 1 << shape_bits, capacity).astype(np.int32)
+    shape1 = rng.integers(0, 1 << shape_bits, capacity).astype(np.int32)
+    # Few distinct sub-keys, so equal (shape0, shape1, sub_key) rows check that ties keep the input order.
+    sub_key = rng.integers(0, 3, capacity).astype(np.int64)
+    packed = (shape0.astype(np.int64) << (sub_bits + shape_bits)) | (shape1.astype(np.int64) << sub_bits) | sub_key
+
+    packed_sorter = ContactSorter(capacity, key_bit_count=sub_bits + 2 * shape_bits, device=device)
+    pair_sorter = ContactSorter(capacity, key_bit_count=sub_bits, pair_shape_index_bits=shape_bits, device=device)
+    test.assertEqual(packed_sorter.pair_shape_index_bits, 0)
+    test.assertEqual(pair_sorter.pair_shape_index_bits, shape_bits)
+
+    expected = _sort_full_with(packed_sorter, packed, count, shape0, shape1, device)
+    actual = _sort_full_with(pair_sorter, sub_key, count, shape0, shape1, device)
+    order = np.lexsort((np.arange(count), sub_key[:count], shape1[:count], shape0[:count]))
+    np.testing.assert_array_equal(expected[2], order)
+    for exp, act in zip(expected, actual, strict=True):
+        np.testing.assert_array_equal(act, exp)
+
+    packed_sorted = packed_sorter.sorted_keys_view.numpy()[:count]
+    np.testing.assert_array_equal(pair_sorter.sorted_keys_view.numpy()[:count], packed_sorted >> sub_bits)
+
+    # The simple layout reads the shape pair from ``contact_pair``.
+    pairs = wp.array(np.stack((shape0, shape1), axis=1), dtype=wp.vec2i, device=device)
+    positions = wp.array(
+        np.stack((np.arange(capacity), np.zeros(capacity), np.zeros(capacity)), axis=1), dtype=wp.vec3, device=device
+    )
+    simple_sorter = ContactSorter(capacity, key_bit_count=sub_bits, pair_shape_index_bits=shape_bits, device=device)
+    simple_sorter.sort_simple(
+        wp.array(sub_key, dtype=wp.int64, device=device),
+        wp.array((count,), dtype=wp.int32, device=device),
+        contact_pair=pairs,
+        contact_position=positions,
+        contact_normal=wp.zeros(capacity, dtype=wp.vec3, device=device),
+        contact_penetration=wp.zeros(capacity, dtype=float, device=device),
+    )
+    np.testing.assert_array_equal(positions.numpy()[:count, 0], order)
+
+
+def test_pair_key_claim_ties_use_sorted_rows(test, device):
+    """Keep claims injective even when sorted contacts share a pair key or fingerprint."""
+    with wp.ScopedDevice(device):
+        matcher = ContactMatcher(
+            capacity=2,
+            sorter=ContactSorter(2),
+            shape_world=wp.full(2, -1, dtype=wp.int32, device=device),
+            world_count=0,
+            shape_index_bits=1,
+            sub_key_bits=0,
+            pos_threshold=0.01,
+            device=device,
+        )
+        # One previous contact of pair (0, 1); its bare pair key is (0 << 1) | 1.
+        matcher._prev_sorted_keys.assign(np.array([1, 0], dtype=np.int64))
+        matcher._prev_pos_world.assign(np.zeros((2, 3), dtype=np.float32))
+        matcher._prev_normal.assign(np.array([[0.0, 0.0, 1.0]] * 2, dtype=np.float32))
+        matcher._prev_count.assign(np.array([1], dtype=np.int32))
+
+        def match():
+            # Two new contacts of the same pair, equally far from the previous one.
+            points = wp.array([[-0.001, 0.0, 0.0], [0.001, 0.0, 0.0]], dtype=wp.vec3, device=device)
+            match_index = wp.full(2, MATCH_NOT_FOUND, dtype=wp.int32, device=device)
+            matcher.match(
+                sort_keys=wp.array([1, 1], dtype=wp.int64, device=device),
+                contact_count=wp.array([2], dtype=wp.int32, device=device),
+                point0=points,
+                point1=points,
+                shape0=wp.zeros(2, dtype=wp.int32, device=device),
+                shape1=wp.ones(2, dtype=wp.int32, device=device),
+                normal=wp.array([[0.0, 0.0, 1.0]] * 2, dtype=wp.vec3, device=device),
+                body_q=wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
+                shape_body=wp.array([-1, 0], dtype=wp.int32, device=device),
+                match_index_out=match_index,
+                buffer_id=1,
+                match_generation_out=wp.zeros(1, dtype=wp.int32, device=device),
+                device=device,
+            )
+            return match_index.numpy()
+
+        # Equal keys still identify distinct sorted rows; only the first wins at equal distance.
+        np.testing.assert_array_equal(match(), (0, MATCH_BROKEN))
+
+
+def _build_multi_contact_scene(device):
+    """Boxes and spheres on a ground plane, with several contacts per box pair."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i, x in enumerate((-0.6, -0.2, 0.2, 0.6)):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.098)))
+        if i % 2 == 0:
+            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+        else:
+            builder.add_shape_sphere(body=body, radius=0.1)
+    model = builder.finalize(device=device)
+    return model, model.state()
+
+
+def _forced_pair_key_layout(shape_count, sub_key_bits):
+    del sub_key_bits
+    return max(max(int(shape_count) - 1, 0).bit_length(), 1), True
+
+
+def test_pair_key_sort_matches_like_packed_key(test, device):
+    """Matching on a separate pair key gives the same contacts, matches and reports as the packed key."""
+    with wp.ScopedDevice(device):
+        model, state = _build_multi_contact_scene(device)
+        # Lift the second box clear of the ground in the last frame so its contacts break.
+        lifted = model.state()
+        q = state.body_q.numpy().copy()
+        q[2, 2] += 1.0
+        lifted.body_q.assign(q)
+
+        results = []
+        for force_pair_key in (False, True):
+            layout = _forced_pair_key_layout if force_pair_key else contact_sort_key_layout
+            with mock.patch("newton._src.sim.collide.contact_sort_key_layout", layout):
+                pipeline = newton.CollisionPipeline(
+                    model, broad_phase="nxn", contact_matching="latest", contact_report=True
+                )
+            test.assertEqual(pipeline._contact_sorter.pair_shape_index_bits > 0, force_pair_key)
+            contacts = pipeline.contacts()
+            frames = []
+            for frame_state in (state, state, lifted):
+                count = _collide_once(pipeline, frame_state, contacts)
+                broken_count = contacts.rigid_contact_broken_count.numpy()[0]
+                frames.append(
+                    (
+                        contacts.rigid_contact_shape0.numpy()[:count].copy(),
+                        contacts.rigid_contact_shape1.numpy()[:count].copy(),
+                        contacts.rigid_contact_point0.numpy()[:count].copy(),
+                        contacts.rigid_contact_match_index.numpy()[:count].copy(),
+                        np.sort(contacts.rigid_contact_broken_indices.numpy()[:broken_count]),
+                    )
+                )
+            results.append(frames)
+
+        packed, split = results
+        test.assertGreater(len(packed[0][0]), 4)
+        np.testing.assert_array_equal(packed[1][3], np.arange(len(packed[1][3]), dtype=np.int32))
+        test.assertGreater(len(packed[2][4]), 0)
+        for packed_frame, split_frame in zip(packed, split, strict=True):
+            for exp, act in zip(packed_frame, split_frame, strict=True):
+                np.testing.assert_array_equal(act, exp)
 
 
 def test_invalid_mode_raises(test, device):
@@ -1144,6 +1327,116 @@ def test_sticky_matched_rows_replayed(test, device):
             )
 
 
+def test_sticky_rotating_body_far_from_origin(test, device):
+    """A rotating body's changing local witness can stay fixed relative to its axle."""
+    with wp.ScopedDevice(device):
+        world = wp.full(2, -1, dtype=wp.int32)
+        matcher = ContactMatcher(
+            capacity=1,
+            sorter=ContactSorter(1),
+            shape_world=world,
+            world_count=0,
+            shape_index_bits=1,
+            sub_key_bits=1,
+            sticky=True,
+            device=device,
+        )
+        keys = wp.zeros(1, dtype=wp.int64)
+        zero, one = wp.zeros(1, dtype=wp.int32), wp.ones(1, dtype=wp.int32)
+        bodies = wp.array([0, 1], dtype=wp.int32)
+        normal = wp.array([(0.0, 0.0, 1.0)], dtype=wp.vec3)
+        point = wp.array([(0.1235, 0.0, 0.0)], dtype=wp.vec3)
+        origin = (32768.0, 0.0, 0.0)
+        pose = wp.transform(origin, wp.quat_identity())
+        poses = wp.array([pose, pose], dtype=wp.transform)
+        matcher.save_sorted_state(
+            keys,
+            one,
+            point,
+            point,
+            zero,
+            one,
+            normal,
+            poses,
+            bodies,
+            buffer_id=0,
+            contact_generation=one,
+            sorted_offset0=normal,
+            sorted_offset1=normal,
+            device=device,
+        )
+        # After a half turn about z the same world-oriented lever arm has
+        # the opposite sign in the rotating body's coordinates.
+        poses.assign([pose, wp.transform(origin, wp.quat(0.0, 0.0, 1.0, 0.0))])
+        rotated = wp.array([(-0.1235, 0.0, 0.0)], dtype=wp.vec3)
+        result = wp.full(1, MATCH_NOT_FOUND, dtype=wp.int32)
+        matcher.match(
+            sort_keys=keys,
+            contact_count=one,
+            point0=point,
+            point1=rotated,
+            shape0=zero,
+            shape1=one,
+            normal=normal,
+            body_q=poses,
+            shape_body=bodies,
+            match_index_out=result,
+            buffer_id=1,
+            match_generation_out=wp.zeros(1, dtype=wp.int32),
+            device=device,
+        )
+        test.assertEqual(int(result.numpy()[0]), 0)
+
+
+def test_sticky_opening_within_threshold_replayed(test, device):
+    """Replay a contact that opens by less than the sticky threshold; keep fresh geometry beyond it."""
+    threshold = 0.0005
+    fields = ("point0", "point1", "offset0", "offset1", "normal")
+    for opening, expect_replay in ((0.0002, True), (0.002, False)):
+        with test.subTest(opening=opening), wp.ScopedDevice(device):
+            builder = newton.ModelBuilder()
+            builder.default_shape_cfg.gap = 0.01
+            builder.add_ground_plane()
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity()))
+            builder.add_shape_sphere(body=body, radius=0.1)
+            model = builder.finalize(device=device)
+            state = model.state()
+            pipeline = newton.CollisionPipeline(
+                model,
+                broad_phase="nxn",
+                contact_matching="sticky",
+                contact_matching_pos_threshold=threshold,
+            )
+            contacts = pipeline.contacts()
+            test.assertEqual(int(_collide_once(pipeline, state, contacts)), 1)
+            previous = {field: getattr(contacts, f"rigid_contact_{field}").numpy()[:1].copy() for field in fields}
+
+            # Lift the sphere off the plane and shift it by 0.1 mm, so the
+            # fresh plane witness differs from the saved one but stays within
+            # the match threshold.
+            state.body_q.assign([wp.transform(wp.vec3(0.0001, 0.0, 0.1 + opening), wp.quat_identity())])
+            reference = newton.CollisionPipeline(model, broad_phase="nxn")
+            reference_contacts = reference.contacts()
+            test.assertEqual(int(_collide_once(reference, state, reference_contacts)), 1)
+            fresh = {
+                field: getattr(reference_contacts, f"rigid_contact_{field}").numpy()[:1].copy() for field in fields
+            }
+            test.assertFalse(
+                np.array_equal(fresh["point0"], previous["point0"])
+                and np.array_equal(fresh["point1"], previous["point1"]),
+                "Precondition: the shift must change the fresh witnesses",
+            )
+
+            test.assertEqual(int(_collide_once(pipeline, state, contacts)), 1)
+            test.assertEqual(int(contacts.rigid_contact_match_index.numpy()[0]), 0)
+            for field in fields:
+                current = getattr(contacts, f"rigid_contact_{field}").numpy()[:1]
+                if expect_replay:
+                    np.testing.assert_array_equal(current, previous[field])
+                else:
+                    np.testing.assert_allclose(current, fresh[field], rtol=0.0, atol=1.0e-6)
+
+
 def _build_rolling_cylinder_scene(device, *, plane_first):
     """Build a penetrating cylinder-plane contact with either shape ordering."""
     builder = newton.ModelBuilder()
@@ -1180,11 +1473,16 @@ def _check_sticky_rotated_witness(test, device, *, plane_first, threshold, use_c
         fields = ("point0", "point1", "offset0", "offset1", "normal")
         previous = {field: getattr(contacts, f"rigid_contact_{field}").numpy()[:count].copy() for field in fields}
 
-        # The cylinder's geometry stays put while its material witnesses rotate.
+        # Translate the fresh-geometry case so the plane witness also moves:
+        # matching must use the cylinder's world-oriented offset, not the plane's.
         pose = state.body_q.numpy()
+        if not expect_replay:
+            pose[0, 1] += 0.01
         pose[0, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.1))
         state.body_q.assign(pose)
-        reference = newton.CollisionPipeline(model, broad_phase="nxn", rigid_contact_max=64, deterministic=True)
+        reference = newton.CollisionPipeline(
+            model, broad_phase="nxn", rigid_contact_max=64, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         reference_contacts = reference.contacts()
         test.assertEqual(count, int(_collide_once(reference, state, reference_contacts)))
         fresh = {
@@ -1205,7 +1503,9 @@ def _check_sticky_rotated_witness(test, device, *, plane_first, threshold, use_c
         gap -= reference_contacts.rigid_contact_margin0.numpy()[:count]
         gap -= reference_contacts.rigid_contact_margin1.numpy()[:count]
         penetrating = gap < -1.0e-5
-        separated = gap > 1.0e-5
+        # Rows that open wider than the threshold keep fresh geometry; rows
+        # within it may replay their witnesses.
+        separated = gap > threshold + 1.0e-5
         test.assertTrue(np.any(penetrating), "The scene must contain an unambiguously penetrating contact")
         drift = max(
             np.linalg.norm(previous[field][penetrating] - fresh[field][penetrating], axis=1).max()
@@ -1227,12 +1527,10 @@ def _check_sticky_rotated_witness(test, device, *, plane_first, threshold, use_c
         test.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
         match_index = contacts.rigid_contact_match_index.numpy()[:count]
         # Rotation moves the saved material witnesses even when the geometric
-        # surface stays put. Match only while each transported witness remains
-        # inside the configured radius; otherwise report the contact as broken.
-        if expect_replay:
-            test.assertTrue(np.all(match_index >= 0))
-        else:
-            np.testing.assert_array_equal(match_index, MATCH_BROKEN)
+        # surface stays put. The cylinder rolls in place, so its contacts travel
+        # with it and keep their identity. Witnesses that stay inside the
+        # configured radius are replayed; otherwise the fresh geometry is kept.
+        test.assertTrue(np.all(match_index >= 0))
         unmatched = int(np.count_nonzero(match_index < 0))
         test.assertEqual(int(contacts.rigid_contact_new_count.numpy()[0]), unmatched)
         test.assertEqual(int(contacts.rigid_contact_broken_count.numpy()[0]), unmatched)
@@ -1897,7 +2195,38 @@ add_function_test(
 )
 
 add_function_test(
+    TestContactMatching,
+    "test_sorter_pair_pass_matches_packed_order",
+    test_sorter_pair_pass_matches_packed_order,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatching,
+    "test_pair_key_claim_ties_use_sorted_rows",
+    test_pair_key_claim_ties_use_sorted_rows,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatching,
+    "test_pair_key_sort_matches_like_packed_key",
+    test_pair_key_sort_matches_like_packed_key,
+    devices=devices,
+)
+
+add_function_test(
     TestContactMatchingSticky, "test_sticky_matched_rows_replayed", test_sticky_matched_rows_replayed, devices=devices
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_sticky_rotating_body_far_from_origin",
+    test_sticky_rotating_body_far_from_origin,
+    devices=devices,
+)
+add_function_test(
+    TestContactMatchingSticky,
+    "test_sticky_opening_within_threshold_replayed",
+    test_sticky_opening_within_threshold_replayed,
+    devices=devices,
 )
 add_function_test(
     TestContactMatchingSticky,

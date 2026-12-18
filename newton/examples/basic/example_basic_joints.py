@@ -212,7 +212,6 @@ class Example:
                 sparse_dynamics=True,
                 sparse_jacobian=True,
             )
-            solver_config.scc.bilateral_solver_type = "LLTBRCM"
             configure_ldl(solver_config, args)
             solver_config.scc.max_alternating_iterations = 5
             solver_config.scc.bilateral_solve_interval = 5
@@ -244,7 +243,6 @@ class Example:
         self.graph = capture.graph
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
 
@@ -253,7 +251,7 @@ class Example:
 
             if self.collision_pipeline is not None:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
-            self.solver.step(self.state_0, self.state_1, self.control, contacts, self.sim_dt)
+            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
 
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0

@@ -40,7 +40,7 @@ def _closest_triangle_weights(p: wp.vec3d, a: wp.vec3d, b: wp.vec3d, c: wp.vec3d
 
 @wp.kernel(enable_backward=False)
 def embed_triangles(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     vertices: wp.array[wp.vec3],
     triangle_ids: wp.array[wp.int32],
     parent: wp.array[wp.int32],
@@ -80,7 +80,7 @@ def embed_triangles(
 
 @wp.kernel(enable_backward=False)
 def embed_tetrahedra(
-    bvh: wp.uint64,
+    bvh: wp.handle,
     vertices: wp.array[wp.vec3],
     origins: wp.array[wp.vec3d],
     inverses: wp.array[wp.mat33d],

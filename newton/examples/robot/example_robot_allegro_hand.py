@@ -140,11 +140,11 @@ class Example:
         allegro_hand.joint_q = q.tolist()
 
         builder = newton.ModelBuilder()
-        builder.replicate(allegro_hand, self.world_count)
-
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 1.0e2
         builder.add_ground_plane()
+
+        builder.replicate(allegro_hand, self.world_count)
 
         self.model = builder.finalize()
 
@@ -163,7 +163,6 @@ class Example:
             )
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
-            solver_config.scc.bilateral_solver_type = "LLTBRCM"
             configure_ldl(solver_config, args)
             solver_config.scc.omega = 1.2
             solver_config.scc.contact_warmstart_method = (

@@ -4,11 +4,52 @@
 Sensors
 ========
 
-Sensors in Newton provide a way to extract measurements and observations from the simulation. They compute derived
-quantities that are commonly needed for control, reinforcement learning, robotics applications, and analysis.
+Sensors extract measurements and observations from a running simulation, such as
+accelerations, contact forces, relative poses, tactile maps, and camera images.
+They compute the quantities commonly needed for control, reinforcement learning,
+robotics applications, and analysis.
 
-Overview
---------
+.. _available-sensors:
+
+Available Sensors
+-----------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 48 30
+
+   * - Sensor
+     - What it measures
+     - Requirements
+   * - :class:`~newton.sensors.SensorIMU`
+     - Linear acceleration and angular velocity at sites, like an inertial
+       measurement unit.
+     - A solver that reports body accelerations: MuJoCo or Kamino.
+   * - :class:`~newton.sensors.SensorContact`
+     - Contact forces on selected bodies or shapes, optionally split by
+       contact partner and into normal and friction components.
+     - A solver that reports contact forces: MuJoCo, Kamino, Steel, VBD, or
+       XPBD.
+   * - :class:`~newton.sensors.SensorFrameTransform`
+     - Poses of shapes or sites relative to reference sites, for example an
+       end-effector or object pose observation.
+     - Any solver.
+   * - :class:`~newton.sensors.SensorTactile`
+     - Skin deformation per taxel on compliant pads such as robot fingertips.
+       Experimental.
+     - Hydroelastic shapes with SDFs and zero margin, and a collision pipeline
+       with hydroelastic contacts. No solver required.
+   * - :class:`~newton.sensors.SensorCamera`
+     - Ray-traced color, depth, surface normal, albedo, and shape-index images,
+       with one view per camera.
+     - Any solver.
+
+See the :doc:`API reference <../api/newton_sensors>` for constructor arguments,
+attributes, and usage examples. Runnable examples are listed under
+:ref:`sensor-examples`.
+
+Using Sensors
+-------------
 
 Most Newton sensors follow a common pattern:
 
@@ -40,7 +81,7 @@ Most Newton sensors follow a common pattern:
    model = builder.finalize()
 
    # 1. Create sensor and specify what to measure
-   imu = SensorIMU(model, sites="imu_*", request_state_attributes=False)
+   imu = SensorIMU(model, sites="imu_*")
 
    # Create solver and state
    solver = newton.solvers.SolverMuJoCo(model)
@@ -92,10 +133,10 @@ link filters are matched against the final path component of each label.
    import re
 
    # single pattern: all shapes whose label starts with "foot_"
-   SensorIMU(model, sites="foot_*", request_state_attributes=False)
+   SensorIMU(model, sites="foot_*")
 
    # compiled regular expression: full-match an environment and object label
-   SensorIMU(model, sites=re.compile(r"/World/envs/env_[0-9]+/imu_(left|right)"), request_state_attributes=False)
+   SensorIMU(model, sites=re.compile(r"/World/envs/env_[0-9]+/imu_(left|right)"))
 
    # list of patterns: union of two groups
    SensorContact(model, sensing_shapes=["*Plate*", "*Flap*"])
@@ -103,25 +144,11 @@ link filters are matched against the final path component of each label.
    # list of indices: explicit selection
    SensorFrameTransform(model, shapes=[0, 3, 7], reference_sites=[1])
 
-Available Sensors
------------------
+Camera Images
+-------------
 
-Newton provides five sensor types. See the
-:doc:`API reference <../api/newton_sensors>` for constructor arguments,
-attributes, and usage examples.
-
-* :class:`~newton.sensors.SensorContact` -- contact forces between bodies or shapes, with friction decomposition,
-  optional per-counterpart force matrices, and force-weighted contact positions.
-* :class:`~newton.sensors.SensorFrameTransform` -- relative transforms of shapes/sites with respect to reference sites.
-* :class:`~newton.sensors.SensorIMU` -- linear acceleration and angular velocity at site frames.
-* :class:`~newton.sensors.SensorCamera` -- raytraced color, HDR color, depth, forward-depth, normal, albedo, and
-  shape-index rendering; one view per camera transform, mapped to worlds via a per-view selector. Deformable
-  visual meshes render too; see :ref:`deformable-visual-camera-output`. Installing ``newton[optix]`` enables
-  experimental OptiX ray tracing with ``backend="optix"``.
-* :class:`~newton.sensors.SensorTiledCamera` -- deprecated; superseded by :class:`~newton.sensors.SensorCamera`.
-
-Camera Rays from USD and Calibration Data
------------------------------------------
+:class:`~newton.sensors.SensorCamera` renders rigid shapes, particles, and
+deformable visual meshes (see :ref:`deformable-visual-camera-output`).
 
 Camera image allocation helpers share the ``allocate_image_`` prefix:
 ``color``, ``color_hdr``, ``depth``, ``depth_forward``, ``normal``, ``albedo``,
@@ -175,13 +202,9 @@ For fisheye cameras, extract the calibration values from your chosen USD attribu
 subpixel rays and select ``SensorCamera.AntiAliasing.SSAA`` or ``MSAA`` through
 ``SensorCamera.RenderConfig.anti_aliasing`` to resolve them.
 
-``MSAA`` traces every ray for coverage but shades each covered shape, particle,
-or deformable-mesh face using the first ray in bundle order that hits it. That
-shaded color is reused for the other rays hitting the same surface, so shading
-may come from an off-center subpixel ray. Use ``SSAA`` to shade every ray.
-The built-in ray helpers put the pixel-center ray first when ``sample_count`` is
-at least three, with the remaining rays evenly spaced around it. With two samples,
-they use an off-center pair so the sample pattern remains centered on the pixel.
+``SSAA`` shades every ray. ``MSAA`` is cheaper: it traces every ray for
+coverage but shades each covered surface only once per pixel, for up to four
+surfaces per pixel.
 
 Solver Observables
 ------------------
@@ -207,10 +230,8 @@ Contact observables are sized from the supplied contacts' capacities, not the
 current number of contacts. See :ref:`solver_observables` for
 pipeline setup with native collision backends and graph capture.
 
-Both :class:`~newton.solvers.SolverKamino` and
-:class:`~newton.solvers.SolverMuJoCo` populate ``body_qdd``. Kamino reports
-the discrete step-average center-of-mass acceleration in the world frame;
-impact steps therefore include the velocity impulse divided by the step duration.
+For solver-specific behavior, such as how Kamino defines ``body_qdd`` or how
+Steel reports contact forces of sleeping bodies, see :ref:`solver_observables`.
 
 Performance Considerations
 --------------------------
@@ -229,6 +250,23 @@ See Also
 * :doc:`sites` -- using sites as sensor attachment points and reference frames
 * :doc:`../api/newton_sensors` -- full sensor API reference
 * :doc:`solver_observables` -- optional arrays produced by solvers
-* ``newton.examples.sensors.example_sensor_contact`` -- SensorContact example
-* ``newton.examples.sensors.example_sensor_imu`` -- SensorIMU example
-* ``newton.examples.sensors.example_sensor_camera`` -- SensorCamera example (run with ``python -m newton.examples sensor_camera``)
+
+.. _sensor-examples:
+
+Examples
+--------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Sensor
+     - Command
+   * - ``SensorIMU``
+     - ``python -m newton.examples sensor_imu``
+   * - ``SensorContact``
+     - ``python -m newton.examples sensor_contact``
+   * - ``SensorTactile``
+     - ``python -m newton.examples sensor_tactile``
+   * - ``SensorCamera``
+     - ``python -m newton.examples sensor_camera``
