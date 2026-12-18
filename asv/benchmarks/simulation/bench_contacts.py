@@ -41,6 +41,10 @@ CONVEX_COLLISION_CASES = (
     # needs overlap refinement. Small batches of such pairs are latency-bound.
     ("penetrating_hulls", 8),
     ("penetrating_large_hulls", 8),
+    # Larger exhaustive scans can dominate both the portal and the manifold
+    # even when the overlap refinement queue alone has enough parallelism.
+    ("penetrating_large_hulls", 32),
+    ("penetrating_large_hulls", 512),
     # Boxes slightly overlapping finely tessellated round hulls, whose
     # accelerated support walks a few vertices of many.
     ("large_hulls", 8),
@@ -56,7 +60,7 @@ LARGE_HULL_SEGMENTS = 128
 # Long refinement queues of penetrating pairs are throughput-bound.
 SPLIT_CONVEX_COLLISION_CASES = (("hulls_split", 4096), ("penetrating_split", 4096))
 BROAD_PHASE_COLLISION_CASES = (("sap", 10_000), ("nxn", 1_000), ("explicit", 10_000))
-COMPLEX_CONTACT_CASES = ("mesh_convex", "mesh_sdf")
+COMPLEX_CONTACT_CASES = ("mesh_convex", "mesh_sdf", "mesh_sparse", "mesh_flyby", "parallel_cylinders")
 MIXED_CONVEX_PAIR_TYPES = (
     ("sphere", "sphere"),
     ("capsule", "capsule"),
@@ -555,6 +559,8 @@ class FastConvexCollision:
     """Benchmark lean-hull and mixed-type convex collision workloads."""
 
     params = (CONVEX_COLLISION_CASES,)
+    # ASV includes setup. Cold compilation for large_hulls took 794 s on sm89 (see #6107).
+    timeout = 1200
     param_names: ClassVar[list[str]] = ["case"]
     repeat = pr_gate_repeat(5)
     number = 1
@@ -706,6 +712,36 @@ class BroadPhaseCollision:
         wp.synchronize_device()
 
 
+def _build_contact_pair_scene(case: str, world_count: int) -> newton.Model:
+    """Replicate a single interacting pair per world for narrow phase benchmarks."""
+    world = newton.ModelBuilder()
+    cfg = world.ShapeConfig(gap=0.0)
+    if case == "parallel_cylinders":
+        for x in (0.0, 0.199):
+            body = world.add_body(xform=wp.transform((x, 0.0, 0.0)))
+            world.add_shape_cylinder(body, radius=0.1, half_height=0.2, cfg=cfg)
+    elif case == "mesh_sparse":
+        world.add_shape_box(-1, hx=0.1925, hy=0.1925, hz=0.015, cfg=cfg)
+        body = world.add_body(xform=wp.transform((0.0, 0.0, 0.0349)))
+        world.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.02, duplicate_vertices=False), cfg=cfg)
+    elif case == "mesh_flyby":
+        # The swept box crosses the target bounds through the space between two posts.
+        post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
+        offset = np.array([0.0, 0.11, 0.0], dtype=np.float32)
+        posts = newton.Mesh(
+            np.concatenate((post.vertices - offset, post.vertices + offset)),
+            np.concatenate((post.indices, post.indices + len(post.vertices))),
+        )
+        body = world.add_body(xform=wp.transform((-0.2, 0.0, 0.0)))
+        world.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.025, duplicate_vertices=False), cfg=cfg)
+        world.add_shape_mesh(-1, mesh=posts, cfg=cfg)
+    else:
+        raise ValueError(f"Unsupported contact pair case: {case}")
+    builder = newton.ModelBuilder()
+    builder.replicate(world, world_count)
+    return builder.finalize()
+
+
 class ComplexContactCollision:
     """Benchmark dense mesh-convex manifolds and regular mesh-SDF contacts."""
 
@@ -735,7 +771,13 @@ class ComplexContactCollision:
                 "rigid_contact_max": 256 * world_count,
             }
         else:
-            raise ValueError(f"Unsupported complex-contact benchmark case: {case}")
+            world_count = {"mesh_sparse": 16384, "mesh_flyby": 1024, "parallel_cylinders": 100}[case]
+            self.model = _build_contact_pair_scene(case, world_count)
+            pipeline_kwargs = {"broad_phase": "explicit", "rigid_contact_max": 16 * world_count}
+            if case == "mesh_sparse":
+                pipeline_kwargs["max_triangle_pairs"] = 32 * world_count
+            elif case == "mesh_flyby":
+                pipeline_kwargs["speculative_contact_gap_max"] = 0.5
 
         self.state = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state)
@@ -749,19 +791,25 @@ class ComplexContactCollision:
         if case == "mesh_convex" and not self.collision_pipeline.narrow_phase.convex_support_acceleration:
             raise RuntimeError("mesh-convex benchmark did not enable convex support acceleration")
 
+        collide_kwargs = {}
+        if case == "mesh_flyby":
+            self.state.body_qd.fill_(wp.spatial_vector(10.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            collide_kwargs["dt"] = 0.03
         for _ in range(3):
-            self.collision_pipeline.collide(self.state, self.contacts)
-        wp.synchronize_device()
+            self.collision_pipeline.collide(self.state, self.contacts, **collide_kwargs)
 
-        if case == "mesh_convex":
+        if case in ("mesh_convex", "mesh_sparse"):
             pair_count = int(self.collision_pipeline.narrow_phase.shape_pairs_mesh_count.numpy()[0])
-        else:
+        elif case == "mesh_sdf":
             pair_count = int(self.collision_pipeline.narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
-        if pair_count == 0 or int(self.contacts.rigid_contact_count.numpy()[0]) == 0:
-            raise RuntimeError(f"complex-contact benchmark did not produce {case} contacts")
+        else:
+            pair_count = int(self.collision_pipeline.broad_phase_pair_count.numpy()[0])
+        has_contacts = int(self.contacts.rigid_contact_count.numpy()[0]) > 0
+        if pair_count == 0 or has_contacts != (case != "mesh_flyby"):
+            raise RuntimeError(f"Unexpected pair or contact count for {case}")
 
         with wp.ScopedCapture(device=device) as capture:
-            self.collision_pipeline.collide(self.state, self.contacts)
+            self.collision_pipeline.collide(self.state, self.contacts, **collide_kwargs)
         self.graph = capture.graph
         # Keep one-time device work out of the samples.
         wp.capture_launch(self.graph)

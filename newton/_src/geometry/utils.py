@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import warnings
 from collections import defaultdict
@@ -55,7 +56,8 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
             vertices = np.asarray(src.vertices, dtype=np.float64)
             aabb_lo, aabb_hi = vertices.min(axis=0), vertices.max(axis=0)
         extent = (aabb_hi - aabb_lo) * np.abs(np.asarray(scale, dtype=np.float64))
-        return float(0.5 * np.linalg.norm(extent))
+        # np.linalg.norm of a float64 vector, without its dispatch overhead.
+        return 0.5 * math.sqrt(extent.dot(extent))
     elif geo_type == GeoType.PLANE:
         # Use magnitudes for the finite-vs-infinite check so that legacy callers that
         # pass negative components still classify correctly. The infinite-plane sentinel
@@ -878,10 +880,7 @@ def remesh_mesh(
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
     if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
-        if recompute_inertia:
-            mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
+        mesh._replace_geometry(vertices, indices, recompute_inertia=recompute_inertia)
     else:
         return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
     return mesh

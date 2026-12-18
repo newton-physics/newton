@@ -100,6 +100,9 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``SOLVER_ITERATIONS`` / ``observables.solver_iterations``
+     - Per-world iteration count of the step; see :ref:`solver_iterations_observable`
+     - :class:`~newton.solvers.SolverMuJoCo`
    * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
        ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
      - Axial tension [N], straight length [m], signed elongation [m], or activity,
@@ -253,6 +256,23 @@ bodies, including every entity of a model built without
 ``iterations=0`` the array is zero, and with
 ``integrate_with_external_rigid_solver=True`` only particles contribute. VBD also
 records this value for every iteration; see :ref:`vbd_residual_history`.
+
+.. _solver_iterations_observable:
+
+Solver iterations
+^^^^^^^^^^^^^^^^^
+
+``SOLVER_ITERATIONS`` exposes one ``int32`` per world through
+``observables.solver_iterations``, with the same shape, world mapping, and update
+rules as :ref:`solver residuals <solver_residual_observable>`. It counts the
+iterations of the solver's main loop in the most recent step. Each solver defines
+an iteration, so compare counts only within one solver configuration.
+
+:class:`~newton.solvers.SolverMuJoCo` reports MuJoCo's ``solver_niter``. A model
+simulated as a single MuJoCo world reports in entry 0 when world 0 owns entities,
+and in the final entry otherwise. The C backend writes the array from the host, so
+graph replay does not update it, and it reports the largest per-island count
+MuJoCo exposes.
 
 .. _contact_force_observables:
 
@@ -486,7 +506,8 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either.
+``enable_sleeping=True`` either. Stepping without the joint state in
+``state_in_flags`` raises :class:`ValueError` when it is requested.
 
 The constants are strings, so literal names work too:
 
