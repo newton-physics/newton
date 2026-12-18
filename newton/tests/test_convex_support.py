@@ -117,24 +117,12 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                 self.assertIsNotNone(result)
                 adjacency, edges = result
                 center = vertices.mean(axis=0)
-                for a, b, c1, c2 in edges:
+                a, b, c1, c2 = (vertices[edges[:, i]] for i in range(4))
+                outward = a - center
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(b - a, c1 - a), outward))
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(c2 - a, b - a), outward))
+                for a, b, _, _ in edges:
                     self.assertIn(b, adjacency[a])
-                    self.assertGreater(
-                        float(
-                            np.dot(
-                                np.cross(vertices[b] - vertices[a], vertices[c1] - vertices[a]), vertices[a] - center
-                            )
-                        ),
-                        0.0,
-                    )
-                    self.assertGreater(
-                        float(
-                            np.dot(
-                                np.cross(vertices[c2] - vertices[a], vertices[b] - vertices[a]), vertices[a] - center
-                            )
-                        ),
-                        0.0,
-                    )
 
     @requires("scipy")
     def test_hull_validation_does_not_weld_away_a_missing_small_face(self):
