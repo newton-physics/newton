@@ -1326,6 +1326,27 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
                 ]
                 self.assertEqual(requests[0], requests[1])
 
+    def test_isolated_compound_does_not_raise_automatic_capacity(self):
+        """Two colliders on one body need a compatible partner on another body."""
+        model = self._scene(24, with_visual_primitive=True)
+        flags = model.shape_flags.numpy().copy()
+        flags[1] |= int(newton.ShapeFlags.COLLIDE_SHAPES)
+        model.shape_flags.assign(flags)
+        groups = model.shape_collision_group.numpy().copy()
+        config = newton.CollisionPipeline.BodyPairReductionConfig()
+        for broad_phase in ("nxn", "sap"):
+            with self.subTest(broad_phase=broad_phase):
+                requests = []
+                for group in (0, 2, 1):
+                    groups[:2] = group
+                    model.shape_collision_group.assign(groups)
+                    pipeline = newton.CollisionPipeline(
+                        model, broad_phase=broad_phase, body_pair_reduction=config, rigid_contact_max=65536
+                    )
+                    requests.append(pipeline._body_pair_reducer.describe()["hashtable_capacity_request"])
+                self.assertEqual(requests[0], requests[1])
+                self.assertGreater(requests[2], requests[1])
+
     def test_current_shape_flags_control_depth_capacity(self):
         """Budget compound collisions using the shape flags at pipeline construction."""
         model = self._scene(8, with_visual_primitive=True)

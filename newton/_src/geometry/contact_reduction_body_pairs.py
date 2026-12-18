@@ -360,7 +360,14 @@ def build_group_reduction_config(
             eligible = np.zeros_like(primitive_shapes)
             eligible[pairs[primitive_pairs]] = True
         primitive_group_sizes = np.bincount(shape_group[eligible], minlength=group_count)
-        depth_budget = GROUP_AUTO_DEPTH_BUCKETS if primitive_group_sizes.max(initial=0) > 1 else 2
+        compound = primitive_group_sizes > 1
+        if shape_pairs is None and compound.any():
+            # Active shapes may still be isolated by worlds, collision groups or filters.
+            # Query only compound members and avoid enumerating broad-phase pairs.
+            members = np.flatnonzero(eligible & compound[shape_group])
+            paired = topology.sum_shape_pairs(members, partner_mask=primitive_shapes) > 0
+            compound = np.bincount(shape_group[members[paired]], minlength=group_count) > 1
+        depth_budget = GROUP_AUTO_DEPTH_BUCKETS if compound.any() else 2
         pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * depth_budget
     # Cap in float: an extreme size factor would overflow the integer conversion.
     capacity_request = min(
