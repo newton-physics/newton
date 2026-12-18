@@ -1309,17 +1309,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             without prior notice.
         """
 
-        @property
-        def shared_node_distance(self) -> float:
-            """Per-axis extent [m] over which particle centers can share a grid velocity node.
-
-            .. experimental::
-
-                This bound covers the velocity basis stencil for PIC integration.
-            """
-            family, degree, _ = _parse_grid_basis_name(self.velocity_basis)
-            return (degree + 1 if family == "B" else 2) * self.voxel_size
-
         @classmethod
         def create_from_usd(cls, scene_prim: Any) -> SolverImplicitMPM.Config:
             """Create a solver configuration from ``NewtonMPMSceneAPI``.

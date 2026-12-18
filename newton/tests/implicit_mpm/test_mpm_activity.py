@@ -112,10 +112,36 @@ def test_sleeping(test, device):
         sleeping.post_step(state)
 
 
+def test_wake_column(test, device):
+    """Wake material above a disturbed patch without spreading across the bed or jumping a gap."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for x, z in ((0, 0), (0, 1), (0, 2), (0, 4), (1, 2), (2, 2)):
+        builder.add_particle((x + 0.5, 0.5, z + 0.5), (0.0, 0.0, 0.0), mass=1.0, radius=0.1)
+    model = builder.finalize(device=device)
+    state = model.state()
+    cfg = SolverImplicitMPM.Config(voxel_size=0.5, velocity_basis="Q1", collider_basis="Q1")
+    sleeping = ParticleSleeping(model, cfg, sleep_time=0.0)
+    wake = wp.array([True, False, False, False, False, False], dtype=wp.bool, device=device)
+    for mass in (1.0, 2.0):
+        # Density edits between steps must survive temporary support pinning.
+        model.particle_mass.fill_(mass)
+        model.particle_inv_mass.fill_(1.0 / mass)
+        sleeping.pre_step(state, 0.002, wake=wake)
+        np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1, 0, 1, 0])
+        np.testing.assert_array_equal(model.particle_mass.numpy(), [mass, mass, mass, mass, 0, mass])
+        sleeping.post_step(state)
+        np.testing.assert_array_equal(model.particle_mass.numpy(), mass)
+        np.testing.assert_array_equal(model.particle_inv_mass.numpy(), 1.0 / mass)
+
+
 class TestMPMActivity(unittest.TestCase):
     """Exercise standalone activity helpers with real implicit MPM steps."""
 
 
+add_function_test(
+    TestMPMActivity, "test_wake_column", test_wake_column, devices=get_test_devices(mode="basic"), check_output=False
+)
 add_function_test(
     TestMPMActivity, "test_sleeping", test_sleeping, devices=get_test_devices(mode="basic"), check_output=False
 )

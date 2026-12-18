@@ -13,6 +13,7 @@ import warp as wp
 import newton
 
 from ....core.reset import normalize_reset_world_mask, reset_world_selected
+from ..solver_implicit_mpm import _parse_grid_basis_name
 
 
 @wp.struct
@@ -109,20 +110,38 @@ def _request_patches(
 
 
 @wp.kernel(enable_backward=False)
-def _mark_support(table: _PatchTable, support: wp.array[int]):
+def _mark_support(
+    table: _PatchTable, gravity: wp.array[wp.vec3], particle_world: wp.array[int], support: wp.array[int]
+):
     slot = wp.tid()
     owner = table.slots[slot]
     if owner < 0 or table.requested[slot] == 0:
         return
     coords = _patch_coordinates(table, owner)
     world = _patch_world(table, owner)
-    # A patch spans the velocity stencil, so one layer covers all shared nodes.
-    for x in range(-1, 2):
-        for y in range(-1, 2):
-            for z in range(-1, 2):
-                other = _find_patch(table, coords + wp.vec3i(x, y, z), world)
-                if other >= 0:
-                    wp.atomic_max(support, other, 1)
+    # Wake the occupied column above disturbed material along the dominant gravity axis.
+    # Promoting the entire support layer would spread activity sideways every step.
+    g = gravity[particle_world[owner]]
+    axis = int(wp.argmax(wp.abs(g)))
+    up = wp.vec3i(0)
+    up[axis] = -int(wp.sign(g[axis]))
+    while True:
+        # A patch spans the velocity stencil, so one layer covers all shared nodes.
+        above = int(-1)
+        for x in range(-1, 2):
+            for y in range(-1, 2):
+                for z in range(-1, 2):
+                    offset = wp.vec3i(x, y, z)
+                    other = _find_patch(table, coords + offset, world)
+                    if other >= 0 and table.requested[other] == 0:
+                        if g[axis] != 0.0 and offset == up:
+                            above = other
+                        else:
+                            wp.atomic_max(support, other, 1)
+        # A promoted patch (2) takes precedence over stationary support (1).
+        if above < 0 or wp.atomic_max(support, above, 2) == 2:
+            break
+        coords += up
 
 
 @wp.kernel(enable_backward=False)
@@ -133,8 +152,7 @@ def _apply_activity(
     mass: wp.array[float],
     inv_mass: wp.array[float],
     model_flags: wp.array[int],
-    model_mass: wp.array[float],
-    model_inv_mass: wp.array[float],
+    saved_mass: wp.array[wp.vec2],
     velocity: wp.array[wp.vec3],
     gradient: wp.array[wp.mat33],
     saved_q: wp.array[wp.vec3],
@@ -147,13 +165,14 @@ def _apply_activity(
     slot = table.particle_slot[i]
     if slot >= 0 and table.requested[slot] == 2:
         quiet_time[i] = 0.0
-    quiet = slot >= 0 and table.requested[slot] == 0
-    pin = quiet and support[slot] != 0
+    quiet = slot >= 0 and table.requested[slot] == 0 and support[slot] != 2
+    pin = quiet and support[slot] == 1
     pinned[i] = pin
     model_flags[i] = wp.where(quiet and not pin, flags[i] & ~newton.ParticleFlags.ACTIVE, flags[i])
-    model_mass[i] = wp.where(pin, 0.0, mass[i])
-    model_inv_mass[i] = wp.where(pin, 0.0, inv_mass[i])
     if pin:
+        saved_mass[i] = wp.vec2(mass[i], inv_mass[i])
+        mass[i] = 0.0
+        inv_mass[i] = 0.0
         saved_q[i] = table.positions[i]
         saved_qd[i] = velocity[i]
         saved_grad[i] = gradient[i]
@@ -164,6 +183,9 @@ def _apply_activity(
 @wp.kernel(enable_backward=False)
 def _restore_support(
     pinned: wp.array[wp.bool],
+    saved_mass: wp.array[wp.vec2],
+    mass: wp.array[float],
+    inv_mass: wp.array[float],
     saved_q: wp.array[wp.vec3],
     saved_qd: wp.array[wp.vec3],
     saved_grad: wp.array[wp.mat33],
@@ -173,9 +195,13 @@ def _restore_support(
 ):
     i = wp.tid()
     if pinned[i]:
-        q[i] = saved_q[i]
-        qd[i] = saved_qd[i]
-        gradient[i] = saved_grad[i]
+        mass[i] = saved_mass[i][0]
+        inv_mass[i] = saved_mass[i][1]
+        if q:
+            q[i] = saved_q[i]
+            qd[i] = saved_qd[i]
+            gradient[i] = saved_grad[i]
+        pinned[i] = False
 
 
 @wp.kernel(enable_backward=False)
@@ -191,9 +217,11 @@ class ParticleSleeping:
     .. experimental::
 
         For standalone, in-place PIC on sparse or fixed grids with grid strain and contact bases.
-        The helper saves the original model flags and masses at construction and
-        restores them after each step. It assumes settled initial and reset states. Supply a wake
+        The helper owns the particle flags and temporarily pins support masses.
+        Densities may change between steps. Start and reset with settled material. Supply a wake
         mask covering swept colliders, contact margins and unsettled material.
+        Requested patches also wake the contiguous column above them along the
+        dominant gravity axis. Cover lateral undercuts and gaps explicitly.
         A narrow mask can change contact forces and sleeping can suppress creep.
 
     For a fixed grid, construct the solver with all particles that may wake
@@ -201,20 +229,23 @@ class ParticleSleeping:
     For a rebuildable sparse grid with a bounded initial active set, construct
     the solver between :meth:`pre_step` and :meth:`post_step` so it sees the mask.
 
-    Notify the solver after applying the sleep mask and again after restoring
-    the model, including after bounded sparse-grid setup.
+    Pair each successful :meth:`pre_step` with :meth:`post_step` even if construction or
+    stepping raises. Notify the solver after applying the mask and after restoring the model.
 
     .. code-block:: python
 
         sleeping.pre_step(state, dt, wake=wake_mask)
-        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
-        solver.step(state, state, None, None, dt)
-        sleeping.post_step(state)
-        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        try:
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+            solver.step(state, state, None, None, dt)
+        finally:
+            sleeping.post_step(state)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
 
-    Extract the surface before :meth:`post_step` to use the solve mask or after
-    the second notification to include the restored bed. Both exclude collider
-    particles. Capture the notifications with the step and any extraction.
+    With the default flags, ``solver.extract_particle_surface()`` excludes collider
+    particles. Call it before :meth:`post_step` for the solve mask or after the
+    second notification for the restored bed. Capture the notifications with
+    the step and any extraction.
 
     Args:
         model: Model whose particle arrays the helper owns.
@@ -250,8 +281,9 @@ class ParticleSleeping:
         self._speed = velocity_threshold
         self._delay = sleep_time
         self._flags = wp.clone(model.particle_flags)
-        self._mass = wp.clone(model.particle_mass)
-        self._inv_mass = wp.clone(model.particle_inv_mass)
+        self._mass = model.particle_mass
+        self._inv_mass = model.particle_inv_mass
+        self._saved_mass = wp.empty(n, dtype=wp.vec2, device=device)
         self._quiet = wp.full(n, sleep_time, dtype=float, device=device)
         self._pinned = wp.zeros(n, dtype=wp.bool, device=device)
         self._q = wp.empty_like(model.particle_q)
@@ -260,7 +292,8 @@ class ParticleSleeping:
         table = self._table = _PatchTable()
         if config.separate_worlds and model.world_count > 1:
             table.worlds = model.particle_world
-        table.size = config.shared_node_distance
+        family, degree, _ = _parse_grid_basis_name(config.velocity_basis)
+        table.size = (degree + 1 if family == "B" else 2) * config.voxel_size
         table.slots = wp.empty(1 << (2 * n - 1).bit_length(), dtype=int, device=device)
         table.particle_slot = wp.empty(n, dtype=int, device=device)
         table.requested = wp.empty_like(table.slots)
@@ -303,7 +336,12 @@ class ParticleSleeping:
             ],
             device=m.device,
         )
-        wp.launch(_mark_support, table.slots.shape[0], inputs=[table, self._support], device=m.device)
+        wp.launch(
+            _mark_support,
+            table.slots.shape[0],
+            inputs=[table, m.gravity, m.particle_world, self._support],
+            device=m.device,
+        )
         wp.launch(
             _apply_activity,
             m.particle_count,
@@ -314,8 +352,7 @@ class ParticleSleeping:
                 self._mass,
                 self._inv_mass,
                 m.particle_flags,
-                m.particle_mass,
-                m.particle_inv_mass,
+                self._saved_mass,
                 state.particle_qd,
                 state.mpm.particle_qd_grad,
                 self._q,
@@ -329,24 +366,33 @@ class ParticleSleeping:
 
     def post_step(self, state: newton.State) -> None:
         """Restore support state and model properties. Notify the solver of ``ModelFlags.PARTICLE_PROPERTIES`` next."""
+        self._restore(state)
+
+    def _restore(self, state: newton.State | None) -> None:
+        self._model.particle_flags.assign(self._flags)
         wp.launch(
             _restore_support,
             self._model.particle_count,
             inputs=[
                 self._pinned,
+                self._saved_mass,
+                self._mass,
+                self._inv_mass,
                 self._q,
                 self._qd,
                 self._grad,
-                state.particle_q,
-                state.particle_qd,
-                state.mpm.particle_qd_grad,
+                state.particle_q if state is not None else None,
+                state.particle_qd if state is not None else None,
+                state.mpm.particle_qd_grad if state is not None else None,
             ],
             device=self._model.device,
         )
-        self.restore()
 
     def reset(self, world_mask: wp.array[wp.bool] | None = None) -> None:
-        """Clear only the settling timers for the selected worlds.
+        """Mark selected worlds as settled without a grace period.
+
+        On the next classification only motion, external forces and wake requests
+        keep patches awake, including the material directly above them.
 
         Call alongside :meth:`~newton.solvers.SolverImplicitMPM.reset` to reset
         solver history. The next :meth:`pre_step` updates particle flags and masses.
@@ -370,6 +416,4 @@ class ParticleSleeping:
 
     def restore(self) -> None:
         """Restore the saved particle flags, masses and inverse masses on the model."""
-        self._model.particle_flags.assign(self._flags)
-        self._model.particle_mass.assign(self._mass)
-        self._model.particle_inv_mass.assign(self._inv_mass)
+        self._restore(None)
