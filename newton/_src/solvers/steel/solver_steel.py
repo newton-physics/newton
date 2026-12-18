@@ -9401,14 +9401,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         main_stream = wp.get_stream(self.model.device)
         start = main_stream.record_event()
+        forked = []
         try:
             for size in self._factor_sizes:
                 stream = self._size_streams[size]
                 stream.wait_event(start)
+                forked.append(stream)
                 with wp.ScopedStream(stream, sync_enter=False):
                     yield size
         finally:
-            for stream in self._size_streams.values():
+            # Join only the forked streams: the factored sizes can be a subset of the size groups, and a
+            # graph capture rejects waiting on a stream it never forked.
+            for stream in forked:
                 main_stream.wait_event(stream.record_event())
 
     def _select_double_buffer(self) -> None:

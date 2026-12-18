@@ -1147,6 +1147,54 @@ def test_captured_double_buffer_matches_eager(test, device, solve_mode="serial")
     np.testing.assert_array_equal(captured, eager)
 
 
+def test_captured_streams_join_only_factored_sizes(test, device):
+    """Capture a parallel-stream step whose factored sizes are a strict subset of its size groups.
+
+    Predicted dense trees factor in the tile, so the free bodies' size group forks no stream;
+    the capture must not wait on that unforked stream.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(4):
+        parent, joints = -1, []
+        for _ in range(32):
+            child = builder.add_link()
+            builder.add_shape_sphere(child, radius=0.1)
+            joints.append(
+                builder.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1, limit_upper=0.1)
+            )
+            parent = child
+        builder.add_articulation(joints)
+    for _ in range(64):
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+    model = builder.finalize(device=device)
+    results = []
+    for streams in (False, True):
+        state_0, state_1 = model.state(), model.state()
+        q, qd = state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+        q[:128:32], qd[:128:32] = 0.1, 1.0
+        state_0.joint_q.assign(q)
+        state_0.joint_qd.assign(qd)
+        solver = SolverSteel(
+            model,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_same_articulation_rows=True,
+            articulation_constraint_max=256,
+            iterations=1,
+            enable_joint_limits=True,
+            cfm=0.0,
+            use_parallel_streams=streams,
+        )
+        if streams:
+            test.assertTrue(solver._size_streams)
+            test.assertLess(set(solver._factor_sizes), set(solver._size_groups))
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, None, None, 0.01)
+        wp.capture_launch(capture.graph)
+        results.append(state_1.joint_qd.numpy())
+    np.testing.assert_array_equal(results[1], results[0])
+
+
 @wp.kernel
 def _spin(iterations: int, sink: wp.array[float]):
     value = float(0.0)
@@ -1378,7 +1426,11 @@ for _fn in (
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
-for _fn in (test_streams_and_double_buffer_step_identically, test_captured_double_buffer_matches_eager):
+for _fn in (
+    test_streams_and_double_buffer_step_identically,
+    test_captured_double_buffer_matches_eager,
+    test_captured_streams_join_only_factored_sizes,
+):
     add_function_test(TestSteelStreams, _fn.__name__, _fn, devices=cuda_devices)
 
 
