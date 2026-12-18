@@ -26,9 +26,9 @@ span. Articulation links and rod segments (whose joints carry load), bodies in
 contact with another moving body (grasps, stacks, a plate partly on a moving
 support) and bodies on two or more static regions (a plate across two tables,
 where the center of mass locates only their combined resultant) have no such
-estimate and keep equal shares. Neither the
-centering nor the move applies when the two anchors' sampled surface velocities
-differ (a turning surface): the rows read those samples at the contacts.
+estimate and keep equal shares. Neither the centering nor the move applies when
+the two anchors' sampled surface velocities differ (a turning surface): the rows
+read those samples at the contacts.
 
 Each location bounds its tangential impulse by a disk of its share of the
 region's Coulomb budget, so the region's limit surface is the sum of two disks.
@@ -1112,8 +1112,9 @@ def _build(
         # budget. There the projected center of mass estimates the center of pressure (neglecting friction load
         # transfer), and every device computes it alike. Joint loads move it away from there (an articulation link, a
         # rod segment), and so does any eligible contact with another body (a grasp, a stack, a second support that
-        # moves); on two static regions it locates only their combined resultant. The solved normal impulses of redundant contacts do not fix it either: their
-        # split is the solver's and differs with summation order. All those regions keep equal shares and their anchors.
+        # moves); on two static regions it locates only their combined resultant. The solved normal impulses of
+        # redundant contacts do not fix it either: their split is the solver's and differs with summation order. All
+        # those regions keep equal shares and their anchors.
         if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
             pressure_body = body_a
             if pressure_body < 0:
