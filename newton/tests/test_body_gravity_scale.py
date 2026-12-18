@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.solver import _summarize_body_gravity_scale_kernel
 from newton.solvers import (
     SolverFeatherstone,
     SolverKamino,
@@ -123,6 +124,13 @@ def _free_body_model(device, *, worlds: tuple, global_scales: tuple, mujoco: boo
 def _expected_gravity(model):
     gravity = model.gravity.numpy()
     return model.body_gravity_scale.numpy()[:, None] * gravity[model.body_world.numpy()]
+
+
+def _scale_summary_launches(launches):
+    return sum(
+        (call.args[0] if call.args else call.kwargs.get("kernel")) is _summarize_body_gravity_scale_kernel
+        for call in launches.call_args_list
+    )
 
 
 def _advance(solver, model, states, control, steps):
@@ -286,38 +294,20 @@ def test_graph_replay_after_notify(test, device, solver_fn, mujoco):
     np.testing.assert_allclose(replay(-0.5), 5.0 * 2 * DT, atol=1.0e-4)
 
 
-def test_notify_rejects_nonfinite_scale(test, device, solver_fn, mujoco):
-    """Reject a non-finite scale written into the model on the next eager notification."""
-    builder = newton.ModelBuilder()
-    if mujoco:
-        SolverMuJoCo.register_custom_attributes(builder)
-    builder.add_body(mass=1.0, inertia=INERTIA)
-    model = builder.finalize(device=device)
-    solver = solver_fn(model)
-    model.body_gravity_scale.fill_(float("nan"))
-    with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
-        solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
-
-
-def test_scale_checked_only_on_gravity_notify(test, device, solver_fn, mujoco):
-    """Check scales on MODEL_PROPERTIES notifications only, in solvers that apply them."""
+def test_notify_skips_scale_readback(test, device, solver_fn, mujoco):
+    """Leave the scales unread on notifications in solvers that apply them, which check them at construction."""
     builder = newton.ModelBuilder()
     if mujoco:
         SolverMuJoCo.register_custom_attributes(builder)
     builder.add_body(mass=1.0, inertia=INERTIA, gravity_scale=0.5)
     model = builder.finalize(device=device)
     solver = solver_fn(model)
-    model.body_gravity_scale.fill_(float("nan"))
-    with mock.patch.object(wp.array, "numpy", autospec=True, side_effect=wp.array.numpy) as body_notify_reads:
-        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES | newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
-    with mock.patch.object(wp.array, "numpy", autospec=True, side_effect=wp.array.numpy) as gravity_notify_reads:
-        with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
-            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
-
-    summary = solver._body_gravity_scale_summary
-    test.assertIsNotNone(summary)
-    test.assertEqual(sum(call.args[0] is summary for call in body_notify_reads.call_args_list), 0)
-    test.assertEqual(sum(call.args[0] is summary for call in gravity_notify_reads.call_args_list), 1)
+    model.body_gravity_scale.fill_(0.25)
+    flags = newton.ModelFlags.MODEL_PROPERTIES | newton.ModelFlags.BODY_PROPERTIES
+    flags |= newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+    with mock.patch.object(wp, "launch", side_effect=wp.launch) as launches:
+        solver.notify_model_changed(flags)
+    test.assertEqual(_scale_summary_launches(launches), 0)
 
 
 def test_unsupported_solver_raises(test, device, solver_fn):
@@ -343,6 +333,10 @@ def test_unsupported_solver_raises(test, device, solver_fn):
         solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     with test.assertRaisesRegex(NotImplementedError, "body_gravity_scale"):
         solver_fn(model)
+
+    model.body_gravity_scale.assign([float("nan"), 0.0, 0.0])
+    with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
+        solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
 
 
 def test_unsupported_solver_notify_host_reads(test, device, solver_fn):
@@ -378,7 +372,7 @@ def test_unsupported_solver_notify_host_reads(test, device, solver_fn):
 
 
 def test_vbd_external_rigid_solver_accepts_scale(test, device):
-    """Accept scaled bodies in SolverVBD when another solver integrates them, and still reject non-finite scales."""
+    """Accept scaled bodies in SolverVBD when another solver integrates them, without reading them on notify."""
     builder = newton.ModelBuilder()
     link = builder.add_link(mass=1.0, inertia=INERTIA, gravity_scale=0.0)
     builder.add_articulation([builder.add_joint_revolute(-1, link, axis=(0.0, 1.0, 0.0))])
@@ -400,10 +394,9 @@ def test_vbd_external_rigid_solver_accepts_scale(test, device):
     solver = SolverVBD(model, integrate_with_external_rigid_solver=True)
     flags = newton.ModelFlags.BODY_PROPERTIES | newton.ModelFlags.MODEL_PROPERTIES
     model.body_gravity_scale.fill_(0.5)
-    solver.notify_model_changed(flags)
-    model.body_gravity_scale.fill_(float("nan"))
-    with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
+    with mock.patch.object(wp, "launch", side_effect=wp.launch) as launches:
         solver.notify_model_changed(flags)
+    test.assertEqual(_scale_summary_launches(launches), 0)
 
 
 def test_coupled_proxy(test, device, destination_fn):
@@ -546,17 +539,8 @@ for device in get_test_devices():
         )
         add_function_test(
             TestBodyGravityScaleSolvers,
-            f"test_notify_rejects_nonfinite_scale_{name}",
-            test_notify_rejects_nonfinite_scale,
-            devices=[device],
-            solver_fn=solver_fn,
-            mujoco=mujoco,
-            requires=requires,
-        )
-        add_function_test(
-            TestBodyGravityScaleSolvers,
-            f"test_scale_checked_only_on_gravity_notify_{name}",
-            test_scale_checked_only_on_gravity_notify,
+            f"test_notify_skips_scale_readback_{name}",
+            test_notify_skips_scale_readback,
             devices=[device],
             solver_fn=solver_fn,
             mujoco=mujoco,
@@ -582,17 +566,8 @@ for device in get_test_devices():
     for name, solver_fn in style3d_solvers.items():
         add_function_test(
             TestBodyGravityScaleSolvers,
-            f"test_notify_rejects_nonfinite_scale_{name}",
-            test_notify_rejects_nonfinite_scale,
-            devices=[device],
-            solver_fn=solver_fn,
-            mujoco=False,
-            check_output=False,
-        )
-        add_function_test(
-            TestBodyGravityScaleSolvers,
-            f"test_scale_checked_only_on_gravity_notify_{name}",
-            test_scale_checked_only_on_gravity_notify,
+            f"test_notify_skips_scale_readback_{name}",
+            test_notify_skips_scale_readback,
             devices=[device],
             solver_fn=solver_fn,
             mujoco=False,

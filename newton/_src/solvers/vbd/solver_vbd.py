@@ -1708,7 +1708,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
-        self._notify_body_gravity_scale(flags, applies_scale=not self._integrates_rigid_bodies)
+        if self._integrates_rigid_bodies:
+            self._notify_body_gravity_scale(flags)
         self._apply_module_options()
         dof_changed = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
         joints_changed = bool(flags & ModelFlags.JOINT_PROPERTIES)

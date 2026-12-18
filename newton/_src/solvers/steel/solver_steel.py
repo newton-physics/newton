@@ -4048,9 +4048,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         reads the result of its device checks of the scaled friction coefficients (and, with free-body angular rows,
         of the friction modes and angular coefficients) on the host as one status of at most two entries, and raises
         :class:`ValueError` when a coefficient is not finite in float32; a captured one leaves the error to
-        :meth:`check_constraint_capacity`. An eager ``MODEL_PROPERTIES`` notification also checks
-        :attr:`~newton.Model.body_gravity_scale` on the host and raises :class:`ValueError` for non-finite values; a
-        captured one skips the check. Like other ``MODEL_PROPERTIES`` notifications, it wakes every sleeping island.
+        :meth:`check_constraint_capacity`. A ``MODEL_PROPERTIES`` notification, as after a gravity or
+        :attr:`~newton.Model.body_gravity_scale` change, wakes every sleeping island.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -4060,7 +4059,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
-        self._notify_body_gravity_scale(flags, applies_scale=True)
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits

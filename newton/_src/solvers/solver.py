@@ -1167,20 +1167,16 @@ class SolverBase:
         """
         return self.model.device
 
-    def _notify_body_gravity_scale(self, flags: ModelFlags | int, *, applies_scale: bool, reason: str = "") -> None:
-        """Check :attr:`~newton.Model.body_gravity_scale` after a notification that can change it or the bodies it
-        applies to; see :meth:`_validate_body_gravity_scale`."""
-        if flags & ModelFlags.MODEL_PROPERTIES:
-            check = True
-        elif applies_scale:
-            check = False
-        else:
-            # Mass can make a massless scaled body dynamic, and body flags a kinematic one.
-            check = bool(flags & ModelFlags.BODY_INERTIAL_PROPERTIES and self._body_gravity_scale_nonunit) or bool(
-                flags & ModelFlags.BODY_PROPERTIES and self._body_gravity_scale_kinematic_nonunit
-            )
-        if check:
-            self._validate_body_gravity_scale(applies_scale=applies_scale, reason=reason)
+    def _notify_body_gravity_scale(self, flags: ModelFlags | int) -> None:
+        """In a solver that does not apply :attr:`~newton.Model.body_gravity_scale`, check it after a notification
+        that can change it or the bodies it applies to; see :meth:`_validate_body_gravity_scale`."""
+        # Mass can make a massless scaled body dynamic, and body flags a kinematic one.
+        if (
+            flags & ModelFlags.MODEL_PROPERTIES
+            or (flags & ModelFlags.BODY_INERTIAL_PROPERTIES and self._body_gravity_scale_nonunit)
+            or (flags & ModelFlags.BODY_PROPERTIES and self._body_gravity_scale_kinematic_nonunit)
+        ):
+            self._validate_body_gravity_scale(applies_scale=False)
 
     def _validate_body_gravity_scale(self, *, applies_scale: bool, reason: str = "") -> None:
         """Reject non-finite :attr:`~newton.Model.body_gravity_scale` values, and values other than 1 on

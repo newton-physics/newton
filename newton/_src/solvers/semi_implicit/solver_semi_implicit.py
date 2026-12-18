@@ -261,7 +261,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
                 changed.
         """
-        self._notify_body_gravity_scale(flags, applies_scale=False)
+        self._notify_body_gravity_scale(flags)
 
     @override
     def _non_graphable_model_flags(self) -> int:

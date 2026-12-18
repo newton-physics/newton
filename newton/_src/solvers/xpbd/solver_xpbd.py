@@ -310,7 +310,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
                 changed.
         """
-        self._notify_body_gravity_scale(flags, applies_scale=False)
+        self._notify_body_gravity_scale(flags)
         self._ensure_restitution_module_options()
         self._apply_module_options()
         if flags & ModelFlags.TENDON_PROPERTIES:
