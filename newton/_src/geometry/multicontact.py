@@ -966,6 +966,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
 
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
+            include_deepest = should_include_deepest_contact(normal_dot)
+            skipped_witness = bool(False)
             penetrating_mask = int(0)
             for i in range(loop_count):
                 ia = int(result[i])
@@ -993,23 +995,24 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 penetrating = contact_separation(contact_data) <= 0.0
                 penetrating_mask |= int(penetrating) << i
 
-                # A penetrating clipped vertex at the deepest witness already writes
-                # its contact, for example the deepest corner of a tilted edge. Like
-                # the edge check below, a vertex the writer may reject at the gap
-                # boundary never replaces the witness.
-                if penetrating and reproduces_witness(
+                # Skip a clipped vertex that duplicates the deepest witness and let
+                # the caller's witness writer emit it once under the writer's gap
+                # policy, covering penetrating, touching, and separated corners.
+                if include_deepest and reproduces_witness(
                     contact_point_local - center_local, signed_distance - deepest_depth, edge_length_sq
                 ):
-                    redundant = True
-                writer_func(contact_data, writer_data, -1)
+                    skipped_witness = True
+                else:
+                    writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
+            # Do not suppress the witness when a clipped corner was deferred to it.
             if (
                 (penetrating_mask & (penetrating_mask - 1)) != 0
-                and should_include_deepest_contact(normal_dot)
+                and include_deepest
+                and not skipped_witness
                 and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
                 and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-                and not redundant
             ):
                 for i in range(loop_count):
                     j = (i + 1) % loop_count

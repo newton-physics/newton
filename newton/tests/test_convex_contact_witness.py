@@ -380,46 +380,58 @@ def test_convex_contact_tilted_edge(test, device):
 
 
 def test_convex_contact_tilted_edge_corner_witness(test, device):
-    """Omit the deepest witness when it lands on a clipped corner of a tilted box edge.
+    """Skip a clipped corner that matches the deepest witness on a tilted box edge.
 
-    The zero gap case admits only penetrating contacts, so the witness may only
-    be dropped for a corner the writer keeps.
+    Covers penetrating poses (with positive and zero gap) as well as separated
+    poses whose lowest corner sits inside the contact gap.
     """
     # Poses from https://github.com/newton-physics/newton/issues/6124.
     half = 0.9196429 / 2.0
+    cases = (
+        (0.001, 0.002, 0.1),
+        (0.001, 0.002, 0.0),
+        (0.003, 0.002, 0.1),
+        (0.003, 0.002, 0.0),
+        (0.001, 0.029, 0.1),
+        (0.003, 0.029, 0.1),
+    )
     for reduce_contacts in (True, False):
-        for y in (0.001, 0.003):
-            for gap in (0.1, 0.0):
-                builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-                cfg = builder.ShapeConfig(density=1000.0, mu=0.3, gap=gap, margin=0.0)
-                support = builder.add_body(
-                    xform=wp.transform(wp.vec3(0.0, 0.0, -2.0 * half), wp.quat_identity()), is_kinematic=True
-                )
-                builder.add_shape_box(
-                    support,
-                    hx=1.209,
-                    hy=0.6045,
-                    hz=half,
-                    xform=wp.transform(wp.vec3(0.0, 0.0, half), wp.quat_identity()),
-                    cfg=cfg,
-                )
-                rotation = np.array((0.4, y, 0.0, 1.0))
-                rotation /= np.linalg.norm(rotation)
-                cube = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.002), wp.quat(*rotation.tolist())))
-                builder.add_shape_box(cube, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
-                model = builder.finalize(device=device)
-                state = model.state()
-                pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
-                contacts = pipeline.contacts()
-                pipeline.collide(state, contacts)
-                count = int(contacts.rigid_contact_count.numpy()[0])
-                points = np.hstack(
-                    (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
-                )
-                with test.subTest(reduce_contacts=reduce_contacts, y=y, gap=gap):
-                    # Both corners of the tilted edge penetrate and each is written once.
-                    test.assertEqual(count, 2)
-                    test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = builder.ShapeConfig(density=1000.0, mu=0.3, gap=0.1, margin=0.0)
+        support = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, -2.0 * half), wp.quat_identity()), is_kinematic=True
+        )
+        builder.add_shape_box(
+            support,
+            hx=1.209,
+            hy=0.6045,
+            hz=half,
+            xform=wp.transform(wp.vec3(0.0, 0.0, half), wp.quat_identity()),
+            cfg=cfg,
+        )
+        cube = builder.add_body()
+        builder.add_shape_box(cube, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        poses = state.body_q.numpy()
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
+        contacts = pipeline.contacts()
+        for y, z, gap in cases:
+            model.shape_gap.fill_(gap)
+            rotation = np.array((0.4, y, 0.0, 1.0))
+            rotation /= np.linalg.norm(rotation)
+            poses[cube, :3] = (0.0, 0.0, z)
+            poses[cube, 3:] = rotation
+            state.body_q.assign(poses)
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            points = np.hstack(
+                (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
+            )
+            with test.subTest(reduce_contacts=reduce_contacts, y=y, z=z, gap=gap):
+                # Both corners of the tilted edge are written once without duplicating the witness.
+                test.assertEqual(count, 2)
+                test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
 
 
 def test_convex_contact_sampled_line(test, device):
