@@ -371,8 +371,9 @@ class FastInitializeViewerGL:
     params = (["g1"], [256])
     param_names = ["robot", "world_count"]
 
-    rounds = 1
-    repeat = 3
+    # Viewer timings vary more between processes than between samples in one process.
+    rounds = 2
+    repeat = 2
     number = 1
     min_run_count = 1
 
