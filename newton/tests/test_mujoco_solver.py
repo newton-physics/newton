@@ -10110,7 +10110,7 @@ class TestMuJoCoSolverPairProperties(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_pair_margin_and_gap_filter_newton_contacts(self):
-        """Keep inactive pair contacts and drop contacts beyond the pair gap."""
+        """Keep separated pair contacts without constraint rows."""
         inactive_model = self._make_explicit_pair_contact_builder(box_height=0.1035, geom_margin=0.01).finalize()
         inactive_solver = self._step_with_newton_contacts(inactive_model)
         inactive_count = int(inactive_solver.mjw_data.nacon.numpy()[0])
@@ -10126,9 +10126,11 @@ class TestMuJoCoSolverPairProperties(unittest.TestCase):
             np.full(inactive_count, -1, dtype=np.int32),
         )
 
-        absent_model = self._make_explicit_pair_contact_builder(box_height=0.1045, geom_margin=0.01).finalize()
-        absent_solver = self._step_with_newton_contacts(absent_model)
-        self.assertEqual(int(absent_solver.mjw_data.nacon.numpy()[0]), 0)
+        far_model = self._make_explicit_pair_contact_builder(box_height=0.1045, geom_margin=0.01).finalize()
+        far_solver = self._step_with_newton_contacts(far_model)
+        far_count = int(far_solver.mjw_data.nacon.numpy()[0])
+        self.assertGreater(far_count, 0)
+        np.testing.assert_array_equal(far_solver.mjw_data.contact.efc_address.numpy()[:far_count, 0], -1)
 
     @requires(*MUJOCO_MODULES)
     def test_filtered_pairid_preserves_newton_contact(self):

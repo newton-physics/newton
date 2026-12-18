@@ -610,7 +610,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if body_a < 0:
             worldid = body_b // bodies_per_world
 
-        margin, gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
+        margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
             geom_condim,
             geom_priority,
             geom_solmix,
@@ -630,10 +630,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
             pairid,
             worldid,
         )
-
-        if pairid >= 0 and dist >= margin + gap:
-            tid_to_cid[tid] = -1
-            return
 
         if rigid_contact_stiffness:
             friction_scale = rigid_contact_friction[tid]
