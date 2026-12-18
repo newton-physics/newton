@@ -2781,6 +2781,14 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         self.assertEqual(arr.shape, (2, 1))
         np.testing.assert_array_equal(arr.numpy(), [[[1.0, 2.0, 3.0]], row])
 
+        attr.values.clear()
+        for width in (1, 2):
+            with self.subTest(default_width=width):
+                attr.default = row * width
+                arr = attr.build_array(2, device=self.device)
+                self.assertEqual(arr.shape, (2, width))
+                np.testing.assert_array_equal(arr.numpy(), [row * width, row * width])
+
         attr.default = wp.vec3(0.0)
         attr.values = {-1: row}
         arr = attr.build_array(2, device=self.device)

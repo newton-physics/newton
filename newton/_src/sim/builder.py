@@ -2501,6 +2501,7 @@ class ModelBuilder:
         self._custom_attribute_model_finalizers: dict[
             str, Callable[[ModelBuilder, Model, ModelBuilder.CustomAttribute], None]
         ] = {}
+        self._model_finalizers: dict[Callable[[ModelBuilder, Model], None], None] = {}
         # Registered custom frequencies (must be registered before adding attributes with that frequency)
         self.custom_frequencies: dict[str, ModelBuilder.CustomFrequency] = {}
         """Registered custom string frequencies keyed by ``namespace:name`` or bare name."""
@@ -2827,6 +2828,10 @@ class ModelBuilder:
                 f"({existing!r} != {finalizer!r})."
             )
         self._custom_attribute_model_finalizers[key] = finalizer
+
+    def _add_model_finalizer(self, finalizer: Callable[[ModelBuilder, Model], None]) -> None:
+        """Resolve composed properties after custom attributes and initial body variants."""
+        self._model_finalizers[finalizer] = None
 
     def add_custom_frequency(self, frequency: CustomFrequency) -> None:
         """
@@ -4773,6 +4778,7 @@ class ModelBuilder:
                 if has_power_supplies:
                     self._merge_builder_power_supplies(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
+        self._model_finalizers.update(builder._model_finalizers)
 
         self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
         eq_count = builder._equality_constraint_count
@@ -5786,6 +5792,7 @@ class ModelBuilder:
         path_resolver: Callable[[str | None, str], str] | None = None,
         override_root_xform: bool = False,
         legacy_margin_gap: bool = False,
+        importer: Literal["legacy", "native"] = "legacy",
     ):
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
@@ -5948,9 +5955,22 @@ class ModelBuilder:
                 where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
                 Use for MJCF files authored against MuJoCo <= 3.8. Defaults
                 to False (identity translation matching MuJoCo 3.9 semantics).
+            importer: ``"legacy"`` (default) parses the source with Newton's MJCF parser.
+                ``"native"`` is experimental: MuJoCo (``uv sync --extra sim``) parses and compiles
+                the source, and the result is copied into the builder. The ``ctrl_direct`` gear, shared
+                joint target, and ``dampratio`` notes above describe the legacy importer: native import
+                keeps each servo's gains, routing servos that one joint target cannot represent as
+                independent controls to ``control.mujoco.ctrl``, maps ball servos without activation dynamics
+                to three angular joint targets, replacing their gear, and resolves supported ``dampratio``
+                damping in :meth:`finalize`. See :ref:`native-mjcf-import` for its
+                supported features and other differences.
         """
-        from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
-
+        if importer == "native":
+            from ..utils.import_mjcf_native import parse_mjcf  # noqa: PLC0415
+        elif importer == "legacy":
+            from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
+        else:
+            raise ValueError(f"importer must be 'legacy' or 'native', got {importer!r}")
         return parse_mjcf(
             self,
             source,
@@ -6221,6 +6241,14 @@ class ModelBuilder:
 
         for full_key, attr in attributes.items():
             freq_key = attr.frequency
+            if (
+                freq_key == Model.AttributeFrequency.ONCE
+                and attr.references is None
+                and attr.reference_value_transformer is None
+            ):
+                merged = ensure_merged_attr(full_key, attr, False)
+                merged.values.update(attr.values)
+                continue
             if (
                 attr.reference_value_transformer is not None
                 or freq_key in (Model.AttributeFrequency.ONCE, Model.AttributeFrequency.WORLD)
@@ -17855,6 +17883,8 @@ class ModelBuilder:
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
+            for finalizer in self._model_finalizers:
+                finalizer(self, m)
 
             for supply in m.power_supplies:
                 supply.reset(m, supply.state())

@@ -21,7 +21,24 @@ def _is_builder_arg_doc_line(line: str) -> bool:
     return line.startswith("builder (ModelBuilder):") or line.startswith("builder:")
 
 
-def _check_builder_method_matches_importer_function_signature(func, method):
+def _drop_arg_docs(doc: str, names: tuple[str, ...]) -> str:
+    """Remove the Google-style arg entries for ``names``, including continuation lines."""
+    kept = []
+    skip_indent = None
+    for line in doc.splitlines():
+        indent = len(line) - len(line.lstrip())
+        if skip_indent is not None and line.strip() and indent > skip_indent:
+            continue
+        skip_indent = None
+        if any(line.strip().startswith(f"{name}:") for name in names):
+            skip_indent = indent
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _check_builder_method_matches_importer_function_signature(func, method, method_only: tuple[str, ...] = ()):
+    """``method_only`` names builder parameters the importer lacks, such as the importer selection."""
     func_name = func.__name__
     method_name = method.__name__
     sig_func = inspect.signature(func)
@@ -29,7 +46,7 @@ def _check_builder_method_matches_importer_function_signature(func, method):
 
     # Compare parameter lists (excluding the first, which differs: builder vs self)
     func_params = _param_list(sig_func)
-    method_params = _param_list(sig_method)
+    method_params = [p for p in _param_list(sig_method) if p.name not in method_only]
 
     assert len(func_params) == len(method_params), (
         f"Parameter count mismatch (excluding first): "
@@ -81,7 +98,7 @@ def _check_builder_method_matches_importer_function_signature(func, method):
     # Remove line that contains the docstring for the ModelBuilder argument
     # because this argument does not exist in the method
     doc_func = "\n".join(line for line in lines_doc_func if not _is_builder_arg_doc_line(line)).strip()
-    lines_doc_method = [line.strip() for line in (method.__doc__ or "").splitlines()]
+    lines_doc_method = [line.strip() for line in _drop_arg_docs(method.__doc__ or "", method_only).splitlines()]
     assert not any(_is_builder_arg_doc_line(line) for line in lines_doc_method), (
         f"Docstring for {method_name} must not document the builder argument"
     )
@@ -145,7 +162,9 @@ class TestApi(unittest.TestCase):
         from newton import ModelBuilder  # noqa: PLC0415
         from newton._src.utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
-        _check_builder_method_matches_importer_function_signature(parse_mjcf, ModelBuilder.add_mjcf)
+        _check_builder_method_matches_importer_function_signature(
+            parse_mjcf, ModelBuilder.add_mjcf, method_only=("importer",)
+        )
 
     def test_builder_usd_signature_parity(self):
         from newton import ModelBuilder  # noqa: PLC0415
