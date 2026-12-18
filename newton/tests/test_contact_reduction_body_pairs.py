@@ -1327,7 +1327,7 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
                 self.assertEqual(requests[0], requests[1])
 
     def test_isolated_compound_does_not_raise_automatic_capacity(self):
-        """Two colliders on one body need a compatible partner on another body."""
+        """Exclude isolated compound colliders from the expanded depth budget."""
         model = self._scene(24, with_visual_primitive=True)
         flags = model.shape_flags.numpy().copy()
         flags[1] |= int(newton.ShapeFlags.COLLIDE_SHAPES)
