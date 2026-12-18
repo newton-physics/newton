@@ -409,6 +409,12 @@ def write_contact_speculative(
     return index < writer_data.contact_max
 
 
+# Let the manifold builder distinguish a retained point from a rejected
+# candidate. Custom writers can still use the original void contract.
+write_contact.reports_admission = True
+write_contact_speculative.reports_admission = True
+
+
 @wp.func
 def _mesh_surface_velocity(
     shape: int,

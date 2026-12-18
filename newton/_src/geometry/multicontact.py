@@ -909,6 +909,17 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         using perturbed support mapping and polygon clipping.
     """
 
+    reports_admission = getattr(writer_func, "reports_admission", False)
+
+    @wp.func
+    def write_manifold_point(contact: ContactData, writer: Any) -> bool:
+        """Use the writer's decision, including the speculative policy."""
+        if wp.static(reports_admission):
+            return writer_func(contact, writer, -1)
+        else:
+            writer_func(contact, writer, -1)
+            return contact_separation(contact) <= 0.0
+
     @wp.func
     def contact_plane_is_supporting(geom: Any, direction: wp.vec3, plane_d: float, provider: Any) -> bool:
         """Certify a fitted feature plane against the complete shape."""
@@ -1018,7 +1029,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         quaternion_a: wp.quat,
         quaternion_b: wp.quat,
         deepest_depth: float,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, int]:
         """
         Extract up to 4 contact points from two convex contact polygons and write them immediately.
 
@@ -1047,9 +1058,10 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             position_b: World position of shape B (for post_process_contact).
             quaternion_a: Orientation of shape A (for post_process_contact).
             quaternion_b: Orientation of shape B (for post_process_contact).
+            deepest_depth: Signed separation of the original witnesses.
 
         Returns:
-            Number of clipped points written (0-4) and whether the deepest witness is still needed.
+            Clipped vertex count, whether the deepest witness is needed, and number of rows admitted.
         """
 
         normal_dot = wp.abs(wp.dot(projector_a.normal, projector_b.normal))
@@ -1066,6 +1078,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             MAX_CLIP_VERTEX_MERGE_DISTANCE,
         )
 
+        written = int(0)
         redundant = bool(False)
         loop_count = trim_all_in_place(
             m_a,
@@ -1112,19 +1125,17 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
 
-                # A clipped box corner may already be the deepest witness.
-                # Never replace an active witness by a positive-gap point.
-                if (
-                    geom_a.shape_type == int(GeoType.BOX)
-                    and geom_b.shape_type == int(GeoType.BOX)
-                    and signed_distance <= contact_template.margin_a + contact_template.margin_b
-                ):
+                # A positive-gap point can stand in for a matching separated
+                # witness only if the writer actually accepts the point.
+                matches = bool(False)
+                if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+                    margin = contact_template.margin_a + contact_template.margin_b
                     delta = 0.5 * deepest_depth * normal_local
-                    if (
-                        wp.length_sq(a - (center_local - delta)) <= EPS * EPS
+                    matches = (
+                        (signed_distance <= margin or deepest_depth > margin)
+                        and wp.length_sq(a - (center_local - delta)) <= EPS * EPS
                         and wp.length_sq(b - (center_local + delta)) <= EPS * EPS
-                    ):
-                        redundant = True
+                    )
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -1139,7 +1150,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
                 penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
-                writer_func(contact_data, writer_data, -1)
+                if write_manifold_point(contact_data, writer_data):
+                    written += 1
+                    redundant = redundant or matches
 
             # Two penetrating endpoints are required to support the deepest point.
             if (
@@ -1168,7 +1181,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             normal_dot = 0.0
             loop_count = 0
 
-        return loop_count, should_include_deepest_contact(normal_dot) and not redundant
+        return loop_count, should_include_deepest_contact(normal_dot) and not redundant, written
 
     @wp.func
     def point_in_contact_polygon(
@@ -1357,7 +1370,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 and not _box_face_aligned(relative_normal, _box_face_axis(relative_normal))
             ):
                 axis, depth = _box_box_depth(geom_a.scale, geom_b.scale, relative_orientation_b, relative_position_b)
-                if depth >= -EPS:
+                # A small but positive edge gap still has a meaningful
+                # closest-point direction. SAT alone cannot recover it.
+                if depth >= 0.0 or (depth >= -EPS and wp.length_sq(normal) == 0.0):
                     normal = axis
 
         feature_normal_a = normal
@@ -1620,7 +1635,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 count_out = 0
                 include_deepest = True
             else:
-                num_manifold_points, include_deepest = extract_4_point_contact_manifolds(
+                num_manifold_points, include_deepest, written = extract_4_point_contact_manifolds(
                     a_buffer,
                     a_count,
                     b_buffer,
@@ -1645,7 +1660,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     wp.dot(p_b - p_a, normal),
                 )
                 count_out = wp.min(num_manifold_points, 4)
-                if complete_face and count_out == 4:
+                if complete_face and written == 4:
                     include_deepest = False
 
         if include_deepest or count_out == 0:

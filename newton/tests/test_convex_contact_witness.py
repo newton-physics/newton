@@ -822,6 +822,36 @@ def test_box_incident_face(test, device):
     pipeline.collide(state, contacts)
     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
 
+    # With a partial overhang, the closest corner is still on the support.
+    # A positive gap admits it once even though the whole face does not fit.
+    poses[1] = (-0.474, 0.0, 0.033, 0.04, 0.15, 0.1, math.sqrt(1.0 - 0.04**2 - 0.15**2 - 0.1**2))
+    state.body_q.assign(poses)
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+    points = contacts.rigid_contact_point1.numpy()[:4]
+    test.assertFalse(np.triu(np.linalg.norm(points[:, None] - points, axis=2) < 1.0e-6, 1).any())
+
+    # A short but nonzero edge gap has a diagonal closest-point direction.
+    # The most separating coordinate axis only bounds the distance.
+    for swap in (False, True):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.0, margin=5.0e-4)
+        corner = wp.vec3(9.0 + 2.0**-18, 9.0 + 2.0**-19, 0.0)
+        body = builder.add_body(xform=wp.transform(corner, wp.quat_identity()))
+        for support in (swap, not swap):
+            size = 8.0 if support else 1.0
+            builder.add_shape_box(-1 if support else body, hx=size, hy=size, hz=1.0, cfg=cfg)
+        model = builder.finalize(device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        n = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(n, 0)
+        normal = np.array([2.0, 1.0, 0.0]) / math.sqrt(5.0)
+        np.testing.assert_allclose(
+            contacts.rigid_contact_normal.numpy()[:n], np.tile(normal if swap else -normal, (n, 1)), atol=1.0e-6
+        )
+
 
 add_function_test(
     TestConvexContactWitness, "test_box_incident_face", test_box_incident_face, devices=get_test_devices()
