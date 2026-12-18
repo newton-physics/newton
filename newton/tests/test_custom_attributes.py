@@ -3385,6 +3385,8 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         for name, frequency, preserve in (
             ("kept_body", AttributeFrequency.SHAPE, True),
             ("plain_body", AttributeFrequency.SHAPE, False),
+            # Only the global row ``-1`` of this WORLD attribute references a body.
+            ("global_body", AttributeFrequency.WORLD, True),
         ):
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
@@ -3398,19 +3400,21 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 )
             )
         bodies = []
-        for label in ("unreferenced", "kept", "plain"):
+        for label in ("unreferenced", "kept", "plain", "global"):
             body = builder.add_link(mass=1.0, label=label)
             builder.add_articulation([builder.add_joint_fixed(parent=-1, child=body)])
             bodies.append(body)
         builder.add_shape_sphere(
             bodies[0], radius=0.1, custom_attributes={"test:kept_body": bodies[1], "test:plain_body": bodies[2]}
         )
+        builder.custom_attributes["test:global_body"].values = {-1: bodies[3]}
 
         builder.collapse_fixed_joints()
 
-        self.assertEqual(builder.body_label, ["kept"])
+        self.assertEqual(builder.body_label, ["kept", "global"])
         self.assertEqual(builder.custom_attributes["test:kept_body"].values, {0: 0})
         self.assertEqual(builder.custom_attributes["test:plain_body"].values, {0: -1})
+        self.assertEqual(builder.custom_attributes["test:global_body"].values, {-1: 1})
 
     def test_custom_attribute_loop_joint_resolver(self):
         """Declared loop joints are not reported as loops that collapsing opens."""
