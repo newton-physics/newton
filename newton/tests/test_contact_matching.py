@@ -178,6 +178,41 @@ def test_stationary_contact_filtering(test, device):
                     test.assertNotIn(1, shapes.numpy()[:total])
 
 
+@wp.kernel(enable_backward=False)
+def _always_overflow(
+    insert_failures: wp.array[wp.int32], buffer_overflows: wp.array[wp.int32], overflow: wp.array[wp.int32]
+):
+    overflow[0] = 1
+
+
+def test_stationary_contact_reduction_overflow(test, device):
+    """A pass whose contact reduction lost contacts must not become stationary history."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1)))
+        builder.add_shape_sphere(body=body, radius=0.1)
+        # A distant static mesh gives the pipeline a contact reducer.
+        builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(10.0, 0.0, 1.0)), mesh=newton.Mesh.create_box(0.1))
+        model = builder.finalize(device=device)
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reuse_stationary_contacts=True)
+        test.assertIsNotNone(pipeline.narrow_phase.global_contact_reducer)
+        contacts = pipeline.contacts()
+        n = _collide_once(pipeline, state, contacts)
+        test.assertGreater(n, 0)
+        test.assertEqual(int(pipeline._stationary_contacts.count.numpy()[0]), n)
+        with mock.patch("newton._src.sim.collide._record_reduction_overflow", _always_overflow):
+            test.assertEqual(_collide_once(pipeline, state, contacts), n)
+        test.assertEqual(int(contacts._reduction_overflow.numpy()[0]), 1)
+        test.assertEqual(int(pipeline._stationary_contacts.count.numpy()[0]), 0)
+        # The next pass regenerates every pair and publishes history again.
+        test.assertEqual(_collide_once(pipeline, state, contacts), n)
+        count = int(pipeline.broad_phase_pair_count.numpy()[0])
+        test.assertFalse(np.any(pipeline._stationary_contacts.pairs.numpy()[:count, 0] < 0))
+        test.assertEqual(int(pipeline._stationary_contacts.count.numpy()[0]), n)
+
+
 def test_stable_scene_identity_match(test, device):
     """Stable scene: deterministic sort + identical state means match_index[i] == i.
 
@@ -1759,6 +1794,12 @@ cuda_devices = get_cuda_test_devices()
 
 add_function_test(
     TestContactMatching, "test_stationary_contact_filtering", test_stationary_contact_filtering, devices=devices
+)
+add_function_test(
+    TestContactMatching,
+    "test_stationary_contact_reduction_overflow",
+    test_stationary_contact_reduction_overflow,
+    devices=devices,
 )
 add_function_test(TestContactMatching, "test_stationary_contact_reuse", test_stationary_contact_reuse, devices=devices)
 

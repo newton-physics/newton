@@ -486,6 +486,12 @@ def _record_reduction_overflow(
 
 
 @wp.kernel(enable_backward=False)
+def _publish_stationary_count(count: wp.array[int], overflow: wp.array[wp.int32], published: wp.array[int]):
+    """Publish the sorted stream for stationary replay unless a reducer lost contacts of some pair."""
+    published[0] = wp.where(overflow[0] != 0, 0, count[0])
+
+
+@wp.kernel(enable_backward=False)
 def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.array[wp.int32]):
     """Raise the contact stream's fallback flag if body-pair reduction fell back this pass."""
     if group_fallback[0] != 0:
@@ -4171,7 +4177,14 @@ class CollisionPipeline:
             )
 
         if self._stationary_contacts is not None:
-            wp.copy(self._stationary_contacts.count, contacts.rigid_contact_count)
+            wp.launch(
+                _publish_stationary_count,
+                dim=1,
+                inputs=[contacts.rigid_contact_count, contacts._reduction_overflow],
+                outputs=[self._stationary_contacts.count],
+                device=self.device,
+                record_tape=False,
+            )
 
         # Match the sorted stream against the previous frame: entry i belongs to
         # final row i, and its value is a row of the previous sorted stream.

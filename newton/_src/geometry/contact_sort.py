@@ -596,45 +596,45 @@ def _reuse_stationary(
     data: _FullContactArrays,
     shape_bits: int,
     sub_bits: int,
+    total_num_threads: int,
     pending: wp.array[wp.vec2i],
     out_keys: wp.array[wp.int64],
     count: wp.array[int],
 ):
-    i = wp.tid()
-    if i >= pair_count[0]:
-        return
-    pair = pairs[i]
-    pending[i] = pair
+    # Stride over the live candidates so the launch does not scale with pair capacity.
     n = previous_count[0]
-    # A full buffer could contain a partial manifold. Regenerate the whole stream.
-    if n <= 0 or n >= out_keys.shape[0]:
-        return
-    a = pair[0]
-    b = pair[1]
-    if a < 0 or b < 0 or stationary[bodies[a] + 1] != 1 or stationary[bodies[b] + 1] != 1:
-        return
-    # Match the primitive kernel's orientation. Mesh and terrain contacts use separate reducers.
-    ta = types[a]
-    tb = types[b]
-    if ta == GeoType.MESH or tb == GeoType.MESH or ta == GeoType.HFIELD or tb == GeoType.HFIELD:
-        return
-    if ta > tb:
-        a, b = b, a
-    prefix = make_contact_sort_key_with_bits(a, b, 0, shape_bits, sub_bits)
-    first = wp.lower_bound(keys, 0, n, prefix)
-    stop = first
-    while stop < n and (keys[stop] >> wp.int64(sub_bits)) == (prefix >> wp.int64(sub_bits)):
-        stop += 1
-    if stop == first:
-        return
+    for i in range(wp.tid(), wp.min(pair_count[0], pairs.shape[0]), total_num_threads):
+        pair = pairs[i]
+        pending[i] = pair
+        # A full buffer could contain a partial manifold. Regenerate the whole stream.
+        if n <= 0 or n >= out_keys.shape[0]:
+            continue
+        a = pair[0]
+        b = pair[1]
+        if a < 0 or b < 0 or stationary[bodies[a] + 1] != 1 or stationary[bodies[b] + 1] != 1:
+            continue
+        # Match the primitive kernel's orientation. Mesh and terrain contacts use separate reducers.
+        ta = types[a]
+        tb = types[b]
+        if ta == GeoType.MESH or tb == GeoType.MESH or ta == GeoType.HFIELD or tb == GeoType.HFIELD:
+            continue
+        if ta > tb:
+            a, b = b, a
+        prefix = make_contact_sort_key_with_bits(a, b, 0, shape_bits, sub_bits)
+        first = wp.lower_bound(keys, 0, n, prefix)
+        stop = first
+        while stop < n and (keys[stop] >> wp.int64(sub_bits)) == (prefix >> wp.int64(sub_bits)):
+            stop += 1
+        if stop == first:
+            continue
 
-    pending[i] = wp.vec2i(-1, -1)
-    dest = wp.atomic_add(count, 0, stop - first)
-    for k in range(first, stop):
-        j = dest + (k - first)
-        if j < out_keys.shape[0]:
-            out_keys[j] = keys[k]
-            _gather_full(data, j, perm[k])
+        pending[i] = wp.vec2i(-1, -1)
+        dest = wp.atomic_add(count, 0, stop - first)
+        for k in range(first, stop):
+            j = dest + (k - first)
+            if j < out_keys.shape[0]:
+                out_keys[j] = keys[k]
+                _gather_full(data, j, perm[k])
 
 
 class StationaryContacts:
@@ -646,6 +646,9 @@ class StationaryContacts:
         self.last = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
         # Slot zero belongs to static world shapes (body index -1).
         self.stationary = wp.full(model.body_count + 1, 1, dtype=int, device=model.device)
+        # One resident wave of threads (64 warps per multiprocessor) strides over the live pairs.
+        device = model.device
+        self.threads = max(1, min(len(pairs), 32 * 64 * device.sm_count if device.is_cuda else len(pairs)))
 
     def prepare(self, sorter, state, shape_type, pairs, pair_count, writer):
         device = pairs.device
@@ -670,7 +673,7 @@ class StationaryContacts:
         )
         wp.launch(
             _reuse_stationary,
-            dim=len(pairs),
+            dim=self.threads,
             inputs=[
                 pairs,
                 pair_count,
@@ -683,6 +686,7 @@ class StationaryContacts:
                 data,
                 writer.shape_index_bits,
                 writer.sub_key_bits,
+                self.threads,
             ],
             outputs=[self.pairs, writer.out_sort_key, writer.contact_count],
             device=device,
