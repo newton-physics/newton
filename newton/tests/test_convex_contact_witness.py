@@ -436,6 +436,25 @@ def test_convex_contact_tilted_edge_corner_witness(test, device):
                 if expected == 2:
                     test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
 
+        if not reduce_contacts:
+            # The cube rises while the lower corner rotates toward the support.
+            # Over 10 ms its predicted motion just covers the separation. The
+            # nearby witness can fall short, so both need a velocity check.
+            rotation = np.array((0.4, 0.00272, 0.0, 1.0))
+            poses[cube, :3] = (0.0, 0.0, 0.029)
+            poses[cube, 3:] = rotation / np.linalg.norm(rotation)
+            state.body_q.assign(poses)
+            velocities = state.body_qd.numpy()
+            velocities[cube] = (0.0, 0.0, 1.923772, 0.0, 100.0, 0.0)
+            state.body_qd.assign(velocities)
+            model.shape_gap.fill_(0.0)
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="nxn", reduce_contacts=False, speculative_contact_gap_max=0.1
+            )
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts, dt=0.01)
+            test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
 
 def test_convex_contact_sampled_line(test, device):
     """Keep the deepest contact when sampled endpoints lie below the supporting plane."""
