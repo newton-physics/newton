@@ -77,7 +77,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 "update_sys_path(root); "
                 "benchmarks = disc_benchmarks(root); "
                 "data = [{key: getattr(benchmark, key, None) "
-                "for key in ('name', 'params', 'repeat', 'rounds', 'setup_cache_key')} "
+                "for key in ('name', 'params', 'repeat', 'rounds', 'timeout', 'setup_cache_key')} "
                 "for benchmark in benchmarks]; "
                 "print('ASV_INVENTORY=' + json.dumps(data))"
             )
@@ -184,6 +184,8 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 ("mixed_plane", 64),
                 ("penetrating_hulls", 8),
                 ("penetrating_large_hulls", 8),
+                ("penetrating_large_hulls", 32),
+                ("penetrating_large_hulls", 512),
                 ("large_hulls", 8),
             ),
         )
@@ -234,24 +236,35 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertGreater(gap, -0.01)
 
     def test_nightly_collision_benchmarks_cover_distinct_pipeline_paths(self):
-        """Keep broad-phase and complex-contact coverage in separate nightly results."""
+        """Keep broad-phase, complex-contact, and MuJoCo Warp scene coverage in separate nightly results."""
         self.assertEqual(
             tuple(bench_contacts.BroadPhaseCollision.params[0]),
             (("sap", 10_000), ("nxn", 1_000), ("explicit", 10_000)),
         )
         self.assertFalse(bench_contacts.BroadPhaseCollision.__name__.startswith("Fast"))
         self.assertFalse(bench_contacts.ComplexContactCollision.__name__.startswith("Fast"))
-        self.assertEqual(tuple(bench_contacts.ComplexContactCollision.params[0]), ("mesh_convex", "mesh_sdf"))
+        self.assertEqual(
+            tuple(bench_contacts.ComplexContactCollision.params[0]),
+            ("mesh_convex", "mesh_sdf", "mesh_sparse", "mesh_flyby", "parallel_cylinders"),
+        )
 
+        robot_benchmark = "simulation.bench_robot_collision.MuJoCoWarpSceneCollision.time_collide"
         benchmark_names = (
             "simulation.bench_contacts.BroadPhaseCollision.time_collide",
             "simulation.bench_contacts.ComplexContactCollision.time_collide",
+            robot_benchmark,
         )
-        inventory = {entry["name"] for entry in self._discover_benchmarks(pr_gate=False)}
+        inventory = {entry["name"]: entry["params"] for entry in self._discover_benchmarks(pr_gate=False)}
+        self.assertIn(robot_benchmark, inventory)
+        self.assertEqual(inventory[robot_benchmark], [["'aloha_pot'", "'unitree_g1_flat'"]])
         patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
         for benchmark_name in benchmark_names:
             self.assertIn(benchmark_name, inventory)
-            self.assertFalse(any(pattern.search(benchmark_name) for pattern in patterns), benchmark_name)
+            names = [benchmark_name] + [
+                f"{benchmark_name}({', '.join(case)})" for case in itertools.product(*inventory[benchmark_name])
+            ]
+            for name in names:
+                self.assertFalse(any(pattern.search(name) for pattern in patterns), name)
 
     def test_steel_benchmarks_stay_out_of_pr_gate(self):
         """Discover every Steel benchmark and keep them all out of the PR gate."""
@@ -278,6 +291,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
         """Keep nightly collisions out of the gate with finite timing statistics."""
         benchmark_names = (
             "simulation.bench_cloth.DeformableRigidCollision.time_collide",
+            "simulation.bench_cloth.DeformableRigidMeshBackendScaling.time_simulate",
             "simulation.bench_cloth.DeformableRigidCollisionScale.time_collide",
         )
         inventory = {entry["name"]: entry for entry in self._discover_benchmarks(pr_gate=False)}
@@ -307,6 +321,51 @@ class TestSimulationBenchmarks(unittest.TestCase):
             ("box_coarse_cloth_256", "box", 8, 256, 1, False),
             bench_cloth.FastDeformableRigidCoarseClothVBD.params[0],
         )
+
+    def test_sdf_mesh_backend_benchmarks_repeat_mesh_cases(self):
+        """Repeat only existing mesh cases with the "sdf" back-end and skip revisions without it."""
+        inventory = {entry["name"] for entry in self._discover_benchmarks(pr_gate=True)}
+        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
+        for benchmark, base, method in (
+            (
+                bench_cloth.FastDeformableRigidCoarseClothSdfMesh,
+                bench_cloth.FastDeformableRigidCoarseCloth,
+                "time_collide",
+            ),
+            (
+                bench_cloth.FastDeformableRigidCoarseClothVBDSdfMesh,
+                bench_cloth.FastDeformableRigidCoarseClothVBD,
+                "time_simulate",
+            ),
+        ):
+            with self.subTest(benchmark=benchmark.__name__):
+                name = f"simulation.bench_cloth.{benchmark.__name__}.{method}"
+                self.assertIn(name, inventory)
+                self.assertTrue(any(pattern.search(name) for pattern in patterns))
+                self.assertEqual(base.mesh_backend, "bvh")
+                self.assertEqual(benchmark.mesh_backend, "sdf")
+                cases = benchmark.params[0]
+                self.assertTrue(cases)
+                self.assertLessEqual(set(cases), set(base.params[0]))
+                self.assertEqual({case[1] for case in cases}, {"mesh"})
+
+        scaling = bench_cloth.DeformableRigidMeshBackendScaling
+        self.assertEqual(scaling.params[3], ("bvh", "sdf"))
+        self.assertEqual(scaling.param_names, ["cloth_particles", "rigid_triangles", "contact", "mesh_backend"])
+        self.assertLessEqual(set(bench_cloth.WRAPPED_CLOTH_SOFT_CONTACT_MAX), set(itertools.product(*scaling.params)))
+
+        benchmark = bench_cloth.FastDeformableRigidCoarseClothSdfMesh()
+        self.assertEqual(bench_cloth.DeformableRigidCollision()._mesh_backend_args(), {})
+        self.assertEqual(benchmark._mesh_backend_args(), {"rigid_soft_full_surface_mesh_backend": "sdf"})
+
+        class PipelineWithoutBackendArgument:
+            def __init__(self, model, enable_rigid_soft_full_surface_contact=False):
+                pass
+
+        with patch.object(bench_cloth.newton, "CollisionPipeline", PipelineWithoutBackendArgument):
+            self.assertEqual(bench_cloth.DeformableRigidCollision()._mesh_backend_args(), {})
+            with self.assertRaises(bench_cloth.SkipNotImplemented):
+                benchmark._mesh_backend_args()
 
     def test_deformable_rigid_benchmark_rejects_overflow(self):
         """Reject each truncated contact stream but allow exactly full buffers."""
@@ -648,10 +707,13 @@ class TestSimulationBenchmarks(unittest.TestCase):
         create_anymal.assert_not_called()
         create_quadruped.assert_not_called()
 
-    def test_kpi_dr_legs_setup_cache_timeout_exceeds_default(self):
-        """Give the DR Legs cache longer than ASV's default timeout."""
+    def test_cold_benchmark_timeouts(self):
+        """Allow cold kernel compilation before timing the workloads."""
         config = json.loads((BENCHMARK_DIR.parents[1] / "asv.conf.json").read_text(encoding="utf-8"))
         self.assertGreater(bench_kamino.KpiDRLegs.setup_cache.timeout, config["default_benchmark_timeout"])
+        inventory = {b["name"]: b for b in self._discover_benchmarks(pr_gate=True)}
+        convex = inventory["simulation.bench_contacts.FastConvexCollision.time_collide"]
+        self.assertGreater(convex["timeout"] or config["default_benchmark_timeout"], 794)
 
     def test_fast_dr_legs_solver_does_not_import_torch(self):
         """Construct the fast DR Legs solver without importing PyTorch."""
