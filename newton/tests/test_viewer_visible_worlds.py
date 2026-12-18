@@ -134,7 +134,7 @@ class TestViewerVisibleWorlds(unittest.TestCase):
         viewer.set_visible_worlds([0, 4, 7])
         viewer.set_world_offsets((10.0, 0.0, 0.0))
 
-        offsets = viewer.world_offsets.numpy()
+        offsets = viewer.world_offsets.numpy().copy()
 
         # Only 3 visible worlds -> compact 1D grid with spacing 10
         visible_offsets = offsets[[0, 4, 7]]
