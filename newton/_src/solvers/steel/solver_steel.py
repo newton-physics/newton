@@ -13585,7 +13585,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 size, device_arch, has_free_root=free_root, staged_joints=max_joints if staged else 0
             )
             self._propagation_response_kernels[size] = _get_propagation_tree_body_response_revolute_kernel(
-                size, device_arch, has_free_root=free_root
+                size, device_arch, has_free_root=free_root, max_joints=max_joints
             )
             self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
                 size, max_joints, device_arch, has_free_root=free_root
@@ -14352,6 +14352,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_tree_U,
                         self._propagation_tree_D_inv,
                         self._propagation_joint_split,
+                        self._propagation_joint_parent_slot,
+                        self._propagation_joint_walk,
                     ],
                     outputs=[
                         self._propagation_body_response,
@@ -23125,12 +23127,15 @@ def _get_factor_propagation_tree_revolute_kernel(
 
 @cache
 def _get_propagation_tree_body_response_revolute_kernel(
-    size: int, device_arch: str, *, has_free_root: bool = False
+    size: int, device_arch: str, *, has_free_root: bool = False, max_joints: int = 1
 ) -> "wp.Kernel":
     """Build a one-warp body response kernel for 0/1-DOF joint trees.
 
     Each link reads its parent's full and split COM responses before writing
     its own. The split response weights each joint by ``propagation_joint_split``.
+    Links of one depth level run in parallel, eight lanes each (six columns).
+    When the tree of at most ``max_joints`` joints fits the shared staging, the
+    responses stay on chip for the children; the arithmetic is the same either way.
 
     ``has_free_root`` compiles a special case for articulations whose FIRST
     joint is a multi-DOF world-rooted joint (dof_count <= 6): the root link's
@@ -23142,7 +23147,28 @@ def _get_propagation_tree_body_response_revolute_kernel(
     contact-active bodies — a subset of what this kernel writes, with equal
     values.
     """
-    snippet = """
+    joints = max(int(max_joints), 1)
+    # Full and split 6x6 responses plus the walk schedule and parent slot.
+    staged = 4 * (72 + 5) * joints <= _PROPAGATION_TREE_SHARED_BYTES
+    if staged:
+        stage_decl = "__shared__ float s_response[N * 72];"
+        parent_rows = """
+                    const bool on_chip = s_pslot[j] >= 0;
+                    const float* full = on_chip ? s_response + s_pslot[j] * 72 : propagation_body_response.data + parent * 36;
+                    const float* part = on_chip ? s_response + s_pslot[j] * 72 + 36 : propagation_body_response_split.data + parent * 36;"""
+        stage_store = """
+                    s_response[j * 72 + row * 6 + col] = value;
+                    s_response[j * 72 + 36 + row * 6 + col] = split_value;"""
+        root_store = """
+                s_response[row * 6 + col] = value[row];
+                s_response[36 + row * 6 + col] = root_weight * value[row];"""
+    else:
+        stage_decl = stage_store = root_store = ""
+        parent_rows = """
+                    const float* full = propagation_body_response.data + parent * 36;
+                    const float* part = propagation_body_response_split.data + parent * 36;"""
+
+    snippet = f"""
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
     const unsigned mask = 0xffffffffu;
@@ -23150,127 +23176,150 @@ def _get_propagation_tree_body_response_revolute_kernel(
     const int joint_start = articulation_start.data[art];
     const int joint_end = articulation_start.data[art + 1];
     if (articulation_active.data && articulation_active.data[art] == 0) return;
-
-    for (int joint = joint_start; joint < joint_end; ++joint) {
+    const int n_joints = joint_end - joint_start;
+    constexpr int N = {joints};
+    __shared__ int4 s_walk[N];
+    __shared__ int s_pslot[N];
+    {stage_decl}
+    int levels = 0;
+    for (int j = lane; j < n_joints; j += 32) {{
+        const int4 walk = ((const int4*)joint_walk.data)[joint_start + j];
+        s_walk[j] = walk;
+        s_pslot[j] = joint_parent_slot.data[joint_start + j];
+        levels += walk.y < n_joints;
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        levels += __shfl_xor_sync(mask, levels, offset);
+    }}
+    ++levels;
+    __syncwarp(mask);
 //FREE_ROOT_RESPONSE
-        const int child = joint_child.data[joint];
-        const int parent = joint_parent.data[joint];
-        const int dof_start = joint_qd_start.data[joint];
-        const int dof_end = joint_qd_start.data[joint + 1];
-        const int has_dof = (dof_start < dof_end);
-        const int gdof = dof_start;
-        const float inv_d = has_dof ? propagation_tree_D_inv.data[joint * 36] : 0.0f;
+    const int col = lane & 7;
+    for (int level = 0; level < levels; ++level) {{
+        const int level_end = s_walk[level].y;
+        for (int k = (level ? s_walk[level - 1].y : 0) + (lane >> 3); k < level_end; k += 4) {{
+            const int j = s_walk[k].x;
+            //SKIP_ROOT
+            if (col >= 6) continue;
+            const int joint = joint_start + j;
+            const int child = joint_child.data[joint];
+            const int parent = joint_parent.data[joint];
+            const int dof_start = joint_qd_start.data[joint];
+            const int dof_end = joint_qd_start.data[joint + 1];
+            const int has_dof = (dof_start < dof_end);
+            const int gdof = dof_start;
+            const float inv_d = has_dof ? propagation_tree_D_inv.data[joint * 36] : 0.0f;
 
-        float ex = 0.0f;
-        float ey = 0.0f;
-        float ez = 0.0f;
-        if (parent >= 0) {
-            ex = propagation_body_com_rel.data[child * 3 + 0] - propagation_body_com_rel.data[parent * 3 + 0];
-            ey = propagation_body_com_rel.data[child * 3 + 1] - propagation_body_com_rel.data[parent * 3 + 1];
-            ez = propagation_body_com_rel.data[child * 3 + 2] - propagation_body_com_rel.data[parent * 3 + 2];
-        }
+            float ex = 0.0f;
+            float ey = 0.0f;
+            float ez = 0.0f;
+            if (parent >= 0) {{
+                ex = propagation_body_com_rel.data[child * 3 + 0] - propagation_body_com_rel.data[parent * 3 + 0];
+                ey = propagation_body_com_rel.data[child * 3 + 1] - propagation_body_com_rel.data[parent * 3 + 1];
+                ez = propagation_body_com_rel.data[child * 3 + 2] - propagation_body_com_rel.data[parent * 3 + 2];
+            }}
 
-        // Each column has one parent response and one joint projection.
-        if (lane < 6) {
-            const int col = lane;
-            const float s_dot_f = has_dof ? propagation_joint_S_flat.data[gdof * 6 + col] : 0.0f;
-            float p0 = col == 0, p1 = col == 1, p2 = col == 2;
-            float p3 = col == 3, p4 = col == 4, p5 = col == 5;
-            if (has_dof) {
-                const float scale = inv_d * s_dot_f;
-                p0 -= propagation_tree_U.data[gdof * 6 + 0] * scale;
-                p1 -= propagation_tree_U.data[gdof * 6 + 1] * scale;
-                p2 -= propagation_tree_U.data[gdof * 6 + 2] * scale;
-                p3 -= propagation_tree_U.data[gdof * 6 + 3] * scale;
-                p4 -= propagation_tree_U.data[gdof * 6 + 4] * scale;
-                p5 -= propagation_tree_U.data[gdof * 6 + 5] * scale;
-            }
+            // Each column has one parent response and one joint projection.
+            {{
+                const float s_dot_f = has_dof ? propagation_joint_S_flat.data[gdof * 6 + col] : 0.0f;
+                float p0 = col == 0, p1 = col == 1, p2 = col == 2;
+                float p3 = col == 3, p4 = col == 4, p5 = col == 5;
+                if (has_dof) {{
+                    const float scale = inv_d * s_dot_f;
+                    p0 -= propagation_tree_U.data[gdof * 6 + 0] * scale;
+                    p1 -= propagation_tree_U.data[gdof * 6 + 1] * scale;
+                    p2 -= propagation_tree_U.data[gdof * 6 + 2] * scale;
+                    p3 -= propagation_tree_U.data[gdof * 6 + 3] * scale;
+                    p4 -= propagation_tree_U.data[gdof * 6 + 4] * scale;
+                    p5 -= propagation_tree_U.data[gdof * 6 + 5] * scale;
+                }}
 
-            const float pp[6] = {p0, p1, p2, p3 + ey * p2 - ez * p1, p4 + ez * p0 - ex * p2, p5 + ex * p1 - ey * p0};
-            float parent_delta[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            float parent_split[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            if (parent >= 0) {
-                for (int r = 0; r < 6; ++r) {
-                    float exact = 0.0f;
-                    float split = 0.0f;
-                    for (int c = 0; c < 6; ++c) {
-                        exact += propagation_body_response.data[parent * 36 + r * 6 + c] * pp[c];
-                        split += propagation_body_response_split.data[parent * 36 + r * 6 + c] * pp[c];
-                    }
-                    parent_delta[r] = exact;
-                    parent_split[r] = split;
-                }
-                parent_delta[0] += parent_delta[4] * ez - parent_delta[5] * ey;
-                parent_delta[1] += parent_delta[5] * ex - parent_delta[3] * ez;
-                parent_delta[2] += parent_delta[3] * ey - parent_delta[4] * ex;
-                parent_split[0] += parent_split[4] * ez - parent_split[5] * ey;
-                parent_split[1] += parent_split[5] * ex - parent_split[3] * ez;
-                parent_split[2] += parent_split[3] * ey - parent_split[4] * ex;
-            }
+                const float pp[6] = {{p0, p1, p2, p3 + ey * p2 - ez * p1, p4 + ez * p0 - ex * p2, p5 + ex * p1 - ey * p0}};
+                float parent_delta[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                float parent_split[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                if (parent >= 0) {{{parent_rows}
+                    for (int r = 0; r < 6; ++r) {{
+                        float exact = 0.0f;
+                        float split = 0.0f;
+                        for (int c = 0; c < 6; ++c) {{
+                            exact += full[r * 6 + c] * pp[c];
+                            split += part[r * 6 + c] * pp[c];
+                        }}
+                        parent_delta[r] = exact;
+                        parent_split[r] = split;
+                    }}
+                    parent_delta[0] += parent_delta[4] * ez - parent_delta[5] * ey;
+                    parent_delta[1] += parent_delta[5] * ex - parent_delta[3] * ez;
+                    parent_delta[2] += parent_delta[3] * ey - parent_delta[4] * ex;
+                    parent_split[0] += parent_split[4] * ez - parent_split[5] * ey;
+                    parent_split[1] += parent_split[5] * ex - parent_split[3] * ez;
+                    parent_split[2] += parent_split[3] * ey - parent_split[4] * ex;
+                }}
 
-            float correction = 0.0f, split_correction = 0.0f;
-            if (has_dof) {
-                float parent_dot = 0.0f;
-                float split_dot = 0.0f;
-                for (int r = 0; r < 6; ++r) {
-                    parent_dot += propagation_tree_U.data[gdof * 6 + r] * parent_delta[r];
-                    split_dot += propagation_tree_U.data[gdof * 6 + r] * parent_split[r];
-                }
-                const float weight = (float)max(propagation_joint_split.data[joint], 1);
-                correction = inv_d * (s_dot_f - parent_dot);
-                split_correction = inv_d * (weight * s_dot_f - split_dot);
-            }
-            #pragma unroll
-            for (int row = 0; row < 6; ++row) {
-                const int idx = child * 36 + row * 6 + col;
-                float value = parent_delta[row], split_value = parent_split[row];
-                if (has_dof) {
-                    const float axis = propagation_joint_S_flat.data[gdof * 6 + row];
-                    value += axis * correction;
-                    split_value += axis * split_correction;
-                }
-                propagation_body_response.data[idx] = value;
-                propagation_body_response_split.data[idx] = split_value;
-            }
-        }
+                float correction = 0.0f, split_correction = 0.0f;
+                if (has_dof) {{
+                    float parent_dot = 0.0f;
+                    float split_dot = 0.0f;
+                    for (int r = 0; r < 6; ++r) {{
+                        parent_dot += propagation_tree_U.data[gdof * 6 + r] * parent_delta[r];
+                        split_dot += propagation_tree_U.data[gdof * 6 + r] * parent_split[r];
+                    }}
+                    const float weight = (float)max(propagation_joint_split.data[joint], 1);
+                    correction = inv_d * (s_dot_f - parent_dot);
+                    split_correction = inv_d * (weight * s_dot_f - split_dot);
+                }}
+                #pragma unroll
+                for (int row = 0; row < 6; ++row) {{
+                    const int idx = child * 36 + row * 6 + col;
+                    float value = parent_delta[row], split_value = parent_split[row];
+                    if (has_dof) {{
+                        const float axis = propagation_joint_S_flat.data[gdof * 6 + row];
+                        value += axis * correction;
+                        split_value += axis * split_correction;
+                    }}
+                    propagation_body_response.data[idx] = value;
+                    propagation_body_response_split.data[idx] = split_value;{stage_store}
+                }}
+            }}
+        }}
         __syncwarp(mask);
-    }
+    }}
 #endif
 """
 
     if has_free_root:
-        root_response = """
-        if (joint == joint_start) {
-            // Multi-DOF root link: response = S D^-1 S^T (no parent).
-            const int root_dof_start = joint_qd_start.data[joint];
-            const int root_dc = joint_qd_start.data[joint + 1] - root_dof_start;
-            const int root_child = joint_child.data[joint];
-            const float root_weight = (float)max(propagation_joint_split.data[joint], 1);
-            if (lane < 6) {
-                const int col = lane;
-                float value[6] = {};
-                for (int a = 0; a < root_dc; ++a) {
-                    float qdd = 0.0f;
-                    for (int b = 0; b < root_dc; ++b) {
-                        qdd += propagation_tree_D_inv.data[joint * 36 + a * 6 + b]
-                            * propagation_joint_S_flat.data[(root_dof_start + b) * 6 + col];
-                    }
-                    for (int row = 0; row < 6; ++row)
-                        value[row] += propagation_joint_S_flat.data[(root_dof_start + a) * 6 + row] * qdd;
-                }
-                for (int row = 0; row < 6; ++row) {
-                    const int idx = root_child * 36 + row * 6 + col;
-                    propagation_body_response.data[idx] = value[row];
-                    propagation_body_response_split.data[idx] = root_weight * value[row];
-                }
-            }
-            __syncwarp(mask);
-            continue;
-        }
+        root_response = f"""
+    {{
+        // Multi-DOF root link: response = S D^-1 S^T (no parent).
+        const int joint = joint_start;
+        const int root_dof_start = joint_qd_start.data[joint];
+        const int root_dc = joint_qd_start.data[joint + 1] - root_dof_start;
+        const int root_child = joint_child.data[joint];
+        const float root_weight = (float)max(propagation_joint_split.data[joint], 1);
+        if (lane < 6) {{
+            const int col = lane;
+            float value[6] = {{}};
+            for (int a = 0; a < root_dc; ++a) {{
+                float qdd = 0.0f;
+                for (int b = 0; b < root_dc; ++b) {{
+                    qdd += propagation_tree_D_inv.data[joint * 36 + a * 6 + b]
+                        * propagation_joint_S_flat.data[(root_dof_start + b) * 6 + col];
+                }}
+                for (int row = 0; row < 6; ++row)
+                    value[row] += propagation_joint_S_flat.data[(root_dof_start + a) * 6 + row] * qdd;
+            }}
+            for (int row = 0; row < 6; ++row) {{
+                const int idx = root_child * 36 + row * 6 + col;
+                propagation_body_response.data[idx] = value[row];
+                propagation_body_response_split.data[idx] = root_weight * value[row];{root_store}
+            }}
+        }}
+        __syncwarp(mask);
+    }}
 """
-        snippet = snippet.replace("//FREE_ROOT_RESPONSE", root_response)
+        snippet = snippet.replace("//FREE_ROOT_RESPONSE", root_response).replace("//SKIP_ROOT", "if (j == 0) continue;")
     else:
-        snippet = snippet.replace("//FREE_ROOT_RESPONSE", "")
+        snippet = snippet.replace("//FREE_ROOT_RESPONSE", "").replace("//SKIP_ROOT", "")
 
     @wp.func_native(snippet)
     def propagation_tree_body_response_revolute_native(
@@ -23286,6 +23335,8 @@ def _get_propagation_tree_body_response_revolute_kernel(
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         propagation_joint_split: wp.array[int],
+        joint_parent_slot: wp.array[int],
+        joint_walk: wp.array[wp.vec4i],
         propagation_body_response: wp.array3d[float],
         propagation_body_response_split: wp.array3d[float],
     ): ...
@@ -23302,6 +23353,8 @@ def _get_propagation_tree_body_response_revolute_kernel(
         propagation_tree_U: wp.array2d[float],
         propagation_tree_D_inv: wp.array3d[float],
         propagation_joint_split: wp.array[int],
+        joint_parent_slot: wp.array[int],
+        joint_walk: wp.array[wp.vec4i],
         propagation_body_response: wp.array3d[float],
         propagation_body_response_split: wp.array3d[float],
     ):
@@ -23319,11 +23372,13 @@ def _get_propagation_tree_body_response_revolute_kernel(
             propagation_tree_U,
             propagation_tree_D_inv,
             propagation_joint_split,
+            joint_parent_slot,
+            joint_walk,
             propagation_body_response,
             propagation_body_response_split,
         )
 
-    name = f"propagation_tree_body_response_revolute_{size}"
+    name = f"propagation_tree_body_response_revolute_{size}_j{joints}"
     if has_free_root:
         name += "_fr"
     propagation_tree_body_response_revolute_template.__name__ = name
