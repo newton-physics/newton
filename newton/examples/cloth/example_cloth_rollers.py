@@ -414,7 +414,7 @@ class Example:
         # Disable collision detection (matches original)
         self.contacts = None
 
-        # Per-substep time array for CUDA graph compatibility
+        # Per-substep time array for graph compatibility
         self.sim_time_wp = wp.array([0.0], dtype=float)
 
         self.viewer.set_model(self.model)

@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import ModelFlags
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
@@ -399,10 +400,8 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_captured_model_update_wakes_sleeping_trees(self):
         """Wake every sleeping world when replaying a captured model notification."""
-        if wp.get_cuda_device_count() == 0:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        device = wp.get_cuda_device(0)
-        if not wp.is_mempool_enabled(device):
+        device = wp.get_device()
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
 
         with wp.ScopedDevice(device):
@@ -474,30 +473,52 @@ class TestMuJoCoSleeping(unittest.TestCase):
         self.assertEqual(int(solver.mjw_data.nv_awake.numpy()[0]), 2)
         np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0])
 
-    def test_sleeping_step_and_reset_support_cuda_graph_capture(self):
-        model, solver, state_0, state_1, control, contacts = self._make_sim(enable_sleeping=True, nvmax=1)
-        if not model.device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-
+    def test_sleeping_step_and_reset_support_graph_capture(self):
+        model, solver, state_0, state_1, control, contacts = self._make_sim(
+            world_count=2, enable_sleeping=True, nvmax=1
+        )
         solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
         with wp.ScopedCapture(device=model.device) as capture:
             solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
 
+        # Replay from a spinning state, then step eagerly from the same state.
+        state_0.joint_qd.fill_(0.5)
+        state_1.joint_q.zero_()
+        state_1.joint_qd.zero_()
         wp.capture_launch(capture.graph)
-        self.assertTrue(np.all(np.isfinite(state_1.joint_q.numpy())))
+        replayed_q = state_1.joint_q.numpy().copy()
+        replayed_qd = state_1.joint_qd.numpy().copy()
+        self.assertTrue(np.all(replayed_q > 1.0e-3))
+        solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+        np.testing.assert_allclose(replayed_q, state_1.joint_q.numpy(), rtol=1.0e-5, atol=1.0e-6)
+        np.testing.assert_allclose(replayed_qd, state_1.joint_qd.numpy(), rtol=1.0e-5, atol=1.0e-6)
 
-        all_false = wp.zeros(model.world_count + 1, dtype=wp.bool, device=model.device)
-        solver.reset(state_0, world_mask=all_false, flags=0)
-        qpos_before = solver.mjw_data.qpos.numpy().copy()
-        qvel_before = solver.mjw_data.qvel.numpy().copy()
-        tree_asleep_before = solver.mjw_data.tree_asleep.numpy().copy()
+        state_0.joint_qd.zero_()
+        state_0, state_1 = self._sleep_all(solver, state_0, state_1, control, contacts)
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+        # Make the parent state disagree with MuJoCo so a sync of an unselected world shows.
+        joint_q = state_0.joint_q.numpy().copy()
+        joint_q[1] += 0.25
+        state_0.joint_q.assign(joint_q)
+
+        mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=model.device)
+        solver.reset(state_0, world_mask=mask, flags=0)
+        names = ("qpos", "qvel", "tree_asleep")
+        before = {name: getattr(solver.mjw_data, name).numpy().copy() for name in names}
         with wp.ScopedCapture(device=model.device) as capture:
-            solver.reset(state_0, world_mask=all_false, flags=0)
+            solver.reset(state_0, world_mask=mask, flags=0)
 
         wp.capture_launch(capture.graph)
-        np.testing.assert_array_equal(solver.mjw_data.qpos.numpy(), qpos_before)
-        np.testing.assert_array_equal(solver.mjw_data.qvel.numpy(), qvel_before)
-        np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy(), tree_asleep_before)
+        for name, values in before.items():
+            np.testing.assert_array_equal(getattr(solver.mjw_data, name).numpy(), values, err_msg=name)
+
+        # The replay reads the mask on the device: select world 0, which wakes while world 1 keeps sleeping.
+        mask.assign([True, False, False])
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [1, 0])
+        self.assertLess(int(solver.mjw_data.tree_asleep.numpy()[0, 0]), 0)
+        for name, values in before.items():
+            np.testing.assert_array_equal(getattr(solver.mjw_data, name).numpy()[1], values[1], err_msg=name)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from newton._src.solvers.tendon_kernels import (
 )
 from newton._src.solvers.tendon_state import _segment_attachment_points_np
 from newton._src.solvers.xpbd.tendon_kernels import solve_tendon_slip, solve_tendon_stretch
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.examples.tendon.example_tendon_capstan_friction import Example as CapstanFrictionExample
 from newton.examples.tendon.example_tendon_mujoco_switch import Example as MujocoSwitchExample
 from newton.examples.tendon.utils import get_tendon_cable_lines, get_tendon_total_lengths
@@ -1830,7 +1831,7 @@ def test_dynamic_route_signed_arc_inventory(test, device, *, direct=False):
     dt = 1.0 / 1200.0
     for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
         for winding in (-1, 1):
-            for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
+            for capture in (False, True):
                 with test.subTest(solver=solver_type.__name__, winding=winding, capture=capture):
                     model, _ = _build_grazing_route(device, winding)
                     solver = solver_type(model, iterations=1, tendon_material_direct=direct)
@@ -2009,14 +2010,11 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                         wp.vec3(0, 1, 0), float(np.deg2rad(degrees - 180.0) * winding)
                     )
                     state.body_q.assign(poses)
-                    if wp.get_device(device).is_cuda:
-                        if id(state) not in graphs:
-                            with wp.ScopedCapture(device=device) as scope:
-                                solver.step(state, out, None, None, dt)
-                            graphs[id(state)] = scope.graph
-                        wp.capture_launch(graphs[id(state)])
-                    else:
-                        solver.step(state, out, None, None, dt)
+                    if id(state) not in graphs:
+                        with wp.ScopedCapture(device=device) as scope:
+                            solver.step(state, out, None, None, dt)
+                        graphs[id(state)] = scope.graph
+                    wp.capture_launch(graphs[id(state)])
                     state, out = out, state
                     test.assertEqual(bool(state.tendon_guide_active.numpy()[1]), engaged, msg=f"at {degrees} degrees")
                     angle = float(state.tendon_guide_wrap_angle.numpy()[1])
@@ -2391,14 +2389,11 @@ def test_fixed_roller_wind_unwind(test, device):
                     for body, change in ((0, 30.0 if replay else 0.0), (1, degrees - 180.0)):
                         poses[body, 3:] = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), float(np.deg2rad(change) * winding))
                     state.body_q.assign(poses)
-                    if wp.get_device(device).is_cuda:
-                        if id(state) not in graphs:
-                            with wp.ScopedCapture(device=device) as scope:
-                                solver.step(state, output, None, None, 1.0 / 240.0, observables=obs)
-                            graphs[id(state)] = scope.graph
-                        wp.capture_launch(graphs[id(state)])
-                    else:
-                        solver.step(state, output, None, None, 1.0 / 240.0, observables=obs)
+                    if id(state) not in graphs:
+                        with wp.ScopedCapture(device=device) as scope:
+                            solver.step(state, output, None, None, 1.0 / 240.0, observables=obs)
+                        graphs[id(state)] = scope.graph
+                    wp.capture_launch(graphs[id(state)])
                     state, output = output, state
                     wrap = float(state.tendon_guide_wrap_angle.numpy()[1])
                     test.assertAlmostEqual(np.rad2deg(wrap), degrees, delta=0.002)
@@ -2766,11 +2761,10 @@ def test_segment_observables(test, device):
                 a, b, control = model.state(), model.state(), model.control()
 
                 solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
-                if model.device.is_cuda:
-                    with wp.ScopedCapture(device=model.device) as capture:
-                        solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
-                    obs.tendon_segment_length.fill_(-1.0)
-                    wp.capture_launch(capture.graph)
+                with wp.ScopedCapture(device=model.device) as capture:
+                    solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
+                obs.tendon_segment_length.fill_(-1.0)
+                wp.capture_launch(capture.graph)
                 np.testing.assert_array_equal(b.tendon_guide_active.numpy(), [True, True, True, False, True])
                 np.testing.assert_array_equal(obs.tendon_segment_active.numpy(), [True, True, False])
                 np.testing.assert_allclose(obs.tendon_segment_length.numpy(), [1.0, 1.0, 0.0], atol=1e-6)
@@ -3413,10 +3407,10 @@ def test_fixed_route_state_is_preserved(test, device):
         test.assertTrue(solver.tendon_guide_active.numpy()[fixed_guide])
 
 
-def test_dynamic_route_cuda_graph_capture(test, device):
-    """Solver-owned active-set updates should remain CUDA graph-capturable."""
+def test_dynamic_route_graph_capture(test, device):
+    """Solver-owned active-set updates should remain graph-capturable."""
     device = wp.get_device(device)
-    if not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):
@@ -5299,7 +5293,6 @@ def test_slack_tendon_settles_without_chasing_vanishing_tension(test, device):
 devices = ["cpu"]
 if wp.is_cuda_available():
     devices.append("cuda:0")
-cuda_devices = [device for device in devices if device.startswith("cuda")]
 
 add_test(TestTendonCapstan, "capstan_example_collision_isolation", devices, test_capstan_example_collision_isolation)
 add_test(TestTendonCapstan, "pinhole_slip_atwood", devices, test_pinhole_slip_atwood)
@@ -5513,7 +5506,7 @@ add_test(
     test_dynamic_route_requires_projection_on_bypass_span,
 )
 add_test(TestTendonCapstan, "fixed_route_state_is_preserved", devices, test_fixed_route_state_is_preserved)
-add_test(TestTendonCapstan, "dynamic_route_cuda_graph_capture", cuda_devices, test_dynamic_route_cuda_graph_capture)
+add_test(TestTendonCapstan, "dynamic_route_graph_capture", devices, test_dynamic_route_graph_capture)
 add_test(
     TestTendonCapstan,
     "loaded_dynamic_route_matches_fixed_route",

@@ -423,10 +423,8 @@ class TestSolverKaminoRods(NewtonTestCase):
                 velocity = _run_rod_cases(cases, self.default_device, backend)
                 self.assertTrue(np.isfinite(velocity).all())
 
-    def test_cuda_graph_replays_twist_branch_crossing(self):
+    def test_graph_replays_twist_branch_crossing(self):
         """Replay a captured rod step across a twist branch crossing."""
-        if not self.default_device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device.")
         cases = [{"initial_strain": 3.1, "initial_speed": 10.0, "damping": 100.0}]
         for backend in _ROD_BACKENDS:
             with self.subTest(backend=backend):

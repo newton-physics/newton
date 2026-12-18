@@ -831,11 +831,10 @@ class TestAdmmProximal(unittest.TestCase):
 
 
 class TestAdmmGraphCapture(unittest.TestCase):
-    """CUDA graph-capture smoke tests for dynamic proximal refresh."""
+    """Graph-capture smoke tests for dynamic proximal refresh."""
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires CUDA")
     def test_xpbd_vbd_contact_proximal_refresh_is_graph_capturable(self):
-        device = "cuda:0"
+        device = wp.get_device()
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         builder.default_shape_cfg.density = 1000.0
         body_a = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))

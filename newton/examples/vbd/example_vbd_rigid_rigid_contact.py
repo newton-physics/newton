@@ -238,12 +238,9 @@ class Example:
         self.capture()
 
     def capture(self):
-        if wp.get_device().is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         for substep in range(self.sim_substeps):
@@ -252,7 +249,7 @@ class Example:
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             # With an odd substep count, copy instead of swapping on the last
-            # substep so every CUDA graph replay starts from state_0.
+            # substep so every graph replay starts from state_0.
             if self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
                 self.state_0.assign(self.state_1)
             else:

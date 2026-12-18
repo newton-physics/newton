@@ -187,10 +187,8 @@ def test_gravity_fallback(test, device):
     test.assertLess(z_vel, -0.5)  # Should be falling with model gravity
 
 
-def test_runtime_gravity_with_cuda_graph(test, device):
-    """Test that runtime gravity changes work with CUDA graph capture"""
-    if not device.is_cuda:
-        test.skipTest("CUDA graph capture only available on CUDA devices")
+def test_runtime_gravity_with_graph(test, device):
+    """Test that runtime gravity changes work with graph capture"""
 
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
 
@@ -870,14 +868,13 @@ for device in devices:
         devices=[device],
     )
 
-    # Test CUDA graph capture (only on CUDA devices)
-    if device.is_cuda:
-        add_function_test(
-            TestRuntimeGravity,
-            "test_runtime_gravity_with_cuda_graph",
-            test_runtime_gravity_with_cuda_graph,
-            devices=[device],
-        )
+    # Test graph capture
+    add_function_test(
+        TestRuntimeGravity,
+        "test_runtime_gravity_with_graph",
+        test_runtime_gravity_with_graph,
+        devices=[device],
+    )
 
     # Per-world gravity tests (MuJoCo Warp tested separately - CUDA only)
     for solver_name, solver_fn in solvers_particles.items():

@@ -883,6 +883,47 @@ class TestWarnings(NewtonTestCase):
         self.assertTrue(any("no free-floating base body" in message for message in logs.output))
 
 
+class TestGraphRecording(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+
+    def test_failed_recording_ends_capture(self):
+        """Validate that solve_fk() ends its capture when recording fails, and records again on the next call."""
+        if wp.config.verify_cuda:
+            self.skipTest("Graph capture is not allowed with wp.config.verify_cuda")
+        builder = build_unary_revolute_joint_test(ground=False)
+        model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
+        solver = ForwardKinematicsSolver(model=model)
+        identity = wp.transformf(wp.vec3f(0.0, 0.0, 0.0), wp.quat_identity(dtype=wp.float32))
+        actuator_q = wp.zeros(
+            model.size.sum_of_num_fk_actuated_joint_coords, dtype=wp.float32, device=self.default_device
+        )
+        body_q = wp.array([identity] * model.size.sum_of_num_bodies, dtype=wp.transformf, device=self.default_device)
+        solver.solve_fk(actuator_q, body_q, use_graph=False)  # compile the kernels before capture
+
+        run_fk_solve = solver.run_fk_solve
+
+        def fail_to_record(*args):
+            raise RuntimeError("recording failed")
+
+        solver.run_fk_solve = fail_to_record
+        with self.assertRaisesRegex(RuntimeError, "recording failed"):
+            solver.solve_fk(actuator_q, body_q, use_graph=True)
+        try:
+            self.assertFalse(self.default_device.is_capturing)
+        finally:
+            if self.default_device.is_capturing:
+                wp.capture_end(self.default_device)
+        self.assertIsNone(solver.graph)
+
+        solver.run_fk_solve = run_fk_solve
+        solver.solve_fk(actuator_q, body_q, use_graph=True)
+        self.assertIsNotNone(solver.graph)
+
+
 class TestMultiRhsVelocity(NewtonTestCase):
     """Verify shared-factorization velocity FK."""
 

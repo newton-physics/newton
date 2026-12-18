@@ -1239,7 +1239,7 @@ class SensorTactile:
     def update(self, state: State):
         """Update :attr:`deformation` and :attr:`status` from the current body poses.
 
-        Performs no host synchronization, so it can be captured in a CUDA graph.
+        Performs no host synchronization, so it can be captured in a graph.
 
         Args:
             state: Simulation state providing ``body_q``.

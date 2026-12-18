@@ -633,10 +633,9 @@ def test_solver_flags_track_runtime_model_changes(test, device):
                     wp.capture_launch(graphs[current])
                 else:
                     current._to_internal_state(state_0, 0.01)
-                    if wp.get_device(device).is_cuda:
-                        with wp.ScopedCapture(device=device) as capture:
-                            current._to_internal_state(state_0, 0.01)
-                        graphs[current] = capture.graph
+                    with wp.ScopedCapture(device=device) as capture:
+                        current._to_internal_state(state_0, 0.01)
+                    graphs[current] = capture.graph
                 expected = np.concatenate(
                     (
                         expected_particle_flags[: current._particle_count],
@@ -879,7 +878,7 @@ def test_affine_body_linear_system(test, device):
                 config.linear_iterations = 12
                 config.iterations = 2
                 solver.step(state_in, state_out, control, contacts, dt)
-                if wp.get_device(device).is_cuda and frame == 1:
+                if frame == 1:
                     with wp.ScopedCapture(device=device) as capture:
                         solver.step(state_in, state_out, control, contacts, dt)
                     # Both dynamic and kinematic outputs must be written during replay.
@@ -1009,12 +1008,9 @@ def test_affine_body_linear_system(test, device):
                         )
 
             config.linear_iterations = 0
-            graph = None
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    solver.step(state_in, state_out, control, contacts, dt)
-                    solver._matrix_free_multiply(probe_wp)
-                graph = capture.graph
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(state_in, state_out, control, contacts, dt)
+                solver._matrix_free_multiply(probe_wp)
             if offset:
                 solver.collision.contact_hessian_diags.zero_()
             # Mass coefficients remain fixed during a solve and refresh at the next step.
@@ -1028,11 +1024,7 @@ def test_affine_body_linear_system(test, device):
                     solver._matrix_free_multiply(probe_wp)
                     np.testing.assert_allclose(product.numpy()[offset:], expected_mass_product, rtol=2e-6, atol=2e-5)
                 solver._matrix_free_Ax.fill_(wp.vec3(17.0))
-                if graph is None:
-                    solver.step(state_in, state_out, control, contacts, dt)
-                    solver._matrix_free_multiply(probe_wp)
-                else:
-                    wp.capture_launch(graph)
+                wp.capture_launch(capture.graph)
                 np.testing.assert_array_equal(product.numpy(), 0.0)
 
 
@@ -1242,18 +1234,11 @@ def test_rigid_contact_linear_system(test, device):
 
     # Captured contact counts are device data: removing contacts must clear every cached tangent.
     config.linear_iterations = 0
-    graph = None
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
-            solver._matrix_free_multiply(probe_wp)
-        graph = capture.graph
-    contacts.rigid_contact_count.zero_()
-    if graph is None:
+    with wp.ScopedCapture(device=device) as capture:
         solver.step(state_in, state_out, None, contacts, dt, observables=observables)
         solver._matrix_free_multiply(probe_wp)
-    else:
-        wp.capture_launch(graph)
+    contacts.rigid_contact_count.zero_()
+    wp.capture_launch(capture.graph)
     np.testing.assert_array_equal(solver._matrix_free_Ax.numpy(), 0.0)
     np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
     np.testing.assert_allclose(
@@ -1416,19 +1401,12 @@ def test_soft_contact_linear_system(test, device):
     contacts.soft_contact_shape.fill_(box)
     contacts.soft_contact_body_pos.fill_(wp.vec3(local_point))
     config.linear_iterations = 0
-    graph = None
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
-            solver._matrix_free_multiply(probe_wp)
-        graph = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+        solver._matrix_free_multiply(probe_wp)
     for count in (2, 0, 1):
         contacts.soft_contact_count.fill_(count)
-        if graph is None:
-            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
-            solver._matrix_free_multiply(probe_wp)
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(capture.graph)
         if count:
             test.assertGreater(np.linalg.norm(solver._matrix_free_Ax.numpy()), 1.0)
         else:
@@ -1677,7 +1655,7 @@ def test_rigid_contact_stacking(test, device):
     observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
     state_in, state_out = model.state(), model.state()
     for frame in range(40):
-        if frame == 0 and wp.get_device(device).is_cuda:
+        if frame == 0:
             # The first captured step must be able to allocate the contact cache.
             with wp.ScopedCapture(device=device) as capture:
                 pipeline.collide(state_in, contacts)
@@ -1726,16 +1704,10 @@ def test_rigid_contact_friction_stability(test, device):
         pipeline.collide(state_out, contacts)
         solver.step(state_out, state_in, None, contacts, 1.0 / 120.0)
 
-    graph = None
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            advance()
-        graph = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        advance()
     for frame in range(60):
-        if graph is None:
-            advance()
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(capture.graph)
         poses, velocities = state_in.body_q.numpy(), state_in.body_qd.numpy()
         test.assertTrue(np.isfinite(poses).all() and np.isfinite(velocities).all(), msg=f"frame {frame}")
         energy = float(np.sum(mass * (0.5 * np.sum(velocities[:, :3] ** 2, axis=1) + 9.81 * poses[:, 2])))
@@ -1749,8 +1721,8 @@ def test_rigid_contact_friction_stability(test, device):
 
 
 def test_captured_pcg_dot(test, device):
-    """Reduce multiple blocks and a partial final block inside a conditional CUDA graph."""
-    if not wp.is_conditional_graph_supported():
+    """Reduce multiple blocks and a partial final block inside a conditional graph."""
+    if wp.get_device(device).is_cuda and not wp.is_conditional_graph_supported():
         test.skipTest("CUDA conditional nodes require CUDA 12.4 or newer")
     size = 65_537
     solver = PcgSolver(size, device, maxIter=2)
@@ -1789,17 +1761,11 @@ def test_rigid_contact_sliding_box(test, device):
         solver.step(state_in, state_out, None, contacts, dt)
         state_in.assign(state_out)
 
-    graph = None
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            advance()
-        graph = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        advance()
     velocities = []
     for _ in range(85):
-        if graph is None:
-            advance()
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(capture.graph)
         velocities.append(state_in.body_qd.numpy()[body, :3].copy())
 
     vx, _, vz = np.asarray(velocities, dtype=np.float64).T
@@ -1820,7 +1786,7 @@ def test_rigid_contact_sliding_box(test, device):
     test.assertGreater(contact_count, 0)
     contacts.rigid_contact_surface_velocity = wp.zeros(contacts.rigid_contact_max, dtype=wp.vec3, device=device)
     graph = None
-    if wp.get_device(device).is_cuda and wp.is_conditional_graph_supported():
+    if wp.get_device(device).is_cpu or wp.is_conditional_graph_supported():
         with wp.ScopedCapture(device=device) as capture:
             solver.step(state_in, state_out, None, contacts, dt)
         graph = capture.graph
@@ -1908,16 +1874,15 @@ def test_affine_body_state_conversion(test, device):
 
             wp.launch(_advance_affine_coordinates, dim=len(x), inputs=[x, x_inertia, v, dt], device=device)
             affine_body.from_internal_state(state_in, state_out, x, v, dt)
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    affine_body.to_internal_state(state_in, x, x_inertia, dt)
-                    wp.launch(_advance_affine_coordinates, dim=len(x), inputs=[x, x_inertia, v, dt], device=device)
-                    affine_body.from_internal_state(state_in, state_out, x, v, dt)
-                state_out.body_q.fill_(wp.transform_identity())
-                state_out.body_qd.fill_(wp.spatial_vector(0.0))
-                inactive_pose = state_out.body_q.numpy()[2].copy()
-                inactive_velocity = state_out.body_qd.numpy()[2].copy()
-                wp.capture_launch(capture.graph)
+            with wp.ScopedCapture(device=device) as capture:
+                affine_body.to_internal_state(state_in, x, x_inertia, dt)
+                wp.launch(_advance_affine_coordinates, dim=len(x), inputs=[x, x_inertia, v, dt], device=device)
+                affine_body.from_internal_state(state_in, state_out, x, v, dt)
+            state_out.body_q.fill_(wp.transform_identity())
+            state_out.body_qd.fill_(wp.spatial_vector(0.0))
+            inactive_pose = state_out.body_q.numpy()[2].copy()
+            inactive_velocity = state_out.body_qd.numpy()[2].copy()
+            wp.capture_launch(capture.graph)
 
             for i, (expected, actual) in enumerate(
                 zip(state_ref.body_q.numpy(), state_out.body_q.numpy(), strict=True)
@@ -2037,7 +2002,7 @@ add_function_test(
     TestSolverStyle3D,
     "test_captured_pcg_dot",
     test_captured_pcg_dot,
-    devices=[device for device in devices if device.is_cuda],
+    devices=devices,
     check_output=False,
 )
 add_function_test(

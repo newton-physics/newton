@@ -28,7 +28,7 @@ class Example:
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
 
-        # must be an even number when using CUDA Graph
+        # must be an even number when using graph capture
         self.sim_substeps = 10
         self.sim_time = 0.0
         self.sim_dt = self.frame_dt / self.sim_substeps
@@ -145,10 +145,6 @@ class Example:
         self.capture()
 
     def capture(self):
-        # SolverStyle3D makes host calls (PCG dot products, BVH refit) that CPU graph capture cannot record
-        if wp.get_device().is_cpu:
-            self.graph = None
-            return
         with wp.ScopedCapture() as capture:
             self.simulate()
         self.graph = capture.graph

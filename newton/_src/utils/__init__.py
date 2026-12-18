@@ -12,16 +12,6 @@ from .texture import load_texture, normalize_texture
 from .topology import topological_sort, topological_sort_undirected, tree_joint_mask
 
 
-def check_conditional_graph_support():
-    """
-    Check if conditional graph support is available in the current world.
-
-    Returns:
-        bool: True if conditional graph support is available, False otherwise.
-    """
-    return wp.is_conditional_graph_supported()
-
-
 def is_graph_capture_allocation_enabled(device) -> bool:
     """Whether device allocation during graph capture is safe on ``device``.
 
@@ -115,7 +105,6 @@ def compute_world_offsets(world_count: int, spacing: tuple[float, float, float],
 
 
 __all__ = [
-    "check_conditional_graph_support",
     "clear_git_cache",
     "compute_world_offsets",
     "download_asset",

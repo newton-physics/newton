@@ -1777,6 +1777,50 @@ class TestViewerShapeProperties(unittest.TestCase):
                 self.assertEqual(empty.shape, (min(shape[0], 1), *shape[1:]))
                 self.assertEqual(empty.dtype, np.int32)
 
+    def test_bvh_overlay_replays_follow_moving_bodies(self) -> None:
+        """Replay the overlay's captured refit and bounds while the displayed bodies move."""
+        for device in get_test_devices(mode="basic"):
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                for i in range(3):
+                    body = builder.add_body(xform=wp.transform(wp.vec3(2.0 * i, 0.0, 0.0), wp.quat_identity()))
+                    builder.add_shape_box(body, hx=0.1 + 0.05 * i, hy=0.2, hz=0.3)
+                model = builder.finalize(device=device)
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                bvhs = ModelTree(model).resources.bvhs
+                drawn = []
+                viewer = SimpleNamespace(
+                    device=model.device,
+                    world_offsets=None,
+                    layer=SimpleNamespace(xform=wp.transform_identity()),
+                    _last_state=state,
+                    # Large enough that the overlay doesn't create a GL line batch.
+                    lines={"bvh_bounds": SimpleNamespace(max_lines=1 << 20, hidden=False)},
+                    _qualify=lambda name: name,
+                    log_lines=lambda _name, starts, ends, _colors, drawn=drawn: drawn.append(
+                        np.stack((starts.numpy(), ends.numpy()))
+                    ),
+                )
+                ws = SimpleNamespace(viewer=viewer, selected=("bvh", "shapes"), _at_live_frame=lambda: True)
+                bvhs.show_bounds = True
+                for frame in range(3):
+                    body_q = state.body_q.numpy().copy()
+                    body_q[:, 2] += np.array([0.25, 0.5, 0.75], dtype=np.float32) * (frame + 1)
+                    state.body_q.assign(body_q)
+                    bvhs._update_overlay(ws)
+                    lines = drawn[-1].reshape(2, model.shape_count, 12, 3)
+                    model.bvh_refit_shapes(state)
+                    order = np.argsort(lines.mean(axis=(0, 2))[:, 0])
+                    np.testing.assert_allclose(
+                        lines.min(axis=(0, 2))[order], model.bvh_shapes.lowers.numpy(), atol=1e-6
+                    )
+                    np.testing.assert_allclose(
+                        lines.max(axis=(0, 2))[order], model.bvh_shapes.uppers.numpy(), atol=1e-6
+                    )
+                # Every frame replays the graph captured in the first one.
+                self.assertEqual(len(bvhs._graphs), 1)
+
 
 class TestViewerGLShouldStep(unittest.TestCase):
     """ViewerGL.should_step() state machine: running, paused, and single-step."""

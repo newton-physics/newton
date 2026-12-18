@@ -2155,6 +2155,10 @@ def _run_solver_loop(
             if acceleration is not None and offset == _NESTEROV_RESTART_INTERVAL - 1 and not checked_externally:
                 acceleration.check_restart(rheology_solver.eval_residual())
 
+    if max_iterations <= 0:
+        # The graph loop checks the budget only after a batch; like the eager loop, run none.
+        return None
+
     solve_graph = None
     convergence = None
     if tolerance > 0.0 and environment_status is not None:
@@ -2325,7 +2329,7 @@ def solve_rheology(
       collider velocities each iteration.
     - Iterates until the residual on the stress update falls below
       ``tolerance`` or ``max_iterations`` is reached. Optionally records and
-      executes CUDA graphs to reduce CPU overhead.
+      executes graphs to reduce Python overhead.
       With separate environments, retains each environment's first converged
       iterate while the remaining environments finish.
 
@@ -2370,7 +2374,7 @@ def solve_rheology(
             iterations to run before the main Gauss-Seidel solve (ignored
             for Jacobi solver).
         temporary_store: Temporary storage arena for intermediate arrays.
-        use_graph: If True, uses conditional CUDA graphs for the iteration loop.
+        use_graph: If True, uses conditional graphs for the iteration loop.
         verbose: If True, log residuals/iteration counts. If False, suppress details. If None, log details when
             ``wp.config.log_level`` is configured for debug logging.
         acceleration: Acceleration of the final nonlinear solver iterations.

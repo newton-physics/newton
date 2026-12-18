@@ -16,8 +16,15 @@ import newton
 from newton._src.solvers.kamino.examples.rl.example_rl_drlegs import _build_observation_kernel
 from newton._src.solvers.kamino.examples.rl.joystick import JoystickConfig, JoystickController
 from newton._src.solvers.kamino.examples.rl.simulation import RigidBodySim
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.kamino import setup_test_output, setup_tests
-from newton.tests.unittest_utils import PXR_WORK_THREAD_LIMIT_OUTPUT_RE, NewtonTestCase, has_module, requires
+from newton.tests.unittest_utils import (
+    INFO_LOG_PREFIX_RE,
+    PXR_WORK_THREAD_LIMIT_OUTPUT_RE,
+    NewtonTestCase,
+    has_module,
+    requires,
+)
 
 if has_module("onnx") and has_module("warp_nn"):
     import onnx
@@ -153,6 +160,51 @@ import newton._src.solvers.kamino.examples.rl.example_rl_drlegs  # noqa: F401, E
         self.assertEqual(aggregation.filter, (0, 1))
         self.assertIs(wrapper.body_pair_contact_flag, flag)
 
+    @requires("git", "pxr.Usd")
+    def test_staged_resets_with_graphs_match_eager_resets(self):
+        """Apply a staged reset with graphs as without them; the reset graph records only the default reset."""
+        self.allowOutputRegex(PXR_WORK_THREAD_LIMIT_OUTPUT_RE, stream="stderr")
+        # RigidBodySim logs each stage of its construction.
+        self.allowOutputRegex(
+            INFO_LOG_PREFIX_RE
+            + r"(?:Constructing builder from imported USD|Building Kamino simulator|Capturing graphs) \.\.\.\n",
+            stream="stdout",
+        )
+        device = wp.get_device()
+        if not is_graph_capture_allocation_enabled(device):
+            self.skipTest("RigidBodySim captures graphs on CUDA only with the memory pool")
+        usd = newton.utils.download_asset("disneyresearch") / "dr_legs" / "usd" / "dr_legs_with_meshes_and_boxes.usda"
+        velocities = []
+        for use_graph in (False, True):
+            sim = RigidBodySim(
+                usd_model_path=str(usd),
+                num_worlds=2,
+                device=device,
+                headless=True,
+                use_cuda_graph=use_graph,
+                use_torch=False,
+            )
+            self.assertEqual(sim._reset_graph is not None, use_graph)
+            model = sim.sim.model
+            in_world_1 = model.bodies.wid.numpy() == 1
+            # Give world 1 a velocity that the masked reset must keep.
+            u = sim.sim.state.u_i.numpy().copy()
+            u[in_world_1] = np.array([0.1, 0.2, 0.3, -0.4, 0.5, -0.6], dtype=np.float32)
+            sim.sim.state.u_i.assign(u)
+            # Stage a root velocity for world 0, as set_root() does with Torch tensors.
+            base_u = np.array([[0.3, -0.2, 0.1, 0.0, 0.0, 0.5], [0.0] * 6], dtype=np.float32)
+            sim._reset_base_u_wp.assign(base_u)
+            sim._update_base_u = True
+            sim._world_mask_wp.assign(np.array([True, False]))
+            sim.apply_resets()
+            reset_u = sim.sim.state.u_i.numpy().copy()
+            np.testing.assert_array_equal(reset_u[in_world_1], u[in_world_1])
+            base_body = model.info.base_body_index.numpy()[0]
+            np.testing.assert_allclose(reset_u[base_body], base_u[0], rtol=0.0, atol=1e-6)
+            velocities.append(reset_u)
+        eager, replayed = velocities
+        np.testing.assert_array_equal(replayed, eager)
+
 
 @requires("onnx", "warp_nn")
 class TestKaminoRlOnnx(NewtonTestCase):
@@ -221,9 +273,9 @@ class TestKaminoRlOnnx(NewtonTestCase):
         expected = observation @ weights.T + bias
         np.testing.assert_allclose(actual, expected)
 
-    @unittest.skipUnless(wp.is_cuda_available(), "CUDA device required")
-    def test_fixed_batch_policy_replays_cuda_graph(self):
+    def test_fixed_batch_policy_replays_graph(self):
         """Rebatch a fixed export without changing its file and replay new inputs."""
+        device = wp.get_device()
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp_dir:
             path, weights, bias = self._save_policy(tmp_dir)
             model = onnx.load(path)
@@ -232,9 +284,9 @@ class TestKaminoRlOnnx(NewtonTestCase):
             onnx.save(model, path)
             with open(path, "rb") as stream:
                 original = stream.read()
-            policy = WarpOnnxPolicy(path, device="cuda:0", batch_size=2, action_width=2)
-            observation = wp.zeros((2, 2), dtype=wp.float32, device="cuda:0")
-            with wp.ScopedCapture(device="cuda:0") as capture:
+            policy = WarpOnnxPolicy(path, device=device, batch_size=2, action_width=2)
+            observation = wp.zeros((2, 2), dtype=wp.float32, device=device)
+            with wp.ScopedCapture(device=device) as capture:
                 output = policy(observation)
             for values in (
                 np.array([[1.0, 2.0], [-1.0, 0.5]], dtype=np.float32),

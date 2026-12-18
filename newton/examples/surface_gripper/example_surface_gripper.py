@@ -80,7 +80,7 @@ two pallets, and the pick boxes -- one wide panel and six crates (assets/palleti
 The panel is picked first, then each crate in turn; every crate waits out of reach until its turn
 comes, when it is teleported onto the pick pallet. Arm joint targets are interpolated from the
 recorded timestamps before every physics sub-step, so the arm follows the recorded motion at its
-true speed. Everything runs on device and is CUDA-graph capturable, and the whole scene can be
+true speed. Everything runs on device and is graph capturable, and the whole scene can be
 replicated across parallel environments with --world-count.
 
 Success criteria:
@@ -235,7 +235,7 @@ TWIST_MODE = (2.79962, 0.0)
 # On engagement, fit the gripped box's pose to the pad contact perimeters (surface_gripper.attach_seal_seated,
 # an on-device Gauss-Newton fit) and anchor the seal to that fitted pose, so the seal seats the box flush
 # on the pads (the perimeter-SDF standoff becomes a bias the seal pulls closed). Fully kernel-driven, so it
-# graph-captures and runs on CPU and graphed CUDA alike.
+# graph-captures on CPU and CUDA alike.
 SEAL_SEAT_ON_ENGAGE = True
 
 # Which signal decides that a seal has fractured:
@@ -977,7 +977,7 @@ class Example:
         self.state_0.joint_qd.zero_()
         newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
-        # Capture one frame of physics into a CUDA graph.
+        # Capture one frame of physics into a graph.
         self.capture()
 
         self.viewer.set_model(self.model)
@@ -987,11 +987,9 @@ class Example:
             self.viewer.set_world_offsets(WORLD_RENDER_SPACING)
 
     def capture(self):
-        self.graph = None
-        if wp.get_device().is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         for _ in range(self.sim_substeps):

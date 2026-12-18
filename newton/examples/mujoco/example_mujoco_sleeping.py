@@ -141,9 +141,6 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.sim_time = 0.0
 
-        if not wp.get_device().is_cuda:
-            raise RuntimeError("The MuJoCo sleeping example requires a CUDA device.")
-
         stack_count = int(args.stack_count)
         if stack_count <= 0:
             raise ValueError(f"stack_count must be positive, got {stack_count}.")
@@ -213,7 +210,7 @@ class Example:
         return wp.array(body_tree, dtype=wp.int32, device=self.model.device)
 
     def capture(self):
-        """Capture the sleeping simulation step in a CUDA graph."""
+        """Capture the sleeping simulation step in a graph."""
         with wp.ScopedCapture() as capture:
             self.simulate()
         self.graph = capture.graph

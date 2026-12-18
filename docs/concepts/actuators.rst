@@ -359,7 +359,7 @@ objects with :meth:`Actuator.state` and swap them after each step:
 For gradients over several steps, use one state per step instead; see
 :ref:`Differentiability and Graph Capture <actuator-taped-rollouts>`.
 
-The swap rebinds Python names, while a CUDA graph records fixed buffer
+The swap rebinds Python names, while a graph records fixed buffer
 addresses. A captured region with an odd number of actuator steps therefore
 cannot carry its final state into the next replay through the ordinary swap. A
 single-step region updates its destination buffer, but does not advance state
@@ -726,7 +726,7 @@ other actuators, or joint force applied without the actuator, such as other
 writes to ``joint_f``. Contact and limit forces depend on the actuator's own
 effort and cannot be computed before it.
 :func:`~newton.eval_inverse_dynamics_passive` allocates scratch memory on every
-call, so capturing it in a CUDA graph needs the device's memory pool. The
+call, so capturing it in a graph on a CUDA device needs that device's memory pool. The
 explicit effort mode ignores the bias force.
 
 In this mode :meth:`Actuator.step <newton.actuators.Actuator.step>` evaluates
@@ -775,7 +775,7 @@ default, so factorize it before refreshing the response.
    response.refresh_from_solve(solve_inverse, dof_map=solver.mjc_dof_to_newton_dof, state=sim_state)
 
 Both refresh paths launch only kernels, so the actuator, the solver step and the
-response update can be captured in one CUDA graph.
+response update can be captured in one graph.
 
 :meth:`~newton.actuators.Actuator.set_effort_mode_explicit` switches back to
 explicit mode. :class:`~newton.actuators.Actuator.ImplicitOptions` sets the
@@ -831,12 +831,12 @@ Limitations of the implicit mode.  In the cases marked *error*,
 Differentiability and Graph Capture
 -----------------------------------
 
-Whether an actuator supports differentiability and CUDA graph capture depends on
+Whether an actuator supports differentiability and graph capture depends on
 its components.  All built-in sensors, command interfaces, clamps, motors,
 transmissions and controls are graphable, except neural-network controls with a Torch checkpoint, due to
 framework interop overhead; with an ONNX checkpoint they are graphable.
 Implicit mode is not differentiable.  :meth:`Actuator.is_graphable` returns
-``True`` when all components can be captured in a CUDA graph.
+``True`` when all components can be captured in a graph.
 
 .. _actuator-taped-rollouts:
 
@@ -862,8 +862,8 @@ pass.  Neural-network controls support one step per tape.
            solver.step(states[k], states[k + 1], controls[k], None, dt)
 
 Each step then allocates fresh intermediate buffers, so capturing such steps in
-a CUDA graph needs Warp's memory pool; :meth:`Actuator.is_graphable` returns
-``False`` otherwise.
+a graph on a CUDA device needs Warp's memory pool; :meth:`Actuator.is_graphable`
+returns ``False`` there otherwise.
 
 :meth:`Actuator.is_graphable` describes the components, not the captured region.
 A stateful actuator also needs the region's state exchange to be graph-safe.  See

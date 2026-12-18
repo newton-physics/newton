@@ -55,6 +55,8 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, GRAVITY))
+        if self.solver_name == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(builder)
         builder.rigid_gap = 0.001
         builder.default_shape_cfg.ke = 1.0e5
         builder.default_shape_cfg.kd = 0.0
@@ -167,12 +169,9 @@ class Example:
         self.capture()
 
     def capture(self):
-        if wp.get_device().is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         for substep in range(self.sim_substeps):
@@ -185,7 +184,7 @@ class Example:
                 contacts = self.contacts
             self.solver.step(self.state_0, self.state_1, self.control, contacts, self.sim_dt)
             # With an odd substep count, copy instead of swapping on the last
-            # substep so every CUDA graph replay starts from state_0.
+            # substep so every graph replay starts from state_0.
             if self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
                 self.state_0.assign(self.state_1)
             else:

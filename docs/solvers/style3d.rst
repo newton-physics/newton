@@ -166,7 +166,7 @@ a rotation and approximate away from SO(3).
 ``Config.iterations`` controls nonlinear iterations and
 ``Config.linear_iterations`` controls the iterations in each PCG solve.
 Edit ``solver.config`` between steps to change these settings.
-Captured CUDA graphs must be recaptured after configuration changes.
+Captured graphs must be recaptured after configuration changes.
 
 Contact parameters
 ------------------
@@ -242,7 +242,7 @@ from the internal affine or predicted contact positions.
 
 Export does not change the simulation or its contact caches. Omit the
 observable, or exclude it with ``select()``, to skip export and preserve its
-previous values. Allocate observables before CUDA graph capture; the solver's
+previous values. Allocate observables before graph capture; the solver's
 usual contact-buffer warmup still applies. These are runtime diagnostics and
 require no additional USD-authored attributes.
 

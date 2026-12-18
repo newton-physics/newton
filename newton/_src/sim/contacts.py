@@ -485,7 +485,7 @@ class Contacts:
         from a pipeline with body-pair reduction whose scene has primitive or
         convex contact pairs. The stamp records pipeline ownership and selection;
         the kept rows use the ordinary contact layout accepted by built-in
-        Newton-contact consumers, eagerly and under CUDA graph capture alike.
+        Newton-contact consumers, eagerly and under graph capture alike.
 
         .. experimental::
         """

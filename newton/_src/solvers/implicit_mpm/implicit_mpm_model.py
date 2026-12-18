@@ -437,7 +437,7 @@ class ImplicitMPMModel:
         - ``max_particle_radius``, the largest particle radius.
 
         After the first call, this only launches kernels that write existing
-        arrays, so it may be recorded in a CUDA graph.
+        arrays, so it may be recorded in a graph.
         """
         model = self.model
 
@@ -481,7 +481,7 @@ class ImplicitMPMModel:
         ``material_particle_flags``, ``material_particle_volume``,
         ``has_compliant_particles`` and ``environment_max_particle_density``
         arrays in place: no host synchronization or allocation, so it may be
-        called every step and recorded in a CUDA graph.
+        called every step and recorded in a graph.
         """
         model = self.model
         self.has_compliant_particles.zero_()

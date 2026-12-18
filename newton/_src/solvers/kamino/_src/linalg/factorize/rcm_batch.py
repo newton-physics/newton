@@ -46,7 +46,7 @@ API
         tol=0.0,
         use_cuda_graph=True,
     )
-    launch()  # one zero-arg callable; CUDA-graph capturable
+    launch()  # one zero-arg callable; graph-capturable
 """
 
 from collections.abc import Callable
@@ -64,7 +64,7 @@ def _sync_threads(): ...
 
 
 def create_cuda_graph_callback(callback: Callable[[], None], device=None, stream=None) -> Callable[[], None]:
-    """Capture ``callback`` into a CUDA graph and return a zero-arg replay fn."""
+    """Capture ``callback`` into a graph and return a zero-arg replay fn."""
     with wp.ScopedCapture(device=device, stream=stream) as capture:
         callback()
     graph = capture.graph
@@ -99,6 +99,7 @@ def allocate_rcm_batch_scratch(total_vec: int, num_blocks: int, device) -> dict:
         "current_level": wp.empty(num_blocks, dtype=wp.int32, device=device),
         "discovered": wp.empty(num_blocks, dtype=wp.int32, device=device),
         "reorder_active": wp.empty(num_blocks, dtype=wp.int32, device=device),
+        "any_reorder_active": wp.zeros(1, dtype=wp.int32, device=device),
         "permutation_valid": wp.zeros(num_blocks, dtype=wp.int32, device=device),
         "permutation_dim": wp.zeros(num_blocks, dtype=wp.int32, device=device),
     }
@@ -132,6 +133,19 @@ def _make_rcm_batch_kernels(dtype):
         b = wp.tid()
         cached = permutation_valid[b] != int(0) and permutation_dim[b] == dims[b]
         reorder_active[b] = wp.where(dims[b] > int(0) and not (reuse_permutation and cached), int(1), int(0))
+
+    @wp.kernel(module=module)
+    def any_reorder_active_kernel(
+        num_blocks: int,
+        reorder_active: wp.array[wp.int32],
+        any_reorder_active: wp.array[wp.int32],
+    ):
+        """Flag whether any block must compute its permutation."""
+        active = int(0)
+        for b in range(num_blocks):
+            if reorder_active[b] != int(0):
+                active = int(1)
+        any_reorder_active[0] = active
 
     @wp.kernel(module=module)
     def init_and_degree_kernel(
@@ -455,6 +469,7 @@ def _make_rcm_batch_kernels(dtype):
 
     return {
         "prepare_reorder": prepare_reorder_kernel,
+        "any_reorder_active": any_reorder_active_kernel,
         "init_and_degree": init_and_degree_kernel,
         "select_and_seed": select_and_seed_kernel,
         "bfs_step": bfs_step_kernel,
@@ -548,6 +563,16 @@ def create_rcm_batch_launch(
         stream=stream,
         record_cmd=True,
     )
+    any_reorder_active_launch = None
+    if not device.is_cuda:
+        any_reorder_active_launch = wp.launch(
+            K["any_reorder_active"],
+            dim=1,
+            inputs=[num_blocks, scratch["reorder_active"], scratch["any_reorder_active"]],
+            device=device,
+            stream=stream,
+            record_cmd=True,
+        )
     init_and_degree_launch = wp.launch(
         K["init_and_degree"],
         dim=(num_blocks, max_dim),
@@ -688,12 +713,7 @@ def create_rcm_batch_launch(
         bfs_step_launch.launch()
         advance_or_seed_launch.launch()
 
-    def callback():
-        prepare_reorder_launch.launch()
-
-        # Skip the staged traversal on CPU when all permutations are cached
-        if not device.is_cuda and not scratch["reorder_active"].numpy().any():
-            return
+    def traverse():
         init_and_degree_launch.launch()
         if complete_cuda_launch is not None:
             complete_cuda_launch.launch()
@@ -704,6 +724,16 @@ def create_rcm_batch_launch(
                 traverse_level()
         append_unreached_launch.launch()
         reverse_launch.launch()
+
+    def callback():
+        prepare_reorder_launch.launch()
+        if any_reorder_active_launch is None:
+            traverse()
+            return
+        # The staged CPU traversal launches two kernels per level, so skip it when every
+        # permutation is cached. A capture records the check and decides on each replay.
+        any_reorder_active_launch.launch()
+        wp.capture_if(scratch["any_reorder_active"], on_true=traverse)
 
     if use_cuda_graph:
         return create_cuda_graph_callback(callback, device=device, stream=stream)

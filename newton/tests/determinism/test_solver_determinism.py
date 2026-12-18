@@ -621,8 +621,6 @@ def test_collision_after_global_mode_reset(test, device):
 
 
 def test_rigid_pile_determinism(test, device, solver_name, use_graph):
-    if use_graph and not wp.get_device(device).is_cuda:
-        test.skipTest("CUDA graph capture requires a CUDA device")
     _run_isolated(test, "_check_rigid_pile_determinism", str(device), solver_name, use_graph)
 
 

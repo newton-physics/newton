@@ -2490,7 +2490,7 @@ class ArticulationView:
         sparse world selections, explicit model indices, and actuators whose entries are not
         ordered as equal per-world blocks. It is built with device kernels only (a lookup from model
         DOF to actuator entry, then a gather over the view's DOF rows), so a first access may run
-        during CUDA graph capture when the device's memory pool is enabled.
+        during graph capture, on CUDA when the device's memory pool is enabled.
 
         Note:
             Maps each actuator to the DOF of its first joint.
@@ -2574,10 +2574,10 @@ class ArticulationView:
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
-        captured in a CUDA graph before then builds a mapping that only that graph uses: it
+        captured in a graph before then builds a mapping that only that graph uses: on CUDA it
         requires the device's memory pool, and every replay rebuilds it. Call either method once
         before capturing to keep the build out of the graph. This method allocates its result on
-        every call, so capturing it always requires the memory pool.
+        every call, so capturing it on CUDA always requires the memory pool.
 
         Args:
             actuator: Actuator instance whose DOF indices determine which
@@ -2637,7 +2637,7 @@ class ArticulationView:
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
-        captured in a CUDA graph before then builds a mapping that only that graph uses: it
+        captured in a graph before then builds a mapping that only that graph uses: on CUDA it
         requires the device's memory pool, and every replay rebuilds it. Call either method once
         before capturing to keep the build out of the graph.
 
@@ -3098,7 +3098,7 @@ class _DeformableViewBase:
         Indices refer to rows of this view, not model-global IDs. Their order
         does not reorder values passed to setters. Repeats select an object
         once. An empty selector clears the mask. Device inputs need no host
-        copy or temporary allocation and can change between CUDA graph replays.
+        copy or temporary allocation and can change between graph replays.
 
         Args:
             mask: Output Boolean array with shape ``(count,)`` on the view's
@@ -3113,7 +3113,7 @@ class _DeformableViewBase:
                 an integer. Booleans are not indices.
             ValueError: If shapes, dtypes, devices, host bounds, or output strides
                 are invalid. Validation failures leave the output unchanged.
-            RuntimeError: If host indices are passed during CUDA capture.
+            RuntimeError: If host indices are passed during graph capture.
         """
         if not isinstance(mask, wp.array):
             raise TypeError("Expected mask to be a caller-owned Warp array")
@@ -3128,7 +3128,7 @@ class _DeformableViewBase:
                 raise ValueError(f"Expected deformable_object_indices on device {self.device}, got {indices.device}")
         else:
             if self.device.is_capturing:
-                raise RuntimeError("Create indices as a Warp array on the view's device before CUDA capture")
+                raise RuntimeError("Create indices as a Warp array on the view's device before graph capture")
             validated = []
             for value in indices:
                 if isinstance(value, (bool, np.bool_)):
@@ -3164,7 +3164,7 @@ class _DeformableViewBase:
             return None
         if not isinstance(mask, wp.array):
             if self.device.is_capturing:
-                raise RuntimeError("Create mask as a Warp array on the view's device before CUDA capture")
+                raise RuntimeError("Create mask as a Warp array on the view's device before graph capture")
             mask = np.asarray(mask)
             if mask.dtype != np.bool_:
                 raise ValueError("Expected Boolean mask")
@@ -3189,7 +3189,7 @@ class _DeformableViewBase:
         count = self._element_count(kind)
         self._validate_state_array(kind, dst, dtype)
         if self.device.is_capturing and not isinstance(values, wp.array):
-            raise RuntimeError("Create values as a Warp array on the view's device before CUDA capture")
+            raise RuntimeError("Create values as a Warp array on the view's device before graph capture")
         if values is None:
             raise ValueError("Expected values, got None")
         expected_shape = (self.count, count)
@@ -3326,7 +3326,7 @@ class _ParticleStateMixin:
         Raises:
             ValueError: If element counts, array shapes/dtypes/devices, mask,
                 target capacity, or non-overlap requirements are not satisfied.
-            RuntimeError: If host values or a host mask are passed during CUDA capture.
+            RuntimeError: If host values or a host mask are passed during graph capture.
         """
         self._scatter("particle", values, _scatter_object_vec3_kernel, target.particle_q, wp.vec3, mask)
 
@@ -3374,7 +3374,7 @@ class _ParticleStateMixin:
         Raises:
             ValueError: If element counts, array shapes/dtypes/devices, mask,
                 target capacity, or non-overlap requirements are not satisfied.
-            RuntimeError: If host values or a host mask are passed during CUDA capture.
+            RuntimeError: If host values or a host mask are passed during graph capture.
         """
         self._scatter("particle", values, _scatter_object_vec3_kernel, target.particle_qd, wp.vec3, mask)
 
@@ -3438,7 +3438,7 @@ class _BodyStateMixin:
         Raises:
             ValueError: If element counts, array shapes/dtypes/devices, mask,
                 target capacity, or non-overlap requirements are not satisfied.
-            RuntimeError: If host values or a host mask are passed during CUDA capture.
+            RuntimeError: If host values or a host mask are passed during graph capture.
         """
         self._scatter("body", values, _scatter_object_transform_kernel, target.body_q, wp.transform, mask)
 
@@ -3489,7 +3489,7 @@ class _BodyStateMixin:
         Raises:
             ValueError: If element counts, array shapes/dtypes/devices, mask,
                 target capacity, or non-overlap requirements are not satisfied.
-            RuntimeError: If host values or a host mask are passed during CUDA capture.
+            RuntimeError: If host values or a host mask are passed during graph capture.
         """
         self._scatter("body", values, _scatter_object_spatial_kernel, target.body_qd, wp.spatial_vector, mask)
 
@@ -3511,7 +3511,7 @@ class DeformableCurveView(_BodyStateMixin, _DeformableViewBase):
     to preserve the original segment layout.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
-    masked writes, and CUDA graph capture.
+    masked writes, and graph capture.
 
     Args:
         model: Model containing the finalized deformable objects.
@@ -3538,7 +3538,7 @@ class DeformableSurfaceView(_ParticleStateMixin, _DeformableViewBase):
     point sets are excluded from the selection.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
-    masked writes, and CUDA graph capture.
+    masked writes, and graph capture.
 
     Args:
         model: Model containing the finalized deformable objects.
@@ -3566,7 +3566,7 @@ class DeformableVolumeView(_ParticleStateMixin, _DeformableViewBase):
     Matching curves, surfaces, and point sets are excluded from the selection.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
-    masked writes, and CUDA graph capture.
+    masked writes, and graph capture.
 
     Args:
         model: Model containing the finalized deformable objects.
@@ -3598,7 +3598,7 @@ class DeformablePointSetView(_ParticleStateMixin, _DeformableViewBase):
     excluded from the selection.
 
     See :ref:`deformable-selection` for world layout, getter-result lifetime,
-    masked writes, and CUDA graph capture.
+    masked writes, and graph capture.
 
     Args:
         model: Model containing the finalized deformable objects.

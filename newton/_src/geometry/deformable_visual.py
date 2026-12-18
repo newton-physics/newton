@@ -207,7 +207,7 @@ class DeformableVisuals:
         """Evaluate the current points and normals from a simulation state.
 
         This reuses the buffers allocated at construction and allocates nothing,
-        so it can be captured in a CUDA graph; a warm-up call before capture is
+        so it can be captured in a graph; a warm-up call before capture is
         recommended to load the kernels. Keep captured arrays alive and change
         their contents, not their storage, between replays.
 

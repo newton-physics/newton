@@ -186,13 +186,10 @@ class Example:
         self.capture()
 
     def capture(self):
-        """Capture the simulation loop for CUDA replay."""
-        if self.solver.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        """Capture the simulation loop for graph replay."""
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self):
         """Advance the simulation by one frame."""
@@ -213,7 +210,7 @@ class Example:
                 observables=self.solver_observables if last_substep else None,
             )
             # With an odd substep count, copy instead of swapping on the last
-            # substep so every CUDA graph replay starts from state_0.
+            # substep so every graph replay starts from state_0.
             if self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
                 self.state_0.assign(self.state_1)
             else:

@@ -64,7 +64,7 @@ class Example:
 
         self._setup_viewer()
         self.graph = None
-        if self.model.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture(device=self.model.device) as cap:
                 self.simulate()
             self.graph = cap.graph
@@ -136,7 +136,7 @@ class Example:
         else:
             wp.capture_launch(self.graph)
 
-        # Read the device buffers on the CPU for plotting, outside CUDA graph capture.
+        # Read the device buffers on the host for plotting, outside graph capture.
         self.tensions = self.obs.tendon_segment_tension.numpy()[self.link_segments]
         n = int(self.contacts.rigid_contact_count.numpy()[0])
         s0 = self.contacts.rigid_contact_shape0.numpy()[:n]

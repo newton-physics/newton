@@ -133,7 +133,7 @@ class PADMMSolver:
             config: The solver config to use.
             warmstart: The warm-start mode to use for the solver.
             use_acceleration: Set to `True` to enable Nesterov acceleration.
-            use_graph_conditionals: Set to `False` to disable CUDA graph conditional nodes.
+            use_graph_conditionals: Set to `False` to disable graph conditionals.
                 When disabled, replaces `wp.capture_while` with an unrolled for-loop over max iterations.
             collect_info: Set to `True` to enable collection of solver convergence info.
                 This setting is intended only for analysis and debugging purposes, as it
@@ -260,7 +260,7 @@ class PADMMSolver:
             config: The solver config to use.
             warmstart: The warm-start mode to use for the solver.
             use_acceleration: Set to `True` to enable Nesterov acceleration.
-            use_graph_conditionals: Set to `False` to disable CUDA graph conditional nodes.
+            use_graph_conditionals: Set to `False` to disable graph conditionals.
                 When disabled, replaces `wp.capture_while` with an unrolled for-loop over max iterations.
             collect_info: Set to `True` to enable collection of solver convergence info.
                 This setting is intended only for analysis and debugging purposes, as it

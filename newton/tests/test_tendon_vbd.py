@@ -13,6 +13,7 @@ from newton import Axis, TendonGuideType
 from newton._src.solvers.tendon_kernels import TendonElasticity
 from newton._src.solvers.vbd.rigid_vbd_kernels import create_solve_rigid_body
 from newton._src.solvers.vbd.tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.test_tendon_capstan import (
     _moving_rolling_route_material_error,
     build_dynamic_pulley_atwood,
@@ -218,13 +219,12 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
             torque_tol = 2.0e-5 * (np.linalg.norm(center) + radius)
             np.testing.assert_allclose(output.numpy()[0], expected_force, atol=2.0e-5, rtol=0)
             np.testing.assert_allclose(output.numpy()[1], expected_torque, atol=torque_tol, rtol=0)
-            if device.is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    wp.launch(_evaluate_roller_reaction, dim=1, inputs=inputs, device=device)
-                output.zero_()
-                wp.capture_launch(capture.graph)
-                np.testing.assert_allclose(output.numpy()[0], expected_force, atol=2.0e-5, rtol=0)
-                np.testing.assert_allclose(output.numpy()[1], expected_torque, atol=torque_tol, rtol=0)
+            with wp.ScopedCapture(device=device) as capture:
+                wp.launch(_evaluate_roller_reaction, dim=1, inputs=inputs, device=device)
+            output.zero_()
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(output.numpy()[0], expected_force, atol=2.0e-5, rtol=0)
+            np.testing.assert_allclose(output.numpy()[1], expected_torque, atol=torque_tol, rtol=0)
 
 
 def test_vbd_no_tendon_specialization(test, device):
@@ -250,8 +250,6 @@ def test_vbd_no_tendon_specialization(test, device):
         for solver, pair in zip(solvers, states, strict=True):
             advance(solver, pair)
         for graph_mode in (False, True):
-            if graph_mode and not wp.get_device(device).is_cuda:
-                continue
             for solver, pair in zip(solvers, states, strict=True):
                 solver.reset(state=pair[0])
                 if graph_mode:
@@ -1064,12 +1062,10 @@ def test_vbd_same_body_rolling_span_applies_net_torque(test, device):
         test.assertGreater(float(solver.tendon_segment_material_tension.numpy()[1]), 1.0)
 
 
-def test_vbd_tendon_cuda_graph_capture(test, device):
-    """Native VBD tendon force accumulation should remain CUDA graph-capturable."""
+def test_vbd_tendon_graph_capture(test, device):
+    """Native VBD tendon force accumulation should remain graph-capturable."""
     device = wp.get_device(device)
-    if not device.is_cuda:
-        test.skipTest("CUDA graph capture requires a CUDA device")
-    if not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):
@@ -1097,12 +1093,10 @@ def test_vbd_tendon_cuda_graph_capture(test, device):
         test.assertLess(float(body_q[body_idx][2]), initial_z, "Captured VBD tendon should respond to gravity")
 
 
-def test_vbd_dynamic_tendon_cuda_graph_capture(test, device):
-    """VBD dynamic active-set updates should remain CUDA graph-capturable."""
+def test_vbd_dynamic_tendon_graph_capture(test, device):
+    """VBD dynamic active-set updates should remain graph-capturable."""
     device = wp.get_device(device)
-    if not device.is_cuda:
-        test.skipTest("CUDA graph capture requires a CUDA device")
-    if not wp.is_mempool_enabled(device):
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("CUDA graph capture requires the Warp memory pool")
 
     with wp.ScopedDevice(device):
@@ -1569,8 +1563,8 @@ add_test(
     devices,
     test_vbd_same_body_rolling_span_applies_net_torque,
 )
-add_test(TestTendonVBD, "vbd_tendon_cuda_graph_capture", devices, test_vbd_tendon_cuda_graph_capture)
-add_test(TestTendonVBD, "vbd_dynamic_tendon_cuda_graph_capture", devices, test_vbd_dynamic_tendon_cuda_graph_capture)
+add_test(TestTendonVBD, "vbd_tendon_graph_capture", devices, test_vbd_tendon_graph_capture)
+add_test(TestTendonVBD, "vbd_dynamic_tendon_graph_capture", devices, test_vbd_dynamic_tendon_graph_capture)
 add_test(TestTendonVBD, "vbd_pinhole_slip_atwood", devices, test_vbd_pinhole_slip_atwood)
 add_test(
     TestTendonVBD, "vbd_slack_pinhole_does_not_redistribute", devices, test_vbd_slack_pinhole_does_not_redistribute

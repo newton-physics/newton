@@ -6,7 +6,8 @@ import unittest
 import warp as wp
 
 import newton
-from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_cuda_test_devices
+from newton._src.utils import is_graph_capture_allocation_enabled
+from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices
 
 _SINGLE_FLAGS = tuple(flag for flag in newton.ModelFlags if flag not in (newton.ModelFlags.NONE, newton.ModelFlags.ALL))
 
@@ -53,8 +54,8 @@ class TestNotifyModelChangedGraphable(unittest.TestCase):
 
 
 def test_graphable_notifications_capture(test, device, solver_class):
-    """Every flag a solver reports as graphable captures and replays in a CUDA graph."""
-    if not wp.is_mempool_enabled(device):
+    """Every flag a solver reports as graphable captures and replays in a graph."""
+    if not is_graph_capture_allocation_enabled(device):
         test.skipTest("Capturing allocations requires a memory pool")
     solver = solver_class(_articulated_model(device))
     # Capturing a notification reported as not graphable can leave the device unusable, so only
@@ -67,7 +68,7 @@ def test_graphable_notifications_capture(test, device, solver_class):
     wp.synchronize_device(device)
 
 
-devices = get_cuda_test_devices()
+devices = get_test_devices()
 for solver_class in (
     newton.solvers.SolverXPBD,
     newton.solvers.SolverFeatherstone,

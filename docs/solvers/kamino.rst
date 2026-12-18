@@ -495,7 +495,7 @@ use the same orthonormal frame, so every linear axis must be parallel or
 perpendicular to every angular axis. Either direction along a frame axis
 is allowed. Omitted degrees of freedom are locked.
 On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
-outside CUDA graph capture so Kamino can validate axis updates.
+outside graph capture so Kamino can validate axis updates.
 
 Coordinates and rates follow the authored order, with linear components
 first (meters and meters per second), then angular components (radians and
@@ -677,4 +677,4 @@ each step. Kamino reads them back as the warm start of the next step:
 A DoF without a constraint of the given kind reads zero. Register the
 attributes before finalizing the model so :meth:`~newton.Model.state`
 allocates them; otherwise the first step or reset allocates them, which is not
-safe during CUDA graph capture.
+safe during graph capture.

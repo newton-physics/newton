@@ -489,7 +489,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``linear_iterations``, ``affine_rigidity_ratio``, ``drag_spring_stiff``,
        and ``enable_mouse_dragging``.
        The public ``solver.config`` object can be edited between steps, and the
-       updated values take effect on the next step. Recapture CUDA graphs after
+       updated values take effect on the next step. Recapture graphs after
        changing the configuration.
      - Cloth material stiffness is usually authored when calling
        :mod:`newton.solvers.style3d` helper functions. Examples tune

@@ -1091,7 +1091,7 @@ add_function_test(
     TestSolverVBDContactForce,
     "test_vbd_contact_force_graph_capture",
     test_vbd_contact_force_graph_capture,
-    devices=cuda_devices,
+    devices=devices,
 )
 
 

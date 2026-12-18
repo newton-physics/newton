@@ -869,8 +869,10 @@ def _make_box_collider_mesh(device, half_extent=0.5, center=(0.0, 0.0, 0.0)):
     return wp.Mesh(points, indices, wp.zeros_like(points))
 
 
-def _step_mpm(model, config, step_count=3, dt=0.01):
+def _step_mpm(model, config, step_count=3, dt=0.01, use_graph=None):
     solver = SolverImplicitMPM(model, config=config)
+    if use_graph is not None:
+        solver._use_graph = use_graph
     state_0 = model.state()
     state_1 = model.state()
     for _ in range(step_count):
@@ -1366,7 +1368,7 @@ def test_multiworld_fixed_capped_jacobi_matches_uncapped(test, device):
     )
 
     for solver in (capped_solver, uncapped_solver):
-        solver._use_cuda_graph = False
+        solver._use_graph = False
         solver.max_iterations = 50
 
     dt = 0.02
@@ -1569,8 +1571,47 @@ def test_small_iteration_budget_holds_ground(test, device):
     config = SolverImplicitMPM.Config(
         grid_type="dense", voxel_size=2.0 * spacing, solver="jacobi", max_iterations=10, tolerance=0.0
     )
-    _, state = _step_mpm(model, config, step_count=20, dt=1.0 / 120.0)
+    _, state = _step_mpm(model, config, step_count=20, dt=1.0 / 120.0, use_graph=False)
     test.assertGreater(state.particle_q.numpy()[:, 2].min(), -0.5 * spacing)
+
+
+def test_zero_iteration_budget_skips_graph_iterations(test, device):
+    """Run no rheology iteration for a zero budget in the graph loop, as the eager loop does."""
+    spacing = 0.025
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_particle_grid(
+        pos=wp.vec3(0.0, 0.0, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=4,
+        dim_y=4,
+        dim_z=6,
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=spacing**3 * 1000.0,
+        jitter=0.0,
+        radius_mean=0.5 * spacing,
+        custom_attributes={"mpm:young_modulus": 1.0e5, "mpm:friction": 0.5},
+    )
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    config = SolverImplicitMPM.Config(
+        grid_type="dense", voxel_size=2.0 * spacing, solver="jacobi", max_iterations=0, tolerance=0.0
+    )
+    if not SolverImplicitMPM(model, config=config)._use_graph:
+        test.skipTest("The rheology solve runs eagerly on this device")
+    _, eager = _step_mpm(model, config, step_count=1, dt=1.0 / 120.0, use_graph=False)
+    _, graph = _step_mpm(model, config, step_count=1, dt=1.0 / 120.0, use_graph=True)
+    np.testing.assert_array_equal(graph.particle_qd.numpy(), eager.particle_qd.numpy())
+    np.testing.assert_array_equal(graph.particle_q.numpy(), eager.particle_q.numpy())
+
+    # Like the eager loop, a verbose graph solve reports nothing: no iteration computed a residual.
+    solver = SolverImplicitMPM(model, config=config, verbose=True)
+    solver._use_graph = True
+    with test.assertNoLogs(solve_module.logger, level="INFO"):
+        solver.step(model.state(), model.state(), control=None, contacts=None, dt=1.0 / 120.0)
 
 
 def test_unbinned_particles_keep_state(test, device):
@@ -2905,6 +2946,17 @@ def test_cg_rheology_whole_step_graph_capture(test, device):
             test.assertTrue(np.all(np.isfinite(state_1.particle_q.numpy())))
 
 
+def test_whole_step_capture_rejected_on_cpu(test, device):
+    """Reject a whole-step capture on CPU, which CPU graphs don't replay correctly."""
+    model = _make_mpm_particle_builder().finalize(device=device)
+    solver = SolverImplicitMPM(model, config=_make_mpm_config(grid_type="fixed"))
+    state_0, state_1 = model.state(), model.state()
+    with test.assertRaisesRegex(RuntimeError, r"SolverImplicitMPM\.step\(\) can't be captured on CPU"):
+        with wp.ScopedCapture(device=device):
+            solver.step(state_0, state_1, control=None, contacts=None, dt=0.01)
+    test.assertFalse(device.is_capturing)
+
+
 def test_bspline_velocity_sparse_whole_step_graph_capture(test, device):
     """Capture whole steps with a B-spline velocity basis on a rebuildable sparse grid.
 
@@ -3306,6 +3358,7 @@ def test_proxy_box_rests_on_sand_independent_of_mpm_substeps(test, device):
 
 
 devices = get_test_devices()
+cpu_devices = [device for device in devices if device.is_cpu]
 basic_devices = get_test_devices(mode="basic")
 basic_cuda_devices = get_cuda_test_devices(mode="basic")
 
@@ -3733,7 +3786,7 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestImplicitMPM, "test_majorized_rheology_solve", test_majorized_rheology_solve, devices=devices)
-add_function_test(TestImplicitMPM, "test_majorizer_capture", test_majorizer_capture, devices=get_cuda_test_devices())
+add_function_test(TestImplicitMPM, "test_majorizer_capture", test_majorizer_capture, devices=devices)
 add_function_test(
     TestImplicitMPM,
     "test_rheology_residual_inactive_strain_nodes",
@@ -3745,14 +3798,14 @@ add_function_test(
     TestImplicitMPM,
     "test_strain_cell_velocity_cache_capture",
     test_strain_cell_velocity_cache,
-    devices=get_cuda_test_devices(),
+    devices=devices,
     capture=True,
 )
 add_function_test(
     TestImplicitMPM,
     "test_majorized_rheology_capture",
     test_majorized_rheology_solve,
-    devices=get_cuda_test_devices(),
+    devices=devices,
     capture=True,
 )
 add_function_test(
@@ -3882,8 +3935,15 @@ add_function_test(
     TestImplicitMPM,
     "test_small_iteration_budget_holds_ground",
     test_small_iteration_budget_holds_ground,
-    # CUDA runs this budget through the captured-graph path, which already rounds up.
+    # CPU defaults to graphs on Warp 1.20 or newer; force the eager iteration loop here.
     devices=["cpu"],
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_zero_iteration_budget_skips_graph_iterations",
+    test_zero_iteration_budget_skips_graph_iterations,
+    devices=devices,
 )
 
 add_function_test(
@@ -4103,6 +4163,14 @@ add_function_test(
     "test_cg_rheology_whole_step_graph_capture",
     test_cg_rheology_whole_step_graph_capture,
     devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_whole_step_capture_rejected_on_cpu",
+    test_whole_step_capture_rejected_on_cpu,
+    devices=cpu_devices,
     check_output=False,
 )
 

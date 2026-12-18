@@ -654,7 +654,7 @@ class ContactMatcher:
     results (match index, new/broken index lists) are surfaced on the
     :class:`~newton.Contacts` container; this class only owns cross-frame state.
 
-    Pre-allocates all buffers at construction time for CUDA graph capture
+    Pre-allocates all buffers at construction time for graph capture
     compatibility.  See the module docstring for the per-frame call order and
     the ordering constraints between :meth:`match`, :meth:`replay_matched`,
     :meth:`build_report`, and :meth:`save_sorted_state`.

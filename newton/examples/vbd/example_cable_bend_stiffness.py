@@ -164,12 +164,9 @@ class Example:
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def capture(self) -> None:
-        if self.solver.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self._simulate_substeps()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        with wp.ScopedCapture() as capture:
+            self._simulate_substeps()
+        self.graph = capture.graph
 
     def simulate(self, F_now: float) -> None:
         self._update_tip_wrench(F_now)

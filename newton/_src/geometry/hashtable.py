@@ -240,7 +240,7 @@ class HashTable:
         self.active_slots.zero_()
 
     def clear_active(self):
-        """Clear only the active entries. CUDA graph capture compatible.
+        """Clear only the active entries. Graph capture compatible.
 
         Uses two kernel launches:
         1. Clear all active hashtable keys using grid-stride loop

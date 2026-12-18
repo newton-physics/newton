@@ -223,7 +223,6 @@ class Example:
                 iterations=5,
                 ls_iterations=10,
                 disable_contacts=True,
-                use_mujoco_cpu=wp.get_device().is_cpu,
             )
         if self.solver_name == "vbd":
             return newton.solvers.SolverVBD(

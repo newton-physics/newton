@@ -1097,9 +1097,8 @@ class TestPADMMSolver(NewtonTestCase):
         a world with a larger budget is not terminated early alongside it.
         """
         budgets = [3, 8]
-        modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), (False, True)):
             with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():

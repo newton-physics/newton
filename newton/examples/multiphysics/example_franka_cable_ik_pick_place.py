@@ -3,7 +3,7 @@
 
 """Example Franka Cable IK Pick-and-Place (proxy coupling)
 
-A fixed-base Franka FR3 arm uses Newton's GPU IK solver to pick up a
+A fixed-base Franka FR3 arm uses Newton's IK solver to pick up a
 deformable cable and move it to a target location. The arm is simulated
 by MuJoCo (PD position targets driven from the IK result), the cable is
 a VBD rod, and SolverCoupledProxy couples the two: the gripper bodies are
@@ -490,7 +490,7 @@ class Example:
             self.graph = capture.graph
 
     def simulate(self):
-        # GPU IK solve, then write solved arm joints + gripper width to PD targets.
+        # IK solve, then write solved arm joints + gripper width to PD targets.
         self.ik_solver.step(self.ik_joint_q, self.ik_joint_q, iterations=self.ik_iters)
         wp.launch(
             set_gripper_q,

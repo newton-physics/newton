@@ -461,26 +461,19 @@ def test_large_heightfield_task_contacts(test, device):
     counts, offsets, _winners = contacts._soft_heightfield_work
     np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))
     np.testing.assert_array_equal(offsets.numpy(), (0, 4, 4, 4, 8))
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts)
-        wp.capture_launch(capture.graph)
-        np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
     original = state.particle_q.numpy().copy()
     shifted = original.copy()
     shifted[:, 2] += 2.0
     state.particle_q.assign(shifted)
-    if device.is_cuda:
-        wp.capture_launch(capture.graph)
-    else:
-        pipeline.collide(state, contacts)
+    wp.capture_launch(capture.graph)
     test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
     np.testing.assert_array_equal(counts.numpy(), np.zeros(5, dtype=np.int64))
     state.particle_q.assign(original)
-    if device.is_cuda:
-        wp.capture_launch(capture.graph)
-    else:
-        pipeline.collide(state, contacts)
+    wp.capture_launch(capture.graph)
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
 
     # As with SDF compaction, differentiable collision retains the serial replay path.
@@ -1027,15 +1020,11 @@ def test_mesh_force_mask_preserves_detection(test, device):
     def filter_only():
         evaluate_soft_contact_force_mask(model, moved, contacts, out=mask)
 
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            filter_only()
+    with wp.ScopedCapture(device=device) as capture:
+        filter_only()
     for shift, records in ((0.0, expected), (0.01, moved_expected), (0.0, expected)):
         moved.particle_q.assign(state.particle_q.numpy() + np.float32(shift))
-        if device.is_cuda:
-            wp.capture_launch(capture.graph)
-        else:
-            filter_only()
+        wp.capture_launch(capture.graph)
         test.assertEqual(_soft_contact_records(contacts, mask=mask), records)
         for name in fields:
             np.testing.assert_array_equal(getattr(contacts, name).numpy(), original[name])
@@ -1047,16 +1036,12 @@ def test_mesh_force_mask_preserves_detection(test, device):
         evaluate_soft_contact_force_mask(model, state, contacts, out=mask)
 
     detect_and_filter()
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            detect_and_filter()
+    with wp.ScopedCapture(device=device) as capture:
+        detect_and_filter()
     initial_q = state.particle_q.numpy().copy()
     for dz in (1.0, 0.0):
         state.particle_q.assign(initial_q + np.array((0.0, 0.0, dz), dtype=np.float32))
-        if device.is_cuda:
-            wp.capture_launch(capture.graph)
-        else:
-            detect_and_filter()
+        wp.capture_launch(capture.graph)
         if dz:
             test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
             test.assertFalse(np.any(mask.numpy()))
@@ -1348,17 +1333,13 @@ def test_mesh_tv_filter_replay(test, device):
         evaluate_soft_contact_force_mask(model, state, contacts, out=mask)
 
     detect_and_filter()
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            detect_and_filter()
+    with wp.ScopedCapture(device=device) as capture:
+        detect_and_filter()
     original = state.particle_q.numpy().copy()
     expected_families = [int(soft_contacts_mesh._MESH_FEATURE_VT), int(soft_contacts_mesh._MESH_FEATURE_TV)]
     for displacement, expected in ((0.0, expected_families), (1.0, []), (0.0, expected_families)):
         state.particle_q.assign(original + np.array((0.0, 0.0, displacement), dtype=np.float32))
-        if device.is_cuda:
-            wp.capture_launch(capture.graph)
-        else:
-            detect_and_filter()
+        wp.capture_launch(capture.graph)
         rows = _force_contact_rows(contacts, mask)
 
         families = contacts._soft_contact_mesh_features.numpy()[rows, 0] & int(
@@ -1551,19 +1532,18 @@ def test_vbd_preserves_unfiltered_mesh_contacts(test, device):
                 1.0e-4,
                 observables=observations,
             )
-            if device.is_cuda:
-                # Allocate the control outside capture; a real caller also reuses it.
-                control = model.control()
-                with wp.ScopedCapture(device=device) as capture:
-                    solver.step(
-                        state,
-                        state_out,
-                        control,
-                        None if mode is not None else contacts,
-                        1.0e-4,
-                        observables=observations,
-                    )
-                wp.capture_launch(capture.graph)
+            # Allocate the control outside capture; a real caller also reuses it.
+            control = model.control()
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(
+                    state,
+                    state_out,
+                    control,
+                    None if mode is not None else contacts,
+                    1.0e-4,
+                    observables=observations,
+                )
+            wp.capture_launch(capture.graph)
             raw, raw_count = _soft_contact_records(contacts)
             test.assertGreater(raw_count, 2)
             if mode is None:
@@ -1668,15 +1648,11 @@ def test_coupled_vbd_mesh_force_mask_replay(test, device):
         coupled.step(state, output, control, contacts, 1.0e-4)
 
     step()
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            step()
+    with wp.ScopedCapture(device=device) as capture:
+        step()
     for shift in (0.0, 1.0, 0.0):
         state.particle_q.assign(initial + np.array((0.0, 0.0, shift), dtype=np.float32))
-        if device.is_cuda:
-            wp.capture_launch(capture.graph)
-        else:
-            step()
+        wp.capture_launch(capture.graph)
         count = int(contacts.soft_contact_count.numpy()[0])
         entry = coupled._entry_contact_buffers["vbd"]
         test.assertEqual(int(entry.soft_contact_count.numpy()[0]), count)
@@ -1997,16 +1973,12 @@ def test_mesh_vertex_fallback_sign(test, device):
         )
 
     detect_and_evaluate()
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            detect_and_evaluate()
+    with wp.ScopedCapture(device=device) as capture:
+        detect_and_evaluate()
     for z, inside, expected_force in ((0.095, True, 15.0), (0.105, False, 5.0), (0.095, True, 15.0)):
         with test.subTest(z=z, inside=inside):
             state.particle_q.assign(np.array([(0.25, 0.02, z)], dtype=np.float32))
-            if device.is_cuda:
-                wp.capture_launch(capture.graph)
-            else:
-                detect_and_evaluate()
+            wp.capture_launch(capture.graph)
             count = int(contacts.soft_contact_count.numpy()[0])
             features_np = contacts._soft_contact_mesh_features.numpy()[:count, 0]
             recovery_np = (features_np & int(soft_contacts_mesh._MESH_FEATURE_RECOVERY)) != 0
@@ -2173,10 +2145,9 @@ def test_mesh_complete_bvh_query_coverage(test, device):
         evaluate_soft_contact_force_mask(model, state, contacts, out=mask)
 
     detect_and_filter()
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            detect_and_filter()
-        wp.capture_launch(capture.graph)
+    with wp.ScopedCapture(device=device) as capture:
+        detect_and_filter()
+    wp.capture_launch(capture.graph)
     count = int(contacts.soft_contact_count.numpy()[0])
     features_np = contacts._soft_contact_mesh_features.numpy()[:count].copy()
     families = set(features_np[:, 0] & int(soft_contacts_mesh._MESH_FEATURE_FAMILY_MASK))
@@ -2229,6 +2200,9 @@ for device in get_test_devices():
         test_coupled_vbd_mesh_force_mask_replay,
         test_mesh_edge_recovery_shared_triangle_boundary,
         test_mesh_filter_preserves_overflow,
+        test_nonconvex_sdf_search_retains_endpoints,
+        test_flat_sdf_preserves_separation,
+        test_mixed_mesh_edge_dispatch,
     ):
         add_function_test(
             TestDeformableRigidRegressions,
@@ -2236,25 +2210,6 @@ for device in get_test_devices():
             fn,
             devices=[device],
             check_output=fn is not test_mesh_filter_preserves_overflow,
-        )
-    if device.is_cuda:
-        add_function_test(
-            TestDeformableRigidRegressions,
-            test_nonconvex_sdf_search_retains_endpoints.__name__,
-            test_nonconvex_sdf_search_retains_endpoints,
-            devices=[device],
-        )
-        add_function_test(
-            TestDeformableRigidRegressions,
-            test_flat_sdf_preserves_separation.__name__,
-            test_flat_sdf_preserves_separation,
-            devices=[device],
-        )
-        add_function_test(
-            TestDeformableRigidRegressions,
-            test_mixed_mesh_edge_dispatch.__name__,
-            test_mixed_mesh_edge_dispatch,
-            devices=[device],
         )
 
 

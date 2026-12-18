@@ -143,7 +143,7 @@ Gravity and impacts can therefore require a check every substep.
 Monitor ``interval_overflow`` for travel beyond the configured distance limit,
 and use enough substeps for abrupt motion: forces and impulses within a substep
 can invalidate the velocity forecast before the scheduler observes them.
-See :ref:`speculative-contacts` for callback setup, CUDA graph requirements,
+See :ref:`speculative-contacts` for callback setup, graph capture requirements,
 refresh rules, and supported geometry.
 
 Choose a solver that uses these contacts:
@@ -164,7 +164,7 @@ Measure total runtime as well as collision-check counts at the fastest expected
 motion. Fast scenes may still check every substep and incur scheduling overhead;
 larger distances can increase contact-buffer and solver costs. Read
 ``schedule.interval_overflow.numpy()[0]`` occasionally after a frame, outside
-CUDA graph capture; this synchronizes CUDA. If set, increase ``substeps`` or the
+graph capture; this synchronizes with the device. If set, increase ``substeps`` or the
 speculative distance limit. Keep penetration and contact/constraint capacity
 within the task's bounds.
 
@@ -254,7 +254,7 @@ Going Deeper
   math.
 - :ref:`Tuning MuJoCo` — the MuJoCo-Warp constraint model, ``ke``/``kd`` to
   ``solref``/``solimp`` mapping, and task templates.
-- :ref:`performance-guide` — CUDA graph capture, buffer sizing, and
+- :ref:`performance-guide` — graph capture, buffer sizing, and
   benchmarking.
 - :ref:`Tuning VBD` — the VBD mental model, parameter effects, failure modes
   and fixes, and known-good parameter combinations (in development).

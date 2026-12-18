@@ -344,7 +344,7 @@ class Actuator:
         def assign(self, other: Actuator.State) -> None:
             """Copy the state held by *other* into this one.
 
-            A CUDA graph records buffer addresses rather than the caller's
+            A graph records buffer addresses rather than the caller's
             Python names. Assigning at the boundary of an odd-length captured
             region, in place of its final state swap, preserves the advanced
             state for the next replay::
@@ -356,6 +356,10 @@ class Actuator:
                         state_0.assign(state_1)
                     else:
                         state_0, state_1 = state_1, state_0
+
+            On CPU, Warp 1.20 and earlier can capture this copy only for
+            contiguous Warp array fields, such as those the built-in
+            components allocate.
 
             Args:
                 other: State to copy from.
@@ -675,7 +679,7 @@ class Actuator:
 
         Every field is ``None`` until assigned; the caller owns the arrays.
         Fields hold references, so re-point them whenever the simulation swaps
-        states. Re-pointing has no effect on an already-captured CUDA graph,
+        states. Re-pointing has no effect on an already-captured graph,
         which holds the pointers bound at capture time.
 
         Assigned arrays must be long enough for :attr:`pos_indices`,
@@ -884,10 +888,10 @@ class Actuator:
         ) or self.control.is_stateful()
 
     def is_graphable(self) -> bool:
-        """Return True if all components can be captured in a CUDA graph.
+        """Return True if all components can be captured in a graph.
 
         With ``requires_grad``, each step allocates fresh buffers, so capture
-        also needs allocation during capture (Warp's CUDA memory pool).
+        also needs allocation during capture (on CUDA, Warp's memory pool).
         """
         if self.requires_grad and not is_graph_capture_allocation_enabled(self.device):
             return False

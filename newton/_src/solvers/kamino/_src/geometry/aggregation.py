@@ -537,7 +537,7 @@ class ContactAggregation:
         Args:
             skip_if_no_contacts:
                 If True, check for zero contacts and return early.
-                Set to False when using CUDA graphs to avoid GPU-to-CPU copies.
+                Set to False when using graphs to avoid host readbacks.
         """
 
         # Zero out previous results
@@ -653,8 +653,8 @@ class ContactAggregation:
         """Detect contact between the configured body pair.
 
         Must be called after :meth:`set_body_pair_filter`. This method is
-        separate from :meth:`compute` so it can be called outside of CUDA
-        graph capture when the body pair is configured after graph creation.
+        separate from :meth:`compute` so it can be called outside of graph
+        capture when the body pair is configured after graph creation.
 
         Raises:
             RuntimeError: If no body pair filter has been configured.

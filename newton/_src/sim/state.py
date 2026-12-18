@@ -140,18 +140,18 @@ class State:
         """
         Copies the array attributes of another State object into this one.
 
-        This can be useful for swapping states in a simulation when using CUDA graphs.
+        This can be useful for swapping states in a simulation when using graphs.
         If the number of substeps is odd, the last state needs to be explicitly copied for the graph to be captured correctly:
 
         .. code-block:: python
 
-            # Assume we are capturing the following simulation loop in a CUDA graph
+            # Assume we are capturing the following simulation loop in a graph
             for i in range(sim_substeps):
                 state_0.clear_forces()
 
                 solver.step(state_0, state_1, control, contacts, sim_dt)
 
-                # Swap states - handle CUDA graph case specially
+                # Swap states - handle graph case specially
                 if sim_substeps % 2 == 1 and i == sim_substeps - 1:
                     # Swap states by copying the state arrays for graph capture
                     state_0.assign(state_1)

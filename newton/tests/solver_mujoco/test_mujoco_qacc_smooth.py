@@ -57,7 +57,7 @@ def _build_model(*, ground: bool = True, hinge_q: float = 0.29, loop: bool = Fal
         builder.add_ground_plane()
     for _ in range(_WORLD_COUNT):
         builder.add_world(world)
-    model = builder.finalize(device="cuda:0")
+    model = builder.finalize()
     qd = np.random.default_rng(0).normal(size=model.joint_dof_count).astype(np.float32)
     qd[model.joint_qd_start.numpy()[:-1][model.joint_type.numpy() == newton.JointType.REVOLUTE]] = 2.0
     model.joint_qd.assign(qd)
@@ -70,7 +70,6 @@ def _dof_ranges(model: newton.Model, joint_type: newton.JointType) -> list[np.nd
     return [np.arange(start[j], start[j + 1]) for j in np.flatnonzero(model.joint_type.numpy() == joint_type)]
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoQaccSmooth(unittest.TestCase):
     @classmethod
@@ -169,7 +168,7 @@ class TestMuJoCoQaccSmooth(unittest.TestCase):
         builder = newton.ModelBuilder()
         body = builder.add_body()
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         kind = SolverMuJoCo.ObservableKind.QACC_SMOOTH
         self.assertIn(kind, SolverMuJoCo(model, run_qacc_smooth=True).supported_observables)
         for kwargs in (

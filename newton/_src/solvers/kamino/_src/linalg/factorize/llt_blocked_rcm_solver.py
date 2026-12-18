@@ -105,7 +105,7 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
        d. Builds a tile-level sparsity mask for each block by thresholding
           ``|A_hat_i|`` and then inflates it by a classical block symbolic
           Cholesky fill-in step. Both steps run on the GPU with fixed launch
-          shapes and are CUDA-graph capturable.
+          shapes and are graph-capturable.
        e. Numerically factorizes ``A_hat = L L^T`` with the tile-pattern-aware
           kernel that skips guaranteed-zero tiles.
 
@@ -116,7 +116,7 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
        c. Un-permutes ``x_hat -> x``.
 
     All launches use fixed dimensions known at ``finalize()`` time, so the
-    entire ``compute`` and ``solve`` flow can be captured into a CUDA graph
+    entire ``compute`` and ``solve`` flow can be captured into a graph
     by the caller (same pattern as :class:`LLTBlockedSolver`).
     """
 
@@ -545,12 +545,17 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         self._ensure_reorder_launches_bound(A)
 
         # Compute per-block P via the batched RCM callback. The callback is a
-        # set of recorded Warp launches and is safe to replay under CUDA graph
-        # capture initiated by the caller.
-        if not self._reuse_permutation or not self._permutation_initialized:
+        # set of recorded Warp launches and is safe to replay under graph
+        # capture initiated by the caller. Warp identifies only the CUDA
+        # captures it begins. In any other capture, such as every CPU capture,
+        # the cached permutation may come from a graph that was never launched,
+        # so record the callback again: it checks the cached permutations on
+        # the device and computes only the missing ones.
+        unidentified_capture = is_capturing and capture_id is None
+        if not self._reuse_permutation or not self._permutation_initialized or unidentified_capture:
             self._reorder_callback()
             # Later calls are ordered behind these launches on the same stream,
-            # including calls recorded later in the same CUDA graph capture.
+            # including calls recorded later in the same graph capture.
             self._permutation_initialized = True
             self._permutation_initialized_during_capture = self._reuse_permutation and is_capturing
             self._permutation_capture_id = capture_id if self._permutation_initialized_during_capture else None

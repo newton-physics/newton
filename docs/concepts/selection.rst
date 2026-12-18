@@ -149,6 +149,6 @@ Further reading
   :class:`~newton.selection.ArticulationView` reference lists its state and
   attribute methods.
 * :ref:`deformable-selection` covers object ranges, different sizes, reset masks,
-  reusable buffers, CUDA graph capture, and gradients.
+  reusable buffers, graph capture, and gradients.
 * :ref:`deformable-objects` explains how builders and USD imports assign labels
   and record the simulation elements of each deformable object.

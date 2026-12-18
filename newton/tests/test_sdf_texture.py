@@ -6,7 +6,6 @@
 Validates TextureSDFData construction, sampling accuracy against NanoVDB,
 gradient quality, extrapolation, array indexing, and multi-resolution behavior.
 
-Note: These tests require GPU (CUDA) since wp.Texture3D only supports CUDA devices.
 """
 
 import unittest
@@ -40,7 +39,7 @@ from newton._src.geometry.sdf_utils import (
     sample_sdf_extrapolated,
     sample_sdf_grad_extrapolated,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
 def _create_box_mesh(half_extents: tuple[float, float, float] = (0.5, 0.5, 0.5)) -> Mesh:
@@ -1862,7 +1861,10 @@ add_function_test(
     devices=devices,
 )
 add_function_test(
-    TestTextureSDF, "test_texture_sdf_values_match_nanovdb", test_texture_sdf_values_match_nanovdb, devices=devices
+    TestTextureSDF,
+    "test_texture_sdf_values_match_nanovdb",
+    test_texture_sdf_values_match_nanovdb,
+    devices=get_test_devices(),
 )
 add_function_test(
     TestTextureSDF, "test_texture_sdf_gradient_accuracy", test_texture_sdf_gradient_accuracy, devices=devices

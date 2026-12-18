@@ -1054,8 +1054,6 @@ def test_parent_wrench_warns_without_preeliminated_closures(test, device):
     step(solver, observables, 0, 0)
     set_closure_enabled(True)
     step(solver, observables, 1, 1)
-    if not device.is_cuda:
-        return
     # A captured notification and graph replays follow joint_enabled as it is at each replay.
     set_closure_enabled(False)
     solver = SolverSteel(model, enable_bilateral_preelimination=True)

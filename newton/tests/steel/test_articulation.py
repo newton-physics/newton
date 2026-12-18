@@ -2461,6 +2461,12 @@ def test_springs_skip_unsupported_joint_types(test, device, solve_mode="serial")
     model.joint_stiffness.fill_(7.0)
     warnings_of(lambda: solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES), *expected)
     np.testing.assert_array_equal(solver._passive_spring_stiffness.numpy(), np.where(sprung, 7.0, 0.0))
+    # A recorded notification skips its host checks: replays apply values set after recording.
+    with wp.ScopedCapture(device=device) as capture:
+        warnings_of(lambda: solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
+    model.joint_stiffness.fill_(9.0)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(solver._passive_spring_stiffness.numpy(), np.where(sprung, 9.0, 0.0))
 
     builder, _ = _build_square_loop("ball")
     builder.joint_stiffness = [5.0] * builder.joint_dof_count
@@ -2522,7 +2528,7 @@ add_function_test(
     TestSteelSprings,
     "test_captured_spring_notifications_apply_in_place_edits",
     test_captured_spring_notifications_apply_in_place_edits,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSteelSprings,
@@ -3159,9 +3165,7 @@ for _name, _func in (
     ("test_compact_root_metadata_includes_standalone_joint", test_compact_root_metadata_includes_standalone_joint),
     ("test_captured_step_matches_uncaptured", test_captured_step_matches_uncaptured),
 ):
-    # Graph capture needs CUDA; the other checks also run on CPU.
-    _devices = devices if _func is test_captured_step_matches_uncaptured else get_test_devices()
-    add_function_test(TestSteelFreeRootPredictor, _name, _func, devices=_devices)
+    add_function_test(TestSteelFreeRootPredictor, _name, _func, devices=get_test_devices())
 
 
 # The propagation response solves the free sphere's contact as a body-space row.
@@ -3994,7 +3998,7 @@ add_function_test(
     TestSteelJointMotion,
     "test_jointless_parent_is_a_world_fixed_frame_captured",
     test_jointless_parent_is_a_world_fixed_frame,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     capture=True,
 )
 add_function_test(
@@ -4209,11 +4213,11 @@ class TestSteelMixedWorld(unittest.TestCase):
     pass
 
 
-for _name, _func, _devices in (
-    ("test_mixed_world_stack_rests", test_mixed_world_stack_rests, get_test_devices()),
-    ("test_captured_mixed_step_matches_eager", test_captured_mixed_step_matches_eager, get_cuda_test_devices()),
+for _name, _func in (
+    ("test_mixed_world_stack_rests", test_mixed_world_stack_rests),
+    ("test_captured_mixed_step_matches_eager", test_captured_mixed_step_matches_eager),
 ):
-    add_function_test(TestSteelMixedWorld, _name, _func, devices=_devices)
+    add_function_test(TestSteelMixedWorld, _name, _func, devices=get_test_devices())
 
 
 def _rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:

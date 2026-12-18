@@ -38,13 +38,12 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
 
-        # must be an even number when using CUDA Graph
+        # Must be even so graph replay starts from the same state buffers.
         self.sim_substeps = 8
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.iterations = 10
 
         self.viewer = viewer
-        self.frame_index = 0
 
         # ------------------------------------------------------------------
         # Build a single H1 (fixed base for stability) + ground
@@ -95,7 +94,6 @@ class Example:
         )
         h1.add_world(cloth_builder)
 
-        self.graph = None
         self.model = h1.finalize()
         self.model.soft_contact_ke = 5e3
         # no friction
@@ -189,14 +187,13 @@ class Example:
         self.contacts = self.collision_pipeline.contacts()
         self.shape_flags = self.model.shape_flags.numpy()
 
+        self.capture()
+
     # ----------------------------------------------------------------------
     # Helpers
     # ----------------------------------------------------------------------
     def capture(self):
         self.graph = None
-        # SolverStyle3D makes host calls (PCG dot products, BVH refit) that CPU graph capture cannot record
-        if wp.get_device().is_cpu:
-            return
         with wp.ScopedCapture() as cap:
             self.simulate()
         self.graph = cap.graph
@@ -298,17 +295,17 @@ class Example:
     # Template API
     # ----------------------------------------------------------------------
     def step(self):
-        if self.frame_index > 0:
-            self._force_update_targets()
-            self._push_targets_from_gizmos()
-            if self.graph:
-                wp.capture_launch(self.graph)
-            elif wp.get_device().is_cuda:
-                self.capture()
-            else:
-                self.simulate()
-            self.sim_time += self.frame_dt
-        self.frame_index += 1
+        self._force_update_targets()
+        self._push_targets_from_gizmos()
+        wp.capture_launch(self.graph)
+        self.sim_time += self.frame_dt
+
+    def test_post_step(self):
+        """Verify the first simulation frame advances the cloth."""
+        if self.sim_time <= self.frame_dt and np.array_equal(
+            self.state.particle_q.numpy(), self.model.particle_q.numpy()
+        ):
+            raise ValueError("The first simulation step did not advance cloth particles")
 
     def test_final(self):
         p_lower = wp.vec3(-0.3, -0.8, 0.8)

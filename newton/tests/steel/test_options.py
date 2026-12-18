@@ -670,7 +670,7 @@ def test_velocity_iterations_always_solve_friction(test, device):
 def test_friction_position_iterations_survive_graph_capture(test, device):
     """Replay a captured step with gated friction exactly like eager steps."""
     run = {"init": _set_box_velocities, "steps": 6, "contact_friction_position_iterations": 3}
-    for label, options in _SOLVES.items():
+    for label, options in _solves(device):
         with test.subTest(solve=label):
             _assert_bitwise(
                 test,
@@ -763,11 +763,11 @@ for _cls, _fn, _devices in (
     (TestSteelAngularDamping, test_angular_damping_decays_free_root_spin_analytically, get_test_devices()),
     (TestSteelAngularDamping, test_angular_damping_follows_in_place_edits, get_test_devices()),
     (TestSteelAngularDamping, test_physx_attributes_import_from_usd_and_are_read_every_step, get_test_devices()),
-    (TestSteelAngularDamping, test_angular_damping_survives_graph_capture, get_cuda_test_devices()),
+    (TestSteelAngularDamping, test_angular_damping_survives_graph_capture, get_test_devices()),
     (TestSteelLinearDamping, test_linear_damping_decays_free_root_com_velocity, get_test_devices()),
     (TestSteelLinearDamping, test_linear_damping_defaults_to_zero, get_test_devices()),
     (TestSteelLinearDamping, test_linear_damping_follows_in_place_edits, get_test_devices()),
-    (TestSteelLinearDamping, test_linear_damping_survives_graph_capture, get_cuda_test_devices()),
+    (TestSteelLinearDamping, test_linear_damping_survives_graph_capture, get_test_devices()),
     (TestSteelFrictionOptions, test_zero_friction_matches_normal_rows_only, get_test_devices()),
     (TestSteelFrictionOptions, test_contact_friction_scale_matches_scaled_materials, get_test_devices()),
     (TestSteelFrictionOptions, test_contact_friction_scale_applies_to_notified_materials, get_test_devices()),
@@ -776,12 +776,12 @@ for _cls, _fn, _devices in (
     (TestSteelFrictionOptions, test_scaled_friction_overflow_is_rejected, get_test_devices()),
     (TestSteelFrictionOptions, test_rejected_shape_friction_is_reported_until_its_worlds_reset, get_test_devices()),
     (TestSteelFrictionOptions, test_rejected_shape_friction_outlives_valid_steps, get_test_devices()),
-    (TestSteelFrictionOptions, test_rejected_shape_friction_outlives_valid_replays, get_cuda_test_devices()),
-    (TestSteelFrictionOptions, test_captured_scaled_friction_overflow_is_reported, get_cuda_test_devices()),
+    (TestSteelFrictionOptions, test_rejected_shape_friction_outlives_valid_replays, get_test_devices()),
+    (TestSteelFrictionOptions, test_captured_scaled_friction_overflow_is_reported, get_test_devices()),
     (TestSteelFrictionOptions, test_friction_position_iterations_gate_every_solve_path, get_test_devices()),
     (TestSteelFrictionOptions, test_friction_position_iterations_validate_their_value, get_test_devices()),
     (TestSteelFrictionOptions, test_velocity_iterations_always_solve_friction, get_cuda_test_devices()),
-    (TestSteelFrictionOptions, test_friction_position_iterations_survive_graph_capture, get_cuda_test_devices()),
+    (TestSteelFrictionOptions, test_friction_position_iterations_survive_graph_capture, get_test_devices()),
     (TestSteelRestitutionOptions, test_disabled_restitution_matches_inelastic_materials, get_test_devices()),
     (
         TestSteelRestitutionOptions,
@@ -1139,8 +1139,6 @@ def test_global_overflow_has_its_own_reset_slot(test, device, solve_mode="serial
     test.assertEqual(reset([False, False, True]), [False, True, False])
     test.assertEqual(reset([False, True, False]), [False, False, False])
 
-    if not wp.get_device(device).is_cuda:
-        return
     # Captured reset + step replays with the mask reassigned between launches.
     mask = wp.array([False, False, True], dtype=wp.bool, device=device)
     _place(model, state, [2.0, 2.0, 0.099])
@@ -1242,8 +1240,6 @@ def _check_global_slot_reset(test, device, model, z_contact, z_free, solve_mode,
 
     # Stepping again recomputes the status: a lossless step keeps it clear.
     test.assertEqual(step(z_free), clear)
-    if not wp.get_device(device).is_cuda:
-        return
 
     # Captured resets, unmasked and with the mask reassigned between replays.
     mask = wp.array(global_only, dtype=wp.bool, device=device)
@@ -1292,8 +1288,7 @@ for _name, _func in (
     ("test_global_overflow_has_its_own_reset_slot", test_global_overflow_has_its_own_reset_slot),
     ("test_global_slot_reset_with_few_articulations", test_global_slot_reset_with_few_articulations),
 ):
-    serial_devices = devices if _name == "test_global_kinematic_floor_capture_replay" else get_test_devices()
-    add_function_test(TestSteelGlobalWorld, _name, _func, devices=serial_devices)
+    add_function_test(TestSteelGlobalWorld, _name, _func, devices=get_test_devices())
     # The propagation response moves these free-body contacts to its body-space rows.
     add_function_test(TestSteelGlobalWorld, f"{_name}_propagation", _func, devices=devices, response="propagation")
 

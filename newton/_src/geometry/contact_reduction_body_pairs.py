@@ -517,7 +517,7 @@ class BodyPairReduction:
         return 0 if self.reducer is None else self.reducer.hashtable.capacity
 
     def _raise_if_capturing(self, what: str):
-        """Reject host-side telemetry during CUDA graph capture, where it would sync or be recorded."""
+        """Reject host telemetry during capture, where reads are stale and clears would be recorded."""
         device = wp.get_device() if self.reducer is None else self.reducer.hashtable.keys.device
-        if device.is_cuda and device.is_capturing:
-            raise RuntimeError(f"{what} is host-side telemetry; call it outside CUDA graph capture")
+        if device.is_capturing:
+            raise RuntimeError(f"{what} is host-side telemetry; call it outside graph capture")

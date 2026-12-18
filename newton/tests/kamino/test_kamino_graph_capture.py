@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA graph capture of :meth:`SolverKamino.step` on never-stepped solvers and states."""
+"""Graph capture of :meth:`SolverKamino.step` on never-stepped solvers and states."""
 
 import gc
 import unittest
@@ -172,11 +172,10 @@ class TestKaminoGraphCapture(NewtonTestCase):
 
     def test_first_use_capture_and_replay(self):
         """Capture the first-ever steps of a solver and replay them against eager stepping."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        if not wp.is_conditional_graph_supported():
+        device = wp.get_device()
+        if device.is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("The captured solver loops require conditional CUDA graphs")
-        model, chain, large_batch = _build_model(), _build_chain(), _build_large_batch()
+        model = _build_model()
         # Each row allocates or branches differently on its first captured step.
         rows = {
             "padmm_dense": (model, make_padmm_dense_config, None),
@@ -186,18 +185,22 @@ class TestKaminoGraphCapture(NewtonTestCase):
             "scc_dense": (model, make_scc_dense_config, None),
             "scc_sparse": (model, make_scc_sparse_config, None),
             "lox": (model, _make_lox_config, None),
+        }
+        if device.is_cuda:
             # Test configs for path that is only taken while capturing, so eager
             # stepping is the reference for its optimized solve; the Jacobian
-            # changes on every replayed step.
-            "scc_sparse_joint_blocks": (chain, _make_scc_joint_block_config, _PERSISTENT_JOINT_BLOCKS),
-            "scc_sparse_joint_blocks_large_batch": (
-                large_batch,
+            # changes on every replayed step. SCC selects joint blocks only on CUDA.
+            rows["scc_sparse_joint_blocks"] = (_build_chain(), _make_scc_joint_block_config, _PERSISTENT_JOINT_BLOCKS)
+            rows["scc_sparse_joint_blocks_large_batch"] = (
+                _build_large_batch(),
                 _make_scc_joint_block_config,
                 _LARGE_BATCH_JOINT_BLOCKS,
-            ),
-        }
+            )
         for name, (row_model, config_factory, joint_block_components) in rows.items():
             with self.subTest(config=name):
+                if not device.is_cuda and name.startswith("padmm_sparse"):
+                    # PADMM's sparse path solves with the conjugate residual solver, which copies strided arrays.
+                    self.skipTest("CPU graphs can't record strided copies yet")
                 targets = _TARGETS if row_model is model else None
                 solver, state_0, state_1, control = _make_simulation(row_model, config_factory(), targets)
                 for _ in range(2):
@@ -216,9 +219,7 @@ class TestKaminoGraphCapture(NewtonTestCase):
 
     def test_graph_replacement_on_fresh_states(self):
         """Replay a recaptured graph after the first, never-launched capture is destroyed."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        if not wp.is_conditional_graph_supported():
+        if wp.get_device().is_cuda and not wp.is_conditional_graph_supported():
             self.skipTest("The captured solver loops require conditional CUDA graphs")
         model = _build_model()
 

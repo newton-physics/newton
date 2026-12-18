@@ -102,9 +102,8 @@ def _plane_aabb_top(pipeline) -> float:
     return float(pipeline.narrow_phase.shape_aabb_upper.numpy()[0][2])
 
 
-@unittest.skipUnless(wp.get_cuda_device_count() > 0, "requires CUDA")
 class TestPlaneHalfSpaceAABB(unittest.TestCase):
-    DEVICE = "cuda:0"
+    DEVICE = wp.get_device()
 
     def test_resting_contact_far_from_anchor_on_slightly_tilted_plane(self):
         """Retain a resting contact 600 m from the anchor of a 0.05-degree floor.
@@ -144,9 +143,8 @@ class TestPlaneHalfSpaceAABB(unittest.TestCase):
         self.assertLess(_plane_aabb_top(pipeline), 1.0)
 
 
-@unittest.skipUnless(wp.get_cuda_device_count() > 0, "requires CUDA")
 class TestPlaneTiltTableRestingBox(unittest.TestCase):
-    DEVICE = "cuda:0"
+    DEVICE = wp.get_device()
 
     def test_resting_box_retained_across_tilt_table(self):
         """Keep a far-offset resting box in contact for every tilt and offset.
@@ -181,9 +179,8 @@ class TestPlaneTiltTableRestingBox(unittest.TestCase):
                             )
 
 
-@unittest.skipUnless(wp.get_cuda_device_count() > 0, "requires CUDA")
 class TestPlaneNearlyAlignedNormal(unittest.TestCase):
-    DEVICE = "cuda:0"
+    DEVICE = wp.get_device()
 
     def test_non_z_axis_plane_still_clamps(self):
         """Clamp a plane whose normal carries quat_rotate rounding noise.

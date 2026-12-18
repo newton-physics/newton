@@ -49,7 +49,7 @@ class ActuatorSensorEncoder(ActuatorSensorBase):
     velocity.
 
     The measured positions and velocities are written into buffers allocated
-    in :meth:`finalize`, so the encoder can be captured in a CUDA graph.
+    in :meth:`finalize`, so the encoder can be captured in a graph.
     """
 
     JOINT_PARAMS: ClassVar[set[str]] = {"output_joint"}

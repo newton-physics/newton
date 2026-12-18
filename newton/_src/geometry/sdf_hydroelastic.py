@@ -749,6 +749,10 @@ class HydroelasticSDF:
             self.count_iso_voxels_block_integer_kernel = create_count_iso_voxels_block_kernel(
                 self.pressure_func, True, self.paired_samples
             )
+            # CPU blocks have one lane, so the CPU counts each parent's children in one thread.
+            self.count_iso_voxels_block_kernel = create_count_iso_voxels_block_kernel(
+                self.pressure_func, False, self.paired_samples
+            )
             self.count_iso_voxel_children_kernel = create_count_iso_voxel_children_kernel(
                 self.pressure_func, False, self.paired_samples
             )
@@ -1060,7 +1064,7 @@ class HydroelasticSDF:
 
         # Poll infrequently to avoid per-step host sync overhead while still surfacing
         # dropped-contact conditions outside stdout-captured environments.
-        # The poll reads device memory, which a CUDA graph capture does not allow.
+        # The poll reads device memory on the host, which a graph capture cannot record.
         # Captured passes are not counted; the next eager poll reads their counters.
         if wp.get_device(self.device).is_capturing:
             return
@@ -1173,13 +1177,15 @@ class HydroelasticSDF:
         # Find voxels which contain the isosurface between the shapes using octree-like pruning.
         # We do this by computing the difference between sdfs at the voxel/subblock center and comparing it to the voxel/subblock radius.
         # The check is first performed for subblocks of size (8 x 8 x 8), then (4 x 4 x 4), then (2 x 2 x 2), and finally for each voxel.
+        cooperative = wp.get_device(self.device).is_cuda
         for i, (subblock_size, n_blocks) in enumerate([(8, 1), (4, 2), (2, 2), (1, 2)]):
-            if n_blocks == 2:
+            integer_center = subblock_size % 2 == 0
+            if n_blocks == 2 and cooperative:
                 # Eight lanes evaluate one parent's children while retaining the
                 # existing parent mask, prefix scan, and ordered scatter.
                 count_kernel = (
                     self.count_iso_voxel_children_integer_kernel
-                    if subblock_size % 2 == 0
+                    if integer_center
                     else self.count_iso_voxel_children_kernel
                 )
                 count_grid_size = max(
@@ -1201,7 +1207,9 @@ class HydroelasticSDF:
                     self.input_sizes[i],
                 ]
             else:
-                count_kernel = self.count_iso_voxels_block_integer_kernel
+                count_kernel = (
+                    self.count_iso_voxels_block_integer_kernel if integer_center else self.count_iso_voxels_block_kernel
+                )
                 count_grid_size = self.grid_size
                 count_inputs = [
                     count_grid_size,

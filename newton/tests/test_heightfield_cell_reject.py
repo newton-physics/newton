@@ -594,21 +594,15 @@ def test_replay_height_withdrawal_and_regrowth(test, device):
     contacts = pipeline.contacts()
     state = model.state()
     pipeline.collide(state, contacts)
-    graph = None
-    if model.device.is_cuda:
-        with wp.ScopedCapture(device=model.device) as capture:
-            pipeline.collide(state, contacts)
-        graph = capture.graph
+    with wp.ScopedCapture(device=model.device) as capture:
+        pipeline.collide(state, contacts)
     initial = model.heightfield_elevations.numpy().copy()
     for elevated in (True, False, True, False):
         values = initial.copy()
         if elevated:
             values.reshape(9, 9)[2:7, 2:7] = 0.2
         model.heightfield_elevations.assign(values)
-        if graph is None:
-            pipeline.collide(state, contacts)
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(capture.graph)
         triangle_count = int(pipeline.narrow_phase.triangle_pairs_count.numpy()[0])
         contact_count = int(contacts.rigid_contact_count.numpy()[0])
         test.assertLessEqual(triangle_count, pipeline.narrow_phase.max_triangle_pairs)

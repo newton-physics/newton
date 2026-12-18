@@ -3751,7 +3751,7 @@ def build_mass_update_mask(
 # rotation rows. Both are bilateral equality rows with an unbounded impulse and the
 # Baumgarte bias ``baumgarte * phi / dt``.
 # Coefficients, enable flags and anchors are read from device arrays every step, so
-# runtime changes need no re-initialization and stay compatible with CUDA graph capture.
+# runtime changes need no re-initialization and stay compatible with graph capture.
 
 
 @wp.func

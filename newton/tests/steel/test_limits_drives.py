@@ -1044,23 +1044,22 @@ def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device)
     solver.snapshot_constraint_status()
     solver.check_constraint_capacity(snapshot=True)
 
-    # Captured CUDA graph replay latches both direct and snapshot status checks until reset.
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as cap:
-            solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
-        wp.capture_launch(cap.graph)
+    # Captured graph replay latches both direct and snapshot status checks until reset.
+    with wp.ScopedCapture(device=device) as cap:
+        solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    wp.capture_launch(cap.graph)
+    solver.check_constraint_capacity()
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    wp.capture_launch(cap.graph)
+    solver.snapshot_constraint_status()
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity(snapshot=True)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
         solver.check_constraint_capacity()
-        unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
-        wp.capture_launch(cap.graph)
-        solver.snapshot_constraint_status()
-        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
-            solver.check_constraint_capacity(snapshot=True)
-        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
-            solver.check_constraint_capacity()
-        unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
-        solver.reset(state_0)
-        wp.capture_launch(cap.graph)
-        solver.check_constraint_capacity()
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+    solver.reset(state_0)
+    wp.capture_launch(cap.graph)
+    solver.check_constraint_capacity()
 
     # Any reset clears the solver-wide flag, whatever its mask; a limit that is still there latches it again.
     masked = _free_boxes(device, [(np.inf, np.inf)])
@@ -2114,7 +2113,7 @@ add_function_test(
     TestSteelAugmentedDrives,
     "test_passive_damping_replay_after_timestep_change",
     test_passive_damping_replay_after_timestep_change,
-    devices=devices,
+    devices=all_devices,
 )
 
 
@@ -3927,16 +3926,13 @@ for _name, _func in (
     ("test_kinematic_distance_root_gets_no_limit_rows", test_kinematic_distance_root_gets_no_limit_rows),
     ("test_distance_rows_count_toward_the_capacity_warning", test_distance_rows_count_toward_the_capacity_warning),
     ("test_multi_world_distance_limits_match_single_worlds", test_multi_world_distance_limits_match_single_worlds),
-):
-    add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_test_devices())
-for _name, _func in (
     ("test_captured_distance_joint_limit_matches_eager_steps", test_captured_distance_joint_limit_matches_eager_steps),
     (
         "test_captured_closure_release_leaves_the_distance_root_projected",
         test_captured_closure_release_leaves_the_distance_root_projected,
     ),
 ):
-    add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_cuda_test_devices())
+    add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_test_devices())
 
 
 if __name__ == "__main__":

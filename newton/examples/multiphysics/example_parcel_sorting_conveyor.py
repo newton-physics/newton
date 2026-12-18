@@ -487,7 +487,7 @@ class Example:
         self.viewer.set_model(self.model)
         self.viewer.set_camera(wp.vec3(4.92, 4.21, 7.58), -43.34, -138.19)
         self.graph = None
-        if self.model.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph

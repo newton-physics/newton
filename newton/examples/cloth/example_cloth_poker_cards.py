@@ -248,8 +248,8 @@ class Example:
         self.capture()
 
     def capture(self):
-        # Disable CUDA graph capture because we do kinematic animation
-        # with numpy operations that require CPU-GPU transfers each frame
+        # Disable graph capture because we do kinematic animation
+        # with numpy operations that run on the host each frame
         self.graph = None
 
     def simulate(self):

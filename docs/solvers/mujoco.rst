@@ -317,8 +317,8 @@ Geometry types
        polyhedral approximation. Changing :attr:`~newton.Model.shape_scale`
        after construction is unsupported; recreate the solver to resize the
        cone. Eager shape-property notifications validate cone scales and raise
-       ``ValueError`` on changes. This host-side check is skipped during CUDA
-       graph capture and replay: keep cone scales fixed, and call
+       ``ValueError`` on changes. This host-side check is skipped during graph
+       capture and replay: keep cone scales fixed, and call
        :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` with
        :attr:`~newton.ModelFlags.SHAPE_PROPERTIES` outside capture to validate
        any preceding edits.
@@ -410,7 +410,7 @@ authored native value such as ``solreflimit="0 0"`` or USD
 
 Authored raw ``solreflimit`` values are validated during solver construction
 and eager :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` or
-:attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES` notifications on both backends. CUDA graph capture skips this host validation and leaves it
+:attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES` notifications on both backends. Graph capture skips this host validation and leaves it
 pending until the next eager solref update. Graph replay does not validate
 values; call :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` with
 either force-update flag outside capture after reassigning raw values to
@@ -558,7 +558,7 @@ Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
         ),
     )
 
-Recreate the solver and CUDA graphs after changing which shapes select this
+Recreate the solver and graphs after changing which shapes select this
 mode, the cone, or the integrator. Default, raw, and mixed pairs keep the existing
 solver mapping. If at least two collision-enabled hydroelastic shapes select
 force-space mode, an unsupported cone or integrator emits a :class:`NewtonWarning`
@@ -567,7 +567,7 @@ and keeps the existing mapping. Existing force-space hydroelastic scenes may nee
 Speculative rows keep their activation mapping until collision detection replaces them.
 Classification is retained for the currently bound contact buffer and generation.
 Refresh collision detection when switching back to an older buffer after body
-motion or after buffers grow. Run an eager solver step before recapturing CUDA graphs.
+motion or after buffers grow. Run an eager solver step before recapturing graphs.
 
 Tune ``kh`` for stiffness with the default pressure law. Per-contact damping
 overrides are honored, including zero; see
@@ -1362,7 +1362,7 @@ fills the supplied ``contacts`` with contact geometry. See :ref:`solver_observab
 
 For Newton contacts with thin-wall recovery, adhesion, or body-transmission
 actuators, construct the collision pipeline before the solver if using a custom contact capacity.
-When switching to a larger buffer, step once with it before capturing a CUDA
+When switching to a larger buffer, step once with it before capturing a
 graph so the solver can grow its contact mapping.
 
 Separated speculative contacts
@@ -1577,7 +1577,7 @@ joint-position edits wake only the affected sleeping trees.
 :meth:`~newton.solvers.SolverMuJoCo.reset` restores the initial sleep state in
 selected worlds, while
 :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed` wakes all worlds
-after model-property updates. The sleeping path supports whole-step CUDA graph
+after model-property updates. The sleeping path supports whole-step graph
 capture.
 
 See MuJoCo's `sleeping-islands documentation
@@ -1923,7 +1923,7 @@ roots between kinematic and dynamic per world, followed by
 ``notify_model_changed(ModelFlags.BODY_PROPERTIES)``. Inactive welds add no
 constraint rows; roots made kinematic later share ``njmax`` with contacts.
 Body-flag checks run on the host and are skipped for notifications replayed
-from a CUDA graph. Roots exported as mocap bodies (massless kinematic roots,
+from a graph. Roots exported as mocap bodies (massless kinematic roots,
 and kinematic roots under ``kinematic_root_mode="mocap"``) have no weld and
 stay kinematic.
 
@@ -1964,7 +1964,7 @@ tendon-limit refreshes, and contact-cache invalidation. Joint-limit coefficients
 use the cached inverse weights. Compiled actuator length ranges are preserved,
 and pending tendon-limit edits are left unpublished.
 When sleeping is enabled, updated parameters wake all worlds. The MuJoCo Warp
-path supports CUDA graph capture; the MuJoCo CPU backend copies values to its
+path supports graph capture; the MuJoCo CPU backend copies values to its
 host model and cannot be captured.
 
 Use :attr:`~newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES` for

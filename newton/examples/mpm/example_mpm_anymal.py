@@ -14,9 +14,6 @@ Runs:
 - `python -m newton.examples mpm_anymal --viewer gl`
 """
 
-import logging
-import sys
-
 import numpy as np
 import warp as wp
 from warp_nn.runtime import OnnxRuntime
@@ -32,8 +29,6 @@ from newton.examples.robot.example_robot_anymal_c_walk import (
 )
 from newton.examples.robot.onnx_policy_utils import validate_policy_io_shapes
 from newton.solvers import SolverImplicitMPM
-
-logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -361,9 +356,5 @@ def _spawn_particles(builder: newton.ModelBuilder, res, bounds_lo, bounds_hi, de
 if __name__ == "__main__":
     parser = Example.create_parser()
     viewer, args = newton.examples.init(parser)
-
-    if wp.get_device().is_cpu:
-        logger.error("This example requires a GPU device.")
-        sys.exit(1)
 
     newton.examples.run(Example(viewer, args), args)

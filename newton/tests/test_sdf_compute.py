@@ -10,7 +10,6 @@ This test suite validates:
 4. Points inside the mesh have negative SDF values
 5. Points outside the mesh have positive SDF values
 
-Note: These tests require GPU (CUDA) since wp.Volume only supports CUDA devices.
 """
 
 import unittest
@@ -31,11 +30,7 @@ from newton._src.geometry.sdf_utils import (
     sample_sdf_extrapolated,
     sample_sdf_grad_extrapolated,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
-
-# Skip all tests in this module if CUDA is not available
-# wp.Volume only supports CUDA devices
-_cuda_available = wp.is_cuda_available()
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
 def create_box_mesh(half_extents: tuple[float, float, float]) -> Mesh:
@@ -250,11 +245,10 @@ def sample_sdf_with_gradient(volume, points_np: np.ndarray) -> tuple[np.ndarray,
     return values.numpy(), gradients.numpy()
 
 
-@unittest.skipUnless(_cuda_available, "Texture SDF requires CUDA device")
 class TestComputeSDF(unittest.TestCase):
     """Test mesh SDF construction via the texture-based path.
 
-    On CUDA, ``SDF.create_from_mesh`` builds only a texture SDF (no NanoVDB
+    ``SDF.create_from_mesh`` builds only a texture SDF (no NanoVDB
     volumes).  These tests validate sign, distance, and extent correctness
     using the texture sampling path.
     """
@@ -274,7 +268,7 @@ class TestComputeSDF(unittest.TestCase):
         """Test that create_from_mesh returns valid texture SDF data."""
         sdf = self._build_sdf()
         self.assertIsNotNone(sdf.texture_data)
-        # NanoVDB volumes are not built for mesh SDFs on CUDA.
+        # NanoVDB volumes are not built for mesh SDFs.
         self.assertIsNone(sdf.sparse_volume)
         self.assertIsNone(sdf.coarse_volume)
 
@@ -420,7 +414,6 @@ class TestComputeSDF(unittest.TestCase):
             self.assertGreater(float(value), 0.0, f"Point {i} at {point} should be outside (positive), got {value}")
 
 
-@unittest.skipUnless(_cuda_available, "Texture SDF requires CUDA device")
 class TestComputeSDFGridSampling(unittest.TestCase):
     """Test texture SDF by sampling on a grid of points."""
 
@@ -531,7 +524,6 @@ def sample_extrapolated_with_gradient(sdf_data: SDFData, points_np: np.ndarray) 
     return values.numpy(), gradients.numpy()
 
 
-@unittest.skipUnless(_cuda_available, "wp.Volume requires CUDA device")
 class TestSDFExtrapolation(unittest.TestCase):
     """Test the SDF extrapolation functions (NanoVDB utility).
 
@@ -851,7 +843,6 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         self.assertEqual(int(model._shape_sdf_index.numpy()[0]), -1)
         self.assertEqual(model._texture_sdf_data.shape[0], 0)
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_mesh_build_sdf_works_on_gpu(self):
         """Mesh SDF built via mesh.build_sdf() should be used by builder."""
         builder = newton.ModelBuilder()
@@ -863,15 +854,13 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         builder.add_body()
         builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
 
-        # Should work on GPU
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
 
         # Texture SDF data should be populated in compact table
         sdf_idx = int(model._shape_sdf_index.numpy()[0])
         self.assertGreaterEqual(sdf_idx, 0)
         self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_particle_only_mesh_retains_prebuilt_sdf(self):
         """Retain a particle-only mesh's prebuilt texture even when force_sdf is set."""
         mesh = create_box_mesh(self.half_extents)
@@ -883,42 +872,46 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
                     has_shape_collision=False, has_particle_collision=True, force_sdf=force_sdf
                 )
                 builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
-                model = builder.finalize(device="cuda:0")
+                model = builder.finalize()
                 sdf_idx = int(model._shape_sdf_index.numpy()[0])
                 self.assertGreaterEqual(sdf_idx, 0)
                 self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
                 self.assertIs(model._texture_sdf_coarse_textures[sdf_idx], mesh.sdf._coarse_texture)
                 self.assertIsNotNone(model._texture_sdf_coarse_textures[sdf_idx])
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device to build the SDF")
-    def test_prebuilt_mesh_sdf_respects_collision_flags_on_cpu(self):
-        """Reject particle-only texture SDFs on CPU and ignore noncolliding meshes."""
-        mesh = create_box_mesh(self.half_extents)
-        mesh.build_sdf(max_resolution=32)
-        for has_particle_collision in (False, True):
-            with self.subTest(has_particle_collision=has_particle_collision):
-                builder = newton.ModelBuilder()
-                cfg = newton.ModelBuilder.ShapeConfig(
-                    has_shape_collision=False, has_particle_collision=has_particle_collision
-                )
-                builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
-                if has_particle_collision:
-                    with self.assertRaisesRegex(ValueError, "requires a CUDA-capable GPU"):
-                        builder.finalize(device="cpu")
-                else:
-                    for device in ("cpu", "cuda:0"):
-                        model = builder.finalize(device=device)
+    def test_prebuilt_mesh_sdf_respects_collision_flags(self):
+        """Retain particle-only texture SDFs and ignore noncolliding meshes on every device."""
+        for device in get_test_devices():
+            mesh = create_box_mesh(self.half_extents)
+            with wp.ScopedDevice(device):
+                mesh.build_sdf(max_resolution=32)
+            for has_particle_collision in (False, True):
+                with self.subTest(device=device, has_particle_collision=has_particle_collision):
+                    builder = newton.ModelBuilder()
+                    cfg = newton.ModelBuilder.ShapeConfig(
+                        has_shape_collision=False, has_particle_collision=has_particle_collision
+                    )
+                    builder.add_shape_mesh(body=-1, mesh=mesh, cfg=cfg)
+                    model = builder.finalize(device=device)
+                    if has_particle_collision:
+                        self.assertGreaterEqual(int(model._shape_sdf_index.numpy()[0]), 0)
+                        self.assertEqual(model._texture_sdf_data.shape[0], 1)
+                        self.assertIs(model._texture_sdf_coarse_textures[0], mesh.sdf._coarse_texture)
+                        for other_device in get_test_devices():
+                            if other_device != device:
+                                with self.assertRaisesRegex(ValueError, "Rebuild or load the SDF on the model device"):
+                                    builder.finalize(device=other_device)
+                    else:
                         self.assertEqual(int(model._shape_sdf_index.numpy()[0]), -1)
                         self.assertEqual(model._texture_sdf_data.shape[0], 0)
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_particle_only_force_sdf_rebuilds_volume_only_sdf(self):
         """Build a usable texture for full-surface contact when only a volume SDF is supplied."""
         coords = np.linspace(-0.75, 0.75, 7, dtype=np.float32)
         points = np.stack(np.meshgrid(coords, coords, coords, indexing="ij"), axis=-1)
         q = np.abs(points) - 0.5
         distances = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(np.max(q, axis=-1), 0.0)
-        volume = wp.Volume.load_from_numpy(distances, min_world=(-0.75, -0.75, -0.75), voxel_size=0.25, device="cuda:0")
+        volume = wp.Volume.load_from_numpy(distances, min_world=(-0.75, -0.75, -0.75), voxel_size=0.25)
         mesh = create_box_mesh(self.half_extents)
         supplied_sdf = newton.SDF.create_from_data(sparse_volume=volume, half_extents=self.half_extents)
         mesh.sdf = supplied_sdf
@@ -926,7 +919,7 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True, force_sdf=True)
         for scale in ((1.0, 1.0, 1.0), (1.0, 1.0, 2.0)):
             builder.add_shape_mesh(body=-1, mesh=mesh, scale=scale, cfg=cfg)
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         newton.CollisionPipeline(model, broad_phase="nxn", enable_rigid_soft_full_surface_contact=True)
         indices = model._shape_sdf_index.numpy()
         self.assertGreaterEqual(int(indices[0]), 0)
@@ -935,7 +928,6 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         self.assertIsNotNone(model._texture_sdf_coarse_textures[int(indices[0])])
         self.assertIs(mesh.sdf, supplied_sdf)
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_mesh_build_sdf_guard_and_clear(self):
         """build_sdf() should guard overwrite until clear_sdf() is called."""
         mesh = create_box_mesh((0.2, 0.2, 0.2))
@@ -946,7 +938,6 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
         mesh.build_sdf(max_resolution=32)
         self.assertIsNotNone(mesh.sdf)
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_sdf_create_from_data_roundtrip(self):
         """Round-trip SDF reconstruction from generated data."""
         mesh = create_box_mesh((0.3, 0.2, 0.1))
@@ -963,13 +954,12 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
             background_value=float(sdf.data.background_value),
             scale_baked=bool(sdf.data.scale_baked),
         )
-        # On CUDA, sparse/coarse volumes are None; ptrs should both be 0.
+        # Sparse/coarse volumes are None, so both pointers are 0.
         self.assertEqual(int(rebuilt.data.sparse_sdf_ptr), int(sdf.data.sparse_sdf_ptr))
         self.assertEqual(int(rebuilt.data.coarse_sdf_ptr), int(sdf.data.coarse_sdf_ptr))
         np.testing.assert_allclose(np.array(rebuilt.data.sparse_voxel_size), np.array(sdf.data.sparse_voxel_size))
         np.testing.assert_allclose(np.array(rebuilt.data.coarse_voxel_size), np.array(sdf.data.coarse_voxel_size))
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_sdf_static_create_methods(self):
         """SDF static creation methods should construct valid SDF handles with texture data."""
         mesh = create_box_mesh((0.3, 0.2, 0.1))
@@ -995,25 +985,25 @@ class TestMeshSDFCollisionFlag(unittest.TestCase):
 class TestSDFPublicApi(unittest.TestCase):
     """Test public API shape for SDF creators."""
 
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_particle_only_box_generates_requested_sdf(self):
         """Build the requested texture SDF when a box only collides with particles."""
-        for sdf_options in ({"sdf_max_resolution": 32}, {"sdf_target_voxel_size": 0.05}):
-            with self.subTest(**sdf_options):
-                builder = newton.ModelBuilder()
-                cfg = newton.ModelBuilder.ShapeConfig(
-                    has_shape_collision=False, has_particle_collision=True, **sdf_options
-                )
-                builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
-                model = builder.finalize(device="cuda:0")
-                sdf_idx = int(model._shape_sdf_index.numpy()[0])
-                self.assertGreaterEqual(sdf_idx, 0)
-                self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
-                self.assertIsNotNone(model._texture_sdf_coarse_textures[sdf_idx])
+        for device in get_test_devices():
+            for sdf_options in ({"sdf_max_resolution": 32}, {"sdf_target_voxel_size": 0.05}):
+                with self.subTest(device=device, **sdf_options):
+                    builder = newton.ModelBuilder()
+                    cfg = newton.ModelBuilder.ShapeConfig(
+                        has_shape_collision=False, has_particle_collision=True, **sdf_options
+                    )
+                    builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
+                    model = builder.finalize(device=device)
+                    sdf_idx = int(model._shape_sdf_index.numpy()[0])
+                    self.assertGreaterEqual(sdf_idx, 0)
+                    self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
+                    self.assertIsNotNone(model._texture_sdf_coarse_textures[sdf_idx])
 
     def test_noncolliding_box_skips_requested_sdf(self):
         """Skip requested texture SDFs when both collision flags are disabled."""
-        for device in ["cpu", "cuda:0"] if _cuda_available else ["cpu"]:
+        for device in get_test_devices():
             with self.subTest(device=device):
                 builder = newton.ModelBuilder()
                 cfg = newton.ModelBuilder.ShapeConfig(
@@ -1024,19 +1014,6 @@ class TestSDFPublicApi(unittest.TestCase):
                 self.assertEqual(int(model._shape_sdf_index.numpy()[0]), -1)
                 self.assertEqual(model._texture_sdf_data.shape[0], 0)
 
-    def test_particle_only_box_sdf_requires_cuda(self):
-        """Reject explicit particle-only box texture SDF requests on CPU."""
-        for sdf_options in ({"sdf_max_resolution": 32}, {"sdf_target_voxel_size": 0.05}):
-            with self.subTest(**sdf_options):
-                builder = newton.ModelBuilder()
-                cfg = newton.ModelBuilder.ShapeConfig(
-                    has_shape_collision=False, has_particle_collision=True, **sdf_options
-                )
-                builder.add_shape_box(body=-1, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
-                with self.assertRaisesRegex(ValueError, "requires a CUDA-capable GPU"):
-                    builder.finalize(device="cpu")
-
-    @unittest.skipUnless(_cuda_available, "Requires CUDA device")
     def test_hydroelastic_primitive_generates_sdf_on_gpu(self):
         """Hydroelastic primitives should generate per-shape SDF data."""
         builder = newton.ModelBuilder()
@@ -1047,13 +1024,12 @@ class TestSDFPublicApi(unittest.TestCase):
         body = builder.add_body()
         builder.add_shape_box(body=body, hx=0.5, hy=0.4, hz=0.3, cfg=cfg)
 
-        model = builder.finalize(device="cuda:0")
+        model = builder.finalize()
         sdf_idx = int(model._shape_sdf_index.numpy()[0])
         self.assertGreaterEqual(sdf_idx, 0)
         self.assertGreater(model._texture_sdf_data.shape[0], sdf_idx)
 
 
-@unittest.skipUnless(_cuda_available, "wp.Volume requires CUDA device")
 class TestComputeOffsetMesh(unittest.TestCase):
     """Test compute_offset_mesh for various shapes and offset magnitudes.
 
@@ -1061,7 +1037,7 @@ class TestComputeOffsetMesh(unittest.TestCase):
     the offset pushes the surface well beyond the original shape AABB.
     """
 
-    device = "cuda:0"
+    device = wp.get_device()
 
     @staticmethod
     def _analytical_sdf(v, shape_type, shape_scale):
@@ -1224,7 +1200,6 @@ class TestComputeOffsetMesh(unittest.TestCase):
             )
 
 
-@unittest.skipUnless(_cuda_available, "wp.Volume requires CUDA device")
 class TestExtractIsomesh(unittest.TestCase):
     """Test SDF.extract_isomesh and compute_isomesh with isovalue parameter.
 
@@ -1334,7 +1309,6 @@ class TestExtractIsomesh(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(_cuda_available, "wp.Volume requires CUDA device")
 class TestComputeOffsetMeshAdditionalPrimitives(unittest.TestCase):
     """Test compute_offset_mesh for primitives not covered by TestComputeOffsetMesh.
 
@@ -1342,7 +1316,7 @@ class TestComputeOffsetMeshAdditionalPrimitives(unittest.TestCase):
     positions with the same rigour as ``TestComputeOffsetMesh._assert_vertices_at_offset``.
     """
 
-    device = "cuda:0"
+    device = wp.get_device()
 
     @staticmethod
     def _analytical_sdf(v, shape_type, shape_scale):
@@ -1659,22 +1633,21 @@ def _sample_texture_sdf_kernel(
 def _sample_texture_sdf_at_points(sdf_obj, points_np):
     """Sample texture SDF at world-space points, returns numpy array of SDF values."""
     n = len(points_np)
-    query_wp = wp.array(points_np.astype(np.float32), dtype=wp.vec3, device="cuda:0")
-    out_wp = wp.zeros(n, dtype=float, device="cuda:0")
+    query_wp = wp.array(points_np.astype(np.float32), dtype=wp.vec3)
+    out_wp = wp.zeros(n, dtype=float)
     wp.launch(
         _sample_texture_sdf_kernel,
         dim=n,
         inputs=[sdf_obj.texture_data, query_wp, out_wp],
-        device="cuda:0",
+        device=out_wp.device,
     )
     return out_wp.numpy()
 
 
-@unittest.skipUnless(_cuda_available, "wp.Volume requires CUDA device")
 class TestSDFWatertightFastPath(unittest.TestCase):
     """Test that the watertight unsigned-BVH fast path produces accurate texture SDF values."""
 
-    device = "cuda:0"
+    device = wp.get_device()
 
     def test_watertight_sdf_matches_winding_path(self):
         """Texture SDF from watertight fast path should closely match the winding-number path."""
@@ -2038,7 +2011,7 @@ add_function_test(
     TestMeshSDFCollisionFlag,
     "test_deferred_sdf_distinguishes_shape_scales",
     test_deferred_sdf_distinguishes_shape_scales,
-    devices=cuda_devices,
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSDFNonUniformScaleBrickPyramid,

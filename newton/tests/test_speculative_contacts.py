@@ -974,7 +974,7 @@ def test_speculative_contacts_prevent_dynamic_tunneling(test, device):
 
 def test_adaptive_collision_schedule_prevents_capsule_tunneling(test, device, external_capture=False):
     """Refresh collisions often enough to prevent opposing capsules from tunneling."""
-    if external_capture and not wp.is_conditional_graph_supported():
+    if external_capture and wp.get_device(device).is_cuda and not wp.is_conditional_graph_supported():
         test.skipTest("CUDA graph capture requires conditional graph support")
     frame_dt = 0.01
     substeps = 10
@@ -1335,20 +1335,14 @@ def test_speculative_mesh_sweep_rejects_flyby(test, device):
     pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
     contacts = pipeline.contacts()
 
-    graph = None
-    if wp.get_device(device).is_cuda:
+    pipeline.collide(state, contacts, dt=0.03)
+    with wp.ScopedCapture(device=device) as capture:
         pipeline.collide(state, contacts, dt=0.03)
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts, dt=0.03)
-        graph = capture.graph
 
     for side_speed in (0.0, 24.0, 0.0):
         velocity = wp.quat_rotate(rotation, wp.vec3(10.0, side_speed, 0.0))
         state.body_qd.fill_(wp.spatial_vector(velocity[0], velocity[1], velocity[2], 0.0, 0.0, 0.0))
-        if graph is None:
-            pipeline.collide(state, contacts, dt=0.03)
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(capture.graph)
         count = int(contacts.rigid_contact_count.numpy()[0])
         test.assertEqual(count > 0, side_speed == 0.0, f"Wall-tangent speed {side_speed} m/s")
 
@@ -2000,7 +1994,7 @@ add_function_test(
     TestSpeculativeContacts,
     "test_adaptive_collision_schedule_external_capture",
     test_adaptive_collision_schedule_prevents_capsule_tunneling,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
     external_capture=True,
 )
 

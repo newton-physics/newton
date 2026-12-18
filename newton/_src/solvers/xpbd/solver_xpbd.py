@@ -203,7 +203,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 The direct solve is not differentiable.
 
                 In either mode, call :meth:`check_tendon_material` on the output state after stepping
-                or replaying a CUDA graph.
+                or replaying a graph.
             deterministic: Opt-in determinism for this solver's atomic-emitting
                 kernel module. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current

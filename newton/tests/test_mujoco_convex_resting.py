@@ -14,7 +14,6 @@ from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoConvexResting(unittest.TestCase):
     def test_convex_cylinder_settles(self):
@@ -50,7 +49,7 @@ class TestMuJoCoConvexResting(unittest.TestCase):
             builder.add_articulation([joint])
             builder.add_shape_convex_hull(body, mesh=mesh, cfg=cfg)
             builder.end_world()
-        model = builder.finalize("cuda:0")
+        model = builder.finalize()
         solref = model.mujoco.solref.numpy()
         modes = model.mujoco.solref_mode.numpy()
         solimp = model.mujoco.geom_solimp.numpy()
@@ -89,7 +88,7 @@ class TestMuJoCoConvexResting(unittest.TestCase):
         newton.eval_fk(model, model.joint_q, model.joint_qd, state)
         newton.eval_fk(model, model.joint_q, model.joint_qd, next_state)
         solver.reset(state)
-        with wp.ScopedCapture(device="cuda:0") as capture:
+        with wp.ScopedCapture(device=model.device) as capture:
             advance()
         for _ in range(360):
             wp.capture_launch(capture.graph)

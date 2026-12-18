@@ -626,7 +626,7 @@ Coupled solvers hold copies of the model arrays in their entry views, so after e
 attribute whose flags are ``NONE``, notify them with the flags of the attribute's entity, such as
 :attr:`~newton.ModelFlags.BODY_PROPERTIES` for a per-body attribute.
 
-Whether a notification can be captured in a CUDA graph depends on the solver, its configuration,
+Whether a notification can be captured in a graph depends on the solver, its configuration,
 and the model. The experimental
 :meth:`~newton.solvers.SolverBase.is_notify_model_changed_graphable` answers it conservatively for
 given flags:

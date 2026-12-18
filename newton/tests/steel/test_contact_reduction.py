@@ -97,8 +97,6 @@ class TestSteelBodyPairReductionGate(unittest.TestCase):
         leave the buffer looking unreduced to the warm-start check.
         """
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
         model = self._foot_scene()
         state_0, state_1 = model.state(), model.state()
         control = model.control()

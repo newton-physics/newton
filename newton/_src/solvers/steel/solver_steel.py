@@ -1743,7 +1743,7 @@ class _StepOption(_ConstructionOption):
     def __set_name__(self, owner, name: str) -> None:
         super().__set_name__(owner, name)
         self.__doc__ = (
-            f"The ``{name}`` constructor option, read at every step. A captured CUDA graph keeps the value it was "
+            f"The ``{name}`` constructor option, read at every step. A captured graph keeps the value it was "
             "captured with."
         )
 
@@ -1842,7 +1842,7 @@ class SolverSteel(SolverBase, CouplingInterface):
       independently of drives and joint limits. Unlike the implicit drives, explicit springs
       stay stable only for roughly ``dt * sqrt(stiffness / m_eff) < 2`` per DOF. Construction and
       eager :meth:`notify_model_changed` calls warn about stiffness on other DOFs, which is ignored; a
-      notification during CUDA graph capture skips the check.
+      notification during graph capture skips the check.
     - Joint limits: with ``enable_joint_limits=True``, every finite
       :attr:`~newton.Model.joint_limit_lower` / :attr:`~newton.Model.joint_limit_upper` of a
       PRISMATIC, REVOLUTE or D6 DOF is a unilateral row, and so is each positive
@@ -1898,7 +1898,7 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`~newton.Model.joint_X_c` and, for a REVOLUTE closure,
       :attr:`~newton.Model.joint_axis` every step, so a closure is released, engaged,
       re-anchored or re-aimed by editing those arrays in place, also from a kernel between
-      CUDA graph replays. An eager step reads
+      graph replays. An eager step reads
       a replaced array; a captured graph keeps the arrays it was captured with, so
       recapture after replacing one. With
       ``enable_bilateral_preelimination`` the mimic and connect rows are eliminated
@@ -1946,7 +1946,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
       treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
       joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
-    - CUDA graph capture of :meth:`step` and :meth:`reset`.
+    - Graph capture of :meth:`step` and :meth:`reset`. On CPU, Warp 1.20 and earlier can capture
+      them only with contiguous state arrays, such as those :meth:`~newton.Model.state` allocates.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
       wake event.
@@ -2069,7 +2070,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out.
           The first step that requests the wrench while a loop-closure row is active prints
-          a device-side warning, also in a CUDA graph replay.
+          a device-side warning, also in a graph replay.
         - A body whose inbound joint is FREE reports the residual of its discrete momentum
           balance, its FREE ``joint_f`` less ``armature * qdd``; with neither, its force part is
           zero up to solver tolerance. The stabilized gyroscopic update of single-body FREE
@@ -2469,7 +2470,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Larger values reuse a stale factorization between rebuilds. A change of ``dt`` beyond a relative
                 tolerance of ``1e-6``, :meth:`reset` and :meth:`notify_model_changed` request a
                 refresh of the affected articulations. The refresh cadence advances on the device,
-                including during CUDA graph replay, independently of the number of steps
+                including during graph replay, independently of the number of steps
                 captured per graph. The timestep associated with each factor
                 is checked on the device, so replaying a graph after a step or graph with a
                 different timestep refreshes the factor even between scheduled rebuilds.
@@ -2589,7 +2590,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 1; rejected with ``articulated_contact_response="immediate"``.
             warn_constraint_overflow: Print a device-side warning the first time a world
                 exceeds a row capacity. The warning does not synchronize the host and is
-                compatible with CUDA graph capture. The host contact torsion preparation
+                compatible with graph capture. The host contact torsion preparation
                 emits its overflow warning as a :class:`~newton.NewtonWarning`
                 through :mod:`warnings` instead.
             row_watermark: Accumulate the high-water marks of the per-world row counts of
@@ -3629,7 +3630,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Allocated here so a captured first step records no allocations.
         self._allocate_state_aux_vars(model, self)
 
-        # Capacity status is allocated before any CUDA graph capture.
+        # Capacity status is allocated before any graph capture.
         self._row_overflow_warning_emitted = wp.zeros(5, dtype=wp.int32, device=model.device)
         self.constraint_overflow = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         """Capacity failure flags, shape ``[model.world_count + 1]``, dtype ``bool``.
@@ -3964,7 +3965,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if not np.all(dof_mask[dof_start : dof_start + dof_count] != 0):
                     raise RuntimeError(
                         "A prescribed-response articulation changed kinematic membership; "
-                        "reconstruct the solver and recapture its CUDA graph."
+                        "reconstruct the solver and recapture its graph."
                     )
 
         self._kinematic_dof_mask_host = dof_mask.copy()
@@ -4024,13 +4025,13 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Joint, joint DOF (including the DOF inertial, force and reference-pose flags), body
         inertial and shape notifications run on the device without host synchronization, apart
-        from the eager checks below, so they can be captured in a CUDA graph and replayed after
+        from the eager checks below, so they can be captured in a graph and replayed after
         the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
         The positive-restitution check of sparse mass factors (with restitution
         enabled) also reads model data on the host, so issue those
-        notifications outside CUDA graph capture.
+        notifications outside graph capture.
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
@@ -4148,7 +4149,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             shape_status = self._read_shape_notify_status()
             self._validate_shape_friction(shape_status[0])
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
-        if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
+        if flags & joint_inputs and not self.model.device.is_capturing:
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
@@ -4366,9 +4367,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         there latches it again on the next step); it clears the disabled-tree-joint, invalid-joint-friction and
         rejected-shape-friction status of the selected worlds, keeping the last while a shape of the
         world still has a coefficient that is not finite. The reset is launched on the device
-        without host synchronization and can be captured in a CUDA graph. A full reset
+        without host synchronization and can be captured in a graph. A full reset
         (``world_mask=None``) also restarts the device-side mass-matrix refresh cadence, including
-        for existing CUDA graphs. It restarts the double-buffer schedule and warm-start history
+        for existing graphs. It restarts the double-buffer schedule and warm-start history
         for subsequent eager :meth:`step` calls; existing graphs keep the host-side settings
         captured into them.
 
@@ -5018,7 +5019,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         have distinct DOFs. Unsupported joint-owned mimics raise :class:`NotImplementedError`.
         Coefficients and the equalities' enabled flags are read every step; an equality
         contributes its constant and linear ``polycoef`` terms. All buffers are allocated
-        here, so the per-step launches are compatible with CUDA graph capture.
+        here, so the per-step launches are compatible with graph capture.
         """
         self._mimic_count = 0
         self._mimic_reads_equality = False
@@ -9424,14 +9425,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         and requested row count of any world and step, the largest number of dropped contact
         rows, the largest excess over the capacity, and the number of overflowing world-steps;
         and ``contact_high_water``, the largest contact count. With ``row_watermark``, reads the
-        device on the host and raises :class:`RuntimeError` during CUDA graph capture. Every value
+        device on the host and raises :class:`RuntimeError` during graph capture. Every value
         is ``0`` when ``row_watermark`` is off.
         """
         if self._row_watermarks is None:
             values = [0] * (ROW_WATERMARK_CONTACT_SLOT + 1)
         else:
             if self.model.device.is_capturing:
-                raise RuntimeError("constraint_row_watermarks() must run outside CUDA graph capture")
+                raise RuntimeError("constraint_row_watermarks() must run outside graph capture")
             values = self._row_watermarks.numpy().tolist()
         result = {}
         for family, name in enumerate(("articulation", "free_body", "propagation")):
@@ -9472,11 +9473,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         and keeps an unchecked one, so a check after the reset still reports the steps before it.
 
         Raises:
-            RuntimeError: If called during CUDA graph capture.
+            RuntimeError: If called during graph capture.
         """
         device = self.model.device
         if device.is_capturing:
-            raise RuntimeError("snapshot_constraint_status() must run outside CUDA graph capture")
+            raise RuntimeError("snapshot_constraint_status() must run outside graph capture")
         sources = self._status_sources()
         # Torsion prepared on the device after the last snapshot adds a source.
         if self._status_snapshot is None or self._status_snapshot.keys() != sources.keys():
@@ -9525,7 +9526,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         ignored the limit, so discard their output and reconstruct the solver, or restore unbounded
         limits and :meth:`reset`.
 
-        Reads the status on the host, so call it outside CUDA graph capture, for example at
+        Reads the status on the host, so call it outside graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
         host synchronization; it holds only the capacity flags. Recovering from a capacity loss requires larger
         capacities, a new solver (and newly captured graphs) and a :meth:`reset` of the affected
@@ -9541,7 +9542,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 any entry is flagged.
         """
         if self.model.device.is_capturing:
-            raise RuntimeError("check_constraint_capacity() must run outside CUDA graph capture")
+            raise RuntimeError("check_constraint_capacity() must run outside graph capture")
         if not snapshot:
             arrays = self._status_sources()
         elif self._status_snapshot is None:

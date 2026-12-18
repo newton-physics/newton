@@ -159,10 +159,11 @@ class TestHobermanGeometry(NewtonTestCase):
                     self.assertIn("positive integer", errors.getvalue())
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA for Kamino")
 class TestEarwormPlayback(NewtonTestCase):
     def setUp(self):
         setup_test_output(self)
+        # On macOS, the first window a process opens logs where its saved state goes.
+        self.allowOutputRegex(r"^.*ApplePersistenceIgnoreState: .*\n?", stream="stderr")
 
     def test_pause_resume_and_discard(self):
         """Follow real playback, pause without clock jumps, and release a discarded example."""

@@ -295,8 +295,6 @@ class TestSolverKaminoJointEffortLimitWarmstart(NewtonTestCase):
 
     def test_bounded_pd_graph_replay_after_reset_and_limit_edit(self):
         """Preserve implicit saturation across captured solves, reset, and finite limit edits."""
-        if not wp.get_device().is_cuda:
-            self.skipTest("CUDA graph replay requires a CUDA device")
         targets = (0.2, -0.2, 2.0, -2.0)
         inertia = 1.0e-4 + _BODY_MASS * _BODY_COM_X**2 + 0.011
         for config_name, config_factory in KAMINO_CONFIGS:

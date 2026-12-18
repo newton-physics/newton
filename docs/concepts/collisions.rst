@@ -1192,7 +1192,7 @@ uses recovery stiffness and damping to limit its separation speed, then resumes
 the ordinary contact material response. Hydroelastic pairs follow the
 pressure-based contact model.
 
-When capturing a solver-only CUDA graph, allocate the contact buffer with
+When capturing a solver-only graph, allocate the contact buffer with
 :meth:`~CollisionPipeline.contacts` or run the pipeline once on a manually
 allocated buffer before capture. Recapture the graph if switching pipelines
 replaces the buffer's recovery storage.
@@ -1296,16 +1296,15 @@ not part of the cache key. The on-disk format is internal and may change between
 versions — caches are invalidated and re-cooked transparently.
 
 **Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
-of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
-a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
-device is not a CUDA device:
+of a detailed mesh to a simpler collider, save it to a file and load it back. Texture SDFs
+can be built and loaded on CPU or CUDA. Pass the simulation device to both calls:
 
 .. code-block:: python
 
-    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64, device=device)
     sdf.save("detailed_sdf.npz")
 
-    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz", device=device)  # exactly as saved, nothing rebuilt
     collider = newton.Mesh(vertices, indices, sdf=sdf)
 
 The loaded SDF samples exactly like the saved one. The file format has its own version,
@@ -1763,7 +1762,7 @@ For explicit broad phase, the pair list determines which shapes affect the
 schedule, including listed shapes with rigid collision disabled; unlisted
 shapes do not affect it. Other broad phases use the rigid collision flags.
 
-The same ``step()`` call works directly or inside CUDA graph capture; callbacks
+The same ``step()`` call works directly or inside graph capture; callbacks
 must therefore be capture-safe and preallocate their storage. The scheduler
 always executes every configured solver substep. Its two states are ping-pong
 buffers, so the substep count must be even. ``schedule.interval_overflow`` is
@@ -1783,7 +1782,7 @@ and a limit of six substeps, a stationary scene refreshes at substeps 0, 6, and
 12, with the final horizon shortened to two substeps. Limits larger than
 ``frame_dt`` are capped at one frame.
 
-CUDA graph capture records a conditional branch for each possible whole-substep
+Graph capture records a conditional branch for each possible whole-substep
 horizon, up to the configured limit or the remaining frame duration. Supporting
 more horizons increases graph size and capture cost; a smaller
 ``collision_dt_max`` reduces the number of branches.
@@ -1905,7 +1904,7 @@ keeps the default ``"bvh"`` contacts, which the rest of this section describes.
 With the ``"bvh"`` mesh back-end, detection retains
 the returned feature pairs, including endpoint contacts. :class:`~solvers.SolverVBD`
 selects force contributions inside each consuming kernel using its current particle
-and body positions, including during CUDA graph replay. Selection can change
+and body positions, including during graph replay. Selection can change
 without another collision detection; it does not change the contact count,
 row order, or detected geometry. Coupling copies ownership and mesh provenance;
 the consuming solver evaluates eligibility. If the source contact buffer
@@ -2292,7 +2291,7 @@ Create a :class:`~CollisionPipeline` explicitly, then allocate and populate a
     pipeline.collide(state, contacts)
 
 The contacts buffer can be reused across steps -- ``collide`` clears it each time.
-Construct the pipeline and contacts before CUDA graph capture so all collision
+Construct the pipeline and contacts before graph capture so all collision
 storage is allocated explicitly.
 
 .. testcode:: creating-contacts
@@ -2711,9 +2710,9 @@ contacts. If mesh contacts overflow the buffer, the retained subset can vary
 between runs.
 
 To use the rigid-soft scan inside ``wp.capture_if()`` or ``wp.capture_while()``,
-allocate the contact buffer with ``pipeline.contacts()`` before capture and
-use Warp 1.20 or later. Warp 1.19 allocates temporary scan storage inside the
-call, which conditional CUDA graph bodies do not support.
+allocate the contact buffer with ``pipeline.contacts()`` before capture. On
+CUDA, also use Warp 1.20 or later: Warp 1.19 allocates temporary scan storage
+inside the call, which conditional CUDA graph bodies do not support.
 
 The standalone :class:`~newton.geometry.NarrowPhase` handles only rigid
 contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
@@ -2728,7 +2727,7 @@ contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
 
 Rigid contact ordering requires fingerprint storage per contact, modified
 packing in the reduction, and a radix sort and gather pass per frame.
-The sort supports CUDA graph capture.
+The sort supports graph capture.
 
 The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
@@ -2991,25 +2990,26 @@ Performance
 
 **Graph capture**
 
-The simulation loop (including ``collide`` and ``solver.step``) can be captured with
-``wp.ScopedCapture`` for reduced launch overhead. Place ``collide`` inside the
+The simulation loop (including ``collide`` and ``solver.step``) can be captured on
+CPU or CUDA with ``wp.ScopedCapture`` for reduced launch overhead. Place ``collide`` inside the
 captured region so it is replayed each frame:
 
 .. code-block:: python
 
-    if wp.get_device().is_cuda:
-        with wp.ScopedCapture() as capture:
-            pipeline.collide(state_0, contacts)
-            for _ in range(sim_substeps):
-                solver.step(state_0, state_1, control, contacts, dt)
-                state_0, state_1 = state_1, state_0
-        graph = capture.graph
+    with wp.ScopedCapture(device=model.device) as capture:
+        pipeline.collide(state_0, contacts)
+        for _ in range(sim_substeps):
+            solver.step(state_0, state_1, control, contacts, dt)
+            state_0, state_1 = state_1, state_0
+    graph = capture.graph
 
-        # Each frame:
-        wp.capture_launch(graph)
+    # Each frame:
+    wp.capture_launch(graph)
 
 This loop assumes an even ``sim_substeps``. For odd counts, see
-:ref:`performance-odd-substeps`.
+:ref:`performance-odd-substeps`. The solver must support capture: the native
+MuJoCo backend (``SolverMuJoCo(use_mujoco_cpu=True)``) steps on the host, so
+step it outside the graph.
 
 .. _Solver Integration:
 

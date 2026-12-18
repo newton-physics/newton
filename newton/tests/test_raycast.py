@@ -967,13 +967,12 @@ def _assert_intersect_ray_count(
             check(cast_rays)
 
     exercise(cast, count)
-    if wp.get_device(device).is_cuda:
-        count_input = wp.zeros(1, dtype=wp.int32, device=device)
+    count_input = wp.zeros(1, dtype=wp.int32, device=device)
+    wp.launch(_copy_ray_count_for_test, dim=1, inputs=[count_input], outputs=[count], device=device)
+    with wp.ScopedCapture(device=device) as capture:
         wp.launch(_copy_ray_count_for_test, dim=1, inputs=[count_input], outputs=[count], device=device)
-        with wp.ScopedCapture(device=device) as capture:
-            wp.launch(_copy_ray_count_for_test, dim=1, inputs=[count_input], outputs=[count], device=device)
-            cast()
-        exercise(lambda: wp.capture_launch(capture.graph), count_input)
+        cast()
+    exercise(lambda: wp.capture_launch(capture.graph), count_input)
 
     # Counted casts may request just one output channel.
     count.fill_(3)

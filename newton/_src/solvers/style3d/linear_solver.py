@@ -12,10 +12,11 @@ _DOT_BLOCK_SIZE = 256
 @wp.kernel
 def _dot_blocks(a: wp.array[wp.vec3], b: wp.array[wp.vec3], sums: wp.array[float]):
     block, lane = wp.tid()
-    i = block * wp.block_dim() + lane
     value = float(0.0)
-    if i < a.shape[0]:
-        value = wp.dot(a[i], b[i])
+    # CPU launches have one effective lane, which processes the complete block.
+    end = wp.min((block + 1) * _DOT_BLOCK_SIZE, a.shape[0])
+    for i in range(block * _DOT_BLOCK_SIZE + lane, end, wp.block_dim()):
+        value += wp.dot(a[i], b[i])
     wp.tile_store(sums, wp.tile_sum(wp.tile(value)), offset=block)
 
 
@@ -257,16 +258,12 @@ class PcgSolver:
         self.pTAp = wp.array(shape=maxIter, dtype=float, device=device)
         self.rTz = wp.array(shape=maxIter, dtype=float, device=device)
         self._dot_partials = None
-        if self.device.is_cuda and dim > _DOT_BLOCK_SIZE:
+        if dim > _DOT_BLOCK_SIZE:
             block_count = (dim + _DOT_BLOCK_SIZE - 1) // _DOT_BLOCK_SIZE
             self._dot_partials = wp.empty(block_count, dtype=float, device=device)
 
     def dot(self, a: wp.array[wp.vec3], b: wp.array[wp.vec3], out: wp.array[float]) -> None:
-        """Compute a PCG inner product without allocating inside CUDA conditional graphs."""
-        if self.device.is_cpu:
-            wp.utils.array_inner(a, b, out=out)
-            return
-
+        """Compute a PCG inner product without allocating inside conditional graphs."""
         sums = out if self._dot_partials is None else self._dot_partials
         block_size = 32 if self.dim <= 32 else _DOT_BLOCK_SIZE
         wp.launch_tiled(

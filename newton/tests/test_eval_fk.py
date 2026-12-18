@@ -412,23 +412,16 @@ def test_body_flag_filter(test, device):
         assert_np_equal(state.body_qd.numpy(), expected.body_qd.numpy(), tol=1.0e-6)
 
     # A captured call reads mask values at replay time, without rebuilding the graph.
-    if model.device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            newton.eval_fk(model, state.joint_q, state.joint_qd, state, joint_mask=mask)
+    with wp.ScopedCapture(device=device) as capture:
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state, joint_mask=mask)
     mask.zero_()
     state.body_q.assign(before_q)
     state.body_qd.assign(before_qd)
-    if model.device.is_cuda:
-        wp.capture_launch(capture.graph)
-    else:
-        newton.eval_fk(model, state.joint_q, state.joint_qd, state, joint_mask=mask)
+    wp.capture_launch(capture.graph)
     assert_np_equal(state.body_q.numpy(), before_q)
     assert_np_equal(state.body_qd.numpy(), before_qd)
     mask.assign(selected)
-    if model.device.is_cuda:
-        wp.capture_launch(capture.graph)
-    else:
-        newton.eval_fk(model, state.joint_q, state.joint_qd, state, joint_mask=mask)
+    wp.capture_launch(capture.graph)
     assert_np_equal(state.body_q.numpy(), expected.body_q.numpy(), tol=1.0e-6)
     assert_np_equal(state.body_qd.numpy(), expected.body_qd.numpy(), tol=1.0e-6)
 

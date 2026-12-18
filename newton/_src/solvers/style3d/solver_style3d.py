@@ -190,7 +190,7 @@ class SolverStyle3D(SolverBase):
 
         The solver keeps the supplied object as :attr:`SolverStyle3D.config`.
         Changes made before a subsequent :meth:`SolverStyle3D.step` take
-        effect on that step. Captured CUDA graphs must be recaptured to use
+        effect on that step. Captured graphs must be recaptured to use
         updated configuration values.
 
         Example:
@@ -230,7 +230,7 @@ class SolverStyle3D(SolverBase):
     """Live solver options, retained by reference when supplied at construction.
 
     Edit fields or replace this object with a :class:`Config` between calls
-    to :meth:`step`. Captured CUDA graphs must be recaptured after changes.
+    to :meth:`step`. Captured graphs must be recaptured after changes.
     """
 
     @property

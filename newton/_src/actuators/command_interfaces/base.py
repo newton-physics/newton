@@ -97,7 +97,7 @@ class CommandInterfaceBase:
         return False
 
     def is_graphable(self) -> bool:
-        """Return True if :meth:`compute` and :meth:`update_state` can be captured in a CUDA graph."""
+        """Return True if :meth:`compute` and :meth:`update_state` can be captured in a graph."""
         return True
 
     def state(self, num_actuators: int, device: wp.Device) -> CommandInterfaceBase.State | None:

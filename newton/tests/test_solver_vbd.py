@@ -93,7 +93,6 @@ from newton.solvers.experimental.coupled import SolverCoupledProxy
 from newton.tests.unittest_utils import (
     add_function_test,
     configure_sdf_for_collision_shapes,
-    get_cuda_test_devices,
     get_test_devices,
     requires,
 )
@@ -3365,31 +3364,30 @@ def _particle_contact_scatter_solver_step_dispatch(test, device):
             out_default.particle_qd.numpy(), out_gather.particle_qd.numpy(), rtol=1.0e-4, atol=1.0e-5
         )
 
-        if device.is_cuda:
-            # Captured steps must follow a changing device-side count without host involvement.
-            active_count = min(int(contacts.soft_contact_count.numpy()[0]), contacts.soft_contact_max)
-            raw_count = wp.array([active_count], dtype=int, device=device)
-            state_in = model.state()
-            with wp.ScopedCapture(device=device) as capture:
-                wp.launch(
-                    _prepare_particle_contact_gather_replay,
-                    dim=model.particle_count,
-                    inputs=[
-                        raw_count,
-                        contacts.soft_contact_count,
-                        default_solver._particle_contact_head,
-                        default_solver.particle_forces,
-                        default_solver.particle_hessians,
-                    ],
-                    device=device,
-                )
-                default_solver.step(state_in, out_default, None, contacts, 1.0 / 120.0)
-            for replay_count in (0, active_count):
-                raw_count.assign([replay_count])
-                wp.capture_launch(capture.graph)
-                with test.subTest(replay_count=replay_count):
-                    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), replay_count)
-                    test.assertTrue(np.all(np.isfinite(out_default.particle_q.numpy())))
+        # Captured steps must follow a changing device-side count without host involvement.
+        active_count = min(int(contacts.soft_contact_count.numpy()[0]), contacts.soft_contact_max)
+        raw_count = wp.array([active_count], dtype=int, device=device)
+        state_in = model.state()
+        with wp.ScopedCapture(device=device) as capture:
+            wp.launch(
+                _prepare_particle_contact_gather_replay,
+                dim=model.particle_count,
+                inputs=[
+                    raw_count,
+                    contacts.soft_contact_count,
+                    default_solver._particle_contact_head,
+                    default_solver.particle_forces,
+                    default_solver.particle_hessians,
+                ],
+                device=device,
+            )
+            default_solver.step(state_in, out_default, None, contacts, 1.0 / 120.0)
+        for replay_count in (0, active_count):
+            raw_count.assign([replay_count])
+            wp.capture_launch(capture.graph)
+            with test.subTest(replay_count=replay_count):
+                test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), replay_count)
+                test.assertTrue(np.all(np.isfinite(out_default.particle_q.numpy())))
 
 
 def _body_body_contact_damping_ignores_rho(test, device):
@@ -4189,12 +4187,11 @@ def _rigid_compliant_alm_validates_contact_materials(test, device):
         array.assign(original)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         test.assertFalse(solver._update_rigid_history)
-    if model.device.is_cuda:
-        with patch.object(solver, "_to_numpy", side_effect=AssertionError("Host read during CUDA capture")):
-            with wp.ScopedCapture(device=device) as capture:
-                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-        wp.capture_launch(capture.graph)
-        wp.synchronize_device(device)
+    with patch.object(solver, "_to_numpy", side_effect=AssertionError("Host read during graph capture")):
+        with wp.ScopedCapture(device=device) as capture:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    wp.capture_launch(capture.graph)
+    wp.synchronize_device(device)
 
     builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.2), vel=wp.vec3(0.0), mass=1.0)
     builder.color()
@@ -7482,11 +7479,8 @@ def _rigid_hinge_multiturn_drive(test, device):
     control = model.control()
     target_values = np.zeros(control.joint_target_q.shape[0], dtype=np.float32)
 
-    graph = None
-    if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
-            _step_rigid_pair(solver, state_in, state_out, control, dt)
-        graph = capture.graph
+    with wp.ScopedCapture(device=device) as capture:
+        _step_rigid_pair(solver, state_in, state_out, control, dt)
 
     targets = (-2.0 * math.pi, 2.0 * math.pi)
     for target in targets:
@@ -7495,10 +7489,7 @@ def _rigid_hinge_multiturn_drive(test, device):
         for frame in range(75):
             target_values[target_indices] = target * min((frame + 1) * 2.0 * dt / 2.0, 1.0)
             control.joint_target_q.assign(target_values)
-            if graph is None:
-                _step_rigid_pair(solver, state_in, state_out, control, dt)
-            else:
-                wp.capture_launch(graph)
+            wp.capture_launch(capture.graph)
             angles = _accumulate_body_z_angles(state_in, angles)
 
         np.testing.assert_allclose(angles, target, rtol=0.0, atol=2.0e-3)
@@ -7906,7 +7897,7 @@ add_function_test(
     TestSolverVBD,
     "test_rigid_contact_history_capture_requires_preallocation",
     _rigid_contact_history_capture_requires_preallocation,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
@@ -7966,13 +7957,13 @@ add_function_test(
     TestSolverVBD,
     "test_particle_contact_gather_capture_replays_device_count",
     _particle_contact_gather_capture_replays_device_count,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
     "test_particle_contact_gather_solver_step_dispatch_and_capture",
     _particle_contact_gather_solver_step_dispatch_and_capture,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
@@ -7996,7 +7987,7 @@ add_function_test(
     TestSolverVBD,
     "test_particle_contact_scatter_capture_replays_device_count",
     _particle_contact_scatter_capture_replays_device_count,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
@@ -8176,7 +8167,7 @@ add_function_test(
     TestSolverVBD,
     "test_soft_reset_captured_graph_restores_particles",
     _soft_reset_captured_graph_restores_particles,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
@@ -8188,7 +8179,7 @@ add_function_test(
     TestSolverVBD,
     "test_rigid_reset_replays_captured_step",
     _rigid_reset_replays_captured_step,
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestSolverVBD,
@@ -8803,18 +8794,17 @@ class TestVBDFullSurfaceContact(unittest.TestCase):
     pass
 
 
-# Volume SDFs are built with CUDA kernels and 3D textures.
 add_function_test(
     TestVBDFullSurfaceContact,
     "test_mesh_sdf_backend_pushes_penetrating_triangle_out",
     test_mesh_sdf_backend_pushes_penetrating_triangle_out,
-    devices=get_cuda_test_devices(),
+    devices=devices,
 )
 add_function_test(
     TestVBDFullSurfaceContact,
     "test_mesh_sdf_backend_supports_resting_triangle",
     test_mesh_sdf_backend_supports_resting_triangle,
-    devices=get_cuda_test_devices(),
+    devices=devices,
 )
 
 
@@ -10461,15 +10451,9 @@ def test_dat_production_paths_and_replay(test, device):
             phase(proposed, contacts)
 
         replay()
-        graph = None
-        if device.is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
-                replay()
-            graph = capture.graph
-        if graph is not None:
-            wp.capture_launch(graph)
-        else:
+        with wp.ScopedCapture(device=device) as capture:
             replay()
+        wp.capture_launch(capture.graph)
         test.assertLess(float(solver.truncation_ts.numpy()[0]), 1.0)
         test.assertLess(float(solver.body_truncation_ts.numpy()[0]), 1.0)
         test.assertGreater(float(proposed.particle_q.numpy()[0, 2] - proposed.body_q.numpy()[0, 2]), 0.05)
@@ -10591,7 +10575,7 @@ add_function_test(
     TestVBDRigidDAT,
     "test_rigid_dat_graph_capture_replays_match_eager",
     test_rigid_dat_graph_capture_replays_match_eager,
-    devices=cuda_devices,
+    devices=devices,
 )
 
 
@@ -10660,7 +10644,7 @@ add_function_test(
     TestVBDRigidContactHistoryProvenance,
     "test_provenance_graph_replay",
     _rigid_contact_history_provenance_graph_replay,
-    devices=cuda_devices,
+    devices=devices,
 )
 
 
@@ -10923,7 +10907,7 @@ for _name, _func, _devices in (
     ("test_kinematic_particle_release", test_kinematic_particle_release, _kinematic_devices),
     ("test_kinematic_particle_dat_large_jump", test_kinematic_particle_dat_large_jump, _kinematic_devices),
     ("test_kinematic_particle_zero_iterations", test_kinematic_particle_zero_iterations, _kinematic_devices),
-    ("test_kinematic_particle_graph_capture", test_kinematic_particle_graph_capture, cuda_devices),
+    ("test_kinematic_particle_graph_capture", test_kinematic_particle_graph_capture, devices),
 ):
     add_function_test(TestVBDKinematicParticles, _name, _func, devices=_devices)
 

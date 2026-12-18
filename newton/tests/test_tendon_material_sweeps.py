@@ -134,8 +134,9 @@ def solve_material_case(
     ]
     inputs.extend([law, floor])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
-    if capture and wp.get_device(device).is_cuda:
-        eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
+    if capture:
+        # On the CPU, the NumPy view aliases the array.
+        eager_stretch, eager_rest = stretch.numpy().copy(), rest_gpu.numpy().copy()
         with wp.ScopedCapture(device=device) as capture:
             wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
         wp.capture_launch(capture.graph)
@@ -183,7 +184,8 @@ def test_rolling_material_exhaustion_diagnostic(test, device):
             # Windows cannot reliably capture native CPU/CUDA printf. Numerical
             # conservation and exhaustion assertions still run on every device.
             if sys.platform != "win32":
-                expected = (8 if device.is_cuda else 4) if exhausted else 0
+                # Each eager step and each graph replay reports the exhausted budget once.
+                expected = 8 if exhausted else 0
                 test.assertEqual(diagnostic.count("ERROR: Tendon 0 material rest-length floor"), expected, diagnostic)
                 test.assertNotIn("supported wrap range", diagnostic)
 
@@ -213,11 +215,9 @@ def _run_material_exhaustion_cases(test, device, exhausted):
                 radial_l = solver.tendon_segment_attachment_r.numpy()[0]
                 radial_r = solver.tendon_segment_attachment_l.numpy()[1]
                 initial_arc = 0.1 * abs(math.atan2(np.cross(radial_l, radial_r)[2], np.dot(radial_l, radial_r)))
-            graph = None
-            if device.is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    solver.step(state, output, control, None, 1.0 / 60.0)
-                graph = capture.graph
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(state, output, control, None, 1.0 / 60.0)
+            graph = capture.graph
 
             # The first trial needs material from the other span, but has enough
             # overall. The second exceeds the entire budget. The third releases
@@ -226,7 +226,7 @@ def _run_material_exhaustion_cases(test, device, exhausted):
             if dynamic:
                 cases = ((0.001 if exhausted else 1.0, 0.0),)
             for free_rest, angle in cases:
-                for use_graph in (False, True) if graph is not None else (False,):
+                for use_graph in (False, True):
                     with test.subTest(solver=solver_type.__name__, dynamic=dynamic, rest=free_rest, graph=use_graph):
                         solver.reset(state, flags=0)
                         state.assign(baseline)
@@ -291,7 +291,7 @@ def test_provisional_wrap_exhaustion(test, device):
 def test_adaptive_sweeps_exhausted_span(test, device):
     """Accept a material-bound optimum, not an impossible capstan equality."""
     for reverse in (False, True):
-        for capture in (False, True) if device.is_cuda else (False,):
+        for capture in (False, True):
             lengths, tensions = [1.0, 0.001], [5.0, 0.0]
             if reverse:
                 lengths, tensions = lengths[::-1], tensions[::-1]
@@ -418,18 +418,18 @@ def test_adaptive_sweeps_coincident_pinholes(test, device):
                 solver = solver_type(model, iterations=1, tendon_settle_tol=1.0e-6)
                 state, output, control = model.state(), model.state(), model.control()
                 solver.step(state, output, control, None, 0.01)
-                tension = solver.tendon_segment_material_tension.numpy()
+                # On the CPU, the NumPy view aliases the array.
+                tension = solver.tendon_segment_material_tension.numpy().copy()
                 ordered = tension[::-1] if reverse else tension
                 test.assertGreater(ordered[2], 0.0)
                 np.testing.assert_allclose(ordered / ordered[2], ratios, atol=2e-5, rtol=0)
                 test.assertAlmostEqual(output.tendon_segment_material_length.numpy().sum(), sum(rest), delta=1e-6)
                 test.assertLess(int(solver.tendon_cone_sweep_count.numpy()[0]), 256)
-                if device.is_cuda:
-                    with wp.ScopedCapture(device=device) as captured:
-                        solver.step(state, output, control, None, 0.01)
-                    solver.tendon_segment_material_tension.zero_()
-                    wp.capture_launch(captured.graph)
-                    np.testing.assert_array_equal(solver.tendon_segment_material_tension.numpy(), tension)
+                with wp.ScopedCapture(device=device) as captured:
+                    solver.step(state, output, control, None, 0.01)
+                solver.tendon_segment_material_tension.zero_()
+                wp.capture_launch(captured.graph)
+                np.testing.assert_array_equal(solver.tendon_segment_material_tension.numpy(), tension)
 
 
 def test_material_convergence_bound_directions(test, device):
@@ -572,7 +572,7 @@ def test_material_sweep_tolerances_are_validated(test, device):
 
 
 def test_solver_entry_points_honor_sweep_budget(test, device):
-    """Execute the requested budget through both solvers, including CUDA graph replay."""
+    """Execute the requested budget through both solvers, including graph replay."""
     builder = newton.ModelBuilder()
     builder.add_tendon(
         [
@@ -589,11 +589,11 @@ def test_solver_entry_points_honor_sweep_budget(test, device):
             state, output, control = model.state(), model.state(), model.control()
             solver.step(state, output, control, None, 0.01)
             np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [512])
-            if device.is_cuda:
-                with wp.ScopedCapture(device=device) as captured:
-                    solver.step(state, output, control, None, 0.01)
-                wp.capture_launch(captured.graph)
-                np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [512])
+            with wp.ScopedCapture(device=device) as captured:
+                solver.step(state, output, control, None, 0.01)
+            solver.tendon_cone_sweep_count.fill_(-1)
+            wp.capture_launch(captured.graph)
+            np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [512])
 
 
 def test_adaptive_sweeps_honor_large_budget(test, device):

@@ -696,14 +696,11 @@ class TestViewerViserInteraction(unittest.TestCase):
                 model = self.make_model(device)
                 state = model.state()
                 self.viewer.log_state(state)
-                graph = None
-                if model.device.is_cuda:
-                    # Examples capture before the first browser pick. The
-                    # captured kernel must observe later pick-state changes.
-                    with wp.ScopedCapture(device=model.device) as capture:
-                        state.clear_forces()
-                        self.viewer.apply_forces(state)
-                    graph = capture.graph
+                # Examples capture before the first browser pick. The
+                # captured kernel must observe later pick-state changes.
+                with wp.ScopedCapture(device=model.device) as capture:
+                    state.clear_forces()
+                    self.viewer.apply_forces(state)
                 batch = next(b for b in self.viewer._shape_instances.values() if b.geo_type == newton.GeoType.BOX)
                 self.send(
                     "SceneNodeClickMessage",
@@ -724,11 +721,7 @@ class TestViewerViserInteraction(unittest.TestCase):
                     wxyz=(1.0, 0.0, 0.0, 0.0),
                 )
                 self.wait_for(lambda: np.isclose(self.viewer.picking.pick_target[1], -1.0))
-                state.clear_forces()
-                if graph is None:
-                    self.viewer.apply_forces(state)
-                else:
-                    wp.capture_launch(graph)
+                wp.capture_launch(capture.graph)
                 force = state.body_f.numpy()
                 self.assertGreater(np.linalg.norm(force[0]), 0.0)
                 np.testing.assert_array_equal(force[1], 0.0)
@@ -800,34 +793,23 @@ class TestViewerViserInteraction(unittest.TestCase):
             model = self.make_model(device)
             state = model.state()
             self.viewer.log_state(state)
-            graph = None
-            if model.device.is_cuda:
-                with wp.ScopedCapture(device=model.device) as capture:
-                    state.clear_forces()
-                    self.viewer.apply_forces(state)
-                graph = capture.graph
-            layers.append((name, state, graph))
+            with wp.ScopedCapture(device=model.device) as capture:
+                state.clear_forces()
+                self.viewer.apply_forces(state)
+            layers.append((name, state, capture.graph))
 
         self.viewer._start_picking("first", (0.0, -3.0, 1.0), (0.0, 1.0, 0.0))
         self.assertTrue(self.viewer._layers["first"].picking.is_picking())
         self.viewer._set_picking_target("first", (0.0, -1.0, 1.0))
-        for name, state, graph in layers:
+        for name, _state, graph in layers:
             self.viewer.activate(name)
-            if graph is None:
-                state.clear_forces()
-                self.viewer.apply_forces(state)
-            else:
-                wp.capture_launch(graph)
+            wp.capture_launch(graph)
         self.assertGreater(np.linalg.norm(layers[0][1].body_f.numpy()), 0.0)
         np.testing.assert_array_equal(layers[1][1].body_f.numpy(), 0.0)
         self.viewer.picking_enabled = False
         name, state, graph = layers[0]
         self.viewer.activate(name)
-        if graph is None:
-            state.clear_forces()
-            self.viewer.apply_forces(state)
-        else:
-            wp.capture_launch(graph)
+        wp.capture_launch(graph)
         np.testing.assert_array_equal(state.body_f.numpy(), 0.0)
 
     def test_stale_gizmo_does_not_mutate_replacement(self):

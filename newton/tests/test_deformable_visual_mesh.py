@@ -149,12 +149,11 @@ class TestDeformableVisualBarycentric(unittest.TestCase):
                     state.particle_q.assign(positions)
                     result = newton.geometry.DeformableVisuals(model)
                     result.update(state)
-                    if model.device.is_cuda:
-                        with wp.ScopedCapture(model.device) as capture:
-                            result.update(state)
-                        positions += 1
-                        state.particle_q.assign(positions)
-                        wp.capture_launch(capture.graph)
+                    with wp.ScopedCapture(model.device) as capture:
+                        result.update(state)
+                    positions += 1
+                    state.particle_q.assign(positions)
+                    wp.capture_launch(capture.graph)
                     for i, mesh in enumerate(model.deformable_visual_meshes):
                         np.testing.assert_array_equal(mesh.parent.numpy(), [i] * 3)
                         np.testing.assert_allclose(mesh.weights.numpy(), weights)
@@ -617,12 +616,10 @@ class TestDeformableVisualEvaluation(unittest.TestCase):
                 self.assertEqual((result.points.ptr, result.normals.ptr), pointers)
 
     def test_capture_and_wait(self):
-        """Capture the first update, replay alternating states, and read from another stream."""
-        if not wp.is_cuda_available():
-            self.skipTest("CUDA graph capture requires CUDA")
+        """Capture the first update, replay alternating states, and read from another stream on CUDA."""
         builder = _particle_mesh()
         _attach(builder)
-        model = builder.finalize("cuda:0")
+        model = builder.finalize()
         states = [model.state(), model.state()]
         result = newton.geometry.DeformableVisuals(model)
         graphs = []
@@ -634,7 +631,8 @@ class TestDeformableVisualEvaluation(unittest.TestCase):
             graphs.append(capture.graph)
         moved = states[1].particle_q.numpy().copy() + 2
         states[1].particle_q.assign(moved)
-        consumer = wp.Stream(model.device)
+        # The CPU has no streams; there the wait is a no-op.
+        consumer = wp.Stream(model.device) if model.device.is_cuda else None
         pointers = (result.points.ptr, result.normals.ptr)
         for i in (0, 1, 0):
             wp.capture_launch(graphs[i])

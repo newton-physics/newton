@@ -168,7 +168,7 @@ class MotorDC:
         """
 
     def is_graphable(self) -> bool:
-        """Return True if :meth:`compute` can be captured in a CUDA graph."""
+        """Return True if :meth:`compute` can be captured in a graph."""
         return True
 
     def compute_supply_voltage(

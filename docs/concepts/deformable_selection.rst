@@ -448,7 +448,7 @@ The view keeps its model alive, as :class:`~newton.selection.ArticulationView` d
 State write requirements
 ------------------------
 
-Outside CUDA capture, setters also accept numeric host sequences and NumPy
+Outside graph capture, setters also accept numeric host sequences and NumPy
 arrays. Like :class:`~newton.selection.ArticulationView`, they reshape host inputs
 in row-major order when the total number of components matches. The final NumPy
 axis has length 3 for particle positions and velocities, 7 for body transforms,
@@ -470,15 +470,21 @@ view's element numbering. See the getter and setter API references for full
 validation rules, for example
 :meth:`~newton.selection.DeformableSurfaceView.set_particle_positions`.
 
-CUDA graph capture
-------------------
+Graph capture
+-------------
 
-Construct views and warm up operations before CUDA graph capture. Preallocate
+Construct views and warm up operations before graph capture. Preallocate
 independent values and masks. Setters allocate no temporary arrays with device
 inputs, including when those inputs require gradients. Host values and masks
 raise ``RuntimeError`` during capture. Getters that reuse buffers can also be
 captured after their first call. Mask and value contents can change between
 inference replays without rebuilding the graph.
+
+With Warp 1.20 and earlier, a CPU graph that captures setters, or getters, of
+different value types, such as body transforms and body velocities, replays
+them with the wrong kernel
+(`warp#2140 <https://github.com/NVIDIA/warp/issues/2140>`__). Capture one value
+type per CPU graph, or capture on CUDA.
 
 Getter buffers first allocated during capture belong to that graph. They are
 not reused by ordinary reads or other captures. Warm up before capturing to

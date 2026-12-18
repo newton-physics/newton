@@ -224,10 +224,10 @@ def test_contact_body_acceleration(test, device):
     np.testing.assert_allclose(observables.body_qdd.numpy()[body], 0.0, rtol=0.0, atol=3.0e-1)
 
 
-def test_body_acceleration_cuda_graph(test, device):
+def test_body_acceleration_graph(test, device):
     """Replay captured in-place steps with valid body acceleration."""
-    if not device.is_cuda or wp.config.verify_cuda:
-        test.skipTest("CUDA graph capture requires CUDA without verification mode")
+    if wp.config.verify_cuda:
+        test.skipTest("Requires graph capture without CUDA error verification")
 
     model, _, _ = _make_free_body_scene(device)
     solver = _make_solver(model)
@@ -294,8 +294,8 @@ add_function_test(
 )
 add_function_test(
     TestKaminoBodyAcceleration,
-    "test_body_acceleration_cuda_graph",
-    test_body_acceleration_cuda_graph,
+    "test_body_acceleration_graph",
+    test_body_acceleration_graph,
     devices=devices,
     check_output=False,
 )

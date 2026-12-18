@@ -207,8 +207,7 @@ def test_write_once_forces_match_reapplied(test, device, solver_fn):
 
     solver = solver_fn(model)
     reference = _simulate_substeps(model, solver, pipeline, contacts, body_f, particle_f, False, False)
-    graph_modes = (False, True) if wp.get_device(device).is_cuda else (False,)
-    for use_graph in graph_modes:
+    for use_graph in (False, True):
         with test.subTest(use_graph=use_graph):
             solver = solver_fn(model)
             result = _simulate_substeps(model, solver, pipeline, contacts, body_f, particle_f, True, use_graph)

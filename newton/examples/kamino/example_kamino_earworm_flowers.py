@@ -229,7 +229,7 @@ def flower_opening(time: float) -> float:
     return (1.0 - wp.exp(-0.35 * time * time)) * (0.2 * (1.0 - wp.cos(phase)) + 0.9 * wp.sin(phase))
 
 
-# The song: an original chiptune, synthesized on the GPU at startup.
+# The song: an original chiptune, synthesized with Warp at startup.
 SONG_RATE = 44100
 SONG_ROW = 4725  # samples per 16th note at 140 BPM
 SONG_BEAT = 4.0 * SONG_ROW / SONG_RATE  # [s]
@@ -830,7 +830,7 @@ class Example:
         # An odd substep count ends a frame on the other state buffer, so it
         # alternates between two graphs, one starting from each buffer.
         self.graphs = []
-        if self.model.device.is_cuda and not wp.config.verify_cuda:
+        if not wp.config.verify_cuda:
             for _ in range(2 if self.sim_substeps % 2 else 1):
                 with wp.ScopedCapture() as capture:
                     self.simulate()

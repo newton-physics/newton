@@ -670,7 +670,7 @@ assignment. When MuJoCo Warp performs its own collision detection
 (``use_mujoco_contacts=True``), the Newton flags are suppressed and ``contacts``
 may be ``None``.
 
-Allocate the container before CUDA graph capture and pass it to each step that
+Allocate the container before graph capture and pass it to each step that
 should update the diagnostic. The mask reflects that step only, including after
 graph replay; omitted or unselected observables remain unchanged. Reading
 ``.numpy()`` synchronizes with the device, so inspect the result outside capture.

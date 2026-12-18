@@ -250,7 +250,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
     def test_shape_graph_capture_requires_buffer_reuse(self) -> None:
         """One-shot States avoid capture; recurring buffers replay with current transforms."""
         if not wp.is_cuda_available():
-            self.skipTest("CUDA graph capture requires CUDA")
+            self.skipTest("ViewerGL captures shape preparation only on its packed CUDA path")
         with wp.ScopedDevice("cuda:0"):
             viewer = _make_headless_viewer_gl_or_skip(self)
         self.addCleanup(viewer.close)

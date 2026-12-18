@@ -266,8 +266,6 @@ class TestSplitResponse(NewtonTestCase):
     def test_captured_capacity_boundaries(self):
         """Preserve response accuracy and fallback bits across changing compact capacity."""
         device = wp.get_device()
-        if not device.is_cuda:
-            self.skipTest("Captured split response requires CUDA")
         rng = np.random.default_rng(812)
         ns = np.array([84, 32, 0, 258], dtype=np.int32)
         capacities = np.array([128, 128, 8, 512], dtype=np.int32)

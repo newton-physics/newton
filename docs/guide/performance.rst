@@ -83,7 +83,7 @@ Choose an accuracy metric
 
 Optimizations fall into two groups:
 
-- **Result-preserving:** CUDA graph capture, removing host synchronizations,
+- **Result-preserving:** Graph capture, removing host synchronizations,
   and disabling debug checks reduce the cost of the whole frame (solver,
   collision detection, and any other stage) without changing the
   simulated result.
@@ -266,9 +266,9 @@ Reduce Python launch overhead
 
 Each kernel launch from Python costs a few microseconds of CPU time. A frame
 with several substeps can launch hundreds of kernels, and for small or
-medium scenes the GPU finishes each one faster than Python can launch the
-next. A CUDA graph records the frame's launches once and replays them with a
-single host call, which removes that overhead.
+medium scenes the device finishes each one faster than Python can launch the
+next. A graph records the frame's launches once and replays them with a
+single host call on CPU or CUDA, which removes that overhead.
 
 Capture a simulation frame
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -281,8 +281,8 @@ initialization happen outside the graph. Keep the captured arrays, contacts,
 and solver alive for as long as you replay the graph.
 
 The loop below takes a finalized :class:`Model`. It uses
-:class:`~solvers.SolverSemiImplicit`, captures a full frame on CUDA, and steps
-eagerly on CPU.
+:class:`~solvers.SolverSemiImplicit` and captures a full frame on CPU or CUDA.
+CPU graphs use Warp's experimental API Capture backend.
 
 .. testsetup:: performance-loop
 
@@ -312,7 +312,7 @@ eagerly on CPU.
             self.solver = newton.solvers.SolverSemiImplicit(model)
 
             self.graph = None
-            if use_graph and model.device.is_cuda:
+            if use_graph:
                 self.simulate()  # warm-up
                 with wp.ScopedCapture(device=model.device) as capture:
                     self.simulate()
@@ -403,9 +403,9 @@ To branch or loop on simulation results, use :func:`warp.capture_if` or
 :func:`warp.capture_while`. These read their condition from a device array on
 each replay. The branch bodies are still recorded once. The experimental
 :class:`CollisionSubstepScheduler` uses this to decide when to run collision
-detection. Conditional graph nodes require CUDA 12.4 or newer. Outside
-capture, these functions copy the condition to the host, which synchronizes
-the device.
+detection. These conditionals work in CPU graphs; on CUDA they require CUDA
+12.4 or newer. Outside capture, these functions evaluate the condition on the
+host, synchronizing CUDA execution when necessary.
 
 Some components have their own capture requirements. See
 :ref:`solver_observables`, :ref:`actuators <stateful-actuators>`,
@@ -423,6 +423,27 @@ Some components have their own capture requirements. See
    these IDs in handle arrays, and Warp leaves those IDs unremapped.
    See the `Warp API Capture limitations
    <https://nvidia.github.io/warp/stable/user_guide/runtime.html#apic-save-load>`__.
+
+   With Warp 1.20.0 and earlier, a CPU graph that launches several overloads
+   of one generic kernel replays the overload captured last for all of these
+   launches, which writes wrong values and can write past the end of arrays
+   (`warp#2140 <https://github.com/NVIDIA/warp/issues/2140>`__). This includes
+   Newton's generic kernels: :meth:`Model.select_body_variants` and masked
+   resets of ``SolverCoupled`` launch one kernel for several data types, and so
+   do selection-view setters and getters used for several data types in one
+   graph. Capture such graphs on CUDA.
+
+   With Warp 1.20.0 and earlier, a CPU graph cannot record a copy between
+   non-contiguous arrays, such as strided or indexed views: the capture
+   raises ``NotImplementedError``. Captured Newton calls copy some caller
+   arrays, such as state arrays, so pass contiguous arrays to code that you
+   capture on CPU.
+
+   Warp 1.19's CPU graphs run mesh refits and volume rebuilds only while
+   recording, and their replays reuse the recorded result without an error.
+   On CPU, capture :meth:`SensorCamera.update() <sensors.SensorCamera.update>`
+   with deformable triangle meshes and :meth:`ParticleSurface.extract()
+   <geometry.ParticleSurface.extract>` only with Warp 1.20 or newer.
 
 .. warning::
 
@@ -488,7 +509,7 @@ Keep per-step data on the device
 Reading data back to the host, for example with ``array.numpy()``, PyTorch
 ``tensor.item()``, or ``tensor.cpu()``, makes the CPU wait until the GPU has
 finished all queued work. The GPU then sits idle while the CPU catches up and
-launches the next step. Host reads also cannot run inside a CUDA graph.
+launches the next step. Host reads also cannot run inside a graph.
 
 Where possible, process per-step data where it lives. Custom per-step logic,
 such as filtering contacts, computing rewards, or applying controls, runs best

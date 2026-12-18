@@ -679,7 +679,7 @@ add_example_batch(
 
 add_basic_example_test(
     name="basic.example_basic_heightfield",
-    devices=cuda_test_devices,
+    devices=test_devices,
     use_viewer=True,
     test_options={"num-frames": 120, "solver": "kamino"},
     test_suffix="kamino",
@@ -687,7 +687,7 @@ add_basic_example_test(
 
 add_basic_example_test(
     name="basic.example_basic_heightfield",
-    devices=cuda_test_devices,
+    devices=test_devices,
     use_viewer=True,
     test_options={"num-frames": 120, "solver": "style3d"},
     test_suffix="style3d",
@@ -703,7 +703,7 @@ add_basic_example_test(
 )
 add_basic_example_test(
     name="basic.example_basic_conveyor",
-    devices=cuda_test_devices,
+    devices=test_devices,
     use_viewer=True,
     test_options={"num-frames": 100, "solver": "kamino"},
     test_suffix="kamino",
@@ -861,7 +861,7 @@ add_example_test(
 add_example_test(
     TestCableExamples,
     name="cable.example_cable_initial_rest_pose",
-    devices=cuda_test_devices,
+    devices=test_devices,
     use_viewer=True,
     test_options={"num-frames": 120, "solver": "kamino"},
     test_suffix="kamino",
@@ -884,7 +884,7 @@ add_example_test(
 add_example_test(
     TestCableExamples,
     name="cable.example_cable_plectoneme",
-    devices=cuda_test_devices,
+    devices=test_devices,
     use_viewer=True,
     test_options={"num-frames": 20},
 )
@@ -1069,7 +1069,8 @@ def _test_robot_cartpole_capture_matches_eager(test, device):
         eager_frames = []
         for _ in range(2):
             eager.step()
-            eager_frames.append((eager.state_0.body_q.numpy(), eager.state_0.body_qd.numpy()))
+            # On the CPU, the NumPy view aliases the array.
+            eager_frames.append((eager.state_0.body_q.numpy().copy(), eager.state_0.body_qd.numpy().copy()))
 
         captured = RobotCartpoleExample(ViewerNull(num_frames=2), args)
         for frame, (eager_q, eager_qd) in enumerate(eager_frames):
@@ -1095,7 +1096,7 @@ add_function_test(
     TestRobotExamples,
     "test_robot_cartpole_capture_matches_eager",
     _test_robot_cartpole_capture_matches_eager,
-    devices=cuda_test_devices,
+    devices=test_devices,
     check_output=False,
 )
 
@@ -1126,7 +1127,7 @@ add_example_test(
 add_example_test(
     TestRobotExamples,
     name="robot.example_robot_anymal_d",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 1, "solver": "kamino"},
     use_viewer=True,
     test_suffix="kamino",
@@ -1190,7 +1191,7 @@ add_example_test(
 add_example_test(
     TestRobotExamples,
     name="robot.example_robot_omniwheel",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": MUJOCO_MODULES, "num-frames": 500},
     use_viewer=True,
 )
@@ -1376,7 +1377,7 @@ class TestMuJoCoExamples(unittest.TestCase):
 add_example_test(
     TestMuJoCoExamples,
     name="mujoco.example_mujoco_sleeping",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": MUJOCO_MODULES, "stack-count": 2, "num-frames": 300},
     use_viewer=True,
 )
@@ -1405,7 +1406,7 @@ add_example_test(
 add_example_test(
     TestSteelExamples,
     name="steel.example_steel_sleeping",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 340},
     use_viewer=True,
 )
@@ -1615,7 +1616,7 @@ add_example_test(
 add_example_test(
     TestSensorExamples,
     name="sensors.example_sensor_contact",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 160, "solver": "kamino"},
     use_viewer=True,
     test_suffix="kamino",
@@ -1840,7 +1841,7 @@ for example_name in (
     for solver in ("xpbd", "vbd"):
         add_contact_example_test(
             name=example_name,
-            devices=cuda_test_devices,
+            devices=test_devices,
             test_options={"num-frames": 60, "solver": solver},
             use_viewer=True,
             test_suffix=solver,
@@ -1860,13 +1861,13 @@ for example_name in ("contacts.example_balance_bird", "contacts.example_domino_s
 
 add_contact_example_test(
     name="contacts.example_adaptive_collision",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 45},
     use_viewer=True,
 )
 add_contact_example_test(
     name="contacts.example_adaptive_collision",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 45, "scheduler": False},
     use_viewer=True,
     test_suffix="no_scheduler",
@@ -1927,7 +1928,7 @@ add_contact_example_test(
 )
 add_contact_example_test(
     name="contacts.example_pyramid",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 120, "num-pyramids": 3, "pyramid-size": 5},
     use_viewer=True,
     expect_output_regexes=[(_PYRAMID_BUILD_OUTPUT_RE, "stdout")],
@@ -1942,7 +1943,7 @@ add_contact_example_test(
 )
 add_contact_example_test(
     name="contacts.example_pyramid",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 120, "num-pyramids": 3, "pyramid-size": 5, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
@@ -2195,7 +2196,7 @@ add_example_test(
 add_example_test(
     TestKaminoExamples,
     name="kamino.example_kamino_basic_fourbar",
-    devices=cuda_test_devices,
+    devices=test_devices,
     # Cover both orderings for dense PADMM on one representative closed loop.
     variants=[
         {"test_options": {"requires": ("pxr.Usd",), "num-frames": 120}},
@@ -2212,14 +2213,14 @@ add_example_test(
 add_example_test(
     TestKaminoExamples,
     name="kamino.example_kamino_basic_heterogeneous",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 120},
     use_viewer=True,
 )
 add_example_test(
     TestKaminoExamples,
     name="kamino.example_kamino_basic_dr_testmech",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("git", "pxr.Usd"), "num-frames": 120},
     use_viewer=True,
 )
@@ -2258,14 +2259,14 @@ add_example_test(
     test_options={"requires": ("git", "pxr.Usd"), "num-frames": 150},
     use_viewer=True,
 )
-for example_name, num_frames in (
-    ("kamino.example_kamino_robot_dr_legs", 120),
-    ("kamino.example_kamino_robot_anymal_d", 500),
+for example_name, num_frames, example_devices in (
+    ("kamino.example_kamino_robot_dr_legs", 120, test_devices),
+    ("kamino.example_kamino_robot_anymal_d", 500, cuda_test_devices),
 ):
     add_example_test(
         TestKaminoExamples,
         name=example_name,
-        devices=cuda_test_devices,
+        devices=example_devices,
         test_options={"requires": ("git", "pxr.Usd"), "num-frames": num_frames, "dynamics-solver": "lox"},
         use_viewer=True,
         test_suffix="lox",
@@ -2279,14 +2280,14 @@ class TestControllersExamples(unittest.TestCase):
 add_example_test(
     TestControllersExamples,
     name="controllers.example_controller_joint_impedance_heterogeneous",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": MUJOCO_MODULES, "num-frames": 120},
     use_viewer=True,
 )
 add_example_test(
     TestControllersExamples,
     name="controllers.example_controller_joint_impedance_heterogeneous",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"num-frames": 360, "solver": "kamino"},
     use_viewer=True,
     test_suffix="kamino",
@@ -2301,7 +2302,7 @@ add_example_test(
 add_example_test(
     TestControllersExamples,
     name="controllers.example_controller_differential_ik",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("pxr.Usd", "trimesh", "collada"), "num-frames": 100},
     use_viewer=True,
 )
@@ -2324,13 +2325,12 @@ add_example_test(
 add_example_test(
     TestUSDDependentExamples,
     name="surface_gripper.example_surface_gripper",
-    devices=cuda_test_devices,
+    devices=test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 120},
     use_viewer=True,
 )
 for example_name in (
     "contacts.example_contacts_rj45_plug",
-    "vbd.example_vbd_rigid_rigid_contact",
     "vbd.example_vbd_soft_rigid_contact",
     "vbd.example_vbd_soft_rigid_mix_contact",
 ):
@@ -2341,6 +2341,15 @@ for example_name in (
         test_options={"requires": ("pxr.Usd",)},
         use_viewer=True,
     )
+
+add_example_test(
+    TestUSDDependentExamples,
+    name="vbd.example_vbd_rigid_rigid_contact",
+    devices=test_devices,
+    test_options={"requires": ("pxr.Usd",)},
+    test_options_cpu={"num-frames": 300},
+    use_viewer=True,
+)
 
 
 class TestAutoDiscoveredExamples(unittest.TestCase):

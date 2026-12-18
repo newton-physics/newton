@@ -16,6 +16,7 @@ import warp as wp
 import newton
 from newton import ModelFlags
 from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
 
@@ -197,12 +198,10 @@ class TestMuJoCoForceProperties(unittest.TestCase):
     def test_inertial_and_reference_updates_preserve_pending_limit_parameters(self):
         """Recompute limits from published parameters until a force notification arrives."""
         for cpu in (True, False):
-            if not cpu and not wp.get_cuda_device_count():
-                continue
             for mode in (SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_RAW, SOLREF_MODE_MJCF_DEFAULT):
                 for flag in (ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES, ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES):
                     with self.subTest(cpu=cpu, mode=mode, flag=flag):
-                        models = [_make_model(worlds=1, device="cpu" if cpu else "cuda:0") for _ in range(2)]
+                        models = [_make_model(worlds=1, device="cpu" if cpu else None) for _ in range(2)]
                         for model in models:
                             model.joint_limit_ke.fill_(100.0)
                             model.joint_limit_kd.fill_(10.0)
@@ -309,18 +308,16 @@ class TestMuJoCoForceProperties(unittest.TestCase):
                     solver.notify_model_changed(ModelFlags.ACTUATOR_PROPERTIES)
                     np.testing.assert_array_equal(solver.mjw_model.dof_armature.numpy(), armature)
 
-    def _cuda_device(self):
-        """Skip capture tests when no CUDA device with a mempool is available."""
-        if wp.get_cuda_device_count() == 0:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        device = wp.get_cuda_device(0)
-        if not wp.is_mempool_enabled(device):
+    def _capture_device(self):
+        """Return the default device, skipping CUDA devices without a mempool."""
+        device = wp.get_device()
+        if not is_graph_capture_allocation_enabled(device):
             self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
         return device
 
     def test_captured_reference_updates_preserve_pending_armature(self):
         """Replay reference updates without publishing pending inertial or force edits."""
-        device = self._cuda_device()
+        device = self._capture_device()
         model = _make_model(device=device)
         solver = SolverMuJoCo(model, disable_contacts=True)
         armature = solver.mjw_model.dof_armature.numpy().copy()
@@ -424,7 +421,7 @@ class TestMuJoCoForceProperties(unittest.TestCase):
 
     def test_captured_force_validation_remains_pending_after_transform_update(self):
         """Defer force-limit validation through capture and transform-only updates until an eager force update."""
-        device = self._cuda_device()
+        device = self._capture_device()
         model = _make_model(device=device)
         model.mujoco.solreflimit_mode.fill_(SOLREF_MODE_RAW)
         model.mujoco.solreflimit.fill_(wp.vec2(0.02, 1.0))
@@ -458,7 +455,7 @@ class TestMuJoCoForceProperties(unittest.TestCase):
 
     def test_captured_publication_preserves_unrelated_properties(self):
         """Replay distinct world budgets while preserving unowned DOFs and cached inertia."""
-        device = self._cuda_device()
+        device = self._capture_device()
         model = _make_model(device=device)
         solver = SolverMuJoCo(model, disable_contacts=True, iterations=2)
         untouched = (
@@ -484,7 +481,8 @@ class TestMuJoCoForceProperties(unittest.TestCase):
             )
             solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         for scale in (1.0, 0.0, 3.0):
-            values.assign(np.arange(1, model.joint_dof_count + 1, dtype=np.float32) * scale)
+            budget = np.arange(1, model.joint_dof_count + 1, dtype=np.float32) * scale
+            values.assign(budget)
             solref = model.mujoco.solreffriction.numpy()
             solref[:, 0] = np.arange(1, model.joint_dof_count + 1) * -100.0
             solref[:, 1] = -10.0
@@ -500,6 +498,9 @@ class TestMuJoCoForceProperties(unittest.TestCase):
                 ("dof_solimp", model.mujoco.solimpfriction),
             ):
                 np.testing.assert_allclose(getattr(solver.mjw_model, target).numpy(), source.numpy()[mapping])
+            # The replayed kernel publishes the even DOFs' budget and leaves the odd DOFs alone.
+            np.testing.assert_array_equal(model.joint_friction.numpy()[0::2], budget[0::2])
+            np.testing.assert_array_equal(model.joint_damping.numpy()[0::2], 2.0 * budget[0::2])
             np.testing.assert_array_equal(model.joint_friction.numpy()[1::2], 0.0)
             np.testing.assert_allclose(model.joint_damping.numpy()[1::2], 0.2)
             for name in untouched:
@@ -527,9 +528,9 @@ class TestMuJoCoForceProperties(unittest.TestCase):
             "actuator_biasprm",
             "actuator_lengthrange",
         )
-        for cpu in (True, False) if wp.get_cuda_device_count() else (True,):
+        for cpu in (True, False):
             with self.subTest(cpu=cpu):
-                model = _make_model(worlds=1 if cpu else 2, device="cpu" if cpu else "cuda:0", driven=True)
+                model = _make_model(worlds=1 if cpu else 2, device="cpu" if cpu else None, driven=True)
                 model.mujoco.dof_ref.fill_(0.2)
                 reference = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
@@ -631,9 +632,9 @@ class TestMuJoCoForceProperties(unittest.TestCase):
 
     def test_matches_full_update_dynamics(self):
         """Match full-update trajectories with changing friction and damping on both backends."""
-        for cpu in (True, False) if wp.get_cuda_device_count() else (True,):
+        for cpu in (True, False):
             with self.subTest(cpu=cpu):
-                model = _make_model(worlds=1 if cpu else 2, device="cpu" if cpu else "cuda:0")
+                model = _make_model(worlds=1 if cpu else 2, device="cpu" if cpu else None)
                 flags = (
                     ModelFlags.JOINT_DOF_PROPERTIES,
                     ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
@@ -668,7 +669,7 @@ class TestMuJoCoForceProperties(unittest.TestCase):
 
     def test_captured_update_wakes_sleeping_worlds(self):
         """Wake sleeping worlds after a captured force parameter change."""
-        device = self._cuda_device()
+        device = self._capture_device()
         model = _make_model(device=device)
         sleep_policy = model.mujoco.sleep_policy.numpy()
         sleep_policy[::2] = int(SolverMuJoCo.SleepPolicy.INIT)
@@ -684,7 +685,7 @@ class TestMuJoCoForceProperties(unittest.TestCase):
 
     def test_captured_publication_and_step_match_full_notification(self):
         """Consume changing friction budgets in the same graph as the simulation step."""
-        device = self._cuda_device()
+        device = self._capture_device()
         model = _make_model(worlds=2, dofs=1, device=device)
         reference = SolverMuJoCo(model, disable_contacts=True, iterations=10)
         captured = SolverMuJoCo(model, disable_contacts=True, iterations=10)
@@ -707,7 +708,10 @@ class TestMuJoCoForceProperties(unittest.TestCase):
             model.joint_friction.assign(budget)
             reference.notify_model_changed(ModelFlags.JOINT_DOF_PROPERTIES)
             reference.step(state_in, reference_out, control, None, 0.005)
+            # The replay must copy the budget itself, so overwrite its destination first.
+            model.joint_friction.fill_(5.0)
             wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(model.joint_friction.numpy(), np.array(values, dtype=np.float32))
             for field in ("joint_q", "joint_qd"):
                 np.testing.assert_allclose(
                     getattr(captured_out, field).numpy(),

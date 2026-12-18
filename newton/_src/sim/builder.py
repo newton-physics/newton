@@ -1412,10 +1412,10 @@ class ModelBuilder:
         """The narrow band distance range (inner, outer) for primitive SDF computation."""
         sdf_target_voxel_size: float | None = None
         """Target voxel size [m] for primitive texture SDF generation.
-        See :meth:`configure_sdf` for supported shapes and CUDA requirements."""
+        See :meth:`configure_sdf` for supported shapes."""
         sdf_max_resolution: int | None = None
         """Maximum dimension for sparse SDF grid (must be divisible by 8).
-        See :meth:`configure_sdf` for supported shapes and CUDA requirements."""
+        See :meth:`configure_sdf` for supported shapes."""
         force_sdf: bool = False
         """If True, :meth:`ModelBuilder.finalize` builds a volume SDF for this mesh/convex shape even
         when neither ``sdf_max_resolution`` nor ``sdf_target_voxel_size`` is set (built at the default
@@ -1470,14 +1470,14 @@ class ModelBuilder:
         ) -> None:
             """Configure texture SDF generation and hydroelastic contact.
 
-            Primitive texture SDFs require CUDA and are generated for hydroelastic
+            Primitive texture SDFs are generated on CPU or CUDA for hydroelastic
             shape contacts on spheres, boxes, capsules, cylinders, cones, and ellipsoids.
             Outside hydroelastic mode, only boxes honor explicit resolution requests,
             with either shape or particle collisions enabled.
 
             Particle and full-surface contacts with these primitives use analytic
             distances and do not need textures. Leave :attr:`sdf_max_resolution` and
-            :attr:`sdf_target_voxel_size` unset for CPU particle-only models.
+            :attr:`sdf_target_voxel_size` unset for particle-only models.
 
             Args:
                 max_resolution: Maximum dimension for sparse SDF grid (must be divisible by 8).
@@ -16746,38 +16746,10 @@ class ModelBuilder:
 
             # ---------------------
             # Compute and compact texture SDF resources (shared table + per-shape index indirection)
-            is_gpu = current_device.is_cuda
-
             collidable_sdf_mask = (shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0
             hydro_collidable_mask = ((shape_flags_arr & ShapeFlags.HYDROELASTIC) != 0) & (
                 (shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0
             )
-            has_mesh_sdf = any(
-                self.shape_source[idx] is not None and getattr(self.shape_source[idx], "sdf", None) is not None
-                for idx in collidable_mesh_indices.tolist()
-            )
-            # Catch meshes whose SDF is still deferred (built during finalize) so
-            # the CPU-runs-into-build_sdf path also raises here, not deeper down.
-            collidable_box_sdf_indices = np.flatnonzero(collidable_sdf_mask & (shape_type_arr == GeoType.BOX))
-            has_deferred_mesh_sdf = any(
-                generated_shape_sources[idx] is not None
-                and getattr(generated_shape_sources[idx], "sdf", None) is None
-                and (
-                    self.shape_sdf_max_resolution[idx] is not None or self.shape_sdf_target_voxel_size[idx] is not None
-                )
-                for idx in collidable_mesh_indices.tolist()
-            ) or any(
-                self.shape_sdf_max_resolution[idx] is not None or self.shape_sdf_target_voxel_size[idx] is not None
-                for idx in collidable_box_sdf_indices.tolist()
-            )
-            has_hydroelastic_shapes = bool(np.any(hydro_collidable_mask))
-            if (has_mesh_sdf or has_deferred_mesh_sdf or has_hydroelastic_shapes) and not is_gpu:
-                raise ValueError(
-                    "Building texture SDFs requires a CUDA-capable GPU device. "
-                    "The texture SDF build path uses wp.Volume.allocate_by_tiles "
-                    "and wp.Texture3D, which are CUDA-only."
-                )
-
             from ..geometry.sdf_texture import (  # noqa: PLC0415
                 QuantizationMode,
                 TextureSDFData,
@@ -16886,6 +16858,18 @@ class ModelBuilder:
                             # Let force_sdf build a texture below when only legacy volume data exists.
                             continue
                         coarse_texture = getattr(mesh_sdf, "_coarse_texture", None)
+                        texture_data = mesh_sdf.to_texture_kernel_data()
+                        if texture_data is not None:
+                            for resource in (
+                                coarse_texture,
+                                getattr(mesh_sdf, "_subgrid_texture", None),
+                                texture_data.subgrid_start_slots,
+                            ):
+                                if resource is not None and resource.device != current_device:
+                                    raise ValueError(
+                                        f"Shape {i} has an SDF on {resource.device}, but the model device is "
+                                        f"{current_device}. Rebuild or load the SDF on the model device."
+                                    )
                         if coarse_texture is not None and (
                             (coarse_texture.num_channels == 2) != sdf_texture_paired_samples
                         ):

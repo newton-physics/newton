@@ -53,19 +53,18 @@ def test_semi_implicit_revolute_winding(test, device):
             test.assertAlmostEqual(float(state.joint_qd.numpy()[0]), sign * 2.0, delta=1.0e-5)
 
     # Capture must replay the state transition, including its winding update.
-    if device.is_cuda:
-        state, output = model.state(), model.state()
-        state.joint_q.fill_(6.27)
-        state.joint_qd.fill_(2.0)
-        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-        with wp.ScopedCapture(device=device) as capture:
-            state.clear_forces()
-            solver.step(state, output, control, None, 0.01)
-            output.clear_forces()
-            solver.step(output, state, control, None, 0.01)
-        for _ in range(10):
-            wp.capture_launch(capture.graph)
-        test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 6.67, delta=3.0e-5)
+    state, output = model.state(), model.state()
+    state.joint_q.fill_(6.27)
+    state.joint_qd.fill_(2.0)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    with wp.ScopedCapture(device=device) as capture:
+        state.clear_forces()
+        solver.step(state, output, control, None, 0.01)
+        output.clear_forces()
+        solver.step(output, state, control, None, 0.01)
+    for _ in range(10):
+        wp.capture_launch(capture.graph)
+    test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 6.67, delta=3.0e-5)
 
     # A finite limit beyond one turn must use the same continuous coordinate.
     model.joint_limit_upper.fill_(6.5)

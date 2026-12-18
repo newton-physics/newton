@@ -13,7 +13,7 @@ but adds:
   a per-block ``tile_pattern`` so that tiles which are guaranteed to be zero
   are skipped. The mask itself is built on the GPU from the permuted ``A`` and
   then inflated by a classical block symbolic Cholesky fill-in step - both
-  steps are CUDA-graph capturable (fixed launch dimensions).
+  steps are graph-capturable (fixed launch dimensions).
 
 The caller-facing wrapper (:class:`llt_blocked_rcm_solver.LLTBlockedRCMSolver`)
 hides all of this behind the same public API as :class:`LLTBlockedSolver`.

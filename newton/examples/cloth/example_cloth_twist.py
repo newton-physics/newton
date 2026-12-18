@@ -122,7 +122,7 @@ class Example:
 
         # group related attributes by prefix
         self.sim_time = 0.0
-        self.sim_substeps = 10  # must be an even number when using CUDA Graph
+        self.sim_substeps = 10  # must be an even number when using graph capture
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.iterations = 4

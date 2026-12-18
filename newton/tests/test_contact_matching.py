@@ -18,7 +18,7 @@ from newton._src.geometry.contact_data import (
 )
 from newton._src.geometry.contact_match import _CLAIM_SENTINEL, MATCH_BROKEN, MATCH_NOT_FOUND, ContactMatcher
 from newton._src.geometry.contact_sort import ContactSorter
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
 class TestContactMatching(unittest.TestCase):
@@ -226,7 +226,7 @@ def test_reset_rejects_invalid_world_masks(test, device):
                 pipeline.reset_contact_matching(wp.zeros(3, dtype=wp.bool, device="cpu"))
 
 
-def test_reset_accumulates_live_mask_during_cuda_graph_replay(test, device):
+def test_reset_accumulates_live_mask_during_graph_replay(test, device):
     """Accumulate the current device mask each time a reset graph is replayed."""
     with wp.ScopedDevice(device):
         _model, _state, pipeline, _contacts = _build_two_world_contact_scene(device)
@@ -501,17 +501,13 @@ def test_save_empty_history_with_more_worlds_than_capacity(test, device):
             )
 
             save()
-            if wp.get_device(device).is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
-                    save()
+            with wp.ScopedCapture(device=device) as capture:
+                save()
             for raw_count in (0, capacity + 1):
                 count.fill_(raw_count)
                 matcher._reset_world_mask.fill_(True)
                 matcher._prev_count.fill_(7)
-                if wp.get_device(device).is_cuda:
-                    wp.capture_launch(capture.graph)
-                else:
-                    save()
+                wp.capture_launch(capture.graph)
                 test.assertEqual(int(matcher.prev_contact_count.numpy()[0]), min(raw_count, capacity))
                 np.testing.assert_array_equal(matcher._prev_frame.numpy(), (17, 9))
                 test.assertFalse(matcher._reset_world_mask.numpy().any())
@@ -845,7 +841,7 @@ def test_match_generation_names_the_matched_buffer(test, device):
         test.assertEqual(_match_generation(first), -1, "a full reset drops the previous frame")
 
 
-def test_match_generation_follows_cuda_graph_replay(test, device):
+def test_match_generation_follows_graph_replay(test, device):
     """Keep the matched-set report on the device, so alternating captured passes stay correct."""
     with wp.ScopedDevice(device):
         model, state = _build_simple_scene(device)
@@ -1462,7 +1458,7 @@ def test_sticky_rotated_witness_within_threshold_replayed(test, device):
             )
 
 
-def test_sticky_rotated_witness_cuda_graph(test, device):
+def test_sticky_rotated_witness_graph(test, device):
     """Reject stale witnesses during graph replay and retain fresh geometry for the next replay."""
     for plane_first in (True, False):
         with test.subTest(plane_first=plane_first):
@@ -1557,7 +1553,6 @@ def test_sticky_disabled_no_sticky_buffers(test, device):
 # ---------------------------------------------------------------------------
 
 devices = get_test_devices()
-cuda_devices = get_cuda_test_devices()
 
 add_function_test(
     TestContactMatching, "test_first_frame_all_not_found", test_first_frame_all_not_found, devices=devices
@@ -1591,9 +1586,9 @@ add_function_test(
 )
 add_function_test(
     TestContactMatching,
-    "test_reset_accumulates_live_mask_during_cuda_graph_replay",
-    test_reset_accumulates_live_mask_during_cuda_graph_replay,
-    devices=cuda_devices,
+    "test_reset_accumulates_live_mask_during_graph_replay",
+    test_reset_accumulates_live_mask_during_graph_replay,
+    devices=devices,
 )
 add_function_test(TestContactMatching, "test_new_contact_detection", test_new_contact_detection, devices=devices)
 add_function_test(
@@ -1669,9 +1664,9 @@ add_function_test(
 )
 add_function_test(
     TestContactMatching,
-    "test_match_generation_follows_cuda_graph_replay",
-    test_match_generation_follows_cuda_graph_replay,
-    devices=cuda_devices,
+    "test_match_generation_follows_graph_replay",
+    test_match_generation_follows_graph_replay,
+    devices=devices,
 )
 # The narrow phase prints an expected overflow warning.
 add_function_test(
@@ -1747,9 +1742,9 @@ add_function_test(
 )
 add_function_test(
     TestContactMatchingSticky,
-    "test_sticky_rotated_witness_cuda_graph",
-    test_sticky_rotated_witness_cuda_graph,
-    devices=cuda_devices,
+    "test_sticky_rotated_witness_graph",
+    test_sticky_rotated_witness_graph,
+    devices=devices,
 )
 
 add_function_test(
@@ -1760,9 +1755,9 @@ add_function_test(
 )
 add_function_test(
     TestContactMatchingSticky,
-    "test_sticky_common_translation_cuda_graph",
+    "test_sticky_common_translation_graph",
     partial(test_sticky_common_translation, use_capture=True),
-    devices=cuda_devices,
+    devices=devices,
 )
 add_function_test(
     TestContactMatchingSticky,

@@ -15,7 +15,6 @@ from newton.solvers.experimental.coupled import ModelView, SolverCoupled
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
-    get_cuda_test_devices,
     get_test_devices,
     requires,
 )
@@ -771,7 +770,7 @@ def test_angular_spring_quaternion_sign_and_preload(test, device):
 
 
 @requires(*MUJOCO_MODULES)
-def test_cuda_graph_runtime_updates(test, device):
+def test_graph_runtime_updates(test, device):
     """Apply core spring updates to already captured solver steps."""
     for solver_cls in (SolverFeatherstone, SolverSemiImplicit, SolverMuJoCo, SolverSteel):
         with test.subTest(solver=solver_cls.__name__):
@@ -805,9 +804,9 @@ add_function_test(
 )
 add_function_test(
     TestJointSpringDynamics,
-    "test_cuda_graph_runtime_updates",
-    test_cuda_graph_runtime_updates,
-    devices=get_cuda_test_devices(),
+    "test_graph_runtime_updates",
+    test_graph_runtime_updates,
+    devices=get_test_devices(),
 )
 
 

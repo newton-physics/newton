@@ -11,6 +11,7 @@ from newton._src.core import quat_between_axes
 from newton._src.geometry.contact_data import ContactData, contact_passes_gap_check
 from newton._src.sim.collide import ContactWriterData, write_contact, write_contact_speculative
 from newton._src.solvers.semi_implicit.kernels_contact import eval_body_contact_forces
+from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -179,18 +180,20 @@ def test_shapes_on_plane(test, device, solver_fn):
         collision_pipeline = newton.CollisionPipeline(model)
         contacts = collision_pipeline.contacts()
 
-    use_cuda_graph = device.is_cuda and wp.is_mempool_enabled(device)
+    # Native MuJoCo steps on the host, which a graph can't record.
+    native_mujoco = isinstance(solver, newton.solvers.SolverMuJoCo) and solver.use_mujoco_cpu
+    use_graph = not native_mujoco and is_graph_capture_allocation_enabled(device)
     # Increased substeps for better stability (more substeps = smaller time steps = more stable)
     # More substeps help reduce contact oscillations
     substeps = 30  # Increased from 10 for better contact stability
     sim_dt = 1.0 / 60.0
-    if use_cuda_graph:
+    if use_graph:
         with wp.ScopedCapture(device) as capture:
             simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, sim_dt, substeps)
         graph = capture.graph
 
     for _ in range(120):
-        if use_cuda_graph:
+        if use_graph:
             wp.capture_launch(graph)
         else:
             simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, sim_dt, substeps)

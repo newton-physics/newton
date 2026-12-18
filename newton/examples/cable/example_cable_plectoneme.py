@@ -49,7 +49,7 @@ def _drive_endpoints_kernel(
 ):
     # Counter-twist: split the total end-to-end twist symmetrically. The angle
     # lives in a device array so the simulate() loop can be captured into a
-    # CUDA graph and replayed with the angle updated from the host each frame.
+    # graph and replayed with the angle updated from the host each frame.
     angle = twist_angle[0]
     root_axis = wp.quat_rotate(root_rest_rot, wp.vec3(0.0, 0.0, 1.0))
     tip_axis = wp.quat_rotate(tip_rest_rot, wp.vec3(0.0, 0.0, 1.0))
@@ -227,7 +227,7 @@ class Example:
         self.state_1.body_q.assign(body_q_np)
 
         # End-to-end twist angle, kept in a device array so the simulate() loop
-        # can be captured into a CUDA graph and replayed with a host update.
+        # can be captured into a graph and replayed with a host update.
         self.twist_angle = wp.array([0.0], dtype=wp.float32, device=self.model.device)
         # End-to-end twist rate over the current frame, which drives the Kamino endpoints.
         self.twist_rate = wp.array([0.0], dtype=wp.float32, device=self.model.device)
@@ -313,13 +313,10 @@ class Example:
     # Simulation loop
     # ------------------------------------------------------------------
     def capture(self) -> None:
-        """Capture the substep loop into a CUDA graph for fast replay."""
-        if self.solver.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
-        else:
-            self.graph = None
+        """Capture the substep loop into a graph for fast replay."""
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     def simulate(self) -> None:
         for _ in range(self.sim_substeps):

@@ -1073,7 +1073,7 @@ present; registered callbacks still run. Unsupported calls raise an
 for richer interfaces.
 
 Bind each layer's model with ``activate()`` and ``set_model()`` before capturing
-its CUDA graph, and call ``apply_forces(state)`` for that active layer during
+its graph, and call ``apply_forces(state)`` for that active layer during
 capture. Picking uses device state, so picks made later in the browser take
 effect on graph replay. ``clear_all_layers()`` restores the default Viser camera
 when switching examples; clearing one layer preserves the current view.
@@ -1403,7 +1403,7 @@ Evaluate the current positions and normals for a state:
    points = visuals.get_points(visual_index)
 
 Allocate once and reuse the output. Update it before reading; it does not track
-which state is current. Allocate the output before CUDA capture and replay
+which state is current. Allocate the output before graph capture and replay
 before consuming the result. Call ``visuals.wait()`` when consuming on another
 stream. Finish reads before the next update overwrites the buffers. Allocate
 separate outputs for simultaneous snapshots. Skinning is not differentiable.

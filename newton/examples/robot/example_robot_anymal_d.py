@@ -149,11 +149,9 @@ class Example:
         self.capture()
 
     def capture(self):
-        self.graph = None
-        if self.device.is_cuda:
-            with wp.ScopedCapture() as capture:
-                self.simulate()
-            self.graph = capture.graph
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
 
     # simulate() performs one frame's worth of updates
     def simulate(self):
@@ -206,9 +204,8 @@ class Example:
             "all bodies are above the ground",
             lambda q, qd: q[2] > -0.006,
         )
-        # Only check velocities on CUDA where we run 500 frames (enough time to settle)
-        # On CPU we only run 10 frames and the robot is still falling (~0.65 m/s)
-        if self.device.is_cuda:
+        # The robot lands within the first second of simulated time, so shorter runs skip this check.
+        if self.sim_time >= 1.0:
             # Relaxed from 0.1 - collision pipeline has residual velocities up to ~0.2
             newton.examples.test_body_state(
                 self.model,

@@ -193,7 +193,8 @@ class Example:
         self.capture()
 
     def capture(self):
-        self.graph = _capture_frame_graph(self.model, self.simulate)
+        # SolverImplicitMPM supports whole-step capture on CUDA only.
+        self.graph = _capture_frame_graph(self.model, self.simulate, enabled=self.model.device.is_cuda)
 
     def simulate(self):
         self.state_0.clear_forces()
