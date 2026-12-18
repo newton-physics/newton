@@ -30,12 +30,14 @@ from newton._src.geometry.sdf_hydroelastic import (
     pack_hydro_voxel_record,
     unpack_hydro_voxel_coords,
     vec8f,
+    verify_collision_step,
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
+    StdOutCapture,
     add_function_test,
     capture_with_cuda_driver,
     get_selected_cuda_test_devices,
@@ -3933,6 +3935,36 @@ def test_buffer_overflow_warning(test, device):
         hydro._warn_buffer_overflow()
 
 
+def test_buffer_overflow_warning_hashtable_peak(test, device):
+    """Keep the worst pass even when the reducer clears its counter before the next host poll."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=False, total_num_active_tiles=256)
+    zero = wp.zeros(1, dtype=wp.int32, device=device)
+    failures = wp.zeros_like(zero)
+    capture = StdOutCapture()
+    capture.begin()
+    try:
+        for count in (5, 2, 0):
+            failures.fill_(count)
+            wp.launch(
+                verify_collision_step,
+                dim=1,
+                inputs=[zero, 1] * 5 + [zero, zero, 1, 0, zero, 1, failures, zero, 1],
+                outputs=[hydro._stage_count_peak],
+                device=device,
+            )
+    finally:
+        # The kernel also prints an immediate diagnostic for each failed pass.
+        output = capture.end()
+    test.assertIn("reduction hashtable full: 5 insert failures", output)
+    test.assertIn("reduction hashtable full: 2 insert failures", output)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"hashtable insert failures \(5\)"):
+        hydro._warn_buffer_overflow()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hydro._warn_buffer_overflow()
+    test.assertEqual(caught, [], "The next poll must not repeat the warning")
+
+
 def _box_stack_worlds(device, world_count, resolution):
     """Replicate a world of one box resting 5 mm deep on another, with flat hydroelastic faces."""
     world = newton.ModelBuilder()
@@ -4046,6 +4078,13 @@ add_function_test(
     "test_deterministic_iso_voxel_buffer_uses_estimate",
     test_deterministic_iso_voxel_buffer_uses_estimate,
     devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warning_hashtable_peak",
+    test_buffer_overflow_warning_hashtable_peak,
+    devices=["cpu"],
+    check_output=False,  # The test captures and checks the device diagnostics itself.
 )
 add_function_test(
     TestHydroelastic,
