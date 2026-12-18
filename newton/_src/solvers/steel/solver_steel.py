@@ -4009,12 +4009,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                     raise ValueError(f"SolverSteel: armature of MuJoCo actuator {row} on a FREE joint is not supported")
                 mass_matrix[art, indices, indices] += inertia
         # MuJoCo resolves against tendon armature too, which SolverSteel does not apply in its step, so no gain matches
-        # both; a driven articulation with tendon armature is rejected.
+        # both; an articulation with a gain to resolve and tendon armature is rejected.
         tendon_armature = getattr(attrs, "tendon_armature", None)
         if int(model.custom_frequency_counts.get("mujoco:tendon", 0)) and tendon_armature is not None:
-            driven = {
-                int(joint_articulation[np.searchsorted(joint_qd_start, d, side="right") - 1]) for _, d, _ in drives
-            }
+            driven = set()
+            for _, base_dof, _ in drives:
+                joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
+                dofs = [base_dof]
+                if joint_type[joint] == JointType.BALL:
+                    dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
+                if any(not kinematic[d] and mode[d] == int(JointTargetMode.POSITION) and kd[d] == 0.0 for d in dofs):
+                    driven.add(int(joint_articulation[joint]))
             driven.discard(-1)
             tendon_armature = tendon_armature.numpy()
             tendon_type = attrs.tendon_type.numpy()
