@@ -116,7 +116,7 @@ class Example:
 
         self.model = builder.finalize()
 
-        mpm_config = SolverImplicitMPM.Config()
+        mpm_config = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_config.voxel_size = voxel_size
         mpm_config.grid_type = "fixed"
         mpm_config.grid_padding = 50
@@ -316,6 +316,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
         newton.examples.add_coupled_view_args(parser)
         _add_rigid_solver_arg(parser)
         parser.add_argument(

@@ -40,7 +40,7 @@ class Example:
         builder.add_ground_plane()
         self.model = builder.finalize()
 
-        mpm_options = SolverImplicitMPM.Config()
+        mpm_options = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_options.voxel_size = args.voxel_size
 
         # Initialize MPM solver
@@ -137,6 +137,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
         parser.add_argument("--voxel-size", "-dx", type=float, default=0.1)
         parser.add_argument("--points-per-particle", "-ppp", type=float, default=8)
         return parser

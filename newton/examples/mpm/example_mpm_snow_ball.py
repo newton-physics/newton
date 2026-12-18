@@ -381,6 +381,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
 
         # Scene configuration
         parser.add_argument("--gravity", type=float, nargs=3, default=[0, 0, -9.81])
