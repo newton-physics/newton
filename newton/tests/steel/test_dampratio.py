@@ -151,11 +151,11 @@ def test_ball_drive_with_its_first_axis_off_consumes_the_ratio(test, device):
             mode[0] = int(newton.JointTargetMode.NONE)
             model.joint_target_mode.assign(mode)
             first(model)
-            kd = model.joint_target_kd.numpy()
+            kd = model.joint_target_kd.numpy().copy()
             test.assertEqual(float(kd[0]), 0.0)
             test.assertTrue(np.all(kd[1:] > 0.0))
             np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -kd[2], rtol=1e-6)
-            resolved.append(kd)
+            resolved.append(kd.copy())
             kd[1] = 0.0
             model.joint_target_kd.assign(kd)
             SolverSteel(model)
