@@ -5591,7 +5591,8 @@ class ModelBuilder:
                 welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
                 ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
-                bodies becomes :meth:`add_body_collision_filter_pair`. Joint equalities are always preserved this way.
+                bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+                always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
