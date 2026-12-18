@@ -134,6 +134,7 @@ class Collision:
         contacts: Contacts,
         body_q_0: wp.array[wp.transform],
         body_q_1: wp.array[wp.transform],
+        body_qd_0: wp.array[wp.spatial_vector],
         particle_q: wp.array[wp.vec3],
         particle_forces: wp.array[wp.vec3],
         particle_q_prev: wp.array[wp.vec3],
@@ -152,6 +153,7 @@ class Collision:
             contacts: Contact data structure containing contact information.
             body_q_0: Current body transform
             body_q_1: Next body transform
+            body_qd_0: Current body velocities used when collider poses are held fixed.
             particle_q: Current position
             particle_forces: Output array for computed contact forces.
             particle_q_prev: Previous positions for velocity-based damping.
@@ -215,7 +217,15 @@ class Collision:
             return
 
         self.eval_body_contacts(
-            dt, contacts, body_q_0, body_q_1, particle_q, particle_q_prev, particle_forces, self.contact_hessian_diags
+            dt,
+            contacts,
+            body_q_0,
+            body_q_1,
+            body_qd_0,
+            particle_q,
+            particle_q_prev,
+            particle_forces,
+            self.contact_hessian_diags,
         )
 
     def eval_body_contacts(
@@ -224,6 +234,7 @@ class Collision:
         contacts: Contacts,
         body_q_0: wp.array[wp.transform],
         body_q_1: wp.array[wp.transform],
+        body_qd_0: wp.array[wp.spatial_vector],
         particle_q: wp.array[wp.vec3],
         particle_q_prev: wp.array[wp.vec3],
         particle_forces: wp.array[wp.vec3] | None,
@@ -257,7 +268,7 @@ class Collision:
                 self.model.shape_body,
                 body_q_1 if self.integrate_with_external_rigid_solver else body_q_0,
                 body_q_0 if self.integrate_with_external_rigid_solver else None,
-                self.model.body_qd,
+                body_qd_0,
                 self.model.body_com,
                 contacts.soft_contact_shape,
                 contacts.soft_contact_body_pos,
