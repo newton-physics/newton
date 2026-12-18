@@ -300,6 +300,23 @@ def test_rejected_retry_applies_the_rest_of_the_notification(test, device):
     np.testing.assert_array_equal(solver._body_I_m.numpy(), fresh._body_I_m.numpy())
 
 
+def test_free_joint_target_stays_out_of_the_resolution(test, device):
+    """Leave a FREE joint target and its armature out, as SolverMuJoCo builds no actuator on a FREE joint."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = _FLOATING.replace("<freejoint/>", '<freejoint name="root"/>').replace(
+        "<actuator>", '<actuator><position joint="root" kp="0" dampratio="1" armature="0.2"/>'
+    )
+    models = [_model(xml, device) for _ in range(2)]
+    SolverSteel(models[0])
+    with test.assertWarnsRegex(newton.NewtonWarning, "cannot create actuators on free joints"):
+        SolverMuJoCo(models[1], disable_contacts=True)
+    kd = models[0].joint_target_kd.numpy()
+    np.testing.assert_array_equal(kd[:6], 0.0)
+    np.testing.assert_allclose(kd[-1], models[1].joint_target_kd.numpy()[-1], rtol=1e-5)
+    test.assertEqual(float(models[0].mujoco.actuator_biasprm.numpy()[0, 2]), 1.0)
+
+
 def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
     """A start pose away from qpos0 does not change the gains, which match SolverMuJoCo's on a twin model."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -450,6 +467,7 @@ for _name, _func in (
         "test_rejected_retry_applies_the_rest_of_the_notification",
         test_rejected_retry_applies_the_rest_of_the_notification,
     ),
+    ("test_free_joint_target_stays_out_of_the_resolution", test_free_joint_target_stays_out_of_the_resolution),
     ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
 ):

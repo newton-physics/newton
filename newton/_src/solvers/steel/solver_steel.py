@@ -1787,9 +1787,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
       does, from the joint-space inertia at MuJoCo's ``qpos0`` with kinematic DOFs held fixed.
-      Gains on BALL and FREE DOFs are resolved for :class:`~newton.solvers.SolverMuJoCo` and not
-      applied by SolverSteel. A ratio left pending on a kinematic DOF is resolved when a
-      ``BODY_PROPERTIES`` notification makes that DOF dynamic.
+      Gains on BALL DOFs are resolved for :class:`~newton.solvers.SolverMuJoCo` and not applied by
+      SolverSteel; neither solver drives a FREE joint, so its targets keep their ratio. A ratio left
+      pending on a kinematic DOF is resolved when a ``BODY_PROPERTIES`` notification makes that DOF dynamic.
       :attr:`~newton.Model.joint_armature` is applied. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
       integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
@@ -3918,18 +3918,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         trnid = attrs.actuator_trnid.numpy()
         ctrl_type = attrs.ctrl_type.numpy() if getattr(attrs, "ctrl_type", None) is not None else None
         joint_qd_start = model.joint_qd_start.numpy()
+        joint_type = model.joint_type.numpy()
         mode = model.joint_target_mode.numpy()
         ke = model.joint_target_ke.numpy().astype(np.float64)
         kd = model.joint_target_kd.numpy().copy()
         kinematic = self._kinematic_dof_mask_host
 
-        # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row.
+        # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row,
+        # and none on a FREE joint.
         targets: dict[tuple[int, bool], int] = {}
         for row in np.flatnonzero(
             (ctrl_source == SolverMuJoCo.CtrlSource.JOINT_TARGET) & (trntype == SolverMuJoCo.TrnType.JOINT)
         ):
             dof = int(trnid[row, 0])
             if 0 <= dof < model.joint_dof_count:
+                if joint_type[int(np.searchsorted(joint_qd_start, dof, side="right")) - 1] == JointType.FREE:
+                    continue
                 velocity = ctrl_type is not None and ctrl_type[row] == SolverMuJoCo.CtrlType.VELOCITY
                 targets[dof, velocity] = row
 
@@ -3951,7 +3955,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_label = list(getattr(model, "joint_label", None) or ())
         # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
         # A free root's pose does not change the inertia its descendants' DOFs see.
-        joint_type = model.joint_type.numpy()
         joint_q_start = model.joint_q_start.numpy()
         q0 = model.joint_q.numpy().copy()
         for joint in range(model.joint_count):
@@ -4074,9 +4077,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inverse_weight[art] = (dof_start, w)
             dof_start, w = inverse_weight[art]
             # An MJCF hinge or slide drives one DOF, also inside a combined Newton joint; the
-            # importer drives every axis of a ball or free joint with the same gains.
+            # importer drives every axis of a ball joint with the same gains.
             dofs = [base_dof]
-            if joint_type[joint] in (JointType.BALL, JointType.FREE):
+            if joint_type[joint] == JointType.BALL:
                 dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
             consumed_dof = None
             for dof in dofs:
