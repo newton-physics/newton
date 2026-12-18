@@ -529,6 +529,7 @@ class FastExampleContactSdfWavesCollide(_ExampleCollideBenchmark):
         ):
             raise SkipNotImplemented
         super().setup()
+        fused_count = int(self.contacts.rigid_contact_count.numpy()[0])
         # Rebuild the example's pipeline with waves; release the old one first so two never coexist.
         example = self.example
         self.pipeline = self.contacts = self.graph = example.collision_pipeline = example.contacts = None
@@ -550,7 +551,9 @@ class FastExampleContactSdfWavesCollide(_ExampleCollideBenchmark):
         self.graph = capture.graph
         # Keep one-time device work out of the samples.
         wp.capture_launch(self.graph)
-        wp.synchronize_device()
+        wave_count = int(self.contacts.rigid_contact_count.numpy()[0])
+        if wave_count == 0 or wave_count != fused_count:
+            raise RuntimeError(f"Unexpected nut-bolt contact counts (fused={fused_count}, waves={wave_count})")
 
 
 class FastExampleContactHydroCollide(_ExampleCollideBenchmark):
@@ -894,4 +897,7 @@ if __name__ == "__main__":
 
     for key in benchmarks:
         benchmark = benchmark_list[key]
-        run_benchmark(benchmark)
+        try:
+            run_benchmark(benchmark)
+        except SkipNotImplemented:
+            print(f"Skipping {key} (unsupported configuration)")
