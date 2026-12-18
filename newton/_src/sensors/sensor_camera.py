@@ -230,6 +230,7 @@ class SensorCamera:
         load_textures: bool = True,
         backend: Literal["warp", "optix"] = "warp",
         deformable_surface_mode: DeformableSurfaceMode = DeformableSurfaceMode.BOTH,
+        shape_group: str | None = None,
     ):
         """Construct a camera sensor for a model.
 
@@ -294,6 +295,10 @@ class SensorCamera:
                 .. experimental::
                     This deformable-visual option may change without a formal
                     deprecation cycle.
+            shape_group: Shape group to render, which must have a shape BVH (see
+                :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
+                ``None`` for the shapes of :attr:`~newton.Model.bvh_shapes`. Requires ``backend="warp"``;
+                see :ref:`shape-groups`.
         """
         self.default_clear_data: ClearData = default_clear_data if default_clear_data is not None else ClearData()
         """Clear values used by :meth:`update` when its ``clear_data`` argument is ``None``."""
@@ -327,6 +332,7 @@ class SensorCamera:
             load_textures=load_textures,
             backend=backend,
             deformable_surface_mode=DeformableSurfaceMode(deformable_surface_mode),
+            shape_group=shape_group,
         )
         self._bound = cameras is not None or sites is not None
         if self._bound:
