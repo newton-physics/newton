@@ -70,7 +70,7 @@ class Example:
         self.model.mpm.tensile_yield_ratio.fill_(options.tensile_yield_ratio)
         self.model.mpm.friction.fill_(options.friction)
 
-        mpm_options = SolverImplicitMPM.Config()
+        mpm_options = SolverImplicitMPM.Config(integration_scheme=options.integration_scheme)
         mpm_options.voxel_size = options.voxel_size
         mpm_options.tolerance = options.tolerance
         mpm_options.max_iterations = options.max_iterations
@@ -119,6 +119,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
 
         # Scene configuration
         parser.add_argument("--funnel-aperture", type=float, default=0.02, help="Diameter of the narrow opening [m]")

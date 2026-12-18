@@ -202,8 +202,14 @@ def free_velocity(
 ):
     i = wp.tid()
 
-    pmass = node_particle_mass[i]
-    inv_particle_mass = 1.0 / (pmass + drag)
+    mass = node_particle_mass[i] + drag
+    # A sparse partition can contain empty nodes. With zero drag their
+    # diagonal mass has zero pseudoinverse and they carry no momentum.
+    if mass == 0.0:
+        inv_mass_matrix[i] = 0.0
+        velocity_avg[i] = wp.vec3(0.0)
+        return
+    inv_particle_mass = 1.0 / mass
 
     vel = velocity_int[i] * inv_particle_mass
     inv_mass_matrix[i] = inv_particle_mass
@@ -279,6 +285,28 @@ def integrate_elastic_parameters(
 
 
 @wp.func
+def yield_moment(weights: YieldMomentVec, parameters: YieldParamVec):
+    """Weighted yield parameters, followed by the weight sums that normalize them."""
+    values = YieldMomentVec(1.0)
+    values[:YIELD_PARAM_LENGTH] = parameters
+    return wp.dot(weights, values)
+
+
+@wp.func
+def transformed_yield_weights(value: YieldMomentVec):
+    """Moment weights of a transformed strain mode with test-function value ``value``.
+
+    Shear weights use the magnitude of the mode and viscosity weights its square; the same
+    weights apply to the numerators and the weight sums.
+    """
+    weights = wp.max(value, YieldMomentVec(0.0))
+    weights[2::YIELD_PARAM_LENGTH] = wp.abs(value[2::YIELD_PARAM_LENGTH])
+    viscosity_weights = value[5::YIELD_PARAM_LENGTH]
+    weights[5::YIELD_PARAM_LENGTH] = wp.cw_mul(viscosity_weights, viscosity_weights)
+    return weights
+
+
+@wp.func
 def _yield_moment(
     weights: YieldMomentVec,
     i: int,
@@ -286,9 +314,7 @@ def _yield_moment(
     particle_Jp: wp.array[float],
     dt: float,
 ):
-    parameters = YieldMomentVec(1.0)
-    parameters[:YIELD_PARAM_LENGTH] = get_yield_parameters(i, material_parameters, particle_Jp[i], dt)
-    return wp.dot(weights, parameters)
+    return yield_moment(weights, get_yield_parameters(i, material_parameters, particle_Jp[i], dt))
 
 
 @fem.integrand
@@ -324,12 +350,7 @@ def integrate_transformed_yield_parameters(
     # Discontinuous nodes are numbered by cell, so the local index selects the test node's mode.
     mode = fem.node_index(u, s) % fem.node_count(u, s)
     # Nodal test functions are one at their own node, giving the test component's direction.
-    value = u(fem.at_node(u, s)) * modes(s)[mode]
-    weights = wp.max(value, YieldMomentVec(0.0))
-    # Apply the same shear/viscosity weights to numerators and weight sums.
-    weights[2::YIELD_PARAM_LENGTH] = wp.abs(value[2::YIELD_PARAM_LENGTH])
-    viscosity_weights = value[5::YIELD_PARAM_LENGTH]
-    weights[5::YIELD_PARAM_LENGTH] = wp.cw_mul(viscosity_weights, viscosity_weights)
+    weights = transformed_yield_weights(u(fem.at_node(u, s)) * modes(s)[mode])
     return _yield_moment(weights, s.qp_index, material_parameters, particle_Jp, dt) * inv_cell_volume
 
 
@@ -360,39 +381,8 @@ def average_elastic_parameters(
     elastic_parameters_avg[i] = elastic_parameters_int[i] / wp.max(pvol, EPSILON)
 
 
-@fem.integrand
-def advect_particles(
-    s: fem.Sample,
-    domain: fem.Domain,
-    grid_vel: fem.Field,
-    dt: float,
-    max_vel: float,
-    particle_flags: wp.array[wp.int32],
-    particle_volume: wp.array[float],
-    pos: wp.array[wp.vec3],
-    vel: wp.array[wp.vec3],
-    vel_grad: wp.array[wp.mat33],
-):
-    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
-        return
-
-    p_vel = grid_vel(s)
-    vel_n_sq = wp.length_sq(p_vel)
-
-    p_vel_cfl = wp.where(vel_n_sq > max_vel * max_vel, p_vel * max_vel / wp.sqrt(vel_n_sq), p_vel)
-
-    p_vel_grad = fem.grad(grid_vel, s)
-
-    delta_pos = dt * p_vel_cfl
-
-    gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
-    wp.atomic_add(pos, s.qp_index, gimp_weight * delta_pos)
-    wp.atomic_add(vel, s.qp_index, gimp_weight * p_vel_cfl)
-    wp.atomic_add(vel_grad, s.qp_index, gimp_weight * p_vel_grad)
-
-
 @wp.func
-def particle_receives_strain_update(
+def particle_receives_grid_update(
     i: int,
     particle_flags: wp.array[wp.int32],
     particle_density: wp.array[float],
@@ -407,6 +397,125 @@ def particle_is_binned(i: int, particle_cells: wp.array2d[int]):
         if particle_cells[i, k] != fem.NULL_ELEMENT_INDEX:
             return True
     return False
+
+
+@wp.func
+def limit_particle_velocity(v: wp.vec3, max_vel: float):
+    speed_sq = wp.length_sq(v)
+    if speed_sq > max_vel * max_vel:
+        return v * max_vel / wp.sqrt(speed_sq)
+    return v
+
+
+@wp.kernel
+def prepare_particle_advection(
+    particle_cells: wp.array2d[int],
+    particle_flags: wp.array[wp.int32],
+    particle_density: wp.array[float],
+    dt: float,
+    max_vel: float,
+    pos_prev: wp.array[wp.vec3],
+    vel_prev: wp.array[wp.vec3],
+    grad_prev: wp.array[wp.mat33],
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    grad: wp.array[wp.mat33],
+):
+    """Advance prescribed motion once per particle and clear the dynamic (A)PIC accumulators."""
+    i = wp.tid()
+    x = pos_prev[i]
+    if particle_is_binned(i, particle_cells) and (particle_flags[i] & newton.ParticleFlags.ACTIVE) != 0:
+        if particle_density[i] != 0.0:
+            pos[i] = x
+            vel[i] = wp.vec3(0.0)
+            grad[i] = wp.mat33(0.0)
+            return
+        # The grid approximates this boundary velocity with a large finite mass.
+        # Sampling it back would let neighboring particles change the prescription.
+        v = limit_particle_velocity(vel_prev[i], max_vel)
+        pos[i] = x + dt * v
+        vel[i] = v
+    else:
+        pos[i] = x
+        vel[i] = vel_prev[i]
+    grad[i] = grad_prev[i]
+
+
+@wp.func
+def update_particle_history(
+    p: int,
+    dt: float,
+    kinematic_elastic_strain: bool,
+    enable_compliance: bool,
+    material_parameters: MaterialParameters,
+    elastic_strain_prev: wp.mat33,
+    particle_Jp_prev: float,
+    elastic_strain_delta: wp.mat33,
+    plastic_strain_delta: wp.mat33,
+    stress: wp.mat33,
+    velocity_gradient: wp.mat33,
+):
+    """Update the plastic volume ratio, projected stress, and elastic deformation gradient of particle ``p``.
+
+    The quadrature samples the solver fields and accumulates the results. With
+    ``kinematic_elastic_strain``, the elastic strain follows the full velocity gradient
+    increment less the plastic strain increment; otherwise it follows the solved elastic
+    strain increment plus the spin of the velocity gradient.
+    """
+    p_rate = wp.trace(plastic_strain_delta)
+    delta_Jp = wp.exp(
+        p_rate * wp.where(p_rate < 0.0, material_parameters.hardening_rate[p], material_parameters.softening_rate[p])
+    )
+    particle_Jp_new = particle_Jp_prev * wp.clamp(delta_Jp, MIN_JP_DELTA, MAX_JP_DELTA)
+
+    compliance, _poisson, _damping = extract_elastic_parameters(get_elastic_parameters(p, material_parameters))
+    # Without compliance, every particle keeps the rigid elastic strain
+    compliance = wp.where(enable_compliance, compliance, 0.0)
+
+    yield_parameters_vec = get_yield_parameters(p, material_parameters, particle_Jp_new, dt)
+    stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress)
+    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(project_stress(stress_0, yield_parameters_vec))
+
+    if kinematic_elastic_strain:
+        # The particle's own strain increment, minus the plastic part, including strain the basis cannot represent
+        strain_delta = dt * velocity_gradient - plastic_strain_delta
+    else:
+        # The skew-symmetric part of the velocity gradient is a linearized approximation of the
+        # finite rotation increment, as in the standard deformation gradient update.
+        skew = 0.5 * dt * (velocity_gradient - wp.transpose(velocity_gradient))
+        strain_delta = elastic_strain_delta + skew
+
+    elastic_strain_new = elastic_strain_prev + strain_delta @ elastic_strain_prev
+    elastic_strain_new = project_particle_strain(elastic_strain_new, elastic_strain_prev, compliance)
+    return elastic_strain_new, particle_Jp_new, particle_stress_new
+
+
+@fem.integrand
+def advect_particles(
+    s: fem.Sample,
+    domain: fem.Domain,
+    grid_vel: fem.Field,
+    dt: float,
+    max_vel: float,
+    particle_flags: wp.array[wp.int32],
+    particle_density: wp.array[float],
+    particle_volume: wp.array[float],
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    vel_grad: wp.array[wp.mat33],
+):
+    if not particle_receives_grid_update(s.qp_index, particle_flags, particle_density):
+        return
+
+    p_vel_cfl = limit_particle_velocity(grid_vel(s), max_vel)
+    p_vel_grad = fem.grad(grid_vel, s)
+
+    delta_pos = dt * p_vel_cfl
+
+    gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
+    wp.atomic_add(pos, s.qp_index, gimp_weight * delta_pos)
+    wp.atomic_add(vel, s.qp_index, gimp_weight * p_vel_cfl)
+    wp.atomic_add(vel_grad, s.qp_index, gimp_weight * p_vel_grad)
 
 
 @fem.integrand
@@ -431,44 +540,22 @@ def update_particle_strains(
     particle_stress: wp.array[wp.mat33],
 ):
     # Skipped particles keep the values copied by `reset_particle_values`
-    if not particle_receives_strain_update(s.qp_index, particle_flags, particle_density):
+    if not particle_receives_grid_update(s.qp_index, particle_flags, particle_density):
         return
 
-    # plastic strain
-    p_strain_delta = plastic_strain_delta(s)
-    p_rate = wp.trace(p_strain_delta)
-
-    delta_Jp = wp.exp(
-        p_rate
-        * wp.where(
-            p_rate < 0.0, material_parameters.hardening_rate[s.qp_index], material_parameters.softening_rate[s.qp_index]
-        )
+    elastic_strain_new, particle_Jp_new, particle_stress_new = update_particle_history(
+        s.qp_index,
+        dt,
+        kinematic_elastic_strain,
+        enable_compliance,
+        material_parameters,
+        elastic_strain_prev[s.qp_index],
+        particle_Jp_prev[s.qp_index],
+        elastic_strain_delta(s),
+        plastic_strain_delta(s),
+        stress(s),
+        fem.grad(grid_vel, s),
     )
-    particle_Jp_new = particle_Jp_prev[s.qp_index] * wp.clamp(delta_Jp, MIN_JP_DELTA, MAX_JP_DELTA)
-
-    elastic_parameters_vec = get_elastic_parameters(s.qp_index, material_parameters)
-    compliance, _poisson, _damping = extract_elastic_parameters(elastic_parameters_vec)
-    # Without compliance, every particle keeps the rigid elastic strain
-    compliance = wp.where(enable_compliance, compliance, 0.0)
-
-    yield_parameters_vec = get_yield_parameters(s.qp_index, material_parameters, particle_Jp_new, dt)
-    stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress(s))
-    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(project_stress(stress_0, yield_parameters_vec))
-
-    # elastic strain
-    prev_strain = elastic_strain_prev[s.qp_index]
-    vel_grad = fem.grad(grid_vel, s)
-    if kinematic_elastic_strain:
-        # The particle's own strain increment, minus the plastic part, including strain the basis cannot represent
-        strain_delta = dt * vel_grad - p_strain_delta
-    else:
-        skew = 0.5 * dt * (vel_grad - wp.transpose(vel_grad))
-        strain_delta = elastic_strain_delta(s) + skew
-
-    # The skew-symmetric part of the velocity gradient is used as a linearized
-    # approximation of the finite rotation increment (matches standard deformation gradient update).
-    elastic_strain_new = prev_strain + strain_delta @ prev_strain
-    elastic_strain_new = project_particle_strain(elastic_strain_new, prev_strain, compliance)
 
     gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
     wp.atomic_add(particle_Jp, s.qp_index, gimp_weight * particle_Jp_new)
@@ -1595,29 +1682,21 @@ def reset_particle_values(
     particle_cells: wp.array2d[int],
     particle_flags: wp.array[wp.int32],
     particle_density: wp.array[float],
-    keep_massless: bool,
     previous_values: wp.array[Any],
     values: wp.array[Any],
 ):
     """Zero the particle values that quadrature points accumulate into, and carry over the others.
 
-    Particles without a cell (e.g. outside the active cells of a rebuildable sparse grid
-    or outside a fixed grid) and inactive particles have no quadrature point accumulating
-    into them, so they keep their previous values. With ``keep_massless``, so do the massless
-    particles that ``update_particle_strains`` skips.
+    Unbinned, inactive and massless particles keep their previous strain and stress.
     """
     p = wp.tid()
-    reset = particle_is_binned(p, particle_cells) and (particle_flags[p] & newton.ParticleFlags.ACTIVE) != 0
-    if keep_massless:
-        reset = reset and particle_receives_strain_update(p, particle_flags, particle_density)
-    if reset:
+    if particle_is_binned(p, particle_cells) and particle_receives_grid_update(p, particle_flags, particle_density):
         values[p] = values.dtype(0.0)
     else:
         values[p] = previous_values[p]
 
 
 wp.overload(reset_particle_values, {"previous_values": wp.array[float], "values": wp.array[float]})
-wp.overload(reset_particle_values, {"previous_values": wp.array[wp.vec3], "values": wp.array[wp.vec3]})
 wp.overload(reset_particle_values, {"previous_values": wp.array[wp.mat33], "values": wp.array[wp.mat33]})
 
 
@@ -1747,26 +1826,45 @@ def integrate_gimp_point_stress(
     return wp.ddot(tau(s), value) * inv_cell_volume
 
 
-def make_contact_cell_keys_kernel(
+@wp.kernel
+def index_strain_cell_colors(
+    color_offsets: wp.array[int],
+    color_blocks: wp.array2d[int],
+    nodes_per_cell: int,
+    cell_colors: wp.array[int],
+):
+    """Invert the strain block ordering, skipping empty blocks in sparse grid capacity."""
+    b = wp.tid()
+    if b < color_offsets[color_offsets.shape[0] - 1] and color_blocks[0, b] < color_blocks[1, b]:
+        cell = color_blocks[0, b] // nodes_per_cell
+        cell_colors[cell] = wp.lower_bound(color_offsets, b + 1) - 1
+
+
+def make_contact_group_keys_kernel(
     domain: fem.GeometryDomain, partition: fem.SpacePartition, nodes_per_cell: int, domain_indices: bool
 ):
+    """Group PIC rows by strain cell and wider contact rows by the color of their home cell."""
+
     @fem.cache.dynamic_kernel(suffix=(domain.name, partition.name, nodes_per_cell, domain_indices))
-    def contact_cell_keys(
+    def contact_group_keys(
         domain_arg: domain.ElementIndexArg,
         partition_arg: partition.PartitionArg,
         space_node_indices: wp.array[int],
         evaluation_particles: wp.array[int],
         particle_cells: wp.array[int],
         contact_offsets: wp.array[int],
+        friction: wp.array[float],
+        cell_colors: wp.array[int],
+        row_colors: wp.array[int],
         keys: wp.array[int],
         rows: wp.array[int],
-        cell_offsets: wp.array[int],
+        group_offsets: wp.array[int],
     ):
         i = wp.tid()
-        cell_count = cell_offsets.shape[0] - 1
-        cell = cell_count
+        group_count = group_offsets.shape[0] - 1
+        group = group_count
         node = space_node_indices[i]
-        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1]:
+        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1] and friction[i] >= 0.0:
             particle = evaluation_particles[node]
             domain_cell = particle_cells[particle]
             if domain_cell >= 0:
@@ -1774,11 +1872,19 @@ def make_contact_cell_keys_kernel(
                 if wp.static(domain_indices):
                     geometry_cell = domain.element_index(domain_arg, domain_cell)
                 node_index = partition.partition_node_index(partition_arg, geometry_cell * nodes_per_cell)
-                candidate = wp.where(node_index >= 0, node_index // nodes_per_cell, -1)
-                if candidate >= 0 and candidate < cell_count:
-                    cell = candidate
-                    wp.atomic_add(cell_offsets, cell + 1, 1)
-        keys[i] = cell
+                if node_index >= 0:
+                    cell = node_index // nodes_per_cell
+                    if cell_colors:
+                        if cell < cell_colors.shape[0]:
+                            group = cell_colors[cell]
+                    elif cell < group_count:
+                        group = cell
+        if group < group_count:
+            wp.atomic_add(group_offsets, group + 1, 1)
+        if row_colors:
+            # Keep the original row order for the transpose used in mass splitting.
+            row_colors[i] = group
+        keys[i] = group
         rows[i] = i
 
-    return contact_cell_keys
+    return contact_group_keys

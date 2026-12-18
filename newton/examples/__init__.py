@@ -869,6 +869,18 @@ def create_parser():
     return parser
 
 
+def add_mpm_integration_arg(parser, *, default="pic"):
+    """Add the implicit MPM integration scheme to an example parser."""
+    parser.add_argument(
+        "--integration-scheme",
+        "-is",
+        choices=["pic", "gimp", "cell"],
+        default=default,
+        help="MPM integration scheme. Experimental cell integration requires Q1 velocity and P0 strain.",
+    )
+    return parser
+
+
 def add_broad_phase_arg(parser):
     """Add ``--broad-phase`` argument to *parser*."""
     parser.add_argument(

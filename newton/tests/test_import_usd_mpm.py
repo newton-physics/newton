@@ -475,6 +475,14 @@ class TestImportUsdMPM(unittest.TestCase):
         self.assertEqual(config.strain_basis, "Q1d")
         self.assertEqual(config.velocity_basis, "B2")
 
+    def test_config_integration_schemes(self):
+        """Read each supported integration scheme from the authored scene."""
+        _stage, scene = self._stage()
+        for scheme in ("pic", "gimp", "cell"):
+            with self.subTest(scheme=scheme):
+                scene.GetAttribute("newton:mpm:integrationScheme").Set(scheme)
+                self.assertEqual(SolverImplicitMPM.Config.create_from_usd(scene).integration_scheme, scheme)
+
     def test_config_maps_schema_rheology_solver_tokens(self):
         """Map descriptive USD rheology tokens to Newton solver names."""
         from pxr import Vt

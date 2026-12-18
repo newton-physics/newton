@@ -54,6 +54,8 @@ class Example:
             if particle_scene_path is None:
                 raise ValueError("mpm_sand.usda must author NewtonMPMSceneAPI")
             mpm_options = SolverImplicitMPM.Config.create_from_usd(stage.GetPrimAtPath(particle_scene_path))
+            if args.integration_scheme is not None:
+                mpm_options.integration_scheme = args.integration_scheme
         else:
             Example.emit_particles(builder, args)
             mpm_options = SolverImplicitMPM.Config()
@@ -113,7 +115,7 @@ class Example:
 
             # Copy all remaining CLI arguments to MPM options or per-particle material custom attributes
             for key in vars(args):
-                if hasattr(mpm_options, key):
+                if hasattr(mpm_options, key) and getattr(args, key) is not None:
                     setattr(mpm_options, key, getattr(args, key))
 
                 if hasattr(self.model.mpm, key):
@@ -297,7 +299,7 @@ class Example:
             default="auto",
         )
         parser.add_argument("--transfer-scheme", "-ts", type=str, default="apic", choices=["apic", "pic"])
-        parser.add_argument("--integration-scheme", "-is", type=str, default="pic", choices=["pic", "gimp"])
+        newton.examples.add_mpm_integration_arg(parser, default=None)
 
         parser.add_argument("--strain-basis", "-sb", type=str, default="P0")
         parser.add_argument("--collider-basis", "-cb", type=str, default="S2")

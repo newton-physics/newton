@@ -85,6 +85,8 @@ class Example:
         for key in vars(options):
             if hasattr(mpm_options, key):
                 setattr(mpm_options, key, getattr(options, key))
+        if mpm_options.strain_basis is None:
+            mpm_options.strain_basis = "P0" if options.integration_scheme == "cell" else "P1d"
 
         # Copy per-particle material options to model custom attributes
         mpm_particle_attrs = [
@@ -288,9 +290,9 @@ class Example:
             type=str,
             default="cr",
         )
-        parser.add_argument("--integration-scheme", "-is", type=str, default="pic", choices=["pic", "gimp"])
+        newton.examples.add_mpm_integration_arg(parser)
 
-        parser.add_argument("--strain-basis", "-sb", type=str, default="P1d")
+        parser.add_argument("--strain-basis", "-sb", help="Default strain basis is P0 for cell and P1d otherwise.")
         parser.add_argument("--velocity-basis", "-vb", type=str, default="Q1")
 
         parser.add_argument("--max-iterations", "-it", type=int, default=250)

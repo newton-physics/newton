@@ -134,7 +134,7 @@ class Example:
         self.model = builder.finalize()
 
         # setup mpm solver
-        mpm_options = SolverImplicitMPM.Config()
+        mpm_options = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_options.voxel_size = voxel_size
         mpm_options.tolerance = tolerance
         mpm_options.transfer_scheme = "pic"
@@ -329,6 +329,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
         parser.add_argument("--voxel-size", "-dx", type=float, default=0.03)
         parser.add_argument("--particles-per-cell", "-ppc", type=float, default=3.0)
         parser.add_argument("--grid-type", "-gt", choices=["sparse", "dense", "fixed"], default="sparse")

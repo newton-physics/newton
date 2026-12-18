@@ -119,7 +119,7 @@ class Example:
         self.model.mpm.tensile_yield_ratio.fill_(args.tensile_yield_ratio)
         self.model.mpm.viscosity.fill_(args.viscosity)
 
-        mpm_config = SolverImplicitMPM.Config()
+        mpm_config = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_config.voxel_size = args.voxel_size
         mpm_config.max_iterations = args.max_iterations
         mpm_config.tolerance = args.tolerance
@@ -497,6 +497,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
         newton.examples.add_world_count_arg(parser)
         parser.add_argument("--fps", type=float, default=60.0)
         parser.add_argument("--substeps", type=int, default=2)
