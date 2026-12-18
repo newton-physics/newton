@@ -939,6 +939,15 @@ def build_vertex_adjacency_with_warp(
     return values.numpy().copy(), offsets_np
 
 
+def _longitude_directions(num_longitudes: int) -> list[tuple[float, float]]:
+    """Compute the unit circle directions shared by all latitude rings, including the UV seam."""
+    directions = []
+    for j in range(num_longitudes + 1):
+        phi = j * 2 * np.pi / num_longitudes
+        directions.append((np.cos(phi), np.sin(phi)))
+    return directions
+
+
 def create_mesh_sphere(
     radius: float = 1.0,
     *,
@@ -954,16 +963,13 @@ def create_mesh_sphere(
     uvs = [] if compute_uvs else None
     indices = []
 
+    directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
         sin_theta = np.sin(theta)
         cos_theta = np.cos(theta)
 
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
+        for j, (cos_phi, sin_phi) in enumerate(directions):
             x = cos_phi * sin_theta
             y = cos_theta
             z = sin_phi * sin_theta
@@ -1009,15 +1015,12 @@ def create_mesh_ellipsoid(
     uvs = [] if compute_uvs else None
     indices = []
 
+    directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
         sin_theta = np.sin(theta)
         cos_theta = np.cos(theta)
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
+        for j, (cos_phi, sin_phi) in enumerate(directions):
             ux = cos_phi * sin_theta
             uy = cos_theta
             uz = sin_phi * sin_theta
@@ -1146,6 +1149,31 @@ def _extract_trimesh_material_params(
                 break
 
     return roughness, metallic, base_color
+
+
+def _scale_mirrors(scale) -> bool:
+    """Return whether a per-axis ``scale`` reflects the mesh.
+
+    Counts negative components instead of multiplying them, so a product that
+    underflows to ``-0.0`` cannot hide a reflection. A zero component collapses
+    the mesh and is not treated as a reflection.
+    """
+    scale = np.broadcast_to(np.asarray(scale, dtype=np.float64), (3,))
+    if np.any(scale == 0.0):
+        return False
+    return bool(np.count_nonzero(scale < 0.0) % 2)
+
+
+def _normalize_rows(vectors: np.ndarray) -> np.ndarray:
+    """Normalize rows in float64 and return float32; zero rows stay zero and non-finite rows become NaN."""
+    vectors = np.asarray(vectors, dtype=np.float64)
+    finite = np.isfinite(vectors).all(axis=1, keepdims=True)
+    # Divide by the largest component first so the norm cannot overflow.
+    peak = np.max(np.abs(vectors), axis=1, keepdims=True)
+    unit = np.divide(vectors, peak, out=np.zeros_like(vectors), where=finite & (peak > 0.0))
+    lengths = np.linalg.norm(unit, axis=1, keepdims=True)
+    unit = np.divide(unit, lengths, out=np.zeros_like(unit), where=lengths > 0.0)
+    return np.where(finite, unit, np.nan).astype(np.float32)
 
 
 def load_meshes_from_file(
@@ -1383,7 +1411,15 @@ def load_meshes_from_file(
             )
         vertices = np.array(tri_mesh.vertices, dtype=np.float32) * scale
         faces = np.array(tri_mesh.faces, dtype=np.int32)
+        if _scale_mirrors(scale):
+            # A mirroring scale reverses the triangle orientation; restore outward winding.
+            faces = faces[:, [0, 2, 1]]
         normals = np.array(tri_mesh.vertex_normals, dtype=np.float32) if tri_mesh.vertex_normals is not None else None
+        if normals is not None and np.isfinite(normals).all():
+            # Normals transform with the inverse transpose of the scale matrix.
+            # Non-finite normals skip this and fall through to the recomputation below.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                normals = _normalize_rows(normals / np.asarray(scale, dtype=np.float64))
         if normals is None or not np.isfinite(normals).all() or np.allclose(normals, 0.0):
             normals = compute_vertex_normals(vertices, faces)
 

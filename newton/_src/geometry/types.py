@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 from ..core.types import Axis, Devicelike, Vec2, Vec3, override
-from ..exceptions import NewtonWarning
+from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..utils.color import ColorSpace
 from ..utils.texture import compute_texture_hash
 
@@ -136,6 +136,9 @@ class _ConvexSupportData(NamedTuple):
     lut: np.ndarray
     vertex_offsets: np.ndarray
     neighbors: np.ndarray
+    # Vertex count of the collision layout the tables index. Deduplication can
+    # shrink it, unless surface velocities keep the source mesh's vertices.
+    vertex_count: int = -1
 
 
 class Mesh:
@@ -153,7 +156,10 @@ class Mesh:
 
     Attributes:
         mass [kg]: Mesh mass in local coordinates, computed with density 1.0 when
-            ``compute_inertia`` is ``True``.
+            ``compute_inertia`` is ``True``. :attr:`mass`, :attr:`com` and
+            :attr:`inertia` are computed at construction and are not refreshed
+            when :attr:`vertices` or :attr:`indices` change; call
+            :meth:`compute_mass_properties` after a geometry edit.
         com [m]: Mesh center of mass in local coordinates.
         inertia [kg*m^2]: Mesh inertia tensor about :attr:`com` in local coordinates.
         enable_surface_velocity: If True, rigid contacts sample the finalized Warp
@@ -183,6 +189,7 @@ class Mesh:
 
     # Older serialized meshes have no instance attribute for this lazy cache.
     _convex_support_data: _ConvexSupportData | None = None
+    _coplanar_edge_masks: np.ndarray | None = None
 
     def __init__(
         self,
@@ -234,8 +241,6 @@ class Mesh:
                 default so ordinary mesh contacts incur no surface-velocity query
                 cost.
         """
-        from .inertia import compute_inertia_mesh  # noqa: PLC0415
-
         self._vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         self._indices = self._normalize_indices(indices)
         self._validate_indices(self._vertices, self._indices)
@@ -273,13 +278,34 @@ class Mesh:
         self.sdf = sdf
 
         if compute_inertia:
-            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
-                1.0, self._vertices, self._indices, is_solid=is_solid
-            )
+            self.compute_mass_properties()
         else:
             self.inertia = wp.mat33(np.eye(3))
             self.mass = 1.0
             self.com = wp.vec3()
+
+    def compute_mass_properties(self) -> None:
+        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` from the current geometry.
+
+        The mass properties are computed at density 1.0, using :attr:`is_solid`,
+        and :attr:`has_inertia` is set to ``True``. The constructor calls this
+        when ``compute_inertia`` is ``True``. Assigning or editing
+        :attr:`vertices` or :attr:`indices` does not refresh the mass
+        properties, so call this method after a geometry edit, as with
+        :meth:`build_sdf`.
+
+        Raises:
+            ValueError: If the current :attr:`indices` are not valid triangle
+                connectivity for :attr:`vertices` (e.g. after an in-place edit);
+                the cached mass properties are left unchanged.
+        """
+        from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+        self._validate_indices(self._vertices, self._indices)
+        self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+            1.0, self._vertices, self._indices, is_solid=self.is_solid
+        )
+        self.has_inertia = True
 
     @staticmethod
     def _normalize_indices(indices: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -316,11 +342,24 @@ class Mesh:
         if idx_max >= vertex_count:
             raise ValueError(f"indices contains index {idx_max} which exceeds vertex count {vertex_count}.")
 
-    def _replace_geometry(self, vertices: Sequence[Vec3] | np.ndarray, indices: Sequence[int] | np.ndarray) -> None:
+    def _replace_geometry(
+        self,
+        vertices: Sequence[Vec3] | np.ndarray,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        recompute_inertia: bool = False,
+    ) -> None:
         """Replace vertices and indices as one validated geometry update."""
         normalized_vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         normalized_indices = self._normalize_indices(indices)
         self._validate_indices(normalized_vertices, normalized_indices)
+        if recompute_inertia:
+            from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+                1.0, normalized_vertices, normalized_indices, is_solid=self.is_solid
+            )
+            self.has_inertia = True
         self._vertices = normalized_vertices
         self._indices = normalized_indices
         self.invalidate_cache()
@@ -712,6 +751,11 @@ class Mesh:
     ) -> "Mesh":
         """Create a procedural terrain mesh from terrain blocks.
 
+        .. deprecated:: 1.10
+            Generate terrain vertices and indices in your own code and pass them to
+            :class:`Mesh`, or use :meth:`create_heightfield` or :class:`Heightfield`
+            for elevation-grid terrain.
+
         Args:
             grid_size: Terrain grid size as ``(rows, cols)``.
             block_size [m]: Terrain block dimensions as ``(width, length)``.
@@ -725,6 +769,13 @@ class Mesh:
         Returns:
             A terrain mesh.
         """
+        warnings.warn(
+            "Mesh.create_terrain() is deprecated and will be removed in a future release. Generate terrain "
+            "vertices and indices in your own code and pass them to Mesh(), or use Mesh.create_heightfield() "
+            "or Heightfield for elevation-grid terrain.",
+            NewtonDeprecationWarning,
+            stacklevel=2,
+        )
         from .terrain_generator import create_mesh_terrain  # noqa: PLC0415
 
         vertices, indices = create_mesh_terrain(
@@ -814,7 +865,8 @@ class Mesh:
         """
         Create a copy of this mesh, optionally with new vertices or indices.
 
-        Mesh data is copied independently; the SDF is shared when ``vertices`` and ``indices`` are omitted.
+        Mesh data is copied independently, except that a read-only texture array is shared; the SDF is
+        shared when ``vertices`` and ``indices`` are omitted.
 
         Args:
             vertices: New vertices to use (default: current vertices).
@@ -843,9 +895,10 @@ class Mesh:
             uvs=self.uvs.copy() if self.uvs is not None else None,
             color=self.color,
             opacity=self.opacity,
+            # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
             texture=self._texture
-            if isinstance(self._texture, str)
-            else (self._texture.copy() if self._texture is not None else None),
+            if self._texture is None or isinstance(self._texture, str) or not self._texture.flags["W"]
+            else self._texture.copy(),
             roughness=self._roughness,
             metallic=self._metallic,
             texture_transform=self._texture_transform,
@@ -1196,6 +1249,9 @@ class Mesh:
         method automatically. Call it explicitly after modifying those arrays
         in place (e.g. ``mesh.vertices[0] = ...``), which bypasses the
         property setters and would otherwise leave stale cached data.
+        This method does not recompute :attr:`mass`, :attr:`com` or
+        :attr:`inertia`; call :meth:`compute_mass_properties` after a geometry
+        edit to refresh them.
         Also call this after modifying :attr:`normals` or :attr:`uvs` in place
         to invalidate the rendering identity.
         """
@@ -1206,6 +1262,7 @@ class Mesh:
         self._canonical_ids = None
         self._collision_edges = None
         self._convex_support_data = None
+        self._coplanar_edge_masks = None
         self._is_watertight = None
         self._finalized_meshes = {}
 
@@ -1218,6 +1275,13 @@ class Mesh:
 
     @property
     def vertices(self):
+        """Vertex positions [m], shape ``(N, 3)``.
+
+        Assigning new vertices invalidates the cached geometry data; editing the
+        array in place does not (see :meth:`invalidate_cache`). Neither refreshes
+        :attr:`mass`, :attr:`com` or :attr:`inertia`; call
+        :meth:`compute_mass_properties` for that.
+        """
         return self._vertices
 
     @vertices.setter
@@ -1229,6 +1293,11 @@ class Mesh:
 
     @property
     def indices(self):
+        """Flattened triangle vertex indices, shape ``(3 * M,)``.
+
+        Assigning new indices invalidates the cached geometry data as assigning
+        :attr:`vertices` does, and likewise leaves the mass properties unchanged.
+        """
         return self._indices
 
     @indices.setter
@@ -1666,9 +1735,11 @@ class Mesh:
         *,
         requires_grad: bool = False,
         bvh_constructor: str | None = None,
-    ) -> wp.uint64:
+    ) -> wp.handle:
         """
         Construct a simulation-ready Warp Mesh object from the mesh data and return its ID.
+
+        Declare a ``wp.handle`` parameter when passing the returned ID to a Warp kernel.
 
         The Warp Mesh is cached per device, so repeated calls (e.g. when the same
         geometry object is shared by several builders through
@@ -2602,7 +2673,7 @@ class Gaussian:
         opacities: wp.array[wp.float32]
         sh_coeffs: wp.array2d[wp.float32]
         sh_color_space: wp.int32
-        bvh_id: wp.uint64
+        bvh_id: wp.handle
         min_response: wp.float32
         sorting_mode: wp.int32
 

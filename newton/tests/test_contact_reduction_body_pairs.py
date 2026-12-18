@@ -1094,9 +1094,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         contacts = pipeline.contacts()
         state, out = model.state(), model.state()
         pipeline.collide(state, contacts)
-        solver = newton.solvers.SolverKamino(
-            model, config=newton.solvers.SolverKamino.Config(use_collision_detector=False)
-        )
+        solver = newton.solvers.SolverKamino(model, config=newton.solvers.SolverKamino.Config())
         solver.step(state, out, model.control(), contacts, DT)
         self.assertTrue(np.isfinite(out.body_q.numpy()).all())
         self.assertGreater(float(out.body_q.numpy()[0, 2]), 0.0095 - 0.9 * 9.81 * DT * DT)

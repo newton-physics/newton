@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import os
 import unittest
-import warnings
 from abc import abstractmethod
 from collections import defaultdict
 from pathlib import Path
@@ -1365,43 +1364,6 @@ def compare_mjw_models(
 
 
 # =============================================================================
-# Randomization (placeholder for future implementation)
-# =============================================================================
-
-
-def apply_randomization(
-    newton_model: newton.Model,
-    mj_solver: SolverMuJoCo,
-    seed: int = 42,
-    mass_scale: tuple[float, float] | None = None,
-    friction_range: tuple[float, float] | None = None,
-    damping_scale: tuple[float, float] | None = None,
-    armature_scale: tuple[float, float] | None = None,
-) -> None:
-    """
-    Apply randomized properties to both Newton model and MuJoCo solver.
-
-    Uses the SolverMuJoCo remappings to ensure both sides get identical values.
-
-    Args:
-        newton_model: Newton model to randomize
-        mj_solver: MuJoCo solver (uses its remappings)
-        seed: Random seed
-        mass_scale: Scale range for masses, e.g., (0.8, 1.2)
-        friction_range: Range for friction coefficients, e.g., (0.3, 1.0)
-        damping_scale: Scale range for damping, e.g., (0.5, 2.0)
-        armature_scale: Scale range for armature, e.g., (0.5, 2.0)
-    """
-    # Skip if no randomization requested
-    if all(x is None for x in [mass_scale, friction_range, damping_scale, armature_scale]):
-        return
-
-    raise NotImplementedError(
-        "Randomization requires SolverMuJoCo remappings to ensure both sides receive identical randomized values"
-    )
-
-
-# =============================================================================
 # Base Test Class
 # =============================================================================
 
@@ -1420,7 +1382,6 @@ class TestMenagerieBase(unittest.TestCase):
         - num_steps: int - dynamics steps to run (default: 0, dynamics disabled)
         - dynamics_target: float - step-response target position offset (default: 0.3)
         - dynamics_tolerance: float - qpos/qvel comparison tolerance (default: 1e-6)
-        - allow_standalone_world_roots: bool - permit SolverMuJoCo's rootless-world-joint warning
         - skip_reason: str | None - if set, skip this test
     """
 
@@ -1437,7 +1398,6 @@ class TestMenagerieBase(unittest.TestCase):
     # a target position (wrapping with modulo). Collisions disabled.
     dynamics_target: float = 0.3  # Position offset for step-response target
     dynamics_tolerance: float = 1e-6  # Tolerance for qpos/qvel comparison
-    allow_standalone_world_roots: bool = False
 
     # Model comparison: fields to SKIP (substrings to match)
     # Override in subclass with: model_skip_fields = DEFAULT_MODEL_SKIP_FIELDS | {"extra", "fields"}
@@ -1690,13 +1650,7 @@ class TestMenagerieBase(unittest.TestCase):
         if self.solver_integrator is not None:
             solver_kwargs["integrator"] = self.solver_integrator
 
-        with warnings.catch_warnings():
-            if self.allow_standalone_world_roots:
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r"SolverMuJoCo is converting .* outside articulations as standalone world roots",
-                )
-            cls._newton_solver = SolverMuJoCo(cls._newton_model, **solver_kwargs)
+        cls._newton_solver = SolverMuJoCo(cls._newton_model, **solver_kwargs)
 
         cls._mj_model, cls._mj_data_native, cls._native_mjw_model, cls._native_mjw_data = (
             self._create_native_mujoco_warp()
@@ -2086,8 +2040,15 @@ class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
     """UFACTORY xArm 7 arm."""
 
     robot_folder = "ufactory_xarm7"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    fk_tolerance = 5e-6  # float32 precision (max diff ~1.8e-6 in xquat on GPU)
+    backfill_model = True
+    # eq_data: SolverMuJoCo derives the gripper's CONNECT anchors on body2 from float32
+    # body poses at the reference pose, while MuJoCo compiles them in double. The
+    # ~4e-7 offset passes model comparison (1e-6) but moves the stiff finger linkage
+    # by ~2e-4 in qvel within 20 steps, so dynamics starts from native's anchors.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
 
 
 class TestMenagerie_UniversalRobotsUr5e(TestMenagerieMJCF):
@@ -2129,15 +2090,36 @@ class TestMenagerie_Robotiq2f85(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper."""
 
     robot_folder = "robotiq_2f85"
+    num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (5.7e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_Robotiq2f85V4(TestMenagerieMJCF):
     """Robotiq 2F-85 gripper v4."""
 
     robot_folder = "robotiq_2f85_v4"
-    skip_reason = "mujoco_warp: implicit integrators and fluid model not implemented"
+    num_steps = 20
+    # Finger qvel reaches ~17 rad/s, where a few float32 ulps exceed 1e-6 on GPU
+    # (7.6e-6 on V100, deterministic); CPU stays below 2e-8.
+    dynamics_tolerance = 5e-5
+    fk_enabled = True
+    backfill_model = True
+    # eq_data: float32 CONNECT anchors, see TestMenagerie_UfactoryXarm7.
+    backfill_fields = MODEL_BACKFILL_FIELDS + ["eq_data"]  # noqa: RUF005
+
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_ShadowDexee(TestMenagerieMJCF):

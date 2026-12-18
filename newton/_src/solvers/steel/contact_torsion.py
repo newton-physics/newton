@@ -66,27 +66,35 @@ def configure_contact_torsion(solver):
     model = solver.model
     radius_array = solver._contact_torsion_shape_radius
     radii = radius_array.numpy() if radius_array is not None else np.zeros(0, dtype=np.float32)
-    types = model.shape_type.numpy()
-    shapes = np.arange(len(radii))
-    variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
-    if radius_array is not None and variant_radius is not None:
-        rows, options = model._variant_row_options()
-        radii = np.concatenate((radii, variant_radius[0].numpy()[options]))
-        types = np.concatenate((types, model._variant_shape_geometry["shape_type"].numpy()[options]))
-        shapes = np.concatenate((shapes, rows))
     if not np.all(np.isfinite(radii)) or np.any(radii < 0.0):
         raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
+    # Shapes with a positive radius, and those of them with an unsupported type.
+    positive = [np.flatnonzero(radii > 0.0)]
+    unsupported = [positive[0][~np.isin(model.shape_type.numpy()[positive[0]], _SUPPORTED_TYPES)]]
+    variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
+    if radius_array is not None and variant_radius is not None:
+        variant_radii = variant_radius[0].numpy()
+        variant_types = model._variant_shape_geometry["shape_type"].numpy()
+        for row_starts, offsets, options in model._variant_set_options():
+            option_radii = variant_radii[options]
+            if not np.all(np.isfinite(option_radii)) or np.any(option_radii < 0.0):
+                raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
+            option_positive = option_radii > 0.0
+            option_unsupported = option_positive & ~np.isin(variant_types[options], _SUPPORTED_TYPES)
+            positive.append((row_starts[:, None] + np.unique(offsets[option_positive])).ravel())
+            unsupported.append((row_starts[:, None] + np.unique(offsets[option_unsupported])).ravel())
+    positive = np.concatenate(positive)
     modes = model.shape_material_friction_mode.numpy()
-    without_torsion = np.unique(shapes[(radii > 0.0) & (modes[shapes] & FRICTION_TORSIONAL_BIT == 0)]).tolist()
+    without_torsion = np.unique(positive[modes[positive] & FRICTION_TORSIONAL_BIT == 0]).tolist()
     if without_torsion:
         raise ValueError(
             "steel:min_torsional_patch_radius needs ShapeFrictionMode.SLIDING_TORSIONAL or "
             f"SLIDING_TORSIONAL_ROLLING on shapes {without_torsion}; set ShapeConfig.friction_mode, or "
             "Model.shape_material_friction_mode before constructing the solver"
         )
-    enabled = bool(np.any(radii > 0.0))
+    enabled = len(positive) > 0
     if enabled:
-        unsupported = np.unique(shapes[(radii > 0.0) & ~np.isin(types, _SUPPORTED_TYPES)]).tolist()
+        unsupported = np.unique(np.concatenate(unsupported)).tolist()
         if unsupported:
             raise ValueError(f"Contact torsion does not support the geometry of shapes {unsupported}")
     solver._contact_torsion_enabled = enabled

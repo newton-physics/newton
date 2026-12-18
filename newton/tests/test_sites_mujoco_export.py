@@ -4,7 +4,6 @@
 """Tests for site export to MuJoCo."""
 
 import unittest
-import warnings
 
 import numpy as np
 import warp as wp
@@ -37,7 +36,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                     parent = -1
                     if wrapping == "bracket":
                         parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-                        builder.add_joint_fixed(-1, parent)
+                        builder.add_articulation([builder.add_joint_fixed(-1, parent)])
                     sphere = builder.add_shape_sphere(
                         parent, radius=0.4, xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity())
                     )
@@ -48,10 +47,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 model = builder.finalize()
 
                 def make_solver(model=model, cpu=cpu):
-                    with warnings.catch_warnings():
-                        # The bracket is a static body, which only a joint outside articulations creates.
-                        warnings.filterwarnings("ignore", message=".*standalone world roots")
-                        return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                    return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
 
                 solver = make_solver()
                 poses = model.shape_transform.numpy().copy()

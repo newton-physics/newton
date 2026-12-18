@@ -30,7 +30,6 @@ import warp as wp
 import newton
 from newton.tests.unittest_utils import find_nan_members
 
-_DEPRECATED_WARP_CONFIG_KEYS = {"quiet", "verbose"}
 logger = logging.getLogger(__name__)
 
 
@@ -895,19 +894,6 @@ def add_mujoco_contacts_arg(parser):
     return parser
 
 
-def add_kamino_contacts_arg(parser):
-    """Add ``--use-kamino-contacts`` argument to *parser*."""
-    import argparse  # noqa: PLC0415  — needed for BooleanOptionalAction
-
-    parser.add_argument(
-        "--use-kamino-contacts",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Use Kamino's collision-detection wrapper instead of Newton contacts (default: use Newton contacts).",
-    )
-    return parser
-
-
 def add_world_count_arg(parser):
     """Add ``--world-count`` argument to *parser*."""
     parser.add_argument(
@@ -962,9 +948,6 @@ def _apply_warp_config(parser, args):
             parser.error(f"invalid --warp-config format '{entry}': expected KEY=VALUE")
 
         key, value_str = entry.split("=", 1)
-
-        if key in _DEPRECATED_WARP_CONFIG_KEYS:
-            parser.error(f"invalid --warp-config key '{key}': use 'log_level' instead")
 
         if not hasattr(wp.config, key):
             parser.error(f"invalid --warp-config key '{key}': not a recognized warp.config setting")

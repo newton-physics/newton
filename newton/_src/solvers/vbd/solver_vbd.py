@@ -41,11 +41,10 @@ from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from ..tendon_kernels import solve_tendon_material
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
-from . import particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
+from . import particle_vbd_kernels, rigid_vbd_kernels, self_contact, vbd_coupling_kernels
 from .joint_mimic_kernels import (
     JointMimicData,
     accumulate_joint_mimics,
@@ -308,8 +307,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         See :ref:`Joint feature support` for the full comparison across solvers.
 
     Tendon limitations:
-        - Static routes and isolated dynamic ROLLER guides are supported. Zero
-          segment compliance is approximated as ``1.0e-8`` m/N.
+        - Static routes and isolated dynamic ROLLER guides are supported.
+          Every tendon segment has a minimum effective compliance of ``1.0e-8`` m/N.
         - Call :meth:`newton.ModelBuilder.color` after adding tendons so that
           segment endpoints receive different rigid-body colors.
 
@@ -464,18 +463,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Common parameters
         iterations: int | None = None,
         friction_epsilon: float = 1e-2,
-        soft_contact_damping_bidirectional: bool = True,
         dat_conservative_bound_relaxation: float = 0.85,
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
         particle_enable_self_contact: bool = False,
-        particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
         particle_vertex_contact_buffer_size: int = 32,
         particle_edge_contact_buffer_size: int = 64,
-        particle_collision_detection_interval: int | None = None,
-        particle_edge_parallel_epsilon: float = 1e-5,
+        particle_edge_parallel_epsilon: float = 0.0,
         particle_enable_tile_solve: bool = True,
         particle_topological_contact_filter_threshold: int = 2,
         particle_rest_shape_contact_exclusion_radius: float = 0.0,
@@ -489,7 +485,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_avbd_gamma: float | None = None,  # Per-step decay for persisted lambda; None uses 0.999
         # Rigid body - contacts
         rigid_contact_history: bool | None = None,  # Body-body contact numeric warm-start
-        rigid_contact_damping_bidirectional: bool = False,  # Body-body contact damping also while separating
         rigid_body_contact_buffer_size: int = 64,  # Per-body body-body contact list capacity
         rigid_body_particle_contact_buffer_size: int = 256,  # Per-body soft-contact list capacity (particle + edge/face)
         rigid_soft_contact_use_log_barrier: bool = False,  # Use particle-style normal log barrier
@@ -503,6 +498,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
+        tendon_material_direct: bool = False,
         # Rigid body - penetration-free DAT truncation
         rigid_soft_enable_dat: bool = False,  # Truncate rigid pose updates against per-contact division planes
         rigid_soft_dat_use_interval_arithmetic: bool = False,  # Experimental interval verification of rigid trajectories
@@ -523,17 +519,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             friction_epsilon: Small sliding-speed threshold [m/s]. Regularizes
                 particle and rigid-soft friction.
                 Does not affect compliant-ALM rigid-rigid contacts.
-            soft_contact_damping_bidirectional: Whether the damping of soft contacts (soft self-contact, driven
-                by ``Model.soft_contact_kd``, and rigid-soft contacts, driven by the mean of
-                ``Model.soft_contact_kd`` and the shape's ``Model.shape_material_kd``) also acts while a
-                contact separates. With the default ``True`` the normal damper and its Hessian act while the
-                gap closes and while it opens, for every contact that is still within its contact radius.
-                The self-contact damper acts on the change of the contact distance over the substep, so a
-                rigid motion of a contact pair gives no damping force.
-                With ``False`` the damper acts only while the gap closes and leaves the rebound undamped; in
-                the card stack of ``example_cloth_poker_cards`` (issue #3494) that stack kept bouncing, and a
-                larger ``soft_contact_kd`` made it worse. Two-sided damping also opposes the opening motion,
-                so it can delay release, and a large ``soft_contact_kd`` can hold a separating pair briefly.
             dat_conservative_bound_relaxation: Relaxation factor in (0, 1) shared by every Divide-and-Truncate
                 (DAT) truncation: soft self-contact (``particle_enable_self_contact``) and rigid-soft
                 (``rigid_soft_enable_dat``). It scales every truncation scalar, and each side's motion
@@ -545,14 +530,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
-            particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
-                ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
-                exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
-                query radius.
             particle_self_contact_margin: Self-contact interaction distance [m] — the surface offset at
                 which vertex-triangle and edge-edge pairs start to interact. Defaults to 0.2.
-                (Legacy meaning — the detection query radius — applies only while the deprecated
-                ``particle_self_contact_radius`` is set or when ``particle_self_contact_gap`` is omitted.)
             particle_self_contact_gap: Additional detection-only distance [m]; self-contact detection
                 queries use ``margin + gap``, mirroring the ``ShapeConfig.margin`` / ``gap`` convention.
                 Defaults to 0. Give it ~0.5-1x the margin of slack to avoid missing contacts.
@@ -560,14 +539,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 buffer. Pairs beyond this capacity are silently dropped during detection.
             particle_edge_contact_buffer_size: Preallocation size for each edge's edge-edge collision buffer. Pairs
                 beyond this capacity are silently dropped during detection.
-            particle_collision_detection_interval: Deprecated; use the self-contact slot of
-                ``collision_frequency`` / ``collision_frequency_type`` instead.
-                Controls how frequently particle self-contact detection is applied
-                during the simulation. If set to a value < 0, collision detection is only performed once before the
-                initialization step. If set to 0, collision detection is applied twice: once before and once immediately
-                after initialization. If set to a value `n` >= 1, collision detection is applied before every `n` VBD
-                iterations.
-            particle_edge_parallel_epsilon: Threshold to detect near-parallel edges in edge-edge collision handling.
+            particle_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                With an owned collision pipeline, positive values also set the sine threshold for
+                rigid-soft mesh edge reference normals. Zero keeps the angular threshold at ``1e-5``.
             particle_enable_tile_solve: Whether to accelerate the particle solver using tile API.
                 The tiled kernel is specialized once at construction from the model's element
                 materials (e.g. a tetrahedra-only model compiles without triangle/edge code paths);
@@ -641,10 +616,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 or run one uncaptured solver step before capture.
                 ``None`` (default) reads ``model.vbd.rigid_contact_history`` when
                 registered, otherwise uses ``False``.
-            rigid_contact_damping_bidirectional: Whether body-body contact damping, whose coefficient is the
-                mean of the two shapes' ``kd``, also acts while the bodies separate. The default ``False``
-                keeps the closing-only damping of rigid contacts (while the row carries load). ``True`` also
-                damps the rebound, so rigid contacts return less of the approach speed.
             rigid_body_contact_buffer_size: Max body-body contacts per rigid body for per-body contact lists.
             rigid_body_particle_contact_buffer_size: Capacity of the per-body soft-contact adjacency
                 list, including currently ineligible mesh candidates. If a body's list overflows, force
@@ -729,12 +700,24 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 (approximate division and square root). Results change at the
                 floating-point rounding level. Ignored on CPU.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
-                Ignored when ``tendon_settle_tol`` is zero.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
+            tendon_material_direct: Solve material transfer jointly across each anchor-to-anchor route.
+
+                .. experimental::
+                    The direct material solver option may change.
+
+                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                settle a valid tendon, it retries with the configured sweep budget and tolerances.
+                Direct mode requires at least one iteration and internal rigid-body integration.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
 
             collision_pipeline: Optional :class:`~newton.CollisionPipeline`
                 owned by this solver. When given, the solver allocates its own
@@ -825,85 +808,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self.rigid_compliant_alm = True
 
-        # Self-contact geometry: margin/gap scheme (margin = interaction distance,
-        # detection query radius = margin + gap). The legacy radius/margin pair is
-        # deprecated; its presence selects the legacy interpretation exactly.
-        if particle_self_contact_radius is not None:
-            # Validate before warning: under warnings-as-errors (CI) a warning
-            # emitted first would mask the ValueError with a DeprecationWarning.
-            if particle_self_contact_gap is not None:
-                raise ValueError(
-                    "particle_self_contact_gap cannot be combined with the deprecated "
-                    "particle_self_contact_radius; migrate to margin + gap."
-                )
-            _sc_margin = particle_self_contact_radius
-            _legacy_query = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
-            _sc_gap = _legacy_query - _sc_margin
-            if _sc_gap < 0.0:
-                raise ValueError(
-                    "particle_self_contact_margin is smaller than particle_self_contact_radius, this will result in missing contacts and cause instability.\n"
-                    "It is advisable to make particle_self_contact_margin 1.5-2 times larger than particle_self_contact_radius."
-                )
-            warnings.warn(
-                "particle_self_contact_radius is deprecated; use particle_self_contact_margin "
-                "(interaction distance) and particle_self_contact_gap (extra detection reach, "
-                "query radius = margin + gap) instead. With radius set, "
-                "particle_self_contact_margin keeps its legacy meaning (detection query radius).",
-                NewtonDeprecationWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
-        else:
-            if particle_self_contact_margin is not None and particle_self_contact_gap is None:
-                _sc_gap = particle_self_contact_margin - 0.2
-                if _sc_gap < 0.0:
-                    if particle_enable_self_contact and model.particle_count > 0:
-                        raise ValueError(
-                            "particle_self_contact_margin is smaller than the legacy interaction radius 0.2; "
-                            "this would miss contacts. Pass particle_self_contact_gap explicitly to use the "
-                            "new margin + gap convention."
-                        )
-                    _sc_gap = 0.0
-                warnings.warn(
-                    "particle_self_contact_margin without particle_self_contact_gap retains its deprecated "
-                    "meaning as the detection query radius; pass particle_self_contact_gap explicitly "
-                    "to use particle_self_contact_margin as the interaction distance.",
-                    NewtonDeprecationWarning,
-                    stacklevel=_external_warning_stacklevel(),
-                )
-                _sc_margin = 0.2
-            else:
-                _sc_margin = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
-                _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.0
-            if _sc_gap < 0.0:
-                raise ValueError(f"particle_self_contact_gap must be >= 0, got {_sc_gap}")
+        # Self-contact margin is the interaction distance; detection queries use margin + gap.
+        _sc_margin = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
+        _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.0
+        if _sc_margin < 0.0:
+            raise ValueError(f"particle_self_contact_margin must be >= 0, got {_sc_margin}")
+        if _sc_gap < 0.0:
+            raise ValueError(f"particle_self_contact_gap must be >= 0, got {_sc_gap}")
 
         if model.attachment_particle_body_count > 0 and integrate_with_external_rigid_solver:
             raise ValueError(
                 "Particle-body attachments require SolverVBD to integrate both endpoints; "
                 "integrate_with_external_rigid_solver=True is not supported."
             )
-
-        if particle_collision_detection_interval is not None:
-            if (
-                collision_frequency_type is not None
-                and SolverBase.CollisionSlot.SOFT_SELF_CONTACT in collision_frequency_type
-                and SolverBase.CollisionFrequencyType(
-                    collision_frequency_type[SolverBase.CollisionSlot.SOFT_SELF_CONTACT]
-                )
-                != SolverBase.CollisionFrequencyType.AUTO
-            ):
-                raise ValueError(
-                    "set either the deprecated particle_collision_detection_interval or the "
-                    "self-contact slot of collision_frequency_type, not both"
-                )
-            warnings.warn(
-                "particle_collision_detection_interval is deprecated; use the self-contact slot of "
-                "collision_frequency / collision_frequency_type instead (PRE_INIT ~ interval < 0, "
-                "PRE_POST_INIT ~ interval == 0, ITERATIONS ~ interval >= 1).",
-                NewtonDeprecationWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
-        self._deprecated_particle_interval = particle_collision_detection_interval
 
         if not (0.0 < dat_conservative_bound_relaxation < 1.0):
             raise ValueError(
@@ -963,6 +880,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # set_collision_frequency() changes take effect at the next step.
         self._self_contact_mode_this_step, self._self_contact_freq_this_step = self._resolve_self_contact_schedule()
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
+        self._ordered_self_contact = effective_deterministic == wp.DeterministicMode.RUN_TO_RUN
         # Body-particle contact accumulation: per-record atomics over the active prefix by default;
         # deterministic modes use the per-particle gather, which needs no atomics.
         self._particle_contact_use_gather = effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
@@ -983,17 +901,22 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 vertex_iterations = (
                     particle_vertex_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
-                truncation_records = 4 * (edge_iterations + vertex_iterations)
                 force_records = 2 * edge_iterations + 4 * vertex_iterations
                 if model.shape_count > 0:
                     force_records += 1
                 particle_deterministic_max_records = max(
                     particle_deterministic_max_records,
-                    truncation_records,
                     force_records,
                 )
                 coupling_deterministic_max_records = 2 * edge_iterations + 3 * vertex_iterations
         if model.particle_count > 0:
+            if particle_enable_self_contact:
+                # This isolated kernel only reduces bounded minima. No floating
+                # sums or consumed counters require Warp's recorded reductions.
+                self._set_module_options(
+                    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "fast_math": enable_fast_math},
+                    module=apply_planar_truncation_parallel_by_collision.module,
+                )
             self._set_module_options(
                 {
                     "deterministic": effective_deterministic,
@@ -1031,14 +954,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Common parameters
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
-        self.soft_contact_damping_bidirectional = bool(soft_contact_damping_bidirectional)
-        self.rigid_contact_damping_bidirectional = bool(rigid_contact_damping_bidirectional)
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
         self.tendon_max_sweeps = tendon_max_sweeps
         self.tendon_settle_tol = tendon_settle_tol
         self.tendon_settle_atol = tendon_settle_atol
         self.tendon_activation_tol = tendon_activation_tol
+        self.tendon_material_direct = tendon_material_direct
+        if tendon_material_direct and (iterations < 1 or integrate_with_external_rigid_solver):
+            raise ValueError("Direct tendon material solving requires iterations >= 1 and internal rigid integration")
         # Rigid integration mode: when True, rigid bodies are integrated by an external
         # solver (one-way coupling). SolverVBD will not move rigid bodies, but can still
         # participate in particle-rigid interaction on the particle side.
@@ -1058,7 +982,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             _sc_gap,
             particle_vertex_contact_buffer_size,
             particle_edge_contact_buffer_size,
-            particle_collision_detection_interval,
             particle_edge_parallel_epsilon,
             particle_enable_tile_solve,
             particle_topological_contact_filter_threshold,
@@ -1170,7 +1093,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_self_contact_gap: float,
         particle_vertex_contact_buffer_size: int,
         particle_edge_contact_buffer_size: int,
-        particle_collision_detection_interval: int,
         particle_edge_parallel_epsilon: float,
         particle_enable_tile_solve: bool,
         particle_topological_contact_filter_threshold: int,
@@ -1184,7 +1106,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.particle_count == 0:
             return
 
-        self.particle_collision_detection_interval = particle_collision_detection_interval
         self.particle_topological_contact_filter_threshold = particle_topological_contact_filter_threshold
         self.particle_rest_shape_contact_exclusion_radius = particle_rest_shape_contact_exclusion_radius
 
@@ -1229,6 +1150,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
             self._set_module_options({"fast_math": enable_fast_math}, module=self._tiled_elasticity_kernel.module)
             self._tiled_elasticity_particles_per_block = 2 if two_particles_per_warp else 1
+        self._self_contact_gather = None
         if particle_enable_self_contact:
             self._self_contact_edge_edge_parallel_epsilon = particle_edge_parallel_epsilon
 
@@ -1248,6 +1170,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 collision_info = self.trimesh_collision_detector.collision_info
 
             self.trimesh_collision_info = collision_info
+            if self._ordered_self_contact:
+                self._set_module_options(
+                    {"deterministic": wp.DeterministicMode.RUN_TO_RUN, "fast_math": enable_fast_math},
+                    module=self_contact,
+                )
+                self._self_contact_gather = self_contact.SelfContactGather(model, collision_info)
 
             self.particle_self_contact_evaluation_kernel_launch_size = max(
                 self.model.particle_count * NUM_THREADS_PER_COLLISION_PRIMITIVE,
@@ -1841,7 +1769,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.model.body_com,
                     float(self.friction_epsilon),
                     self.rigid_soft_contact_use_log_barrier,
-                    self.soft_contact_damping_bidirectional,
                     self.body_particle_contact_material_ke,
                     self.body_particle_contact_material_kd,
                     self.body_particle_contact_material_mu,
@@ -1923,7 +1850,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     int(ParticleFlags.PROXY),
                     self.friction_epsilon,
                     self.rigid_soft_contact_use_log_barrier,
-                    self.soft_contact_damping_bidirectional,
                     self.model.particle_radius,
                     contacts.soft_contact_count,
                     _make_soft_contact_filter_data(self.model, contacts, state_out.particle_q, body_q_for_particles),
@@ -1970,7 +1896,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.model.soft_contact_kd,
                     self.model.soft_contact_mu,
                     self.friction_epsilon,
-                    self.soft_contact_damping_bidirectional,
                     self._self_contact_edge_edge_parallel_epsilon,
                     out_particle_f,
                 ],
@@ -2744,10 +2669,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 :ref:`solver_residual_observable` and :ref:`vbd_residual_history`.
 
         Raises:
+            ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
+                rigid-body integration.
             RuntimeError: If required rigid contact-matching data is unavailable, or contact-history storage would
                 need to be allocated or grown during graph capture.
             ValueError: If ``solver_residual_history`` was allocated for a different ``iterations`` count.
         """
+        if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
+            raise ValueError("Direct tendon material solving requires iterations >= 1 and internal rigid integration")
         contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         if (
@@ -2764,6 +2693,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     "iterations; allocate observables again after changing iterations."
                 )
         self._require_unreduced_contacts(contacts)
+        self._validate_tendon_material_states(state_in, state_out)
         self._apply_module_options()
         update_rigid = self._update_rigid_history
         self._update_rigid_history = True
@@ -2794,7 +2724,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._load_tendon_history(state_in)
             self._snapshot_tendon_step_state()
             self._update_tendon_guide_active(self.model, state_in.body_q)
-            self._prepare_tendon_route(self.model, state_in.body_q, 1.0e-8)
+            self._prepare_tendon_route(self.model, 1.0e-8)
             self._rebaseline_tendon_geometry(state_in.body_q)
             self.tendon_segment_material_tension.zero_()
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
@@ -4261,7 +4191,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             state_in.particle_q,
                             self.friction_epsilon,
                             self.rigid_soft_contact_use_log_barrier,
-                            self.soft_contact_damping_bidirectional,
                             model.particle_radius,
                             contacts.soft_contact_indices,
                             self._particle_contact_head,
@@ -4289,7 +4218,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.model.particle_colors,
                             self.friction_epsilon,
                             self.rigid_soft_contact_use_log_barrier,
-                            self.soft_contact_damping_bidirectional,
                             model.particle_radius,
                             contacts.soft_contact_indices,
                             contacts.soft_contact_count,
@@ -4326,31 +4254,44 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
 
             if self.particle_enable_self_contact:
-                wp.launch(
-                    kernel=accumulate_self_contact_force_and_hessian,
-                    dim=self.particle_self_contact_evaluation_kernel_launch_size,
-                    inputs=[
+                contact_inputs = [
+                    model.tri_indices,
+                    model.edge_indices,
+                    self.trimesh_collision_info,
+                    self.particle_self_contact_margin,
+                    model.soft_contact_ke,
+                    model.soft_contact_kd,
+                    model.soft_contact_mu,
+                    self.friction_epsilon,
+                    self._self_contact_edge_edge_parallel_epsilon,
+                ]
+                outputs = [self.particle_forces, self.particle_hessians]
+                if self._self_contact_gather is not None:
+                    self._self_contact_gather.accumulate(
+                        model.particle_color_groups[color],
                         dt,
-                        color,
                         self.particle_q_prev,
                         state_in.particle_q,
-                        self.model.particle_colors,
-                        self.model.tri_indices,
-                        self.model.edge_indices,
-                        # self-contact
-                        self.trimesh_collision_info,
-                        self.particle_self_contact_margin,
-                        self.model.soft_contact_ke,
-                        self.model.soft_contact_kd,
-                        self.model.soft_contact_mu,
-                        self.friction_epsilon,
-                        self.soft_contact_damping_bidirectional,
-                        self._self_contact_edge_edge_parallel_epsilon,
-                    ],
-                    outputs=[self.particle_forces, self.particle_hessians],
-                    device=self.device,
-                    max_blocks=self.model.device.sm_count,
-                )
+                        self.particle_adjacency,
+                        contact_inputs,
+                        outputs,
+                    )
+                else:
+                    wp.launch(
+                        kernel=accumulate_self_contact_force_and_hessian,
+                        dim=self.particle_self_contact_evaluation_kernel_launch_size,
+                        inputs=[
+                            dt,
+                            color,
+                            self.particle_q_prev,
+                            state_in.particle_q,
+                            model.particle_colors,
+                            *contact_inputs,
+                        ],
+                        outputs=outputs,
+                        device=self.device,
+                        max_blocks=model.device.sm_count,
+                    )
             if self.use_particle_tile_solve:
                 particle_count_in_color = self.model.particle_color_groups[color].size
                 per_block = self._tiled_elasticity_particles_per_block
@@ -4437,58 +4378,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._update_tendon_cone_rows(model, state_in.body_q, report_diagnostics)
 
-        wp.launch(
-            kernel=solve_tendon_material,
-            dim=model.tendon_count,
-            inputs=[
-                state_in.body_q,
-                state_in.body_qd,
-                self.body_q_prev if model.body_count else None,
-                model.body_com,
-                model.tendon_start,
-                model.tendon_guide_body,
-                model.tendon_guide_type,
-                model.tendon_guide_radius,
-                model.tendon_guide_orientation,
-                model.tendon_guide_offset,
-                model.tendon_guide_axis,
-                self.tendon_segment_rest_length,
-                self.tendon_segment_rest_length_step,
-                self.tendon_segment_route_rest_length,
-                self.tendon_segment_stretch,
-                self._tendon_extension_start,
-                self._tendon_other_rates,
-                self.tendon_segment_damping_tension,
-                self.tendon_segment_active,
-                self.tendon_segment_active_guide_l,
-                self.tendon_segment_active_guide_r,
-                self.tendon_segment_active_compliance,
-                self.tendon_segment_active_damping,
-                self.tendon_guide_active,
-                self.tendon_guide_active_step,
-                self.tendon_segment_attachment_l,
-                self.tendon_segment_attachment_r,
-                self.tendon_segment_length,
-                self.tendon_segment_attachment_l_local,
-                self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rolling_delta_l,
-                self.tendon_segment_rolling_delta_r,
-                self.tendon_guide_cone_seg_l,
-                self.tendon_guide_cone_seg_r,
-                self.tendon_guide_cap_ratio,
-                self.tendon_cone_sweep_count,
-                1,
-                dt,
-                1,
-                1,
-                1,
-                self.tendon_max_sweeps,
-                self.tendon_settle_tol,
-                self.tendon_settle_atol,
-                int(report_diagnostics),
-                self._tendon_guide_material_transfer,
-            ],
-            device=self.device,
+        self._solve_tendon_material(
+            state_in.body_q,
+            state_in.body_qd,
+            self.body_q_prev if model.body_count else None,
+            dt,
+            damping_from_pose_delta=True,
+            accepted_pose=report_diagnostics,
         )
 
     def _snapshot_tendon_segment_length_reference(self, body_q: wp.array[wp.transform], dt: float) -> None:
@@ -4530,8 +4426,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.tendon_guide_body,
                 self.tendon_segment_attachment_l_local,
                 self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rest_length,
-                self.tendon_segment_active_compliance,
+                self.tendon_segment_material_length,
+                self._tendon_elasticity,
                 self.tendon_segment_active_damping,
                 self._tendon_extension_start,
                 self._tendon_other_rates,
@@ -4658,7 +4554,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.shape_body,
                         self.friction_epsilon,
                         self.rigid_soft_contact_use_log_barrier,
-                        self.soft_contact_damping_bidirectional,
                         self.body_particle_contact_material_ke,
                         self.body_particle_contact_material_kd,
                         self.body_particle_contact_material_mu,
@@ -4697,7 +4592,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.body_q_prev,
                         state_in.body_q,
                         model.body_com,
-                        self.rigid_contact_damping_bidirectional,
                         self.body_body_contact_normal_rho,
                         self.body_body_contact_material_ke,
                         self.body_body_contact_material_kd,
@@ -4806,10 +4700,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.tendon_guide_cone_seg_l,
                     self.tendon_guide_cone_seg_r,
                     self.tendon_guide_cap_ratio,
-                    self.tendon_segment_rest_length,
+                    self.tendon_segment_material_length,
                     self.tendon_segment_attachment_l_local,
                     self.tendon_segment_attachment_r_local,
-                    self.tendon_segment_active_compliance,
+                    self._tendon_elasticity,
                     self.tendon_segment_active_damping,
                     self._tendon_extension_start,
                     self._tendon_other_rates,
@@ -4986,7 +4880,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._mesh_recovery_data(contacts),
                 contacts.contact_generation,
                 self.rigid_contact_alpha,
-                self.rigid_contact_damping_bidirectional,
             ],
             outputs=[contact_f],
             device=self.device,
@@ -5025,7 +4918,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.body_com,
                 self.friction_epsilon,
                 self.rigid_soft_contact_use_log_barrier,
-                self.soft_contact_damping_bidirectional,
                 self.body_particle_contact_material_ke,
                 self.body_particle_contact_material_kd,
                 self.body_particle_contact_material_mu,
@@ -5176,7 +5068,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._mesh_recovery_data(contacts),
                 contacts.contact_generation,
                 self.rigid_contact_alpha,
-                self.rigid_contact_damping_bidirectional,
             ],
             outputs=[
                 self._rigid_contact_body0,
@@ -5263,23 +5154,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
 
     def _default_collision_frequency_type(self, slot: SolverBase.CollisionSlot) -> SolverBase.CollisionFrequencyType:
-        """Resolve ``AUTO``: the self-contact slot follows the legacy VBD behavior.
-
-        With self-contact enabled, ``AUTO`` derives from the deprecated
-        ``particle_collision_detection_interval`` when that was set
-        (PRE_INIT ~ interval < 0, PRE_POST_INIT ~ interval == 0,
-        ITERATIONS ~ interval >= 1) and defaults to the legacy behavior
-        (``PRE_POST_INIT``) otherwise. The rigid slot uses the base default
-        (PRE_INIT with an owned pipeline).
-        """
+        """Resolve ``AUTO``: ``PRE_POST_INIT`` for enabled self-contact and rigid DAT, else the base default."""
         Frequency = SolverBase.CollisionFrequencyType
         if slot == SolverBase.CollisionSlot.SOFT_SELF_CONTACT and self.particle_enable_self_contact:
-            interval = self._deprecated_particle_interval
-            if interval is None or interval == 0:
-                return Frequency.PRE_POST_INIT
-            if interval < 0:
-                return Frequency.PRE_INIT
-            return Frequency.ITERATIONS
+            return Frequency.PRE_POST_INIT
         if slot == SolverBase.CollisionSlot.RIGID and self.rigid_soft_enable_dat:
             # Symmetric to the self-contact slot: rigid DAT references reset at each
             # detection, so AUTO detects before and right after initialization.
@@ -5307,14 +5185,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _resolve_self_contact_schedule(self) -> tuple[SolverBase.CollisionFrequencyType, int]:
         """Resolve the soft self-contact slot to its effective mode and frequency."""
-        Frequency = SolverBase.CollisionFrequencyType
         slot = SolverBase.CollisionSlot.SOFT_SELF_CONTACT
-        mode = self._resolved_collision_frequency_type(slot)
-        freq = self._collision_frequency[slot]
-        interval = self._deprecated_particle_interval
-        if self._collision_frequency_type[slot] == Frequency.AUTO and interval is not None and interval >= 1:
-            freq = interval
-        return mode, freq
+        return self._resolved_collision_frequency_type(slot), self._collision_frequency[slot]
 
     def _self_contact_is_due(self, iter_num: int) -> bool:
         """Return whether iterative soft self-contact detection is due before this iteration."""
@@ -5424,6 +5296,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 min_query_radius=self.particle_rest_shape_contact_exclusion_radius,
                 min_distance_filtering_ref_pos=self.particle_q_rest,
             )
+
+        if self._self_contact_gather is not None:
+            self._self_contact_gather.refresh()
 
     def rebuild_bvh(self, state: State):
         """This function will rebuild the BVHs used for detecting self-contacts using the input `state`.
