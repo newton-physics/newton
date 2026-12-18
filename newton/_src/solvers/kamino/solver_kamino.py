@@ -1717,10 +1717,13 @@ class SolverKamino(SolverBase, CouplingInterface):
           ``joint_friction_load`` multiplies. It must be positive.
 
         A step's friction bound is
-        ``joint_friction + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
+        ``max(joint_friction, 0) + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
         where ``F_r`` is the joint's reaction force normal to its axis in the previous step.
         After editing either attribute on a model that a solver already uses, call
         :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`.
+        The call raises :class:`RuntimeError` if an edit enables or disables friction on a DoF,
+        i.e. changes whether either ``joint_friction`` or ``joint_friction_load`` is positive;
+        create a new solver to apply such an edit.
 
         .. experimental::
 

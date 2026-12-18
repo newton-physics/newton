@@ -640,7 +640,10 @@ reads the other's attribute.
 
 Set both attributes through the builder's custom attributes or on the finalized
 model, and announce later edits with
-:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`.
+:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`. An edit that enables or
+disables friction on a DoF, i.e. changes whether either
+:attr:`~newton.Model.joint_friction` or ``joint_friction_load`` is positive,
+raises :class:`RuntimeError`; create a new solver to apply it.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a
