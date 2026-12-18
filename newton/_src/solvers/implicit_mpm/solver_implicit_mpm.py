@@ -21,6 +21,7 @@ import numpy as np
 import warp as wp
 import warp.fem as fem
 import warp.sparse as wps
+from warp.fem.linalg import array_axpy
 
 import newton
 
@@ -3992,21 +3993,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 temporary_store=self.temporary_store,
             )
 
-            if self.solver[-1] == "tgs":
-                # Seed the virtual sweep with incoming particle momentum. The
-                # ballistic target also includes forces and the APIC correction.
+            use_tgs = self.solver[-1] == "tgs"
+            if use_tgs:
                 scratch.incoming_momentum = fem.borrow_temporary(
                     self.temporary_store, shape=scratch.velocity_node_count, dtype=wp.vec3
                 )
-                fem.integrate(
-                    integrate_velocity,
-                    quadrature=pic,
-                    fields={"u": scratch.velocity_test},
-                    values={**velocity_values, "dt": 0.0},
-                    output=scratch.incoming_momentum,
-                    temporary_store=self.temporary_store,
-                )
 
+            # Share the affine momentum between the TGS seed and the ballistic target.
             if self.apic:
                 fem.integrate(
                     integrate_velocity_apic,
@@ -4018,8 +4011,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         "particle_flags": mpm_model.particle_flags,
                         "inv_cell_volume": inv_cell_volume,
                     },
-                    output=velocity_int,
-                    add=True,
+                    output=scratch.incoming_momentum if use_tgs else velocity_int,
+                    add=not use_tgs,
+                    temporary_store=self.temporary_store,
+                )
+                if use_tgs:
+                    array_axpy(x=scratch.incoming_momentum, y=velocity_int)
+
+            if use_tgs:
+                fem.integrate(
+                    integrate_velocity,
+                    quadrature=pic,
+                    fields={"u": scratch.velocity_test},
+                    values={**velocity_values, "dt": 0.0},
+                    output=scratch.incoming_momentum,
+                    add=self.apic,
                     temporary_store=self.temporary_store,
                 )
 

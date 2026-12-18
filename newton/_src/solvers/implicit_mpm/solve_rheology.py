@@ -597,8 +597,8 @@ class MomentumData:
             shape ``[node_count, 3]``.
         velocity_environment_offsets: Velocity-node offsets delimiting
             independent environments, or ``None`` for a shared solve.
-        incoming_momentum: Particle momentum per cell volume before forces
-            and APIC corrections, used only to initialize TGS.
+        incoming_momentum: Transferred momentum per cell volume before forces,
+            including the affine contribution when APIC is enabled.
     """
 
     inv_volume: wp.array
