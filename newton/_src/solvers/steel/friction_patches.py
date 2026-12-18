@@ -177,10 +177,14 @@ def _prepare(
     free_rigid_route_body: wp.array[wp.int32],
     recovery_phi: wp.array[float],
     stride: wp.int64,
+    extent: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
+    # Past both this and the last step's contacts every entry still holds its cleared value.
+    if c >= wp.max(count[0], extent[0]):
+        return
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
@@ -1326,6 +1330,7 @@ def _store_history(
     frame: _PatchFrame,
     prev: _PatchFrame,
     previous_q: wp.array[wp.transform],
+    extent: wp.array[int],
 ):
     """Carry contact history and input poses, independent of solver velocity passes."""
     c = wp.tid()
@@ -1333,7 +1338,9 @@ def _store_history(
         previous_q[c] = q[c]
     if c >= frame.valid.shape[0]:
         return
-    # Clear the sorted lookup and validity across capacity, but carry payload only for live contacts.
+    # Clear the sorted lookup and validity up to the last stored contacts, but carry payload only for live ones.
+    if count and c >= wp.max(count[0], extent[0]):
+        return
     prev.keys[c] = frame.keys[c]
     prev.indices[c] = frame.indices[c]
     prev.valid[c] = frame.valid[c]
@@ -1534,6 +1541,11 @@ def _copy_carried_history(
     dst.tangent_impulse[c] = src.tangent_impulse[c]
 
 
+@wp.kernel(enable_backward=False)
+def _record_extent(count: wp.array[int], capacity: int, extent: wp.array[int]):
+    extent[0] = wp.clamp(count[0], 0, capacity)
+
+
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host."""
 
@@ -1562,6 +1574,9 @@ class _FrictionPatchState:
         # Only the current frame flags failed carries.
         self.previous.carry_failed = wp.zeros(0, dtype=int, device=device)
         self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
+        # How far each frame's per-contact entries may differ from their cleared values.
+        self._current_extent = wp.full(1, capacity, dtype=int, device=device)
+        self._previous_extent = wp.full(1, capacity, dtype=int, device=device)
         # Body pairs large enough for the warp flood: at most one per _FLOOD_MIN_CONTACTS + 1
         # contacts, grown by a fixed grid of warps so the launch does not scale with capacity.
         pair_capacity = capacity // (_FLOOD_MIN_CONTACTS + 1) + 1
@@ -1701,11 +1716,13 @@ class _FrictionPatchState:
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
                 recovery_phi,
                 stride,
+                self._current_extent,
                 self.current,
                 self.view,
             ],
             device=model.device,
         )
+        self._record_extent(contacts.rigid_contact_count, self._current_extent)
         # Include the exclusive bound so all-ones padding sorts after every valid pair.
         wp.utils.radix_sort_pairs(
             self.current.keys, self.current.indices, self.capacity, end_bit=(stride**2).bit_length()
@@ -1818,6 +1835,7 @@ class _FrictionPatchState:
             return
         frame, q = self._history_snapshot
         self._copy_history(frame, q, self.previous, self.previous_q)
+        self._previous_extent.fill_(self.capacity)
 
     def _copy_history(self, src, src_q, dst, dst_q):
         wp.launch(
@@ -1832,9 +1850,16 @@ class _FrictionPatchState:
         wp.launch(
             _store_history,
             dim=max(self.capacity, self.previous_q.shape[0]),
-            inputs=[count, state.body_q, self.current, self.previous, self.previous_q],
+            inputs=[count, state.body_q, self.current, self.previous, self.previous_q, self._previous_extent],
             device=state.body_q.device,
         )
+        if count is None:
+            self._previous_extent.fill_(self.capacity)
+        else:
+            self._record_extent(count, self._previous_extent)
+
+    def _record_extent(self, count, extent):
+        wp.launch(_record_extent, dim=1, inputs=[count, self.capacity, extent], device=extent.device)
 
     def reset(self, world_mask, world_count):
         """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""

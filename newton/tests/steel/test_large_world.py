@@ -2057,6 +2057,52 @@ class TestSteelLargeWorld(unittest.TestCase):
             np.testing.assert_array_equal(islands, whole)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_friction_patch_extent(self):
+        """Patch frames cleared up to the last contact count step like frames cleared across capacity."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for i in range(64):
+            body = b.add_body(xform=wp.transform(wp.vec3(0.5 * (i % 8), 0.5 * (i // 8), 0.1), wp.quat_identity()))
+            b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        m = b.finalize(device="cuda:0")
+
+        def run(full):
+            pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=4096, contact_matching="sticky")
+            contacts = pipe.contacts()
+            solver = SolverSteel(
+                m,
+                substeps=2,
+                solve_mode="colored",
+                articulated_contact_response="propagation",
+                contact_warmstart=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+            patches = solver._friction_patches
+            self.assertTrue(patches.view.enabled)
+            a, z, ctrl = m.state(), m.state(), m.control()
+            # Every other box leaves the ground and lands again, so the contact count shrinks and grows.
+            qd = a.joint_qd.numpy().reshape(-1, 6)
+            qd[::2, 2] = 3.0
+            a.joint_qd.assign(qd.ravel())
+            with wp.ScopedCapture(device=m.device) as capture:
+                for s0, s1 in ((a, z), (z, a)):
+                    if full:
+                        patches._current_extent.fill_(patches.capacity)
+                        patches._previous_extent.fill_(patches.capacity)
+                    pipe.collide(s0, contacts)
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 60)
+            counts = []
+            for _ in range(32):
+                wp.capture_launch(capture.graph)
+                counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+            self.assertLess(min(counts[4:]), counts[0])
+            self.assertGreater(counts[-1], min(counts))
+            return a.body_q.numpy(), a.body_qd.numpy(), patches.previous.keys.numpy(), patches.current.indices.numpy()
+
+        for bounded, full in zip(run(False), run(True), strict=True):
+            np.testing.assert_array_equal(bounded, full)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_propagation_row_lanes(self):
         """Per-row propagation kernels give the same step when each thread walks many rows."""
         m = _articulated_stacks()
