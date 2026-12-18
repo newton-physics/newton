@@ -1174,6 +1174,17 @@ Newton's pipeline supports non-convex meshes, SDF-based contacts, and
 hydroelastic contacts, which are not available through MuJoCo's collision
 detection.
 
+Contacts from Newton's collision pipeline may be reused across solver
+substeps. On each substep, the MuJoCo Warp backend updates their separation
+along the stored normal and checks that the row still describes the current
+geometry. For convex primitives, the stored normal must match the current
+closest-feature normal, and an active row must not have a gap beyond its
+contact margin; other finite shapes use a conservative oriented-bounds check.
+Rows that fail are deactivated until the next collision pass refreshes the
+contact set. This prevents a frozen normal from retaining contact depth after
+a body slides off a finite support face. Hand-authored :class:`~newton.Contacts`
+rows are not checked, because callers own their geometry.
+
 With :class:`~newton.solvers.SolverMuJoCo` using MuJoCo Warp,
 ``integrator="rk4"`` and ``use_mujoco_contacts=False`` reuse contact positions,
 distances, and normals at RK4's intermediate stages. This can reduce contact

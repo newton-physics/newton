@@ -18,6 +18,9 @@ from ...geometry.sdf_planar_recovery import (
     has_recovery_contacts,
     recovery_step_depth,
 )
+from ...geometry.simplex_solver import create_solve_closest_distance
+from ...geometry.support_function import GenericShapeData, SupportMapDataProvider, support_map
+from ...geometry.types import GeoType
 from ...sim import BodyFlags, JointTargetMode, JointType, ShapeFrictionMode
 from ...sim.articulation import eval_joint_motion
 from ...sim.contacts import contact_surface_point, contact_surface_separation
@@ -622,6 +625,266 @@ def kinematic_surface_velocity(
     return linear_b - linear_a, angular_b - angular_a
 
 
+@wp.func
+def _shape_has_finite_local_bounds(shape_type: int) -> bool:
+    return (
+        shape_type == GeoType.BOX
+        or shape_type == GeoType.SPHERE
+        or shape_type == GeoType.CAPSULE
+        or shape_type == GeoType.CYLINDER
+        or shape_type == GeoType.ELLIPSOID
+        or shape_type == GeoType.CONE
+        or shape_type == GeoType.MESH
+        or shape_type == GeoType.CONVEX_MESH
+        or shape_type == GeoType.HFIELD
+    )
+
+
+@wp.func
+def _shape_has_convex_support(shape_type: int) -> bool:
+    """Whether the basic support map can query the shape for GJK distance."""
+    return (
+        shape_type == GeoType.BOX
+        or shape_type == GeoType.SPHERE
+        or shape_type == GeoType.CAPSULE
+        or shape_type == GeoType.CYLINDER
+        or shape_type == GeoType.ELLIPSOID
+        or shape_type == GeoType.CONE
+    )
+
+
+@wp.func
+def _obb_projection_radius(
+    axis: wp.vec3,
+    axis0: wp.vec3,
+    axis1: wp.vec3,
+    axis2: wp.vec3,
+    half: wp.vec3,
+) -> float:
+    return (
+        wp.abs(wp.dot(axis, axis0)) * half[0]
+        + wp.abs(wp.dot(axis, axis1)) * half[1]
+        + wp.abs(wp.dot(axis, axis2)) * half[2]
+    )
+
+
+@wp.func
+def _obb_axis_gap(
+    offset: wp.vec3,
+    axis: wp.vec3,
+    a0: wp.vec3,
+    a1: wp.vec3,
+    a2: wp.vec3,
+    half_a: wp.vec3,
+    b0: wp.vec3,
+    b1: wp.vec3,
+    b2: wp.vec3,
+    half_b: wp.vec3,
+) -> float:
+    length_sq = wp.length_sq(axis)
+    if length_sq < 1.0e-12:
+        return -1.0e30
+    direction = axis / wp.sqrt(length_sq)
+    radius_a = _obb_projection_radius(direction, a0, a1, a2, half_a)
+    radius_b = _obb_projection_radius(direction, b0, b1, b2, half_b)
+    return wp.abs(wp.dot(offset, direction)) - radius_a - radius_b
+
+
+@wp.func
+def _oriented_bounds_separated(
+    shape_a: int,
+    shape_b: int,
+    shape_types: wp.array[int],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    shape_transform: wp.array[wp.transform],
+    shape_aabb_lower: wp.array[wp.vec3],
+    shape_aabb_upper: wp.array[wp.vec3],
+    margin: float,
+) -> bool:
+    """Whether transformed local bounds separate the shapes beyond ``margin``.
+
+    The local bounds contain each shape, so a separating axis of these oriented
+    boxes certifies that the shapes themselves are apart. Plane and placeholder
+    shapes have no finite local bounds and are left unchecked.
+    """
+    type_a = shape_types[shape_a]
+    type_b = shape_types[shape_b]
+    if not (_shape_has_finite_local_bounds(type_a) and _shape_has_finite_local_bounds(type_b)):
+        return False
+
+    lower_a = shape_aabb_lower[shape_a]
+    upper_a = shape_aabb_upper[shape_a]
+    lower_b = shape_aabb_lower[shape_b]
+    upper_b = shape_aabb_upper[shape_b]
+    if not (
+        wp.isfinite(lower_a[0])
+        and wp.isfinite(lower_a[1])
+        and wp.isfinite(lower_a[2])
+        and wp.isfinite(upper_a[0])
+        and wp.isfinite(upper_a[1])
+        and wp.isfinite(upper_a[2])
+        and wp.isfinite(lower_b[0])
+        and wp.isfinite(lower_b[1])
+        and wp.isfinite(lower_b[2])
+        and wp.isfinite(upper_b[0])
+        and wp.isfinite(upper_b[1])
+        and wp.isfinite(upper_b[2])
+    ):
+        return False
+
+    body_a = shape_body[shape_a]
+    body_b = shape_body[shape_b]
+    X_wb_a = wp.transform_identity()
+    X_wb_b = wp.transform_identity()
+    if body_a >= 0:
+        X_wb_a = body_q[body_a]
+    if body_b >= 0:
+        X_wb_b = body_q[body_b]
+    X_wa = wp.transform_multiply(X_wb_a, shape_transform[shape_a])
+    X_wb = wp.transform_multiply(X_wb_b, shape_transform[shape_b])
+
+    local_center_a = 0.5 * (lower_a + upper_a)
+    local_center_b = 0.5 * (lower_b + upper_b)
+    half_a = 0.5 * wp.abs(upper_a - lower_a)
+    half_b = 0.5 * wp.abs(upper_b - lower_b)
+    center_a = wp.transform_point(X_wa, local_center_a)
+    center_b = wp.transform_point(X_wb, local_center_b)
+    orientation_a = wp.transform_get_rotation(X_wa)
+    orientation_b = wp.transform_get_rotation(X_wb)
+
+    a0 = wp.quat_rotate(orientation_a, wp.vec3(1.0, 0.0, 0.0))
+    a1 = wp.quat_rotate(orientation_a, wp.vec3(0.0, 1.0, 0.0))
+    a2 = wp.quat_rotate(orientation_a, wp.vec3(0.0, 0.0, 1.0))
+    b0 = wp.quat_rotate(orientation_b, wp.vec3(1.0, 0.0, 0.0))
+    b1 = wp.quat_rotate(orientation_b, wp.vec3(0.0, 1.0, 0.0))
+    b2 = wp.quat_rotate(orientation_b, wp.vec3(0.0, 0.0, 1.0))
+    offset = center_b - center_a
+
+    gap = _obb_axis_gap(offset, a0, a0, a1, a2, half_a, b0, b1, b2, half_b)
+    gap = wp.max(gap, _obb_axis_gap(offset, a1, a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, a2, a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, b0, a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, b1, a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, b2, a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a0, b0), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a0, b1), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a0, b2), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a1, b0), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a1, b1), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a1, b2), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a2, b0), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a2, b1), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    gap = wp.max(gap, _obb_axis_gap(offset, wp.cross(a2, b2), a0, a1, a2, half_a, b0, b1, b2, half_b))
+    tolerance = 1.0e-6 * wp.max(1.0, wp.length(offset) + wp.length(half_a) + wp.length(half_b))
+    return gap > margin + tolerance
+
+
+def _create_reused_contact_is_valid():
+    """Build the check used for contact rows retained between collision passes."""
+    solve_gjk = create_solve_closest_distance(support_map)
+
+    @wp.func
+    def reused_contact_is_valid(
+        shape_a: int,
+        shape_b: int,
+        shape_types: wp.array[int],
+        shape_scale: wp.array[wp.vec3],
+        shape_body: wp.array[int],
+        body_q: wp.array[wp.transform],
+        shape_transform: wp.array[wp.transform],
+        shape_aabb_lower: wp.array[wp.vec3],
+        shape_aabb_upper: wp.array[wp.vec3],
+        margin: float,
+        dist: float,
+        normal: wp.vec3,
+    ) -> bool:
+        """Whether a frozen contact still describes the current shapes.
+
+        Convex primitives are queried with GJK: when separated, the stored normal
+        must still match the current closest-feature normal, and a row that would
+        be active must not have a gap beyond its margin. Other finite shapes use a
+        conservative oriented-bounds test for rows that would be active; shapes
+        without finite bounds, such as planes, are never rejected.
+        """
+        type_a = shape_types[shape_a]
+        type_b = shape_types[shape_b]
+        if _shape_has_convex_support(type_a) and _shape_has_convex_support(type_b):
+            X_wb_a = wp.transform_identity()
+            X_wb_b = wp.transform_identity()
+            body_a = shape_body[shape_a]
+            body_b = shape_body[shape_b]
+            if body_a >= 0:
+                X_wb_a = body_q[body_a]
+            if body_b >= 0:
+                X_wb_b = body_q[body_b]
+            X_wa = wp.transform_multiply(X_wb_a, shape_transform[shape_a])
+            X_wb = wp.transform_multiply(X_wb_b, shape_transform[shape_b])
+            position_a = wp.transform_get_translation(X_wa)
+            position_b = wp.transform_get_translation(X_wb)
+            orientation_a = wp.transform_get_rotation(X_wa)
+            orientation_b = wp.transform_get_rotation(X_wb)
+
+            geom_a = GenericShapeData()
+            geom_a.shape_type = type_a
+            geom_a.scale = shape_scale[shape_a]
+            geom_a.auxiliary = wp.vec3(0.0)
+            geom_a.center = wp.vec3(0.0)
+            geom_a.bounds_half = wp.vec3(0.0)
+            geom_a.shape_index = shape_a
+            geom_b = GenericShapeData()
+            geom_b.shape_type = type_b
+            geom_b.scale = shape_scale[shape_b]
+            geom_b.auxiliary = wp.vec3(0.0)
+            geom_b.center = wp.vec3(0.0)
+            geom_b.bounds_half = wp.vec3(0.0)
+            geom_b.shape_index = shape_b
+
+            relative_orientation_b = wp.quat_inverse(orientation_a) * orientation_b
+            relative_position_b = wp.quat_rotate_inv(orientation_a, position_b - position_a)
+            separated, _point_a, _point_b, normal_local, distance = wp.static(solve_gjk.core)(
+                geom_a,
+                geom_b,
+                relative_orientation_b,
+                relative_position_b,
+                0.0,
+                SupportMapDataProvider(),
+            )
+            if not separated:
+                return True
+            true_normal = wp.quat_rotate(orientation_a, normal_local)
+            if wp.dot(true_normal, wp.normalize(normal)) < 0.995:
+                return False
+            tolerance = 1.0e-6 * wp.max(
+                1.0,
+                wp.length(position_b - position_a) + wp.length(shape_scale[shape_a]) + wp.length(shape_scale[shape_b]),
+            )
+            if dist < margin and distance > margin + tolerance:
+                return False
+            return True
+        if _shape_has_finite_local_bounds(type_a) and _shape_has_finite_local_bounds(type_b):
+            return not (
+                dist < margin
+                and _oriented_bounds_separated(
+                    shape_a,
+                    shape_b,
+                    shape_types,
+                    shape_body,
+                    body_q,
+                    shape_transform,
+                    shape_aabb_lower,
+                    shape_aabb_upper,
+                    margin,
+                )
+            )
+        return True
+
+    return reused_contact_is_valid
+
+
+reused_contact_is_valid = _create_reused_contact_is_valid()
+
+
 # Kernel functions
 # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
 @wp.kernel(module="unique", module_options={"fast_math": True})
@@ -705,6 +968,12 @@ def convert_newton_contacts_to_mjwarp_kernel(
     world_timestep: wp.array[float],
     refsafe: bool,
     compact_stale: bool,
+    # Reused-contact geometry validation
+    shape_transform: wp.array[wp.transform],
+    shape_scale: wp.array[wp.vec3],
+    shape_aabb_lower: wp.array[wp.vec3],
+    shape_aabb_upper: wp.array[wp.vec3],
+    validate_reused_contacts: bool,
 ):
     # nacon_out is scratch storage, initialized to zero by the solver and
     # reset by _sync_nacon_count after each pass.
@@ -855,6 +1124,23 @@ def convert_newton_contacts_to_mjwarp_kernel(
             geoms,
             worldid,
         )
+
+        if validate_reused_contacts and not reused_contact_is_valid(
+            shape_a,
+            shape_b,
+            shape_types,
+            shape_scale,
+            shape_body,
+            body_q,
+            shape_transform,
+            shape_aabb_lower,
+            shape_aabb_upper,
+            margin,
+            dist,
+            n,
+        ):
+            tid_to_cid[tid] = -1
+            return
 
         is_pressure = False
         if hydroelastic_shape_enabled:
@@ -1110,6 +1396,28 @@ def convert_newton_contacts_to_mjwarp_kernel(
             rigid_contact_margin0[tid] - shape_margin[shape_a],
             rigid_contact_margin1[tid] - shape_margin[shape_b],
         )
+        includemargin = contact_includemargin_out[cid]
+        if validate_reused_contacts and not reused_contact_is_valid(
+            shape_a,
+            shape_b,
+            shape_types,
+            shape_scale,
+            shape_body,
+            body_q,
+            shape_transform,
+            shape_aabb_lower,
+            shape_aabb_upper,
+            includemargin,
+            dist,
+            n,
+        ):
+            # A frozen contact row can only describe the finite shapes while
+            # their oriented bounds still overlap within the contact margin.
+            # Keep the row, but deactivate it until a collision pass refreshes it.
+            contact_dist_out[cid] = includemargin
+            for i in range(contact_efc_address_out.shape[1]):
+                contact_efc_address_out[cid, i] = -1
+            return
         contact_dist_out[cid] = dist
         pos = 0.5 * (point_a + point_b)
         contact_pos_out[cid] = pos
