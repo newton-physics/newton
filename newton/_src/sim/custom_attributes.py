@@ -166,7 +166,7 @@ class CustomAttribute:
       entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
       ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
       ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-      ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
+      ``"rod_material"``, ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
       ``"attachment_particle_body"``.
     - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
       before this copy's custom attributes are merged, keyed by full frequency name

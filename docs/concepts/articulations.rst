@@ -121,6 +121,11 @@ state. :class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino
 evaluate the rod's constitutive response; see :ref:`kamino-rod-joints` for the
 rod joint properties that Kamino supports.
 
+Only :class:`~newton.solvers.SolverVBD` supports rod stress relaxation. The
+experimental :meth:`~newton.ModelBuilder.add_rod_material` method can share
+VBD custom attributes across rods. Relaxation ratios scale each joint's
+equilibrium stiffness directly. See :ref:`vbd-cable-relaxation`.
+
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and
 ``rest_quaternions`` define the structural-rest shape with the same topology.

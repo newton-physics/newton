@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import copy
 import math
+import os
+import statistics
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -511,8 +513,16 @@ class FastTeleopMuJoCo(_TeleopMuJoCoBenchmark):
     track_mean_loop_ms.unit = "ms/frame"
 
     def track_p95_loop_ms(self, mode: str) -> float:
-        self._measure_frames()
-        return self.loop.stats.summary("local_loop_ms")[1]
+        # ASV reports one scalar for track benchmarks. A single noisy CPU run can skew the PR comparison.
+        runs = 3 if self.mode.device == "cpu" and os.environ.get("NEWTON_ASV_PR_GATE") else 1
+        samples = []
+        for run in range(runs):
+            if run:
+                # Replay the same push from the initial state, including warmup.
+                self.setup(mode)
+            self._measure_frames()
+            samples.append(self.loop.stats.summary("local_loop_ms")[1])
+        return statistics.median(samples)
 
     track_p95_loop_ms.unit = "ms/frame"
 

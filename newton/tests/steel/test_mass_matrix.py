@@ -4,6 +4,7 @@
 """Mass-matrix assembly, diagonal mass, refresh cadence and model notifications of SolverSteel."""
 
 import gc
+import math
 import unittest
 import weakref
 
@@ -1457,6 +1458,55 @@ add_function_test(
     TestSteelResponseDiagonal,
     "test_tiled_response_diagonal_matches_dense_reference",
     test_tiled_response_diagonal_matches_dense_reference,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_trisolve_past_shared_memory_falls_back_to_loop(test, device):
+    """Solve a chain whose tiled triangular solve exceeds shared memory with the per-articulation kernel."""
+    # The smallest chain whose float32 factor alone exceeds the device's per-block limit.
+    dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
+    builder = newton.ModelBuilder()
+    no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+    parent, joints = -1, []
+    for i in range(dofs):
+        link = builder.add_link(xform=wp.transform((0.05 * i + 0.025, 0.0, 2.0), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.025, hy=0.01, hz=0.01, cfg=no_collision)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                link,
+                axis=(0.0, 1.0, 0.0) if i % 2 == 0 else (0.0, 0.0, 1.0),
+                parent_xform=wp.transform((0.0, 0.0, 2.0) if parent < 0 else (0.025, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((-0.025, 0.0, 0.0), wp.quat_identity()),
+            )
+        )
+        parent = link
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, f"trisolve_kernel='tiled' .* DOF size {dofs}"):
+        _star_solver(model, {"trisolve_kernel": "tiled"}, enable_joint_limits=False)
+    results = []
+    for overrides in ({}, {"trisolve_kernel": "loop"}):
+        solver = _star_solver(model, overrides, enable_joint_limits=False)
+        test.assertFalse(solver._execution_plan.use_tiled_trisolve(dofs))
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+        results.append(state_1.joint_qd.numpy())
+    test.assertTrue(np.all(np.isfinite(results[0])))
+    test.assertGreater(float(np.max(np.abs(results[0]))), 0.0)
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+class TestSteelTriangularSolve(unittest.TestCase):
+    pass
+
+
+# The tiled triangular solve runs on CUDA only.
+add_function_test(
+    TestSteelTriangularSolve,
+    "test_trisolve_past_shared_memory_falls_back_to_loop",
+    test_trisolve_past_shared_memory_falls_back_to_loop,
     devices=get_cuda_test_devices(),
 )
 
