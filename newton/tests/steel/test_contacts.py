@@ -4539,7 +4539,7 @@ def _check_nesterov_fused_clamp_history(test, device):
     model = builder.finalize(device=device)
     state, control = model.state(), model.control()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    for iterations in (4, 8, 16):
+    for iterations in (4, 8, 16, 32):
         solver = SolverSteel(
             model,
             iterations=iterations,
@@ -4549,7 +4549,10 @@ def _check_nesterov_fused_clamp_history(test, device):
             velocity_limit_mode="releasable",
         )
         test.assertTrue(solver.velocity_limits_fused)
-        solver.step(state, model.state(), control, None, 0.01)
+        output = model.state()
+        solver.step(state, output, control, None, 0.01)
+        # Extrapolating the clamp's own correction would carry the root back past its limit.
+        test.assertAlmostEqual(float(output.joint_qd.numpy()[0]), 0.2, delta=1.0e-5, msg=f"{iterations} sweeps")
         count = int(solver._constraint_count.numpy()[0])
         row_type = solver._row_type.numpy()[0, :count]
         drives = row_type == PGS_CONSTRAINT_TYPE_JOINT_TARGET
