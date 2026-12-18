@@ -4516,9 +4516,8 @@ def _write_back_soft_contact_anchors_kernel(
         return
     dst_id = src_to_dst[contact_id]
     if dst_id >= 0:
-        # Entry solvers move the body points and loads; the soft-side points stay as filtered.
+        # Entry solvers move the body points; the soft-side points stay as filtered.
         src_anchors.body_pos[contact_id] = dst_anchors.body_pos[dst_id]
-        src_anchors.normal_force[contact_id] = dst_anchors.normal_force[dst_id]
 
 
 @wp.kernel(enable_backward=False)
@@ -4796,7 +4795,6 @@ def _filter_soft_contacts_global_shape_ids_kernel(
     if dst_anchors.body_pos:
         dst_anchors.barycentric[dst_id] = src_anchors.barycentric[contact_id]
         dst_anchors.body_pos[dst_id] = src_anchors.body_pos[contact_id]
-        dst_anchors.normal_force[dst_id] = src_anchors.normal_force[contact_id]
     # soft_contact_tids is indexed by candidate thread, not by contact, and full-surface mesh
     # contacts are appended past the candidate range, so the source array can be shorter than
     # soft_contact_count.

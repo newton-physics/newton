@@ -16,8 +16,7 @@ an opposing wall of the same mesh starts over. Opposing body-frame normals also 
 when a thin wall's two faces fit within the position threshold. Records on a moving surface (nonzero
 ``soft_contact_body_vel``) anchor at their fresh points, since the surface material moves away from any
 body-frame point. Consumers can then measure tangential slip as the drift between the two anchor points,
-which persists across collision passes, rather than as the motion since the last one. A kept anchor also
-keeps the normal load its consumer left on it; every other record starts without one. The fresh contact
+which persists across collision passes, rather than as the motion since the last one. The fresh contact
 points are never changed.
 
 The matcher saves a buffer's anchors as the consumers left them, so a solver may move them between
@@ -53,8 +52,6 @@ class SoftContactAnchors:
     """Soft-side material point, as weights over the record's soft particles [unitless]."""
     body_pos: wp.array[wp.vec3]
     """Body-frame surface point [m]."""
-    normal_force: wp.array[float]
-    """Normal load [N] the record carried at the end of the previous step, -1 without one."""
 
 
 class SoftContactHistory:
@@ -74,7 +71,6 @@ class SoftContactHistory:
             self.anchors.enabled = wp.zeros(1, dtype=wp.bool)
             self.anchors.barycentric = wp.zeros(capacity, dtype=wp.vec3)
             self.anchors.body_pos = wp.zeros(capacity, dtype=wp.vec3)
-            self.anchors.normal_force = wp.full(capacity, -1.0, dtype=float)
             # Body-frame normals let replay tell opposing faces apart even after the body rotates.
             self.normal_body = wp.zeros(replay_capacity, dtype=wp.vec3)
             self.reset_stamp = wp.zeros(replay_capacity, dtype=wp.int32)
@@ -86,7 +82,6 @@ class SoftContactHistory:
         """Mirror fresh geometry for consumers when a pipeline without matching fills this buffer."""
         wp.copy(self.anchors.barycentric, contacts.soft_contact_barycentric)
         wp.copy(self.anchors.body_pos, contacts.soft_contact_body_pos)
-        self.anchors.normal_force.fill_(-1.0)
         self.anchors.enabled.fill_(False)
 
 
@@ -175,13 +170,11 @@ def _replay_soft_contacts_kernel(
     prev_barycentric: wp.array[wp.vec3],
     prev_body_pos: wp.array[wp.vec3],
     prev_normal_body: wp.array[wp.vec3],
-    prev_normal_force: wp.array[float],
     # out: every record's reset stamp, body-frame normal, and anchor
     contact_reset_stamp: wp.array[wp.int32],
     contact_normal_body: wp.array[wp.vec3],
     anchor_barycentric: wp.array[wp.vec3],
     anchor_body_pos: wp.array[wp.vec3],
-    anchor_normal_force: wp.array[float],
 ):
     for i in range(wp.tid(), wp.min(contact_count[0], contact_max), thread_count):
         corners = contact_indices[i]
@@ -199,7 +192,6 @@ def _replay_soft_contacts_kernel(
         contact_normal_body[i] = normal_body
         anchor_barycentric[i] = contact_barycentric[i]
         anchor_body_pos[i] = contact_body_pos[i]
-        anchor_normal_force[i] = -1.0
         # A moving surface (conveyor) carries its material away from any point fixed in the body frame.
         if wp.length_sq(contact_body_vel[i]) > 0.0:
             continue
@@ -242,7 +234,6 @@ def _replay_soft_contacts_kernel(
         if best >= 0:
             anchor_barycentric[i] = prev_barycentric[best]
             anchor_body_pos[i] = prev_body_pos[best]
-            anchor_normal_force[i] = prev_normal_force[best]
 
 
 @wp.kernel(enable_backward=False)
@@ -259,7 +250,6 @@ def _save_soft_contacts_kernel(
     anchor_barycentric: wp.array[wp.vec3],
     anchor_body_pos: wp.array[wp.vec3],
     contact_normal_body: wp.array[wp.vec3],
-    anchor_normal_force: wp.array[float],
     prev_head: wp.array[wp.int32],
     prev_next: wp.array[wp.int32],
     prev_indices: wp.array[wp.vec3i],
@@ -269,7 +259,6 @@ def _save_soft_contacts_kernel(
     prev_barycentric: wp.array[wp.vec3],
     prev_body_pos: wp.array[wp.vec3],
     prev_normal_body: wp.array[wp.vec3],
-    prev_normal_force: wp.array[float],
 ):
     if history_owner[0] != owner:
         return
@@ -283,7 +272,6 @@ def _save_soft_contacts_kernel(
         prev_barycentric[i] = anchor_barycentric[i]
         prev_body_pos[i] = anchor_body_pos[i]
         prev_normal_body[i] = contact_normal_body[i]
-        prev_normal_force[i] = anchor_normal_force[i]
         slot = _key_slot(corners, contact_shape[i], _record_feature(contact_features, i))
         prev_next[i] = wp.atomic_exch(prev_head, slot, wp.int32(i))
 
@@ -334,7 +322,6 @@ class SoftContactMatcher:
             self._prev_barycentric = wp.zeros(capacity, dtype=wp.vec3)
             self._prev_body_pos = wp.zeros(capacity, dtype=wp.vec3)
             self._prev_normal_body = wp.zeros(capacity, dtype=wp.vec3)
-            self._prev_normal_force = wp.zeros(capacity, dtype=float)
             self._empty_features = wp.empty(0, dtype=wp.vec3i)
             self._empty_body_q = wp.empty(0, dtype=wp.transform)
 
@@ -367,7 +354,6 @@ class SoftContactMatcher:
                 history.anchors.barycentric,
                 history.anchors.body_pos,
                 history.normal_body,
-                history.anchors.normal_force,
             ],
             outputs=[
                 self._prev_head,
@@ -379,7 +365,6 @@ class SoftContactMatcher:
                 self._prev_barycentric,
                 self._prev_body_pos,
                 self._prev_normal_body,
-                self._prev_normal_force,
             ],
             device=contacts.soft_contact_count.device,
         )
@@ -420,14 +405,12 @@ class SoftContactMatcher:
                 self._prev_barycentric,
                 self._prev_body_pos,
                 self._prev_normal_body,
-                self._prev_normal_force,
             ],
             outputs=[
                 history.reset_stamp,
                 history.normal_body,
                 history.anchors.barycentric,
                 history.anchors.body_pos,
-                history.anchors.normal_force,
             ],
             device=contacts.soft_contact_count.device,
         )

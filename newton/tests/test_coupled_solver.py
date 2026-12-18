@@ -5131,7 +5131,6 @@ def _coupled_vbd_keeps_relaxed_soft_contact_points(test, device):
     test.assertLess(xs.max() - xs[-1], 1.0e-4)
     filtered = coupled.entry_contacts("vbd", contacts)
     history = filtered._soft_contact_history
-    test.assertEqual(history.anchors.normal_force.size, contacts.soft_contact_max)
     test.assertEqual(history.reset_stamp.size, 0)
     test.assertEqual(history.normal_body.size, 0)
 

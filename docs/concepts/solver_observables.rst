@@ -606,13 +606,11 @@ averages; records without penetration are zero.
 For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
 on the normal gap rate (while the contact point approaches the surface and, with the default
 ``soft_contact_damping_bidirectional=True``, while it separates), and regularized Coulomb
-friction on the step's slip, bounded by the elastic normal load, when soft contact matching is
-disabled. Body-body contacts use the compliant ALM contact law with its multipliers. Both
+friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the compliant ALM contact law with its multipliers. Both
 evaluations retain the step-start pose history used by the iterations.
 
 With ``CollisionPipeline(soft_contact_matching=True)``, VBD evaluates the soft rows at its
-private :ref:`contact anchors <soft-contact-anchors>`, using their drift for friction and their
-kept normal load for its cone. The reported force and torque still give the wrench on the rigid
+private :ref:`contact anchors <soft-contact-anchors>`, using their drift for friction. The reported force and torque still give the wrench on the rigid
 body (or static shape), with the same world-frame and center-of-mass convention. Use that torque
 directly: the fresh ``soft_contact_body_pos`` does not describe its application point, and the
 fresh ``soft_contact_barycentric`` weights do not describe how VBD distributed the reaction to

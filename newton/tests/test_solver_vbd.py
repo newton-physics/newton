@@ -2353,34 +2353,6 @@ def _soft_block_on_box(mu: float, full_surface: bool, anchored: bool, damping_bi
     return model, pipeline, solver
 
 
-def _anchored_soft_contacts_store_no_load_before_touchdown(test, device):
-    """A kept record that does not touch at the end of a step carries no load, only one that touches does.
-
-    With one collision pass per frame, the substeps between passes read the stored load. A record still inside
-    the contact gap stored zero, and the substep in which it touched down then had no friction.
-    """
-    substeps = 5
-    dt = 1.0 / (60 * substeps)
-    with wp.ScopedDevice(device):
-        model, pipeline, solver = _soft_block_on_box(0.5, False, True)
-        state_0, state_1, contacts = model.state(), model.state(), pipeline.contacts()
-        pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, None, contacts, dt)
-        count = contacts.soft_contact_count.numpy()[0]
-        airborne = contacts._soft_contact_history.anchors.normal_force.numpy()[:count].copy()
-        state_0, state_1 = state_1, state_0
-        for _ in range(30):
-            pipeline.collide(state_0, contacts)
-            for _ in range(substeps):
-                solver.step(state_0, state_1, None, contacts, dt)
-                state_0, state_1 = state_1, state_0
-        resting = contacts._soft_contact_history.anchors.normal_force.numpy()[: contacts.soft_contact_count.numpy()[0]]
-
-    test.assertGreater(count, 0)
-    np.testing.assert_array_equal(airborne, -1.0)
-    test.assertGreater(resting.max(), 0.0)
-
-
 def _anchored_soft_contacts_hold_static_load(test, device, full_surface, substeps):
     """With soft contact matching, a soft block under a tangential load inside the friction cone stays put.
 
@@ -2404,34 +2376,12 @@ def _anchored_soft_contacts_hold_static_load(test, device, full_surface, substep
 
 
 def _anchored_soft_contacts_slide_beyond_friction_cone(test, device):
-    """Contact anchors do not pin a block once the tangential load exceeds mu * N.
-
-    The block slides at least as far as with fresh contacts. Fresh contacts bound friction by the elastic force,
-    which two-sided damping raises while the block's back edge lifts, so they slide less.
-    """
+    """Anchored soft contacts slide like fresh ones once the tangential load exceeds mu * N."""
     with wp.ScopedDevice(device):
         (fresh,) = _soft_block_on_tilted_box(1.5, False, False, 5, (0.3,))
         (anchored,) = _soft_block_on_tilted_box(1.5, False, True, 5, (0.3,))
     test.assertGreater(fresh[0], 0.05)
-    test.assertGreaterEqual(anchored[0], 0.98 * fresh[0])
-
-
-def _anchored_soft_contacts_slide_independent_of_normal_damping(test, device, full_surface):
-    """A settled block under a load beyond the friction cone slides as far with two-sided as with closing-only damping.
-
-    Damping carries part of the normal load. With the friction cone from the elastic force alone, two-sided
-    damping widened it while the block's back edge lifted, and the block slid 73-82% as far as with
-    closing-only damping.
-    """
-    slides = []
-    with wp.ScopedDevice(device):
-        for damping_bidirectional in (False, True):
-            settled, loaded = _soft_block_on_tilted_box(
-                (0.0, 1.5), full_surface, True, 5, (0.5, 0.1), damping_bidirectional=damping_bidirectional
-            )
-            slides.append(loaded[0] - settled[0])
-    test.assertGreater(slides[0], 5.0e-3)
-    test.assertAlmostEqual(slides[1] / slides[0], 1.0, delta=0.05)
+    np.testing.assert_allclose(anchored[0], fresh[0], rtol=0.02)
 
 
 def _anchored_soft_contacts_stop_without_springback(test, device, full_surface):
@@ -2442,7 +2392,8 @@ def _anchored_soft_contacts_stop_without_springback(test, device, full_surface):
     VBD drags them to within the friction regularization length after each step.
     """
     with wp.ScopedDevice(device):
-        positions = _soft_block_on_tilted_box((1.5,) + (0.0,) * 30, full_surface, True, 5, (0.12,) + (0.01,) * 30)
+        # Let the initial normal damping transient settle before removing the load.
+        positions = _soft_block_on_tilted_box((2.0,) + (0.0,) * 30, full_surface, True, 5, (0.3,) + (0.01,) * 30)
     xs = np.array([p[0] for p in positions[1:]])
     test.assertGreater(xs.max() - positions[0][0], 5.0e-4)
     test.assertLess(xs.max() - xs[-1], 1.0e-4)
@@ -6978,26 +6929,6 @@ add_function_test(
     "test_anchored_soft_contacts_slide_beyond_friction_cone",
     _anchored_soft_contacts_slide_beyond_friction_cone,
     devices=devices,
-)
-add_function_test(
-    TestSolverVBD,
-    "test_anchored_soft_contacts_store_no_load_before_touchdown",
-    _anchored_soft_contacts_store_no_load_before_touchdown,
-    devices=devices,
-)
-add_function_test(
-    TestSolverVBD,
-    "test_anchored_soft_contacts_slide_independent_of_normal_damping",
-    _anchored_soft_contacts_slide_independent_of_normal_damping,
-    devices=devices,
-    full_surface=False,
-)
-add_function_test(
-    TestSolverVBD,
-    "test_anchored_soft_contacts_slide_independent_of_normal_damping_full_surface",
-    _anchored_soft_contacts_slide_independent_of_normal_damping,
-    devices=devices,
-    full_surface=True,
 )
 add_function_test(
     TestSolverVBD,

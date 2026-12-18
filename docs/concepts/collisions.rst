@@ -2812,11 +2812,7 @@ creep under.  The record's fresh contact points in :class:`~newton.Contacts`
 are left for other consumers.  After each step it drags the body
 anchor points to within ``friction_epsilon * dt`` of their soft anchor points:
 drift beyond that within a step is sliding, and friction then does not pull a
-body back once it stops.  It bounds the friction of an anchored record by the
-normal load the record carried at the end of the previous step, elastic and
-damping together, so the damping mode does not change how far a contact slides;
-a record without one, such as a new contact, uses its elastic force.  Other
-solvers ignore the anchors.
+body back once it stops.  Other solvers ignore the anchors.
 
 For static holding, choose ``contact_matching_pos_threshold`` at least as large
 as ``SolverVBD.friction_epsilon * dt``, using the solver's substep duration for
@@ -2831,12 +2827,12 @@ Both enabled modes keep the previous frame's sorted keys, uniqueness claims,
 contact midpoints and normals in buffers owned by the pipeline: 40 bytes per
 ``rigid_contact_max`` slot.  ``"sticky"`` adds 48 bytes per slot and
 ``contact_report=True`` adds 4.  ``"disabled"`` allocates no matching history.
-With particles, ``soft_contact_matching=True`` keeps 64 bytes per
-``soft_contact_max`` slot (76 with full-surface mesh records) and 16 bytes per
+With particles, ``soft_contact_matching=True`` keeps 60 bytes per
+``soft_contact_max`` slot (72 with full-surface mesh records) and 16 bytes per
 particle in the pipeline.  Each :class:`~newton.Contacts` buffer it collides into
-carries 44 bytes per ``soft_contact_max`` slot for the anchors, reset stamp, and
+carries 40 bytes per ``soft_contact_max`` slot for the anchors, reset stamp, and
 body-frame normal of its records.  Coupled-solver filtered copies for entries with
-particles carry only the 28-byte anchors.  Buffers never used for soft contact
+particles carry only the 24-byte anchors.  Buffers never used for soft contact
 matching carry no anchors.
 
 The deterministic pipeline's sorter omits the unused simple-layout scratch,
