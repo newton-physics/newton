@@ -127,7 +127,7 @@ can inherit ``model.vbd`` settings.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
-       start. Always pass it together with the gap.
+       start.
      - Visible gaps between layers are too small; see
        :ref:`vbd-margin-gap-guide`.
      - Rest neighbours beyond the topological filter push each other when it
@@ -428,6 +428,10 @@ positive stiffness. Tune the Dahl parameters under cyclic loading and
 unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 ``dahl_tau`` sets the deformation scale over which it evolves. See the
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
+
+**Viscoelastic relaxation (experimental).** Use for cables whose force decays
+under a held deformation or that creep under a held load. Relaxing rods are
+stiffer during fast motion and can need more iterations. See :ref:`vbd-cable-relaxation`.
 
 Time step, substeps and iterations
 ``````````````````````````````````
@@ -1343,6 +1347,9 @@ before the next step:
 
 - :attr:`ModelFlags.JOINT_DOF_PROPERTIES` for rod gains in
   ``model.joint_target_ke`` or ``model.joint_target_kd``.
+- :attr:`ModelFlags.JOINT_DOF_FORCE_PROPERTIES` for rod material coefficients in
+  ``model.vbd.rod_material_*`` or joint material indices in
+  ``model.joint_rod_material``.
 - :attr:`ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES` for rod rest
   rotations in ``model.joint_rest_q``.
 - :attr:`ModelFlags.JOINT_PROPERTIES` after toggling ``model.joint_enabled``.
@@ -1468,6 +1475,10 @@ These examples demonstrate cable setup and behavior:
      - :github:`cable_bundle_hysteresis <newton/examples/cable/example_cable_bundle_hysteresis.py>`
      - Cyclic bending leaves residual curvature; compare with ``--no-dahl``
        for the elastic response.
+   * - Viscoelastic release
+     - :github:`cable_viscoelastic_release <newton/examples/vbd/example_cable_viscoelastic_release.py>`
+     - Compare the relaxing cable's tip drop with elastic controls at its equilibrium
+       and instantaneous stiffnesses. With ``--no-visco`` all three follow the same motion.
    * - Cable-driven table
      - :github:`cable_cross_slide_table <newton/examples/cable/example_cable_cross_slide_table.py>`
      - Driven pulleys move two carriages through a cable loop with wrapping
