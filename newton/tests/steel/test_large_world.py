@@ -1994,6 +1994,64 @@ class TestSteelLargeWorld(unittest.TestCase):
                 np.testing.assert_array_equal(original, scheduled)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_contact_island_tail(self):
+        """Stacks on articulated bases solve their compact tail per island exactly as in the global tail."""
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("Requires CUDA conditional graphs")
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for i in range(128):
+            x, y = 0.5 * (i % 16), 0.5 * (i // 16)
+            root = b.add_link(xform=wp.transform(wp.vec3(x, y, 0.098), wp.quat_identity()))
+            child = b.add_link(xform=wp.transform(wp.vec3(x, y, 0.297), wp.quat_identity()))
+            for link in (root, child):
+                b.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+            hinge = wp.transform(wp.vec3(0.0, 0.0, 0.199), wp.quat_identity())
+            joints = [
+                b.add_joint_free(root),
+                b.add_joint_revolute(root, child, axis=(1.0, 0.0, 0.0), parent_xform=hinge),
+            ]
+            b.add_articulation(joints)
+            # Offset boxes give every stack points with and without tangent pairs.
+            for k in range(6):
+                pose = wp.transform(wp.vec3(x + 0.01 * (k % 2), y, 0.496 + 0.199 * k), wp.quat_identity())
+                b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
+        m = b.finalize(device="cuda:0")
+
+        def run(island_limit):
+            pipe = newton.CollisionPipeline(
+                m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
+            )
+            contacts = pipe.contacts()
+            solver = SolverSteel(
+                m,
+                substeps=2,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                propagation_color_order="compact",
+                iterations=4,
+                propagation_constraint_max=131072,
+            )
+            self.assertIsNotNone(solver._island_pass)
+            if island_limit is not None:
+                solver._grid_coloring.island_limit = island_limit
+            a, z, ctrl = m.state(), m.state(), m.control()
+            pipe.collide(a, contacts)
+            solver.step(a, z, ctrl, contacts, 1.0 / 120)
+            with wp.ScopedCapture(device=m.device) as capture:
+                for s0, s1 in ((a, z), (z, a)):
+                    pipe.collide(s0, contacts)
+                    solver.step(s0, s1, ctrl, contacts, 1.0 / 120)
+            for _ in range(6):
+                wp.capture_launch(capture.graph)
+            # The last build selected the island tail unless a single job exceeds the limit.
+            self.assertEqual(solver._grid_coloring.large_island.numpy()[0], int(island_limit is not None))
+            return a.body_qd.numpy(), solver._propagation_impulses.numpy()
+
+        for islands, whole in zip(run(None), run(1), strict=True):
+            np.testing.assert_array_equal(islands, whole)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_parallel_contact_rows(self):
         """A sliding load exchanges momentum with its own support in every island."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))

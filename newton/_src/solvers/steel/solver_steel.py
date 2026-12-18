@@ -21713,6 +21713,25 @@ class _SplitTail:
     before: wp.array2d[float]
 
 
+def _ahead_row_operands(off: str, rhs_at) -> str:
+    """Load a propagation row's solve operands into the ``next_*`` registers."""
+    jacobians = "".join(
+        f"""
+            if (b{side} >= 0) {{
+                const float2* J2 = (const float2*)(propagation_J_{side}.data + (size_t)({off}) * 6);
+                #pragma unroll
+                for (int k = 0; k < 3; ++k) next_j{side}[k] = __ldg(&J2[k]);
+            }}"""
+        for side in ("a", "b")
+    )
+    return f"""
+            next_eff = __ldg(&propagation_eff_mass_inv.data[{off}]);
+            next_rhs = {rhs_at(off)};
+            next_impulse = propagation_impulses.data[{off}];
+            next_w = regularize ? propagation_row_w.data[{off}] : 1.0f;{jacobians}
+"""
+
+
 @cache
 def _get_pgs_solve_propagation_colored_block_kernel(
     propagation_max_constraints: int,
@@ -21760,9 +21779,14 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     # The torsion row follows the unit's last solved row, so the row loops keep their row index.
     row_loop = "int rr = 0;\n            for (; ; ++rr)" if contact_torsion else "for (int rr = 0; ; ++rr)"
     rest = _colored_unit_torsion_row("rr", shared=use_staging) if contact_torsion else ""
-    rhs_term = "__ldg(&propagation_rhs.data[off])"
-    if contact_compliance:
-        rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
+
+    def rhs_at(off):
+        rhs = f"__ldg(&propagation_rhs.data[{off}])"
+        if contact_compliance:
+            rhs = f"({rhs} + compliance_gamma.data[{off}] * propagation_impulses.data[{off}])"
+        return rhs
+
+    rhs_term = rhs_at("off")
 
     global_pair = (
         _tangent_projection(cached=free_pairs, patches=friction_patches)
@@ -21914,6 +21938,28 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     const int off = world_base + slot;
                     const int row_type = tangent ? {friction_type} : {contact_type};
         """
+        if island_tail:
+            # An island thread works through long chains of pairs alone. It owns
+            # its pair, so the next row's operands load while this row solves:
+            # the first tangent follows its normal (slot + 1), the next point
+            # follows the tangent pair (slot + 2). Wide colors would lose
+            # occupancy to the extra registers.
+            row_header = f"""
+            float next_eff, next_rhs, next_impulse, next_w;
+            float2 next_ja[3], next_jb[3];
+            {_ahead_row_operands("world_base + start_slot", rhs_at)}
+{row_header}
+                    const float row_eff = next_eff, row_rhs = next_rhs, row_impulse = next_impulse, row_w = next_w;
+                    float2 ja[3], jb[3];
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        ja[k] = next_ja[k];
+                        jb[k] = next_jb[k];
+                    }}
+                    if (slot + 1 + tangent < pair_end) {{
+                        {_ahead_row_operands("off + 1 + tangent", rhs_at)}
+                    }}
+        """
         rest = "}"
         skip_sibling = ""
         clear_sibling = "propagation_impulses.data[off + 1] = 0.0f;"
@@ -21942,6 +21988,18 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         skip_inactive = ""
         project_normal += "\n                    if (eff_inv <= 0.0f) new_impulse = old_impulse;"
         apply_delta = "true"
+    row_eff = "__ldg(&propagation_eff_mass_inv.data[off])"
+    row_rhs = rhs_term
+    row_impulse = "propagation_impulses.data[off]"
+    row_w = "regularize ? propagation_row_w.data[off] : 1.0f"
+    row_ja, row_jb = (
+        f"const float2* J2 = (const float2*)(propagation_J_{side}.data + (size_t)off * 6);" for side in "ab"
+    )
+    j_a = j_b = "__ldg(&J2[k])"
+    if compact_pairs and island_tail:
+        row_eff, row_rhs, row_impulse, row_w = "row_eff", "row_rhs", "row_impulse", "row_w"
+        row_ja = row_jb = ""
+        j_a, j_b = "ja[k]", "jb[k]"
     unit_rows = f"""{row_header}
                 {stop_unit}
                 if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
@@ -21949,33 +22007,33 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     {clear_sibling}
                     continue;
                 }}
-                const float eff_inv = __ldg(&propagation_eff_mass_inv.data[off]);
+                const float eff_inv = {row_eff};
                 {skip_inactive}
                 {row_load}
                 float jv = 0.0f;
                 if (ba >= 0) {{
-                    const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
+                    {row_ja}
                     const float2* v2 = (const float2*)(va);
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {{
-                        const float2 j = __ldg(&J2[k]);
+                        const float2 j = {j_a};
                         const float2 v = v2[k];
                         jv += j.x * v.x + j.y * v.y;
                     }}
                 }}
                 if (bb >= 0) {{
-                    const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
+                    {row_jb}
                     const float2* v2 = (const float2*)(vb);
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {{
-                        const float2 j = __ldg(&J2[k]);
+                        const float2 j = {j_b};
                         const float2 v = v2[k];
                         jv += j.x * v.x + j.y * v.y;
                     }}
                 }}
-                const float residual = jv + {rhs_term};
-                const float old_impulse = propagation_impulses.data[off];
-                const float w = regularize ? propagation_row_w.data[off] : 1.0f;
+                const float residual = jv + {row_rhs};
+                const float old_impulse = {row_impulse};
+                const float w = {row_w};
                 float new_impulse = old_impulse + omega * (-residual * eff_inv * w - (1.0f - w) * old_impulse);
                 if (row_type == {contact_type}) {{
                     {project_normal}
@@ -21992,13 +22050,13 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 if ({apply_delta}) {{
                     if (ba >= 0) {{
                         const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)off * 6);
-                        const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
+                        {row_ja}
                         float2* qd2 = (float2*)(va);
                         float2* pi2 = (float2*)(pa);
                         #pragma unroll
                         for (int k = 0; k < 3; ++k) {{
                             const float2 mi = __ldg(&M2[k]);
-                            const float2 jj = __ldg(&J2[k]);
+                            const float2 jj = {j_a};
                             float2 q = qd2[k];
                             float2 pIm = pi2[k];
                             q.x += mi.x * delta_impulse; q.y += mi.y * delta_impulse;
@@ -22009,13 +22067,13 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     }}
                     if (bb >= 0) {{
                         const float2* M2 = (const float2*)(propagation_MiJt_b.data + (size_t)off * 6);
-                        const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
+                        {row_jb}
                         float2* qd2 = (float2*)(vb);
                         float2* pi2 = (float2*)(pb);
                         #pragma unroll
                         for (int k = 0; k < 3; ++k) {{
                             const float2 mi = __ldg(&M2[k]);
-                            const float2 jj = __ldg(&J2[k]);
+                            const float2 jj = {j_b};
                             float2 q = qd2[k];
                             float2 pIm = pi2[k];
                             q.x += mi.x * delta_impulse; q.y += mi.y * delta_impulse;
