@@ -3070,6 +3070,8 @@ class CollisionPipeline:
         self._buffer_usage_reported: set[str] = set()
         self._buffer_usage_poll_interval = _BUFFER_USAGE_POLL_INTERVAL
         self._buffer_usage_passes = 0
+        # Recorded usage launches with the Contacts counter and capacity they read; see _record_buffer_usage().
+        self._buffer_usage_commands: tuple[wp.array, int, list[wp.Launch]] | None = None
 
         # Publish only after all construction succeeds.
         if publish_capacity:
@@ -3213,68 +3215,85 @@ class CollisionPipeline:
 
     def _record_buffer_usage(self, contacts: Contacts) -> None:
         """Record this pass's buffer use on the device and check it on the host every few passes."""
+        # Reuse recorded launches: a full wp.launch() per pass costs more host time than the kernel.
+        cached = self._buffer_usage_commands
+        if cached is None or cached[0] is not contacts.rigid_contact_count or cached[1] != contacts.rigid_contact_max:
+            cached = (contacts.rigid_contact_count, contacts.rigid_contact_max, self._record_usage_commands(contacts))
+            self._buffer_usage_commands = cached
+        for command in cached[2]:
+            command.launch()
+        self._buffer_usage_passes += 1
+        if self._buffer_usage_passes % self._buffer_usage_poll_interval == 0 and not (
+            self.device.is_cuda and self.device.is_capturing
+        ):
+            self._warn_buffer_overflow(self._read_buffer_usage(), stacklevel=4)
+
+    def _record_usage_commands(self, contacts: Contacts) -> list[wp.Launch]:
+        """Record the launches that update the usage record from the counters of this pipeline and ``contacts``."""
         capacity = self._buffer_usage_capacity
         narrow_phase = self.narrow_phase
         # Absent buffers get a placeholder counter, which the kernel does not read.
         placeholder = contacts.rigid_contact_count
         triangle_count = narrow_phase.triangle_pairs_count if capacity["triangle_pairs"] >= 0 else placeholder
         reducer = narrow_phase.global_contact_reducer if capacity["contact_reduction"] >= 0 else None
-        wp.launch(
-            _record_buffer_usage,
-            dim=1,
-            inputs=[
-                self.broad_phase_pair_count,
-                capacity["broad_phase_pairs"],
-                triangle_count,
-                capacity["triangle_pairs"],
-                placeholder if reducer is None else reducer.contact_count,
-                placeholder if reducer is None else reducer.buffer_overflows,
-                capacity["contact_reduction"],
-                placeholder if reducer is None else reducer.hashtable.active_slots,
-                capacity["contact_reduction_hashtable"],
-                placeholder if reducer is None else reducer.ht_insert_failures,
-                contacts.rigid_contact_count,
-                contacts.rigid_contact_max,
-            ],
-            outputs=[self._buffer_usage],
-            device=self.device,
-            record_tape=False,
-        )
-        hydro = narrow_phase.hydroelastic_sdf
-        if hydro is not None:
-            counts = hydro.iso_buffer_counts
-            face_reducer = hydro.contact_reduction.reducer
+        commands = [
             wp.launch(
-                _record_hydroelastic_usage,
+                _record_buffer_usage,
                 dim=1,
                 inputs=[
-                    counts[0],
-                    hydro.max_num_blocks_broad,
-                    counts[1],
-                    hydro.iso_max_dims[0],
-                    counts[2],
-                    hydro.iso_max_dims[1],
-                    counts[3],
-                    hydro.iso_max_dims[2],
-                    counts[4],
-                    hydro.max_num_iso_voxels,
-                    face_reducer.contact_count,
-                    face_reducer.buffer_overflows,
-                    hydro.max_num_face_contacts,
-                    face_reducer.hashtable.active_slots,
-                    capacity["hydroelastic_contact_reduction_hashtable"],
-                    face_reducer.ht_insert_failures,
-                    _BUFFER_USAGE_HYDROELASTIC_SLOT,
+                    self.broad_phase_pair_count,
+                    capacity["broad_phase_pairs"],
+                    triangle_count,
+                    capacity["triangle_pairs"],
+                    placeholder if reducer is None else reducer.contact_count,
+                    placeholder if reducer is None else reducer.buffer_overflows,
+                    capacity["contact_reduction"],
+                    placeholder if reducer is None else reducer.hashtable.active_slots,
+                    capacity["contact_reduction_hashtable"],
+                    placeholder if reducer is None else reducer.ht_insert_failures,
+                    contacts.rigid_contact_count,
+                    contacts.rigid_contact_max,
                 ],
                 outputs=[self._buffer_usage],
                 device=self.device,
                 record_tape=False,
+                record_cmd=True,
             )
-        self._buffer_usage_passes += 1
-        if self._buffer_usage_passes % self._buffer_usage_poll_interval == 0 and not (
-            self.device.is_cuda and self.device.is_capturing
-        ):
-            self._warn_buffer_overflow(self._read_buffer_usage(), stacklevel=4)
+        ]
+        hydro = narrow_phase.hydroelastic_sdf
+        if hydro is not None:
+            counts = hydro.iso_buffer_counts
+            face_reducer = hydro.contact_reduction.reducer
+            commands.append(
+                wp.launch(
+                    _record_hydroelastic_usage,
+                    dim=1,
+                    inputs=[
+                        counts[0],
+                        hydro.max_num_blocks_broad,
+                        counts[1],
+                        hydro.iso_max_dims[0],
+                        counts[2],
+                        hydro.iso_max_dims[1],
+                        counts[3],
+                        hydro.iso_max_dims[2],
+                        counts[4],
+                        hydro.max_num_iso_voxels,
+                        face_reducer.contact_count,
+                        face_reducer.buffer_overflows,
+                        hydro.max_num_face_contacts,
+                        face_reducer.hashtable.active_slots,
+                        capacity["hydroelastic_contact_reduction_hashtable"],
+                        face_reducer.ht_insert_failures,
+                        _BUFFER_USAGE_HYDROELASTIC_SLOT,
+                    ],
+                    outputs=[self._buffer_usage],
+                    device=self.device,
+                    record_tape=False,
+                    record_cmd=True,
+                )
+            )
+        return commands
 
     def _read_buffer_usage(self) -> dict[str, dict[str, int]]:
         """Copy the usage record to the host."""
