@@ -294,18 +294,6 @@ def _process_single_sap_pair(
     shape1 = pair[0]
     shape2 = pair[1]
 
-    # Most sweep intervals separate on another axis. Reject those before fetching body and filter data.
-    gap1 = 0.0
-    gap2 = 0.0
-    if shape_gap.shape[0] > 0:
-        gap1 = shape_gap[shape1]
-        gap2 = shape_gap[shape2]
-
-    if not check_aabb_overlap_moving(
-        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
-    ):
-        return
-
     if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
         return
 
@@ -316,6 +304,62 @@ def _process_single_sap_pair(
     if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
         return
 
+    # Check if margins are provided (empty array means AABBs are pre-expanded)
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+
+    if check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        write_pair(
+            pair,
+            candidate_pair,
+            candidate_pair_count,
+            max_candidate_pair,
+        )
+
+
+@wp.func
+def _process_sweep_pair(
+    pair: wp.vec2i,
+    shape_bounding_box_lower: wp.array[wp.vec3],
+    shape_bounding_box_upper: wp.array[wp.vec3],
+    shape_gap: wp.array[float],
+    shape_displacement: wp.array[wp.vec3],
+    candidate_pair: wp.array[wp.vec2i],
+    candidate_pair_count: wp.array[int],
+    max_candidate_pair: int,
+    filter_pairs: wp.array[wp.vec2i],
+    num_filter_pairs: int,
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+):
+    """Like :func:`_process_single_sap_pair`, but test the bounds first.
+
+    Most sweep intervals separate on another axis. Tree candidates already
+    overlap, so they keep the cheaper filters first.
+    """
+    shape1 = pair[0]
+    shape2 = pair[1]
+    gap1 = 0.0
+    gap2 = 0.0
+    if shape_gap.shape[0] > 0:
+        gap1 = shape_gap[shape1]
+        gap2 = shape_gap[shape2]
+    if not check_aabb_overlap_moving(
+        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+    ):
+        return
+    if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
+        return
+    if is_shape_pair_immovable_filtered(shape1, shape2, shape_body, body_flags, include_static_kinematic_pairs):
+        return
+    if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
+        return
     write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
 
 
@@ -403,7 +447,7 @@ def _process_sap_work_package(
             process_pair = test_world_and_group_pair(world1, world2, col_group1, col_group2)
 
     if process_pair:
-        _process_single_sap_pair(
+        _process_sweep_pair(
             wp.vec2i(shape1, shape2),
             shape_bounding_box_lower,
             shape_bounding_box_upper,
