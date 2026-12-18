@@ -326,6 +326,9 @@ def test_mesh_sdf_waves_match_fused_kernel(test, device):
                 newton.geometry.NarrowPhase(
                     max_candidate_pairs=1, device="cpu", mesh_sdf_waves=True, mesh_sdf_wave_capacity=capacity
                 )
+        # Warned where the waves don't apply.
+        with test.assertWarns(newton.NewtonWarning):
+            newton.geometry.NarrowPhase(max_candidate_pairs=1, device="cpu", mesh_sdf_waves=True)
 
 
 @wp.kernel(enable_backward=False)

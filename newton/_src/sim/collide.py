@@ -2402,10 +2402,10 @@ class CollisionPipeline:
                 instead of one fused kernel. This can improve throughput when many mesh edges are
                 near other shapes, but the extra launches and memory traffic can slow some workloads.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
-                are no heightfields. Ignored when ``narrow_phase`` is provided. Graph capture needs
+                are no heightfields. Ignored, with a warning, when ``narrow_phase`` is provided. Graph capture needs
                 :func:`warp.is_conditional_graph_supported`; outside a graph, each wave synchronizes
                 with the host. Contacts equal the fused kernel's only with ``deterministic``.
-                Defaults to ``False``.
+                Warns with :class:`~newton.NewtonWarning` when it has no effect. Defaults to ``False``.
             mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
                 flat-contact lists together use about 20.25 bytes per edge. ``None`` (default)
                 sizes the lists to the device and mesh pair capacity. Only active waves allocate these lists.
@@ -2414,7 +2414,8 @@ class CollisionPipeline:
 
             Rigid-contact autodiff via
             :func:`newton.eval_rigid_contact_kinematics` may change
-            without prior notice; see :meth:`collide`.
+            without prior notice; see :meth:`collide`. ``mesh_sdf_waves`` and
+            ``mesh_sdf_wave_capacity`` may change or be removed without prior notice.
         """
         if rigid_soft_full_surface_mesh_backend not in ("bvh", "sdf"):
             raise ValueError(
@@ -2629,6 +2630,13 @@ class CollisionPipeline:
                 raise ValueError(
                     "Provided narrow_phase.max_candidate_pairs is too small for this model and broad phase mode "
                     f"(required at least {self.shape_pairs_max}, got {narrow_phase.max_candidate_pairs})"
+                )
+            if mesh_sdf_waves or mesh_sdf_wave_capacity is not None:
+                warnings.warn(
+                    "mesh_sdf_waves and mesh_sdf_wave_capacity are ignored when narrow_phase is provided; "
+                    "pass them to NarrowPhase instead.",
+                    NewtonWarning,
+                    stacklevel=2,
                 )
             self.narrow_phase = narrow_phase
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf

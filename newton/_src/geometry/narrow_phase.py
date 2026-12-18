@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import contextlib
 import math
+import warnings
 from functools import lru_cache, wraps
 from typing import Any
 
 import warp as wp
 
 from ..core.types import MAXVAL, Devicelike
+from ..exceptions import NewtonWarning
 from ..geometry.collision_convex import (
     ConvexQueryResult,
     create_write_convex_query_result,
@@ -131,6 +133,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.types import GeoType
 from ..geometry.utils import WARP_DETERMINISM_OFF, _scan_scratch_size, resolve_deterministic_mode
+from ..utils.deprecation import external_stacklevel
 from ..utils.heightfield import (
     HeightfieldData,
     get_triangle_shape_from_heightfield,
@@ -3502,10 +3505,16 @@ class NarrowPhase:
             mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
                 Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
                 are no heightfields. Graph capture needs :func:`warp.is_conditional_graph_supported`;
-                outside a graph, each wave synchronizes with the host.
+                outside a graph, each wave synchronizes with the host. Warns with
+                :class:`~newton.NewtonWarning` when these conditions are not met.
             mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
                 flat-contact lists together use about 20.25 bytes per edge. ``None`` sizes the
                 lists to the device, capped by the mesh pair bound when available.
+
+        .. experimental::
+
+            ``mesh_sdf_waves`` and ``mesh_sdf_wave_capacity`` may change or be removed
+            without prior notice.
         """
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
@@ -3803,6 +3812,13 @@ class NarrowPhase:
             self.mesh_mesh_contacts_kernel = None
             self.mesh_mesh_contacts_kernel_precomputed = None
             self._flat_mesh_kernels = ()
+        if (mesh_sdf_waves or mesh_sdf_wave_capacity is not None) and not self._mesh_sdf_waves:
+            warnings.warn(
+                "mesh_sdf_waves and mesh_sdf_wave_capacity have no effect here: mesh-SDF waves need "
+                "mesh_sdf_waves=True, contact reduction on CUDA, texture SDFs on every mesh, and no heightfields.",
+                NewtonWarning,
+                stacklevel=external_stacklevel(),
+            )
 
         # Create global contact reduction kernels for mesh/heightfield-triangle
         # contacts (mirror the predicate used to gate ``self.reduce_contacts``

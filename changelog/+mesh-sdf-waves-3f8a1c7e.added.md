@@ -1,1 +1,1 @@
-Add ``mesh_sdf_waves`` to :class:`~newton.CollisionPipeline` to process mesh-mesh SDF contacts in waves. This can speed up contact-rich CUDA workloads at the cost of extra device memory. Use ``mesh_sdf_wave_capacity`` to limit the number of edges per wave.
+Add experimental ``mesh_sdf_waves`` to :class:`~newton.CollisionPipeline` to process mesh-mesh SDF contacts in waves. This can speed up contact-rich CUDA workloads at the cost of extra device memory. Use ``mesh_sdf_wave_capacity`` to limit the number of edges per wave. Both options warn when they have no effect.
