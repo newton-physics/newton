@@ -12561,8 +12561,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ratio[world, actuator] = 0.0
             if kd[world, dof] == 0.0:
                 kd[world, dof] = -bias[world, actuator, 2]
-            # Consume the placeholder so rebuilding a solver respects later kd edits, including zero.
-            biasprm[row, 2] = -kd[world, dof]
+            # Consume the placeholder, nonpositive for either kd sign, so rebuilding a solver respects later kd
+            # edits, including zero.
+            biasprm[row, 2] = -abs(kd[world, dof])
             if world == 0:
                 spec.actuators[actuator].biasprm[2] = -kd[world, dof]
         self._actuator_dampratio.assign(ratio)

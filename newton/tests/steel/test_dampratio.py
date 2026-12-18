@@ -279,16 +279,76 @@ def test_ball_drive_with_its_first_axis_off_consumes_the_ratio(test, device):
             mode[0] = int(newton.JointTargetMode.NONE)
             model.joint_target_mode.assign(mode)
             first(model)
-            kd = model.joint_target_kd.numpy()
+            kd = model.joint_target_kd.numpy().copy()
             test.assertEqual(float(kd[0]), 0.0)
             test.assertTrue(np.all(kd[1:] > 0.0))
             np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -kd[2], rtol=1e-6)
-            resolved.append(kd)
+            resolved.append(kd.copy())
             kd[1] = 0.0
             model.joint_target_kd.assign(kd)
             SolverSteel(model)
             np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
     np.testing.assert_allclose(resolved[1], resolved[0], rtol=1e-5)
+
+
+def test_negative_damping_keeps_the_ratio_consumed(test, device):
+    """Keep the consumed placeholder nonpositive when the axis it copies has negative damping."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = """<mujoco><worldbody><body name="root" pos="0 0 1"><joint name="r" type="ball"/>
+    <geom type="box" size="0.1 0.15 0.2" pos="0.05 0 0" mass="1"/></body></worldbody>
+    <actuator><position joint="r" kp="60" dampratio="0.8"/></actuator></mujoco>"""
+    for authored in ((0.0, 0.0, -1.0), (1.0, 0.0, -2.0)):
+        for first in (SolverMuJoCo, SolverSteel):
+            with test.subTest(kd=authored, first=first.__name__):
+                model = _model(xml, device)
+                model.joint_target_kd.assign(np.array(authored, dtype=np.float32))
+                first(model)
+                kd = model.joint_target_kd.numpy().copy()
+                test.assertGreater(float(kd[1]), 0.0)
+                test.assertEqual(float(kd[2]), authored[2])
+                np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -abs(authored[2]))
+                kd[1] = 0.0
+                model.joint_target_kd.assign(kd)
+                SolverSteel(model)
+                np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
+
+
+def test_fixed_tendon_armature_matches_native_compile(test, device):
+    """Include a fixed tendon's armature as MuJoCo does, so either solver may resolve the ratio first."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    chain = _CHAIN.replace('<position joint="j2" kp="30" dampratio="0.5" gear="2"/>', "")
+    for coefs in (("1", "1"), ("0.7", "-2")):
+        tendon = (
+            f'<tendon><fixed name="t" armature="0.5"><joint joint="j1" coef="{coefs[0]}"/>'
+            f'<joint joint="j2" coef="{coefs[1]}"/></fixed></tendon>'
+        )
+        xml = chain.replace("<actuator>", tendon + "<actuator>")
+        expected = _native_kv(xml)[0]
+        test.assertGreater(abs(expected - _native_kv(chain)[0]), 0.1 * expected)
+        for order in ((SolverSteel, SolverMuJoCo), (SolverMuJoCo, SolverSteel)):
+            with test.subTest(coefs=coefs, first=order[0].__name__):
+                model = _model(xml, device, worlds=2)
+                for solver in order:
+                    solver(model)
+                    np.testing.assert_allclose(model.joint_target_kd.numpy()[::2], expected, rtol=1e-5)
+    spatial = chain.replace(
+        '<geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="0.6"/>',
+        '<geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="0.6"/><site name="s2" pos="0.2 0 0"/>',
+    ).replace(
+        "<actuator>", '<tendon><spatial armature="0.5"><site site="s1"/><site site="s2"/></spatial></tendon><actuator>'
+    )
+    spatial = spatial.replace('<body name="b"', '<site name="s1" pos="0.1 0 0.05"/><body name="b"')
+    # Steel inverts each articulation's inertia alone, so armature coupling two of them is rejected too.
+    split = xml.replace('<body name="b" pos="0.4 0 0">', '</body><body name="b" pos="1 0 1">').replace(
+        "</body></body></worldbody>", "</body></worldbody>"
+    )
+    for case, message in ((spatial, "spatial tendon"), (split, "across articulations")):
+        model = _model(case, device)
+        with test.assertRaisesRegex(ValueError, message):
+            SolverSteel(model)
+        np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
 
 
 def test_inactive_joint_target_armature_is_ignored(test, device):
@@ -483,6 +543,8 @@ for _name, _func in (
         "test_ball_drive_with_its_first_axis_off_consumes_the_ratio",
         test_ball_drive_with_its_first_axis_off_consumes_the_ratio,
     ),
+    ("test_negative_damping_keeps_the_ratio_consumed", test_negative_damping_keeps_the_ratio_consumed),
+    ("test_fixed_tendon_armature_matches_native_compile", test_fixed_tendon_armature_matches_native_compile),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
     ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),
