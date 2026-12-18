@@ -12,7 +12,7 @@ import sys
 import warnings
 from array import array
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TYPE_CHECKING, Any, Literal
@@ -66,6 +66,7 @@ from .constants import (
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
 )
+from .cpu_backend import MuJoCoCPUBackend
 from .enums import EqType as _EqType
 from .enums import _ActuatorBiasType, _ActuatorDynamicsType, _ActuatorGainType
 from .equality import (
@@ -550,9 +551,7 @@ _GEOM_SOLMIX_DEPRECATION_MSG = (
 )
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
-    "multi-world models always map each world to its own MuJoCo world. Remove its use. "
-    "Stepping only the first world of a multi-world model with use_mujoco_cpu=True "
-    "has no replacement; build a single-world model instead."
+    "multi-world models always map each world to its own MuJoCo world. Remove its use."
 )
 
 
@@ -787,20 +786,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             kinds = kinds.difference({self.ObservableKind.QACC_SMOOTH})
         if self.use_mujoco_cpu:
             kinds = kinds.difference({self.ObservableKind.OVERFLOW, self.ObservableKind.QACC_SMOOTH})
-            if self.mj_model.opt.integrator not in (
-                self._mujoco.mjtIntegrator.mjINT_EULER,
-                self._mujoco.mjtIntegrator.mjINT_RK4,
-                self._mujoco.mjtIntegrator.mjINT_IMPLICIT,
-                self._mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
-            ):
-                # Body exports need mj_rnePostConstraint before qvel advances,
-                # followed by an integrator callable from Python.
-                return kinds.difference(
-                    {
-                        SolverBase.ObservableKind.BODY_QDD,
-                        SolverBase.ObservableKind.BODY_PARENT_F,
-                    }
-                )
         return kinds
 
     def observables(
@@ -821,26 +806,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         with self._create_observables(kinds, contacts=contacts, requires_grad=requires_grad) as observables:
             if observables.contacts is not None:
                 self._validate_native_contact_export(observables, observables.contacts)
-            if (
-                observables.is_requested(self.ObservableKind.QFRC_FRICTIONLOSS)
-                and not self.use_mujoco_cpu
-                and self._mjw_qfrc_frictionloss is None
-            ):
+            if observables.is_requested(self.ObservableKind.QFRC_FRICTIONLOSS) and self._mjw_qfrc_frictionloss is None:
                 self._mjw_qfrc_frictionloss = wp.zeros_like(self.mjw_data.qfrc_constraint)
             return observables
 
-    def _update_solver_iterations_cpu(self, observables: SolverBase.Observables) -> None:
-        """Write the iteration count of MuJoCo's C solver for the latest step (host evaluation)."""
-        out = np.zeros(self.model.world_count + 1, dtype=np.int32)
-        # MuJoCo reports one count per island when islands are active, and a single entry otherwise.
-        niter = self.mj_data.solver_niter[: max(1, int(self.mj_data.nisland))]
-        out[self.model.world_count if self._option_world < 0 else 0] = int(niter.max())
-        observables.solver_iterations.assign(out)
-
     def _update_solver_iterations(self, observables: SolverBase.Observables) -> None:
-        """Copy MuJoCo Warp's per-world constraint-solver iteration counts into ``observables.solver_iterations``."""
+        """Copy the per-world constraint-solver iteration counts into ``observables.solver_iterations``."""
         # Report each MuJoCo world in the entry of the Newton world it simulates; a single
         # world that simulates global entities reports in the global entry (as for overflow).
+        if self._cpu is not None:
+            self._cpu.pull_solver_iterations()
         out = observables.solver_iterations
         out.zero_()
         if self._option_world < 0:
@@ -953,6 +928,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     _mujoco_warp = None
     _versions_checked = False
     _convert_mjw_contacts_to_newton_kernel = None
+
+    _cpu: MuJoCoCPUBackend | None = None
+    """Native MuJoCo worlds of the CPU backend, or ``None`` on the MuJoCo Warp backend."""
 
     @staticmethod
     def _tile_world_mapping(template: np.ndarray, nworld: int, stride: int) -> np.ndarray:
@@ -4815,6 +4793,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         wind: tuple | None = None,
         magnetic: tuple | None = None,
         use_mujoco_cpu: bool = False,
+        nthread: int | None = None,
         enable_multiccd: bool | None = None,
         enable_sleeping: bool | None = None,
         nvmax: int | None = None,
@@ -4849,12 +4828,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Direct actuators keep their ``dampratio`` (a positive ``biasprm[2]``), which is resolved
         from each world's current physical inertia and position gain whenever model changes
         refresh MuJoCo's constants.
-        ``use_mujoco_cpu=True`` supports single-world models only.
 
         Args:
             model: The model to be simulated.
-            separate_worlds: If True, each Newton world is mapped to a separate MuJoCo world; with
-                ``use_mujoco_cpu=True``, only the first world is simulated. If None, each world of a
+            separate_worlds: If True, each Newton world is mapped to a separate MuJoCo world. If None, each world of a
                 multi-world model is mapped to its own MuJoCo world.
 
                 .. deprecated:: 1.9
@@ -4891,7 +4868,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             viscosity: Medium viscosity for lift and drag forces. If None, uses model custom attribute or MuJoCo's default (0.0).
             wind: Wind velocity vector (x, y, z) for lift and drag forces. If None, uses model custom attribute or MuJoCo's default (0, 0, 0).
             magnetic: Global magnetic flux vector (x, y, z). If None, uses model custom attribute or MuJoCo's default (0, -0.5, 0).
-            use_mujoco_cpu: If True, use MuJoCo's C implementation instead of `mujoco_warp`.
+            use_mujoco_cpu: If True, use MuJoCo's C implementation instead of `mujoco_warp`. A
+                ``mujoco.batch.Batch`` runs the worlds with per-world model properties, as with `mujoco_warp`.
+                ``mj_model`` and ``mj_data`` show the first world; writes to them do not affect the simulation.
+            nthread: Number of threads that step the worlds with ``use_mujoco_cpu=True``, at most one per world.
+                If None, MuJoCo uses every CPU.
             enable_multiccd: If True, enable multi-CCD contact generation (up to 4 contact points per geom pair instead of 1). If False, disable it. If None, use the model custom attribute or disable it by default.
             enable_sleeping: Whether to enable MuJoCo Warp's sleeping optimization. If None, uses the model custom attribute or defaults to False. Sleeping requires the GPU backend, the Newton solver, MuJoCo contact handling, island detection, and a non-RK4 integrator.
             nvmax: Maximum number of active degrees of freedom per world when sleeping is enabled. Must accommodate every initially awake degree of freedom. If None, allocates space for every degree of freedom, which is safe but provides no compact-solver memory savings.
@@ -5009,6 +4990,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             raise ValueError(
                 "enable_sleeping=True requires use_mujoco_contacts=True so contacts can wake sleeping bodies."
             )
+        if nthread is not None:
+            if isinstance(nthread, bool) or not isinstance(nthread, int | np.integer):
+                raise TypeError(f"nthread must be an integer or None, got {type(nthread).__name__}.")
+            if nthread < 1:
+                raise ValueError(f"nthread must be positive, got {nthread}.")
+            if not use_mujoco_cpu:
+                raise ValueError("nthread is only supported by the MuJoCo CPU backend (use_mujoco_cpu=True).")
+        self._nthread = nthread
         if njmax_nnz is not None:
             if isinstance(njmax_nnz, bool) or not isinstance(njmax_nnz, int | np.integer):
                 raise TypeError(f"njmax_nnz must be an integer or None, got {type(njmax_nnz).__name__}.")
@@ -5089,7 +5078,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._kinematic_weld_jnt: wp.array2d[wp.int32] | None = None
         self._kinematic_weld_body: np.ndarray | None = None
         self._kinematic_weld_eq: wp.array[wp.int32] | None = None
-        self._kinematic_weld_eq_np: np.ndarray | None = None
         self._kinematic_unsupported_bodies: np.ndarray | None = None
         self._root_bodies: np.ndarray | None = None
         # Active welds per world that njmax has rows for, or None if unbounded.
@@ -5272,10 +5260,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if enable_sleeping:
             enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
         self.use_mujoco_cpu = use_mujoco_cpu
-        # Compiled midphase boxes and inertial frames; every BVH refit starts from these.
-        self._canonical_bvh_aabb: np.ndarray | None = None
-        self._canonical_body_ipos: np.ndarray | None = None
-        self._canonical_body_iquat: np.ndarray | None = None
         if use_mujoco_contacts:
             mujoco_attrs_for_warn = getattr(model, "mujoco", None)
             solref_mode_attr = (
@@ -5297,11 +5281,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
         if separate_worlds is None:
             separate_worlds = model.world_count > 1
-            if separate_worlds and use_mujoco_cpu:
-                raise ValueError(
-                    f"SolverMuJoCo with use_mujoco_cpu=True supports only single-world models; got "
-                    f"world_count={model.world_count}. Use use_mujoco_cpu=False to simulate multiple worlds."
-                )
         # Buffers for the fast-path contact conversion optimisation.
         # See _convert_contacts_to_mjwarp / convert_newton_contacts_to_mjwarp_kernel.
         # Initialised before _convert_to_mjc because notify_model_changed (called
@@ -5433,7 +5412,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if use_mujoco_contacts:
                 self._init_mocap_geom_surfacevel()
             # The initial push ran before the twist existed.
-            self._update_mjc_data(self.mjw_data, model)
+            self._update_mjc_data(model)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
@@ -5479,6 +5458,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # MuJoCo applies geom_surfacevel only with this flag.
         self.mjw_model.flg_surfacevel = True
         m.flg_surfacevel = True
+        if self._cpu is not None and self._mocap_geoms.shape[0]:
+            # Native MuJoCo derives the flag with its constants, in each world.
+            self._cpu.keep_surfacevel(self._mocap_geoms.numpy())
+            self._set_const_0()
 
     def _allocate_speculative_contact_buffers(self):
         count = self.mjw_data.naconmax
@@ -5638,46 +5621,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         if self._use_speculative_contacts and (not math.isfinite(dt) or dt <= 0.0):
             raise ValueError("use_speculative_contacts=True requires a finite positive timestep.")
-        if self.use_mujoco_cpu:
-            self._apply_mjc_control(self.model, state_in, control, self.mj_data)
-            if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
-                # XXX updating the mujoco state at every step may introduce numerical instability
-                self._update_mjc_data(self.mj_data, self.model, state_in)
-            self._update_kinematic_weld_references()
-            self.mj_model.opt.timestep = dt
-            needs_body_observables = observables is not None and (
-                observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
-                or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-            )
-            needs_contact_observables = observables is not None and observables.is_requested(
-                SolverBase.ObservableKind.CONTACT_F
-            )
-            if needs_body_observables or (
-                needs_contact_observables and self.mj_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_RK4
-            ):
-                self._step_mujoco_cpu_with_observables(state_out, observables)
-            else:
-                self._mujoco.mj_step(self.mj_model, self.mj_data)
-                if needs_contact_observables:
-                    # After non-RK4 integration, mj_data retains the input contact geometry and forces.
-                    self._populate_contact_observables(
-                        observables.contacts, observables.contact_f, warning_stacklevel=5
-                    )
-            if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
-                self._update_solver_iterations_cpu(observables)
-            self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
-        else:
-            with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
+        cpu = self._cpu
+        execution = nullcontext() if cpu is not None else self._scoped_mujoco_warp_execution()
+        with wp.ScopedDevice(self.model.device), execution:
+            if cpu is None:
                 self._update_rne_postconstraint(observables)
-                # Clearing d.overflow before the step makes observables.overflow reflect only
-                # the current step (d.overflow uses |= accumulation).
-                if not self._push_inputs_to_mjwarp(state_in, control, dt):
-                    self._apply_mjc_control(self.model, state_in, control, self.mjw_data)
-                    if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
-                        self._update_mjc_data(self.mjw_data, self.model, state_in)
+            # The fused launch writes MuJoCo Warp's data only; native MuJoCo takes the separate launches.
+            if cpu is not None or not self._push_inputs_to_mjwarp(state_in, control, dt):
+                self._apply_mjc_control(self.model, state_in, control)
+                if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
+                    self._update_mjc_data(self.model, state_in)
+                if cpu is None:
                     self.mjw_model.opt.timestep.fill_(dt)
+                    # Clearing d.overflow before the step makes observables.overflow reflect only
+                    # the current step (d.overflow uses |= accumulation).
                     self.mjw_data.overflow.zero_()
-                self._update_kinematic_weld_references()
+            self._update_kinematic_weld_references()
+            if cpu is not None:
+                self._step_mujoco_cpu(dt, state_out, observables)
+            else:
                 if not self.mjw_model.opt.run_collision_detection:
                     if contacts is None:
                         raise ValueError(
@@ -5730,9 +5692,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         observables.contact_f,
                         preserve_geometry=not self.mjw_model.opt.run_collision_detection,
                     )
-                self._update_newton_state(
-                    self.model, state_out, self.mjw_data, state_prev=state_in, observables=observables
-                )
+            self._update_newton_state(self.model, state_out, state_prev=state_in, observables=observables)
         self._step += 1
 
     @override
@@ -5793,7 +5753,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         world_mask = self._normalize_reset_world_mask(world_mask)
         world_count = self.model.world_count
-        native_template_world_selected = not self.use_mujoco_cpu or world_mask is None or bool(world_mask.numpy()[0])
 
         # Reset joint coordinates/velocities to model defaults for the selected
         # worlds. body_q/body_qd are FK outputs and intentionally not touched.
@@ -5841,32 +5800,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # reset on the next step. Otherwise push it now so it is not
             # lost before the next sync. The sleeping path synchronizes
             # below before rebuilding its cached data.
-            if self._update_data_interval != 1 and not self.enable_sleeping:
-                data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
-                if data is not None and native_template_world_selected:
-                    self._update_mjc_data(data, self.model, state, world_mask=world_mask)
+            if self._update_data_interval != 1 and not self.enable_sleeping and self.mjw_data is not None:
+                self._update_mjc_data(self.model, state, world_mask=world_mask)
 
         # Clear the internal buffers that persist between steps.
-        if self.use_mujoco_cpu:
-            d = self.mj_data
-            if d is None:
-                return
-            # Native MuJoCo owns one template-world MjData instance even when
-            # separate_worlds=True was requested for a multi-world Newton
-            # model. Its persistent buffers therefore belong to local world 0.
-            if not native_template_world_selected:
-                return
-            # Single MjData instance: clear the whole buffers (no per-world mask).
-            d.qacc_warmstart[:] = 0.0
-            d.qfrc_applied[:] = 0.0
-            d.ctrl[:] = 0.0
-            d.act[:] = 0.0
-            d.xfrc_applied[:] = 0.0
-            return
-
         d = self.mjw_data
         if d is None:
             return
+
+        if self._cpu is not None:
+            # The native worlds own these buffers; MuJoCo Warp's copies only stage the next step's inputs.
+            worlds = None if world_mask is None else np.flatnonzero(world_mask.numpy()[: d.nworld])
+            self._cpu.reset(worlds)
 
         buffers = (d.qacc_warmstart, d.qfrc_applied, d.ctrl, d.act, d.xfrc_applied)
         buffer_dim = max(buffer.shape[1] for buffer in buffers)
@@ -5877,7 +5822,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
         if self.enable_sleeping:
-            self._update_mjc_data(d, self.model, state, world_mask=world_mask)
+            self._update_mjc_data(self.model, state, world_mask=world_mask)
             self._wake_sleeping_worlds(world_mask, clear_overflow=True)
             # Sleeping trees retain derived state, so rebuild it at the reset
             # coordinates before restoring the initial sleep bookkeeping.
@@ -6377,26 +6322,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-    def _refit_body_bvh_to_inertial_frame(self) -> None:
-        """Re-express the compiled midphase boxes in the current inertial frames, which ``mj_collideTree`` assumes."""
-        if self._canonical_bvh_aabb is None:
-            return
-        mujoco, m = self._mujoco, self.mj_model
-        inv_iquat, dquat, rot, offset = np.empty(4), np.empty(4), np.empty(9), np.empty(3)
-        for body in np.flatnonzero(m.body_bvhnum):
-            mujoco.mju_negQuat(inv_iquat, m.body_iquat[body])
-            mujoco.mju_mulQuat(dquat, inv_iquat, self._canonical_body_iquat[body])
-            mujoco.mju_quat2Mat(rot, dquat)
-            mujoco.mju_rotVecQuat(offset, self._canonical_body_ipos[body] - m.body_ipos[body], inv_iquat)
-            r = rot.reshape(3, 3)
-            adr, num = m.body_bvhadr[body], m.body_bvhnum[body]
-            aabb = self._canonical_bvh_aabb[adr : adr + num]
-            # Rotated boxes grow into their enclosing AABB, so always start from the compiled ones.
-            m.bvh_aabb[adr : adr + num] = np.hstack((aabb[:, :3] @ r.T + offset, aabb[:, 3:] @ np.abs(r).T))
-
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         if self.use_mujoco_cpu:
+            if self._cpu is not None:
+                self._cpu.host_only()
             self._notify_model_changed(flags)
         else:
             with self._scoped_mujoco_warp_execution():
@@ -6405,7 +6335,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     @override
     def _non_graphable_model_flags(self) -> int:
         # The MuJoCo Warp path skips its host-side validation while capturing. Recomputing constants
-        # allocates from the memory pool, as step() does. The CPU backend mirrors into mj_model.
+        # allocates from the memory pool, as step() does. The CPU backend copies to its native worlds on the host.
         return ~0 if self.use_mujoco_cpu else 0
 
     def _notify_model_changed(self, flags: ModelFlags | int) -> None:
@@ -6458,19 +6388,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._raw_solreflimit_validated = False
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._update_geom_properties()
-            if self.use_mujoco_cpu and self._wrap_geoms.size:
-                # Other native geoms keep compiled values, such as a plane's display size.
-                geoms = self._wrap_geoms
-                for name in ("geom_pos", "geom_quat", "geom_size"):
-                    getattr(self.mj_model, name)[geoms] = getattr(self.mjw_model, name)[0].numpy()[geoms]
-                self.mj_model.geom_sameframe[geoms] = self._mujoco.mjtSameFrame.mjSAMEFRAME_NONE
             self._update_site_properties()
             self._update_pair_properties()
             self._invalidate_contact_fast_path()
-            if not self.use_mujoco_cpu:
+            if self._cpu is None:
                 self._sync_static_geom_xposes()
                 self._sync_site_xposes()
-            if self._has_site_dependent_constants:
+            # Native MuJoCo caches midphase boxes and whether a geom or site shares its body's frame.
+            if self._cpu is not None or self._has_site_dependent_constants:
                 need_const_0 = True
         if flags & ModelFlags.MODEL_PROPERTIES:
             self._update_model_properties()
@@ -6499,115 +6424,52 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # configuration changes refresh them before converting limit gains.
         need_solref_update = need_const_0 or update_force
 
-        if self.use_mujoco_cpu:
-            if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
-                self.mj_model.body_ipos[:] = self.mjw_model.body_ipos.numpy()[0]
-                self.mj_model.body_mass[:] = self.mjw_model.body_mass.numpy()[0]
-                self.mj_model.body_gravcomp[:] = self.mjw_model.body_gravcomp.numpy()[0]
-                # MJWarp re-diagonalizes the inertia, so its moments only hold in its own frame.
-                self.mj_model.body_inertia[:] = self.mjw_model.body_inertia.numpy()[0]
-                self.mj_model.body_iquat[:] = self.mjw_model.body_iquat.numpy()[0]
-                self._refit_body_bvh_to_inertial_frame()
-            if flags & ModelFlags.BODY_PROPERTIES and self._kinematic_weld_eq is not None:
-                self.mj_data.eq_active[:] = self.mjw_data.eq_active.numpy()[0]
-            if update_force and self.mjc_actuator_ctrl_source is not None:
-                # Only joint-target rows are owned by the DOF force notification.
-                joint_target = self.mjc_actuator_ctrl_source.numpy() == 0
-                self.mj_model.actuator_gainprm[joint_target] = self.mjw_model.actuator_gainprm.numpy()[0, joint_target]
-                self.mj_model.actuator_biasprm[joint_target] = self.mjw_model.actuator_biasprm.numpy()[0, joint_target]
-                self.mj_model.actuator_forcerange[joint_target] = self.mjw_model.actuator_forcerange.numpy()[
-                    0, joint_target
-                ]
-            if update_force:
-                self.mj_model.dof_frictionloss[:] = self.mjw_model.dof_frictionloss.numpy()[0]
-                self.mj_model.dof_damping[:] = self.mjw_model.dof_damping.numpy()[0]
-                self.mj_model.dof_solimp[:] = self.mjw_model.dof_solimp.numpy()[0]
-                self.mj_model.dof_solref[:] = self.mjw_model.dof_solref.numpy()[0]
-            if update_configuration:
-                self.mj_model.qpos0[:] = self.mjw_model.qpos0.numpy()[0]
-                self.mj_model.jnt_range[:] = self.mjw_model.jnt_range.numpy()[0]
-            if update_configuration or flags & ModelFlags.JOINT_PROPERTIES:
-                self.mj_model.qpos_spring[:] = self.mjw_model.qpos_spring.numpy()[0]
-            if update_force:
-                self.mj_model.jnt_solimp[:] = self.mjw_model.jnt_solimp.numpy()[0]
-                self.mj_model.jnt_stiffness[:] = self.mjw_model.jnt_stiffness.numpy()[0]
-                self.mj_model.jnt_margin[:] = self.mjw_model.jnt_margin.numpy()[0]
-                self.mj_model.jnt_range[:] = self.mjw_model.jnt_range.numpy()[0]
-                self.mj_model.jnt_actfrcrange[:] = self.mjw_model.jnt_actfrcrange.numpy()[0]
-            if flags & ModelFlags.ACTUATOR_PROPERTIES and self.mjc_actuator_ctrl_source is not None:
-                self.mj_model.actuator_ctrlrange[:] = self.mjw_model.actuator_ctrlrange.numpy()[0]
-                self.mj_model.actuator_forcerange[:] = self.mjw_model.actuator_forcerange.numpy()[0]
-                # Joint-target gains are owned by the DOF force notification.
-                ctrl_direct = self.mjc_actuator_ctrl_source.numpy() == SolverMuJoCo.CtrlSource.CTRL_DIRECT
-                for name in (
-                    "actuator_gainprm",
-                    "actuator_biasprm",
-                    "actuator_dynprm",
-                    "actuator_actrange",
-                    "actuator_gear",
-                    "actuator_cranklength",
+        if (
+            need_const_fixed
+            or need_const_0
+            or need_solref_update
+            or update_connect_constraint_anchor_rel_xform_at_ref_pose
+            or update_connect_constraint_anchors
+        ):
+            with wp.ScopedDevice(self.model.device):
+                # Keep the compiled actuator_lengthrange: MuJoCo computes it by simulation at compile
+                # time, and mujoco_warp.set_length_range() would overwrite muscle ranges with limits * gear.
+                # Native MuJoCo's mj_setConst also covers the fixed constants.
+                if need_const_fixed and self._cpu is None:
+                    self._mujoco_warp.set_const(
+                        self.mjw_model,
+                        self.mjw_data,
+                        groups=self._mujoco_warp.SetConstGroup.FIXED,
+                        restore=False,
+                    )
+                if need_const_0:
+                    self._set_const_0()
+                if need_solref_update:
+                    self._update_solref_from_invweight0()
+                if need_const_0:
+                    self._update_tendon_limit_gains()
+                # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
+                if (
+                    need_const_0
+                    or update_connect_constraint_anchor_rel_xform_at_ref_pose
+                    or update_connect_constraint_anchors
                 ):
-                    getattr(self.mj_model, name)[ctrl_direct] = getattr(self.mjw_model, name).numpy()[0, ctrl_direct]
-            if need_const_fixed or need_const_0:
-                self._set_const_0()
-            if need_solref_update:
-                self._update_solref_from_invweight0()
-            if need_const_0:
-                self._update_tendon_limit_gains()
-            # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
-            if (
-                need_const_0
-                or update_connect_constraint_anchor_rel_xform_at_ref_pose
-                or update_connect_constraint_anchors
-            ):
-                self._notify_connect_constraints_changed(
-                    update_connect_constraint_anchor_rel_xform_at_ref_pose,
-                    bool(flags & ModelFlags.JOINT_PROPERTIES),
-                )
-            if flags & ModelFlags.CONSTRAINT_PROPERTIES:
-                self._sync_equality_properties_to_mujoco_cpu()
-            if need_const_0 or flags & ModelFlags.SHAPE_PROPERTIES:
-                self._restore_native_data()
+                    self._notify_connect_constraints_changed(
+                        update_connect_constraint_anchor_rel_xform_at_ref_pose,
+                        bool(flags & ModelFlags.JOINT_PROPERTIES),
+                    )
 
-        else:
-            if (
-                need_const_fixed
-                or need_const_0
-                or need_solref_update
-                or update_connect_constraint_anchor_rel_xform_at_ref_pose
-                or update_connect_constraint_anchors
-            ):
-                with wp.ScopedDevice(self.model.device):
-                    # Keep the compiled actuator_lengthrange: MuJoCo computes it by simulation at compile
-                    # time, and mujoco_warp.set_length_range() would overwrite muscle ranges with limits * gear.
-                    if need_const_fixed:
-                        self._mujoco_warp.set_const(
-                            self.mjw_model,
-                            self.mjw_data,
-                            groups=self._mujoco_warp.SetConstGroup.FIXED,
-                            restore=False,
-                        )
-                    if need_const_0:
-                        self._set_const_0()
-                    if need_solref_update:
-                        self._update_solref_from_invweight0()
-                    if need_const_0:
-                        self._update_tendon_limit_gains()
-                    # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
-                    if (
-                        need_const_0
-                        or update_connect_constraint_anchor_rel_xform_at_ref_pose
-                        or update_connect_constraint_anchors
-                    ):
-                        self._notify_connect_constraints_changed(
-                            update_connect_constraint_anchor_rel_xform_at_ref_pose,
-                            bool(flags & ModelFlags.JOINT_PROPERTIES),
-                        )
+        if self._cpu is not None:
+            self._cpu.flush()
+            if need_const_0 and not self._initial_model_sync:
+                # Like mujoco_warp.set_const, leave the position-dependent data at the live state.
+                self._cpu.forward_position()
+            return
 
-            if flags and getattr(self, "enable_sleeping", False) and not getattr(self, "_initial_model_sync", False):
-                # MuJoCo Warp cannot infer that Newton-side property updates
-                # invalidate sleeping islands, so explicitly wake them.
-                self._wake_sleeping_worlds()
+        if flags and getattr(self, "enable_sleeping", False) and not getattr(self, "_initial_model_sync", False):
+            # MuJoCo Warp cannot infer that Newton-side property updates
+            # invalidate sleeping islands, so explicitly wake them.
+            self._wake_sleeping_worlds()
 
     def _validate_compiled_mesh_scales(self) -> None:
         """Reject resizing compiled mesh assets, including tessellated cones, outside capture."""
@@ -6629,16 +6491,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "SolverMuJoCo does not support changing shape_scale for mesh or cone shapes after construction. "
                 f"Recreate the solver after resizing. Shapes: {changed_labels}."
             )
-
-    def _sync_equality_properties_to_mujoco_cpu(self) -> None:
-        """Mirror equality properties from MJWarp buffers to MuJoCo-C CPU buffers."""
-        if self.mj_model.neq == 0:
-            return
-
-        self.mj_model.eq_data[:] = self.mjw_model.eq_data.numpy()[0]
-        self.mj_model.eq_solref[:] = self.mjw_model.eq_solref.numpy()[0]
-        self.mj_model.eq_solimp[:] = self.mjw_model.eq_solimp.numpy()[0]
-        self.mj_data.eq_active[:] = self.mjw_data.eq_active.numpy()[0]
 
     def _sync_static_geom_xposes(self) -> None:
         """Refresh derived poses that MJWarp leaves fixed after data creation.
@@ -6710,10 +6562,44 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    @staticmethod
-    def _data_is_mjwarp(data):
-        # Check if the data is a mujoco_warp Data object
-        return hasattr(data, "nworld")
+    # The conversion kernels write the MuJoCo Warp model and data on both backends. The
+    # CPU backend copies the fields named here to its native worlds on the next flush.
+
+    @property
+    def mj_model(self) -> MjModel:
+        """MuJoCo model; the CPU backend shows its first world here, also after graph replays."""
+        cpu = self._cpu
+        if cpu is not None:
+            cpu.show_replayed()
+        return self._mj_model
+
+    @mj_model.setter
+    def mj_model(self, value: MjModel) -> None:
+        self._mj_model = value
+
+    @property
+    def mj_data(self) -> MjData:
+        """MuJoCo data; the CPU backend shows its first world here, also after graph replays."""
+        cpu = self._cpu
+        if cpu is not None:
+            cpu.show_replayed()
+        return self._mj_data
+
+    @mj_data.setter
+    def mj_data(self, value: MjData) -> None:
+        self._mj_data = value
+
+    def _mjw_model_outputs(self, *names: str) -> list[wp.array]:
+        """Return MuJoCo Warp model arrays that are about to be written."""
+        if self._cpu is not None:
+            self._cpu.mark_model(names)
+        return [getattr(self.mjw_model, name) for name in names]
+
+    def _mjw_data_outputs(self, *names: str) -> list[wp.array]:
+        """Return MuJoCo Warp data arrays that are about to be written."""
+        if self._cpu is not None:
+            self._cpu.mark_data(names)
+        return [getattr(self.mjw_data, name) for name in names]
 
     def _push_inputs_to_mjwarp(self, state: State, control: Control | None, dt: float) -> bool:
         """Do what ``_apply_mjc_control``, ``_update_mjc_data`` and the per-step resets do, in one launch.
@@ -6809,28 +6695,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         return True
 
-    def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
+    def _apply_mjc_control(self, model: Model, state: State, control: Control | None):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
         apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
         if not apply_control:
             control = None
-        is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
-        single_world_template = False
-        if is_mjwarp:
-            ctrl = mj_data.ctrl
-            qfrc = mj_data.qfrc_applied
-            xfrc = mj_data.xfrc_applied
-            nworld = mj_data.nworld
-        else:
-            single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            # Start from the current controls, which actuators without a Newton input keep, as on MuJoCo Warp.
-            ctrl = wp.array(mj_data.ctrl[None], dtype=wp.float32, device=model.device)
-            qfrc = wp.zeros((1, len(mj_data.qfrc_applied)), dtype=wp.float32, device=model.device)
-            xfrc = wp.zeros((1, len(mj_data.xfrc_applied)), dtype=wp.spatial_vector, device=model.device)
-            nworld = 1
-        joints_per_world = (
-            model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
-        )
+        mj_data = self.mjw_data
+        ctrl = mj_data.ctrl
+        qfrc = mj_data.qfrc_applied
+        xfrc = mj_data.xfrc_applied
+        nworld = mj_data.nworld
+        joints_per_world = model.joint_count // nworld
+        apply_particle_f = state.particle_f is not None and self._particle_qvel_adr.shape[0] > 0
+        if self._cpu is not None and (apply_control or apply_particle_f):
+            # Native MuJoCo applies only the forces of this call. MuJoCo Warp keeps the forces it is not given.
+            qfrc.zero_()
         # Combined position-velocity actuators recompute their ctrl from held targets every step.
         apply_ctrl = control is not None or self._held_target_q is not None
         if apply_ctrl and self.mjc_actuator_ctrl_source is not None and self.mjc_actuator_to_newton_idx is not None:
@@ -6935,7 +6814,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-        apply_particle_f = state.particle_f is not None and self._particle_qvel_adr.shape[0] > 0
         if apply_particle_f:
             wp.launch(
                 apply_mjc_particle_f_kernel,
@@ -6944,16 +6822,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[qfrc],
                 device=model.device,
             )
-        if not is_mjwarp:
-            mj_data.xfrc_applied = xfrc.numpy()
+        if self._cpu is not None:
+            fields = ["xfrc_applied"]
             if apply_ctrl:
-                mj_data.ctrl[:] = ctrl.numpy().flatten()
+                fields.append("ctrl")
             if apply_control or apply_particle_f:
-                mj_data.qfrc_applied[:] = qfrc.numpy()
+                fields.append("qfrc_applied")
+            self._cpu.push_data(fields)
 
     def _update_mjc_data(
         self,
-        mj_data: MjWarpData | MjData,
         model: Model,
         state: State | None = None,
         world_mask: wp.array[wp.bool] | None = None,
@@ -6965,39 +6843,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             write_state: If ``False``, only fixed-root mocap poses are written, as
                 after a joint-frame notification.
         """
-        is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
-        single_world_template = False
-        if is_mjwarp:
-            # we have an MjWarp Data object
+        mj_data = getattr(self, "mjw_data", None)
+        if mj_data is None:
+            # Construction seeds the template MjData that MuJoCo Warp's data is created from.
+            qpos = wp.empty((1, self.mj_model.nq), dtype=wp.float32, device=model.device)
+            qvel = wp.empty((1, self.mj_model.nv), dtype=wp.float32, device=model.device)
+        else:
             qpos = mj_data.qpos
             qvel = mj_data.qvel
-            nworld = mj_data.nworld
-        else:
-            # we have an MjData object from Mujoco
-            effective_coord_count = model.joint_coord_count - self._total_unmapped_joint_coords
-            # Native MuJoCo holds only the template world when worlds are separate.
-            single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            expected_qpos = (
-                effective_coord_count // model.world_count if single_world_template else effective_coord_count
-            )
-            assert len(mj_data.qpos) >= expected_qpos, (
-                f"MuJoCo qpos size ({len(mj_data.qpos)}) < expected joint coords ({expected_qpos})"
-            )
-            qpos = wp.empty((1, len(mj_data.qpos)), dtype=wp.float32, device=model.device)
-            qvel = wp.empty((1, len(mj_data.qvel)), dtype=wp.float32, device=model.device)
-            nworld = 1
+        nworld = qpos.shape[0]
         source = model if state is None else state
         joint_q = source.joint_q
         joint_qd = source.joint_qd
-        joints_per_world = (
-            model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
-        )
+        joints_per_world = self.mj_q_start.shape[0]
         mujoco_attrs = getattr(model, "mujoco", None)
         dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
-        mjw_data = getattr(self, "mjw_data", None)
-        jnt_mocap = self._jnt_mocap if mjw_data is not None else None
-        sleep_redirect = is_mjwarp and self.enable_sleeping and write_state
-        mocap_root_moved = self._mocap_root_moved if is_mjwarp and jnt_mocap is not None else None
+        jnt_mocap = self._jnt_mocap
+        sleep_redirect = self.enable_sleeping and write_state and mj_data is not None
+        mocap_root_moved = self._mocap_root_moved if jnt_mocap is not None else None
         if mocap_root_moved is not None:
             mocap_root_moved.zero_()
         wp.launch(
@@ -7026,8 +6889,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             outputs=[
                 self._sleep_qpos if sleep_redirect else qpos,
                 qvel,
-                mjw_data.mocap_pos if jnt_mocap is not None else None,
-                mjw_data.mocap_quat if jnt_mocap is not None else None,
+                mj_data.mocap_pos if jnt_mocap is not None else None,
+                mj_data.mocap_quat if jnt_mocap is not None else None,
                 mocap_root_moved,
                 self._mocap_twist,
             ],
@@ -7036,16 +6899,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if mocap_root_moved is not None and not self._initial_model_sync:
             self._wake_sleeping_worlds(mocap_root_moved)
 
-        if not is_mjwarp and jnt_mocap is not None:
-            mj_data.mocap_pos[:] = mjw_data.mocap_pos.numpy()[0]
-            mj_data.mocap_quat[:] = mjw_data.mocap_quat.numpy()[0]
-        if self._mocap_geoms is not None:
+        if self._mocap_geoms is not None and mj_data is not None:
             m = self.mjw_model
-            geom_pos, geom_quat = m.geom_pos, m.geom_quat
-            if not is_mjwarp:
-                # Native geoms keep their compiled frames.
-                geom_pos = wp.array(self.mj_model.geom_pos[None], dtype=wp.vec3, device=model.device)
-                geom_quat = wp.array(self.mj_model.geom_quat[None], dtype=wp.quat, device=model.device)
             wp.launch(
                 update_mocap_geom_surfacevel_kernel,
                 dim=(nworld, self._mocap_geoms.shape[0]),
@@ -7056,21 +6911,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     m.body_mocapid,
                     m.body_pos,
                     m.body_quat,
-                    geom_pos,
-                    geom_quat,
-                    mjw_data.mocap_quat,
+                    m.geom_pos,
+                    m.geom_quat,
+                    mj_data.mocap_quat,
                     self._mocap_twist,
                 ],
-                outputs=[m.geom_surfacevel],
+                outputs=self._mjw_model_outputs("geom_surfacevel"),
                 device=model.device,
             )
-            if not is_mjwarp:
-                self.mj_model.geom_surfacevel[:] = m.geom_surfacevel.numpy()[0]
         if write_state and self._particle_qpos_adr.shape[0]:
-            if is_mjwarp:
-                body_pos = self.mjw_model.body_pos
-            else:
+            if mj_data is None:
                 body_pos = wp.array(self.mj_model.body_pos[None], dtype=wp.vec3, device=model.device)
+            else:
+                body_pos = self._mjw_model_outputs("body_pos")[0]
             wp.launch(
                 convert_warp_particles_to_mj_kernel,
                 dim=(nworld, self._particle_qpos_adr.shape[0]),
@@ -7086,8 +6939,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[self._sleep_qpos if sleep_redirect else qpos, qvel, body_pos],
                 device=model.device,
             )
-            if not is_mjwarp:
+            if mj_data is None:
                 self.mj_model.body_pos[:] = body_pos.numpy()[0]
+        if mj_data is None:
+            self.mj_data.qpos[:] = qpos.numpy()[0]
+            self.mj_data.qvel[:] = qvel.numpy()[0]
+            return
+        if self._cpu is not None:
+            fields = ("mocap_pos", "mocap_quat") if jnt_mocap is not None else ()
+            if write_state:
+                fields = ("qpos", "qvel", *fields)
+            worlds = None if world_mask is None else np.flatnonzero(world_mask.numpy()[:nworld])
+            self._cpu.push_data(fields, worlds)
         if not write_state:
             return
 
@@ -7112,51 +6975,42 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        if not is_mjwarp:
-            mj_data.qpos[:] = qpos.numpy().flatten()[: len(mj_data.qpos)]
-            mj_data.qvel[:] = qvel.numpy().flatten()[: len(mj_data.qvel)]
-
-    def _step_mujoco_cpu_with_observables(self, state_out: State, observables: SolverBase.Observables | None):
-        """Export MuJoCo CPU dynamics from the forward solve before integration."""
-        mujoco, model, data = self._mujoco, self.mj_model, self.mj_data
-        integrator = model.opt.integrator
-        if integrator not in (
-            mujoco.mjtIntegrator.mjINT_EULER,
-            mujoco.mjtIntegrator.mjINT_RK4,
-            mujoco.mjtIntegrator.mjINT_IMPLICIT,
-            mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
-        ):
-            raise ValueError("MuJoCo CPU body observables require Euler, RK4, implicit, or implicitfast integration.")
-
-        # Follow mj_step's checked forward/integrate pipeline, inserting the
-        # export while qvel, cvel, cdof_dot, and the constraint solve agree.
-        mujoco.mj_checkPos(model, data)
-        mujoco.mj_checkVel(model, data)
-        mujoco.mj_forward(model, data)
-        mujoco.mj_checkAcc(model, data)
-        if model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_FWDINV:
-            mujoco.mj_compareFwdInv(model, data)
-        self._update_body_observables(self.model, state_out, data, observables)
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
-            self._populate_contact_observables(observables.contacts, observables.contact_f, warning_stacklevel=6)
-
-        if integrator == mujoco.mjtIntegrator.mjINT_EULER:
-            mujoco.mj_Euler(model, data)
-        elif integrator == mujoco.mjtIntegrator.mjINT_RK4:
-            mujoco.mj_RungeKutta(model, data, 4)
-        else:
-            mujoco.mj_implicit(model, data)
+    def _step_mujoco_cpu(self, dt: float, state_out: State, observables: SolverBase.Observables | None):
+        """Step the native MuJoCo worlds, exporting dynamics from the forward solve before integration."""
+        mujoco, cpu = self._mujoco, self._cpu
+        cpu.flush()
+        cpu.set_timestep(dt)
+        needs_body_observables = observables is not None and (
+            observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
+            or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
+        )
+        needs_contact_observables = observables is not None and observables.is_requested(
+            SolverBase.ObservableKind.CONTACT_F
+        )
+        # After non-RK4 integration, MuJoCo retains the input contact geometry and forces.
+        contacts_after_step = self.mj_model.opt.integrator != mujoco.mjtIntegrator.mjINT_RK4
+        if needs_body_observables or (needs_contact_observables and not contacts_after_step):
+            # Export while qvel, cvel, cdof_dot, and the constraint solve agree; the step continues from here.
+            cpu.forward()
+            if needs_body_observables:
+                self._update_body_observables(self.model, state_out, observables)
+            if needs_contact_observables and not contacts_after_step:
+                self._populate_contact_observables(observables.contacts, observables.contact_f, warning_stacklevel=5)
+        cpu.step()
+        if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
+            self._update_solver_iterations(observables)
+        if needs_contact_observables and contacts_after_step:
+            self._populate_contact_observables(observables.contacts, observables.contact_f, warning_stacklevel=5)
 
     def _update_body_observables(
         self,
         model: Model,
         state: State,
-        mj_data: MjWarpData | MjData,
         observables: SolverBase.Observables | None = None,
     ):
         """Export body diagnostics from a consistent MuJoCo dynamics snapshot."""
-        is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
-        nworld = mj_data.nworld if is_mjwarp else 1
+        mj_data = self.mjw_data
+        nworld = mj_data.nworld
         # Update requested rigid-body observables.
         body_qdd = (
             observables.body_qdd
@@ -7171,8 +7025,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if body_qdd is not None or body_parent_f is not None:
             # Launch over MuJoCo bodies
             nbody = self.mjc_body_to_newton.shape[1]
-            if is_mjwarp:
-                rne_inputs = [
+            if self._cpu is not None:
+                self._cpu.pull_data(("xipos", "subtree_com", "cvel"))
+                self._cpu.pull_rne_postconstraint()
+            wp.launch(
+                convert_rigid_forces_from_mj_kernel,
+                (nworld, nbody),
+                inputs=[
+                    self.mjc_body_to_newton,
                     self.mjw_model.body_rootid,
                     self.mjw_model.opt.gravity,
                     mj_data.xipos,
@@ -7180,24 +7040,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     mj_data.cacc,
                     mj_data.cvel,
                     mj_data.cfrc_int,
-                ]
-            else:
-                # Populate cacc and cfrc_int independently of MuJoCo sensors.
-                self._mujoco.mj_rnePostConstraint(self.mj_model, mj_data)
-                device = model.device
-                rne_inputs = [
-                    wp.array(self.mj_model.body_rootid, dtype=wp.int32, device=device),
-                    wp.array([self.mj_model.opt.gravity], dtype=wp.vec3, device=device),
-                    wp.array([mj_data.xipos], dtype=wp.vec3, device=device),
-                    wp.array([mj_data.subtree_com], dtype=wp.vec3, device=device),
-                    wp.array([mj_data.cacc], dtype=wp.spatial_vector, device=device),
-                    wp.array([mj_data.cvel], dtype=wp.spatial_vector, device=device),
-                    wp.array([mj_data.cfrc_int], dtype=wp.spatial_vector, device=device),
-                ]
-            wp.launch(
-                convert_rigid_forces_from_mj_kernel,
-                (nworld, nbody),
-                inputs=[self.mjc_body_to_newton, *rne_inputs],
+                ],
                 outputs=[body_qdd, body_parent_f],
                 device=model.device,
             )
@@ -7206,7 +7049,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self,
         model: Model,
         state: State,
-        mj_data: MjWarpData | MjData,
         state_prev: State,
         observables: SolverBase.Observables | None = None,
     ):
@@ -7215,30 +7057,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Args:
             model: Newton model that defines the joint and body layout.
             state: Output Newton state to populate from MuJoCo data.
-            mj_data: MuJoCo runtime data source, either CPU `MjData` or Warp data.
             state_prev: Previous Newton state. Kinematic joint coordinates and
                 velocities are copied from this state because MuJoCo does not
                 independently integrate those DOFs.
             observables: Optional solver observable arrays to populate.
         """
-        is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
-        single_world_template = False
-        if is_mjwarp:
-            # we have an MjWarp Data object
-            qpos = mj_data.qpos
-            qvel = mj_data.qvel
-            nworld = mj_data.nworld
-        else:
-            # we have an MjData object from Mujoco
-            single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            qpos = wp.array([mj_data.qpos], dtype=wp.float32, device=model.device)
-            qvel = wp.array([mj_data.qvel], dtype=wp.float32, device=model.device)
-            nworld = 1
-        joints_per_world = (
-            model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
-        )
+        mj_data = self.mjw_data
+        cpu = self._cpu
+        if cpu is not None:
+            cpu.pull_data(("qpos", "qvel"))
+        qpos = mj_data.qpos
+        qvel = mj_data.qvel
+        nworld = mj_data.nworld
+        joints_per_world = model.joint_count // nworld
         if (
-            is_mjwarp
+            cpu is None
             and isinstance(observables, self.Observables)
             and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
         ):
@@ -7312,8 +7145,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         eval_fk(model, state.joint_q, state.joint_qd, state)
 
-        if is_mjwarp:
-            self._update_body_observables(model, state, mj_data, observables)
+        if cpu is None:
+            self._update_body_observables(model, state, observables)
 
         # Update actuator forces in joint DOF space.
         qfrc_actuator = (
@@ -7322,7 +7155,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             else None
         )
         if qfrc_actuator is not None:
-            self._convert_mj_qfrc(model, mj_data, mj_data.qfrc_actuator, nworld, joints_per_world, qfrc_actuator)
+            if cpu is not None:
+                cpu.pull_data(("qfrc_actuator",))
+            self._convert_mj_qfrc(model, mj_data.qfrc_actuator, nworld, joints_per_world, qfrc_actuator)
 
         if not isinstance(observables, self.Observables):
             return
@@ -7334,8 +7169,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if not observables.is_requested(kind):
                 continue
             if kind != self.ObservableKind.QFRC_FRICTIONLOSS:
+                if cpu is not None:
+                    cpu.pull_data((kind,))
                 mj_qfrc = getattr(mj_data, kind)
-            elif is_mjwarp:
+            elif cpu is not None:
+                # MuJoCo sizes its constraint rows on demand, unlike MuJoCo Warp's fixed efc arrays.
+                self._mjw_qfrc_frictionloss.assign(cpu.frictionloss_force())
+                mj_qfrc = self._mjw_qfrc_frictionloss
+            else:
                 self._mjw_qfrc_frictionloss.zero_()
                 wp.launch(
                     frictionloss_force_from_efc_kernel,
@@ -7351,34 +7192,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     device=model.device,
                 )
                 mj_qfrc = self._mjw_qfrc_frictionloss
-            else:
-                rows = mj_data.efc_type == self._mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF
-                mj_qfrc = np.zeros(self.mj_model.nv, dtype=np.float32)
-                mj_qfrc[mj_data.efc_id[rows]] = mj_data.efc_force[rows]
-            self._convert_mj_qfrc(model, mj_data, mj_qfrc, nworld, joints_per_world, qfrc)
+            self._convert_mj_qfrc(model, mj_qfrc, nworld, joints_per_world, qfrc)
 
     def _convert_mj_qfrc(
         self,
         model: Model,
-        mj_data: Any,
-        mj_qfrc: Any,
+        mj_qfrc: wp.array2d[wp.float32],
         nworld: int,
         joints_per_world: int,
         out: wp.array[wp.float32],
     ):
-        """Convert a MuJoCo generalized force ``[nworld, nv]``, or ``[nv]`` on the CPU backend, to Newton DOF order."""
-        if isinstance(mj_qfrc, wp.array):
-            mjw_qfrc = mj_qfrc
-            mjw_qpos = mj_data.qpos
-        else:
-            mjw_qfrc = wp.array([mj_qfrc], dtype=wp.float32, device=model.device)
-            mjw_qpos = wp.array([mj_data.qpos], dtype=wp.float32, device=model.device)
+        """Convert a MuJoCo generalized force ``[nworld, nv]`` to Newton DOF order."""
         wp.launch(
             convert_qfrc_from_mj_kernel,
             dim=(nworld, joints_per_world),
             inputs=[
-                mjw_qfrc,
-                mjw_qpos,
+                mj_qfrc,
+                self.mjw_data.qpos,
                 joints_per_world,
                 model.joint_type,
                 model.joint_q_start,
@@ -7661,11 +7491,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def get_max_contact_count(self) -> int:
         """Return the configured rigid contact export capacity.
 
-        With ``use_mujoco_cpu=True``, this is the resolved ``nconmax``.
-        Excess runtime contacts are omitted from export with a warning.
+        This is the resolved ``nconmax`` times the number of MuJoCo worlds. With
+        ``use_mujoco_cpu=True``, excess runtime contacts are omitted from export with a warning.
         """
-        if self.use_mujoco_cpu:
-            return self.mjw_data.naconmax // self.mjw_data.nworld
         return self.mjw_data.naconmax
 
     @override
@@ -7684,125 +7512,81 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         contact_f: wp.array[wp.spatial_vector] | None,
         *,
         preserve_geometry: bool = False,
-        warning_stacklevel: int = 4,
+        warning_stacklevel: int = 3,
     ) -> None:
         """Export MuJoCo geometry, or map forces to unchanged Newton collision rows."""
         self._apply_module_options()
-        if self.use_mujoco_cpu:
-            self._populate_mjc_contact_observables(contacts, contact_f, warning_stacklevel=warning_stacklevel)
-        else:
-            # TODO: ensure that class invariants are preserved
-            # TODO: fill actual contact arrays instead of creating new ones
-            mj_data = self.mjw_data
-            mj_contact = mj_data.contact
-
-            if not preserve_geometry and mj_data.naconmax > contacts.rigid_contact_max:
-                raise ValueError(
-                    f"MuJoCo naconmax ({mj_data.naconmax}) exceeds contacts.rigid_contact_max "
-                    f"({contacts.rigid_contact_max}). Create Contacts with at least "
-                    f"rigid_contact_max={mj_data.naconmax}."
+        # TODO: ensure that class invariants are preserved
+        # TODO: fill actual contact arrays instead of creating new ones
+        mj_data = self.mjw_data
+        xpos, xquat, xipos = mj_data.xpos, mj_data.xquat, mj_data.xipos
+        if self._cpu is not None:
+            # Native MuJoCo has no contact limit, so the export capacity only bounds this copy.
+            total = self._cpu.contact_count()
+            capacity = min(self.get_max_contact_count(), contacts.rigid_contact_max)
+            count = min(total, capacity)
+            if count < total:
+                warnings.warn(
+                    f"MuJoCo contact count ({total}) exceeds contact export capacity "
+                    f"({capacity}); exporting only the first {count} contacts. "
+                    "Increase nconmax and rigid_contact_max to export all contacts.",
+                    NewtonWarning,
+                    stacklevel=warning_stacklevel,
                 )
+            self._cpu.pull_data(("xpos", "xquat", "xipos"))
+            mj_data = self._cpu.contact_data(count, self.model.device)
+            if count:
+                # MuJoCo points already lie on the surfaces, unlike offset pipeline points.
+                contacts.rigid_contact_offset0[:count].zero_()
+                contacts.rigid_contact_offset1[:count].zero_()
+        mj_contact = mj_data.contact
 
-            if contact_f is not None:
-                contact_f.zero_()
-            wp.launch(
-                self._convert_mjw_contacts_to_newton_kernel,
-                dim=contacts.rigid_contact_max if preserve_geometry else mj_data.naconmax,
-                inputs=[
-                    self.mjc_geom_to_newton_shape,
-                    self.mjw_model.opt.cone,
-                    mj_data.nacon,
-                    mj_contact.pos,
-                    mj_contact.frame,
-                    mj_contact.friction,
-                    mj_contact.dist,
-                    mj_contact.dim,
-                    mj_contact.geom,
-                    mj_contact.efc_address,
-                    mj_contact.worldid,
-                    mj_contact.adhesion,
-                    mj_data.efc.force,
-                    self.mjw_model.geom_bodyid,
-                    mj_data.xpos,
-                    mj_data.xquat,
-                    self._contact_tid_to_cid if preserve_geometry else None,
-                    mj_data.xipos,
-                ],
-                outputs=[
-                    contacts.rigid_contact_count,
-                    contacts.rigid_contact_shape0,
-                    contacts.rigid_contact_shape1,
-                    contacts.rigid_contact_point0,
-                    contacts.rigid_contact_point1,
-                    contacts.rigid_contact_normal,
-                    contact_f,
-                ],
-                device=self.model.device,
-            )
-            if not preserve_geometry:
-                contacts.n_contacts = mj_data.nacon
-
-    def _populate_mjc_contact_observables(
-        self, contacts: Contacts, contact_f: wp.array[wp.spatial_vector] | None, *, warning_stacklevel: int
-    ) -> None:
-        """Export MuJoCo CPU contact geometry and world-frame wrenches."""
-        data = self.mj_data
-        capacity = min(self.get_max_contact_count(), contacts.rigid_contact_max)
-        count = min(data.ncon, capacity)
-        if count < data.ncon:
-            warnings.warn(
-                f"MuJoCo contact count ({data.ncon}) exceeds contact export capacity "
-                f"({capacity}); exporting only the first {count} contacts. "
-                "Increase nconmax and rigid_contact_max to export all contacts.",
-                NewtonWarning,
-                stacklevel=warning_stacklevel,
+        if not preserve_geometry and mj_data.naconmax > contacts.rigid_contact_max:
+            raise ValueError(
+                f"MuJoCo naconmax ({mj_data.naconmax}) exceeds contacts.rigid_contact_max "
+                f"({contacts.rigid_contact_max}). Create Contacts with at least "
+                f"rigid_contact_max={mj_data.naconmax}."
             )
 
-        if count:
-            # MuJoCo points already lie on the surfaces, unlike offset pipeline points.
-            contacts.rigid_contact_offset0[:count].zero_()
-            contacts.rigid_contact_offset1[:count].zero_()
-            mj_contact = data.contact
-            geoms = mj_contact.geom[:count]
-            # MuJoCo CPU simulates only the template world when worlds are separate.
-            # A flex side of the contact has geom -1; it has no Newton shape and stays in world frame.
-            rigid = geoms >= 0
-            shapes = np.full_like(geoms, -1)
-            shapes[rigid] = self.mjc_geom_to_newton_shape.numpy()[0][geoms[rigid]]
-            frames = mj_contact.frame[:count].reshape(count, 3, 3)
-            normals = frames[:, 0]
-            bodies = np.zeros_like(geoms)
-            bodies[rigid] = self.mj_model.geom_bodyid[geoms[rigid]]
-            points_world = mj_contact.pos[:count, None, :] + (
-                mj_contact.dist[:count, None, None] * normals[:, None, :] * np.array([-0.5, 0.5])[None, :, None]
-            )
-            points_local = np.einsum(
-                "nbi,nbij->nbj", points_world - data.xpos[bodies], data.xmat[bodies].reshape(count, 2, 3, 3)
-            )
-            for target, values in (
-                (contacts.rigid_contact_shape0, shapes[:, 0]),
-                (contacts.rigid_contact_shape1, shapes[:, 1]),
-                (contacts.rigid_contact_point0, points_local[:, 0]),
-                (contacts.rigid_contact_point1, points_local[:, 1]),
-                (contacts.rigid_contact_normal, normals),
-            ):
-                wp.copy(target, wp.array(values, dtype=target.dtype, device=target.device), count=count)
-
-            if contact_f is not None:
-                forces = np.empty((count, 6), dtype=np.float64)
-                for index in range(count):
-                    self._mujoco.mj_contactForce(self.mj_model, data, index, forces[index])
-                # Rotate force and torque from the contact frame to the world frame,
-                # then negate the wrench on MuJoCo's second geom to get it on shape0.
-                forces_world = -np.einsum("nbi,nij->nbj", forces.reshape(count, 2, 3), frames).reshape(count, 6)
-                reference = np.where((bodies[:, 0] > 0)[:, None], data.xipos[bodies[:, 0]], 0.0)
-                forces_world[:, 3:] += np.cross(mj_contact.pos[:count] - reference, forces_world[:, :3])
-                wp.copy(
-                    contact_f, wp.array(forces_world, dtype=wp.spatial_vector, device=contact_f.device), count=count
-                )
-
-        contacts.rigid_contact_count.fill_(count)
-        contacts.n_contacts = contacts.rigid_contact_count
+        if contact_f is not None:
+            contact_f.zero_()
+        wp.launch(
+            self._convert_mjw_contacts_to_newton_kernel,
+            # The first thread publishes the contact count, also when there is no contact capacity.
+            dim=contacts.rigid_contact_max if preserve_geometry else max(mj_data.naconmax, 1),
+            inputs=[
+                self.mjc_geom_to_newton_shape,
+                self.mjw_model.opt.cone,
+                mj_data.nacon,
+                mj_contact.pos,
+                mj_contact.frame,
+                mj_contact.friction,
+                mj_contact.dist,
+                mj_contact.dim,
+                mj_contact.geom,
+                mj_contact.efc_address,
+                mj_contact.worldid,
+                mj_contact.adhesion,
+                mj_data.efc.force,
+                self.mjw_model.geom_bodyid,
+                xpos,
+                xquat,
+                self._contact_tid_to_cid if preserve_geometry else None,
+                xipos,
+            ],
+            outputs=[
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                contacts.rigid_contact_point0,
+                contacts.rigid_contact_point1,
+                contacts.rigid_contact_normal,
+                contact_f,
+            ],
+            device=self.model.device,
+        )
+        if not preserve_geometry:
+            contacts.n_contacts = mj_data.nacon
 
     def _convert_to_mjc(
         self,
@@ -10202,16 +9986,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
             )
         )
-        self._wrap_geoms = np.unique(
-            self.mj_model.wrap_objid[
-                np.isin(self.mj_model.wrap_type, (mujoco.mjtWrap.mjWRAP_SPHERE, mujoco.mjtWrap.mjWRAP_CYLINDER))
-            ]
-        )
-        self._canonical_bvh_aabb = self.mj_model.bvh_aabb.copy()
-        self._canonical_body_ipos = self.mj_model.body_ipos.copy()
-        self._canonical_body_iquat = self.mj_model.body_iquat.copy()
         self.mj_data = mujoco.MjData(self.mj_model)
-        self._mj_const_data = None
 
         # Build MuJoCo qpos/qvel start index arrays for coordinate conversion kernels.
         # These map Newton template joint index → MuJoCo qpos/qvel start.
@@ -10262,7 +10037,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 qpos_treeid_np[qpos_start:qpos_end] = int(self.mj_model.body_treeid[bodyid])
             self._sleep_qpos_treeid = wp.array(qpos_treeid_np, dtype=wp.int32, device=model.device)
 
-        self._update_mjc_data(self.mj_data, model, state)
+        self._update_mjc_data(model, state)
 
         # fill some MjWarp model fields that are outdated after _update_mjc_data.
         # just setting qpos0 to d.qpos leads to weird behavior here, needs
@@ -10472,7 +10247,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._kinematic_unsupported_bodies[self._kinematic_weld_body.ravel()] = False
                 weld_eq = np.array([eq.id for eq in kinematic_welds], dtype=np.int32)
                 self._kinematic_weld_eq = wp.array(weld_eq, dtype=wp.int32)
-                self._kinematic_weld_eq_np = weld_eq
             if np.any(jnt_mocap >= 0):
                 self._jnt_mocap = wp.array(jnt_mocap, dtype=wp.int32)
 
@@ -10760,6 +10534,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     nvmax=nvmax,
                 )
             self.nvmax = self.mjw_data.nvmax
+            if self.use_mujoco_cpu:
+                self._cpu = MuJoCoCPUBackend(
+                    mujoco, self.mj_model, self.mj_data, self.mjw_model, self.mjw_data, nworld, self._nthread or 0
+                )
+                # The native worlds start as copies of the template; give each its own initial state.
+                self._update_mjc_data(model, state)
             self._held_target_q = self._held_target_qd = None
             if self.mjc_actuator_to_target_q_axis_idx is not None and np.any(
                 self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
@@ -10788,7 +10568,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # update solver options from Newton model (only if not overridden by constructor)
             self._update_solver_options(overridden_options=overridden_options)
 
-            if self.mj_model.neq and not self.use_mujoco_cpu:
+            if self.mj_model.neq:
                 self._mark_inferred_weld_poses()
 
             # so far we have only defined the first world,
@@ -10796,12 +10576,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.notify_model_changed(ModelFlags.ALL)
             if self.mj_model.neq:
                 # Freeze weld poses MuJoCo inferred per world; set_const would re-infer welds marked in eq_data[11].
-                eq_data = self.mjw_model.eq_data.numpy()
+                # Take the output first: on CPU devices the NumPy values alias the array.
+                eq_data_out = self._mjw_model_outputs("eq_data")[0]
+                eq_data = eq_data_out.numpy()
                 eq_data[..., 11] = 0.0
-                self.mjw_model.eq_data.assign(eq_data)
-                self.mj_model.eq_data[:, 11] = 0.0
+                eq_data_out.assign(eq_data)
+                if self._cpu is not None:
+                    self._cpu.flush()
+                else:
+                    self.mj_model.eq_data[:, 11] = 0.0
             self._resolve_joint_springdamper(spec)
             self._resolve_joint_target_damping(spec, joint_target_position_rows)
+            if self._cpu is not None:
+                # Derive every world's data from its own state and model, as the template's was.
+                self._cpu.flush()
+                self._cpu.forward()
             if not self.use_mujoco_cpu:
                 # Keep the host template coherent after construction. Runtime
                 # GPU notifications intentionally update only device arrays.
@@ -11084,12 +10873,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._notify_qpos_saved = wp.empty_like(self.mjw_data.qpos)
         solref = getattr(getattr(self.model, "mujoco", None), "solreflimit", None)
         self._joint_limit_solref_snapshot = wp.clone(solref) if solref is not None else None
-        if not self.use_mujoco_cpu:
-            # Retain the imported gain baseline, then track edits on-device.
-            for name in ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot"):
-                snapshot = getattr(self, name)
-                if snapshot is not None:
-                    setattr(self, name, wp.array(snapshot, device=self.model.device))
+        # Retain the imported gain baseline, then track edits on-device.
+        for name in ("_joint_limit_ke_snapshot", "_joint_limit_kd_snapshot", "_solreflimit_mode_snapshot"):
+            snapshot = getattr(self, name)
+            if snapshot is not None:
+                setattr(self, name, wp.array(snapshot, device=self.model.device))
 
         if not (self.has_connect_constraints or self.has_jnt_connect_constraints):
             return
@@ -11127,50 +10915,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 return None
             return getattr(mujoco_attrs, name)[option_rows]
 
-        # Get all WORLD frequency scalar arrays
-        newton_impratio = get_option("impratio")
-        newton_tolerance = get_option("tolerance")
-        newton_ls_tolerance = get_option("ls_tolerance")
-        newton_ccd_tolerance = get_option("ccd_tolerance")
-        newton_sleep_tolerance = get_option("sleep_tolerance")
-        newton_density = get_option("density")
-        newton_viscosity = get_option("viscosity")
-
-        # Get WORLD frequency vector arrays
-        newton_wind = get_option("wind")
-        newton_magnetic = get_option("magnetic")
-
-        # Skip kernel if all options are None
-        if all(
-            x is None
-            for x in [
-                newton_impratio,
-                newton_tolerance,
-                newton_ls_tolerance,
-                newton_ccd_tolerance,
-                newton_sleep_tolerance,
-                newton_density,
-                newton_viscosity,
-                newton_wind,
-                newton_magnetic,
-            ]
-        ):
+        names = (
+            "impratio",
+            "tolerance",
+            "ls_tolerance",
+            "ccd_tolerance",
+            "sleep_tolerance",
+            "density",
+            "viscosity",
+            "wind",
+            "magnetic",
+        )
+        options = {name: get_option(name) for name in names}
+        if all(option is None for option in options.values()):
             return
 
         wp.launch(
             update_solver_options_kernel,
             dim=nworld,
-            inputs=[
-                newton_impratio,
-                newton_tolerance,
-                newton_ls_tolerance,
-                newton_ccd_tolerance,
-                newton_sleep_tolerance,
-                newton_density,
-                newton_viscosity,
-                newton_wind,
-                newton_magnetic,
-            ],
+            inputs=list(options.values()),
             outputs=[
                 self.mjw_model.opt.impratio_invsqrt,
                 self.mjw_model.opt.tolerance,
@@ -11184,6 +10947,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+        if self._cpu is not None:
+            # Native MuJoCo takes the authored values, which the kernel adapts to MuJoCo Warp's float32 solver.
+            self._cpu.set_options({name: option.numpy() for name, option in options.items() if option is not None})
 
     def _update_model_inertial_properties(self):
         if self.model.body_count == 0:
@@ -11206,11 +10972,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.body_mass,
                 gravcomp,
             ],
-            outputs=[
-                self.mjw_model.body_ipos,
-                self.mjw_model.body_mass,
-                self.mjw_model.body_gravcomp,
-            ],
+            outputs=self._mjw_model_outputs("body_ipos", "body_mass", "body_gravcomp"),
             device=self.model.device,
         )
 
@@ -11221,28 +10983,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_body_to_newton,
                 self.model.body_inertia,
             ],
-            outputs=[self.mjw_model.body_inertia, self.mjw_model.body_iquat],
+            outputs=self._mjw_model_outputs("body_inertia", "body_iquat"),
             device=self.model.device,
         )
-
-    def _native_const_data(self):
-        """Return scratch Data for ``mj_setConst``, which clears contacts and moves ``qpos`` to the reference pose."""
-        if self._mj_const_data is None:
-            self._mj_const_data = self._mujoco.MjData(self.mj_model)
-        # Fixed roots are posed through the live mocap poses, not the model.
-        self._mj_const_data.mocap_pos[:] = self.mj_data.mocap_pos
-        self._mj_const_data.mocap_quat[:] = self.mj_data.mocap_quat
-        return self._mj_const_data
-
-    def _restore_native_data(self) -> None:
-        """Recompute the live position-dependent Data from the updated model, like ``mujoco_warp.set_const``."""
-        mujoco, m, d = self._mujoco, self.mj_model, self.mj_data
-        mujoco.mj_kinematics(m, d)
-        mujoco.mj_comPos(m, d)
-        mujoco.mj_tendon(m, d)
-        mujoco.mj_makeM(m, d)
-        mujoco.mj_factorM(m, d)
-        mujoco.mj_transmission(m, d)
 
     def _set_const_0(self, lock_kinematic: bool = True) -> None:
         """Recompute MuJoCo's qpos0-dependent model constants and resolve ``dampratio`` placeholders.
@@ -11266,9 +11009,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_physical_qpos0_inertia(lock, solve)
         if lock:
             self._update_dof_armature(lock=True)
-        if self.use_mujoco_cpu:
-            self.mj_model.dof_armature[:] = self.mjw_model.dof_armature.numpy()[0]
-            self._mujoco.mj_setConst(self.mj_model, self._native_const_data())
+        if self._cpu is not None:
+            self._cpu.set_const()
         else:
             m = self.mjw_model
             groups = self._mujoco_warp.SetConstGroup
@@ -11290,11 +11032,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     outputs=[m.actuator_biasprm],
                     device=self.model.device,
                 )
-        if not lock:
-            return
-        self._update_dof_armature()
-        if self.use_mujoco_cpu:
-            self.mj_model.dof_armature[:] = self.mjw_model.dof_armature.numpy()[0]
+        if lock:
+            self._update_dof_armature()
 
     def _allocate_dampratio_scratch(self) -> None:
         """Allocate the published ``dampratio`` placeholders and the scratch to resolve them."""
@@ -11324,9 +11063,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         newton_eq = self.mjc_eq_to_newton_eq.numpy()
         mapped = weld & (newton_eq >= 0)
         infer = np.all(relpose.numpy()[:, 3:] == 0.0, axis=1)[np.maximum(newton_eq, 0)]
-        eq_data = self.mjw_model.eq_data.numpy()
+        # Take the output first: on CPU devices the NumPy values alias the array.
+        eq_data_out = self._mjw_model_outputs("eq_data")[0]
+        eq_data = eq_data_out.numpy()
         eq_data[..., 11] = np.where(mapped, infer.astype(eq_data.dtype), eq_data[..., 11])
-        self.mjw_model.eq_data.assign(eq_data)
+        eq_data_out.assign(eq_data)
 
     def _init_dampratio_invweight_actuators(self, actuators: np.ndarray) -> None:
         """Select actuators whose reflected inertia ``set_const_0`` already computes exactly.
@@ -11356,14 +11097,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         On MuJoCo Warp this assembles only the mass matrix, since a second ``set_const_0`` would double every
         constant refresh. The following ``set_const_0`` restores Data.
         """
-        if self.use_mujoco_cpu:
-            self.mj_model.dof_armature[:] = self.mjw_model.dof_armature.numpy()[0]
+        if self._cpu is not None:
             if dampratio_actuators:
-                self._resolve_dampratio_cpu(dampratio_actuators)
+                self._cpu.resolve_dampratio(dampratio_actuators, self._actuator_dampratio.numpy())
             if lock:
                 # Native MuJoCo's constants are cheap.
-                self._mujoco.mj_setConst(self.mj_model, self._native_const_data())
-                self._physical_dof_M0.assign(np.broadcast_to(self.mj_model.dof_M0, self._physical_dof_M0.shape))
+                self._cpu.set_const()
+                self._physical_dof_M0.assign(self._cpu.model_field("dof_M0"))
             return
 
         m, d = self.mjw_model, self.mjw_data
@@ -11408,38 +11148,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
         wp.copy(d.qpos, self._notify_qpos_saved)
 
-    def _resolve_dampratio_cpu(self, actuators: list[int]) -> None:
-        """CPU counterpart of the ``dampratio`` resolution in :meth:`_update_physical_qpos0_inertia`."""
-        mujoco = self._mujoco
-        m, d = self.mj_model, self._native_const_data()
-        ratio = self._actuator_dampratio.numpy()[0]
-        actuators = [a for a in actuators if ratio[a] > 0.0]
-        if not actuators:
-            return
-        d.qpos[:] = m.qpos0
-        mujoco.mj_kinematics(m, d)
-        mujoco.mj_comPos(m, d)
-        mujoco.mj_tendon(m, d)
-        mujoco.mj_makeM(m, d)
-        mujoco.mj_factorM(m, d)
-        mujoco.mj_transmission(m, d)
-        moment = np.zeros((1, m.nv))
-        inv_mass_moment = np.zeros((1, m.nv))
-        for actuator in actuators:
-            # Average over the actuator's force outputs, like MuJoCo's compiler.
-            outputs = range(m.actuator_outadr[actuator], m.actuator_outadr[actuator] + m.actuator_outnum[actuator])
-            inv_weight = 0.0
-            for row in outputs:
-                adr, nnz = d.moment_rowadr[row], d.moment_rownnz[row]
-                moment[:] = 0.0
-                moment[0, d.moment_colind[adr : adr + nnz]] = d.actuator_moment[adr : adr + nnz]
-                mujoco.mj_solveM(m, d, inv_mass_moment, moment)
-                inv_weight += float(moment[0] @ inv_mass_moment[0]) / len(outputs)
-            inertia = 1.0 / inv_weight if inv_weight > FLOAT64_EPS else 0.0
-            m.actuator_biasprm[actuator, 2] = (
-                -ratio[actuator] * 2.0 * np.sqrt(m.actuator_gainprm[actuator, 0] * inertia)
-            )
-
     def _update_dof_armature(self, lock: bool = False):
         """Publish Newton ``joint_armature`` to MuJoCo ``dof_armature``, optionally locking kinematic roots."""
         if self.model.joint_dof_count == 0 or self.mjc_dof_to_newton_dof is None:
@@ -11455,7 +11163,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._physical_dof_M0 if lock else None,
                 KINEMATIC_LOCK_INERTIA_RATIO,
             ],
-            outputs=[self.mjw_model.dof_armature],
+            outputs=self._mjw_model_outputs("dof_armature"),
             device=self.model.device,
         )
 
@@ -11463,18 +11171,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Re-center active kinematic welds on their roots' current MuJoCo pose before a step."""
         if self._kinematic_weld_eq is None:
             return
-        if self.use_mujoco_cpu:
-            m, d = self.mj_model, self.mj_data
-            eqs = self._kinematic_weld_eq_np[d.eq_active[self._kinematic_weld_eq_np]]
-            if not eqs.size:
-                return
-            self._mujoco.mj_kinematics(m, d)
-            body = m.eq_obj1id[eqs]
-            jnt = m.body_jntadr[body]
-            anchor = np.where((m.jnt_type[jnt] == self._mujoco.mjtJoint.mjJNT_FREE)[:, None], 0.0, m.jnt_pos[jnt])
-            m.eq_data[eqs, 0:3] = d.xpos[body] + np.einsum("nij,nj->ni", d.xmat[body].reshape(-1, 3, 3), anchor)
-            m.eq_data[eqs, 3:6] = anchor
-            m.eq_data[eqs, 6:10] = d.xquat[body] * (1.0, -1.0, -1.0, -1.0)
+        if self._cpu is not None and self._kinematic_roots_dynamic and not self.model.device.is_capturing:
+            # No weld is active; skip copying eq_data to every native world on each step. A captured
+            # graph keeps the update, because a root may become kinematic before it is replayed.
             return
         m, d = self.mjw_model, self.mjw_data
         wp.launch(
@@ -11495,7 +11194,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 m.qpos0,
                 d.qpos,
             ],
-            outputs=[m.eq_data],
+            outputs=self._mjw_model_outputs("eq_data"),
             device=self.model.device,
         )
 
@@ -11568,7 +11267,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.joint_child,
                 self._notify_body_flags,
             ],
-            outputs=[self.mjw_data.eq_active],
+            outputs=self._mjw_data_outputs("eq_active"),
             device=self.model.device,
         )
 
@@ -11593,12 +11292,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dof_solimp,
                 dof_solref,
             ],
-            outputs=[
-                self.mjw_model.dof_frictionloss,
-                self.mjw_model.dof_damping,
-                self.mjw_model.dof_solimp,
-                self.mjw_model.dof_solref,
-            ],
+            outputs=self._mjw_model_outputs("dof_frictionloss", "dof_damping", "dof_solimp", "dof_solref"),
             device=self.model.device,
         )
 
@@ -11629,11 +11323,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.model.joint_effort_limit,
                     dofs_per_world,
                 ],
-                outputs=[
-                    self.mjw_model.actuator_biasprm,
-                    self.mjw_model.actuator_gainprm,
-                    self.mjw_model.actuator_forcerange,
-                ],
+                outputs=self._mjw_model_outputs("actuator_biasprm", "actuator_gainprm", "actuator_forcerange"),
                 device=self.model.device,
             )
 
@@ -11661,13 +11351,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.jnt_qposadr,
                 self.mjw_model.qpos0,
             ],
-            outputs=[
-                self.mjw_model.jnt_solimp,
-                self.mjw_model.jnt_stiffness,
-                self.mjw_model.jnt_margin,
-                self.mjw_model.jnt_range,
-                self.mjw_model.jnt_actfrcrange,
-            ],
+            outputs=self._mjw_model_outputs(
+                "jnt_solimp", "jnt_stiffness", "jnt_margin", "jnt_range", "jnt_actfrcrange"
+            ),
             device=self.model.device,
         )
         # Limit solref is converted after any requested inertia refresh.
@@ -11690,7 +11376,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.qpos0,
                 dof_ref,
             ],
-            outputs=[self.mjw_model.jnt_range],
+            outputs=self._mjw_model_outputs("jnt_range"),
             device=self.model.device,
         )
 
@@ -11717,10 +11403,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_joint_rest_q,
                 self.mj_q_start,
             ],
-            outputs=[
-                self.mjw_model.qpos0,
-                self.mjw_model.qpos_spring,
-            ],
+            outputs=self._mjw_model_outputs("qpos0", "qpos_spring"),
             device=self.model.device,
         )
 
@@ -11731,8 +11414,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Pose mocap roots from the new joint frames; they have no MuJoCo joints.
         if self._jnt_mocap is not None:
-            data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
-            self._update_mjc_data(data, self.model, write_state=False)
+            self._update_mjc_data(self.model, write_state=False)
 
         # Update joint positions, joint axes, and relative body transforms
         # Iterates over MuJoCo joints [world, jnt]
@@ -11754,17 +11436,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     # Newton model data (DOF-indexed)
                     self.model.joint_axis,
                 ],
-                outputs=[
-                    self.mjw_model.jnt_pos,
-                    self.mjw_model.jnt_axis,
-                    self.mjw_model.body_pos,
-                    self.mjw_model.body_quat,
-                ],
+                outputs=self._mjw_model_outputs("jnt_pos", "jnt_axis", "body_pos", "body_quat"),
                 device=self.model.device,
             )
-            if self.use_mujoco_cpu:
-                for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
-                    getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
 
         # BALL spring rest is stored in the child joint frame.
         nworld = self.mjw_model.qpos_spring.shape[0]
@@ -11780,7 +11454,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_joint_rest_q,
                 self.mj_q_start,
             ],
-            outputs=[self.mjw_model.qpos_spring],
+            outputs=self._mjw_model_outputs("qpos_spring"),
             device=self.model.device,
         )
 
@@ -11915,11 +11589,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.connect_constraint_X_rel,
                 update_joint_anchors,
             ],
-            outputs=[self.mjw_model.eq_data],
+            outputs=self._mjw_model_outputs("eq_data"),
             **launch_args,
         )
-        if self.use_mujoco_cpu:
-            self.mj_model.eq_data[:] = self.mjw_model.eq_data.numpy()[0]
 
     def _update_geom_properties(self):
         """Update geom properties including collision radius, friction, and contact parameters in the MuJoCo model."""
@@ -11975,18 +11647,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_margin,
                 self.model.shape_gap,
             ],
-            outputs=[
-                self.mjw_model.geom_friction,
-                self.mjw_model.geom_solref,
-                self.mjw_model.geom_size,
-                self.mjw_model.geom_pos,
-                self.mjw_model.geom_quat,
-                self.mjw_model.geom_solimp,
-                self.mjw_model.geom_gap,
-                self.mjw_model.geom_margin,
-                self.mjw_model.geom_aabb,
-                self.mjw_model.geom_rbound,
-            ],
+            outputs=self._mjw_model_outputs(
+                "geom_friction",
+                "geom_solref",
+                "geom_size",
+                "geom_pos",
+                "geom_quat",
+                "geom_solimp",
+                "geom_gap",
+                "geom_margin",
+                "geom_aabb",
+                "geom_rbound",
+            ),
             device=self.model.device,
         )
 
@@ -12007,20 +11679,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_scale,
                 self._mjc_site_to_newton_shape,
             ],
-            outputs=[
-                self.mjw_model.site_pos,
-                self.mjw_model.site_quat,
-                self.mjw_model.site_size,
-            ],
+            outputs=self._mjw_model_outputs("site_pos", "site_quat", "site_size"),
             device=self.model.device,
         )
-
-        if self.use_mujoco_cpu:
-            self.mj_model.site_pos[:] = self.mjw_model.site_pos[0].numpy()
-            self.mj_model.site_quat[:] = self.mjw_model.site_quat[0].numpy()
-            self.mj_model.site_size[:] = self.mjw_model.site_size.numpy()
-            # Runtime edits invalidate the compiler's shared-frame shortcut.
-            self.mj_model.site_sameframe[:] = self._mujoco.mjtSameFrame.mjSAMEFRAME_NONE
 
     def _publish_joint_limit_properties(self):
         """Retain notified limit parameters and promote edited MJCF-default gains."""
@@ -12028,40 +11689,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return
         attrs = getattr(self.model, "mujoco", None)
         joint_limit_solref_mode = getattr(attrs, "solreflimit_mode", None)
-        if self.use_mujoco_cpu:
-            joint_limit_ke_np = self.model.joint_limit_ke.numpy()
-            joint_limit_kd_np = self.model.joint_limit_kd.numpy()
-            solref_mode_np = joint_limit_solref_mode.numpy() if joint_limit_solref_mode is not None else None
-
-            if (
-                solref_mode_np is not None
-                and self._solreflimit_mode_snapshot is not None
-                and self._joint_limit_ke_snapshot is not None
-                and self._joint_limit_kd_snapshot is not None
-                and solref_mode_np.shape == self._solreflimit_mode_snapshot.shape
-                and joint_limit_ke_np.shape == self._joint_limit_ke_snapshot.shape
-                and joint_limit_kd_np.shape == self._joint_limit_kd_snapshot.shape
-            ):
-                gains_edited = (joint_limit_ke_np != self._joint_limit_ke_snapshot) | (
-                    joint_limit_kd_np != self._joint_limit_kd_snapshot
-                )
-                edited_defaults = (
-                    (solref_mode_np == SOLREF_MODE_MJCF_DEFAULT)
-                    & (self._solreflimit_mode_snapshot == SOLREF_MODE_MJCF_DEFAULT)
-                    & gains_edited
-                )
-                if np.any(edited_defaults):
-                    solref_mode_np = np.array(solref_mode_np, copy=True)
-                    solref_mode_np[edited_defaults] = SOLREF_MODE_FORCE_SPACE
-                    joint_limit_solref_mode.assign(solref_mode_np.astype(np.int32, copy=False))
-
-            self._joint_limit_ke_snapshot = np.array(joint_limit_ke_np, copy=True)
-            self._joint_limit_kd_snapshot = np.array(joint_limit_kd_np, copy=True)
-            self._solreflimit_mode_snapshot = (
-                np.array(solref_mode_np, copy=True) if solref_mode_np is not None else None
-            )
-
-        elif joint_limit_solref_mode is not None:
+        if joint_limit_solref_mode is not None:
             wp.launch(
                 update_joint_limit_solref_mode_kernel,
                 dim=self.model.joint_dof_count,
@@ -12137,7 +11765,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and not self._raw_solreflimit_validated
             and not self.model.device.is_capturing
         ):
-            mode_np = joint_limit_solref_mode if self.use_mujoco_cpu else joint_limit_solref_mode.numpy()
+            mode_np = joint_limit_solref_mode.numpy()
             raw_np = joint_limit_solref.numpy()
             raw_mask = mode_np == SOLREF_MODE_RAW
             if np.any(raw_mask):
@@ -12163,59 +11791,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # until the next eager solref update.
             self._raw_solreflimit_validated = True
 
-        if self.use_mujoco_cpu:
-            joint_limit_ke = self._joint_limit_ke_snapshot
-            joint_limit_kd = self._joint_limit_kd_snapshot
-            joint_limit_solref_np = joint_limit_solref.numpy() if joint_limit_solref is not None else None
-            joint_limit_solref_mode_np = joint_limit_solref_mode
-            jnt_to_newton_dof = self.mjc_jnt_to_newton_dof.numpy()[0]
-            jnt_solref = np.array(self.mj_model.jnt_solref, dtype=np.float64, copy=True)
-
-            mode_present = joint_limit_solref_mode_np is not None
-            for mjc_jnt, newton_dof in enumerate(jnt_to_newton_dof):
-                if newton_dof < 0:
-                    continue
-
-                solref_mode = int(joint_limit_solref_mode_np[newton_dof]) if mode_present else SOLREF_MODE_FORCE_SPACE
-                if joint_limit_solref_np is not None:
-                    raw_solref = joint_limit_solref_np[newton_dof]
-                    if mode_present:
-                        if solref_mode == SOLREF_MODE_RAW:
-                            jnt_solref[mjc_jnt] = raw_solref
-                            continue
-                    else:
-                        if np.any(raw_solref != 0.0):
-                            jnt_solref[mjc_jnt] = raw_solref
-                            continue
-
-                if solref_mode == SOLREF_MODE_MJCF_DEFAULT:
-                    jnt_solref[mjc_jnt] = DEFAULT_LIMIT_SOLREF
-                    continue
-
-                ke = float(joint_limit_ke[newton_dof])
-                kd = float(joint_limit_kd[newton_dof])
-                if ke <= 0.0 or kd <= 0.0:
-                    # Restore MuJoCo's compiled default so a zero-gain
-                    # configuration matches a fresh model with no authored
-                    # ``solreflimit``. A ``(ke>0, kd=0)`` pair would otherwise
-                    # produce an infinite time constant in the positive
-                    # solref conversion.
-                    jnt_solref[mjc_jnt] = DEFAULT_LIMIT_SOLREF
-                    continue
-
-                dof_idx = int(self.mj_model.jnt_dofadr[mjc_jnt])
-                invw = float(self.mj_model.dof_invweight0[dof_idx])
-                dmax = float(self.mj_model.jnt_solimp[mjc_jnt][1])
-                factor = invw * (1.0 - dmax) if invw > 0.0 and dmax < 1.0 else 1.0
-                direct_stiffness = max(ke * factor, FLOAT64_EPS)
-                direct_damping = max(kd * factor, FLOAT64_EPS)
-                solref = convert_solref(direct_stiffness, direct_damping, 1.0, 1.0)
-                jnt_solref[mjc_jnt] = (float(solref[0]), float(solref[1]))
-
-            self.mj_model.jnt_solref[:] = jnt_solref
-            self.mjw_model.jnt_solref.assign(jnt_solref.reshape(1, njnt, 2))
-            return
-
         nworld = self.mjc_jnt_to_newton_dof.shape[0]
         wp.launch(
             update_jnt_solref_from_invweight0_kernel,
@@ -12230,7 +11805,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.dof_invweight0,
                 self.mjw_model.jnt_solimp,
             ],
-            outputs=[self.mjw_model.jnt_solref],
+            outputs=self._mjw_model_outputs("jnt_solref"),
             device=self.model.device,
         )
 
@@ -12238,8 +11813,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Apply force gains using tendon inverse inertia refreshed by ``set_const_0``."""
         if self.mjc_tendon_to_newton_tendon is None or self.mj_model.ntendon == 0:
             return
-        if self.use_mujoco_cpu:
-            self.mjw_model.tendon_invweight0.assign(self.mj_model.tendon_invweight0.reshape(1, -1))
         attrs = self.model.mujoco
         wp.launch(
             update_tendon_limit_gains_kernel,
@@ -12254,12 +11827,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.tendon_invweight0,
                 self.mjw_model.tendon_solimp_lim,
             ],
-            outputs=[self.mjw_model.tendon_solref_lim, self.mjw_model.tendon_range],
+            outputs=self._mjw_model_outputs("tendon_solref_lim", "tendon_range"),
             device=self.model.device,
         )
-        if self.use_mujoco_cpu:
-            self.mj_model.tendon_solref_lim[:] = self.mjw_model.tendon_solref_lim.numpy()[0]
-            self.mj_model.tendon_range[:] = self.mjw_model.tendon_range.numpy()[0]
 
     def _update_pair_properties(self):
         """Update MuJoCo contact pair properties from Newton custom attributes.
@@ -12297,11 +11867,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.mjc_pair_to_newton_pair is None:
                 return
 
-            world_count = self.mjw_data.nworld
-
             wp.launch(
                 update_pair_properties_kernel,
-                dim=(world_count, npair),
+                dim=self.mjc_pair_to_newton_pair.shape,
                 inputs=[
                     self.mjc_pair_to_newton_pair,
                     pair_solref,
@@ -12311,38 +11879,27 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     pair_gap,
                     pair_friction,
                 ],
-                outputs=[
-                    self.mjw_model.pair_solref,
-                    self.mjw_model.pair_solreffriction,
-                    self.mjw_model.pair_solimp,
-                    self.mjw_model.pair_margin,
-                    self.mjw_model.pair_gap,
-                    self.mjw_model.pair_friction,
-                ],
+                outputs=self._mjw_model_outputs(
+                    "pair_solref", "pair_solreffriction", "pair_solimp", "pair_margin", "pair_gap", "pair_friction"
+                ),
                 device=self.model.device,
             )
-            if self.use_mujoco_cpu:
-                for field in ("solref", "solreffriction", "solimp", "margin", "gap", "friction"):
-                    getattr(self.mj_model, f"pair_{field}")[:] = getattr(self.mjw_model, f"pair_{field}").numpy()[0]
 
     def _update_model_properties(self):
         """Update model properties including gravity in the MuJoCo model."""
-        if self.use_mujoco_cpu:
-            self.mj_model.opt.gravity[:] = np.array([*self.model.gravity.numpy()[self._option_world]])
-        else:
-            if hasattr(self, "mjw_data"):
-                wp.launch(
-                    kernel=update_model_properties_kernel,
-                    dim=self.mjw_data.nworld,
-                    inputs=[
-                        self.model.gravity,
-                        self._option_world,
-                    ],
-                    outputs=[
-                        self.mjw_model.opt.gravity,
-                    ],
-                    device=self.model.device,
-                )
+        if hasattr(self, "mjw_data"):
+            wp.launch(
+                kernel=update_model_properties_kernel,
+                dim=self.mjw_data.nworld,
+                inputs=[
+                    self.model.gravity,
+                    self._option_world,
+                ],
+                outputs=[self.mjw_model.opt.gravity],
+                device=self.model.device,
+            )
+            if self._cpu is not None:
+                self._cpu.set_options({"gravity": self.mjw_model.opt.gravity.numpy()})
 
     def _update_eq_properties(self):
         """Update equality constraint properties in the MuJoCo model.
@@ -12383,10 +11940,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     eq_solref,
                     eq_solimp,
                 ],
-                outputs=[
-                    self.mjw_model.eq_solref,
-                    self.mjw_model.eq_solimp,
-                ],
+                outputs=self._mjw_model_outputs("eq_solref", "eq_solimp"),
                 device=self.model.device,
             )
 
@@ -12403,10 +11957,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.mujoco.equality_constraint_torquescale,
                 self.model.mujoco.equality_constraint_enabled,
             ],
-            outputs=[
-                self.mjw_model.eq_data,
-                self.mjw_data.eq_active,
-            ],
+            outputs=[*self._mjw_model_outputs("eq_data"), *self._mjw_data_outputs("eq_active")],
             device=self.model.device,
         )
 
@@ -12433,7 +11984,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.mjc_eq_to_newton_joint_mimic,
                     self.model.joint_mimic_coeffs,
                 ],
-                outputs=[self.mjw_model.eq_data],
+                outputs=self._mjw_model_outputs("eq_data"),
                 device=self.model.device,
             )
 
@@ -12489,34 +12040,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 tendon_armature,
                 tendon_actfrcrange,
             ],
-            outputs=[
-                self.mjw_model.tendon_stiffness,
-                self.mjw_model.tendon_damping,
-                self.mjw_model.tendon_frictionloss,
-                self.mjw_model.tendon_range,
-                self.mjw_model.tendon_margin,
-                self.mjw_model.tendon_solref_lim,
-                self.mjw_model.tendon_solimp_lim,
-                self.mjw_model.tendon_solref_fri,
-                self.mjw_model.tendon_solimp_fri,
-                self.mjw_model.tendon_armature,
-                self.mjw_model.tendon_actfrcrange,
-            ],
+            outputs=self._mjw_model_outputs(
+                "tendon_stiffness",
+                "tendon_damping",
+                "tendon_frictionloss",
+                "tendon_range",
+                "tendon_margin",
+                "tendon_solref_lim",
+                "tendon_solimp_lim",
+                "tendon_solref_fri",
+                "tendon_solimp_fri",
+                "tendon_armature",
+                "tendon_actfrcrange",
+            ),
             device=self.model.device,
         )
-
-        if self.use_mujoco_cpu:
-            self.mj_model.tendon_damping[:] = self.mjw_model.tendon_damping.numpy()[0]
-            self.mj_model.tendon_range[:] = self.mjw_model.tendon_range.numpy()[0]
-            self.mj_model.tendon_margin[:] = self.mjw_model.tendon_margin.numpy()[0]
-            self.mj_model.tendon_solimp_lim[:] = self.mjw_model.tendon_solimp_lim.numpy()[0]
-            self.mj_model.tendon_armature[:] = self.mjw_model.tendon_armature.numpy()[0]
-            self.mj_model.tendon_stiffness[:] = self.mjw_model.tendon_stiffness.numpy()[0]
-            self.mj_model.tendon_frictionloss[:] = self.mjw_model.tendon_frictionloss.numpy()[0]
-            self.mj_model.tendon_solref_lim[:] = self.mjw_model.tendon_solref_lim.numpy()[0]
-            self.mj_model.tendon_solref_fri[:] = self.mjw_model.tendon_solref_fri.numpy()[0]
-            self.mj_model.tendon_solimp_fri[:] = self.mjw_model.tendon_solimp_fri.numpy()[0]
-            self.mj_model.tendon_actfrcrange[:] = self.mjw_model.tendon_actfrcrange.numpy()[0]
 
     def _resolve_joint_springdamper(self, spec: Any) -> None:
         """Consume imported time constants [s] and damping ratios into per-world core gains."""
@@ -12543,19 +12081,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         locked = self._kinematic_weld_eq is not None and np.any(
             self._notify_body_flags.numpy() & int(BodyFlags.KINEMATIC)
         )
-        refresh_inertia = locked or (self.use_mujoco_cpu and mapping.shape[0] > 1)
-        if refresh_inertia:
-            # Native CPU constants cover only world 0. Evaluate physical inertia in the existing batched model.
+        if locked:
+            # Evaluate physical inertia, without the armature that locks kinematic roots.
             self._update_dof_armature()
-            groups = self._mujoco_warp.SetConstGroup
-            self._mujoco_warp.set_const(self.mjw_model, self.mjw_data, groups=groups.KIN0 | groups.INERT0)
-        if self.use_mujoco_cpu and mapping.shape[0] == 1 and not locked:
-            invweight = self.mj_model.dof_invweight0[None, :]
-        else:
-            invweight = self.mjw_model.dof_invweight0.numpy().copy()
+            if self._cpu is not None:
+                self._cpu.set_const()
+            else:
+                groups = self._mujoco_warp.SetConstGroup
+                self._mujoco_warp.set_const(self.mjw_model, self.mjw_data, groups=groups.KIN0 | groups.INERT0)
+        invweight = self.mjw_model.dof_invweight0.numpy().copy()
         if locked:
             self._set_const_0()
-        if refresh_inertia:
             self._notify_connect_constraints_changed(False, False)
 
         stiffness = self.model.joint_stiffness.numpy().copy()
@@ -12622,8 +12158,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 continue
             # Ball axes share the imported actuator's base DOF and damping ratio.
             source_dof = int(source_dofs[source_rows[actuator]])
-            # Native CPU MuJoCo only simulates the template world.
-            for world in range(1 if self.use_mujoco_cpu else nworld):
+            for world in range(nworld):
                 global_dof = world * dofs_per_world + int(dof)
                 row = position_source_rows.get(world * dofs_per_world + source_dof)
                 if row is None or modes[global_dof] != JointTargetMode.POSITION:
@@ -12647,8 +12182,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._dampratio_actuators = direct
 
         bias = self.mjw_model.actuator_biasprm.numpy()
-        if self.use_mujoco_cpu:
-            bias[0] = self.mj_model.actuator_biasprm
         for world, actuator, dof, row, _ in damping:
             ratio[world, actuator] = 0.0
             if kd[world, dof] == 0.0:
@@ -12658,8 +12191,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if world == 0:
                 spec.actuators[actuator].biasprm[2] = -kd[world, dof]
         self._actuator_dampratio.assign(ratio)
-        self.mjw_model.actuator_biasprm.assign(bias)
-        self.mj_model.actuator_biasprm[:] = bias[0]
+        self._mjw_model_outputs("actuator_biasprm")[0].assign(bias)
+        if self._cpu is not None:
+            self._cpu.flush()
+        else:
+            self.mj_model.actuator_biasprm[:] = bias[0]
         self.model.joint_target_kd.assign(kd.reshape(-1))
         actuator_biasprm.assign(biasprm)
 
@@ -12722,16 +12258,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 actuator_cranklength,
                 actuators_per_world,
             ],
-            outputs=[
-                self.mjw_model.actuator_gainprm,
-                self.mjw_model.actuator_biasprm,
-                self.mjw_model.actuator_dynprm,
-                self.mjw_model.actuator_ctrlrange,
-                self.mjw_model.actuator_forcerange,
-                self.mjw_model.actuator_actrange,
-                self.mjw_model.actuator_gear,
-                self.mjw_model.actuator_cranklength,
-            ],
+            outputs=self._mjw_model_outputs(
+                "actuator_gainprm",
+                "actuator_biasprm",
+                "actuator_dynprm",
+                "actuator_ctrlrange",
+                "actuator_forcerange",
+                "actuator_actrange",
+                "actuator_gear",
+                "actuator_cranklength",
+            ),
             device=self.model.device,
         )
         if self._dampratio_actuator_ids is not None:

@@ -117,9 +117,8 @@ the velocity impulse divided by ``dt``. MuJoCo computes ``BODY_QDD`` and
 post-constraint RNE stage independently of sensors.
 With ``use_mujoco_cpu=True``, body and contact observables are exported
 from the step's input dynamics, including with RK4; use the input state for
-contact positions. Body observables require Euler, RK4, implicit, or implicitfast
-integration. ``CONTACT_F``, like the ``SolverMuJoCo.ObservableKind.QFRC_*`` kinds,
-supports any integrator; overflow observable requests are rejected.
+contact positions. Every integrator supports them; overflow observable requests
+are rejected.
 
 :class:`~newton.solvers.SolverSteel` accounts ``BODY_PARENT_F`` from the step's solved
 motion, including its contact, friction, spin and loop-closure impulses, so loads carried by a
@@ -270,9 +269,8 @@ an iteration, so compare counts only within one solver configuration.
 
 :class:`~newton.solvers.SolverMuJoCo` reports MuJoCo's ``solver_niter``. A model
 simulated as a single MuJoCo world reports in entry 0 when world 0 owns entities,
-and in the final entry otherwise. The C backend writes the array from the host, so
-graph replay does not update it, and it reports the largest per-island count
-MuJoCo exposes.
+and in the final entry otherwise. The C backend reports the largest per-island
+count MuJoCo exposes, and a graph cannot capture its steps that request the count.
 
 .. _contact_force_observables:
 
@@ -346,8 +344,8 @@ the pipeline for the backend's export capacity:
 There is no ``pipeline.collide()`` call in this mode: the solver fills contact
 geometry and forces. Both MuJoCo backends reject observable storage smaller
 than their configured export capacity.
-With ``use_mujoco_cpu=True``, ``nconmax`` bounds contact export, not simulation;
-excess contacts are omitted with a warning.
+With ``use_mujoco_cpu=True``, ``nconmax`` times the world count bounds contact
+export, not simulation; excess contacts are omitted with a warning.
 
 Solver notes
 ^^^^^^^^^^^^
