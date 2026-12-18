@@ -55,6 +55,12 @@ def safe_div(x: float, y: float) -> float:
 
 
 @wp.func
+def upper_tri_index(n: int, i: int, j: int) -> int:
+    """Return the index of ``(i, j)``, ``i < j``, in MuJoCo Warp's ``nxn_pairid``."""
+    return (i * (2 * n - i - 3)) // 2 + j - 1
+
+
+@wp.func
 def orthogonals(a: wp.vec3):
     y = wp.vec3(0.0, 1.0, 0.0)
     z = wp.vec3(0.0, 0.0, 1.0)
@@ -642,6 +648,13 @@ def convert_newton_contacts_to_mjwarp_kernel(
     geom_friction: wp.array2d[wp.vec3],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
+    nxn_pairid: wp.array[wp.vec2i],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
     # Newton shape-material force-space inputs (issue #2009)
     shape_material_ke: wp.array[float],
     shape_material_kd: wp.array[float],
@@ -829,6 +842,11 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if body_a < 0:
             worldid = body_b // bodies_per_world
 
+        pairid = int(-1)
+        if nxn_pairid and geom_a != geom_b:
+            ngeom = geom_condim.shape[0]
+            pairid = nxn_pairid[upper_tri_index(ngeom, wp.min(geom_a, geom_b), wp.max(geom_a, geom_b))][0]
+
         friction_a = geom_friction[worldid, geom_a]
         friction_b = geom_friction[worldid, geom_b]
         friction_mode_a = int(ShapeFrictionMode.NONE)
@@ -855,6 +873,13 @@ def convert_newton_contacts_to_mjwarp_kernel(
             geoms,
             worldid,
         )
+
+        if pairid >= 0:
+            pair_world = worldid % pair_solref.shape[0]
+            margin = pair_margin[pair_world, pairid]
+            solref = pair_solref[pair_world, pairid]
+            solreffriction = pair_solreffriction[pair_world, pairid]
+            solimp = pair_solimp[pair_world, pairid]
 
         is_pressure = False
         if hydroelastic_shape_enabled:
@@ -891,7 +916,16 @@ def convert_newton_contacts_to_mjwarp_kernel(
             condim = 3
         if condim == 3 and resolved_friction[0] * friction_scale <= 0.0:
             condim = 1
-        if shape_material_kf and is_elliptic:
+        if pairid >= 0:
+            # Explicit pairs keep their authored friction and condim, as in MuJoCo.
+            condim = pair_dim[pairid]
+            friction = wp.max(pair_friction[worldid % pair_friction.shape[0], pairid], vec5(MJ_MINMU))
+            friction[0] = friction[0] * friction_scale
+            friction[1] = friction[1] * friction_scale
+            if not is_elliptic and condim > 1:
+                friction[0] = wp.max(MJ_MINMU, friction[0])
+                friction[1] = wp.max(MJ_MINMU, friction[1])
+        elif shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
             kf = mix * kf1 + (1.0 - mix) * kf2
@@ -912,7 +946,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
         # solref averaging and recompute the solref from the combined
         # two-body factor. See docs/solvers/mujoco.rst > "Shape-material
         # contact stiffness and damping" for the mechanism.
-        if shape_mjc_solref_mode:
+        if pairid < 0 and shape_mjc_solref_mode:
             mode_a = shape_mjc_solref_mode[shape_a]
             mode_b = shape_mjc_solref_mode[shape_b]
             if mode_a == SOLREF_MODE_FORCE_SPACE and mode_b == SOLREF_MODE_FORCE_SPACE:
