@@ -10110,10 +10110,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
-        # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
-        actuator_effort_limited = np.zeros((model.world_count, len(mjc_actuator_ctrl_source_list)), dtype=np.int32)
-        jt_has_forcerange_rows = get_custom_attribute("actuator_has_forcerange")
-        actuators_per_world = max(model.custom_frequency_counts.get("mujoco:actuator", 0) // model.world_count, 1)
         for actuator, (ctrl_source, newton_idx) in enumerate(
             zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True)
         ):
@@ -10126,11 +10122,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 info = joint_target_ranges.get((dof, is_position))
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
-                if ball_joint >= 0:
-                    actuator_effort_limited[:, actuator] = 1
-                    if info is not None and jt_has_forcerange_rows is not None:
-                        rows = np.arange(model.world_count) * actuators_per_world + info["actuator_idx"]
-                        actuator_effort_limited[:, actuator] = jt_has_forcerange_rows[rows] == 0
             elif newton_idx >= 0:
                 actuator_custom_attr_idx[actuator] = newton_idx
 
@@ -10179,6 +10170,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 per_world[per_world] = actuator_world[actuator_custom_attr_idx[per_world]] >= 0
                 actuator_rows[:, per_world] = world_rows[:, rank[actuator_custom_attr_idx[per_world]]]
             self.mjc_actuator_to_newton_actuator = wp.array(actuator_rows, dtype=wp.int32, device=model.device)
+            # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
+            ball = np.asarray(mjc_actuator_to_newton_ball_jnt_list) >= 0
+            actuator_effort_limited = np.zeros_like(actuator_rows)
+            actuator_effort_limited[:, ball] = 1
+            has_forcerange = get_custom_attribute("actuator_has_forcerange")
+            authored = ball & (actuator_custom_attr_idx >= 0)
+            if has_forcerange is not None:
+                actuator_effort_limited[:, authored] = has_forcerange[actuator_rows[:, authored]] == 0
         else:
             self.mjc_actuator_ctrl_source = None
             self.mjc_actuator_to_newton_idx = None
