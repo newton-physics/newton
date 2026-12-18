@@ -831,19 +831,6 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         return point
 
     @wp.func
-    def reproduces_witness(
-        center_error: wp.vec3,
-        depth_error: float,
-        length_sq: float,
-    ) -> bool:
-        """Check whether a contact reproduces the deepest center and depth.
-
-        Both tolerances are relative to ``length_sq``, the squared length of
-        the support edge being compared.
-        """
-        return wp.length_sq(center_error) <= 1.0e-8 * length_sq and depth_error * depth_error <= 1.0e-10 * length_sq
-
-    @wp.func
     def edge_spans_witness(
         start: wp.vec2,
         end: wp.vec2,
@@ -871,7 +858,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         point_b = body_projector_project(projector_b, point, normal)
         center_error = 0.5 * (point_a + point_b) - deepest_center
         depth_error = wp.dot(point_b - point_a, normal) - deepest_depth
-        return reproduces_witness(center_error, depth_error, length_sq)
+        return wp.length_sq(center_error) <= 1.0e-8 * length_sq and depth_error * depth_error <= 1.0e-10 * length_sq
 
     @wp.func
     def extract_4_point_contact_manifolds(
@@ -958,16 +945,14 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
-            # Scale the witness tolerances by the longest clipped edge.
-            edge_length_sq = float(0.0)
-            for i in range(loop_count):
-                edge = m_b[int(result[(i + 1) % loop_count])] - m_b[int(result[i])]
-                edge_length_sq = wp.max(edge_length_sq, wp.length_sq(edge))
+            check_witness = (
+                should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            )
 
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
-            include_deepest = should_include_deepest_contact(normal_dot)
-            skipped_witness = bool(False)
             penetrating_mask = int(0)
             for i in range(loop_count):
                 ia = int(result[i])
@@ -979,6 +964,27 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # Match both surface points at the same tolerance used to sample
+                # support vertices. Outside the static gap, distinct points can
+                # have different approach velocities and need separate checks.
+                if check_witness and not redundant:
+                    delta = contact_point_local - center_local
+                    offset = 0.5 * (signed_distance - deepest_depth) * normal_local
+                    separation = wp.min(signed_distance, deepest_depth) - (
+                        contact_template.margin_a + contact_template.margin_b
+                    )
+                    if (
+                        wp.length_sq(delta - offset) <= EPS * EPS
+                        and wp.length_sq(delta + offset) <= EPS * EPS
+                        and separation <= contact_template.gap_sum
+                    ):
+                        # Rounding can put the two depths on opposite sides of
+                        # the gap. Write the deeper one in the clipped slot.
+                        if deepest_depth < signed_distance:
+                            contact_point_local = center_local
+                            signed_distance = deepest_depth
+                        redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -992,28 +998,11 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_data = post_process_contact(
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
-                penetrating = contact_separation(contact_data) <= 0.0
-                penetrating_mask |= int(penetrating) << i
-
-                # Skip a clipped vertex that duplicates the deepest witness and let
-                # the caller's witness writer emit it once under the writer's gap
-                # policy, covering penetrating, touching, and separated corners.
-                if include_deepest and reproduces_witness(
-                    contact_point_local - center_local, signed_distance - deepest_depth, edge_length_sq
-                ):
-                    skipped_witness = True
-                else:
-                    writer_func(contact_data, writer_data, -1)
+                penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
+                writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
-            # Do not suppress the witness when a clipped corner was deferred to it.
-            if (
-                (penetrating_mask & (penetrating_mask - 1)) != 0
-                and include_deepest
-                and not skipped_witness
-                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
-                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-            ):
+            if check_witness and not redundant and (penetrating_mask & (penetrating_mask - 1)) != 0:
                 for i in range(loop_count):
                     j = (i + 1) % loop_count
                     if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:

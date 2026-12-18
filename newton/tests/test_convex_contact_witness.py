@@ -380,7 +380,7 @@ def test_convex_contact_tilted_edge(test, device):
 
 
 def test_convex_contact_tilted_edge_corner_witness(test, device):
-    """Skip a clipped corner that matches the deepest witness on a tilted box edge.
+    """Keep one contact at a tilted box corner shared with the deepest witness.
 
     Covers penetrating poses (with positive and zero gap) as well as separated
     poses whose lowest corner sits inside the contact gap.
@@ -388,12 +388,15 @@ def test_convex_contact_tilted_edge_corner_witness(test, device):
     # Poses from https://github.com/newton-physics/newton/issues/6124.
     half = 0.9196429 / 2.0
     cases = (
-        (0.001, 0.002, 0.1),
-        (0.001, 0.002, 0.0),
-        (0.003, 0.002, 0.1),
-        (0.003, 0.002, 0.0),
-        (0.001, 0.029, 0.1),
-        (0.003, 0.029, 0.1),
+        (0.001, 0.002, 0.1, 2),
+        (0.001, 0.002, 0.0, 2),
+        (0.003, 0.002, 0.1, 2),
+        (0.003, 0.002, 0.0, 2),
+        (0.001, 0.029, 0.1, 2),
+        (0.003, 0.029, 0.1, 2),
+        # The lower corner barely penetrates. Projection and the distance
+        # query can round to opposite sides of the zero-gap threshold.
+        (0.00128, 0.028319917, 0.0, 1),
     )
     for reduce_contacts in (True, False):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -416,7 +419,7 @@ def test_convex_contact_tilted_edge_corner_witness(test, device):
         poses = state.body_q.numpy()
         pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
         contacts = pipeline.contacts()
-        for y, z, gap in cases:
+        for y, z, gap, expected in cases:
             model.shape_gap.fill_(gap)
             rotation = np.array((0.4, y, 0.0, 1.0))
             rotation /= np.linalg.norm(rotation)
@@ -429,9 +432,9 @@ def test_convex_contact_tilted_edge_corner_witness(test, device):
                 (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
             )
             with test.subTest(reduce_contacts=reduce_contacts, y=y, z=z, gap=gap):
-                # Both corners of the tilted edge are written once without duplicating the witness.
-                test.assertEqual(count, 2)
-                test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
+                test.assertEqual(count, expected)
+                if expected == 2:
+                    test.assertGreater(np.linalg.norm(points[0] - points[1]), 0.03)
 
 
 def test_convex_contact_sampled_line(test, device):
