@@ -362,6 +362,23 @@ def test_tendon_armature_is_rejected(test, device):
     model = _model(fixed.replace('kp="80" dampratio="1"', 'kp="80" kv="3"'), device)
     SolverSteel(model)
     np.testing.assert_allclose(model.joint_target_kd.numpy()[0], 3.0)
+    # So do a supplied gain, a mode that does not drive position and a kinematic DOF; only the gain consumes the ratio.
+    for name, edit, marker in (("supplied kd", "kd", -3.0), ("mode NONE", "mode", 1.0), ("kinematic", "flags", 1.0)):
+        with test.subTest(case=name):
+            model = _model(fixed, device)
+            if edit == "kd":
+                model.joint_target_kd.assign(np.array([3.0, 0.0], dtype=np.float32))
+            elif edit == "mode":
+                mode = model.joint_target_mode.numpy()
+                mode[0] = int(newton.JointTargetMode.NONE)
+                model.joint_target_mode.assign(mode)
+            else:
+                flags = model.body_flags.numpy()
+                flags[0] |= int(newton.BodyFlags.KINEMATIC)
+                model.body_flags.assign(flags)
+            SolverSteel(model)
+            np.testing.assert_array_equal(model.joint_target_kd.numpy(), [3.0 if edit == "kd" else 0.0, 0.0])
+            test.assertEqual(float(model.mujoco.actuator_biasprm.numpy()[0, 2]), marker)
 
 
 def test_inactive_joint_target_armature_is_ignored(test, device):
