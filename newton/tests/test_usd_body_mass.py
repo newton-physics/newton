@@ -308,6 +308,36 @@ class TestUsdBodyMass(unittest.TestCase):
             resolve_mass_properties(builder, bodies, [nan_collider], default_density=1000.0)
         self.assertEqual(builder.body_mass[first], 0.0)
 
+        bad_mode = MassInputCollider.from_shape(builder, cube, label="/bad_mode", density=1000.0, mesh_inertia="solid")
+        with self.assertRaisesRegex(ValueError, "unsupported mesh_inertia"):
+            resolve_mass_properties(builder, bodies, [bad_mode], default_density=1000.0)
+        bad_hull = MassInputCollider.from_shape(
+            builder, cube, label="/bad_hull", density=1000.0, mesh_inertia="convex", mesh_inertia_maxhullvert=-1
+        )
+        with self.assertRaisesRegex(ValueError, "mesh_inertia_maxhullvert must be >= 0"):
+            resolve_mass_properties(builder, bodies, [bad_hull], default_density=1000.0)
+        self.assertEqual(builder.body_mass[first], 0.0)
+
+    def test_mesh_inertia_modes_without_pxr(self):
+        """Resolve MuJoCo mesh_inertia modes directly through resolve_mass_properties without pxr."""
+        square = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]], dtype=np.float32)
+        indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.int32)
+        mesh = newton.Mesh(square, indices, compute_inertia=False)
+
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        shape = builder.add_shape_mesh(
+            body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, is_solid=False)
+        )
+        collider = MassInputCollider.from_shape(
+            builder, shape, label="/square", density=2.0, thickness=0.0, mesh_inertia="shell"
+        )
+        resolve_mass_properties(builder, [MassInputBody(body=body, label="/body")], [collider], default_density=1000.0)
+        mass, com, inertia = _body_arrays(builder, body)
+        self.assertAlmostEqual(mass, 2.0, places=6)
+        np.testing.assert_allclose(com, [0.5, 0.5, 1.0], atol=1e-6)
+        np.testing.assert_allclose(inertia, np.diag([2.0 / 12.0, 2.0 / 12.0, 2.0 / 6.0]), atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

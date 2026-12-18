@@ -14,6 +14,8 @@ import warp as wp
 import newton
 from newton._src.geometry.support_function import (
     AcceleratedSupportMapDataProvider,
+    CooperativeAcceleratedSupportMapDataProvider,
+    CooperativeSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
     _has_verified_hull,
@@ -77,7 +79,7 @@ def _warp_support_kernel(
     shape.auxiliary = pack_mesh_ptr(mesh_id)
     shape.center = wp.vec3(0.0)
     shape.shape_index = -1
-    provider = SupportMapDataProvider()
+    provider = CooperativeSupportMapDataProvider()
     # A one-thread block exercises the serial fallback.
     provider.scan_lanes = wp.block_dim()
     warp_result[tid] = _warp_support(shape, directions[query], provider)
@@ -108,7 +110,7 @@ def _warp_accelerated_support_kernel(
     shape.auxiliary = pack_mesh_ptr(mesh_id)
     shape.center = wp.vec3(0.0)
     shape.shape_index = 0
-    provider = AcceleratedSupportMapDataProvider()
+    provider = CooperativeAcceleratedSupportMapDataProvider()
     provider.shape_support_data = shape_support_data
     provider.support_lut = support_lut
     provider.support_vertex_offsets = support_vertex_offsets
@@ -392,6 +394,32 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                 self.assertFalse(all(np.array_equal(a, b) for a, b in zip(cold, edited, strict=True)))
                 for actual, expected in zip(edited, finalize(mesh.copy()), strict=True):
                     np.testing.assert_array_equal(actual, expected)
+
+    def test_finalize_rebuilds_support_data_for_surface_velocity_layout(self):
+        """Rebuild cached support tables when surface velocities keep duplicate vertices."""
+        source = newton.Mesh.create_sphere(
+            0.5, num_latitudes=16, num_longitudes=24, compute_normals=False, compute_uvs=False, compute_inertia=False
+        )
+        # Give each face its own vertices so deduplication changes the collision layout.
+        mesh = newton.Mesh(source.vertices[source.indices], np.arange(len(source.indices)), compute_inertia=False)
+
+        def finalize(mesh):
+            builder = newton.ModelBuilder()
+            builder.add_shape_convex_hull(body=-1, mesh=mesh)
+            model = builder.finalize(device="cpu")
+            return (
+                model._shape_support_data.numpy(),
+                model._convex_support_lut.numpy(),
+                model._convex_support_vertex_offsets.numpy(),
+                model._convex_support_neighbors.numpy(),
+            )
+
+        deduplicated = finalize(mesh)
+        mesh.enable_surface_velocity = True
+        layout_kept = finalize(mesh)
+        self.assertFalse(all(np.array_equal(a, b) for a, b in zip(deduplicated, layout_kept, strict=True)))
+        for actual, expected in zip(layout_kept, finalize(mesh.copy()), strict=True):
+            np.testing.assert_array_equal(actual, expected)
 
     def test_finalize_accepts_mesh_pickled_without_support_cache(self):
         """Build support tables for a mesh whose serialized state predates the cache."""

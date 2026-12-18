@@ -511,6 +511,7 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             if is_duplicate:
                 break
 
+            previous_mask = simplex_usage_mask
             # Unsigned packed words avoid a slot scan on every GJK iteration.
             shift = wp.uint32(2) * simplex_usage_mask
             index0 = int((wp.static(wp.uint32(_SIMPLEX_SLOT_WORDS[0])) >> shift) & wp.uint32(3))
@@ -521,8 +522,6 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             used_count = int((wp.static(wp.uint32(_SIMPLEX_SLOT_WORDS[5])) >> shift) & wp.uint32(3))
             indices = wp.vec4i(index0, index1, index2, index3)
             use_count = used_count + 1
-
-            previous_mask = simplex_usage_mask
 
             # Set vertex in simplex using new storage convention: B, then BtoA
             simplex_v[2 * free_slot] = w.B
@@ -568,6 +567,13 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
                 point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
                 return False, point_a, point_b, wp.vec3(0.0), 0.0
 
+            if simplex_usage_mask == previous_mask and new_v[0] == v[0] and new_v[1] == v[1] and new_v[2] == v[2]:
+                # The support point was dropped again without moving the closest
+                # point. Skip the identical iterations and replay only if an
+                # earlier stalled simplex was closer.
+                if dist_sq <= fallback_dist_sq:
+                    break
+                iter_count = 1
             if previous_mask != wp.uint32(0) and wp.length_sq(new_v) >= dist_sq:
                 # |v| decreases strictly in exact arithmetic; rounding can cycle until
                 # MAX_ITER and end on a farther simplex with a tilted normal. Record the
