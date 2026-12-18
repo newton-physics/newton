@@ -134,6 +134,7 @@ class Collision:
         contacts: Contacts,
         body_q_0: wp.array[wp.transform],
         body_q_1: wp.array[wp.transform],
+        body_qd_0: wp.array[wp.spatial_vector],
         particle_q: wp.array[wp.vec3],
         particle_forces: wp.array[wp.vec3],
         particle_q_prev: wp.array[wp.vec3],
@@ -152,6 +153,7 @@ class Collision:
             contacts: Contact data structure containing contact information.
             body_q_0: Current body transform
             body_q_1: Next body transform
+            body_qd_0: Current body velocities used when collider poses are held fixed.
             particle_q: Current position
             particle_forces: Output array for computed contact forces.
             particle_q_prev: Previous positions for velocity-based damping.
@@ -159,8 +161,6 @@ class Collision:
             include_body_contacts: Include the legacy particle-only response when
                 rigid contacts are not assembled by the shared solver.
         """
-        if contacts is not None:
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
         thickness = 2.0 * self.radius
         self.contact_hessian_diags.zero_()
 
@@ -216,9 +216,40 @@ class Collision:
         if not include_body_contacts or contacts is None:
             return
 
+        self.eval_body_contacts(
+            dt,
+            contacts,
+            body_q_0,
+            body_q_1,
+            body_qd_0,
+            particle_q,
+            particle_q_prev,
+            particle_forces,
+            self.contact_hessian_diags,
+        )
+
+    def eval_body_contacts(
+        self,
+        dt: float,
+        contacts: Contacts,
+        body_q_0: wp.array[wp.transform],
+        body_q_1: wp.array[wp.transform],
+        body_qd_0: wp.array[wp.spatial_vector],
+        particle_q: wp.array[wp.vec3],
+        particle_q_prev: wp.array[wp.vec3],
+        particle_forces: wp.array[wp.vec3] | None,
+        particle_hessians: wp.array[wp.mat33] | None,
+        *,
+        contact_f: wp.array[wp.spatial_vector] | None = None,
+    ) -> None:
+        """Evaluate prescribed-body contacts into independently requested outputs.
+
+        Pass ``None`` for particle forces and Hessians to export reaction
+        wrenches without changing assembly buffers.
+        """
         wp.launch(
             kernel=eval_body_contact_kernel,
-            dim=self.body_contact_max,
+            dim=min(self.body_contact_max, contacts.soft_contact_max),
             inputs=[
                 dt,
                 particle_q_prev,
@@ -237,7 +268,7 @@ class Collision:
                 self.model.shape_body,
                 body_q_1 if self.integrate_with_external_rigid_solver else body_q_0,
                 body_q_0 if self.integrate_with_external_rigid_solver else None,
-                self.model.body_qd,
+                body_qd_0,
                 self.model.body_com,
                 contacts.soft_contact_shape,
                 contacts.soft_contact_body_pos,
@@ -245,7 +276,7 @@ class Collision:
                 contacts.soft_contact_normal,
                 self.model.shape_margin,
             ],
-            outputs=[particle_forces, self.contact_hessian_diags],
+            outputs=[particle_forces, particle_hessians, contact_f],
             device=self.model.device,
         )
 
