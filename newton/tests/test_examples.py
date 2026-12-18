@@ -133,7 +133,7 @@ _EXAMPLE_ALLOW_OUTPUT_REGEXES = [
     (NEWTON_ASSET_DOWNLOAD_OUTPUT_RE, "stdout"),
 ]
 _OutputRegexSpec = str | tuple[str, str]
-_GRAPH_CAPTURE_OUTPUT_RE = r"\[INFO\] Using graph capture\n?"
+_GRAPH_CAPTURE_OUTPUT_RE = INFO_LOG_PREFIX_RE + r"Using graph capture\n?"
 _registered_examples: set[str] = set()
 
 
@@ -153,11 +153,11 @@ def _robot_policy_info_output_re(
 ) -> str:
     """Match the deterministic startup summary for one robot policy."""
     return (
-        rf"\[INFO\] Selected robot: {re.escape(robot)}\n"
+        rf"{INFO_LOG_PREFIX_RE}Selected robot: {re.escape(robot)}\n"
         rf"(?:{NEWTON_ASSET_DOWNLOAD_OUTPUT_RE})?"
-        rf"\[INFO\] Asset directory: [^\n]*[/\\]{re.escape(asset_dir)}\n"
-        rf"\[INFO\] Loaded config with {num_dofs} DOFs\n"
-        rf"\[INFO\] Loading policy from: [^\n]*[/\\]{re.escape(policy_file)}\n?"
+        rf"{INFO_LOG_PREFIX_RE}Asset directory: [^\n]*[/\\]{re.escape(asset_dir)}\n"
+        rf"{INFO_LOG_PREFIX_RE}Loaded config with {num_dofs} DOFs\n"
+        rf"{INFO_LOG_PREFIX_RE}Loading policy from: [^\n]*[/\\]{re.escape(policy_file)}\n?"
     )
 
 
@@ -400,12 +400,12 @@ class TestExampleOutputRegexes(unittest.TestCase):
     def test_robot_policy_info_output_allows_asset_download(self):
         """Allow a cold-cache asset download inside the startup summary."""
         output = (
-            "[INFO] Selected robot: g1_29dof\n"
+            "Selected robot: g1_29dof\n"
             f"Cloning https://github.com/newton-physics/newton-assets.git (ref: {'0' * 40})...\n"
             "Successfully downloaded folder to: /tmp/newton-assets/unitree_g1\n"
-            "[INFO] Asset directory: /tmp/newton-assets/unitree_g1\n"
-            "[INFO] Loaded config with 43 DOFs\n"
-            "[INFO] Loading policy from: /tmp/newton-assets/unitree_g1/mjw_g1_29DOF.onnx\n"
+            "Asset directory: /tmp/newton-assets/unitree_g1\n"
+            "Loaded config with 43 DOFs\n"
+            "Loading policy from: /tmp/newton-assets/unitree_g1/mjw_g1_29DOF.onnx\n"
         )
 
         self.assertIsNotNone(
