@@ -49,13 +49,13 @@ from .rheology_solver_kernels import (
     build_strain_to_batch,
     commit_batched_stress,
     compute_batch_base_offsets,
-    compute_delassus_diagonal,
     compute_vel_node_multiplicity,
     evaluate_strain_residual,
     expand_flat_ids,
     fill_batch_transpose,
     globalize_batch_offsets,
     jacobi_preconditioner,
+    make_compute_delassus_diagonal,
     make_gs_solve_kernel,
     make_jacobi_solve_kernel,
     mat13,
@@ -758,7 +758,7 @@ class _DelassusOperator:
             mass_multiplicity: Pre-computed per-batch per-velocity-node
                 multiplicity (float 2D array, shape ``[n_batches, n_vel]``).
                 Overrides *split_mass* when provided.
-            majorize: Bound spherical/deviatoric coupling for nonlinear updates.
+            majorize: Bound spherical/deviatoric coupling and simultaneous compliance updates.
         """
         if (
             mass_multiplicity is None
@@ -799,7 +799,7 @@ class _DelassusOperator:
 
         strain_mat_values = self.rheology.strain_mat.values.view(dtype=mat13)
         wp.launch(
-            kernel=compute_delassus_diagonal,
+            kernel=make_compute_delassus_diagonal(split_mass or mass_multiplicity is not None),
             dim=self.size,
             inputs=[
                 self.rheology.strain_mat.offsets,

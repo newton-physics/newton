@@ -172,103 +172,120 @@ def compliance_row_end(offsets: wp.array[int], row_counts: wp.array[int], row: i
     return offsets[row + 1]
 
 
-@wp.kernel
-def compute_delassus_diagonal(
-    strain_mat_offsets: wp.array[int],
-    strain_mat_columns: wp.array[int],
-    strain_mat_values: wp.array[mat13],
-    inv_volume: wp.array[float],
-    compliance_mat_offsets: wp.array[int],
-    compliance_mat_columns: wp.array[int],
-    compliance_mat_row_counts: wp.array[int],
-    compliance_mat_values: wp.array[mat66],
-    strain_batch: wp.array[int],
-    mass_multiplicity: wp.array2d[float],
-    majorize: bool,
-    delassus_scale: wp.array[float],
-    environment_offsets: wp.array[int],
-    delassus_rotation: wp.array[mat55],
-    delassus_diagonal: wp.array[vec6],
-):
-    """Factor local Delassus blocks for iteration and strain reconstruction.
+def make_compute_delassus_diagonal(split_mass: bool):
+    """Keep simultaneous-update bounds out of the ordinary Gauss-Seidel kernel."""
 
-    Drop spherical/deviatoric coupling before QR. If ``majorize`` is true,
-    bound that coupling in the iteration metric.
+    @fem.cache.dynamic_kernel(suffix=split_mass)
+    def compute_delassus_diagonal(
+        strain_mat_offsets: wp.array[int],
+        strain_mat_columns: wp.array[int],
+        strain_mat_values: wp.array[mat13],
+        inv_volume: wp.array[float],
+        compliance_mat_offsets: wp.array[int],
+        compliance_mat_columns: wp.array[int],
+        compliance_mat_row_counts: wp.array[int],
+        compliance_mat_values: wp.array[mat66],
+        strain_batch: wp.array[int],
+        mass_multiplicity: wp.array2d[float],
+        majorize: bool,
+        delassus_scale: wp.array[float],
+        environment_offsets: wp.array[int],
+        delassus_rotation: wp.array[mat55],
+        delassus_diagonal: wp.array[vec6],
+    ):
+        """Factor local Delassus blocks for iteration and strain reconstruction.
 
-    Empty ``mass_multiplicity`` uses unit weights (GS); otherwise use the
-    supplied per-batch weights (Jacobi or batched GS).
+        Drop spherical/deviatoric coupling before QR. If ``majorize`` is true,
+        bound that coupling and the compliance between simultaneously
+        updated strain nodes in the iteration metric.
 
-    ``delassus_scale`` holds a full cell's inertial Delassus scale dt^2 / (rho dx^2)
-    for each environment delimited by ``environment_offsets`` (a single one when empty);
-    the proximal regularization is a fixed fraction of it, which makes it independent
-    of units and time step.
-    """
-    tau_i = wp.tid()
-    block_beg = strain_mat_offsets[tau_i]
-    block_end = strain_mat_offsets[tau_i + 1]
+        Use unit weights for GS and the supplied per-batch weights for
+        Jacobi or batched GS.
 
-    compliance_diag_index = sp.bsr_block_index(
-        tau_i, tau_i, compliance_mat_offsets, compliance_mat_columns, compliance_mat_row_counts
-    )
-    if compliance_diag_index == -1:
-        diag_block = mat66(0.0)
-    else:
-        diag_block = compliance_mat_values[compliance_diag_index]
+        ``delassus_scale`` holds a full cell's inertial Delassus scale dt^2 / (rho dx^2)
+        for each environment delimited by ``environment_offsets`` (a single one when empty);
+        the proximal regularization is a fixed fraction of it, which makes it independent
+        of units and time step.
+        """
+        tau_i = wp.tid()
+        block_beg = strain_mat_offsets[tau_i]
+        block_end = strain_mat_offsets[tau_i + 1]
 
-    has_multiplicity = mass_multiplicity.shape[0] > 0
-    bi = int(0)
-    if has_multiplicity:
-        bi = strain_batch[tau_i]
+        compliance_diag_index = sp.bsr_block_index(
+            tau_i, tau_i, compliance_mat_offsets, compliance_mat_columns, compliance_mat_row_counts
+        )
+        if compliance_diag_index == -1:
+            diag_block = mat66(0.0)
+        else:
+            diag_block = compliance_mat_values[compliance_diag_index]
 
-    for b in range(block_beg, block_end):
-        u_i = strain_mat_columns[b]
+        bi = int(0)
+        if wp.static(split_mass):
+            bi = strain_batch[tau_i]
+            if majorize and compliance_diag_index >= 0:
+                # Jacobi mass splitting bounds the velocity contribution only.
+                # For each simultaneous pair, 2 |C_ij x_i x_j| is bounded by
+                # |C_ij| (x_i^2 + x_j^2) componentwise. Use the absolute row
+                # sums because transformed strain modes can have either sign.
+                end = compliance_row_end(compliance_mat_offsets, compliance_mat_row_counts, tau_i)
+                for entry in range(compliance_mat_offsets[tau_i], end):
+                    other = compliance_mat_columns[entry]
+                    if other != tau_i and strain_batch[other] == bi:
+                        block = compliance_mat_values[entry]
+                        for k in range(6):
+                            diag_block[k, k] += wp.dot(wp.abs(block[k]), vec6(1.0))
 
-        mass_ratio = float(1.0)
-        if has_multiplicity:
-            mass_ratio = mass_multiplicity[bi, u_i]
+        for b in range(block_beg, block_end):
+            u_i = strain_mat_columns[b]
 
-        b_val = strain_mat_values[b]
-        inv_frac = inv_volume[u_i] * mass_ratio
+            mass_ratio = float(1.0)
+            if wp.static(split_mass):
+                mass_ratio = mass_multiplicity[bi, u_i]
 
-        b_v0 = _symmetric_part_op(b_val, wp.vec3(1.0, 0.0, 0.0))
-        diag_block += inv_frac * wp.outer(b_v0, b_v0)
-        b_v1 = _symmetric_part_op(b_val, wp.vec3(0.0, 1.0, 0.0))
-        diag_block += inv_frac * wp.outer(b_v1, b_v1)
-        b_v2 = _symmetric_part_op(b_val, wp.vec3(0.0, 0.0, 1.0))
-        diag_block += inv_frac * wp.outer(b_v2, b_v2)
+            b_val = strain_mat_values[b]
+            inv_frac = inv_volume[u_i] * mass_ratio
 
-    environment = int(0)
-    if environment_offsets.shape[0] > 0:
-        environment = wp.clamp(wp.lower_bound(environment_offsets, tau_i + 1) - 1, 0, delassus_scale.shape[0] - 1)
-    reg = _DELASSUS_SCALED_REG * delassus_scale[environment]
-    diag_block += reg * wp.identity(n=6, dtype=float)
+            b_v0 = _symmetric_part_op(b_val, wp.vec3(1.0, 0.0, 0.0))
+            diag_block += inv_frac * wp.outer(b_v0, b_v0)
+            b_v1 = _symmetric_part_op(b_val, wp.vec3(0.0, 1.0, 0.0))
+            diag_block += inv_frac * wp.outer(b_v1, b_v1)
+            b_v2 = _symmetric_part_op(b_val, wp.vec3(0.0, 0.0, 1.0))
+            diag_block += inv_frac * wp.outer(b_v2, b_v2)
 
-    coupling = vec6(0.0)
-    for k in range(1, 6):
-        coupling[k] = diag_block[k, 0]
-        diag_block[0, k] = 0.0
-        diag_block[k, 0] = 0.0
+        environment = int(0)
+        if environment_offsets.shape[0] > 0:
+            environment = wp.clamp(wp.lower_bound(environment_offsets, tau_i + 1) - 1, 0, delassus_scale.shape[0] - 1)
+        reg = _DELASSUS_SCALED_REG * delassus_scale[environment]
+        diag_block += reg * wp.identity(n=6, dtype=float)
 
-    diag, ev = symmetric_eigenvalues_qr(diag_block, reg * 0.1)
-
-    if not (wp.ddot(ev, ev) < 1.0e16 and wp.length_sq(diag) < 1.0e16):
-        diag = wp.get_diag(diag_block)
-        ev = wp.identity(n=6, dtype=float)
-
-    if majorize:
-        # W = [[a, g^T], [g, D]] <= (1 + sqrt(g^T D^-1 g / a)) diag(a, D).
-        coupling = ev @ coupling
-        rho_sq = float(0.0)
+        coupling = vec6(0.0)
         for k in range(1, 6):
-            rho_sq += coupling[k] * coupling[k] / diag[k]
-        diag *= 1.0 + wp.sqrt(rho_sq / diag[0])
+            coupling[k] = diag_block[k, 0]
+            diag_block[0, k] = 0.0
+            diag_block[k, 0] = 0.0
 
-    if wp.static(_ISOTROPIC_LOCAL_LHS):
-        diag = vec6(wp.max(diag))
-        ev = wp.identity(n=6, dtype=float)
+        diag, ev = symmetric_eigenvalues_qr(diag_block, reg * 0.1)
 
-    delassus_diagonal[tau_i] = diag
-    delassus_rotation[tau_i] = wp.transpose(ev[1:6, 1:6])
+        if not (wp.ddot(ev, ev) < 1.0e16 and wp.length_sq(diag) < 1.0e16):
+            diag = wp.get_diag(diag_block)
+            ev = wp.identity(n=6, dtype=float)
+
+        if majorize:
+            # W = [[a, g^T], [g, D]] <= (1 + sqrt(g^T D^-1 g / a)) diag(a, D).
+            coupling = ev @ coupling
+            rho_sq = float(0.0)
+            for k in range(1, 6):
+                rho_sq += coupling[k] * coupling[k] / diag[k]
+            diag *= 1.0 + wp.sqrt(rho_sq / diag[0])
+
+        if wp.static(_ISOTROPIC_LOCAL_LHS):
+            diag = vec6(wp.max(diag))
+            ev = wp.identity(n=6, dtype=float)
+
+        delassus_diagonal[tau_i] = diag
+        delassus_rotation[tau_i] = wp.transpose(ev[1:6, 1:6])
+
+    return compute_delassus_diagonal
 
 
 @wp.func
