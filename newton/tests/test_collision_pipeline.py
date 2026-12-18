@@ -2039,7 +2039,7 @@ def test_body_active(test, device):
     active = wp.ones(2, dtype=int, device=device)
     for mode in ("explicit", "nxn", "sap", "tree"):
         with test.subTest(mode=mode):
-            pipe = newton.CollisionPipeline(model, broad_phase=mode, reuse_stationary_contacts=mode == "tree")
+            pipe = newton.CollisionPipeline(model, broad_phase=mode)
             contacts = pipe.contacts()
             pipe.collide(state, contacts)
             if wp.get_device(device).is_cuda:
