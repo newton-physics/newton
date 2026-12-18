@@ -4999,7 +4999,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 :attr:`ObservableKind.QACC_SMOOTH`, and call ``mujoco_warp.factor_m`` before
                 ``mujoco_warp.solve_m``. MuJoCo Warp computes both
                 regardless with the CG solver, noslip iterations, warmstart disabled, no solver
-                iterations, or ``njmax=0``, and native MuJoCo (``use_mujoco_cpu=True``) always does.
+                iterations, or ``njmax=0``, and so does native MuJoCo (``use_mujoco_cpu=True``), except that it
+                may zero ``qacc_smooth`` on constrained steps with ``integrator="discrete"``.
 
         """
         if update_data_interval is not None:
