@@ -741,6 +741,107 @@ add_function_test(
 )
 
 
+def test_box_incident_face(test, device):
+    """Cover a tilted box's penetrating corners and clip its face to a finite support."""
+    half = 0.02
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    for swap in (False, True):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        for support in (swap, not swap):
+            if support:
+                builder.add_shape_box(-1, hx=0.4, hy=0.2, hz=0.05, cfg=cfg)
+            else:
+                cube = builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
+        model = builder.finalize(device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        state = model.state()
+        contacts = pipeline.contacts()
+        # The extreme corner is separating while its neighbour is closing under
+        # rotation. A larger tilt also puts an incident edge beyond 30 degrees.
+        for a, b, c, height, offset in (
+            (0.04, 0.15, 0.0, 0.022, 0.0),
+            (0.07, 0.27, 0.0, 0.008, 0.0),
+            (0.04, 0.15, 0.0, 0.010, 0.0),
+            (0.04, 0.15, 0.0, 0.010, -0.385),
+            # A single overhang creates five vertices. The area reduction
+            # must keep the four penetrating ones, including the rim.
+            (0.04, 0.15, 0.1, 0.012, -0.374),
+        ):
+            with test.subTest(swap=swap, tilt=b, height=height, offset=offset):
+                w = math.sqrt(1.0 - a * a - b * b - c * c)
+                state.body_q.assign(np.array([[offset, 0.0, 0.05 + height, a, b, c, w]], np.float32))
+                pipeline.collide(state, contacts)
+                n = int(contacts.rigid_contact_count.numpy()[0])
+                first = contacts.rigid_contact_shape0.numpy()[:n] == cube
+                p0 = contacts.rigid_contact_point0.numpy()[:n]
+                p1 = contacts.rigid_contact_point1.numpy()[:n]
+                local = np.where(first[:, None], p0, p1)
+                plane = np.where(first[:, None], p1, p0)
+                rotation = np.asarray(wp.quat_to_matrix(wp.quat(a, b, c, w))).reshape(3, 3)
+                # Intersect the four incident edges with the only finite
+                # side they can reach, then independently test the height.
+                face = half * np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1]])
+                side = face @ rotation[0] + offset + 0.4
+                clipped = list(face[side >= 0.0])
+                for i in range(4):
+                    if side[i - 1] * side[i] < 0.0:
+                        t = side[i - 1] / (side[i - 1] - side[i])
+                        clipped.append(face[i - 1] + t * (face[i] - face[i - 1]))
+                polygon = np.array(clipped)
+                expected = polygon[polygon @ rotation[2] + height < 0.0]
+                test.assertEqual(n, len(expected))
+                test.assertTrue(np.all(plane[:, 0] >= -0.4 - 1.0e-6))
+                errors = np.linalg.norm(expected[:, None] - local, axis=2)
+                np.testing.assert_allclose(errors.min(axis=1), 0.0, atol=1.0e-6)
+                np.testing.assert_allclose(local[:, 2], -half, atol=1.0e-6)
+                np.testing.assert_allclose(plane[:, 2], 0.05, atol=1.0e-6)
+                np.testing.assert_allclose(plane[:, :2], (local @ rotation.T)[:, :2] + [offset, 0.0], atol=1.0e-6)
+
+    # With exactly touching faces the distance witnesses can coincide. The
+    # clipping basis must still have a nonzero normal.
+    builder = newton.ModelBuilder()
+    touching = builder.ShapeConfig(gap=0.05, margin=0.001)
+    for z, width, thickness in ((-0.125, 0.5, 0.125), (0.02, half, half)):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()), is_kinematic=z < 0.0)
+        builder.add_shape_box(body, hx=width, hy=width, hz=thickness, cfg=touching)
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+    np.testing.assert_allclose(contacts.rigid_contact_normal.numpy()[:4, 2], 1.0, atol=1.0e-6)
+
+    # Inside the sampling cone all four corners already exist. A positive
+    # gap must not add the original distance witness as a fifth point.
+    state = model.state()
+    poses = state.body_q.numpy().copy()
+    poses[1, 2] = 0.024
+    poses[1, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.006))
+    state.body_q.assign(poses)
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+
+
+add_function_test(
+    TestConvexContactWitness, "test_box_incident_face", test_box_incident_face, devices=get_test_devices()
+)
+
+
+def test_box_incident_face_split(test, device):
+    """Cover the same box features with the split CUDA dispatch."""
+    with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
+        test_box_incident_face(test, device)
+
+
+add_function_test(
+    TestConvexContactWitness,
+    "test_box_incident_face_split",
+    test_box_incident_face_split,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_convex_contact_witness_swapped(test, device):
     """Preserve surface membership when the two convex hulls are inserted in reverse order."""
     test_convex_contact_witness(test, device, swap=True)
