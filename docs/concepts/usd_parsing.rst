@@ -990,8 +990,8 @@ The table below shows PhysX attribute remapping examples:
      - ``self_collision_enabled`` (per articulation)
      - Direct mapping
    * - ``physxRigidBody:disableGravity``
-     - ``gravity_enabled`` (per body)
-     - Negated; ``true`` imports as a gravity scale of ``0.0``
+     - ``body_gravity_scale`` (per body)
+     - Negated; ``true`` imports as ``0.0``, otherwise ``1.0``
 
 For mesh colliders with ``physics:approximation = "convexDecomposition"`` and
 ``PhysxConvexDecompositionCollisionAPI`` applied, enabling
