@@ -97,14 +97,13 @@ class Example:
             ur10.joint_target_mode[i] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
+        builder.add_ground_plane()
         builder.replicate(ur10, self.world_count, spacing=(2, 2, 0))
 
         # set random joint configurations
         rng = np.random.default_rng(42)
         joint_q = rng.uniform(-wp.pi, wp.pi, builder.joint_dof_count)
         builder.joint_q = joint_q.tolist()
-
-        builder.add_ground_plane()
 
         self.model = builder.finalize()
 
@@ -158,10 +157,10 @@ class Example:
 
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.dvi.max_alternating_iterations = 8
-            solver_config.dvi.bilateral_solve_interval = 8
+            solver_config.scc.max_alternating_iterations = 8
+            solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, disable_contacts=True)

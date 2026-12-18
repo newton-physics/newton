@@ -14,9 +14,17 @@ import warp as wp
 import newton
 from newton._src.geometry.collision_core import post_process_minkowski_only
 from newton._src.geometry.contact_data import ContactData
-from newton._src.geometry.multicontact import create_build_manifold
+from newton._src.geometry.multicontact import (
+    EPS,
+    IncrementalPlaneTracker,
+    _SamplePoints,
+    add_contact_feature_point,
+    create_build_manifold,
+    trim_all_in_place,
+    update_incremental_plane_tracker,
+)
 from newton._src.geometry.support_function import GenericShapeData, SupportMapDataProvider, support_map
-from newton.tests.unittest_utils import add_function_test, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def test_box_contact_nearby_face(test, device, *, split=False):
@@ -24,48 +32,63 @@ def test_box_contact_nearby_face(test, device, *, split=False):
     half = (0.0126257, 0.0126257, 0.0252514)
     mesh = newton.Mesh.create_box(*half, duplicate_vertices=False, compute_inertia=False)
     rotations = (wp.quat_identity(), wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7))
-    cases = product((0.03, 1.0), (False, True), (False, True), rotations, (0.0, 0.17), (0.2326, 0.22, 0.216, 0.2552494))
-    for thickness, use_mesh, swap, rotation, tilt, height in cases:
+    builder = newton.ModelBuilder()
+    cases = []
+    # One world per case keeps the pairs independent while sharing a single collide call.
+    for thickness, use_mesh, swap, rotation, tilt, height in product(
+        (0.03, 1.0), (False, True), (False, True), rotations, (0.0, 0.17), (0.2326, 0.22, 0.216, 0.2552494)
+    ):
+        builder.begin_world()
+        frame = wp.transform(wp.vec3(0.0), rotation)
+        table_pose = frame * wp.transform(wp.vec3(0.585, 0.0, 0.23 - thickness / 2), wp.quat_identity())
+        object_pose = frame * wp.transform(
+            wp.vec3(0.735, -0.35, height), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), tilt)
+        )
+        body = builder.add_body(xform=object_pose)
+        table_shape = object_shape = -1
+        for is_table in (False, True) if swap else (True, False):
+            if is_table:
+                table_shape = builder.add_shape_box(
+                    body=-1,
+                    xform=table_pose,
+                    hx=0.3675,
+                    hy=0.61,
+                    hz=thickness / 2,
+                    cfg=builder.ShapeConfig(gap=0.01),
+                )
+            elif use_mesh:
+                object_shape = builder.add_shape_convex_hull(body=body, mesh=mesh, cfg=builder.ShapeConfig(gap=0.001))
+            else:
+                object_shape = builder.add_shape_box(
+                    body=body, hx=half[0], hy=half[1], hz=half[2], cfg=builder.ShapeConfig(gap=0.001)
+                )
+        builder.end_world()
+        cases.append(
+            (table_shape, object_shape, table_pose, object_pose, thickness, use_mesh, swap, rotation, tilt, height)
+        )
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model)
+    test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    normals = contacts.rigid_contact_normal.numpy()[:count]
+    points = [contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count]]
+    matched = 0
+    for table_shape, object_shape, table_pose, object_pose, thickness, use_mesh, swap, rotation, tilt, height in cases:
         with test.subTest(thickness=thickness, mesh=use_mesh, swap=swap, rotation=rotation, tilt=tilt, height=height):
-            frame = wp.transform(wp.vec3(0.0), rotation)
-            table_pose = frame * wp.transform(wp.vec3(0.585, 0.0, 0.23 - thickness / 2), wp.quat_identity())
-            object_pose = frame * wp.transform(
-                wp.vec3(0.735, -0.35, height), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), tilt)
-            )
-            builder = newton.ModelBuilder()
-            body = builder.add_body(xform=object_pose)
-            table_shape = -1
-            for is_table in (False, True) if swap else (True, False):
-                if is_table:
-                    table_shape = builder.add_shape_box(
-                        body=-1,
-                        xform=table_pose,
-                        hx=0.3675,
-                        hy=0.61,
-                        hz=thickness / 2,
-                        cfg=builder.ShapeConfig(gap=0.01),
-                    )
-                elif use_mesh:
-                    builder.add_shape_convex_hull(body=body, mesh=mesh, cfg=builder.ShapeConfig(gap=0.001))
-                else:
-                    builder.add_shape_box(
-                        body=body, hx=half[0], hy=half[1], hz=half[2], cfg=builder.ShapeConfig(gap=0.001)
-                    )
-            model = builder.finalize(device)
-            pipeline = newton.CollisionPipeline(model)
-            test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
-            contacts = pipeline.contacts()
-            pipeline.collide(model.state(), contacts)
-            count = int(contacts.rigid_contact_count.numpy()[0])
-            test.assertGreater(count, 0)
-            normals = contacts.rigid_contact_normal.numpy()[:count]
-            shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+            pair = np.minimum(shape0, shape1) == min(table_shape, object_shape)
+            pair &= np.maximum(shape0, shape1) == max(table_shape, object_shape)
+            indices = np.flatnonzero(pair)
+            matched += len(indices)
+            test.assertGreater(len(indices), 0)
             upward = np.asarray(wp.quat_rotate(rotation, wp.vec3(0.0, 0.0, 1.0)))
-            signs = np.where(shape0 == table_shape, 1.0, -1.0)
-            np.testing.assert_allclose(normals, signs[:, None] * upward, atol=1.0e-4)
-            points = [contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count]]
+            signs = np.where(shape0[indices] == table_shape, 1.0, -1.0)
+            np.testing.assert_allclose(normals[indices], signs[:, None] * upward, atol=1.0e-4)
             depths = []
-            for i in range(count):
+            for i in indices:
                 table_side = 0 if shape0[i] == table_shape else 1
                 table_point = points[table_side][i]
                 object_local = points[1 - table_side][i]
@@ -76,12 +99,15 @@ def test_box_contact_nearby_face(test, device, *, split=False):
                 depths.append(float(np.dot(table_point - object_point, upward)))
             expected_depth = 0.23 - height + half[2] * np.cos(tilt) + half[0] * np.sin(tilt)
             test.assertAlmostEqual(max(depths), expected_depth, delta=1.0e-5)
+    # Contacts between worlds would belong to no case.
+    test.assertEqual(matched, count)
 
 
 class TestBoxContactNormal(unittest.TestCase):
     pass
 
 
+@requires("scipy")
 def test_box_mesh_minimum_depth(test, device):
     """Match an independent Minkowski hull for oblique and edge contacts."""
     from scipy.spatial import ConvexHull
@@ -140,10 +166,9 @@ add_function_test(
 )
 
 
+@requires("scipy")
 def test_box_mesh_minimum_depth_split(test, device):
     """Check the cooperative axis search against the independent hull oracle."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_box_mesh_minimum_depth(test, device)
 
@@ -152,7 +177,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_box_mesh_minimum_depth_split",
     test_box_mesh_minimum_depth_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -163,8 +188,6 @@ add_function_test(
 
 def test_box_contact_nearby_face_split(test, device):
     """Use the nearby slab face through the split CUDA collision kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_box_contact_nearby_face(test, device, split=True)
 
@@ -173,14 +196,12 @@ add_function_test(
     TestBoxContactNormal,
     "test_box_contact_nearby_face_split",
     test_box_contact_nearby_face_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
 def test_box_contact_split_reuse(test, device):
     """Reuse captured box work across overlap, separation, and empty queues."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     half = (0.0126257, 0.0126257, 0.0252514)
     for use_mesh in (False, True):
         builder = newton.ModelBuilder()
@@ -240,7 +261,7 @@ def test_box_contact_split_reuse(test, device):
 
 
 add_function_test(
-    TestBoxContactNormal, "test_box_contact_split_reuse", test_box_contact_split_reuse, devices=get_test_devices()
+    TestBoxContactNormal, "test_box_contact_split_reuse", test_box_contact_split_reuse, devices=get_cuda_test_devices()
 )
 
 
@@ -293,7 +314,7 @@ def test_convex_contact_near_plate_end(test, device, *, split=False):
         builder.end_world()
         cases.append((plate_shape, body, rotation, penetration, (plate, partner, swap, thickness, distance)))
     model = builder.finalize(device)
-    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", deterministic=True)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", deterministic=wp.DeterministicMode.RUN_TO_RUN)
     test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
     state = model.state()
     contacts = pipeline.contacts()
@@ -353,8 +374,6 @@ add_function_test(
 
 def test_convex_contact_near_plate_end_split(test, device):
     """Check plate-end contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_convex_contact_near_plate_end(test, device, split=True)
 
@@ -363,7 +382,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_convex_contact_near_plate_end_split",
     test_convex_contact_near_plate_end_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -435,8 +454,6 @@ add_function_test(
 
 def test_small_convex_contact_footprint_split(test, device):
     """Preserve small contact faces through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_small_convex_contact_footprint(test, device, split=True)
 
@@ -445,7 +462,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_small_convex_contact_footprint_split",
     test_small_convex_contact_footprint_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -490,8 +507,6 @@ add_function_test(
 
 def test_capsule_box_edge_contact_split(test, device):
     """Check capsule endpoint and segment contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_capsule_box_edge_contact(test, device, split=True)
 
@@ -500,7 +515,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_capsule_box_edge_contact_split",
     test_capsule_box_edge_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -557,8 +572,6 @@ add_function_test(
 
 def test_capsule_cylinder_tangent_contact_split(test, device):
     """Check tangent capsule-cylinder contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_capsule_cylinder_tangent_contact(test, device, split=True)
 
@@ -567,7 +580,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_capsule_cylinder_tangent_contact_split",
     test_capsule_cylinder_tangent_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -622,8 +635,6 @@ add_function_test(
 
 def test_resized_primitive_contact_split(test, device):
     """Check runtime primitive resizing through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_resized_primitive_contact(test, device, split=True)
 
@@ -632,7 +643,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_resized_primitive_contact_split",
     test_resized_primitive_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -751,8 +762,6 @@ add_function_test(
 
 def test_parallel_cylinder_contact_endpoints_split(test, device):
     """Retain parallel-cylinder endpoints through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_parallel_cylinder_contact_endpoints(test, device, split=True)
 
@@ -761,6 +770,246 @@ add_function_test(
     TestBoxContactNormal,
     "test_parallel_cylinder_contact_endpoints_split",
     test_parallel_cylinder_contact_endpoints_split,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_nearly_parallel_cylinder_line_contact(test, device, *, split=False):
+    """Span the whole side line of round sides touching cylinders or ridges, with axes tilted or twisted slightly.
+
+    Standing bottles touch along their sides with axes a fraction of a degree
+    apart. A single point, or points that move along the side from pose to
+    pose, leave the bottles without support against rocking. A capsule side
+    on a convex-hull ridge curves with its full radius, although the narrow
+    phase collides its core.
+    """
+    radius, half_height = 0.03, 0.06
+    poses = []
+    for twist, tilt in product((-0.4, -0.1, 0.1, 0.4), (-0.2, 0.0, 0.2)):
+        rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.radians(twist))) * wp.quat_from_axis_angle(
+            wp.vec3(0.0, 1.0, 0.0), float(np.radians(tilt))
+        )
+        poses.append((rotation, tilt == 0.0))
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.002)
+    # A box hull turned 45 degrees about its z axis has a sharp ridge along z at +x.
+    ridge = newton.Mesh.create_box(0.05, 0.05, 0.1, duplicate_vertices=False, compute_inertia=False)
+    ridge_xform = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi))
+    ridge_x = 0.05 * np.sqrt(2.0)
+    cases = []
+    for support, side in (("cylinder", "cylinder"), ("ridge", "cylinder"), ("ridge", "capsule")):
+        support_x = radius if support == "cylinder" else ridge_x
+        for rotation, untilted in poses:
+            # A tilted side meets a sharp ridge only at its end rim.
+            if support == "ridge" and not untilted:
+                continue
+            origin = wp.vec3(0.0, float(len(cases)), 0.0)
+            a = builder.add_body(xform=wp.transform(origin))
+            b = builder.add_body(xform=wp.transform(origin + wp.vec3(support_x + radius - 2.0e-4, 0.0, 0.0), rotation))
+            if support == "cylinder":
+                shape_a = builder.add_shape_cylinder(a, radius=radius, half_height=half_height, cfg=cfg)
+            else:
+                shape_a = builder.add_shape_convex_hull(a, xform=ridge_xform, mesh=ridge, cfg=cfg)
+            add_side = builder.add_shape_cylinder if side == "cylinder" else builder.add_shape_capsule
+            shape_b = add_side(b, radius=radius, half_height=half_height, cfg=cfg)
+            cases.append(((support, side), rotation, shape_a, shape_b))
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model)
+    test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
+    state, contacts = model.state(), pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    point1 = contacts.rigid_contact_point1.numpy()[:count]
+    for kinds, rotation, a, b in cases:
+        with test.subTest(kinds=kinds, rotation=rotation):
+            rows = np.flatnonzero((shape0 == a) | (shape0 == b))
+            test.assertGreaterEqual(len(rows), 2)
+            # Heights of the witnesses along the round side, in its body frame.
+            heights = np.where(shape0[rows] == b, point0[rows, 2], point1[rows, 2])
+            test.assertTrue(np.all((shape0[rows] == b) | (shape1[rows] == b)))
+            np.testing.assert_allclose([heights.min(), heights.max()], [-half_height, half_height], atol=2.0e-3)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_nearly_parallel_cylinder_line_contact",
+    test_nearly_parallel_cylinder_line_contact,
+    devices=get_test_devices(),
+)
+
+
+def test_nearly_parallel_cylinder_line_contact_split(test, device):
+    """Span nearly parallel cylinder sides through the split CUDA kernels."""
+    if not device.is_cuda:
+        test.skipTest("Split collision kernels run only on CUDA")
+    with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
+        test_nearly_parallel_cylinder_line_contact(test, device, split=True)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_nearly_parallel_cylinder_line_contact_split",
+    test_nearly_parallel_cylinder_line_contact_split,
+    devices=get_test_devices(),
+)
+
+
+def test_crossed_cylinders_of_unequal_radii_keep_witnesses_on_surfaces(test, device):
+    """Keep the witnesses of a thin cylinder crossing a thick one on the thin cylinder.
+
+    The side contacts spread along the axes while the curved surfaces stay
+    within EPS of each other, which is millimeters for a meter-radius side.
+    The thin side's witnesses must stay on its surface rather than on its
+    tangent plane that far from its line, in either shape order.
+    """
+    thick, thin, half_height = 1.0, 0.001, 0.3
+    rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.radians(1.0)))
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.002)
+    thin_shapes = []
+    for i, thin_first in enumerate((False, True)):
+        origin = wp.vec3(0.0, 4.0 * float(i), 0.0)
+        thick_body = builder.add_body(xform=wp.transform(origin))
+        thin_body = builder.add_body(xform=wp.transform(origin + wp.vec3(thick + thin - 1.0e-5, 0.0, 0.0), rotation))
+        bodies = ((thin_body, thin), (thick_body, thick)) if thin_first else ((thick_body, thick), (thin_body, thin))
+        shapes = [builder.add_shape_cylinder(body, radius=r, half_height=half_height, cfg=cfg) for body, r in bodies]
+        thin_shapes.append(shapes[0] if thin_first else shapes[1])
+    # A short tilted side can project past the rim of its wider neighbor.
+    short_height = 0.003
+    wide_body = builder.add_body(xform=wp.transform((0.0, 8.0, 0.0)))
+    tilted_body = builder.add_body(
+        xform=wp.transform((0.3300916, 8.0, 0.001691345), wp.quat_rpy(0.03251672, -0.01040992, 0.0))
+    )
+    wide = builder.add_shape_cylinder(wide_body, radius=0.3, half_height=short_height, cfg=cfg)
+    builder.add_shape_cylinder(tilted_body, radius=0.03, half_height=short_height, cfg=cfg)
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model)
+    state, contacts = model.state(), pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    point1 = contacts.rigid_contact_point1.numpy()[:count]
+    for thin_shape in thin_shapes:
+        with test.subTest(thin_shape=thin_shape):
+            rows = np.flatnonzero((shape0 == thin_shape) | (shape1 == thin_shape))
+            test.assertGreaterEqual(len(rows), 1)
+            # Witnesses are in the body frame, which is the thin cylinder's frame.
+            witnesses = np.where((shape0[rows] == thin_shape)[:, None], point0[rows], point1[rows])
+            np.testing.assert_array_less(np.hypot(witnesses[:, 0], witnesses[:, 1]), thin + 2.0e-5)
+    rows = np.flatnonzero((shape0 == wide) | (shape1 == wide))
+    test.assertGreater(len(rows), 0)
+    wide_points = np.where((shape0[rows] == wide)[:, None], point0[rows], point1[rows])
+    np.testing.assert_array_less(np.abs(wide_points[:, 2]), short_height + 1.0e-5)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_crossed_cylinders_of_unequal_radii_keep_witnesses_on_surfaces",
+    test_crossed_cylinders_of_unequal_radii_keep_witnesses_on_surfaces,
+    devices=get_test_devices(),
+)
+
+
+def test_squat_cylinder_side_contact(test, device, *, split=False):
+    """Touch squat upright cylinders on their sides, not through their caps.
+
+    Their enclosing boxes overlap least along the axis, so that bound must
+    not replace the side normal of a shallow overlap with a cap normal. The
+    last pair is a recorded pair of standing bottles that was launched apart.
+    """
+    radius, half_height = 0.0305, 0.008
+    poses = []
+    parallel = set()
+    for i, (gap, yaw, heading, tilt) in enumerate(
+        product((-1.0e-4, 0.0, 1.0e-3), np.radians((0.0, 20.65, 45.0)), np.radians((0.0, 32.0, 60.0)), (0.0, 0.0035))
+    ):
+        origin = wp.vec3(0.0, float(i), 0.0)
+        offset = (2.0 * radius + gap) * wp.vec3(float(np.cos(heading)), float(np.sin(heading)), 0.0)
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(yaw)) * wp.quat_from_axis_angle(
+            wp.vec3(1.0, 0.0, 0.0), float(tilt)
+        )
+        poses.append((wp.transform(origin), wp.transform(origin + offset, rotation)))
+        if tilt == 0.0:
+            parallel.add(i)
+    poses.append(
+        (
+            wp.transform((9.600569, -0.0588529, 0.9499933), (-1.4556537e-05, -1.9978555e-05, -0.05258074, 0.9986168)),
+            wp.transform((9.655416, -0.03215848, 0.9499909), (-3.155017e-05, 4.4591347e-06, -0.2307867, 0.9730044)),
+        )
+    )
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.002)
+    # Bodies stand on their bottom caps, like bottles.
+    shape_xform = wp.transform((0.0, 0.0, half_height), wp.quat_identity())
+    pairs = []
+    for pose_pair in poses:
+        pairs.append(
+            tuple(
+                builder.add_shape_cylinder(
+                    builder.add_body(xform=pose), xform=shape_xform, radius=radius, half_height=half_height, cfg=cfg
+                )
+                for pose in pose_pair
+            )
+        )
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model)
+    test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
+    state, contacts = model.state(), pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    normals = contacts.rigid_contact_normal.numpy()[:count]
+    points = (contacts.rigid_contact_point0.numpy()[:count], contacts.rigid_contact_point1.numpy()[:count])
+    shape_body = model.shape_body.numpy()
+    body_q = state.body_q.numpy()
+
+    def to_world(shape, point):
+        return np.asarray(wp.transform_point(wp.transform(*np.split(body_q[shape_body[shape]], [3])), wp.vec3(*point)))
+
+    for i, (a, b) in enumerate(pairs):
+        with test.subTest(pair=i):
+            rows = np.flatnonzero((shape0 == a) | (shape0 == b))
+            test.assertGreater(len(rows), 0)
+            centers = [to_world(s, (0.0, 0.0, half_height)) for s in (a, b)]
+            lateral = (centers[1] - centers[0])[:2]
+            expected = np.append(lateral / np.linalg.norm(lateral), 0.0)
+            gap = np.linalg.norm(lateral) - 2.0 * radius
+            if i in parallel:
+                test.assertEqual(len(rows), 2)
+            for k in rows:
+                other = a + b - shape0[k]
+                sign = 1.0 if shape0[k] == a else -1.0
+                # Parallel sides have an analytic normal. Tilted sides use iterative refinement.
+                np.testing.assert_allclose(sign * normals[k], expected, atol=1.0e-6 if i in parallel else 0.02)
+                distance = np.dot(to_world(other, points[1][k]) - to_world(shape0[k], points[0][k]), normals[k])
+                test.assertAlmostEqual(float(distance), gap, delta=5.0e-5)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_squat_cylinder_side_contact",
+    test_squat_cylinder_side_contact,
+    devices=get_test_devices(),
+)
+
+
+def test_squat_cylinder_side_contact_split(test, device):
+    """Touch squat cylinder sides through the split CUDA kernels."""
+    if not device.is_cuda:
+        test.skipTest("Split collision kernels run only on CUDA")
+    with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
+        test_squat_cylinder_side_contact(test, device, split=True)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_squat_cylinder_side_contact_split",
+    test_squat_cylinder_side_contact_split,
     devices=get_test_devices(),
 )
 
@@ -803,8 +1052,6 @@ add_function_test(
 
 def test_crossed_plank_sliver_contact_split(test, device):
     """Collapse crossed-plank slivers through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_crossed_plank_sliver_contact(test, device, split=True)
 
@@ -813,7 +1060,146 @@ add_function_test(
     TestBoxContactNormal,
     "test_crossed_plank_sliver_contact_split",
     test_crossed_plank_sliver_contact_split,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_near_parallel_plank_edge_contact(test, device):
+    """Keep a line contact between nearly parallel plank edges.
+
+    Neighboring planks in a resting Kapla arena touch along vertical edges
+    whose normal is far from every face, so both sampled features are
+    lines. Simulated edges are never parallel to float precision: a 0.1
+    degree crossing must still give contacts spread along the edges, while
+    a steep crossing keeps the single deepest contact.
+    """
+    hx, hy, hz = 0.004, 0.04995, 0.0125
+    yaw = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3)
+    pose_a = wp.transform(wp.vec3(3.95, 0.07, 0.05), yaw)
+    corner = wp.transform_point(pose_a, wp.vec3(hx, hy, 0.0))
+    normal = wp.quat_rotate(yaw, wp.normalize(wp.vec3(1.0, 1.0, 0.0)))
+    flipped = yaw * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(wp.pi + np.radians(5.0)))
+    for crossing, expected_spread in ((np.radians(0.1), True), (np.radians(30.0), False)):
+        with test.subTest(crossing=crossing):
+            # Rotate plank B about the normal through its touching corner.
+            rotation = wp.quat_from_axis_angle(normal, float(crossing)) * flipped
+            corner_b = corner + 1.0e-4 * normal
+            pose_b = wp.transform(corner_b - wp.quat_rotate(rotation, wp.vec3(hx, hy, 0.0)), rotation)
+            builder = newton.ModelBuilder()
+            cfg = newton.ModelBuilder.ShapeConfig(gap=0.01)
+            builder.add_shape_box(-1, xform=pose_a, hx=hx, hy=hy, hz=hz, cfg=cfg)
+            body = builder.add_body(xform=pose_b)
+            builder.add_shape_box(body, hx=hx, hy=hy, hz=hz, cfg=cfg)
+            model = builder.finalize(device)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(count, 0)
+            normals = contacts.rigid_contact_normal.numpy()[:count]
+            np.testing.assert_allclose(np.abs(normals @ np.asarray(normal)), 1.0, atol=1.0e-3)
+            # Static-shape points are world positions on plank A's edge.
+            shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+            points = np.where(
+                (shape0 == 0)[:, None],
+                contacts.rigid_contact_point0.numpy()[:count],
+                contacts.rigid_contact_point1.numpy()[:count],
+            )
+            spread = float(np.ptp(points[:, 2]))
+            if expected_spread:
+                test.assertGreaterEqual(count, 2)
+                test.assertGreater(spread, 5.0e-3)
+                # Allow four float32 ulps at the scene's 4 m offset; the small
+                # crossing angle amplifies projected error into band length.
+                band_half_length = (EPS + 4.0 * np.spacing(np.float32(4.0))) / np.sin(crossing)
+                np.testing.assert_allclose(points[:, 2], 0.05, rtol=0.0, atol=band_half_length)
+            else:
+                test.assertEqual(count, 1)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_near_parallel_plank_edge_contact",
+    test_near_parallel_plank_edge_contact,
     devices=get_test_devices(),
+)
+
+
+@wp.kernel(enable_backward=False)
+def _trim_lines_kernel(trim: wp.array[wp.vec2], loop: wp.array[wp.vec2], count: wp.array[int]):
+    count[0] = trim_all_in_place(trim, 2, loop, 2, 0.0, 0.0)
+
+
+def test_offset_line_contacts_across_parallel_threshold(test, device):
+    """Keep offset line contacts continuous across the parallel-line threshold.
+
+    Normal error can offset projected supporting lines by more than EPS. The
+    parallel branch tolerates this offset, so a crossing just above its angle
+    threshold must keep the overlap too, while a steep crossing outside the
+    overlap still collapses to the single deepest contact.
+    """
+    length, offset = 0.1, 20.0 * EPS
+    trim = wp.array([wp.vec2(0.0, 0.0), wp.vec2(length, 0.0)], dtype=wp.vec2, device=device)
+    for rise, expected in ((0.0, 2), (1.0e-5 * length, 2), (length, 0)):
+        with test.subTest(rise=rise):
+            loop = wp.array([wp.vec2(0.0, offset), wp.vec2(length, offset + rise)], dtype=wp.vec2, device=device)
+            count = wp.zeros(1, dtype=int, device=device)
+            wp.launch(_trim_lines_kernel, 1, inputs=[trim, loop], outputs=[count], device=device)
+            test.assertEqual(int(count.numpy()[0]), expected)
+            if expected == 2:
+                np.testing.assert_allclose(loop.numpy()[:, 0], [0.0, length], atol=1.0e-7)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_offset_line_contacts_across_parallel_threshold",
+    test_offset_line_contacts_across_parallel_threshold,
+    devices=get_test_devices(),
+)
+
+
+@wp.kernel(enable_backward=False)
+def _contact_feature_duplicates_kernel(counts: wp.array[int], segment: wp.array[wp.vec3]):
+    projected = wp.zeros(shape=(5,), dtype=wp.vec2)
+    points = _SamplePoints()
+    count = int(0)
+    for i in range(3):
+        point = wp.vec3(float(i), float(i % 2), 0.0)
+        count, added = add_contact_feature_point(projected, points, count, wp.vec2(point[0], point[1]), point, EPS)
+        if added:
+            points[count - 1] = point
+    # Revisit both the reference and a non-reference vertex with the captured projection-rounding error.
+    for i in range(2):
+        point = points[i]
+        count, added = add_contact_feature_point(
+            projected, points, count, wp.vec2(point[0], point[1] + 1.52587890625e-5), point, EPS
+        )
+        if added:
+            points[count - 1] = point
+        counts[i] = count
+    # A different 3D point with the same projection must still be merged.
+    count, _ = add_contact_feature_point(projected, points, count, wp.vec2(0.0), wp.vec3(0.0, 0.0, 1.0), EPS)
+    counts[2] = count
+    tracker = IncrementalPlaneTracker()
+    tracker = update_incremental_plane_tracker(tracker, wp.vec3(-20.0, 0.0, 0.0), 0)
+    tracker = update_incremental_plane_tracker(tracker, wp.vec3(0.0, 160.0, 0.0), 1)
+    tracker = update_incremental_plane_tracker(tracker, wp.vec3(-20.0, 0.0, 0.0), 2)
+    segment[0] = tracker.previous_point - tracker.reference_point
+
+
+def test_contact_feature_duplicates(test, device):
+    """Merge repeated support vertices without losing the existing line segment."""
+    counts = wp.zeros(3, dtype=int, device=device)
+    segment = wp.zeros(1, dtype=wp.vec3, device=device)
+    wp.launch(_contact_feature_duplicates_kernel, 1, outputs=[counts, segment], device=device)
+    with test.subTest(feature="support identity"):
+        np.testing.assert_array_equal(counts.numpy(), [3, 3, 3])
+    with test.subTest(feature="line segment"):
+        np.testing.assert_array_equal(segment.numpy(), [[20.0, 160.0, 0.0]])
+
+
+add_function_test(
+    TestBoxContactNormal, "test_contact_feature_duplicates", test_contact_feature_duplicates, devices=get_test_devices()
 )
 
 

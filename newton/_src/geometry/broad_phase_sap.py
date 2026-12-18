@@ -29,8 +29,11 @@ from .broad_phase_common import (
     test_world_and_group_pair,
     write_pair,
 )
+from .utils import WARP_DETERMINISM_OFF
 
-wp.set_module_options({"enable_backward": False})
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 
 SAPSortMode = Literal["segmented", "tile", "auto"]
@@ -126,7 +129,7 @@ def _create_tile_sort_kernel(tile_size: int):
         A Warp kernel that performs segmented tile-based sorting
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def tile_sort_kernel(
         sap_projection_lower: wp.array[float],
         sap_sort_index: wp.array[int],
@@ -667,6 +670,12 @@ class BroadPhaseSAP:
         self.sap_sort_index = wp.zeros(2 * total_elements, dtype=wp.int32, device=device)
         self.sap_range = wp.zeros(total_elements, dtype=wp.int32, device=device)
         self.sap_cumulative_sum = wp.zeros(total_elements, dtype=wp.int32, device=device)
+        # Older Warp versions allocate internally and cannot capture SAP
+        # inside conditional bodies. Reuse storage when the API supports it.
+        self._scan_kwargs = {}
+        if hasattr(wp.utils, "array_scan_temp_storage_size"):
+            scan_bytes = wp.utils.array_scan_temp_storage_size(total_elements, self.sap_range.dtype, device)
+            self._scan_kwargs["temp_storage"] = wp.empty(scan_bytes, dtype=wp.uint8, device=device)
 
         # Segment indices for the multi-world segmented sort
         # [0, max_shapes_per_world, 2*max_shapes_per_world, ..., world_count*max_shapes_per_world]
@@ -855,7 +864,7 @@ class BroadPhaseSAP:
         )
 
         # Compute cumulative sum of ranges
-        wp.utils.array_scan(self.sap_range, self.sap_cumulative_sum, True)
+        wp.utils.array_scan(self.sap_range, self.sap_cumulative_sum, True, **self._scan_kwargs)
 
         # Estimate number of sweep threads
         total_elements = self.world_count * self.max_shapes_per_world

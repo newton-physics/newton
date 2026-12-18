@@ -50,6 +50,13 @@ def _physx_max_hull_vertices(prim: Usd.Prim) -> int | None:
     return usd.get_attribute(prim, "physxConvexHullCollision:hullVertexLimit")
 
 
+def _mjc_friction_mode(condim: int) -> int:
+    """Map ``mjc:condim`` to a :class:`~newton.ShapeFrictionMode` value."""
+    from ..sim.enums import friction_mode_from_condim  # noqa: PLC0415
+
+    return int(friction_mode_from_condim(int(condim)))
+
+
 def _newton_legacy_contact_attr(legacy_name: str, material_attr: str):
     """Return a getter that reads a legacy contact custom attr with a deprecation warning."""
 
@@ -407,16 +414,15 @@ class SchemaResolverPhysx(SchemaResolver):
                 usd_value_getter=_physx_gap_from_prim,
                 attribute_names=("physxCollision:contactOffset", "physxCollision:restOffset"),
             ),
+            # PhysX also scales a radius with the penetration depth (physxCollision:torsionalPatchRadius),
+            # which Newton does not model.
+            "torsional_patch_radius": SchemaAttribute("physxCollision:minTorsionalPatchRadius", None),
         },
         PrimType.MATERIAL: {
             "ke": SchemaAttribute("physxMaterial:compliantContactStiffness", None),
             "kd": SchemaAttribute("physxMaterial:compliantContactDamping", None),
         },
-        PrimType.BODY: {
-            # Rigid body damping
-            "rigid_body_linear_damping": SchemaAttribute("physxRigidBody:linearDamping", 0.0),
-            "rigid_body_angular_damping": SchemaAttribute("physxRigidBody:angularDamping", 0.05),
-        },
+        PrimType.BODY: {},
         PrimType.ARTICULATION: {
             "self_collision_enabled": SchemaAttribute("physxArticulation:enabledSelfCollisions", True),
         },
@@ -537,19 +543,23 @@ class SchemaResolverMjc(SchemaResolver):
         PrimType.SHAPE: {
             # Mesh
             "max_hull_vertices": SchemaAttribute("mjc:maxhullvert", -1),
+            "mesh_inertia": SchemaAttribute("mjc:inertia", None, str),
             # Collision margin/gap: identity mapping to shape_margin/shape_gap
             # under MuJoCo 3.9 (parse_usd handles legacy_margin_gap).
             "margin": SchemaAttribute("mjc:margin", 0.0),
             "gap": SchemaAttribute("mjc:gap", 0.0),
             # Mass model: mjc:shellinertia (bool) → "shell" / "solid"
             "mass_model": SchemaAttribute("mjc:shellinertia", False, lambda v: "shell" if v else "solid"),
-            # mjc:solref also fills shape_material_ke/kd via the legacy lossy
-            # conversion for back-compat with the convert_solref(ke, kd, 1, 1)
-            # round-trip; raw solref is preserved in mujoco.solref. See
+            # Without mujoco.solref_mode, mjc:solref fills shape_material_ke/kd
+            # via the legacy lossy conversion for back-compat with the
+            # convert_solref(ke, kd, 1, 1) round-trip. In SOLREF_MODE_RAW the
+            # importer ignores these per-unit-mass values and SolverMuJoCo
+            # uses the raw solref preserved in mujoco.solref. See
             # docs/solvers/mujoco.rst > "Shape-material contact stiffness
             # and damping".
             "ke": SchemaAttribute("mjc:solref", None, solref_to_stiffness),
             "kd": SchemaAttribute("mjc:solref", None, solref_to_damping),
+            "friction_mode": SchemaAttribute("mjc:condim", None, _mjc_friction_mode),
         },
         PrimType.MATERIAL: {
             # Materials

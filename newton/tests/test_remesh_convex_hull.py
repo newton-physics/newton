@@ -26,8 +26,12 @@ import unittest
 import warnings
 
 import numpy as np
+import warp as wp
 
+import newton
 from newton._src.geometry.utils import remesh_convex_hull
+from newton.tests.unittest_utils import requires
+from newton.utils import remesh_mesh
 
 
 def _assert_mesh_shape(test: unittest.TestCase, verts: np.ndarray, faces: np.ndarray) -> None:
@@ -69,8 +73,28 @@ def _assert_closed_outward_hull(test: unittest.TestCase, verts: np.ndarray, face
     np.testing.assert_allclose(_signed_volume(verts, faces), ConvexHull(v).volume, rtol=1e-6)
 
 
+@requires("scipy")
 class TestRemeshConvexHullFull3D(unittest.TestCase):
     """Regression tests for the untouched full-rank (3D) path."""
+
+    def test_remesh_mesh_inplace_replaces_indexed_geometry(self):
+        """An indexed mesh can shrink and publish its new mass properties in place."""
+        with wp.ScopedDevice("cpu"):
+            cube = newton.Mesh.create_box(0.5, duplicate_vertices=False, compute_inertia=False)
+            # Put an unused interior point first so that the original faces reference index 8.
+            vertices = np.vstack((np.zeros((1, 3)), cube.vertices))
+            mesh = newton.Mesh(vertices, cube.indices + 1, compute_inertia=False)
+
+            expected = remesh_mesh(mesh, method="convex_hull", recompute_inertia=True)
+            actual = remesh_mesh(mesh, method="convex_hull", inplace=True, recompute_inertia=True)
+
+        self.assertIs(actual, mesh)
+        self.assertEqual(actual.vertices.shape, (8, 3))
+        np.testing.assert_array_equal(actual.vertices, expected.vertices)
+        np.testing.assert_array_equal(actual.indices, expected.indices)
+        self.assertTrue(actual.has_inertia)
+        self.assertAlmostEqual(actual.mass, 1.0, delta=1e-6)
+        np.testing.assert_allclose(np.asarray(actual.inertia).reshape(3, 3), np.eye(3) / 6.0, atol=1e-6)
 
     def test_unit_cube(self):
         # The 8 corners of a unit cube centred at the origin.
@@ -187,6 +211,7 @@ class TestRemeshConvexHullFull3D(unittest.TestCase):
             _assert_closed_outward_hull(self, verts, faces)
 
 
+@requires("scipy")
 class TestRemeshConvexHullDegenerate(unittest.TestCase):
     """Degeneracy handling added by the diff."""
 
@@ -347,6 +372,7 @@ class TestRemeshConvexHullDegenerate(unittest.TestCase):
         _assert_mesh_shape(self, verts, faces)
 
 
+@requires("scipy")
 class TestRemeshConvexHullNeverRaises(unittest.TestCase):
     """Property-style guarantee: degenerate input must never raise."""
 
@@ -402,6 +428,7 @@ class TestRemeshConvexHullNeverRaises(unittest.TestCase):
                 _assert_mesh_shape(self, verts, faces)
 
 
+@requires("scipy")
 class TestRemeshConvexHullDegenerateWarnings(unittest.TestCase):
     """Each rank-0/1/2 branch must emit a UserWarning so that callers don't
     silently end up with a zero-volume, zero-mass collider."""

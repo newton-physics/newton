@@ -120,8 +120,38 @@ Special cases:
 - **Hollow shapes** (``ShapeConfig.is_solid=False``) compute shell inertia
   by subtracting the inner volume's contribution from the outer, using
   :attr:`ShapeConfig.margin <newton.ModelBuilder.ShapeConfig.margin>` as shell thickness.
+  Hollow meshes instead extrude each triangle by ``margin`` to both sides of the
+  surface, so their shell is ``2 * margin`` thick. A hollow shape with zero
+  ``margin`` (the default) has zero mass and emits a warning.
 - Cylinder mass properties include the circular side profile selected by
   ``barrel_radius``.
+
+
+Rod and cable mass
+^^^^^^^^^^^^^^^^^^
+
+:meth:`~newton.ModelBuilder.add_rod` builds each segment as a capsule, and
+neighboring capsules overlap at their tips. Rods therefore take segment mass
+from the cylindrical part only, ``density * area * rest_length``, so refining
+the same centerline preserves total mass. ``area`` is ``pi * radius**2``, or
+for hollow rods (``is_solid=False``) the tube wall of thickness ``margin``.
+``total_mass`` [kg] instead sets the mass of the whole rod, distributed by rest
+length, and overrides ``ShapeConfig.density``.
+
+Segment inertia is the solid-cylinder or open-tube tensor at the assigned mass
+and rest length. For outer radius ``r``, inner radius ``a`` (zero for a solid
+rod), and rest length ``L``, the local axial moment is ``m * (r**2 + a**2) / 2``
+and both transverse moments are ``m * ((r**2 + a**2) / 4 + L**2 / 12)``.
+Collision geometry stays capsule-based. USD cable import uses the same solid
+cylinder mass and inertia model; ``default_shape_cfg.is_solid`` does not apply
+to imported cables. Capsules joined manually with rod joints keep ordinary
+capsule mass and inertia.
+
+This replaces the previous capsule-based inertia for native rods and USD
+cables, changing their angular response. Scenes tuned to that approximation
+may need to retune their solver settings. Hollow mass and inertia use the tube
+wall; material-derived rod stiffness retains its solid-circle convention.
+Use explicit section rigidities when modeling a hollow material section.
 
 
 .. _Mass resolution during file import:
@@ -146,11 +176,26 @@ The common pattern across formats is:
 For format-specific details, see:
 
 - **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
-  ``ComputeMassProperties`` callback, and collider density priority.
+  collider density priority, MuJoCo ``mjc:inertia`` mesh mass modes (via
+  :class:`~newton.usd.SchemaResolverMjc` on meshes with ``MjcMeshCollisionAPI``,
+  ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``), and
+  :func:`newton.usd.resolve_mass_properties`, which applies them.
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
   where ``<inertial>`` fully overrides geom-derived mass (via
   ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
-  absent.
+  absent. Mesh geoms use the ``inertia`` mode of their ``<mesh>`` asset:
+  MuJoCo's default ``legacy`` sums absolute tetrahedron volumes, ``exact`` uses
+  the signed volume, ``convex`` the convex hull (limited by ``maxhullvert`` as
+  in MuJoCo), and ``shell`` the surface area. A mesh without faces uses
+  MuJoCo's convex hull of all its vertices, not the collision hull, and a
+  primitive geom fitted to a mesh is sized and posed by the equivalent inertia
+  box of the mesh's mode, as in MuJoCo. A mesh with too little surface area or
+  volume for its mode, which MuJoCo rejects, adds no mass and logs a warning;
+  use ``inertia="shell"`` to give flat or open surface meshes mass. An
+  ``exact`` mesh whose faces have inconsistent orientation, which MuJoCo also
+  rejects, logs a warning and keeps its signed volume. Primitive geoms with
+  ``shellinertia="true"`` use MuJoCo's surface-shell mass properties, with
+  ``density`` as mass per area.
 - **URDF**: :meth:`~newton.ModelBuilder.add_urdf` — uses ``<inertial>``
   directly when present; falls back to collision geometry with default density
   otherwise.  By default visual shapes do not contribute mass; however,
@@ -255,8 +300,8 @@ inertia. Validation skipping omits finiteness, symmetry, positive-definiteness,
 mass and inertia bounds, and triangle-inequality checks. The caller is
 responsible for supplying consistent properties supported by the chosen
 solver. ``finalize(skip_all_validations=True)`` also skips this stage.
-Unlike earlier releases, ``skip_all_validations=True`` now also disables mass
-and inertia bounds and balancing. To retain those corrections while skipping
+``skip_all_validations=True`` also disables mass and inertia bounds and
+balancing. To retain those corrections while skipping
 other checks, leave ``skip_all_validations=False`` and
 ``skip_validation_inertia=False`` and enable the individual skip flags for
 the checks you want to omit.
@@ -328,14 +373,24 @@ is positive.  For the full inertia tensor expressions, see
      - Semi-axes.
    * - Mesh
      - Integrated from triangles
-     - Cached on :class:`~newton.Mesh` when available; recomputed from
-       vertices otherwise.  Supports solid and hollow.
+     - Solid: cached on :class:`~newton.Mesh` when available, recomputed
+       from vertices otherwise.  Hollow: always recomputed with the
+       requested shell thickness.
    * - Plane
      - Always 0
      - Regardless of density.
    * - Heightfield
      - Always 0
      - Regardless of density.
+
+A :class:`~newton.Mesh` computes its cached mass properties
+(:attr:`~newton.Mesh.mass`, :attr:`~newton.Mesh.com` and
+:attr:`~newton.Mesh.inertia`) once, at construction. Assigning or editing
+:attr:`~newton.Mesh.vertices` or :attr:`~newton.Mesh.indices` afterwards does
+not refresh them, so importers and collision proxies can attach mass
+properties that differ from the geometry. After a geometry edit, call
+:meth:`~newton.Mesh.compute_mass_properties` to recompute them from the new
+geometry, as you would call :meth:`~newton.Mesh.build_sdf` to rebuild an SDF.
 
 Hollow shapes (``ShapeConfig.is_solid=False``) compute shell inertia by
 subtracting the inner volume's contribution, using

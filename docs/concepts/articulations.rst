@@ -39,10 +39,37 @@ To convert between these two representations, we use forward and inverse kinemat
 forward kinematics (:func:`newton.eval_fk`) converts generalized coordinates to maximal coordinates, and inverse kinematics (:func:`newton.eval_ik`) converts maximal coordinates to generalized coordinates.
 
 Newton supports both parameterizations, and each solver chooses which one it treats as the primary articulation state representation.
-For example, :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.SolverFeatherstone`
-use generalized coordinates, while :class:`~newton.solvers.SolverXPBD`,
-:class:`~newton.solvers.SolverSemiImplicit`, and :class:`~newton.solvers.SolverVBD`
-use maximal coordinates.
+For example, :class:`~newton.solvers.SolverMuJoCo`, :class:`~newton.solvers.SolverFeatherstone`,
+and :class:`~newton.solvers.SolverSteel` use generalized coordinates, while :class:`~newton.solvers.SolverXPBD`,
+:class:`~newton.solvers.SolverSemiImplicit`, :class:`~newton.solvers.SolverVBD`, and
+:class:`~newton.solvers.SolverKamino` use maximal coordinates.
+For :class:`~newton.solvers.SolverSemiImplicit`, REVOLUTE joints and the angular
+coordinate of D6 joints with exactly one angular DOF additionally use
+:attr:`~newton.State.joint_q` as persistent winding state. ``step`` reads those
+entries to select the continuous angle and updates only those entries of
+``state_out.joint_q`` and ``state_out.joint_qd``. Entries for other joint types,
+including D6 linear entries, are not refreshed; these arrays are not a complete
+generalized-state output.
+
+When migrating code that initializes, resets, or copies only ``body_q``, also
+initialize, reset, or copy the corresponding hinge ``joint_q`` entries.
+Otherwise the old winding remains and can introduce whole turns into drive
+and limit errors. For joints included in articulation metadata, reset from
+generalized coordinates by assigning the intended ``joint_q`` and ``joint_qd``
+to the state, then call
+``newton.eval_fk(model, state.joint_q, state.joint_qd, state)``.
+For a reset from body poses, call ``solver.reset(state, world_mask)`` after
+writing the poses; for a multi-turn coordinate, assign ``joint_q`` and call
+``newton.eval_fk`` after ``solver.reset``. ``newton.eval_ik`` is a read-out
+helper and replaces winding with wrapped angles.
+Neither helper updates standalone or loop-closing joints outside articulation
+metadata. Reset their body poses and assign the corresponding hinge ``joint_q``
+entries directly.
+During normal multi-turn stepping, do not write ``eval_ik`` output back into
+state coordinates: it replaces the continuous hinge angle with a wrapped angle.
+Relative rotation must remain below half a turn per step for winding
+reconstruction to be unambiguous.
+
 Note that collision detection via :meth:`newton.CollisionPipeline.collide` requires the maximal coordinates to be current in the state.
 
 .. _Rod joints:
@@ -90,8 +117,9 @@ energies. Supply explicit per-joint builder stiffnesses instead.
 :attr:`~newton.JointType.FREE` joint: seven ``joint_q`` coordinates for relative
 position and orientation, and six ``joint_qd`` entries for relative twist.
 :func:`newton.eval_fk` and :func:`newton.eval_ik` convert between joint and body
-state. :class:`newton.solvers.SolverVBD` is currently the only solver that
-evaluates the rod's constitutive response.
+state. :class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino`
+evaluate the rod's constitutive response; see :ref:`kamino-rod-joints` for the
+rod joint properties that Kamino supports.
 
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and
@@ -118,7 +146,9 @@ the relative rest rotation as a unit quaternion. For individual joints, specify
 ``rest_rotation`` on :meth:`newton.ModelBuilder.add_joint_rod`; its default is
 the initial relative anchor rotation. :class:`newton.solvers.SolverVBD` reads
 only the quaternion entries; direct edits to the three translation entries
-have no effect.
+have no effect. :class:`newton.solvers.SolverKamino` reads all seven entries,
+so edited translation entries set a rest shear and stretch offset between the
+anchors.
 
 Rod stiffness and damping use :attr:`newton.Model.joint_target_ke` and
 :attr:`newton.Model.joint_target_kd` in canonical XYZ linear/angular order:
@@ -136,6 +166,17 @@ structural rest. After editing rest rotations in
 :attr:`newton.Model.joint_rest_q`, call
 :meth:`newton.solvers.SolverVBD.notify_model_changed` with
 :attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`.
+
+:func:`newton.eval_fk` reconstructs Rod body state from ``joint_q`` and
+``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances
+bodies in maximal coordinates without updating these arrays, so they are stale
+during a simulation. Before calling ``eval_fk``, update them with
+:func:`newton.eval_ik`, or exclude the affected articulations with
+``mask``/``indices``; :func:`newton.eval_fk` describes editing only some joints
+with ``joint_mask``. After moving bodies discontinuously, call
+:meth:`~newton.solvers.SolverVBD.reset` with ``flags=0`` before the next step.
+VBD then rebaselines its pose history from the edited state instead of reading
+the jump as velocity; the call also clears its rigid solver history.
 
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
@@ -245,18 +286,38 @@ maximal-coordinate body poses should reflect the mimic relationship.
 penalty spring and damping forces. Configure the global gains with
 ``joint_mimic_ke`` and ``joint_mimic_kd`` on the solver. As with other explicit
 springs, stronger gains may require a smaller simulation time step.
-:class:`newton.solvers.SolverXPBD` and :class:`newton.solvers.SolverVBD` enforce
-relationships between revolute, prismatic, and D6 joints with coupled
-maximal-coordinate corrections. Both approaches act on the follower and the
-reference joint, so forces applied to the follower also affect the reference.
-VBD performs one mimic correction after each rigid-body iteration. Increase
-the solver's ``iterations`` setting when mimic relationships need tighter
-convergence.
+:class:`newton.solvers.SolverXPBD` enforces relationships between revolute,
+prismatic, and D6 joints with coupled maximal-coordinate corrections.
+:class:`newton.solvers.SolverVBD` includes these relationships as implicit
+finite-stiffness rows in its rigid-body solve. Their forces and Hessians are
+solved together with structural joints and contacts. Linear and angular mimic
+coordinates use ``rigid_joint_linear_ke`` and ``rigid_joint_angular_ke``,
+respectively. VBD captures these structural stiffnesses
+at construction; rebuild the solver after changing them. Within about 6 degrees
+of a multi-axis D6 gimbal lock, where the Euler coordinates are ill-conditioned,
+VBD softens mimic rows whose follower or reference coordinate is affected,
+including linear followers of an angular reference, to keep the solve finite.
+Increase the solver's
+``iterations`` setting when tighter convergence is needed. Both solvers act on
+the follower and reference joints, so forces applied to the follower also affect
+the reference.
 :class:`newton.solvers.SolverFeatherstone` applies the same relationships in
 generalized coordinates. It removes follower degrees of freedom from the
 dynamics solve and transfers their forces and inertia to the reference joint.
 :class:`newton.solvers.SolverMuJoCo` applies the joint-owned mimic metadata
 directly through its joint equality constraints.
+:class:`newton.solvers.SolverSteel` enforces each relationship as one bilateral
+constraint row per follower coordinate and reads the coefficients every step.
+It supports only relationships within one articulation and rejects mimics of
+BALL, FREE, and DISTANCE joints. :class:`newton.solvers.SolverKamino` does not
+enforce mimic relationships.
+
+After editing mimic properties or joint enable flags, call
+:meth:`newton.solvers.SolverVBD.notify_model_changed` with
+:attr:`newton.ModelFlags.JOINT_PROPERTIES` to refresh derived contact conditioning
+and clear mimic history.
+If VBD was constructed without supported mimics, rebuild it after adding
+the first supported mimic relationship.
 
 A separate :func:`newton.eval_mimic` call is not needed for a solver to enforce
 its supported mimic relationships during a step.
@@ -268,7 +329,16 @@ including followers. To read joint coordinates from the updated body state, use
 
 .. code-block:: python
 
-  newton.eval_ik(model, state_out, state_out.joint_q, state_out.joint_qd)
+  joint_q_readout = wp.clone(state_out.joint_q)
+  joint_qd_readout = wp.clone(state_out.joint_qd)
+  newton.eval_ik(model, state_out, joint_q_readout, joint_qd_readout)
+
+Keep these read-out arrays separate from the simulation state, and reuse them
+across steps. In particular, writing wrapped angles back to
+``SolverSemiImplicit`` state would discard its REVOLUTE winding and change
+subsequent drive and limit errors by whole turns. Only joints included in
+articulation metadata are refreshed; standalone and loop-closing entries in
+the read-out arrays retain their copied values.
 
 This reads the solved body configuration; it does not project the exact mimic
 formula onto it. Calling :func:`newton.eval_mimic` on the untouched joint
@@ -406,7 +476,7 @@ The following patterns are valid and commonly used:
    * - Mass matrix / constraint role
      - No active DOFs when fixed to world
      - Solver-dependent: an infinite-mass approximation along kinematic DOFs, or a weld to the world
-       in :class:`~newton.solvers.SolverMuJoCo`
+       or a body without DOFs in :class:`~newton.solvers.SolverMuJoCo`
      - Standard articulated mass matrix
    * - Typical applications
      - Environment geometry, fixtures
@@ -431,8 +501,9 @@ Rigid-body solver behavior
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The rigid-body solvers (:class:`~newton.solvers.SolverMuJoCo`,
-:class:`~newton.solvers.SolverFeatherstone`, :class:`~newton.solvers.SolverXPBD`,
-:class:`~newton.solvers.SolverSemiImplicit`, :class:`~newton.solvers.SolverVBD`)
+:class:`~newton.solvers.SolverFeatherstone`, :class:`~newton.solvers.SolverSteel`,
+:class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverSemiImplicit`,
+:class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`)
 support the same user-facing kinematic authoring model:
 
 - Kinematic links keep their declared joint type (free/revolute/etc.).
@@ -443,24 +514,39 @@ support the same user-facing kinematic authoring model:
 Implementation details differ by coordinate formulation:
 
 - Generalized-coordinate solvers (:class:`~newton.solvers.SolverMuJoCo`,
-  :class:`~newton.solvers.SolverFeatherstone`) treat kinematic motion through prescribed joint state.
+  :class:`~newton.solvers.SolverFeatherstone`, :class:`~newton.solvers.SolverSteel`) treat kinematic
+  motion through prescribed joint state.
+  :class:`~newton.solvers.SolverSteel` gives kinematic DOFs a large armature in its joint-space mass
+  matrix and keeps their prescribed :attr:`newton.State.joint_qd` through the step. It removes a fully
+  kinematic free body from the solve unless the body is the only articulation left to solve in its world;
+  the body's prescribed velocity then enters the contact rows that touch it as a target velocity.
 - Maximal-coordinate solvers (:class:`~newton.solvers.SolverXPBD`,
-  :class:`~newton.solvers.SolverSemiImplicit`, :class:`~newton.solvers.SolverVBD`)
-  use prescribed body transforms/twists.
+  :class:`~newton.solvers.SolverSemiImplicit`, :class:`~newton.solvers.SolverVBD`,
+  :class:`~newton.solvers.SolverKamino`) use prescribed body transforms/twists.
 - Contact handling of kinematic bodies is not identical across the solvers. :class:`~newton.solvers.SolverXPBD`,
-  :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverMuJoCo`, and
-  :class:`~newton.solvers.SolverFeatherstone` treat kinematic bodies like
+  :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverMuJoCo`,
+  :class:`~newton.solvers.SolverFeatherstone`, :class:`~newton.solvers.SolverSteel`, and
+  :class:`~newton.solvers.SolverKamino` treat kinematic bodies like
   infinite-mass colliders for contact response, while
   :class:`~newton.solvers.SolverSemiImplicit` currently preserves prescribed state but
   does not zero inverse mass/inertia inside its contact solver. Contacts against
   kinematic bodies can therefore be softer under SemiImplicit.
 - :class:`~newton.solvers.SolverKamino` with ``dynamics_solver="lox"`` advances the pose of
   kinematic bodies with their prescribed :attr:`newton.State.body_qd` over the step, while its
-  PADMM and DVI backends keep the input :attr:`newton.State.body_q`. Under LOX, write a velocity
+  PADMM and SCC backends keep the input :attr:`newton.State.body_q`. Under LOX, write a velocity
   that reaches the target pose within the step.
 
-:class:`~newton.solvers.SolverMuJoCo` holds kinematic roots with a weld constraint to the world, and
-massless kinematic roots cannot become dynamic. See :ref:`Kinematic Links and Fixed Roots <mujoco-kinematic-links-and-fixed-roots>` for details.
+:class:`~newton.solvers.SolverMuJoCo` holds kinematic roots with a weld constraint to the world or, with
+``kinematic_root_mode="mocap"``, exports them without degrees of freedom. Such roots and massless kinematic
+roots cannot become dynamic. See :ref:`Kinematic Links and Fixed Roots <mujoco-kinematic-links-and-fixed-roots>` for details.
+
+:class:`~newton.solvers.SolverSteel` re-reads the kinematic flags on
+:meth:`~newton.solvers.SolverSteel.notify_model_changed` with :attr:`newton.ModelFlags.BODY_PROPERTIES`,
+but a kinematic free body that it removed from the solve at construction cannot become dynamic;
+reconstruct the solver in that case. :class:`~newton.solvers.SolverKamino` fixes which bodies are immovable
+(kinematic, or massless except under LOX) at construction, and
+:meth:`~newton.solvers.SolverKamino.notify_model_changed` raises a :class:`RuntimeError` when that changes,
+for example when a body's :attr:`~newton.BodyFlags.KINEMATIC` flag is toggled.
 
 .. _Joint types:
 
@@ -509,8 +595,35 @@ Joint types
      - 7 (3D position + 4D quaternion)
      - 6
 
-D6 joints are the most general joint type in Newton and can be used to represent any combination of translational and rotational degrees of freedom.
-Prismatic, revolute, planar, and universal joints can be seen as special cases of the D6 joint.
+.. _d6-joint-conventions:
+
+D6 joint conventions
+^^^^^^^^^^^^^^^^^^^^
+
+:meth:`~newton.ModelBuilder.add_joint_d6` takes ordered lists of enabled
+translation and rotation axes in the parent joint anchor frame at zero joint
+position. Use up to three orthonormal axes in each list for consistent forward
+and inverse kinematics. A solver may impose additional restrictions, such as
+Kamino's :ref:`shared orthonormal frame <kamino-d6-joints>`.
+
+Relative translation is the sum of the linear axes scaled by their coordinates.
+Relative rotation is an intrinsic rotation sequence. Each earlier rotation
+carries the later axes with it. For example, if the angular axes are X then Y,
+the relative rotation is :math:`R_x(a)R_y(b)`. A planar D6 joint uses two
+linear axes in the plane and one angular axis perpendicular to it.
+
+Each enabled axis contributes one entry to both ``joint_q`` and ``joint_qd``.
+Linear entries come first in meters and meters per second, followed by angular
+entries in radians and radians per second. The angular rates are derivatives
+of the individual angles. The relative angular velocity is their weighted sum
+along the transported axes. A three-angle joint has a singular rate map at
+gimbal lock.
+
+Three angular axes give a gimbal layout with scalar coordinates. A
+``JointType.BALL`` joint stores orientation as a quaternion. Solver mappings
+can differ. For example, MuJoCo emits scalar hinges for angular axes in tree D6
+joints and can use a ball-like point constraint for a three-angular-axis D6
+loop closure.
 
 Definition of ``joint_q``
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -813,8 +926,8 @@ Construction raises ``ValueError`` when the selection is not homogeneous. Pass
 
 - **Irregular layouts.** Worlds may differ outside the selected articulations, for
   example by holding additional bodies or articulations, so the selected rows are not
-  evenly spaced between worlds. Such layouts are addressed through explicit model
-  indices (:attr:`~newton.selection.ArticulationView.uses_explicit_model_indices`).
+  evenly spaced between or within worlds. Such layouts are addressed through explicit
+  model indices (:attr:`~newton.selection.ArticulationView.uses_explicit_model_indices`).
 - **Sparse views.** Matches may cover only some worlds. Worlds without matches are
   excluded from the leading dimension of all returned arrays, and
   :attr:`~newton.selection.ArticulationView.is_sparse` is ``True``.
@@ -839,11 +952,11 @@ Joint, coordinate, DOF, link, and shape layouts are checked independently. Both
 reads and writes raise ``AttributeError`` for an unavailable layout.
 A layout may contain gaps, but every match must have the same selected count and
 relative model positions and ownership (DOF/coordinate to joint and shape to link),
-and the matches' start indices must be uniformly strided within worlds. With
-``homogeneous=True`` they must also be uniformly strided between worlds;
-``homogeneous=False`` allows irregular spacing between worlds and addresses it through
-explicit model indices. Shapes may instead be interleaved with other shapes at
-different positions, as long as every match has the same shape count and owning links.
+and, with ``homogeneous=True``, the matches' start indices must be uniformly strided
+within and between worlds. ``homogeneous=False`` allows irregular spacing within and
+between worlds and addresses it through explicit model indices. Shapes may instead be
+interleaved with other shapes at different positions, as long as every match has the
+same shape count and owning links.
 
 Joint and link filters use the first match as their template. A filter selects the
 template position in every match: if another articulation inserts a link or joint
@@ -1121,13 +1234,13 @@ An **orphan joint** is a joint that is not part of any articulation **and** whos
 * The USD asset does not define a ``PhysicsArticulationRootAPI`` on any prim, so no articulations are discovered during parsing.
 * A joint connects two bodies that are not under any ``PhysicsArticulationRootAPI`` prim, even though other articulations exist in the scene.
 
-A joint that is excluded from every :meth:`~newton.ModelBuilder.add_articulation` call but whose two bodies are already reachable through the articulation tree is **not** an orphan joint; it is a **loop-closing joint** (see :ref:`Loop closure`) and is handled separately. A joint from world to a body is also allowed to remain outside articulation metadata as a **standalone world-root joint**.
+A joint that is excluded from every :meth:`~newton.ModelBuilder.add_articulation` call but whose two bodies are already reachable through the articulation tree is **not** an orphan joint; it is a **loop-closing joint** (see :ref:`Loop closure`) and is handled separately.
 
-USD import preserves joints outside authored articulations without emitting an articulation warning. The model's validation and the selected solver determine whether the resulting topology is supported.
+During USD import, a world-connected joint outside every authored articulation is wrapped in a single-joint articulation labelled with the path of its child body. Two kinds of world joints stay unwrapped: one whose child already belongs to an articulation is a loop-closing joint, and one whose child has further loose joints (a chain without an articulation root) stays an orphan joint, which validation rejects. Other orphan joints are preserved without an articulation warning, and the model's validation determines whether the resulting topology is supported.
 
 **Validation and finalization**
 
-By default, :meth:`~newton.ModelBuilder.finalize` raises a :class:`ValueError` for joints that connect separate articulations and for non-root orphan joints. Loop-closing joints and standalone world-root joints pass this check. To proceed with either unsupported topology, set ``skip_validation_joints=True`` explicitly:
+By default, :meth:`~newton.ModelBuilder.finalize` raises a :class:`ValueError` for joints that connect separate articulations and for orphan joints. Only loop-closing joints pass this check. To proceed with either unsupported topology, set ``skip_validation_joints=True`` explicitly:
 
 .. testsetup:: articulation-orphan-joints
 
@@ -1144,9 +1257,9 @@ By default, :meth:`~newton.ModelBuilder.finalize` raises a :class:`ValueError` f
 
 **Solver compatibility**
 
-Maximal-coordinate solvers (:class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverSemiImplicit`) consume joints independently of articulation membership. Semi-implicit joint constraints are penalty forces, so their accuracy and stability depend on the configured stiffness, damping, and time step.
+Maximal-coordinate solvers (:class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverSemiImplicit`, :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`) consume joints independently of articulation membership, within the joint types each supports. Semi-implicit joint constraints are penalty forces, so their accuracy and stability depend on the configured stiffness, damping, and time step.
 
-:class:`~newton.solvers.SolverMuJoCo` converts standalone world-root joints through a solver-specific fallback and emits a warning. It rejects general rootless mechanisms whose remaining bodies cannot be instantiated from articulations or standalone world roots. :class:`~newton.solvers.SolverFeatherstone` requires reduced-coordinate articulation metadata.
+:class:`~newton.solvers.SolverMuJoCo` requires every body to be reachable through an articulation and rejects models whose bodies cannot be instantiated from articulations. :class:`~newton.solvers.SolverFeatherstone` requires reduced-coordinate articulation metadata. :class:`~newton.solvers.SolverSteel` simulates only articulations and their loop-closing joints: it ignores joints outside articulations whose child body belongs to no articulation, and passes such a body's input :attr:`~newton.State.body_q` and :attr:`~newton.State.body_qd` through to the output while it enters contacts with its pose and zero velocity.
 
 Loop-closing joints are handled separately; see :ref:`Loop closure`.
 
@@ -1242,13 +1355,21 @@ a USD asset can author a four-bar linkage or other parallel mechanism.
      :class:`~newton.solvers.SolverKamino` use the same flat per-joint
      iteration but support a narrower set of joint types and features, so
      the same loop-closure pattern works only within their respective
-     supported subsets.
+     supported subsets. :class:`~newton.solvers.SolverKamino` targets
+     closed-loop mechanisms; its PADMM and SCC backends can drop the
+     redundant joint rows of a loop (see :doc:`Kamino </solvers/kamino>`).
 
    - **Generalized-coordinate solvers** carry only tree-joint coordinates in
      their state vector and must handle the loop closure separately.
      :class:`~newton.solvers.SolverMuJoCo` enforces each loop-closure joint as a
      bilateral coupling at compile time, which restricts the supported
      joint types and drops joint-level features (see the note below).
+     :class:`~newton.solvers.SolverSteel` enforces loop-closing BALL,
+     REVOLUTE, and FIXED joints as bilateral constraint rows (3, 5, and 6 rows)
+     when the joint's parent is in the same articulation, the world, or a
+     kinematic body; other loop-closing joint types are rejected, and a
+     loop-closing joint loses its drive and limits. :ref:`Link-break loops` keep
+     every joint of the loop as a tree joint instead.
      :class:`~newton.solvers.SolverFeatherstone` has no such synthesis
      path: the loop-closure joint contributes no DOFs and the loop closure is
      silently not enforced.
@@ -1264,6 +1385,140 @@ a USD asset can author a four-bar linkage or other parallel mechanism.
    features (drive, limits, armature, friction). See
    :ref:`mujoco-loop-closures` for the supported types and MuJoCo-specific
    behavior.
+
+.. _Link-break loops:
+
+Link-break loops
+^^^^^^^^^^^^^^^^
+
+A loop-closing joint has no coordinate of its own, so generalized-coordinate
+solvers cannot drive, limit, or mimic it. A **link-break** loop moves the cut
+from a joint to a body instead (the approach of Drake's ``SpanningForest``):
+one body of the loop is split into a *primary* and a *shadow* that share its
+mass, the joint that would close the loop becomes a tree joint into the shadow,
+and a FIXED loop-closing joint welds the shadow back to its primary. Every
+joint of the loop, including the one that closes it, then keeps its
+coordinate, drive, limits, and mimic relationships.
+:class:`~newton.solvers.SolverSteel` enforces the weld as six bilateral rows.
+
+The four-bar below hinges a crank and a rocker on the world and splits the
+coupler that joins them:
+
+.. testcode::
+
+  builder = newton.ModelBuilder()
+  inertia = wp.mat33(0.02, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.02)
+  half_inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01)
+
+  crank = builder.add_link(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), mass=1.0, inertia=inertia)
+  rocker = builder.add_link(xform=wp.transform((1.0, 0.0, 0.5), wp.quat_identity()), mass=1.0, inertia=inertia)
+
+  # Split the coupler into a primary and a shadow at the same pose, each with
+  # half of its mass and inertia. Collision shapes go on the primary only.
+  coupler_pose = wp.transform((0.5, 0.0, 1.0), wp.quat_identity())
+  coupler = builder.add_link(xform=coupler_pose, mass=0.5, inertia=half_inertia)
+  coupler_shadow = builder.add_link(xform=coupler_pose, mass=0.5, inertia=half_inertia)
+
+
+  def hinge(parent, child, parent_pos, child_pos):
+      return builder.add_joint_revolute(
+          parent=parent,
+          child=child,
+          axis=newton.Axis.Y,
+          parent_xform=wp.transform(parent_pos, wp.quat_identity()),
+          child_xform=wp.transform(child_pos, wp.quat_identity()),
+      )
+
+
+  j_a = hinge(-1, crank, (0.0, 0.0, 0.0), (0.0, 0.0, -0.5))
+  j_b = hinge(crank, coupler, (0.0, 0.0, 0.5), (-0.5, 0.0, 0.0))
+  j_d = hinge(-1, rocker, (1.0, 0.0, 0.0), (0.0, 0.0, -0.5))
+  # The hinge that closes the loop is a tree joint into the shadow, so it keeps its coordinate.
+  j_c = hinge(rocker, coupler_shadow, (0.0, 0.0, 0.5), (0.5, 0.0, 0.0))
+
+  # Both branches of the loop belong to one articulation.
+  builder.add_articulation([j_a, j_b, j_d, j_c])
+
+  # The weld is the loop-closing joint: it holds the shadow on its primary.
+  builder.add_joint_fixed(parent=coupler, child=coupler_shadow)
+
+  model = builder.finalize()
+
+When building a link-break loop:
+
+- The primary and the shadow start at the same pose and keep the real body's
+  center of mass, and their masses and inertias add up to the real body's (an
+  even split is the usual choice). The weld's two frames must coincide at the
+  authored pose; identity frames do when the two bodies share a pose.
+- All tree joints of the loop, from both branches, go into **one**
+  articulation, and the weld stays out of it. Steel rejects a weld between two
+  dynamic articulations.
+- Cut on the far side of the loop from the articulation root so both branches
+  stay short. Welding a long chain back onto its own root is valid but, in
+  Steel, leaks more momentum.
+- With :class:`~newton.solvers.SolverSteel`, iterative weld rows converge
+  slowly on spatial loops at low iteration counts. ``enable_bilateral_preelimination``
+  solves a weld directly when the articulation's loop rows fit its capacity
+  (8 rows, so one weld); larger models warn and fall back to iterative rows.
+- Do not collapse fixed joints in a link-break model: build and import it with
+  ``collapse_fixed_joints=False`` and do not call
+  :meth:`~newton.ModelBuilder.collapse_fixed_joints` afterwards. Collapsing
+  merges the shadow into its primary or drops the weld, either of which opens
+  the loop; :meth:`~newton.ModelBuilder.collapse_fixed_joints` warns when it
+  finds a weld closure.
+
+The same structure can be authored in an asset:
+
+- **MJCF:** nest the shadow body (no geoms) inside the body that is the
+  closing joint's parent and give it the closing joint; give the primary and
+  the shadow ``<inertial>`` elements with the same ``pos`` and half of the mass
+  and inertia each;
+  and close the loop with ``<weld body1="coupler" body2="coupler_shadow"/>``.
+  Each top-level body of ``<worldbody>`` imports as its own articulation, so
+  both branches must hang from one body there; for a loop on the ground, use a
+  fixed base body without joints.
+- **USD:** add the shadow as a rigid body with half of the mass properties,
+  target the closing joint's ``physics:body1`` at it, and weld it to its
+  primary with a ``PhysicsFixedJoint`` whose
+  ``physics:excludeFromArticulation`` is ``true``. Put both branches under one
+  prim with ``PhysicsArticulationRootAPI``.
+
+Link-break welds and MuJoCo welds
+"""""""""""""""""""""""""""""""""
+
+A link-break weld is a hard, topological loop closure. It plays the role of the
+weld that `Drake's SpanningForest
+<https://github.com/RobotLocomotion/drake/tree/master/multibody/topology>`_
+adds between a split link's primary and shadow, which Drake's
+``MultibodyPlant`` enforces as a hard weld constraint. It is not a model of
+MuJoCo's soft ``<weld>`` equality, but the MJCF and USD importers convert MuJoCo
+welds (``<weld>``, ``MjcEqualityWeldAPI``) to the same loop joints:
+
+- ``torquescale`` 0, which MuJoCo enforces as a point constraint with rotation
+  free, becomes a BALL loop joint on the weld's anchor, and the importer logs
+  a warning.
+- Any other ``torquescale`` becomes a FIXED loop joint. A value other than 1
+  logs a warning, because the weld is then enforced in full.
+- :class:`~newton.solvers.SolverSteel` solves loop closures as hard
+  constraints and does not support ``solref`` or ``solimp`` (time constant,
+  damping ratio, impedance) on them. :class:`~newton.solvers.SolverMuJoCo`
+  enforces the original equality row and keeps all of these parameters.
+
+A link-break MJCF also runs in MuJoCo itself, where the weld is soft. To keep it
+close to a hard closure there:
+
+- Set the weld's ``solref`` time constant to twice ``timestep`` with a damping
+  ratio of 1, for example ``solref="0.002 1"`` with ``timestep="0.001"``.
+  MuJoCo raises smaller time constants to twice the timestep. With the default
+  ``solref`` (0.02 s), the weld of a four-bar's coupler opens by about 1 mm
+  and 0.6 degrees.
+- Set ``solimp="0.99 0.999 0.001"`` to raise the constraint impedance.
+- Keep ``torquescale`` at its default of 1, and leave ``relpose`` unset so the
+  weld holds the authored pose.
+- Leave the shadow without geoms, or exclude its contacts with the primary
+  (``<contact><exclude body1="coupler" body2="coupler_shadow"/></contact>``):
+  MuJoCo skips collisions only between a parent and its child.
+- For accuracy, use a smaller ``timestep`` or ``integrator="RK4"``.
 
 
 .. _passive-joint-springs:
@@ -1289,11 +1544,8 @@ the scalar joint helpers::
 ``stiffness`` defaults to zero and has units N/m for linear axes and
 N·m/rad for angular axes. The effective scalar rest coordinate defaults to zero
 and is in meters or radians. ``JointDofConfig.rest_q=None`` leaves the coordinate
-unspecified; finalization resolves it to zero unless a legacy spring input
-supplies it. An explicitly configured zero takes precedence over a legacy
-default and conflicts with an explicitly authored, different legacy rest.
-``target_q`` and ``target_qd`` configure drives;
-``target_pos`` and ``target_vel`` are deprecated aliases since Newton 1.8.
+unspecified; finalization resolves it to zero. ``target_q`` and ``target_qd``
+configure drives.
 
 The stiffness array is DOF-sized. The rest array always has the same
 coordinate layout as :attr:`newton.Model.joint_q`, including identity
@@ -1304,22 +1556,20 @@ quaternion; edit the joint's four entries in ``joint_rest_q`` instead.
 Featherstone, Steel, and SemiImplicit apply springs only to REVOLUTE, PRISMATIC,
 and D6 coordinates. MuJoCo
 also supports isotropic BALL springs and quaternion rest orientations.
-:class:`newton.solvers.SolverVBD` uses ``joint_rest_q`` for ROD structural rest;
-its material stiffness and damping remain in ``joint_target_ke`` / ``joint_target_kd``.
+:class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino` use ``joint_rest_q`` for
+ROD structural rest; their rod material stiffness and damping remain in ``joint_target_ke`` /
+``joint_target_kd``.
 Other solvers do not consume these properties yet. As with other model
 features, unsupported springs do not produce automatic warnings; consult the
 :doc:`solver feature matrix </solvers/index>` when choosing a solver.
 
-SemiImplicit derives angular coordinates from body orientations and does not
-track multi-turn winding. Its scalar angular springs use a principal angle in
-[-pi, pi), independent of quaternion sign. The displacement ``rest_q - q`` is
-not wrapped, so rest coordinates outside that interval still produce preload.
-However, crossing the -pi/pi boundary makes the coordinate jump by 2*pi and
-the spring force jump by ``2*pi*stiffness``. This can destabilize motion even
-near an equilibrium close to that boundary. Use Featherstone or MuJoCo, which
-store unwrapped scalar joint coordinates, for boundary-crossing or multi-turn
-motion. SemiImplicit winding support is tracked in
-`issue #4547 <https://github.com/newton-physics/newton/issues/4547>`_.
+SemiImplicit retains multi-turn winding for REVOLUTE joints and D6 joints with
+exactly one angular DOF in ``State.joint_q``. Scalar angular springs use that
+continuous coordinate, so the ``rest_q - q`` displacement does not jump at the
+-pi/pi boundary. Tracking requires less than pi radians of relative rotation
+per step. After a body-only reset or an ``eval_ik`` write that discards winding,
+call ``solver.reset(state, world_mask)`` to re-anchor those hinge coordinates
+from the body poses.
 
 MJCF ``stiffness`` and ``springref`` import into the core fields without explicit
 solver custom-attribute registration.
@@ -1331,8 +1581,8 @@ require MuJoCo solver registration. NewtonJointAPI spring authoring
 properties are tracked separately in `issue #4516 <https://github.com/newton-physics/newton/issues/4516>`_; no unregistered
 Newton USD attributes are introduced here.
 
-See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion,
-legacy attribute compatibility, and migration of runtime spring edits.
+See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion
+and runtime spring edits.
 
 After runtime spring edits, call ``solver.notify_model_changed`` with
 :attr:`newton.ModelFlags.JOINT_DOF_PROPERTIES`, or use

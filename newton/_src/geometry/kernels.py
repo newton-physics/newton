@@ -744,268 +744,7 @@ def sdf_plane_grad(point: wp.vec3, width: float, length: float):
 
 
 @wp.func
-def closest_point_plane(width: float, length: float, point: wp.vec3):
-    # projects the point onto the quad in the xy plane (if width and length > 0.0, otherwise the plane is infinite)
-    if width > 0.0:
-        x = wp.clamp(point[0], -width, width)
-    else:
-        x = point[0]
-    if length > 0.0:
-        y = wp.clamp(point[1], -length, length)
-    else:
-        y = point[1]
-    return wp.vec3(x, y, 0.0)
-
-
-@wp.func
-def closest_point_line_segment(a: wp.vec3, b: wp.vec3, point: wp.vec3):
-    ab = b - a
-    ap = point - a
-    t = wp.dot(ap, ab) / wp.dot(ab, ab)
-    t = wp.clamp(t, 0.0, 1.0)
-    return a + t * ab
-
-
-@wp.func
-def closest_point_box(upper: wp.vec3, point: wp.vec3):
-    # closest point to box surface
-    x = wp.clamp(point[0], -upper[0], upper[0])
-    y = wp.clamp(point[1], -upper[1], upper[1])
-    z = wp.clamp(point[2], -upper[2], upper[2])
-    if wp.abs(point[0]) <= upper[0] and wp.abs(point[1]) <= upper[1] and wp.abs(point[2]) <= upper[2]:
-        # the point is inside, find closest face
-        sx = wp.abs(wp.abs(point[0]) - upper[0])
-        sy = wp.abs(wp.abs(point[1]) - upper[1])
-        sz = wp.abs(wp.abs(point[2]) - upper[2])
-        # return closest point on closest side, handle corner cases
-        if (sx < sy and sx < sz) or (sy == 0.0 and sz == 0.0):
-            x = wp.sign(point[0]) * upper[0]
-        elif (sy < sx and sy < sz) or (sx == 0.0 and sz == 0.0):
-            y = wp.sign(point[1]) * upper[1]
-        else:
-            z = wp.sign(point[2]) * upper[2]
-    return wp.vec3(x, y, z)
-
-
-@wp.func
-def get_box_vertex(point_id: int, upper: wp.vec3):
-    # box vertex numbering:
-    #    6---7
-    #    |\  |\       y
-    #    | 2-+-3      |
-    #    4-+-5 |   z \|
-    #     \|  \|      o---x
-    #      0---1
-    # get the vertex of the box given its ID (0-7)
-    sign_x = float(point_id % 2) * 2.0 - 1.0
-    sign_y = float((point_id // 2) % 2) * 2.0 - 1.0
-    sign_z = float((point_id // 4) % 2) * 2.0 - 1.0
-    return wp.vec3(sign_x * upper[0], sign_y * upper[1], sign_z * upper[2])
-
-
-@wp.func
-def get_box_edge(edge_id: int, upper: wp.vec3):
-    # get the edge of the box given its ID (0-11)
-    if edge_id < 4:
-        # edges along x: 0-1, 2-3, 4-5, 6-7
-        i = edge_id * 2
-        j = i + 1
-        return wp.spatial_vector(get_box_vertex(i, upper), get_box_vertex(j, upper))
-    elif edge_id < 8:
-        # edges along y: 0-2, 1-3, 4-6, 5-7
-        edge_id -= 4
-        i = edge_id % 2 + edge_id // 2 * 4
-        j = i + 2
-        return wp.spatial_vector(get_box_vertex(i, upper), get_box_vertex(j, upper))
-    # edges along z: 0-4, 1-5, 2-6, 3-7
-    edge_id -= 8
-    i = edge_id
-    j = i + 4
-    return wp.spatial_vector(get_box_vertex(i, upper), get_box_vertex(j, upper))
-
-
-@wp.func
-def get_plane_edge(edge_id: int, plane_width: float, plane_length: float):
-    # get the edge of the plane given its ID (0-3)
-    p0x = (2.0 * float(edge_id % 2) - 1.0) * plane_width
-    p0y = (2.0 * float(edge_id // 2) - 1.0) * plane_length
-    if edge_id == 0 or edge_id == 3:
-        p1x = p0x
-        p1y = -p0y
-    else:
-        p1x = -p0x
-        p1y = p0y
-    return wp.spatial_vector(wp.vec3(p0x, p0y, 0.0), wp.vec3(p1x, p1y, 0.0))
-
-
-@wp.func
-def closest_edge_coordinate_box(upper: wp.vec3, edge_a: wp.vec3, edge_b: wp.vec3, max_iter: int):
-    # find point on edge closest to box, return its barycentric edge coordinate
-    # Golden-section search
-    a = float(0.0)
-    b = float(1.0)
-    h = b - a
-    invphi = 0.61803398875  # 1 / phi
-    invphi2 = 0.38196601125  # 1 / phi^2
-    c = a + invphi2 * h
-    d = a + invphi * h
-    query = (1.0 - c) * edge_a + c * edge_b
-    yc = sdf_box(query, upper[0], upper[1], upper[2])
-    query = (1.0 - d) * edge_a + d * edge_b
-    yd = sdf_box(query, upper[0], upper[1], upper[2])
-
-    for _k in range(max_iter):
-        if yc < yd:  # yc > yd to find the maximum
-            b = d
-            d = c
-            yd = yc
-            h = invphi * h
-            c = a + invphi2 * h
-            query = (1.0 - c) * edge_a + c * edge_b
-            yc = sdf_box(query, upper[0], upper[1], upper[2])
-        else:
-            a = c
-            c = d
-            yc = yd
-            h = invphi * h
-            d = a + invphi * h
-            query = (1.0 - d) * edge_a + d * edge_b
-            yd = sdf_box(query, upper[0], upper[1], upper[2])
-
-    if yc < yd:
-        return 0.5 * (a + d)
-    return 0.5 * (c + b)
-
-
-@wp.func
-def closest_edge_coordinate_plane(
-    plane_width: float,
-    plane_length: float,
-    edge_a: wp.vec3,
-    edge_b: wp.vec3,
-    max_iter: int,
-):
-    # find point on edge closest to plane, return its barycentric edge coordinate
-    # Golden-section search
-    a = float(0.0)
-    b = float(1.0)
-    h = b - a
-    invphi = 0.61803398875  # 1 / phi
-    invphi2 = 0.38196601125  # 1 / phi^2
-    c = a + invphi2 * h
-    d = a + invphi * h
-    query = (1.0 - c) * edge_a + c * edge_b
-    yc = sdf_plane(query, plane_width, plane_length)
-    query = (1.0 - d) * edge_a + d * edge_b
-    yd = sdf_plane(query, plane_width, plane_length)
-
-    for _k in range(max_iter):
-        if yc < yd:  # yc > yd to find the maximum
-            b = d
-            d = c
-            yd = yc
-            h = invphi * h
-            c = a + invphi2 * h
-            query = (1.0 - c) * edge_a + c * edge_b
-            yc = sdf_plane(query, plane_width, plane_length)
-        else:
-            a = c
-            c = d
-            yc = yd
-            h = invphi * h
-            d = a + invphi * h
-            query = (1.0 - d) * edge_a + d * edge_b
-            yd = sdf_plane(query, plane_width, plane_length)
-
-    if yc < yd:
-        return 0.5 * (a + d)
-    return 0.5 * (c + b)
-
-
-@wp.func
-def closest_edge_coordinate_capsule(radius: float, half_height: float, edge_a: wp.vec3, edge_b: wp.vec3, max_iter: int):
-    # find point on edge closest to capsule, return its barycentric edge coordinate
-    # Golden-section search
-    a = float(0.0)
-    b = float(1.0)
-    h = b - a
-    invphi = 0.61803398875  # 1 / phi
-    invphi2 = 0.38196601125  # 1 / phi^2
-    c = a + invphi2 * h
-    d = a + invphi * h
-    query = (1.0 - c) * edge_a + c * edge_b
-    yc = sdf_capsule(query, radius, half_height, int(Axis.Z))
-    query = (1.0 - d) * edge_a + d * edge_b
-    yd = sdf_capsule(query, radius, half_height, int(Axis.Z))
-
-    for _k in range(max_iter):
-        if yc < yd:  # yc > yd to find the maximum
-            b = d
-            d = c
-            yd = yc
-            h = invphi * h
-            c = a + invphi2 * h
-            query = (1.0 - c) * edge_a + c * edge_b
-            yc = sdf_capsule(query, radius, half_height, int(Axis.Z))
-        else:
-            a = c
-            c = d
-            yc = yd
-            h = invphi * h
-            d = a + invphi * h
-            query = (1.0 - d) * edge_a + d * edge_b
-            yd = sdf_capsule(query, radius, half_height, int(Axis.Z))
-
-    if yc < yd:
-        return 0.5 * (a + d)
-
-    return 0.5 * (c + b)
-
-
-@wp.func
-def closest_edge_coordinate_cylinder(
-    radius: float, half_height: float, edge_a: wp.vec3, edge_b: wp.vec3, max_iter: int
-):
-    # find point on edge closest to cylinder, return its barycentric edge coordinate
-    # Golden-section search
-    a = float(0.0)
-    b = float(1.0)
-    h = b - a
-    invphi = 0.61803398875  # 1 / phi
-    invphi2 = 0.38196601125  # 1 / phi^2
-    c = a + invphi2 * h
-    d = a + invphi * h
-    query = (1.0 - c) * edge_a + c * edge_b
-    yc = sdf_cylinder(query, radius, half_height, int(Axis.Z))
-    query = (1.0 - d) * edge_a + d * edge_b
-    yd = sdf_cylinder(query, radius, half_height, int(Axis.Z))
-
-    for _k in range(max_iter):
-        if yc < yd:  # yc > yd to find the maximum
-            b = d
-            d = c
-            yd = yc
-            h = invphi * h
-            c = a + invphi2 * h
-            query = (1.0 - c) * edge_a + c * edge_b
-            yc = sdf_cylinder(query, radius, half_height, int(Axis.Z))
-        else:
-            a = c
-            c = d
-            yc = yd
-            h = invphi * h
-            d = a + invphi * h
-            query = (1.0 - d) * edge_a + d * edge_b
-            yd = sdf_cylinder(query, radius, half_height, int(Axis.Z))
-
-    if yc < yd:
-        return 0.5 * (a + d)
-
-    return 0.5 * (c + b)
-
-
-@wp.func
-def mesh_query_point_sign(mesh: wp.uint64, point: wp.vec3, max_dist: float, sign_method: int):
+def mesh_query_point_sign(mesh: wp.handle, point: wp.vec3, max_dist: float, sign_method: int):
     """Closest-point query with the inside/outside sign strategy selected by *sign_method*."""
     if sign_method == MeshSignMethod.PARITY:
         return wp.mesh_query_point_sign_parity(mesh, point, max_dist)
@@ -1013,7 +752,7 @@ def mesh_query_point_sign(mesh: wp.uint64, point: wp.vec3, max_dist: float, sign
 
 
 @wp.func
-def mesh_sdf(mesh: wp.uint64, point: wp.vec3, max_dist: float):
+def mesh_sdf(mesh: wp.handle, point: wp.vec3, max_dist: float):
     res = wp.mesh_query_point_sign_parity(mesh, point, max_dist)
 
     if res.result:
@@ -1023,7 +762,7 @@ def mesh_sdf(mesh: wp.uint64, point: wp.vec3, max_dist: float):
 
 
 @wp.func
-def sdf_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: float):
+def sdf_mesh(mesh: wp.handle, point: wp.vec3, max_dist: float):
     """Compute signed distance to a triangle mesh.
 
     Args:
@@ -1035,74 +774,6 @@ def sdf_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: float):
         Signed distance [m], negative inside, zero on surface, positive outside.
     """
     return mesh_sdf(mesh, point, max_dist)
-
-
-@wp.func
-def closest_point_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: float):
-    res = wp.mesh_query_point_no_sign(mesh, point, max_dist)
-
-    if res.result:
-        return wp.mesh_eval_position(mesh, res.face, res.u, res.v)
-    # return arbitrary point from mesh
-    return wp.mesh_eval_position(mesh, 0, 0.0, 0.0)
-
-
-@wp.func
-def closest_edge_coordinate_mesh(mesh: wp.uint64, edge_a: wp.vec3, edge_b: wp.vec3, max_iter: int, max_dist: float):
-    # find point on edge closest to mesh, return its barycentric edge coordinate
-    # Golden-section search
-    a = float(0.0)
-    b = float(1.0)
-    h = b - a
-    invphi = 0.61803398875  # 1 / phi
-    invphi2 = 0.38196601125  # 1 / phi^2
-    c = a + invphi2 * h
-    d = a + invphi * h
-    query = (1.0 - c) * edge_a + c * edge_b
-    yc = mesh_sdf(mesh, query, max_dist)
-    query = (1.0 - d) * edge_a + d * edge_b
-    yd = mesh_sdf(mesh, query, max_dist)
-
-    for _k in range(max_iter):
-        if yc < yd:  # yc > yd to find the maximum
-            b = d
-            d = c
-            yd = yc
-            h = invphi * h
-            c = a + invphi2 * h
-            query = (1.0 - c) * edge_a + c * edge_b
-            yc = mesh_sdf(mesh, query, max_dist)
-        else:
-            a = c
-            c = d
-            yc = yd
-            h = invphi * h
-            d = a + invphi * h
-            query = (1.0 - d) * edge_a + d * edge_b
-            yd = mesh_sdf(mesh, query, max_dist)
-
-    if yc < yd:
-        return 0.5 * (a + d)
-    return 0.5 * (c + b)
-
-
-@wp.func
-def volume_grad(volume: wp.uint64, p: wp.vec3):
-    eps = 0.05  # TODO make this a parameter
-    q = wp.volume_world_to_index(volume, p)
-
-    # compute gradient of the SDF using finite differences
-    dx = wp.volume_sample_f(volume, q + wp.vec3(eps, 0.0, 0.0), wp.Volume.LINEAR) - wp.volume_sample_f(
-        volume, q - wp.vec3(eps, 0.0, 0.0), wp.Volume.LINEAR
-    )
-    dy = wp.volume_sample_f(volume, q + wp.vec3(0.0, eps, 0.0), wp.Volume.LINEAR) - wp.volume_sample_f(
-        volume, q - wp.vec3(0.0, eps, 0.0), wp.Volume.LINEAR
-    )
-    dz = wp.volume_sample_f(volume, q + wp.vec3(0.0, 0.0, eps), wp.Volume.LINEAR) - wp.volume_sample_f(
-        volume, q - wp.vec3(0.0, 0.0, eps), wp.Volume.LINEAR
-    )
-
-    return wp.normalize(wp.vec3(dx, dy, dz))
 
 
 @wp.func
@@ -1192,7 +863,7 @@ def create_soft_contacts(
     shape_body: wp.array[int],
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[int],  # World indices for shapes
     shape_aabb_lower: wp.array[wp.vec3],
@@ -1475,23 +1146,6 @@ def compute_edge_groups(
 
 
 @wp.func
-def tri_is_neighbor(a_1: wp.int32, a_2: wp.int32, a_3: wp.int32, b_1: wp.int32, b_2: wp.int32, b_3: wp.int32):
-    tri_is_neighbor = (
-        a_1 == b_1
-        or a_1 == b_2
-        or a_1 == b_3
-        or a_2 == b_1
-        or a_2 == b_2
-        or a_2 == b_3
-        or a_3 == b_1
-        or a_3 == b_2
-        or a_3 == b_3
-    )
-
-    return tri_is_neighbor
-
-
-@wp.func
 def vertex_adjacent_to_triangle(v: wp.int32, a: wp.int32, b: wp.int32, c: wp.int32):
     return v == a or v == b or v == c
 
@@ -1518,7 +1172,7 @@ def init_triangle_collision_data_kernel(
 def vertex_triangle_collision_detection_kernel(
     max_query_radius: float,
     min_query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     bvh_group_roots: wp.array[wp.int32],
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
@@ -1689,7 +1343,7 @@ def vertex_triangle_collision_detection_kernel(
 def edge_colliding_edges_detection_kernel(
     max_query_radius: float,
     min_query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     bvh_group_roots: wp.array[wp.int32],
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
@@ -1715,7 +1369,7 @@ def edge_colliding_edges_detection_kernel(
     edge_indices: vertex index buffer for each edge
     edge_colliding_edges_offsets: where each edge's collision buffer starts
     edge_colliding_edges_buffer_sizes: size of each edge's collision buffer, will be modified if resizing is needed
-    edge_edge_parallel_epsilon: threshold for treating edge directions as parallel
+    edge_edge_parallel_epsilon: squared length threshold [m²] for treating an edge as a point
     edge_filtering_list: edge indices to exclude from collision checks
     edge_filtering_list_offsets: offsets into the edge filtering list
     min_distance_filtering_ref_pos: reference positions used for minimum-distance filtering
@@ -1828,11 +1482,156 @@ def edge_colliding_edges_detection_kernel(
     edge_colliding_edges_min_dist[e_index] = min_dis_to_edges
 
 
+@wp.func
+def _edge_separates(a: wp.vec3, b: wp.vec3, normal: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, guard: float):
+    axis = wp.cross(b - a, normal)
+    return wp.min(wp.dot(axis, p - a), wp.min(wp.dot(axis, q - a), wp.dot(axis, r - a))) > guard
+
+
+@wp.func
+def _triangle_separates(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, span: float):
+    # Reject only clear separation along the face normal or across an
+    # edge. Account for FP32 roundoff in the cubic and quartic products.
+    normal = wp.cross(b - a, c - a)
+    guard = 32.0 * 1.1920929e-7 * span * span * span
+    x = wp.dot(normal, p - a)
+    y = wp.dot(normal, q - a)
+    z = wp.dot(normal, r - a)
+    if wp.min(x, wp.min(y, z)) > guard or wp.max(x, wp.max(y, z)) < -guard:
+        return True
+    edge_guard = 2.0 * guard * span
+    return (
+        _edge_separates(a, b, normal, p, q, r, edge_guard)
+        or _edge_separates(b, c, normal, p, q, r, edge_guard)
+        or _edge_separates(c, a, normal, p, q, r, edge_guard)
+    )
+
+
+@wp.func
+def _triangle_plane_sides(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d):
+    n = wp.cross(b - a, c - a)
+    return wp.vec3d(wp.dot(n, p - a), wp.dot(n, q - a), wp.dot(n, r - a))
+
+
+@wp.func_native("""
+    // Compute the sign of det(b-a, p-a, q-a) without rounding the
+    // differences. Expand (a x b) . (q - p) + (p x q) . (b - a).
+    // The 24 triple products each contribute at most two components.
+    double parts[48];
+    int count = 0;
+    auto add = [&](double x) {
+        // Grow a nonoverlapping expansion with TwoSum, low parts first.
+        int n = 0;
+        for (int i = 0; i < count; ++i) {
+            double y = parts[i], s = x + y, t = s - x;
+            double lo = (x - (s - t)) + (y - t);
+            if (lo != 0.0) parts[n++] = lo;
+            x = s;
+        }
+        if (x != 0.0) parts[n++] = x;
+        count = n;
+    };
+    auto product = [&](double xy, double z) {
+        // Each coordinate has at most 24 significant bits, so xy is
+        // exact in binary64. FMA recovers the low part of xy * z.
+        double hi = xy * z;
+        add(::fma(xy, z, -hi));
+        add(hi);
+    };
+    for (int i = 0; i < 3; ++i) {
+        int j = (i + 1) % 3, k = (i + 2) % 3;
+        product(a[j] * b[k], q[i]);
+        product(a[j] * b[k], -p[i]);
+        product(a[k] * b[j], p[i]);
+        product(a[k] * b[j], -q[i]);
+        product(p[j] * q[k], b[i]);
+        product(p[j] * q[k], -a[i]);
+        product(p[k] * q[j], a[i]);
+        product(p[k] * q[j], -b[i]);
+    }
+    // The most significant nonzero component determines the sign.
+    return count ? parts[count - 1] : 0.0;
+""")
+def _edge_volume_sign(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d) -> wp.float64: ...
+
+
+# Keep the expansion's local storage out of the common path.
+@wp.func(inline=False)
+def _exact_edge_separation(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d, side: wp.float64):
+    return _edge_volume_sign(a, b, p, q) * side > wp.float64(0.0)
+
+
+@wp.func
+def _same_edge_projection(u: wp.vec3d, v: wp.vec3d):
+    # Both endpoint differences vanish along the same two axes.
+    extent = wp.max(wp.abs(u), wp.abs(v))
+    x = extent[0] == wp.float64(0.0)
+    y = extent[1] == wp.float64(0.0)
+    z = extent[2] == wp.float64(0.0)
+    return (x and y) or (x and z) or (y and z)
+
+
+@wp.func
+def _edges_separated(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d, side: wp.float64, bound: wp.float64):
+    volume = wp.dot(wp.cross(b - a, p - a), q - a)
+    if wp.abs(volume) <= bound:
+        # Matching projections imply coplanarity and are common on
+        # layered grids. Otherwise even a rounded zero can hide a gap.
+        if _same_edge_projection(a - p, b - q) or _same_edge_projection(a - q, b - p):
+            return False
+        return _exact_edge_separation(a, b, p, q, side)
+    return volume * side > wp.float64(0.0)
+
+
+@wp.func
+def _lone_vertex_first(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, sides: wp.vec3d):
+    # Preserve winding while rotating the triangle to start at the
+    # vertex on its own side of the opposite plane.
+    if sides[0] * sides[1] > wp.float64(0.0):
+        return c, a, b, sides[2]
+    if sides[0] * sides[2] > wp.float64(0.0):
+        return b, c, a, sides[1]
+    return a, b, c, sides[0]
+
+
+@wp.func
+def _triangles_intersect(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d, span: wp.float64
+):
+    abc = _triangle_plane_sides(p, q, r, a, b, c)
+    pqr = _triangle_plane_sides(a, b, c, p, q, r)
+    # Only use strict signs clear of both Warp's plane tolerance and the
+    # cubic roundoff bound from _triangle_separates, here in FP64.
+    bound = wp.float64(32.0 * 2.220446049250313e-16) * span * span * span
+    guard = wp.max(wp.float64(1.0e-6), bound)
+    if wp.min(wp.min(wp.abs(abc)), wp.min(wp.abs(pqr))) <= guard:
+        # Distinct indices can share a position even after adjacency filtering.
+        if a == p or a == q or a == r or b == p or b == q or b == r or c == p or c == q or c == r:
+            return True
+        # Translate only for Warp. The exact edge test needs the original significands.
+        origin = wp.min(wp.min(a, wp.min(b, c)), wp.min(p, wp.min(q, r)))
+        return wp.intersect_tri_tri(a - origin, b - origin, c - origin, p - origin, q - origin, r - origin) != 0
+    if wp.min(abc) * wp.max(abc) > wp.float64(0.0) or wp.min(pqr) * wp.max(pqr) > wp.float64(0.0):
+        return False
+
+    # Both triangles straddle the opposite plane. Their intervals along
+    # the planes' intersection line have endpoints on AB, AC and PQ, PR.
+    a, b, c, side = _lone_vertex_first(a, b, c, abc)
+    p, q, r, other = _lone_vertex_first(p, q, r, pqr)
+    # Match the signs so AB and PQ give opposite ends of the intervals.
+    # The intervals are disjoint only if AB lies beyond PQ or AC beyond PR.
+    if side * other < wp.float64(0.0):
+        b, c = c, b
+    return not (_edges_separated(a, b, p, q, side, bound) or _edges_separated(a, c, p, r, -side, bound))
+
+
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
+    tri_groups: wp.array[wp.int32],
+    global_group: wp.int32,
     triangle_intersecting_triangles_offsets: wp.array[wp.int32],
     # outputs
     triangle_intersecting_triangles: wp.array[wp.int32],
@@ -1840,6 +1639,7 @@ def triangle_triangle_collision_detection_kernel(
     resize_flags: wp.array[wp.int32],
 ):
     tri_index = wp.tid()
+    group = tri_groups[tri_index]
     t1_v1 = tri_indices[tri_index, 0]
     t1_v2 = tri_indices[tri_index, 1]
     t1_v3 = tri_indices[tri_index, 2]
@@ -1857,6 +1657,11 @@ def triangle_triangle_collision_detection_kernel(
     tri_index_2 = wp.int32(0)
     intersection_count = wp.int32(0)
     while wp.bvh_query_next(query, tri_index_2):
+        # Local worlds are isolated. The global group can intersect any world.
+        other_group = tri_groups[tri_index_2]
+        if group != other_group and group != global_group and other_group != global_group:
+            continue
+
         t2_v1 = tri_indices[tri_index_2, 0]
         t2_v2 = tri_indices[tri_index_2, 1]
         t2_v3 = tri_indices[tri_index_2, 2]
@@ -1873,7 +1678,36 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        if wp.intersect_tri_tri(v1, v2, v3, u1, u2, u3):
+        other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
+        origin = wp.min(lower, other_lower)
+        extent = wp.max(upper, other_upper) - origin
+        span = wp.max(extent[0], wp.max(extent[1], extent[2]))
+        if span == 0.0:
+            continue
+
+        # Plane tests alone cannot rule out small gaps at edge crossings.
+        # Use FP32 only to reject clear misses, including coplanar ones.
+        if _triangle_separates(v1, v2, v3, u1, u2, u3, span) or _triangle_separates(u1, u2, u3, v1, v2, v3, span):
+            continue
+
+        # Warp zeros plane evaluations below 1e-6. A span of at least 64
+        # keeps this below 4e-12 of the cubed span. Doubling preserves
+        # exact touches that rounding by an arbitrary scale can separate.
+        scale = wp.float64(1.0)
+        while span < 64.0:
+            span *= 2.0
+            scale *= wp.float64(2.0)
+
+        # Keep binary32 significands intact for the edge sign test.
+        if _triangles_intersect(
+            wp.vec3d(v1) * scale,
+            wp.vec3d(v2) * scale,
+            wp.vec3d(v3) * scale,
+            wp.vec3d(u1) * scale,
+            wp.vec3d(u2) * scale,
+            wp.vec3d(u3) * scale,
+            wp.float64(span),
+        ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:

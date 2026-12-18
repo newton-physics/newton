@@ -3,6 +3,8 @@
 
 """Kernel selection, launch configuration, streams and double buffering of SolverSteel."""
 
+import gc
+import itertools
 import types
 import unittest
 from unittest import mock
@@ -17,6 +19,8 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.solver_steel import (
     _DENSE_META_MAX_PARENT,
     _estimate_cholesky_shared_memory,
+    _estimate_trisolve_shared_memory,
+    _get_pgs_solve_mf_gs_kernel,
     _select_hinv_jt_chunk_size,
     _SteelExecutionPlan,
     _use_mfgs_pair_cache,
@@ -47,9 +51,9 @@ _ROWS = 64
 def test_default_launch_settings(test, device):
     """Select the kernels and launch widths automatically, matching explicitly pinned defaults bitwise."""
     solver = SolverSteel(_build_contact_scene(device))
-    test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (64, "auto"))
     run = {"init": _set_box_velocities, "steps": 8}
-    explicit = {"tile_threads": 64, "serial_kernel_block_dim": 256}
+    explicit = {"tile_threads": 64, "serial_kernel_block_dim": "auto"}
     _assert_bitwise(
         test,
         _run(_build_contact_scene(device), **run),
@@ -67,20 +71,47 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
             nested = SolverSteel(model)
     default = SolverSteel(model)
     test.assertEqual((pinned._tile_threads, pinned._serial_kernel_block_dim), (32, 64))
-    test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, 256))
-    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((nested._tile_threads, nested._serial_kernel_block_dim), (128, "auto"))
+    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
     test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
     """Leave matrix-free results unchanged by the serial block size."""
     run = {"init": _set_box_velocities, "steps": 8}
     default = _run(_build_contact_scene(device), **run)
-    for overrides in ({"serial_kernel_block_dim": 64}, {"serial_kernel_block_dim": 512}):
+    for overrides in (
+        {"serial_kernel_block_dim": 8},
+        {"serial_kernel_block_dim": 256},
+        {"serial_kernel_block_dim": 512},
+    ):
         with test.subTest(overrides=overrides):
             result = _run(_build_contact_scene(device), overrides=overrides, **run)
             _assert_bitwise(test, default, result, str(overrides))
+
+
+def test_serial_launch_block_dim_spreads_threads_over_the_sms(test, device):
+    """Grow the serial block size only once every SM holds two blocks of the larger size."""
+    from newton._src.solvers.steel.solver_steel import _serial_launch_block_dim  # noqa: PLC0415
+
+    sms = 188
+    for threads, expected in ((1, 8), (1024, 8), (6015, 8), (6016, 16), (12032, 32), (24064, 64), (10**7, 64)):
+        with test.subTest(threads=threads):
+            test.assertEqual(_serial_launch_block_dim(threads, sms), expected)
+    # 1024 threads make 128 blocks for the 188 SMs instead of the 4 blocks of 256.
+    test.assertEqual(-(-1024 // _serial_launch_block_dim(1024, sms)), 128)
+    # A solver's launches take the rule's size under "auto" and the pinned size otherwise.
+    model = _build_contact_scene(device)
+    auto = SolverSteel(model)
+    with kernel_overrides({"serial_kernel_block_dim": 256}):
+        pinned = SolverSteel(model)
+    for solver, expected in ((auto, (8, 64)), (pinned, (256, 256))):
+        solver._sm_count = sms
+        test.assertEqual((solver._serial_block_dim(1024), solver._serial_block_dim(24064)), expected)
 
 
 def test_kernel_overrides_validate_their_values(test, device):
@@ -90,6 +121,7 @@ def test_kernel_overrides_validate_their_values(test, device):
         ({"tile_threads": 48}, "tile_threads"),
         ({"serial_kernel_block_dim": 0}, "serial_kernel_block_dim"),
         ({"serial_kernel_block_dim": 48}, "serial_kernel_block_dim"),
+        ({"serial_kernel_block_dim": 2048}, "serial_kernel_block_dim"),
     ):
         with test.subTest(overrides=overrides), test.assertRaisesRegex(ValueError, pattern):
             with kernel_overrides(overrides):
@@ -159,6 +191,7 @@ for _fn in (
     test_default_launch_settings,
     test_kernel_overrides_are_scoped_to_construction,
     test_kernel_overrides_validate_their_values,
+    test_serial_launch_block_dim_spreads_threads_over_the_sms,
     test_profile_annotates_every_stage_without_changing_results,
     test_profile_closes_the_open_range_when_a_stage_raises,
 ):
@@ -204,42 +237,6 @@ def _build_chain_model(device, num_links=3, num_worlds=2, *, with_free_body=Fals
     main = newton.ModelBuilder()
     main.replicate(chain, num_worlds, spacing=(3.0, 3.0, 0.0))
     return main.finalize(device=device)
-
-
-def _build_limited_chain_on_ground(device, num_links, num_worlds=2, *, with_free_body=False):
-    """A hanging chain of driven, limited capsule links above the ground, optionally with a falling box."""
-    world = newton.ModelBuilder()
-    world.add_ground_plane()
-    joints = []
-    parent = -1
-    top = 0.3 * num_links + 0.2
-    for i in range(num_links):
-        link = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, top - 0.3 * i), wp.quat_identity()))
-        world.add_shape_capsule(link, radius=0.04, half_height=0.12)
-        joints.append(
-            world.add_joint_revolute(
-                parent,
-                link,
-                axis=wp.vec3(0.0, 1.0, 0.0),
-                parent_xform=wp.transform(
-                    wp.vec3(0.0, 0.0, top + 0.15) if parent < 0 else wp.vec3(0.0, 0.0, -0.15), wp.quat_identity()
-                ),
-                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
-                limit_lower=-0.6,
-                limit_upper=0.6,
-                target_ke=200.0,
-                target_kd=5.0,
-                target_q=0.3,
-            )
-        )
-        parent = link
-    world.add_articulation(joints)
-    if with_free_body:
-        body = world.add_body(xform=wp.transform(wp.vec3(0.3, 0.0, 0.3), wp.quat_rpy(0.2, 0.1, 0.3)))
-        world.add_shape_box(body, hx=0.1, hy=0.08, hz=0.06)
-    builder = newton.ModelBuilder()
-    builder.replicate(world, num_worlds)
-    return builder.finalize(device=device)
 
 
 def _build_heterogeneous_world_model(device):
@@ -422,10 +419,9 @@ def test_unconverted_equality_constraints_raise(test, device):
     """Reject an enabled MuJoCo equality row instead of letting the body fall through it."""
     with test.assertRaisesRegex(NotImplementedError, r"equality_constraint rows \[0\]"):
         SolverSteel(_build_box_with_equality(device, enabled=True))
-    # A link to a projected entity that does not exist does not make the row enforced.
-    for target_kind in (1, 2):
-        with test.assertRaisesRegex(NotImplementedError, "equality"):
-            SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=target_kind, target=7))
+    # A link to a projected joint that does not exist does not make the row enforced.
+    with test.assertRaisesRegex(NotImplementedError, "equality"):
+        SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=1, target=7))
 
     # Imported equalities are converted to Newton loop joints by default; those rows are
     # enforced through the loop joint (see the loop-closure tests). Unconverted, they raise.
@@ -464,7 +460,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
     with test.assertRaisesRegex(NotImplementedError, r"equality_constraint rows \[0\]"):
         SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=1, target=0))
 
-    def build_pendulum_with_connect(eq_type: int, joint_kind: str, row_names_world: bool):
+    def build_pendulum_with_connect(eq_type: int, joint_kind: str, row_names_world: bool, torquescale: float = 1.0):
         builder = newton.ModelBuilder()
         link = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
         builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
@@ -483,16 +479,22 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
                 "mujoco:equality_constraint_enabled": True,
                 "mujoco:equality_constraint_target_kind": 1,
                 "mujoco:equality_constraint_target": loop,
+                "mujoco:equality_constraint_torquescale": torquescale,
             }
         )
         return builder.finalize(device=device)
 
-    # Mismatched projections: a WELD row linking a ball joint, and a row whose bodies are not
-    # the linked joint's endpoints. Each is an unenforced equality, not a loop joint.
-    for eq_type, joint_kind, row_names_world in ((1, "ball", False), (0, "ball", True)):
+    # Mismatched projections: a WELD row linking a ball joint, a rotation-free WELD row linking a
+    # fixed joint, and a row whose bodies are not the linked joint's endpoints. Each is an
+    # unenforced equality, not a loop joint.
+    for eq_type, joint_kind, row_names_world, torquescale in (
+        (1, "ball", False, 1.0),
+        (1, "fixed", False, 0.0),
+        (0, "ball", True, 1.0),
+    ):
         with test.subTest(eq_type=eq_type, joint_kind=joint_kind, row_names_world=row_names_world):
             with test.assertRaisesRegex(NotImplementedError, "equality"):
-                SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, row_names_world))
+                SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, row_names_world, torquescale))
     # A tree joint between the row's bodies is not a projection either: the row's anchor is
     # not enforced by it.
     builder = newton.ModelBuilder()
@@ -517,14 +519,15 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
     with test.subTest(target="tree ball joint"):
         with test.assertRaisesRegex(NotImplementedError, "equality"):
             SolverSteel(builder.finalize(device=device))
-    # The matching projection is judged through its loop joint instead.
-    for eq_type, joint_kind in ((0, "ball"), (1, "fixed")):
-        with test.subTest(eq_type=eq_type, joint_kind=joint_kind, matching=True):
+    # The matching projection is judged through its loop joint instead. A WELD with torquescale 0
+    # is rotation free, so its projection is a ball joint.
+    for eq_type, joint_kind, torquescale in ((0, "ball", 1.0), (1, "fixed", 1.0), (1, "ball", 0.0)):
+        with test.subTest(eq_type=eq_type, joint_kind=joint_kind, torquescale=torquescale, matching=True):
             with test.assertRaisesRegex(NotImplementedError, "loop-closing"):
-                SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, False))
+                SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, False, torquescale))
 
-    # A JOINT row linking a mimic between other joints is likewise unenforced; the importer's
-    # own projection is enforced through its mimic constraint.
+    # A JOINT row between two scalar joints of one articulation is enforced directly; one that
+    # omits joint2 is not.
     mjcf = """
     <mujoco>
       <worldbody>
@@ -534,32 +537,29 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
           <body name="b" pos="0.3 0 0">
             <joint name="jb" type="hinge" axis="0 1 0"/>
             <geom type="box" size="0.1 0.1 0.1"/>
-            <body name="c" pos="0.3 0 0">
-              <joint name="jc" type="hinge" axis="0 1 0"/>
-              <geom type="box" size="0.1 0.1 0.1"/>
-            </body>
           </body>
         </body>
       </worldbody>
-      <equality><joint joint1="jb" joint2="ja"/></equality>
+      <equality><joint joint1="jb"{joint2}/></equality>
     </mujoco>
     """
-    for swap in (False, True):
-        with test.subTest(mimic_joints_swapped=swap):
+    for joint2, supported in ((' joint2="ja"', True), (' joint2="ja" polycoef="0 1 0.5"', True), ("", False)):
+        with test.subTest(joint2=joint2):
             builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf)
+            builder.add_mjcf(mjcf.format(joint2=joint2))
             model = builder.finalize(device=device)
-            test.assertEqual(int(model.mujoco.equality_constraint_target_kind.numpy()[0]), 2)
-            if swap:
-                joint0 = model.constraint_mimic_joint0.numpy()
-                joint1 = model.constraint_mimic_joint1.numpy()
-                model.constraint_mimic_joint0.assign(joint1)
-                model.constraint_mimic_joint1.assign(joint0)
-            if swap:
+            if "polycoef" in joint2:
+                with test.assertWarnsRegex(newton.NewtonWarning, "higher-order polycoef"):
+                    SolverSteel(model, solve_mode="serial")
+            elif supported:
+                test.assertEqual(SolverSteel(model, solve_mode="serial")._mimic_count, 1)
+                # A DoF selector that names another joint's DoF is not honored, so the row is rejected.
+                model.mujoco.equality_constraint_joint1_dof.fill_(0)
                 with test.assertRaisesRegex(NotImplementedError, "equality"):
                     SolverSteel(model, solve_mode="serial")
             else:
-                SolverSteel(model, solve_mode="serial")
+                with test.assertRaisesRegex(NotImplementedError, "equality"):
+                    SolverSteel(model, solve_mode="serial")
 
 
 def test_enabling_equality_constraint_at_runtime_raises(test, device):
@@ -702,7 +702,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
         self.assertEqual(
             (solver._cholesky_kernel, solver._trisolve_kernel, solver._hinv_jt_kernel), ("loop", "loop", "par_row")
         )
-        with self.assertWarnsRegex(newton.exceptions.NewtonWarning, "serial propagation sweep on CPU"):
+        with self.assertWarnsRegex(newton.NewtonWarning, "serial propagation sweep on CPU"):
             colored = SolverSteel(model, solve_mode="colored", articulated_contact_response="propagation")
         self.assertEqual(colored.solve_mode, "colored")
         self.assertFalse(colored._propagation_colored)
@@ -737,6 +737,24 @@ class TestSteelLaunchConfig(unittest.TestCase):
             with self.subTest(n_dofs=n_dofs, max_constraints=max_constraints, shared_memory=shared_memory):
                 self.assertEqual(_select_hinv_jt_chunk_size(n_dofs, max_constraints, shared_memory, 64), expected)
 
+    def test_hinv_execution_plan_budgets_the_fused_diagonal(self):
+        """Keep the plain 32-row tile and shrink the fused tile to fit its product and reduction."""
+        for budget, expected_fused in ((101376, 16), (107776, 16), (108032, 32)):
+            for compute_diag, expected in ((False, 32), (True, expected_fused)):
+                with self.subTest(budget=budget, compute_diag=compute_diag):
+                    plan = _SteelExecutionPlan.build(
+                        [112],
+                        max_constraints=1024,
+                        max_shared_memory=budget,
+                        cholesky_kernel="auto",
+                        trisolve_kernel="auto",
+                        hinv_jt_kernel="auto",
+                        small_dof_threshold=12,
+                        tile_threads=64,
+                        compute_diag=compute_diag,
+                    )
+                    self.assertEqual(plan.hinv_jt_chunk_size(112), expected)
+
     def test_hinv_chunk_selection_accounts_for_tile_threads(self):
         """Include tile scratch space when selecting response chunks."""
         self.assertEqual(_select_hinv_jt_chunk_size(50, 384, 30000, 64), 32)
@@ -749,7 +767,12 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
     def test_hinv_execution_plan_falls_back_or_rejects_safely(self):
         """Fall back to the row-parallel H^-1 J^T for oversized groups and reject forced invalid tiles."""
-        plan_args = {"max_shared_memory": 101376, "cholesky_kernel": "auto", "small_dof_threshold": 12}
+        plan_args = {
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "trisolve_kernel": "auto",
+            "small_dof_threshold": 12,
+        }
         fallback = _SteelExecutionPlan.build(
             [160], max_constraints=384, hinv_jt_kernel="auto", tile_threads=64, **plan_args
         )
@@ -769,6 +792,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
             max_constraints=0,
             max_shared_memory=101376,
             cholesky_kernel="auto",
+            trisolve_kernel="auto",
             hinv_jt_kernel="auto",
             small_dof_threshold=12,
             tile_threads=64,
@@ -781,10 +805,34 @@ class TestSteelLaunchConfig(unittest.TestCase):
                 max_constraints=0,
                 max_shared_memory=101376,
                 cholesky_kernel="tiled",
+                trisolve_kernel="auto",
                 hinv_jt_kernel="auto",
                 small_dof_threshold=12,
                 tile_threads=64,
             )
+
+    def test_trisolve_execution_plan_respects_shared_memory(self):
+        """Fall back to the per-articulation solve for oversized auto tiles and reject forced invalid launches."""
+        # 99 KiB per block holds the tiled solve of 157 DOFs but not 158.
+        self.assertLessEqual(_estimate_trisolve_shared_memory(157, tile_threads=64), 101376)
+        self.assertEqual(_estimate_trisolve_shared_memory(158, tile_threads=64), 102032)
+        plan_args = {
+            "max_constraints": 0,
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "hinv_jt_kernel": "auto",
+            "small_dof_threshold": 12,
+            "tile_threads": 64,
+        }
+        automatic = _SteelExecutionPlan.build([8, 23, 157, 158], trisolve_kernel="auto", **plan_args)
+        self.assertFalse(automatic.use_tiled_trisolve(8))
+        self.assertTrue(automatic.use_tiled_trisolve(23))
+        self.assertTrue(automatic.use_tiled_trisolve(157))
+        self.assertFalse(automatic.use_tiled_trisolve(158))
+        loop = _SteelExecutionPlan.build([158], trisolve_kernel="loop", **plan_args)
+        self.assertFalse(loop.use_tiled_trisolve(158))
+        with self.assertRaisesRegex(ValueError, "trisolve_kernel='tiled'.*102032.*101376"):
+            _SteelExecutionPlan.build([158], trisolve_kernel="tiled", **plan_args)
 
     def test_mfgs_metadata_storage_respects_resource_budget(self):
         """Keep the dense row metadata resident only when its working set fits."""
@@ -802,7 +850,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
 
 def test_drive_mode_validation(test, device):
-    """Default to the implicit drive and reject unknown drive formulations."""
+    """Default to the implicit drive and reject unknown drive formulations and theta outside [0, 1]."""
     model = _build_chain_model(device, num_links=2, num_worlds=1)
     solver = SolverSteel(model)
     test.assertEqual(solver.drive_mode, "augmented")
@@ -810,6 +858,15 @@ def test_drive_mode_validation(test, device):
     test.assertEqual(SolverSteel(model, drive_mode="rows").drive_mode, "rows")
     with test.assertRaisesRegex(ValueError, "drive_mode"):
         SolverSteel(model, drive_mode="implicit")
+    test.assertEqual(solver.drive_stiffness_theta, 1.0)
+    test.assertEqual(SolverSteel(model, drive_stiffness_theta=0.0).drive_stiffness_theta, 0.0)
+    with test.assertRaises(AttributeError):
+        solver.drive_stiffness_theta = 0.0
+    for theta in (-0.1, 1.5, float("nan")):
+        with test.assertRaisesRegex(ValueError, "drive_stiffness_theta"):
+            SolverSteel(model, drive_stiffness_theta=theta)
+    with test.assertRaisesRegex(ValueError, "drive_stiffness_theta"):
+        SolverSteel(model, drive_mode="rows", drive_stiffness_theta=0.0)
 
 
 def test_fuse_joint_velocity_limits_validation(test, device):
@@ -958,7 +1015,7 @@ def _legged_base(device, worlds=2):
 
 def _legged_trajectory(model, steps=90, **solver_kwargs):
     solver = SolverSteel(model, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = np.zeros(model.joint_dof_count, dtype=np.float32)
@@ -988,7 +1045,7 @@ def test_launch_widths_step_identically(test, device, solve_mode="serial"):
         serial_kernel_block_dim=64,
     ):
         solver, joint_q = _legged_trajectory(model, **options)
-    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, 256))
+    test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual((solver._tile_threads, solver._serial_kernel_block_dim), (128, 64))
     size = solver._size_groups[0]
     test.assertIsNot(solver._cholesky_kernels_by_size[size], default._cholesky_kernels_by_size[size])
@@ -1051,7 +1108,7 @@ def _stream_trajectory(model, steps=60, capture=False, **solver_kwargs):
     solver = SolverSteel(
         model, enable_joint_limits=True, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -1138,8 +1195,10 @@ def _run_sequence(model, plan, *, delay_clear=False, **solver_kwargs):
     capture first waits for a long kernel on its stream, so it is still pending when the
     graph is first launched.
     """
-    solver = SolverSteel(model, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    solver = SolverSteel(
+        model, enable_joint_limits=False, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
+    )
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -1312,7 +1371,7 @@ def test_reset_after_an_eager_error_steps_like_a_fresh_solver(test, device):
 def test_flags_are_ignored_where_they_do_not_apply(test, device):
     """Keep one stream and one buffer set on CPU, with sparse factors and with one size group."""
     if wp.get_device(device).is_cpu:
-        solver = SolverSteel(_scene(device), use_parallel_streams=True, double_buffer=True)
+        solver = SolverSteel(_scene(device), enable_joint_limits=False, use_parallel_streams=True, double_buffer=True)
         test.assertEqual(solver._size_streams, {})
         test.assertFalse(solver._double_buffered)
         return
@@ -1367,8 +1426,10 @@ def test_fused_assembly_matches_the_separate_pipeline(test, device, solve_mode="
         with test.subTest(links=links, branched=branched):
             model = _tree(device, links, branched=branched)
             options = {"solve_mode": solve_mode, "articulation_constraint_max": _ROWS}
-            fused, q, qd = _trajectory(model, use_parallel_streams=True, **options)
-            reference, q_ref, qd_ref = _trajectory(model, **options)
+            # The branched trees would take the sparse factors; this test is about the dense fused kernels.
+            with kernel_overrides({"sparse_mass_matrix": False}):
+                fused, q, qd = _trajectory(model, use_parallel_streams=True, **options)
+                reference, q_ref, qd_ref = _trajectory(model, **options)
             size = fused._size_groups[0]
             selected = {
                 "warp": fused._crba_cholesky_warp_kernels_by_size[size],
@@ -1477,6 +1538,599 @@ add_function_test(
 )
 
 
+def test_register_lower_inverse_matches_the_serial_inversion(test, device):
+    """Match the per-articulation forward substitution column for column on refreshed lower factors."""
+    rng = np.random.default_rng(7)
+    for n_dofs in (6, 23):
+        n_arts = 5
+        factors = np.zeros((n_arts, n_dofs, n_dofs), dtype=np.float32)
+        for art in range(n_arts):
+            a = rng.standard_normal((n_dofs, n_dofs)).astype(np.float64)
+            factors[art] = np.linalg.cholesky(a @ a.T + n_dofs * np.eye(n_dofs)).astype(np.float32)
+        L = wp.array(factors, dtype=wp.float32, device=device)
+        group_to_art = wp.array(np.arange(n_arts, dtype=np.int32), dtype=wp.int32, device=device)
+        # The third articulation is not refreshed; both kernels must leave its stale inverse alone.
+        mask = wp.array(np.array([1, 1, 0, 1, 1], dtype=np.int32), dtype=wp.int32, device=device)
+        expected = wp.full((n_arts, n_dofs, n_dofs), 42.0, dtype=wp.float32, device=device)
+        actual = wp.full((n_arts, n_dofs, n_dofs), 42.0, dtype=wp.float32, device=device)
+        wp.launch(
+            steel_kernels.invert_lower_factor_grouped,
+            dim=n_arts,
+            inputs=[group_to_art, mask, n_dofs, L],
+            outputs=[expected],
+            device=device,
+        )
+        kernel = solver_steel._get_inverse_cholesky_register_kernel(n_dofs, device.arch, lower_only=True)
+        wp.launch(
+            kernel, dim=n_arts * 32, inputs=[L, group_to_art, mask], outputs=[actual], block_dim=256, device=device
+        )
+        expected_np, actual_np = expected.numpy(), actual.numpy()
+        np.testing.assert_array_equal(actual_np[2], 42.0, err_msg=f"n_dofs={n_dofs}: masked articulation was written")
+        refreshed = [0, 1, 3, 4]
+        np.testing.assert_allclose(
+            actual_np[refreshed], expected_np[refreshed], rtol=1.0e-5, atol=1.0e-6, err_msg=f"n_dofs={n_dofs}"
+        )
+        identity = np.einsum("aij,ajk->aik", factors[refreshed], actual_np[refreshed])
+        np.testing.assert_allclose(
+            identity, np.broadcast_to(np.eye(n_dofs), identity.shape), atol=2.0e-4, err_msg=f"n_dofs={n_dofs}: L L^-1"
+        )
+
+
+class TestSteelRegisterLowerInverse(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelRegisterLowerInverse,
+    "test_register_lower_inverse_matches_the_serial_inversion",
+    test_register_lower_inverse_matches_the_serial_inversion,
+    devices=cuda_devices,
+)
+
+
+def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
+    """Reproduce the fused FK/ID kernel bitwise with the serial kinematics pass plus the per-body finaliser."""
+    model = _build_contact_scene(device)
+    # Only the solver's index maps and augmented buffers are used.
+    solver = SolverSteel(model)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    rng = np.random.default_rng(3)
+    state.joint_qd.assign(rng.normal(scale=0.7, size=model.joint_dof_count).astype(np.float32))
+    aug = solver._prepare_augmented_state(state)
+
+    def fresh():
+        return {
+            "body_q": wp.clone(state.body_q),
+            "body_q_com": wp.zeros_like(aug._body_q_com),
+            "origin": wp.zeros_like(solver._articulation_origin),
+            "joint_S_s": wp.zeros_like(aug._joint_S_s),
+            "body_I_s": wp.zeros_like(aug._body_I_s),
+            # The solver keeps a one-row stand-in for the inertia terms (it never asks for them); size them per body here.
+            "terms": wp.zeros((model.body_count, 12), dtype=wp.float32, device=device),
+            "body_v_s": wp.zeros_like(aug._body_v_s),
+            "body_f_s": wp.zeros_like(aug._body_f_s),
+            "body_a_s": wp.zeros_like(aug._body_a_s),
+            "body_qd": wp.zeros_like(state.body_qd),
+        }
+
+    for materialize_inertia, materialize_terms in ((1, 1), (0, 0), (1, 0)):
+        with test.subTest(inertia=materialize_inertia, terms=materialize_terms):
+            fused, split = fresh(), fresh()
+            common = [
+                model.articulation_start,
+                solver._articulation_joint_end,
+                model.joint_type,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_q_start,
+                model.joint_qd_start,
+                state.joint_q,
+                state.joint_qd,
+                model.joint_X_p,
+                model.joint_X_c,
+                solver._body_X_com,
+                model.joint_axis,
+                model.joint_dof_dim,
+                model.body_com,
+            ]
+            wp.launch(
+                steel_kernels.eval_rigid_fk_id,
+                dim=model.articulation_count,
+                inputs=[
+                    *common,
+                    model.body_mass,
+                    model.body_inertia,
+                    solver._is_free_rigid,
+                    materialize_inertia,
+                    materialize_terms,
+                    model.body_world,
+                    model.gravity,
+                    solver._dynamics_art_active,
+                ],
+                outputs=[
+                    fused["body_q"],
+                    fused["body_q_com"],
+                    fused["origin"],
+                    fused["joint_S_s"],
+                    fused["body_I_s"],
+                    fused["terms"],
+                    fused["body_v_s"],
+                    fused["body_f_s"],
+                    fused["body_a_s"],
+                ],
+                block_dim=16,
+                device=device,
+            )
+            wp.launch(
+                steel_kernels.update_body_qd_from_featherstone,
+                dim=model.body_count,
+                inputs=[
+                    fused["body_v_s"],
+                    fused["body_q"],
+                    model.body_com,
+                    solver._body_to_articulation,
+                    fused["origin"],
+                    solver._dynamics_body_active,
+                ],
+                outputs=[fused["body_qd"]],
+                device=device,
+            )
+            none = wp.zeros(model.articulation_count, dtype=wp.int32, device=device)
+            valid = wp.zeros(model.articulation_count, dtype=wp.int32, device=device)
+            wp.launch(
+                steel_kernels.eval_rigid_fk_kinematics,
+                dim=model.articulation_count,
+                inputs=[*common, solver._dynamics_art_active, none],
+                outputs=[
+                    split["body_q"],
+                    split["body_q_com"],
+                    split["origin"],
+                    split["joint_S_s"],
+                    split["body_v_s"],
+                    split["body_a_s"],
+                    valid,
+                ],
+                block_dim=16,
+                device=device,
+            )
+            np.testing.assert_array_equal(valid.numpy(), 1)
+            wp.launch(
+                steel_kernels.finalize_body_dynamics,
+                dim=model.body_count,
+                inputs=[
+                    solver._body_to_articulation,
+                    split["body_q"],
+                    split["body_q_com"],
+                    model.body_com,
+                    model.body_mass,
+                    model.body_inertia,
+                    solver._is_free_rigid,
+                    split["origin"],
+                    materialize_inertia,
+                    materialize_terms,
+                    model.body_world,
+                    model.gravity,
+                    split["body_v_s"],
+                    split["body_a_s"],
+                    solver._dynamics_body_active,
+                    none,
+                ],
+                outputs=[split["body_I_s"], split["terms"], split["body_f_s"], split["body_qd"]],
+                device=device,
+            )
+            for name in fused:
+                np.testing.assert_array_equal(split[name].numpy(), fused[name].numpy(), err_msg=name)
+
+
+def _carry_trajectory(model, steps, reuse, edit=None, dts=None, **options):
+    """Step with alternating state objects, applying ``edit(solver, state_in, step)`` between steps; record the states.
+
+    ``edit`` may return a replacement input state; ``dts`` gives each step's timestep.
+    """
+    solver = SolverSteel(model, reuse_kinematics=reuse, **options)
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    control = model.control()
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
+    contacts = pipeline.contacts()
+    history = []
+    for step in range(steps):
+        if edit is not None:
+            replacement = edit(solver, states[0], step)
+            if replacement is not None:
+                states[0] = replacement
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, 1.0 / 240.0 if dts is None else dts[step])
+        history.append(
+            tuple(getattr(states[1], name).numpy().copy() for name in ("joint_q", "joint_qd", "body_q", "body_qd"))
+        )
+        states.reverse()
+    return solver, history
+
+
+def _assert_histories_close(test, expected, actual):
+    """Allow the roundoff of publishing body velocities through the solver's own kernel instead of eval_fk."""
+    for step, (want, got) in enumerate(zip(expected, actual, strict=True)):
+        for name, a, b in zip(("joint_q", "joint_qd", "body_q", "body_qd"), want, got, strict=True):
+            tolerance = 2.0e-4 if name.endswith("qd") else 2.0e-5
+            np.testing.assert_allclose(b, a, rtol=2.0e-5, atol=tolerance, err_msg=f"{name} at step {step}")
+
+
+def test_reused_kinematics_match_the_recomputed_trajectory(test, device):
+    """Carry the published kinematics into the next step and reproduce the recomputing solver.
+
+    The joint coordinates agree bitwise on the first step; the published body poses and velocities can
+    differ in their last bit from eval_fk's, which seeds roundoff-level differences afterwards.
+    """
+    model = _build_contact_scene(device)
+    reference_solver, reference = _carry_trajectory(model, 24, reuse=False)
+    carried_solver, carried = _carry_trajectory(model, 24, reuse=True)
+    test.assertFalse(reference_solver._reuse_kinematics_enabled)
+    test.assertTrue(carried_solver._reuse_kinematics_enabled)
+    test.assertTrue(np.all(carried_solver._fk_id_valid.numpy() == 1))
+    for name, a, b in zip(("joint_q", "joint_qd"), reference[0][:2], carried[0][:2], strict=True):
+        np.testing.assert_array_equal(b, a, err_msg=f"{name} at the first step")
+    _assert_histories_close(test, reference, carried)
+
+
+def test_reused_kinematics_follow_resets_and_notices(test, device):
+    """Re-derive the carried terms after a masked reset, a state notice or a new input state; stay stale without them."""
+    model = _build_contact_scene(device)
+    world_mask = np.zeros(model.world_count + 1, dtype=bool)
+    world_mask[1] = True
+
+    def teleport(state):
+        joint_q = state.joint_q.numpy()
+        start = int(model.articulation_start.numpy()[int(np.flatnonzero(model.articulation_world.numpy() == 1)[0])])
+        q_start = int(model.joint_q_start.numpy()[start])
+        joint_q[q_start : q_start + 3] += 0.3
+        state.joint_q.assign(joint_q)
+
+    def reset_edit(solver, state, step):
+        if step == 8:
+            teleport(state)
+            solver.reset(state, world_mask=wp.array(world_mask, dtype=wp.bool, device=device))
+
+    def notice_edit(solver, state, step):
+        if step == 8:
+            teleport(state)
+            solver.notify_state_changed(state)
+
+    def stale_edit(solver, state, step):
+        if step == 8:
+            teleport(state)
+
+    articulations = np.flatnonzero(model.articulation_world.numpy() == 1)
+    others = np.setdiff1d(np.arange(model.articulation_count), articulations)
+
+    def selected_notice_edit(solver, state, step):
+        if step == 8:
+            teleport(state)
+            solver.notify_state_changed(state, world_mask=wp.array(world_mask, dtype=wp.bool, device=device))
+            valid = solver._fk_id_valid.numpy()
+            np.testing.assert_array_equal(valid[articulations], 0)
+            np.testing.assert_array_equal(valid[others], 1)
+
+    def new_state_edit(solver, state, step):
+        if step == 8:
+            teleport(state)
+            fresh = model.state()
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                wp.copy(getattr(fresh, name), getattr(state, name))
+            return fresh
+        return None
+
+    _, reference = _carry_trajectory(model, 12, reuse=False, edit=stale_edit)
+    for label, edit in (
+        ("reset", reset_edit),
+        ("notice", notice_edit),
+        ("selected notice", selected_notice_edit),
+        ("new state", new_state_edit),
+    ):
+        with test.subTest(label):
+            _, carried = _carry_trajectory(model, 12, reuse=True, edit=edit)
+            _assert_histories_close(test, reference, carried)
+    with test.subTest("stale"):
+        _, stale = _carry_trajectory(model, 12, reuse=True, edit=stale_edit)
+        # Without a notice the step after the in-place write keeps the carried poses of the edited world.
+        test.assertGreater(np.abs(stale[8][2] - reference[8][2]).max(), 1.0e-2)
+        for step in range(8):
+            np.testing.assert_allclose(stale[step][2], reference[step][2], rtol=2.0e-5, atol=2.0e-5)
+
+
+def test_reused_kinematics_follow_a_timestep_change(test, device):
+    """Re-derive the carried terms when a timestep change forces a mass rebuild between cadence refreshes."""
+    model = _build_contact_scene(device)
+    dts = [1.0 / 120.0] * 6 + [1.0 / 240.0] * 6
+    _, reference = _carry_trajectory(model, 12, reuse=False, dts=dts, update_mass_matrix_interval=4)
+    carried_solver, carried = _carry_trajectory(model, 12, reuse=True, dts=dts, update_mass_matrix_interval=4)
+    test.assertTrue(carried_solver._reuse_kinematics_enabled)
+    _assert_histories_close(test, reference, carried)
+
+
+def test_captured_step_replays_the_same_result_from_an_unchanged_input(test, device):
+    """Check that a step captured on a fresh solver replays the same result from an unchanged input.
+
+    Releasing an earlier capture that never ran leaves the later capture's result unchanged.
+    """
+    model = _build_contact_scene(device)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
+    contacts = pipeline.contacts()
+    control = model.control()
+    names = ("joint_q", "joint_qd", "body_q", "body_qd")
+
+    def replays(reuse, release_first=False):
+        solver = SolverSteel(model, reuse_kinematics=reuse)
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        if release_first:
+            with wp.ScopedCapture(device) as first:
+                solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+        if release_first:
+            del first
+            gc.collect()
+        outputs = []
+        for _ in range(3):
+            for name in names:
+                output = getattr(state_out, name)
+                output.assign(np.full_like(output.numpy(), np.nan))
+            wp.capture_launch(capture.graph)
+            snapshot = tuple(getattr(state_out, name).numpy().copy() for name in names)
+            for name, value in zip(names, snapshot, strict=True):
+                test.assertTrue(np.all(np.isfinite(value)), f"replay left non-finite {name}")
+            outputs.append(snapshot)
+        return solver, outputs
+
+    _, reference = replays(False)
+    carried_solver, carried = replays(True)
+    test.assertTrue(carried_solver._reuse_kinematics_enabled)
+    for replay in (1, 2):
+        for name, first, later in zip(names, carried[0], carried[replay], strict=True):
+            np.testing.assert_array_equal(later, first, err_msg=f"{name} changed on replay {replay}")
+    _assert_histories_close(test, reference, carried)
+    _, released = replays(False, release_first=True)
+    for replay in range(3):
+        for name, expected, actual in zip(names, reference[replay], released[replay], strict=True):
+            np.testing.assert_array_equal(actual, expected, err_msg=f"{name} differs on replay {replay}")
+
+
+def test_extra_free_joints_carry_the_published_kinematics(test, device):
+    """Carry the kinematics of a FREE joint below another body, or of a second free root, like any other joint.
+
+    Their twists are referenced at their child COMs, as eval_fk's are, so the carried run reproduces the
+    recomputing one, which publishes through eval_fk.
+    """
+    for label, second_parent in (("free child", "root"), ("second free root", "world")):
+        with test.subTest(label):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+            root = builder.add_link(
+                xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+            )
+            other = builder.add_link(
+                xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()),
+                mass=1.0,
+                com=wp.vec3(0.05, -0.03, 0.02),
+                inertia=inertia,
+            )
+            first = builder.add_joint_free(root)
+            second = builder.add_joint_free(other, parent=root if second_parent == "root" else -1)
+            builder.add_articulation([first, second])
+            model = builder.finalize(device=device)
+            joint_qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+            joint_qd[3:6] = (0.0, 1.0, 3.0)
+            joint_qd[6:12] = (0.2, 0.0, 0.1, 3.0, 2.0, 1.0)
+            model.joint_qd.assign(joint_qd)
+            reference_solver, reference = _carry_trajectory(model, 24, reuse=False)
+            carried_solver, carried = _carry_trajectory(model, 24, reuse=True)
+            test.assertFalse(reference_solver.reuse_kinematics)
+            test.assertTrue(carried_solver.reuse_kinematics)
+            _assert_histories_close(test, reference, carried)
+
+
+def test_joint_parent_outside_the_articulation_selects_the_publication(test, device):
+    """Carry joints on a link that no joint places; publish joints on another articulation's link through eval_fk.
+
+    Both publications hold a link that no joint places at rest, so the carry reproduces the generic trajectory
+    even with an input velocity on that link. Another articulation's link twist sits in a per-body buffer that
+    only that articulation writes, so the carry stays off for its joints.
+    """
+    for label in ("free", "fixed then free", "revolute"):
+        for parent_kind in ("jointless", "other articulation"):
+            with test.subTest(label=label, parent=parent_kind):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+                parent = builder.add_link(
+                    xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                if parent_kind == "other articulation":
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                child = builder.add_link(
+                    xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                parent_xform = wp.transform(wp.vec3(0.5, 0.0, 0.0), wp.quat_identity())
+                if label == "free":
+                    joints = [builder.add_joint_free(child, parent=parent)]
+                elif label == "revolute":
+                    joints = [
+                        builder.add_joint_revolute(parent, child, parent_xform=parent_xform, axis=(0.0, 0.0, 1.0))
+                    ]
+                else:
+                    grandchild = builder.add_link(
+                        xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                    )
+                    joints = [
+                        builder.add_joint_fixed(parent, child, parent_xform=parent_xform),
+                        builder.add_joint_free(grandchild, parent=child),
+                    ]
+                builder.add_articulation(joints)
+                # finalize rejects a joint between two articulations unless joint validation is skipped.
+                model = builder.finalize(device=device, skip_validation_joints=parent_kind == "other articulation")
+                if parent_kind == "other articulation":
+                    test.assertFalse(SolverSteel(model, reuse_kinematics=True).reuse_kinematics)
+                    continue
+                body_qd = model.body_qd.numpy()
+                body_qd[parent] = (0.3, -0.2, 0.1, 0.5, 0.0, -0.4)
+                model.body_qd.assign(body_qd)
+                model.joint_qd.assign(np.linspace(0.1, 0.6, model.joint_dof_count, dtype=np.float32))
+                _, reference = _carry_trajectory(model, 24, reuse=False)
+                carried_solver, carried = _carry_trajectory(model, 24, reuse=True)
+                test.assertTrue(carried_solver.reuse_kinematics)
+                _assert_histories_close(test, reference, carried)
+
+
+def test_joint_listed_before_its_parent_selects_the_publication(test, device):
+    """Publish through eval_fk when a joint precedes its parent body's joint; eval_fk places the parent first."""
+    inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+    anchor = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    hinge = wp.transform(wp.vec3(0.5, 0.0, 0.0), wp.quat_identity())
+    # (method, args, kwargs) of the child's joint, then the parent's; body 0 is the parent, body 1 the child.
+    joint_specs = {
+        "free": (("add_joint_free", (1,), {"parent": 0}), ("add_joint_fixed", (-1, 0), {"parent_xform": anchor})),
+        "revolute": (
+            ("add_joint_revolute", (0, 1), {"parent_xform": hinge, "axis": (0.0, 0.0, 1.0)}),
+            ("add_joint_revolute", (-1, 0), {"parent_xform": anchor, "axis": (0.0, 1.0, 0.0)}),
+        ),
+    }
+    for kind, specs in joint_specs.items():
+        for child_first in (False, True):
+            with test.subTest(kind=kind, child_first=child_first):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                # The parent link starts at the origin, away from where its joint places it.
+                builder.add_link(mass=1.0, inertia=inertia)
+                builder.add_link(
+                    xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                ordered = specs if child_first else specs[::-1]
+                builder.add_articulation([getattr(builder, name)(*args, **kwargs) for name, args, kwargs in ordered])
+                model = builder.finalize(device=device)
+                model.joint_qd.assign(np.linspace(0.1, 0.6, model.joint_dof_count, dtype=np.float32))
+                _, reference = _carry_trajectory(model, 8, reuse=False)
+                carried_solver, carried = _carry_trajectory(model, 8, reuse=True)
+                test.assertEqual(carried_solver.reuse_kinematics, not child_first)
+                _assert_histories_close(test, reference, carried)
+
+
+def test_state_notice_validates_its_world_mask(test, device):
+    """Reject a short, host or non-boolean world mask as reset does, whether or not the carry runs."""
+    model = _build_contact_scene(device)
+    state = model.state()
+    bad_masks = (
+        (wp.ones(model.world_count, dtype=wp.bool, device=device), ValueError),
+        (wp.ones(model.world_count + 1, dtype=wp.bool, device="cpu"), ValueError),
+        (wp.ones(model.world_count + 1, dtype=wp.int32, device=device), TypeError),
+    )
+    for reuse in (True, False):
+        solver = SolverSteel(model, reuse_kinematics=reuse)
+        test.assertEqual(solver.reuse_kinematics, reuse)
+        for mask, error in bad_masks:
+            with test.subTest(reuse=reuse, shape=mask.shape, dtype=str(mask.dtype), device=str(mask.device)):
+                with test.assertRaisesRegex(error, "world_mask"):
+                    solver.notify_state_changed(state, world_mask=mask)
+        solver.notify_state_changed(state, world_mask=wp.ones(model.world_count + 1, dtype=wp.bool, device=device))
+
+
+def test_torsion_rollback_drops_the_carried_kinematics(test, device):
+    """A captured step whose torsion status latches rolls its outputs back; the carry must not outlive the rollback."""
+    model = _build_contact_scene(device)
+    set_torsion_radius(model, 0.01)
+    names = ("joint_q", "joint_qd", "body_q", "body_qd")
+
+    def replays(reuse):
+        solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
+        test.assertEqual(solver.reuse_kinematics, reuse)
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+        control = model.control()
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
+        contacts = pipeline.contacts()
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        with wp.ScopedCapture(device) as capture:
+            solver.step(states[0], states[1], control, contacts, 1.0 / 240.0)
+            solver.step(states[1], states[0], control, contacts, 1.0 / 240.0)
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        # A latched error makes both captured steps roll their outputs back to their inputs.
+        solver._device_torsion.work.status.assign(np.array([16], dtype=np.int32))
+        wp.capture_launch(capture.graph)
+        # A masked reset clears the solver-wide status but drops no world's carried terms.
+        solver.reset(states[0], world_mask=wp.zeros(model.world_count + 1, dtype=wp.bool, device=device))
+        outputs = []
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+            outputs.append(tuple(getattr(states[0], name).numpy().copy() for name in names))
+        return outputs
+
+    _assert_histories_close(test, replays(False), replays(True))
+
+
+def test_captured_chain_with_a_refresh_interval_matches_the_recomputing_solver(test, device):
+    """Replay a captured two-step chain whose mass-refresh cadence is baked at capture, carrying against recomputing."""
+    model = _build_contact_scene(device)
+    names = ("joint_q", "joint_qd", "body_q", "body_qd")
+
+    def replays(reuse):
+        solver = SolverSteel(model, reuse_kinematics=reuse, update_mass_matrix_interval=4)
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+        control = model.control()
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
+        contacts = pipeline.contacts()
+        states[0].clear_forces()
+        pipeline.collide(states[0], contacts)
+        with wp.ScopedCapture(device) as capture:
+            solver.step(states[0], states[1], control, contacts, 1.0 / 240.0)
+            solver.step(states[1], states[0], control, contacts, 1.0 / 240.0)
+        outputs = []
+        for _ in range(6):
+            wp.capture_launch(capture.graph)
+            outputs.append(tuple(getattr(states[0], name).numpy().copy() for name in names))
+        return solver, outputs
+
+    _, reference = replays(False)
+    carried_solver, carried = replays(True)
+    test.assertTrue(carried_solver._reuse_kinematics_enabled)
+    _assert_histories_close(test, reference, carried)
+
+
+class TestSteelReusedKinematics(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_reused_kinematics_match_the_recomputed_trajectory,
+    test_reused_kinematics_follow_resets_and_notices,
+    test_reused_kinematics_follow_a_timestep_change,
+    test_captured_step_replays_the_same_result_from_an_unchanged_input,
+    test_extra_free_joints_carry_the_published_kinematics,
+    test_joint_parent_outside_the_articulation_selects_the_publication,
+    test_joint_listed_before_its_parent_selects_the_publication,
+    test_state_notice_validates_its_world_mask,
+    test_torsion_rollback_drops_the_carried_kinematics,
+    test_captured_chain_with_a_refresh_interval_matches_the_recomputing_solver,
+):
+    add_function_test(TestSteelReusedKinematics, _fn.__name__, _fn, devices=cuda_devices)
+
+
+class TestSteelSplitKinematics(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelSplitKinematics,
+    "test_split_kinematics_match_the_fused_fk_id_kernel",
+    test_split_kinematics_match_the_fused_fk_id_kernel,
+    devices=get_test_devices(),
+)
+
+
 def _build_chains_on_boxes(device):
     """Two driven, limited chains, one resting on a free box, and a lone box, in two worlds."""
     world = newton.ModelBuilder()
@@ -1536,7 +2190,7 @@ def _row_phase_rollout(model, *, reference=None, capture=False, **options):
 
     solver._launch_mf_gs_phase = record_phase
     # Ordered contacts and rows, so separate rollouts can be compared bit for bit.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, next_state, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -1647,7 +2301,7 @@ def test_pair_cache_selection(test, device):
     test.assertTrue(_use_mfgs_pair_cache(1024, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     test.assertFalse(_use_mfgs_pair_cache(3072, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     model = _build_chains_on_boxes(device)
-    options = {"articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
+    options = {"enable_joint_limits": False, "articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
     test.assertTrue(SolverSteel(model, **options)._mfgs_pair_cache)
     for excluded in (
         {"row_schedule": "phased"},
@@ -1680,6 +2334,479 @@ add_function_test(
     test_pair_cache_selection,
     devices=get_cuda_test_devices(),
 )
+
+
+def test_velocity_limit_pass_visits_every_active_row(test, device):
+    """Project velocity-limit rows at the first and last dense rows and between contacts, and skip inactive rows.
+
+    The pass walks only the span of each world's velocity-limit rows, so this places them at the span's ends.
+    """
+    # More than 32 rows, so each lane's span scan takes a second stride.
+    rows, dofs = 40, 12
+    contact, friction, vlim = (
+        steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT,
+        steel_kernels.PGS_CONSTRAINT_TYPE_FRICTION,
+        steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
+    )
+    layouts = {
+        "first": [0, 1],
+        "last": [38, 39],
+        "between_contacts": [3, 10, 17, 33],
+        # Rows 5 and 37 share a lane, which must keep the later row as its upper bound.
+        "same_lane": [5, 37],
+        "none": [],
+    }
+    worlds = len(layouts)
+    types = np.full((worlds, rows), steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_LIMIT, np.int32)
+    parents = np.full((worlds, rows), -1, np.int32)
+    counts = np.full(worlds, rows - 2, np.int32)
+    for w, vlim_rows in enumerate(layouts.values()):
+        # Whole contact triplets clear of the velocity-limit rows, since friction also writes its sibling's impulse.
+        start = 0
+        for _ in range(5):
+            while set(range(start, start + 3)) & set(vlim_rows):
+                start += 1
+            types[w, start] = contact
+            types[w, start + 1 : start + 3] = friction
+            parents[w, start + 1 : start + 3] = start
+            start += 3
+        types[w, vlim_rows] = vlim
+        if vlim_rows and vlim_rows[-1] >= rows - 2:
+            counts[w] = rows
+        else:
+            # An inactive row past the world's count is never visited.
+            types[w, rows - 1] = vlim
+    rng = np.random.default_rng(5)
+    J = rng.normal(size=(worlds, rows, dofs)).astype(np.float32)
+    Y = (0.5 * J).astype(np.float32)
+    diag = (np.einsum("wrd,wrd->wr", J, Y) + 1.0e-3).astype(np.float32)
+    rhs = np.full((worlds, rows), -0.5, np.float32)
+    # The inactive row is strongly violated, so visiting it would change the output velocity.
+    rhs[:, rows - 1] = -100.0
+    # The same worlds with the inactive row retyped give the velocity of a solve that skips it.
+    types_without_inactive = types.copy()
+    types_without_inactive[counts < rows, rows - 1] = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+    # A visit overwrites the impulse with a non-negative one, so a row left at -1 was skipped.
+    initial_impulses = np.where(types == vlim, -1.0, 0.0).astype(np.float32)
+    initial_impulses[np.arange(rows) >= counts[:, None]] = 0.0
+    mu = np.where(types == friction, 0.5, 0.0).astype(np.float32)
+    v_in = rng.normal(size=worlds * dofs).astype(np.float32)
+    for shared_metadata, pair_cache in ((True, False), (False, False), (False, True)):
+        kernel = _get_pgs_solve_mf_gs_kernel(
+            rows,
+            1,
+            dofs,
+            wp.get_device(device).arch,
+            has_dense_velocity_limit_rows=True,
+            shared_metadata=shared_metadata,
+            pair_cache=pair_cache,
+        )
+
+        def arr(value, dtype=float):
+            return wp.array(value, dtype=dtype, device=device)
+
+        def zeros(shape, dtype=float):
+            return wp.zeros(shape, dtype=dtype, device=device)
+
+        lam, v = [], []
+        for row_types in (types, types_without_inactive):
+            impulses = arr(initial_impulses)
+            v_out = arr(v_in)
+            wp.launch_tiled(
+                kernel,
+                dim=[worlds],
+                inputs=[
+                    arr(counts, int),
+                    arr(np.arange(worlds * dofs, dtype=np.int32).reshape(worlds, dofs), int),
+                    arr(rhs),
+                    arr(diag),
+                    impulses,
+                    arr(J),
+                    arr(Y),
+                    arr(row_types, int),
+                    arr(parents, int),
+                    arr(mu),
+                    *(zeros((worlds, rows)) for _ in range(5)),
+                    zeros(worlds, int),
+                    zeros(worlds, int),
+                    zeros((worlds, 4), int),
+                    zeros((worlds, 1)),
+                    *(zeros((worlds, 1, 6)) for _ in range(4)),
+                    zeros((worlds, 1)),
+                    arr(np.ones((worlds, rows), np.float32)),
+                    zeros((worlds, 1)),
+                    arr(np.full((worlds, rows), -1, np.int32), int),
+                    zeros((worlds, rows)),
+                    zeros((worlds, rows)),
+                    zeros((worlds, 1)),
+                    # Nesterov momentum history: off.
+                    zeros((1, 1)),
+                    1,
+                    1.0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                outputs=[v_out],
+                block_dim=32,
+                device=device,
+            )
+            lam.append(impulses.numpy())
+            v.append(v_out.numpy().reshape(worlds, dofs))
+        for w, (name, vlim_rows) in enumerate(layouts.items()):
+            with test.subTest(shared_metadata=shared_metadata, pair_cache=pair_cache, layout=name):
+                test.assertTrue(np.all(lam[0][w, vlim_rows] >= 0.0))
+                test.assertFalse(np.any(lam[0][w, counts[w] :]))
+                np.testing.assert_array_equal(v[0][w], v[1][w])
+
+
+class TestSteelMatrixFreeVelocityLimitPass(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelMatrixFreeVelocityLimitPass,
+    "test_velocity_limit_pass_visits_every_active_row",
+    test_velocity_limit_pass_visits_every_active_row,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_momentum_early_exit_returns_a_converged_velocity(test, device):
+    """Stop a momentum solve only when the velocity it returns satisfies its bilateral rows.
+
+    A stationary sweep may still owe the dense velocity rebuild, which can move the velocity off the rows.
+    """
+    # The mass ratio makes plain sweeps slow.
+    inverse_mass = np.array([0.2, 25.0, 2.0])
+    v_in = np.array([25.0, 3.0, -12.0])
+    # Without free-body rows the dense rows determine the velocity; a free body falling onto the ground
+    # adds a contact row, which selects the mixed velocity update.
+    for free_body, deferred in ((False, False), (False, True), (True, False)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, 60, free_body, deferred=deferred)
+        with test.subTest(free_body=free_body, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 5.0e-5)
+            if free_body:
+                test.assertEqual(v[5], 0.0)
+            else:
+                # The returned velocity is the one this launch's impulses produce.
+                v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+                test.assertLess(np.abs(v[:3] - v_impulses).max(), 1.0e-5)
+
+
+def test_momentum_continues_from_a_rebuilt_velocity(test, device):
+    """Resume a momentum solve from a rebuilt velocity and settle well within the sweep budget.
+
+    In both chains a stationary sweep owes a rebuild that moves the velocity. The first stalls if the next sweep
+    extrapolates that repair; the second if later sweeps go on from velocities that were not rebuilt.
+    """
+    chains = (([1.0, 2.0, 1.0], [1.0, 2.0, 3.0]), ([1.0, 0.5, 1.0], [3.0, 2.0, 1.0]))
+    for (inverse_mass, v_in), deferred in itertools.product(chains, (False, True)):
+        v, impulses = _solve_momentum_chain(device, np.array(inverse_mass), np.array(v_in), 60, deferred=deferred)
+        # A solve that stops before its last sweep returns the same state for any larger budget.
+        v_short, impulses_short = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), 30, deferred=deferred
+        )
+        with test.subTest(inverse_mass=inverse_mass, v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 1.0e-6)
+            np.testing.assert_array_equal(v_short, v)
+            np.testing.assert_array_equal(impulses_short, impulses)
+
+
+def test_momentum_accuracy_holds_as_the_budget_grows(test, device):
+    """Keep a momentum solve that cycles on rounding at its accuracy however many sweeps it is given.
+
+    The chain never makes a stationary sweep, so the dense rebuild must keep its velocity on the impulses' own.
+    """
+    inverse_mass = np.array([2.0, 2.0, 0.5])
+    v_in = np.array([5.0, 0.0, 6.0])
+    for iterations, deferred in itertools.product((60, 150), (False, True)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, iterations, deferred=deferred)
+        with test.subTest(iterations=iterations, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 2.0e-6)
+            v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
+
+
+def test_momentum_solve_at_the_rounding_floor_keeps_its_budget(test, device):
+    """Keep sweeping a momentum solve that has reached the rounding floor until it is stationary or out of sweeps.
+
+    The skewed rows leave the floor again after reaching it; the free DOF, which no row touches, scales the floor.
+    """
+    skew = np.array([[1.0, 0.0], [np.cos(0.04), np.sin(0.04)]])
+    mimic = np.array([[1.0, -1.0, 0.0, 0.0], [0.0, -1.0, 1.0, 0.0]])
+    cases = (
+        (skew, [2.0, 0.5], [1.0, 2.0], 1024),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 0.0], 300),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 10.0], 300),
+    )
+    for (J, inverse_mass, v_in, iterations), deferred in itertools.product(cases, (False, True)):
+        v, impulses = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), iterations, J=J, deferred=deferred
+        )
+        with test.subTest(J=J.tolist(), v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(J @ v[: len(v_in)]).max(), 2.0e-5)
+            v_impulses = np.array(v_in) + (J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[: len(v_in)] - v_impulses).max(), 2.0e-6)
+
+
+def test_small_momentum_solve_stops_at_its_fixed_point(test, device):
+    """The three-slider drive reaches the same fixed point with idle DOFs or independent copies in its world."""
+    for drives, idle in ((1, 0), (1, 30), (17, 0)):
+        with test.subTest(drives=drives, idle=idle):
+            J = np.pad(np.kron(np.eye(drives), _CHAIN_J), ((0, 0), (0, idle)))
+            mass = np.pad(np.tile([2.0, 2.0, 0.5], drives), (0, idle), constant_values=1.0)
+            entry = np.pad(np.tile([5.0, 0.0, 6.0], drives), (0, idle))
+            v_short, impulses_short = _solve_momentum_chain(device, mass, entry, 30, J=J)
+            v, impulses = _solve_momentum_chain(device, mass, entry, 150, J=J)
+            np.testing.assert_array_equal(v, v_short)
+            np.testing.assert_array_equal(impulses, impulses_short)
+            test.assertEqual(np.abs(J @ v[: J.shape[1]]).max(), 0.0)
+
+
+def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
+    """Keep eight adjacent equalities accurate as a larger sweep budget approaches convergence."""
+    inverse_mass = np.array([0.25, 0.5, 0.25, 2, 4, 2, 16, 0.5, 8])
+    entry = np.array([10, -8, 6, -10, 9, 2, 4, 6, -7])
+    J = np.diff(np.eye(len(entry)), axis=0)
+    for deferred, iterations in itertools.product((False, True), (96, 256, 512)):
+        with test.subTest(deferred=deferred, iterations=iterations):
+            v, _ = _solve_momentum_chain(device, inverse_mass, entry, iterations, J=J, deferred=deferred)
+            test.assertLess(np.abs(J @ v[: len(entry)]).max(), 2.0e-5)
+
+
+def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
+    """A velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
+
+    The rebuild never sums velocity-limit rows, so a limit spanning the world does not make its response dense.
+    """
+    for drives in (16, 17):
+        J = np.kron(np.eye(drives), _CHAIN_J)
+        mass = np.tile([2.0, 2.0, 0.5], drives)
+        entry = np.tile([5.0, 0.0, 6.0], drives)
+        with test.subTest(drives=drives):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
+            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+            np.testing.assert_array_equal(v_limit, v)
+            np.testing.assert_array_equal(impulses_limit, impulses)
+
+
+# Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
+_CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
+# Padded (rows, dofs) capacities of the momentum sweep tests, so that they compile two kernels: one within a warp,
+# which keeps the eager rebuild at compile time, and one wide enough to defer it.
+_MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
+
+
+def _solve_momentum_chain(
+    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+):
+    """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
+
+    ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
+    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends one never-active limit row on all DOFs.
+    """
+    connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
+    chain_rows, n = J.shape
+    idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
+    rows = chain_rows + idle_dofs + int(velocity_limit is True)
+    used_dofs = n + 6 * free_body + idle_dofs
+    # Rows past the world's count are never visited, and padded DOFs map to no velocity.
+    row_capacity, dofs = next((r, d) for r, d in _MOMENTUM_CAPACITIES if rows <= r and used_dofs <= d)
+
+    def arr(value, dtype=float):
+        return wp.array(np.asarray(value), dtype=dtype, device=device)
+
+    def zeros(shape, dtype=float):
+        return wp.zeros(shape, dtype=dtype, device=device)
+
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        row_capacity,
+        1,
+        dofs,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=velocity_limit is not None,
+        shared_metadata=True,
+        nesterov_momentum=True,
+    )
+    world_J, world_Y = np.zeros((1, row_capacity, dofs)), np.zeros((1, row_capacity, dofs))
+    world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
+    if deferred:
+        block = np.eye(idle_dofs) + 1 / idle_dofs
+        idle = slice(used_dofs - idle_dofs, used_dofs)
+        block_rows = slice(chain_rows, chain_rows + idle_dofs)
+        world_J[0, block_rows, idle], world_Y[0, block_rows, idle] = block, block
+    row_types = np.full((1, row_capacity), connect, np.int32)
+    rhs = np.zeros((1, row_capacity), np.float32)
+    if velocity_limit is True:
+        world_J[0, rows - 1, :n], world_Y[0, rows - 1, :n] = 1.0, inverse_mass
+        row_types[0, rows - 1] = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        rhs[0, rows - 1] = 1.0e6
+    velocity = np.zeros(dofs)
+    velocity[:n] = v_in
+    dof_indices = np.full((1, dofs), -1, np.int32)
+    dof_indices[0, :used_dofs] = np.arange(used_dofs)
+    meta = np.zeros((1, 4), np.int32)
+    J_a, MiJt_a = np.zeros((1, 1, 6)), np.zeros((1, 1, 6))
+    if free_body:
+        velocity[5] = -1.0
+        J_a[0, 0, 2], MiJt_a[0, 0, 2] = 1.0, 0.5
+        meta[0] = (3 << 16) | 0xFFFF, np.float32(2.0).view(np.int32), 0, contact | (-1 << 8)
+    impulses = zeros((1, row_capacity))
+    v_out = arr(velocity.astype(np.float32))
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            arr([rows], int),
+            arr(dof_indices, int),
+            arr(rhs),
+            arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
+            impulses,
+            arr(world_J.astype(np.float32)),
+            arr(world_Y.astype(np.float32)),
+            arr(row_types, int),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            *(zeros((1, row_capacity)) for _ in range(5)),
+            arr([int(free_body)], int),
+            arr([int(free_body)], int),
+            arr(meta, int),
+            zeros((1, 1)),
+            arr(J_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            arr(MiJt_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            zeros((1, 1)),
+            arr(np.ones((1, row_capacity), np.float32)),
+            zeros((1, 1)),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            zeros((1, row_capacity)),
+            zeros((1, 1)),
+            zeros((1, 2 * (row_capacity + 1))),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return v_out.numpy().astype(np.float64), impulses.numpy()[0, :chain_rows].astype(np.float64)
+
+
+class TestSteelMatrixFreeMomentumExit(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_early_exit_returns_a_converged_velocity",
+    test_momentum_early_exit_returns_a_converged_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_continues_from_a_rebuilt_velocity",
+    test_momentum_continues_from_a_rebuilt_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_accuracy_holds_as_the_budget_grows",
+    test_momentum_accuracy_holds_as_the_budget_grows,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_solve_at_the_rounding_floor_keeps_its_budget",
+    test_momentum_solve_at_the_rounding_floor_keeps_its_budget,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_small_momentum_solve_stops_at_its_fixed_point",
+    test_small_momentum_solve_stops_at_its_fixed_point,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_chain_keeps_accuracy_at_intermediate_budgets",
+    test_momentum_chain_keeps_accuracy_at_intermediate_budgets,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve",
+    test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_world_row_slot_reservation_matches_prefix_sums(test, device):
+    """Give each element its world's counter plus the earlier row counts of that world, in world-element order.
+
+    Worlds hold no elements, a few, exactly one warp's worth, and more than the largest block.
+    """
+    rng = np.random.default_rng(11)
+    sizes = [0, 3, 32, 33, 0, 1500, 7]
+    starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int32)
+    element_count = int(starts[-1])
+    # Elements are listed per world in a shuffled element-id order, as the solver's world indices are.
+    elements = rng.permutation(element_count).astype(np.int32)
+    counts = rng.integers(0, 7, element_count).astype(np.int32)
+    counters = rng.integers(0, 50, len(sizes)).astype(np.int32)
+    expected_cursor = np.empty(element_count, np.int32)
+    expected_counters = counters.copy()
+    for world, (lo, hi) in enumerate(itertools.pairwise(starts)):
+        for i in range(lo, hi):
+            expected_cursor[elements[i]] = expected_counters[world]
+            expected_counters[world] += counts[elements[i]]
+    inputs = [wp.array(starts, dtype=int, device=device), wp.array(elements, dtype=int, device=device)]
+    # The solver launches only the worlds that have elements.
+    listed_worlds = wp.array(np.flatnonzero(sizes), dtype=int, device=device)
+    for block_dim in (32, 256, 1024) if wp.get_device(device).is_cuda else (None,):
+        cursor = wp.array(counts, dtype=int, device=device)
+        world_counters = wp.array(counters, dtype=int, device=device)
+        if block_dim is None:
+            wp.launch(
+                steel_kernels.reserve_world_row_slots_serial,
+                dim=len(sizes),
+                inputs=inputs,
+                outputs=[world_counters, cursor],
+                device=device,
+            )
+        else:
+            wp.launch_tiled(
+                steel_kernels.reserve_world_row_slots,
+                dim=[listed_worlds.shape[0]],
+                inputs=[listed_worlds, *inputs],
+                outputs=[world_counters, cursor],
+                block_dim=block_dim,
+                device=device,
+            )
+        np.testing.assert_array_equal(cursor.numpy(), expected_cursor, err_msg=f"block_dim={block_dim}")
+        np.testing.assert_array_equal(world_counters.numpy(), expected_counters, err_msg=f"block_dim={block_dim}")
+
+
+class TestSteelWorldRowSlotReservation(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelWorldRowSlotReservation,
+    "test_world_row_slot_reservation_matches_prefix_sums",
+    test_world_row_slot_reservation_matches_prefix_sums,
+    devices=get_test_devices(),
+)
+
 
 if __name__ == "__main__":
     unittest.main()

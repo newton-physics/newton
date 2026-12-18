@@ -4,6 +4,7 @@
 """Mass-matrix assembly, diagonal mass, refresh cadence and model notifications of SolverSteel."""
 
 import gc
+import math
 import unittest
 import weakref
 
@@ -188,7 +189,7 @@ def _run_star(model, solver, steps, *, contacts=False):
     state_0.joint_qd.assign(np.tile(np.linspace(0.1, -0.1, size, dtype=np.float32), model.world_count))
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     control = model.control()
-    pipeline = newton.CollisionPipeline(model, deterministic=True) if contacts else None
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN) if contacts else None
     collision = pipeline.contacts() if contacts else None
     history = []
     for _ in range(steps):
@@ -217,33 +218,42 @@ _DENSE_LOOP_KERNELS = {
 
 def test_fixed_base_sibling_branches_detect_diagonal_mass_topology(test, device):
     """Detect independent fixed-base branches, and keep coupled topologies off the diagonal path."""
-    solver = SolverSteel(_build_fixed_base_star_model(device), articulation_constraint_max=16)
+    solver = SolverSteel(
+        _build_fixed_base_star_model(device), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(solver._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(solver._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(solver._sparse_mass_matrix_size)
     # A serial chain couples every DOF, and pinned kernels disable the selection.
-    chain = SolverSteel(_build_chain_model(device, num_links=3), articulation_constraint_max=16)
+    chain = SolverSteel(
+        _build_chain_model(device, num_links=3), enable_joint_limits=False, articulation_constraint_max=16
+    )
     test.assertEqual(chain._diagonal_mass_sizes, frozenset())
     pinned = _star_solver(
-        _build_fixed_base_star_model(device), {"cholesky_kernel": "loop"}, articulation_constraint_max=16
+        _build_fixed_base_star_model(device),
+        {"cholesky_kernel": "loop"},
+        enable_joint_limits=False,
+        articulation_constraint_max=16,
     )
     test.assertEqual(pinned._diagonal_mass_sizes, frozenset())
     # The DOFs of one multi-DOF joint are coupled.
-    ball = SolverSteel(_build_fixed_base_star_model(device, num_branches=4, ball_branch=True))
+    ball = SolverSteel(
+        _build_fixed_base_star_model(device, num_branches=4, ball_branch=True), enable_joint_limits=False
+    )
     test.assertEqual(ball._diagonal_mass_sizes, frozenset())
 
 
 def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
     """Match the dense reference while selecting independent branch solves."""
     model = _build_fixed_base_star_model(device)
-    optimized = SolverSteel(model, articulation_constraint_max=16)
+    optimized = SolverSteel(model, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertEqual(optimized._diagonal_mass_sizes, frozenset((16,)))
     test.assertTrue(optimized._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(optimized._cholesky_kernels_by_size[16])
     test.assertIsNone(optimized._triangular_solve_kernels_by_size[16])
     test.assertIsNone(optimized._hinv_jt_kernels_by_size[16])
 
-    reference = _star_solver(model, _DENSE_LOOP_KERNELS, articulation_constraint_max=16)
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, enable_joint_limits=False, articulation_constraint_max=16)
     test.assertFalse(reference._execution_plan.use_diagonal_mass(16))
     test.assertIsNone(reference._sparse_mass_matrix_size)
 
@@ -302,7 +312,13 @@ def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     runs = []
     for skip in (False, True):
         model = _build_fixed_base_star_model(device, num_branches=3, ground=True)
-        solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, articulation_constraint_max=64)
+        solver = SolverSteel(
+            model,
+            enable_joint_limits=False,
+            enable_sleeping=True,
+            sleep_quiet_time=0.05,
+            articulation_constraint_max=64,
+        )
         test.assertTrue(solver._execution_plan.use_diagonal_mass(3))
         solver._sleeping.skip_dynamics = skip
         pipeline = newton.CollisionPipeline(model)
@@ -432,19 +448,48 @@ def _run_trajectory(model, solver, num_steps):
 
 
 def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"):
-    """Refresh every articulation's factorization on every ``interval``-th step only."""
-    model = _build_model(device)
-    solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=2)
+    """Keep eager and captured refresh masks on cadence, including a selected-world reset."""
+    model = _build_model(device, ground=False)
+    for interval in (-1, 0, 2**31, 2**32 + 1):
+        with test.subTest(interval=interval), test.assertRaisesRegex(ValueError, "update_mass_matrix_interval"):
+            SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+
+    boundary_solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=2**31 - 1)
+    boundary_state = _make_initial_state(model)
+    boundary_out = model.state()
+    boundary_control = model.control()
+    boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+    boundary_solver._mass_update_phase.fill_(2**31 - 2)
+    for expected in ([0, 0], [1, 1]):
+        boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+        test.assertEqual(boundary_solver._mass_update_mask.numpy().tolist(), expected)
+
+    solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=4)
     state_0 = _make_initial_state(model)
     state_1 = model.state()
-    pipeline = newton.CollisionPipeline(model)
-    contacts = pipeline.contacts()
     control = model.control()
-    for step_index, expected in enumerate(([1, 1], [0, 0], [1, 1], [0, 0])):
-        pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, control, contacts, DT)
+    for step_index, expected in enumerate(([1, 1], [0, 0], [0, 0], [0, 0], [1, 1])):
+        solver.step(state_0, state_1, control, None, DT)
         state_0, state_1 = state_1, state_0
         test.assertEqual(solver._mass_update_mask.numpy().tolist(), expected, f"step {step_index}")
+
+    if wp.get_device(device).is_cuda:
+        # Capture a reuse step at phase 1; capture itself does not advance the device phase.
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, control, None, DT)
+        masks = []
+        for _ in range(5):
+            wp.capture_launch(capture.graph)
+            masks.append(solver._mass_update_mask.numpy().tolist())
+        test.assertEqual(masks, [[0, 0], [0, 0], [0, 0], [1, 1], [0, 0]])
+
+        # Only world 0 requests an extra refresh at phase 2; the shared cadence continues.
+        solver.reset(state_0, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
+        masks = []
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+            masks.append(solver._mass_update_mask.numpy().tolist())
+        test.assertEqual(masks, [[1, 0], [0, 0], [1, 1]])
 
 
 def test_stale_factorization_stays_close_to_interval_one(test, device, solve_mode="serial"):
@@ -491,38 +536,46 @@ def test_timestep_change_forces_a_refresh(test, device, solve_mode="serial"):
 
 
 def test_captured_two_substep_replay_matches_eager(test, device, solve_mode="serial"):
-    """Replay two captured substeps, including the first-step allocations, like eager stepping."""
-    graph_model = _build_model(device, ground=False)
-    eager_model = _build_model(device, ground=False)
-    graph_solver = SolverSteel(graph_model, solve_mode=solve_mode, update_mass_matrix_interval=2)
-    eager_solver = SolverSteel(eager_model, solve_mode=solve_mode, update_mass_matrix_interval=2)
-    graph_a, graph_b = _make_initial_state(graph_model), graph_model.state()
-    eager_a, eager_b = _make_initial_state(eager_model), eager_model.state()
-    graph_control, eager_control = graph_model.control(), eager_model.control()
+    """Match eager refreshes with first-use capture and with a graph shorter than the refresh interval."""
+    for interval, warmup_steps in ((2, 0), (4, 2)):
+        graph_model = _build_model(device, ground=False)
+        eager_model = _build_model(device, ground=False)
+        graph_solver = SolverSteel(graph_model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+        eager_solver = SolverSteel(eager_model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+        graph_a, graph_b = _make_initial_state(graph_model), graph_model.state()
+        eager_a, eager_b = _make_initial_state(eager_model), eager_model.state()
+        graph_control, eager_control = graph_model.control(), eager_model.control()
 
-    def two_substeps(solver, state_in, state_out, control):
-        for _ in range(2):
-            solver.step(state_in, state_out, control, None, DT)
-            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
-                wp.copy(getattr(state_in, name), getattr(state_out, name))
+        def two_substeps(solver, state_in, state_out, control):
+            for _ in range(2):
+                solver.step(state_in, state_out, control, None, DT)
+                for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    wp.copy(getattr(state_in, name), getattr(state_out, name))
 
-    # The very first launches of graph_solver happen inside the capture.
-    with wp.ScopedCapture(device) as capture:
-        two_substeps(graph_solver, graph_a, graph_b, graph_control)
-    for _ in range(64):
-        wp.capture_launch(capture.graph)
-        two_substeps(eager_solver, eager_a, eager_b, eager_control)
-    for name in ("joint_q", "joint_qd"):
-        captured = getattr(graph_a, name).numpy()
-        test.assertTrue(np.isfinite(captured).all(), f"{name} became non-finite under graph replay")
-        np.testing.assert_allclose(captured, getattr(eager_a, name).numpy(), rtol=0.0, atol=2.0e-6, err_msg=name)
-
-
-def test_mass_refresh_has_no_obsolete_limit_count_state(test, device, solve_mode="serial"):
-    """Keep no per-step joint-limit count state for the mass refresh."""
-    solver = SolverSteel(_build_model(device, ground=False), solve_mode=solve_mode)
-    for attribute in ("aug_limit_counts", "aug_prev_limit_counts", "limit_change_mask"):
-        test.assertFalse(hasattr(solver, attribute), f"obsolete mass-refresh state {attribute!r} was restored")
+        # The second case warms up steps 0 and 1, then captures only reuse steps 2 and 3.
+        for _ in range(warmup_steps // 2):
+            two_substeps(graph_solver, graph_a, graph_b, graph_control)
+            two_substeps(eager_solver, eager_a, eager_b, eager_control)
+        if warmup_steps:
+            # A deliberate configuration jump makes a permanently stale factorization diverge clearly.
+            joint_q = np.tile(np.asarray(INITIAL_JOINT_Q, dtype=np.float32) + np.asarray([0.8, -1.0, 0.6]), 2)
+            graph_a.joint_q.assign(joint_q)
+            eager_a.joint_q.assign(joint_q)
+        with wp.ScopedCapture(device) as capture:
+            two_substeps(graph_solver, graph_a, graph_b, graph_control)
+        for reset in (False, True):
+            if reset:
+                graph_solver.reset(graph_a)
+                eager_solver.reset(eager_a)
+            for _ in range(4 if reset else 64):
+                wp.capture_launch(capture.graph)
+                two_substeps(eager_solver, eager_a, eager_b, eager_control)
+            for name in ("joint_q", "joint_qd"):
+                captured = getattr(graph_a, name).numpy()
+                test.assertTrue(np.isfinite(captured).all(), f"{name} became non-finite under graph replay")
+                np.testing.assert_allclose(
+                    captured, getattr(eager_a, name).numpy(), rtol=0.0, atol=2.0e-6, err_msg=name
+                )
 
 
 class TestSteelMassUpdateInterval(unittest.TestCase):
@@ -535,7 +588,6 @@ for _name in (
     "test_model_change_request_refreshes_a_reuse_step",
     "test_timestep_change_forces_a_refresh",
     "test_captured_two_substep_replay_matches_eager",
-    "test_mass_refresh_has_no_obsolete_limit_count_state",
 ):
     serial_devices = devices if _name == "test_captured_two_substep_replay_matches_eager" else get_test_devices()
     add_function_test(TestSteelMassUpdateInterval, _name, globals()[_name], devices=serial_devices)
@@ -1406,6 +1458,55 @@ add_function_test(
     TestSteelResponseDiagonal,
     "test_tiled_response_diagonal_matches_dense_reference",
     test_tiled_response_diagonal_matches_dense_reference,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_trisolve_past_shared_memory_falls_back_to_loop(test, device):
+    """Solve a chain whose tiled triangular solve exceeds shared memory with the per-articulation kernel."""
+    # The smallest chain whose float32 factor alone exceeds the device's per-block limit.
+    dofs = math.isqrt(int(device.max_shared_memory_per_block) // 4) + 1
+    builder = newton.ModelBuilder()
+    no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+    parent, joints = -1, []
+    for i in range(dofs):
+        link = builder.add_link(xform=wp.transform((0.05 * i + 0.025, 0.0, 2.0), wp.quat_identity()))
+        builder.add_shape_box(link, hx=0.025, hy=0.01, hz=0.01, cfg=no_collision)
+        joints.append(
+            builder.add_joint_revolute(
+                parent,
+                link,
+                axis=(0.0, 1.0, 0.0) if i % 2 == 0 else (0.0, 0.0, 1.0),
+                parent_xform=wp.transform((0.0, 0.0, 2.0) if parent < 0 else (0.025, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((-0.025, 0.0, 0.0), wp.quat_identity()),
+            )
+        )
+        parent = link
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, f"trisolve_kernel='tiled' .* DOF size {dofs}"):
+        _star_solver(model, {"trisolve_kernel": "tiled"}, enable_joint_limits=False)
+    results = []
+    for overrides in ({}, {"trisolve_kernel": "loop"}):
+        solver = _star_solver(model, overrides, enable_joint_limits=False)
+        test.assertFalse(solver._execution_plan.use_tiled_trisolve(dofs))
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+        results.append(state_1.joint_qd.numpy())
+    test.assertTrue(np.all(np.isfinite(results[0])))
+    test.assertGreater(float(np.max(np.abs(results[0]))), 0.0)
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+class TestSteelTriangularSolve(unittest.TestCase):
+    pass
+
+
+# The tiled triangular solve runs on CUDA only.
+add_function_test(
+    TestSteelTriangularSolve,
+    "test_trisolve_past_shared_memory_falls_back_to_loop",
+    test_trisolve_past_shared_memory_falls_back_to_loop,
     devices=get_cuda_test_devices(),
 )
 
