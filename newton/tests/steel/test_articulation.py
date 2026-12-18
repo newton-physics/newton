@@ -5549,6 +5549,71 @@ def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, 
     np.testing.assert_array_equal(np.asarray(captured), fresh[1::2, 0])
 
 
+def _spinning_slider(device, joint_q=None):
+    """A hub turning about z on a fixed base, with a radial slider; with sleeping at loose thresholds."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -9.81))
+    base = b.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.01, 0.01, 0.01])))
+    hub = b.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.01, 0.01, 0.02])))
+    slider = b.add_link(mass=0.5, inertia=wp.mat33(np.diag([0.002, 0.002, 0.002])))
+    joints = [b.add_joint_fixed(-1, base), b.add_joint_revolute(base, hub, axis=(0.0, 0.0, 1.0))]
+    joints.append(
+        b.add_joint_prismatic(
+            hub, slider, parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity()), axis=(1.0, 0.0, 0.0)
+        )
+    )
+    b.add_articulation(joints)
+    model = b.finalize(device=device)
+    if joint_q is None:
+        model.joint_qd.assign(np.array([1.0, 0.0], dtype=np.float32))
+    else:
+        model.joint_q.assign(joint_q)
+    solver = SolverSteel(
+        model,
+        iterations=1,
+        update_mass_matrix_interval=1,
+        velocity_terms_theta=0.5,
+        enable_sleeping=True,
+        sleep_quiet_time=0.02,
+        sleep_linear_threshold=0.5,
+        sleep_angular_threshold=1.5,
+    )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    return model, solver, state_0, state_1
+
+
+def test_velocity_terms_theta_drops_the_correction_when_sleep_freezes(test, device):
+    """Drop the delayed correction of an articulation that sleeping freezes, so a wake on the next step predicts
+    from the frozen state.
+
+    A slowly spinning hub with a radial slider stores a correction from its centrifugal motion, then falls asleep;
+    the freeze discards that motion. ``joint_f`` wakes it on the next step without a velocity write, so the step
+    matches a fresh solver started from the frozen state.
+    """
+    dt = 0.005
+    model, solver, state_0, state_1 = _spinning_slider(device)
+    control = model.control()
+    for _ in range(40):
+        correction = solver._ivt_buffers["lag_acc"].numpy().copy()
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+        if not solver._sleeping.body_awake.numpy().any():
+            break
+    test.assertFalse(solver._sleeping.body_awake.numpy().any())
+    test.assertGreater(float(np.abs(correction).max()), 1.0e-3)
+    np.testing.assert_array_equal(state_0.joint_qd.numpy(), [0.0, 0.0])
+    joint_f = np.array([0.0, 2.0], dtype=np.float32)
+    control.joint_f.assign(joint_f)
+    solver.step(state_0, state_1, control, None, dt)
+    test.assertTrue(solver._sleeping.body_awake.numpy().all())
+
+    fresh_model, fresh, fresh_0, fresh_1 = _spinning_slider(device, state_0.joint_q.numpy())
+    fresh_control = fresh_model.control()
+    fresh_control.joint_f.assign(joint_f)
+    fresh.step(fresh_0, fresh_1, fresh_control, None, dt)
+    np.testing.assert_array_equal(state_1.joint_qd.numpy(), fresh_1.joint_qd.numpy())
+
+
 _RH_L, _RH_R = 0.2, 0.02  # rhombus bar half length and capsule radius [m]
 
 
@@ -5724,6 +5789,12 @@ add_function_test(
     TestSteelVelocityTermsTheta,
     "test_velocity_terms_theta_reset_drops_the_delayed_correction",
     test_velocity_terms_theta_reset_drops_the_delayed_correction,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_drops_the_correction_when_sleep_freezes",
+    test_velocity_terms_theta_drops_the_correction_when_sleep_freezes,
     devices=get_test_devices(),
 )
 add_function_test(
