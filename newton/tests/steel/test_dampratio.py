@@ -163,6 +163,29 @@ def test_ball_drive_with_its_first_axis_off_consumes_the_ratio(test, device):
     np.testing.assert_allclose(resolved[1], resolved[0], rtol=1e-5)
 
 
+def test_negative_damping_keeps_the_ratio_consumed(test, device):
+    """Keep the consumed placeholder nonpositive when the axis it copies has negative damping."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    xml = """<mujoco><worldbody><body name="root" pos="0 0 1"><joint name="r" type="ball"/>
+    <geom type="box" size="0.1 0.15 0.2" pos="0.05 0 0" mass="1"/></body></worldbody>
+    <actuator><position joint="r" kp="60" dampratio="0.8"/></actuator></mujoco>"""
+    for authored in ((0.0, 0.0, -1.0), (1.0, 0.0, -2.0)):
+        for first in (SolverMuJoCo, SolverSteel):
+            with test.subTest(kd=authored, first=first.__name__):
+                model = _model(xml, device)
+                model.joint_target_kd.assign(np.array(authored, dtype=np.float32))
+                first(model)
+                kd = model.joint_target_kd.numpy().copy()
+                test.assertGreater(float(kd[1]), 0.0)
+                test.assertEqual(float(kd[2]), authored[2])
+                np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -abs(authored[2]))
+                kd[1] = 0.0
+                model.joint_target_kd.assign(kd)
+                SolverSteel(model)
+                np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
+
+
 def test_inactive_joint_target_armature_is_ignored(test, device):
     """Leave out armature of a joint-target row whose DOF's mode does not drive it, as SolverMuJoCo does."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -348,6 +371,7 @@ for _name, _func in (
         "test_ball_drive_with_its_first_axis_off_consumes_the_ratio",
         test_ball_drive_with_its_first_axis_off_consumes_the_ratio,
     ),
+    ("test_negative_damping_keeps_the_ratio_consumed", test_negative_damping_keeps_the_ratio_consumed),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
     ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),

@@ -3896,7 +3896,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
         each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
         inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``, with kinematic
-        DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -kd``) lets a later solver
+        DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -|kd|``) lets a later solver
         keep these gains and respect subsequent ``joint_target_kd`` edits. ``dynamic_dofs`` limits the drives
         resolved to those on the masked DOFs. The model is left unchanged; the caller publishes the result.
         """
@@ -4056,9 +4056,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     raise ValueError(f"SolverSteel: dampratio on {name} gives damping {damping}, outside float32")
                 kd[dof] = damping
             # Consume the placeholder after any dynamic position axis, the last one winning as in SolverMuJoCo,
-            # so a later solver keeps subsequent joint_target_kd edits.
+            # so a later solver keeps subsequent joint_target_kd edits; it stays nonpositive for either kd sign.
             if consumed_dof is not None:
-                biasprm[row, 2] = -float(kd[consumed_dof])
+                biasprm[row, 2] = -abs(float(kd[consumed_dof]))
         return kd, biasprm
 
     def _update_kinematic_state(self) -> None:
