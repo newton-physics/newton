@@ -20,7 +20,7 @@ from ..core.types import Transform
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh, ShapeFlags
 from ..sim import ModelBuilder
-from ..sim.enums import JointTargetMode
+from ..sim.enums import JointTargetMode, friction_mode_from_condim
 from ..sim.model import Model
 from .import_utils import (
     clamp_imported_opacity,
@@ -496,6 +496,12 @@ def parse_urdf(
                 continue
             custom_attributes = parse_custom_attributes(geo.attrib, builder_custom_attr_shape, parsing_mode="urdf")
             shape_kwargs["custom_attributes"] = custom_attributes
+            # condim is a MuJoCo extension of URDF; it sets the friction mode, not the deprecated attribute.
+            custom_attributes.pop("mujoco:condim", None)
+            condim = geo.get("condim")
+            shape_cfg.friction_mode = (
+                builder.default_shape_cfg.friction_mode if condim is None else friction_mode_from_condim(int(condim))
+            )
 
             tf = parse_transform(geom_group)
             if incoming_xform is not None:
@@ -550,7 +556,7 @@ def parse_urdf(
                 s = builder.add_shape_capsule(
                     xform=xform,
                     radius=float(capsule.get("radius") or "1") * scale,
-                    half_height=float(capsule.get("height") or "1") * 0.5 * scale,
+                    half_height=float(capsule.get("length", capsule.get("height")) or "1") * 0.5 * scale,
                     color=material_info["color"],
                     **shape_kwargs,
                 )
@@ -637,8 +643,10 @@ def parse_urdf(
             joint_data["friction"] = float(el_dynamics.get("friction", default_joint_friction))
         el_limit = joint.find("limit")
         if el_limit is not None:
-            joint_data["limit_lower"] = float(el_limit.get("lower", default_joint_limit_lower))
-            joint_data["limit_upper"] = float(el_limit.get("upper", default_joint_limit_upper))
+            # URDF continuous joints have no position limits; only effort and velocity are read
+            if joint_data["type"] != "continuous":
+                joint_data["limit_lower"] = float(el_limit.get("lower", default_joint_limit_lower))
+                joint_data["limit_upper"] = float(el_limit.get("upper", default_joint_limit_upper))
             joint_data["limit_effort"] = float(el_limit.get("effort", default_joint_limit_effort))
             if (velocity := el_limit.get("velocity")) is not None:
                 joint_data["limit_velocity"] = float(velocity)
@@ -806,6 +814,7 @@ def parse_urdf(
         builder.joint_q[start + 4] = xform.q[1]
         builder.joint_q[start + 5] = xform.q[2]
         builder.joint_q[start + 6] = xform.q[3]
+        builder.joint_target_q[start : start + 7] = builder.joint_q[start : start + 7]
     else:
         # Fixed joint to world or to parent_body
         # When parent_body is set, xform is interpreted as relative to the parent body
@@ -891,7 +900,7 @@ def parse_urdf(
             axis /= np.linalg.norm(axis)
 
             # create helper vector that is not parallel to the axis
-            helper = np.array([1, 0, 0]) if np.allclose(axis, [0, 1, 0]) else np.array([0, 1, 0])
+            helper = np.array([1, 0, 0]) if np.allclose(np.abs(axis), [0, 1, 0]) else np.array([0, 1, 0])
 
             u = np.cross(helper, axis)
             u /= np.linalg.norm(u)
@@ -965,10 +974,10 @@ def parse_urdf(
                 continue
 
             # The composed relation uses URDF units. Convert it to the imported joint coordinates.
-            follower_scale = scale if joint["type"] == "prismatic" else 1.0
-            reference_scale = scale if joints_by_name[mimic_target_name]["type"] == "prismatic" else 1.0
+            follower_scale = scale if joint["type"] in ("prismatic", "planar") else 1.0
+            reference_scale = scale if joints_by_name[mimic_target_name]["type"] in ("prismatic", "planar") else 1.0
             if reference_scale == 0.0:
-                raise ValueError("URDF scale must be nonzero for a prismatic mimic reference.")
+                raise ValueError("URDF scale must be nonzero for a prismatic or planar mimic reference.")
             builder.set_joint_mimic(
                 joint=follower_idx,
                 reference_joint=joint_name_to_idx[mimic_target_name],

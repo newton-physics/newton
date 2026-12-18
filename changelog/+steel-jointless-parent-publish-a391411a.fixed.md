@@ -1,0 +1,1 @@
+Fix `SolverSteel` adding the input velocity of a parent that no joint places (a link without a joint) to its child bodies' published `body_qd` unless `reuse_kinematics` is on; every path now publishes them with that parent world-fixed, as the dynamics already treat it.

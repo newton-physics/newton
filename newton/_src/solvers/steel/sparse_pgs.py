@@ -9,6 +9,8 @@ import warp as wp
 
 from .friction import FRICTION_PAIR_CUDA
 from .kernels import (
+    MF_META_ROW_TYPE_BITS,
+    MF_META_ROW_TYPE_MASK,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -36,8 +38,9 @@ def _get_pgs_solve_sparse_kernel(
     once; physical free blocks store J and their response separately. All
     coordinates accumulate deltas from v_hat; only factor blocks need decoding.
 
-    The row order, the coupled Coulomb friction law and the early exit after a
-    stationary sweep are those of the dense matrix-free sweep. Joint velocity-limit
+    The row order, the coupled Coulomb friction law, the pooled patch normal load
+    of linked normal rows and the early exit after a stationary sweep are those of
+    the dense matrix-free sweep. Joint velocity-limit
     rows of articulations are not supported; the caller selects this kernel only
     without them. Free-body rows follow the articulated rows in every sweep with
     their own response, capacity, friction law and impulse buffer.
@@ -88,9 +91,9 @@ def _get_pgs_solve_sparse_kernel(
         for (int row = 0; row < mf_count; ++row) {{
             const int global_row = mf_offset + row;
             const int4 meta = *reinterpret_cast<const int4*>(&mf_meta.data[global_row * 4]);
-            const int kind = meta.w & 0xffff;
+            const int kind = meta.w & {MF_META_ROW_TYPE_MASK};
             const bool friction = kind == {friction_type};
-            const int parent = meta.w >> 16;
+            const int parent = meta.w >> {MF_META_ROW_TYPE_BITS};
             if (friction && row != parent + 1) continue;
             const int sibling = friction ? parent + 2 : -1;
             const float inverse_diagonal = __int_as_float(meta.y);
@@ -145,7 +148,11 @@ def _get_pgs_solve_sparse_kernel(
             float new_impulse = old_impulse;
             float sibling_change = 0.0f;
             if (friction) {{
-                const float normal_load = mf_impulse[parent];
+                // Patch normal rows link the region's next normal (circular list, -1 ends a point contact).
+                float normal_load = mf_impulse[parent];
+                for (int next = mf_meta.data[(mf_offset + parent) * 4 + 3] >> {MF_META_ROW_TYPE_BITS};
+                     next >= 0 && next != parent; next = mf_meta.data[(mf_offset + next) * 4 + 3] >> {MF_META_ROW_TYPE_BITS})
+                    normal_load += mf_impulse[next];
                 const float radius = fmaxf(mf_row_mu.data[global_row] * normal_load, 0.0f);
                 const float old_sibling = mf_impulse[sibling];
                 float2 pair = make_float2(0.0f, 0.0f);
@@ -272,7 +279,11 @@ def _get_pgs_solve_sparse_kernel(
             float new_impulse = old_impulse;
             float sibling_change = 0.0f;
             if (friction) {{
-                const float normal_load = impulse[parent];
+                // Patch normal rows link the region's next normal (circular list, -1 ends a point contact).
+                float normal_load = impulse[parent];
+                for (int next = world_row_parent.data[offset + parent]; next >= 0 && next != parent;
+                     next = world_row_parent.data[offset + next])
+                    normal_load += impulse[next];
                 const float radius = fmaxf(world_row_mu.data[offset + row] * normal_load, 0.0f);
                 const float old_sibling = impulse[sibling];
                 float2 pair = make_float2(0.0f, 0.0f);

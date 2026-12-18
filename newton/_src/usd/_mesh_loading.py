@@ -10,13 +10,14 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
 
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
-from ..utils.deprecation import deprecate_nonkeyword_arguments
+from ..utils.color import ColorSpace, color_linear_to_srgb
+from ..utils.texture import _read_texture_file, _TextureLoadError, linear_texture_to_srgb
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,120 @@ except ImportError:
     Usd = None
     UsdGeom = None
     UsdShade = None
+
+
+# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
+# material is given this rather than left for ModelBuilder's per-shape debug palette, which
+# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
+# match the colours that are resolved from a material.
+_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
+# Slack for UVs that overshoot the outer tile bounds slightly, such as u = -1e-5 from an exporter.
+_UDIM_UV_TOLERANCE = 1.0e-4
+# Roundoff slack when choosing tiles, so UVs inside a tile near its edge never select a neighbor.
+_UDIM_TILE_EPSILON = 1.0e-6
+
+
+class _UdimTexture(NamedTuple):
+    """An authored texture whose concrete files depend on the mesh's transformed UVs."""
+
+    path: str
+    color_space: ColorSpace
+
+    def apply_to(self, meshes: Sequence[Mesh], sample_uvs: Sequence[np.ndarray | None] | None = None) -> set[int]:
+        """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform.
+
+        Args:
+            meshes: Meshes whose material uses this texture.
+            sample_uvs: Per-mesh UVs that choose the tiles for a mesh carrying no UVs, for example
+                because the caller did not request them, or ``None``.
+
+        Returns:
+            The ``id`` of each mesh that received the atlas. The others keep no texture.
+        """
+        tol, eps = _UDIM_UV_TOLERANCE, _UDIM_TILE_EPSILON
+        spans = []
+        for index, mesh in enumerate(meshes):
+            uvs = mesh.uvs if mesh.uvs is not None or sample_uvs is None else sample_uvs[index]
+            if uvs is None or len(uvs) == 0:
+                logger.debug("Skipping UDIM texture %s for a mesh without UVs.", self.path)
+                continue
+            matrix = np.asarray(mesh.texture_transform)
+            uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2) @ matrix[:, :2].T + matrix[:, 2]
+            lower, upper = uv.min(axis=0), uv.max(axis=0)
+            if not (np.all(lower >= -tol) and upper[0] <= 10 + tol and upper[1] <= 1 + tol):
+                logger.warning("Skipping UDIM texture %s: mesh UVs extend outside tiles 1001-1010.", self.path)
+                continue
+            # A right edge exactly on an integer still belongs to the tile on its left.
+            left = min(9, max(0, math.floor(lower[0] + eps)))
+            right = max(left, min(9, math.ceil(upper[0] - eps) - 1))
+            spans.append((mesh, range(left, right + 1)))
+
+        textured = set()
+        if spans:
+            atlas = self._build_atlas(sorted({column for _, span in spans for column in span}))
+            if atlas is not None:
+                image, first, count, missing = atlas
+                for mesh, span in spans:
+                    if missing.isdisjoint(span):
+                        matrix = np.array(mesh.texture_transform)
+                        matrix[0, 2] -= first
+                        matrix[0] /= count
+                        mesh.texture_transform = matrix
+                        mesh.texture = image
+                        textured.add(id(mesh))
+        return textured
+
+    def _build_atlas(self, columns: list[int]) -> tuple[np.ndarray, int, int, set[int]] | None:
+        """Load the given tile columns into one read-only horizontal image.
+
+        Returns:
+            The image, its first column, its column count, and the columns that failed to load,
+            or ``None`` if no tile loaded.
+        """
+        first = columns[0]
+        count = columns[-1] - first + 1
+        atlas = None
+        missing = set()
+        mismatched = []
+        for column in columns:
+            tile = UsdShade.UdimUtils.ReplaceUdimPattern(self.path, str(1001 + column))
+            # A tile that fails to load is skipped asset content, so it is logged rather than warned.
+            try:
+                pixels = _read_texture_file(tile)
+            except _TextureLoadError as exc:
+                logger.warning("Skipping UDIM tile for meshes that sample it: %s", exc)
+                pixels = None
+            if pixels is None:
+                missing.add(column)
+                continue
+            if atlas is None:
+                h, w = pixels.shape[:2]
+                scale = min(1.0, 4096 / max(w * count, h))
+                width, height = max(1, int(w * scale)), max(1, int(h * scale))
+                atlas = np.zeros((height, width * count, 4), dtype=np.uint8)
+            elif pixels.shape[:2] != (h, w):
+                mismatched.append(tile)
+            if pixels.shape[:2] != (height, width):
+                from PIL import Image
+
+                pixels = np.asarray(Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS))
+            x = (column - first) * width
+            atlas[:, x : x + width] = (
+                linear_texture_to_srgb(pixels) if self.color_space == ColorSpace.LINEAR else pixels
+            )
+
+        if mismatched:
+            logger.warning(
+                "UDIM tiles %s differ in size from the first loaded tile of %s; resampling them to %dx%d.",
+                ", ".join(mismatched),
+                self.path,
+                width,
+                height,
+            )
+        if atlas is None:
+            return None
+        atlas.setflags(write=False)
+        return atlas, first, count, missing
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
@@ -281,7 +396,6 @@ def get_mesh(
 ) -> tuple[Mesh, np.ndarray | None, np.ndarray]: ...
 
 
-@deprecate_nonkeyword_arguments
 def get_mesh(
     source: Usd.Prim | Usd.Stage | str | os.PathLike[str] | None = None,
     *,
@@ -316,6 +430,8 @@ def get_mesh(
     not evaluated or retained; viewers receive final triangles and normals.
     Use ``load_normals=False`` for geometry-only loading without normal-driven
     vertex splitting.
+
+    When the mesh has faces, points that no face references are dropped.
 
     Example:
 
@@ -402,9 +518,9 @@ def get_mesh(
             ``source_point_indices`` is an int32 array with one entry per output
             vertex, indexing the original USD ``points`` array. Split vertices
             repeat their source point index; an unchanged vertex layout returns
-            ``arange(point_count)``. This lets
-            callers map other per-point data, such as bind poses, to the loaded
-            mesh. Only supported for a single ``UsdGeom.Mesh`` prim with no
+            ``arange(point_count)`` without the points that no face references.
+            This lets callers map other per-point data, such as bind poses, to
+            the loaded mesh. Only supported for a single ``UsdGeom.Mesh`` prim with no
             ``root_path``.
 
             .. experimental::
@@ -731,6 +847,24 @@ def get_mesh(
             uvs = uvs[vertex_indices]
         faces = np.arange(len(vertex_indices), dtype=np.int32).reshape(-1, 3)
 
+    # Points no face references would enter hulls and bounds. Mesh rejects invalid indices below.
+    if faces.size and faces.min() >= 0 and faces.max() < len(points):
+        used = np.zeros(len(points), dtype=bool)
+        used[faces] = True
+        if not used.all():
+            if normals is not None and len(normals) == len(points):
+                normals = normals[used]
+            if (
+                uvs is not None
+                and len(uvs) == len(points)
+                and not (preserve_facevarying_uvs and uvs_interpolation == UsdGeom.Tokens.faceVarying)
+            ):
+                uvs = uvs[used]
+            if return_source_point_indices:
+                source_point_indices = source_point_indices[used]
+            points = points[used]
+            faces = (np.cumsum(used, dtype=np.int32) - 1)[faces]
+
     if return_uv_indices and uvs is not None and uv_indices is None:
         uv_indices = faces.reshape(-1)
 
@@ -741,6 +875,7 @@ def get_mesh(
         )
 
     material_props = resolve_material_properties_for_prim(prim) if load_visual_materials else {}
+    texture = material_props.get("texture")
 
     visual_topology = points is not source_points
     mesh_out = Mesh(
@@ -752,13 +887,17 @@ def get_mesh(
         compute_inertia=compute_inertia and not visual_topology,
         color=material_props.get("color"),
         opacity=material_props.get("opacity"),
-        texture=material_props.get("texture"),
+        texture=None if isinstance(texture, _UdimTexture) else texture,
         metallic=material_props.get("metallic"),
         roughness=material_props.get("roughness"),
         texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         if material_props.get("texture_transform") is None
         else material_props["texture_transform"],
     )
+    if isinstance(texture, _UdimTexture):
+        # The tiles depend on the material's UVs even when the caller does not request them.
+        sample_uvs = [_udim_sample_uvs(prim)] if uvs is None and not load_uvs else None
+        texture.apply_to([mesh_out], sample_uvs)
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
 
@@ -956,6 +1095,285 @@ def _expand_indexed_primvar(
     return values[indices]
 
 
+# Upper bound on per-chunk cluster slots (groups x largest group size) in the batched pass.
+_CLUSTER_CHUNK_SLOTS = 1 << 20
+# Below this many active groups, a lockstep round costs more than clustering corners one by one.
+_CLUSTER_SEQUENTIAL_GROUPS = 16
+
+
+def _cluster_split_groups(
+    split_groups: np.ndarray,
+    starts: np.ndarray,
+    group_sizes: np.ndarray,
+    group_vertices: np.ndarray,
+    order: np.ndarray,
+    grouped_dirs: np.ndarray,
+    grouped_uvs: np.ndarray | None,
+    provisional_of_corner: np.ndarray,
+    *,
+    first_id: int,
+    cos_thresh: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Greedily cluster the corners of each split vertex group, many groups in lockstep.
+
+    Round ``k`` places the ``k``-th corner of every group that has one, so each group
+    still sees its corners in order: a corner joins the first of the group's clusters,
+    in creation order, whose mean direction is within the threshold and whose UV
+    matches, otherwise it starts a new cluster. The arithmetic is elementwise float64 in
+    the order of a scalar loop, so results do not depend on how groups are batched.
+    Groups are batched by size so per-batch cluster storage stays bounded even when a
+    few vertices have many corners.
+
+    Args:
+        split_groups: Indices of the groups to cluster, ascending.
+        starts: First grouped-corner index of every group.
+        group_sizes: Corner count of every group.
+        group_vertices: Source vertex of every group.
+        order: Original corner index of every grouped corner.
+        grouped_dirs: Unit corner normals in grouped order, shape [corner_count, 3].
+        grouped_uvs: Corner UVs in grouped order, shape [corner_count, channels], or ``None``.
+        provisional_of_corner: Provisional output vertex of every grouped corner, filled in
+            place for the corners of ``split_groups``.
+        first_id: First provisional vertex id to assign.
+        cos_thresh: Cosine of the clustering threshold angle.
+
+    Returns:
+        Per new vertex, in group order and then cluster creation order: the original
+        index of the corner that created it, its source vertex, the sum of its corner
+        directions as float64 [3], and its UV (``None`` when ``grouped_uvs`` is ``None``).
+    """
+    group_count = len(split_groups)
+    if group_count == 0:
+        empty_uvs = None if grouped_uvs is None else grouped_uvs[:0]
+        empty_index = np.zeros(0, dtype=np.int64)
+        return empty_index, empty_index, np.zeros((0, 3), dtype=np.float64), empty_uvs
+
+    group_begin = starts[split_groups].astype(np.int64)
+    sizes = group_sizes[split_groups].astype(np.int64)
+    dirs = np.asarray(grouped_dirs, dtype=np.float64)
+
+    # Batch groups by descending size; a batch's slots are its group count times its first size.
+    by_size = np.argsort(-sizes, kind="stable")
+    cluster_count = np.zeros(group_count, dtype=np.int64)
+    corner_parts, cluster_parts = [], []
+    batch_start = 0
+    while batch_start < group_count:
+        batch_end = min(group_count, batch_start + max(1, _CLUSTER_CHUNK_SLOTS // int(sizes[by_size[batch_start]])))
+        batch = by_size[batch_start:batch_end]
+        counts, corner_part, cluster_part = _cluster_group_batch(
+            group_begin[batch], sizes[batch], order, dirs, grouped_uvs, cos_thresh
+        )
+        cluster_count[batch] = counts
+        corner_parts.append((np.repeat(batch, sizes[batch]), *corner_part))
+        cluster_parts.append((np.repeat(batch, counts), *cluster_part))
+        batch_start = batch_end
+
+    # Number clusters by group, then creation order, after the single-cluster groups.
+    first_cluster_id = first_id + np.concatenate(([0], np.cumsum(cluster_count)[:-1]))
+    for batch_group, grouped_corner, cluster_index in corner_parts:
+        provisional_of_corner[grouped_corner] = first_cluster_id[batch_group] + cluster_index
+
+    cluster_group = np.concatenate([part[0] for part in cluster_parts])
+    cluster_index = np.concatenate([part[1] for part in cluster_parts])
+    group_major = np.lexsort((cluster_index, cluster_group))
+    split_creation = np.concatenate([part[2] for part in cluster_parts])[group_major]
+    split_dir_sums = np.concatenate([part[3] for part in cluster_parts])[group_major]
+    split_uvs = None
+    if grouped_uvs is not None:
+        split_uvs = np.concatenate([part[4] for part in cluster_parts])[group_major]
+    split_vertices = np.repeat(group_vertices[split_groups], cluster_count)
+    return split_creation, split_vertices, split_dir_sums, split_uvs
+
+
+def _cluster_group_tail(
+    corner_begin: int,
+    corner_end: int,
+    sums: list[list[float]],
+    uvs: list[list[float]] | None,
+    creators: list[int],
+    order: np.ndarray,
+    dirs: np.ndarray,
+    grouped_uvs: np.ndarray | None,
+    cos_thresh: float,
+) -> tuple[list[list[float]], list[list[float]] | None, list[int], list[int]]:
+    """Cluster one group's remaining corners one by one, continuing from its current clusters.
+
+    Uses the same float64 arithmetic and operation order as the lockstep rounds.
+
+    Args:
+        corner_begin: First remaining grouped-corner index.
+        corner_end: One past the group's last grouped-corner index.
+        sums: Direction sum [3] of each existing cluster, updated in place.
+        uvs: UV of each existing cluster, updated in place, or ``None``.
+        creators: Original index of each existing cluster's creating corner, updated in place.
+        order: Original corner index of every grouped corner.
+        dirs: Unit corner normals in grouped order as float64, shape [corner_count, 3].
+        grouped_uvs: Corner UVs in grouped order, or ``None``.
+        cos_thresh: Cosine of the clustering threshold angle.
+
+    Returns:
+        The updated cluster sums, UVs, and creators, and the cluster index of each remaining corner.
+    """
+    joined = []
+    corner_uvs = None if grouped_uvs is None else grouped_uvs[corner_begin:corner_end].tolist()
+    for offset, (dir_x, dir_y, dir_z) in enumerate(dirs[corner_begin:corner_end].tolist()):
+        corner_uv = None if corner_uvs is None else corner_uvs[offset]
+        for cluster, cluster_sum in enumerate(sums):
+            sum_x, sum_y, sum_z = cluster_sum
+            scale = max(math.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z), 1e-30)
+            if (sum_x * dir_x + sum_y * dir_y + sum_z * dir_z) / scale < cos_thresh:
+                continue
+            if corner_uv is not None and uvs[cluster] != corner_uv:
+                continue
+            cluster_sum[0] = sum_x + dir_x
+            cluster_sum[1] = sum_y + dir_y
+            cluster_sum[2] = sum_z + dir_z
+            joined.append(cluster)
+            break
+        else:
+            joined.append(len(sums))
+            sums.append([dir_x, dir_y, dir_z])
+            if uvs is not None:
+                uvs.append(corner_uv)
+            creators.append(int(order[corner_begin + offset]))
+    return sums, uvs, creators, joined
+
+
+def _cluster_group_batch(
+    group_begin: np.ndarray,
+    sizes: np.ndarray,
+    order: np.ndarray,
+    dirs: np.ndarray,
+    grouped_uvs: np.ndarray | None,
+    cos_thresh: float,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray], tuple[np.ndarray, ...]]:
+    """Cluster one batch of groups, sorted by descending size, in lockstep rounds.
+
+    Args:
+        group_begin: First grouped-corner index of each group in the batch.
+        sizes: Corner count of each group, in descending order.
+        order: Original corner index of every grouped corner.
+        dirs: Unit corner normals in grouped order as float64, shape [corner_count, 3].
+        grouped_uvs: Corner UVs in grouped order, or ``None``.
+        cos_thresh: Cosine of the clustering threshold angle.
+
+    Returns:
+        The cluster count per group; per corner of the batch in group order, its grouped
+        corner index and cluster index; and per cluster in group-major creation order,
+        its cluster index, creating corner, direction sum, and UV (when ``grouped_uvs``
+        is not ``None``).
+    """
+    group_count = len(sizes)
+    uv_channels = 0 if grouped_uvs is None else grouped_uvs.shape[1]
+    # Clusters per group never exceed its corner count, which bounds the storage.
+    max_clusters = int(sizes[0])
+    capacity = min(4, max_clusters)
+    cluster_sums = np.zeros((group_count, capacity, 3), dtype=np.float64)
+    cluster_creator = np.zeros((group_count, capacity), dtype=np.int64)
+    cluster_uvs = None if grouped_uvs is None else np.zeros((group_count, capacity, uv_channels), grouped_uvs.dtype)
+    cluster_count = np.zeros(group_count, dtype=np.int64)
+    corner_offset = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    cluster_of_corner = np.empty(int(sizes.sum()), dtype=np.int64)
+
+    for rank in range(max_clusters):
+        # Sizes descend, so the groups that still have a corner at this rank form a prefix.
+        active = np.arange(int(np.searchsorted(-sizes, -rank, side="left")))
+        if len(active) <= _CLUSTER_SEQUENTIAL_GROUPS:
+            # Few high-valence groups remain; finish them corner by corner from their current clusters.
+            tails = []
+            for group in active.tolist():
+                tails.append(
+                    _cluster_group_tail(
+                        int(group_begin[group]) + rank,
+                        int(group_begin[group]) + int(sizes[group]),
+                        cluster_sums[group, : cluster_count[group]].tolist(),
+                        None if cluster_uvs is None else cluster_uvs[group, : cluster_count[group]].tolist(),
+                        cluster_creator[group, : cluster_count[group]].tolist(),
+                        order,
+                        dirs,
+                        grouped_uvs,
+                        cos_thresh,
+                    )
+                )
+            needed = max([capacity, *(len(tail[0]) for tail in tails)])
+            if needed > capacity:
+                grow = needed - capacity
+                capacity = needed
+                cluster_sums = np.concatenate([cluster_sums, np.zeros((group_count, grow, 3), np.float64)], axis=1)
+                cluster_creator = np.concatenate([cluster_creator, np.zeros((group_count, grow), np.int64)], axis=1)
+                if cluster_uvs is not None:
+                    cluster_uvs = np.concatenate(
+                        [cluster_uvs, np.zeros((group_count, grow, uv_channels), cluster_uvs.dtype)], axis=1
+                    )
+            for group, (sums, uvs, creators, joined) in zip(active.tolist(), tails, strict=True):
+                count = len(sums)
+                cluster_sums[group, :count] = sums
+                cluster_creator[group, :count] = creators
+                if cluster_uvs is not None:
+                    cluster_uvs[group, :count] = uvs
+                cluster_count[group] = count
+                start = int(corner_offset[group]) + rank
+                cluster_of_corner[start : start + len(joined)] = joined
+            break
+        corner = group_begin[active] + rank
+        dir_x, dir_y, dir_z = dirs[corner, 0], dirs[corner, 1], dirs[corner, 2]
+        counts = cluster_count[active]
+        width = int(counts.max())
+
+        joined = np.full(len(active), -1, dtype=np.int64)
+        if width > 0:
+            sums = cluster_sums[active, :width]
+            sum_x, sum_y, sum_z = sums[..., 0], sums[..., 1], sums[..., 2]
+            scale = np.maximum(np.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z), 1e-30)
+            dot = sum_x * dir_x[:, None] + sum_y * dir_y[:, None] + sum_z * dir_z[:, None]
+            # A corner joins unless it is strictly outside the threshold, as in the scalar loop.
+            matches = ~(dot / scale < cos_thresh)
+            matches &= np.arange(width)[None, :] < counts[:, None]
+            if cluster_uvs is not None:
+                matches &= np.all(cluster_uvs[active, :width] == grouped_uvs[corner][:, None, :], axis=2)
+            has_match = matches.any(axis=1)
+            joined[has_match] = np.argmax(matches[has_match], axis=1)
+
+        joining = joined >= 0
+        join_groups, join_clusters = active[joining], joined[joining]
+        # The sum update is elementwise in the same order as the scalar loop.
+        cluster_sums[join_groups, join_clusters, 0] += dir_x[joining]
+        cluster_sums[join_groups, join_clusters, 1] += dir_y[joining]
+        cluster_sums[join_groups, join_clusters, 2] += dir_z[joining]
+
+        new_groups = active[~joining]
+        new_clusters = cluster_count[new_groups]
+        if len(new_groups) and int(new_clusters.max()) >= capacity:
+            grow = min(capacity, max_clusters - capacity)
+            capacity += grow
+            cluster_sums = np.concatenate([cluster_sums, np.zeros((group_count, grow, 3), np.float64)], axis=1)
+            cluster_creator = np.concatenate([cluster_creator, np.zeros((group_count, grow), np.int64)], axis=1)
+            if cluster_uvs is not None:
+                cluster_uvs = np.concatenate(
+                    [cluster_uvs, np.zeros((group_count, grow, uv_channels), cluster_uvs.dtype)], axis=1
+                )
+        new_corners = corner[~joining]
+        cluster_sums[new_groups, new_clusters, 0] = dir_x[~joining]
+        cluster_sums[new_groups, new_clusters, 1] = dir_y[~joining]
+        cluster_sums[new_groups, new_clusters, 2] = dir_z[~joining]
+        cluster_creator[new_groups, new_clusters] = order[new_corners]
+        if cluster_uvs is not None:
+            cluster_uvs[new_groups, new_clusters] = grouped_uvs[new_corners]
+        cluster_count[new_groups] += 1
+        joined[~joining] = new_clusters
+        cluster_of_corner[corner_offset[active] + rank] = joined
+
+    corner_group = np.repeat(np.arange(group_count), sizes)
+    grouped_corner = group_begin[corner_group] + (np.arange(len(cluster_of_corner)) - corner_offset[corner_group])
+
+    valid = np.arange(capacity)[None, :] < cluster_count[:, None]
+    cluster_index = np.broadcast_to(np.arange(capacity), valid.shape)[valid]
+    clusters = (cluster_index, cluster_creator[valid], cluster_sums[valid])
+    if cluster_uvs is not None:
+        clusters = (*clusters, cluster_uvs[valid])
+    return cluster_count, (grouped_corner, cluster_of_corner), clusters
+
+
 def _split_corners_into_vertices(
     points: np.ndarray,
     indices: np.ndarray,
@@ -1028,50 +1446,23 @@ def _split_corners_into_vertices(
     provisional_of_group[simple_groups] = np.arange(len(simple_groups))
     provisional_of_corner = provisional_of_group[group_of_corner]
 
-    next_id = len(simple_groups)
-    split_creation: list[int] = []
-    split_vertices: list[int] = []
-    split_dir_sums: list[tuple[float, float, float]] = []
-    split_uvs: list[tuple[float, ...]] = []
-    for group in np.flatnonzero(~single_cluster):
-        begin = int(starts[group])
-        end = begin + int(group_sizes[group])
-        source_vertex = int(group_vertices[group])
-        clusters: list[list] = []
-        for corner in range(begin, end):
-            dir_x, dir_y, dir_z = (float(value) for value in grouped_dirs[corner])
-            corner_uv = None if grouped_uvs is None else tuple(grouped_uvs[corner].tolist())
-            for cluster in clusters:
-                sum_x, sum_y, sum_z = cluster[0], cluster[1], cluster[2]
-                # Scalar arithmetic rounds this dot product differently from the
-                # equivalent NumPy expression (which uses FMA and a scaled norm), so a
-                # corner sitting exactly on the threshold can cluster either way.
-                scale = max(math.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z), 1e-30)
-                if (sum_x * dir_x + sum_y * dir_y + sum_z * dir_z) / scale < cos_thresh:
-                    continue
-                if corner_uv is not None and cluster[3] != corner_uv:
-                    continue
-                cluster[0] = sum_x + dir_x
-                cluster[1] = sum_y + dir_y
-                cluster[2] = sum_z + dir_z
-                provisional_of_corner[corner] = cluster[4]
-                break
-            else:
-                clusters.append([dir_x, dir_y, dir_z, corner_uv, next_id])
-                provisional_of_corner[corner] = next_id
-                split_creation.append(int(order[corner]))
-                split_vertices.append(source_vertex)
-                if corner_uv is not None:
-                    split_uvs.append(corner_uv)
-                next_id += 1
-        # Cluster order matches the id order assigned above.
-        split_dir_sums.extend((cluster[0], cluster[1], cluster[2]) for cluster in clusters)
-
-    creation_corners = np.concatenate([order[starts[simple_groups]], np.asarray(split_creation, dtype=np.int64)])
-    source_vertices = np.concatenate([group_vertices[simple_groups], np.asarray(split_vertices, dtype=indices.dtype)])
-    new_dir_sums = np.concatenate(
-        [dir_sums[simple_groups], np.asarray(split_dir_sums, dtype=np.float64).reshape(-1, 3)]
+    split_groups = np.flatnonzero(~single_cluster)
+    split_creation, split_vertices, split_dir_sums, split_uvs = _cluster_split_groups(
+        split_groups,
+        starts,
+        group_sizes,
+        group_vertices,
+        order,
+        grouped_dirs,
+        grouped_uvs,
+        provisional_of_corner,
+        first_id=len(simple_groups),
+        cos_thresh=cos_thresh,
     )
+
+    creation_corners = np.concatenate([order[starts[simple_groups]], split_creation])
+    source_vertices = np.concatenate([group_vertices[simple_groups], split_vertices.astype(indices.dtype)])
+    new_dir_sums = np.concatenate([dir_sums[simple_groups], split_dir_sums])
 
     # Number the output vertices by the corner that created them, matching the order a
     # purely sequential pass over the corners would produce.
@@ -1089,8 +1480,7 @@ def _split_corners_into_vertices(
 
     new_uvs = None
     if grouped_uvs is not None:
-        split_uv_rows = np.asarray(split_uvs, dtype=grouped_uvs.dtype).reshape(-1, grouped_uvs.shape[1])
-        new_uvs = np.concatenate([grouped_uvs[starts[simple_groups]], split_uv_rows])[provisional_in_final_order]
+        new_uvs = np.concatenate([grouped_uvs[starts[simple_groups]], split_uvs])[provisional_in_final_order]
 
     return new_points, new_indices, new_normals, new_uvs, new_sources
 
@@ -1274,6 +1664,31 @@ def _resolve_material_uv_primvar_name(prim: Usd.Prim) -> str | None:
         if name:
             return name
     return None
+
+
+def _udim_sample_uvs(prim: Usd.Prim) -> np.ndarray | None:
+    """Return the material-selected UVs that the mesh's faces reference, without loading them onto a mesh.
+
+    UDIM tile selection uses these when the caller does not load UVs. Per-point UVs that no face
+    references are dropped, as UV loading drops them, so they cannot widen the tile span.
+
+    Args:
+        prim: Mesh prim whose UVs choose the tiles.
+
+    Returns:
+        UV coordinates with shape (N, 2), or ``None`` if the mesh has no UV primvar.
+    """
+    primvar = _find_uv_primvar(prim)
+    values = primvar.ComputeFlattened() if primvar else None
+    if values is None:
+        return None
+    uvs = np.asarray(values, dtype=np.float64).reshape(-1, 2)
+    if primvar.GetInterpolation() in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
+        indices = UsdGeom.Mesh(prim).GetFaceVertexIndicesAttr().Get()
+        if indices is not None and len(indices) > 0:
+            indices = np.asarray(indices)
+            uvs = uvs[np.unique(indices[(indices >= 0) & (indices < len(uvs))])]
+    return uvs
 
 
 def _find_uv_primvar(prim: Usd.Prim):

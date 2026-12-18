@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import unittest
-import warnings
 from unittest import mock
 
 import numpy as np
@@ -18,6 +17,7 @@ import warp as wp
 import newton
 import newton.examples
 import newton.tests.unittest_utils
+from newton._src.geometry.utils import scan_with_total
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -26,8 +26,14 @@ from newton._src.solvers.steel.kernels import (
     crba_fill_par_dof,
 )
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import _build_four_bar
-from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.steel._fixtures import _build_four_bar, printf_capture_is_reliable
+from newton.tests.unittest_utils import (
+    StdOutCapture,
+    add_function_test,
+    capture_with_cuda_driver,
+    get_cuda_test_devices,
+    get_test_devices,
+)
 
 RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
 
@@ -48,16 +54,13 @@ MATRIX_FREE_OPTIONS = {
     "warn_constraint_overflow": False,
 }
 
-SPLIT_OPTIONS = {
-    "solve_mode": "split",
-    "enable_joint_limits": True,
-    "articulation_constraint_max": 128,
-    "free_body_constraint_max": 256,
-    "warn_constraint_overflow": False,
-}
-
 # Device-prepared contact torsion rows follow the contact rows of their world.
 TORSION_OPTIONS = {**MATRIX_FREE_OPTIONS, "contact_torsion_device": True, "articulation_constraint_max": 512}
+TORSION_COLORED_OPTIONS = {
+    **TORSION_OPTIONS,
+    "solve_mode": "colored",
+    "articulated_contact_response": "propagation",
+}
 
 # Joint-friction rows alongside contact, drive, joint-limit and velocity-limit rows; unfused limits keep their rows.
 FRICTION_OPTIONS = {
@@ -70,8 +73,11 @@ FRICTION_OPTIONS = {
 # Warm-started impulses are matched through contact matching and carried across steps.
 WARMSTART_OPTIONS = {**MATRIX_FREE_OPTIONS, "contact_warmstart": True, "velocity_iterations": 2}
 
-# The body-space propagation responses; they also take the free-body contacts.
-PROPAGATION_RESPONSES = ("propagation", "propagation_colored")
+# The serial and colored sweeps of the body-space propagation response; it also takes the free-body contacts.
+PROPAGATION_RESPONSES = {
+    "propagation": {"articulated_contact_response": "propagation"},
+    "colored": {"solve_mode": "colored", "articulated_contact_response": "propagation"},
+}
 
 # Ants alone select the sparse mass factors and their one-warp joint-limit builder.
 SPARSE_OPTIONS = {
@@ -164,7 +170,7 @@ def test_full_reset_matches_fresh_solver(test, device):
     for interval in (1, 3):
         with test.subTest(update_mass_matrix_interval=interval):
             model = _build_pendulum_model(device)
-            options = {"solve_mode": "split", "update_mass_matrix_interval": interval}
+            options = {"update_mass_matrix_interval": interval}
             reused = SolverSteel(model, **options)
             _simulate(model, reused, 5)
             reused.reset(model.state())
@@ -222,6 +228,7 @@ def _build_contact_scene(
     model.joint_velocity_limit.fill_(8.0)
     if torsion_radius > 0.0:
         model.steel.min_torsional_patch_radius.fill_(torsion_radius)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
     if joint_friction > 0.0:
         jointed = np.repeat(model.joint_type.numpy(), np.diff(model.joint_qd_start.numpy())) != newton.JointType.FREE
         model.joint_friction.assign(np.where(jointed, joint_friction, 0.0).astype(np.float32))
@@ -282,8 +289,10 @@ def _sample(state):
 
 def _make_pipeline(model, options):
     if options.get("contact_warmstart"):
-        return newton.CollisionPipeline(model, contact_matching="latest")
-    return newton.CollisionPipeline(model, deterministic=True)
+        return newton.CollisionPipeline(model, contact_matching="latest", include_static_kinematic_pairs=True)
+    return newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, include_static_kinematic_pairs=True
+    )
 
 
 def _run_hashes(model, options, steps, graph=False):
@@ -322,11 +331,10 @@ def test_deterministic_runs_are_bitwise_identical(test, device):
     torsion_model = _build_contact_scene(device, torsion_radius=0.02)
     friction_model = _build_contact_scene(device, joint_friction=0.4)
     configurations = [
-        ("split", model, SPLIT_OPTIONS, False),
-        ("split_graph", model, SPLIT_OPTIONS, True),
-        ("matrix_free", model, MATRIX_FREE_OPTIONS, False),
-        ("matrix_free_graph", model, MATRIX_FREE_OPTIONS, True),
+        ("serial", model, MATRIX_FREE_OPTIONS, False),
+        ("serial_graph", model, MATRIX_FREE_OPTIONS, True),
         ("torsion_graph", torsion_model, TORSION_OPTIONS, True),
+        ("torsion_colored_graph", torsion_model, TORSION_COLORED_OPTIONS, True),
         ("warmstart_graph", model, WARMSTART_OPTIONS, True),
         ("joint_friction", friction_model, FRICTION_OPTIONS, False),
         ("joint_friction_graph", friction_model, FRICTION_OPTIONS, True),
@@ -342,11 +350,11 @@ def test_deterministic_runs_are_bitwise_identical(test, device):
 def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
     """Repeat warm-started rollouts of both propagation responses bitwise over a moving kinematic tray."""
     model = _build_contact_scene(device, kinematic_tray=True)
-    for response in PROPAGATION_RESPONSES:
+    for response, response_options in PROPAGATION_RESPONSES.items():
         for cached, graph in ((True, False), (False, False), (True, True)):
             options = {
                 **WARMSTART_OPTIONS,
-                "articulated_contact_response": response,
+                **response_options,
                 "propagation_cached_response": cached,
             }
             with test.subTest(response=response, cached=cached, graph=graph):
@@ -356,6 +364,50 @@ def test_deterministic_propagation_runs_are_bitwise_identical(test, device):
                 second = _run_hashes(model, options, 40, graph=graph)
                 test.assertEqual(first, second)
                 test.assertTrue(all(finite for _, finite in first))
+
+
+def test_deterministic_step_runs_under_an_external_capture(test, device):
+    """Replay a step captured directly through the CUDA driver bitwise like the same step captured by Warp."""
+    if not sys.platform.startswith("linux"):
+        test.skipTest("the CUDA driver capture loads libcuda.so.1")
+    # Contact, drive, joint-limit, velocity-limit and joint-friction rows all take their slots from a scan.
+    model = _build_contact_scene(device, joint_friction=0.4)
+    hashes = {}
+    for external in (False, True):
+        solver = SolverSteel(model, deterministic=RUN_TO_RUN, **FRICTION_OPTIONS)
+        pipeline = _make_pipeline(model, FRICTION_OPTIONS)
+        contacts = pipeline.contacts()
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        _actuate(model, control)
+
+        def solve(solver=solver, contacts=contacts, state_0=state_0, state_1=state_1, control=control):
+            solver.step(state_0, state_1, control, contacts, 0.005)
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                wp.copy(getattr(state_0, name), getattr(state_1, name))
+
+        pipeline.collide(state_0, contacts)
+        replay, release = _capture_solve(device, solve, external)
+        try:
+            hashes[external] = []
+            for _ in range(8):
+                pipeline.collide(state_0, contacts)
+                replay()
+                hashes[external].append(_sample(state_0))
+        finally:
+            release()
+    test.assertEqual(hashes[True], hashes[False])
+    test.assertTrue(all(finite for _, finite in hashes[True]))
+
+
+def _capture_solve(device, solve, external):
+    """Capture ``solve`` with Warp, or with the CUDA driver alone as another framework would; return replay and release."""
+    if not external:
+        with wp.ScopedCapture(device=device) as capture:
+            solve()
+        return lambda: wp.capture_launch(capture.graph), lambda: None
+    # No auto-free: a graph holding an unfreed allocation fails to relaunch.
+    return capture_with_cuda_driver(device, solve)
 
 
 def _check_propagation_coverage(test, model, options):
@@ -396,9 +448,7 @@ def _check_propagation_coverage(test, model, options):
     body_count = solver._propagation_body_count.numpy()
     body_list = solver._propagation_body_list.numpy()
     # Only the colored sweep and the cached response read the body map.
-    reads_body_map = (
-        options["articulated_contact_response"] == "propagation_colored" or options["propagation_cached_response"]
-    )
+    reads_body_map = options.get("solve_mode") == "colored" or options["propagation_cached_response"]
     test.assertEqual(solver._propagation_world_bodies is not None, reads_body_map)
     if options["propagation_cached_response"]:
         test.assertTrue(np.all(solver._propagation_cache_world_flag.numpy() == 1))
@@ -492,8 +542,7 @@ def test_deterministic_launches_replay_identically(test, device):
     _check_launches_replay(
         test,
         (
-            ("matrix_free", model, MATRIX_FREE_OPTIONS),
-            ("split", model, SPLIT_OPTIONS),
+            ("serial", model, MATRIX_FREE_OPTIONS),
             ("torsion", torsion_model, TORSION_OPTIONS),
             ("warmstart", model, WARMSTART_OPTIONS),
             ("sparse", ant_model, SPARSE_OPTIONS),
@@ -511,9 +560,9 @@ def test_deterministic_propagation_launches_replay_identically(test, device):
             (
                 f"{response}_{name}",
                 model,
-                {**options, "articulated_contact_response": response, "propagation_cached_response": cached},
+                {**options, **response_options, "propagation_cached_response": cached},
             )
-            for response in PROPAGATION_RESPONSES
+            for response, response_options in PROPAGATION_RESPONSES.items()
             for name, options, cached in (
                 ("cached", MATRIX_FREE_OPTIONS, True),
                 ("uncached_warmstart", WARMSTART_OPTIONS, False),
@@ -534,7 +583,6 @@ def _check_launches_replay(test, configurations):
             newton.eval_fk(scene, scene.joint_q, scene.joint_qd, state_0)
             _actuate(scene, control)
             varied = set()
-            coupling_contacts = 0
             for _ in range(12):
                 state_0.clear_forces()
                 pipeline.collide(state_0, contacts)
@@ -544,21 +592,8 @@ def _check_launches_replay(test, configurations):
                 ):
                     solver.step(state_0, state_1, control, contacts, 0.005)
                 state_0, state_1 = state_1, state_0
-                coupling_contacts += _count_articulation_coupling_contacts(solver, contacts)
             test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-            if name == "split":
-                # Ant-on-ant contacts give Delassus entries terms from both articulations of a world.
-                test.assertGreater(coupling_contacts, 0)
             test.assertEqual(varied, set())
-
-
-def _count_articulation_coupling_contacts(solver, contacts):
-    """Count the dense-path contacts between two articulations."""
-    count = int(contacts.rigid_contact_count.numpy()[0])
-    art_a = solver._contact_art_a.numpy()[:count]
-    art_b = solver._contact_art_b.numpy()[:count]
-    dense = solver._contact_path.numpy()[:count] == 0
-    return int((dense & (art_a >= 0) & (art_b >= 0) & (art_a != art_b)).sum())
 
 
 def _route_contacts(model, state, contacts, **options):
@@ -579,17 +614,17 @@ def _route_contacts(model, state, contacts, **options):
 def test_deterministic_overflow_keeps_earliest_contacts(test, device):
     """Keep a contact-order prefix of each overflowing world's rows and report the rest as dropped."""
     model = _build_contact_scene(device, worlds=4, boxes=12, ants=0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
     pipeline.collide(state, contacts)
 
     world, _, path, needed, _, _ = _route_contacts(
-        model, state, contacts, solve_mode="split", free_body_constraint_max=4096
+        model, state, contacts, friction_anchor_beta=0.0, free_body_constraint_max=4096
     )
     small_world, slot, small_path, _, dropped, overflow = _route_contacts(
-        model, state, contacts, solve_mode="split", free_body_constraint_max=24
+        model, state, contacts, friction_anchor_beta=0.0, free_body_constraint_max=24
     )
     for w in range(model.world_count):
         routed = np.nonzero((path == 1) & (world == w))[0]
@@ -604,7 +639,7 @@ def test_deterministic_overflow_keeps_earliest_contacts(test, device):
 def test_overflow_warning_names_deterministic_mode(test, device):
     """Print one row-overflow warning line; in deterministic mode it ends with the drop rule, which holds."""
     model = _build_contact_scene(device, worlds=2, boxes=12, ants=0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -616,11 +651,13 @@ def test_overflow_warning_names_deterministic_mode(test, device):
         "While its contacts and joint rows are unchanged it drops the same contacts every step; otherwise it drops "
         "the tail of the new contact order."
     )
-    # Warp CPU printf capture is unreliable on Windows; the overflow status and routing are still checked there.
-    check_output = not (wp.get_device(device).is_cpu and sys.platform == "win32")
+    # Captured kernel printf is unreliable on Windows; the overflow status and routing are still checked there.
+    check_output = printf_capture_is_reliable()
     for deterministic in (wp.DeterministicMode.NOT_GUARANTEED, RUN_TO_RUN):
         with test.subTest(deterministic=deterministic.name):
-            solver = SolverSteel(model, deterministic=deterministic, solve_mode="split", free_body_constraint_max=24)
+            solver = SolverSteel(
+                model, deterministic=deterministic, friction_anchor_beta=0.0, free_body_constraint_max=24
+            )
             capture = StdOutCapture()
             if check_output:
                 capture.begin()
@@ -628,7 +665,7 @@ def test_overflow_warning_names_deterministic_mode(test, device):
                 paths = []
                 for _ in range(2):
                     solver.step(state, model.state(), model.control(), contacts, 0.005)
-                    paths.append(solver._contact_path.numpy())
+                    paths.append(solver._contact_path.numpy().copy())
                 wp.synchronize_device(device)
             finally:
                 output = capture.end() if check_output else ""
@@ -749,24 +786,42 @@ def test_deterministic_joint_friction_rows_follow_dof_order(test, device):
         np.testing.assert_allclose(row_mu[world, friction_rows], expected, rtol=1.0e-6)
 
 
-def test_deterministic_bilateral_rows_follow_element_order(test, device):
-    """Give a world's mimic rows, then its loop-closure rows, their slots in element order."""
+def test_bilateral_rows_follow_element_order(test, device):
+    """Give a world's mimic rows, then its loop-closure rows, their slots in element order in every mode."""
     mimic_count = 512
     builder = _build_four_bar()
-    # Many rows on one follower need the deprecated API; joint-owned mimics allow one per joint.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for _ in range(mimic_count):
-            builder.add_constraint_mimic(joint0=1, joint1=0, coef0=0.0, coef1=1.0)
+    # Many rows on one follower need joint equalities; joint-owned mimics allow one per joint.
+    for _ in range(mimic_count):
+        newton.solvers.mujoco.add_equality_joint(builder, 1, 0)
     model = builder.finalize(device=device)
-    solver = SolverSteel(model, deterministic=RUN_TO_RUN, articulation_constraint_max=mimic_count + 64)
-    state = model.state()
-    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
-    solver.step(state, model.state(), model.control(), None, 0.005)
+    for mode in (RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
+        with test.subTest(deterministic=mode):
+            solver = SolverSteel(model, deterministic=mode, articulation_constraint_max=mimic_count + 64)
+            state = model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            solver.step(state, model.state(), model.control(), None, 0.005)
 
-    mimic_slot = solver._mimic_slot.numpy()
-    np.testing.assert_array_equal(mimic_slot, mimic_slot[0] + np.arange(mimic_count))
-    np.testing.assert_array_equal(solver._connect_slot.numpy(), [mimic_slot[0] + mimic_count])
+            mimic_slot = solver._mimic_slot.numpy()
+            np.testing.assert_array_equal(mimic_slot, mimic_slot[0] + np.arange(mimic_count))
+            np.testing.assert_array_equal(solver._connect_slot.numpy(), [mimic_slot[0] + mimic_count])
+
+
+def test_loop_closure_rows_follow_element_order(test, device):
+    """Give the loop-closure rows of one world their slots in element order in every mode."""
+    closure_count = 512
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(_build_four_bar(), closure_count, spacing=(1.0, 0.0, 0.0), separate_worlds=False)
+    model = builder.finalize(device=device)
+    for mode in (RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
+        with test.subTest(deterministic=mode):
+            solver = SolverSteel(model, deterministic=mode, articulation_constraint_max=4 * closure_count)
+            state = model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            solver.step(state, model.state(), model.control(), None, 0.005)
+
+            # Each BALL closure takes three rows.
+            connect_slot = solver._connect_slot.numpy()
+            np.testing.assert_array_equal(connect_slot, connect_slot[0] + 3 * np.arange(closure_count))
 
 
 @contextlib.contextmanager
@@ -788,16 +843,17 @@ def _check_inherited_global_mode(device):
     from warp._src.context import Module, user_modules  # noqa: PLC0415
 
     assert wp.config.deterministic == RUN_TO_RUN
-    # Newton's collision kernels do not support Warp's deterministic lowering; only Steel's modules keep the global.
+    # Newton's collision kernels do not support Warp's deterministic lowering; Steel's modules and the
+    # geometry scan module Steel's step launches keep the global.
     for module in list(user_modules.values()):
-        if not _holds_steel_kernel(module):
+        if not _holds_steel_kernel(module) and module.name != scan_with_total.__module__:
             wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, module=module)
     model = _build_contact_scene(device)
 
     def run(deterministic):
         solver = SolverSteel(model, deterministic=deterministic, **MATRIX_FREE_OPTIONS)
         with _warp_lowering_off():
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -884,11 +940,13 @@ add_function_test(
 for _fn in (
     test_crba_fill_par_dof_is_batch_invariant,
     test_deterministic_runs_are_bitwise_identical,
+    test_deterministic_step_runs_under_an_external_capture,
     test_warm_started_full_reset_matches_fresh_solver,
     test_deterministic_launches_replay_identically,
     test_deterministic_joint_rows_follow_articulation_order,
     test_deterministic_joint_friction_rows_follow_dof_order,
-    test_deterministic_bilateral_rows_follow_element_order,
+    test_bilateral_rows_follow_element_order,
+    test_loop_closure_rows_follow_element_order,
     test_inherited_global_mode_keeps_steel_ordering,
 ):
     add_function_test(TestSteelDeterminism, _fn.__name__, _fn, devices=cuda_devices)

@@ -8,16 +8,22 @@ from typing import Any
 
 import warp as wp
 
-from ..core.types import vec5
-from .broad_phase_common import binary_search
-from .collision_convex import create_solve_convex_multi_contact, create_solve_convex_single_contact
+from .collision_convex import (
+    create_plane_convex_query,
+    create_solve_convex_multi_contact,
+    create_write_convex_query_result,
+)
 from .contact_data import ContactData
 from .support_function import (
     GenericShapeData,
     GeoTypeEx,
     SupportMapDataProvider,
+    closest_point_on_triangle,
     pack_mesh_ptr,
     support_map,
+    support_map_lean,
+    support_map_lean_accelerated,
+    triangle_witness_tolerance,
     unpack_mesh_ptr,
 )
 from .types import GeoType
@@ -28,12 +34,6 @@ ENABLE_MULTI_CONTACT = True
 # GJK/MPR see a sphere or capsule as its core (point or segment) inflated by this radius; the rest of the radius
 # is restored by the post-processors below, so a reported distance is the true surface distance.
 MINKOWSKI_CORE_RADIUS = wp.constant(1.0e-4)
-
-# Type definitions for multi-contact manifolds
-_mat53f = wp.types.matrix((5, 3), wp.float32)
-
-# Type definitions for single-contact mode
-_vec1 = wp.types.vector(1, wp.float32)
 
 
 @wp.func
@@ -65,81 +65,6 @@ def project_point_onto_plane(point: wp.vec3, plane_point: wp.vec3, plane_normal:
     distance_to_plane = wp.dot(to_point, plane_normal)
     projected_point = point - plane_normal * distance_to_plane
     return projected_point
-
-
-@wp.func
-def compute_plane_normal_from_contacts(
-    points: _mat53f,
-    normal: wp.vec3,
-    signed_distances: vec5,
-    count: int,
-) -> wp.vec3:
-    """
-    Compute plane normal from reconstructed plane points.
-
-    Reconstructs the plane points from contact data and computes the plane normal
-    using fan triangulation to find the largest area triangle for numerical stability.
-
-    Args:
-        points: Contact points matrix (5x3)
-        normal: Initial contact normal (used for reconstruction)
-        signed_distances: Signed distances vector (5 elements)
-        count: Number of contact points
-
-    Returns:
-        Normalized plane normal from the contact points
-    """
-    if count < 3:
-        # Not enough points to form a triangle, return original normal
-        return normal
-
-    # Reconstruct plane points from contact data
-    # Use first point as anchor for fan triangulation
-    # Contact points are at midpoint, move to discrete surface (plane)
-    p0 = points[0] + normal * (signed_distances[0] * 0.5)
-
-    # Find the triangle with the largest area for numerical stability
-    # This avoids issues with nearly collinear points
-    best_normal = wp.vec3(0.0, 0.0, 0.0)
-    max_area_sq = float(0.0)
-
-    for i in range(1, count - 1):
-        # Reconstruct plane points for this triangle
-        pi = points[i] + normal * (signed_distances[i] * 0.5)
-        pi_next = points[i + 1] + normal * (signed_distances[i + 1] * 0.5)
-
-        # Compute cross product for triangle (p0, pi, pi_next)
-        edge1 = pi - p0
-        edge2 = pi_next - p0
-        cross = wp.cross(edge1, edge2)
-        area_sq = wp.dot(cross, cross)
-
-        if area_sq > max_area_sq:
-            max_area_sq = area_sq
-            best_normal = cross
-
-    # Normalize, avoid zero
-    len_n = wp.sqrt(wp.max(1.0e-12, max_area_sq))
-    plane_normal = best_normal / len_n
-
-    # Ensure normal points in same direction as original normal
-    if wp.dot(plane_normal, normal) < 0.0:
-        plane_normal = -plane_normal
-
-    return plane_normal
-
-
-@wp.func
-def no_post_process_contact(
-    contact_data: ContactData,
-    shape_a: GenericShapeData,
-    pos_a_adjusted: wp.vec3,
-    rot_a: wp.quat,
-    shape_b: GenericShapeData,
-    pos_b_adjusted: wp.vec3,
-    rot_b: wp.quat,
-) -> ContactData:
-    return contact_data
 
 
 @wp.func
@@ -274,7 +199,13 @@ def post_process_axial_on_discrete_contact(
                 contact_data.contact_point_center, point_on_projection_plane, projection_plane_normal
             )
 
-            # Update the contact with the projected point
+            # Rolling stabilization must keep the mesh witness on its finite triangle.
+            if type_a == GeoTypeEx.TRIANGLE:
+                witness = projected_point - 0.5 * contact_data.contact_distance * normal
+                local = wp.quat_rotate_inv(rot_a, witness - pos_a_adjusted)
+                closest = closest_point_on_triangle(local, wp.vec3(0.0), shape_a.scale, shape_a.auxiliary)
+                if wp.length(local - closest) > triangle_witness_tolerance(local):
+                    return contact_data
             contact_data.contact_point_center = projected_point
 
     return contact_data
@@ -286,6 +217,7 @@ def create_compute_gjk_mpr_contacts(
     support_func: Any = None,
     use_precomputed_center: bool = False,
     penetration_refiner: Any = None,
+    resolve_triangle_seams: bool = False,
 ):
     """
     Factory function to create a compute_gjk_mpr_contacts function with a specific writer function.
@@ -296,6 +228,7 @@ def create_compute_gjk_mpr_contacts(
         support_func: Support mapping function (defaults to support_map)
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
+        resolve_triangle_seams: Whether to resolve contacts at coplanar mesh seams.
 
     Returns:
         A compute_gjk_mpr_contacts function with the writer function baked in
@@ -368,52 +301,32 @@ def create_compute_gjk_mpr_contacts(
         contact_template.gap_sum = rigid_gap
         contact_template.sort_sub_key = sort_sub_key
 
-        if wp.static(ENABLE_MULTI_CONTACT):
-            wp.static(
-                create_solve_convex_multi_contact(
-                    support_func,
-                    writer_func,
-                    post_process_contact,
-                    use_precomputed_center,
-                    penetration_refiner,
-                )
-            )(
-                shape_a_data,
-                shape_b_data,
-                rot_a,
-                rot_b,
-                pos_a_adjusted,
-                pos_b_adjusted,
-                data_provider,
-                rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
-                type_a == GeoType.SPHERE
-                or type_b == GeoType.SPHERE
-                or type_a == GeoType.ELLIPSOID
-                or type_b == GeoType.ELLIPSOID,
-                writer_data,
-                contact_template,
+        wp.static(
+            create_solve_convex_multi_contact(
+                support_func,
+                writer_func,
+                post_process_contact,
+                use_precomputed_center,
+                penetration_refiner,
+                resolve_triangle_seams,
             )
-        else:
-            wp.static(
-                create_solve_convex_single_contact(
-                    support_func,
-                    writer_func,
-                    post_process_contact,
-                    use_precomputed_center,
-                    penetration_refiner,
-                )
-            )(
-                shape_a_data,
-                shape_b_data,
-                rot_a,
-                rot_b,
-                pos_a_adjusted,
-                pos_b_adjusted,
-                data_provider,
-                rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
-                writer_data,
-                contact_template,
-            )
+        )(
+            shape_a_data,
+            shape_b_data,
+            rot_a,
+            rot_b,
+            pos_a_adjusted,
+            pos_b_adjusted,
+            data_provider,
+            rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
+            wp.static(not ENABLE_MULTI_CONTACT)
+            or type_a == GeoType.SPHERE
+            or type_b == GeoType.SPHERE
+            or type_a == GeoType.ELLIPSOID
+            or type_b == GeoType.ELLIPSOID,
+            writer_data,
+            contact_template,
+        )
 
     return compute_gjk_mpr_contacts
 
@@ -671,6 +584,13 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
     if post_process_contact is None:
         post_process_contact = post_process_axial_on_discrete_contact
 
+    plane_query = create_plane_convex_query(support_func)
+    # Keep the full support-map kernel's instruction footprint unchanged.
+    use_plane_convex_query = support_func in (support_map_lean, support_map_lean_accelerated)
+    write_query = create_write_convex_query_result(
+        support_func, writer_func, post_process_contact, use_precomputed_center=True
+    )
+
     @wp.func
     def find_contacts(
         pos_a: wp.vec3,
@@ -729,6 +649,36 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
                 shape_data_a, quat_a, pos_a, pos_b, bsphere_radius_b + rigid_gap
             )
 
+            if wp.static(use_plane_convex_query):
+                if shape_data_b.shape_type == GeoType.CONVEX_MESH:
+                    # An infinite plane has a known normal; only the hull support point is needed.
+                    result = wp.static(plane_query)(
+                        shape_data_b, quat_a, quat_b, pos_a_adjusted, pos_b, pos_a, data_provider
+                    )
+                    if result.signed_distance <= rigid_gap + margin_a + margin_b:
+                        contact = ContactData()
+                        contact.shape_a = shape_a
+                        contact.shape_b = shape_b
+                        contact.margin_a = margin_a
+                        contact.margin_b = margin_b
+                        contact.gap_sum = rigid_gap
+                        wp.static(write_query)(
+                            shape_data_a,
+                            shape_data_b,
+                            quat_a,
+                            quat_b,
+                            pos_a_adjusted,
+                            pos_b,
+                            wp.quat_inverse(quat_a) * quat_b,
+                            wp.quat_rotate_inv(quat_a, pos_b - pos_a_adjusted),
+                            result,
+                            data_provider,
+                            wp.static(not ENABLE_MULTI_CONTACT),
+                            writer_data,
+                            contact,
+                        )
+                    return
+
         pos_b_adjusted = pos_b
         if is_infinite_plane_b:
             # Position the cube based on the OTHER object's position (pos_a)
@@ -762,135 +712,6 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
         )
 
     return find_contacts
-
-
-@wp.func
-def pre_contact_check(
-    shape_a: int,
-    shape_b: int,
-    pos_a: wp.vec3,
-    pos_b: wp.vec3,
-    quat_a: wp.quat,
-    quat_b: wp.quat,
-    shape_data_a: GenericShapeData,
-    shape_data_b: GenericShapeData,
-    aabb_a_lower: wp.vec3,
-    aabb_a_upper: wp.vec3,
-    aabb_b_lower: wp.vec3,
-    aabb_b_upper: wp.vec3,
-    pair: wp.vec2i,
-    mesh_id_a: wp.uint64,
-    mesh_id_b: wp.uint64,
-    shape_pairs_mesh: wp.array[wp.vec2i],
-    shape_pairs_mesh_count: wp.array[int],
-    shape_pairs_mesh_plane: wp.array[wp.vec2i],
-    shape_pairs_mesh_plane_cumsum: wp.array[int],
-    shape_pairs_mesh_plane_count: wp.array[int],
-    mesh_plane_vertex_total_count: wp.array[int],
-    shape_pairs_mesh_mesh: wp.array[wp.vec2i],
-    shape_pairs_mesh_mesh_count: wp.array[int],
-):
-    """
-    Perform pre-contact checks for early rejection and special case handling.
-
-    Args:
-        shape_a: Index of shape A
-        shape_b: Index of shape B
-        pos_a: Position of shape A in world space
-        pos_b: Position of shape B in world space
-        quat_a: Orientation of shape A
-        quat_b: Orientation of shape B
-        shape_data_a: Generic shape data for shape A (contains shape_type and scale)
-        shape_data_b: Generic shape data for shape B (contains shape_type and scale)
-        aabb_a_lower: Lower bound of AABB for shape A
-        aabb_a_upper: Upper bound of AABB for shape A
-        aabb_b_lower: Lower bound of AABB for shape B
-        aabb_b_upper: Upper bound of AABB for shape B
-        pair: Shape pair indices
-        mesh_id_a: Mesh ID pointer for shape A (wp.uint64(0) if not a mesh)
-        mesh_id_b: Mesh ID pointer for shape B (wp.uint64(0) if not a mesh)
-        shape_pairs_mesh: Output array for mesh collision pairs
-        shape_pairs_mesh_count: Counter for mesh collision pairs
-        shape_pairs_mesh_plane: Output array for mesh-plane collision pairs
-        shape_pairs_mesh_plane_cumsum: Cumulative sum array for mesh-plane vertices
-        shape_pairs_mesh_plane_count: Counter for mesh-plane collision pairs
-        mesh_plane_vertex_total_count: Total vertex count for mesh-plane collisions
-        shape_pairs_mesh_mesh: Output array for mesh-mesh collision pairs
-        shape_pairs_mesh_mesh_count: Counter for mesh-mesh collision pairs
-
-    Returns:
-        Tuple of (skip_pair, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b)
-    """
-    # Get shape types from shape data
-    type_a = shape_data_a.shape_type
-    type_b = shape_data_b.shape_type
-
-    # Check if shapes are infinite planes (scale.x == 0 and scale.y == 0)
-    # Scale is already in shape_data, no need for array lookup
-    is_infinite_plane_a = (type_a == GeoType.PLANE) and (shape_data_a.scale[0] == 0.0 and shape_data_a.scale[1] == 0.0)
-    is_infinite_plane_b = (type_b == GeoType.PLANE) and (shape_data_b.scale[0] == 0.0 and shape_data_b.scale[1] == 0.0)
-
-    # Early return: both shapes are infinite planes
-    if is_infinite_plane_a and is_infinite_plane_b:
-        return True, is_infinite_plane_a, is_infinite_plane_b, float(0.0), float(0.0)
-
-    # Compute bounding spheres from AABBs instead of using mesh bounding spheres
-    bsphere_center_a, bsphere_radius_a = compute_bounding_sphere_from_aabb(aabb_a_lower, aabb_a_upper)
-    bsphere_center_b, bsphere_radius_b = compute_bounding_sphere_from_aabb(aabb_b_lower, aabb_b_upper)
-
-    # Check if infinite plane vs bounding sphere overlap - early rejection
-    if not check_infinite_plane_bsphere_overlap(
-        shape_data_a,
-        shape_data_b,
-        pos_a,
-        pos_b,
-        quat_a,
-        quat_b,
-        bsphere_center_a,
-        bsphere_center_b,
-        bsphere_radius_a,
-        bsphere_radius_b,
-    ):
-        return True, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b
-
-    # Check for mesh vs infinite plane collision - special handling
-    # After sorting, type_a <= type_b, so we only need to check one direction
-    if type_a == GeoType.PLANE and type_b == GeoType.MESH:
-        # Check if plane is infinite (scale x and y are zero) - use scale from shape_data
-        if shape_data_a.scale[0] == 0.0 and shape_data_a.scale[1] == 0.0:
-            # Get mesh vertex count using the provided mesh_id
-            if mesh_id_b != wp.uint64(0):
-                mesh_obj = wp.mesh_get(mesh_id_b)
-                vertex_count = mesh_obj.points.shape[0]
-
-                # Add to mesh-plane collision buffer with cumulative vertex count
-                mesh_plane_idx = wp.atomic_add(shape_pairs_mesh_plane_count, 0, 1)
-                if mesh_plane_idx < shape_pairs_mesh_plane.shape[0]:
-                    # Store shape indices (mesh, plane)
-                    shape_pairs_mesh_plane[mesh_plane_idx] = wp.vec2i(shape_b, shape_a)
-                    # Store inclusive cumulative vertex count in separate array for better cache locality
-                    cumulative_count_before = wp.atomic_add(mesh_plane_vertex_total_count, 0, vertex_count)
-                    cumulative_count_inclusive = cumulative_count_before + vertex_count
-                    shape_pairs_mesh_plane_cumsum[mesh_plane_idx] = cumulative_count_inclusive
-            return True, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b
-
-    # Check for mesh-mesh collisions - add to separate buffer for specialized handling
-    if type_a == GeoType.MESH and type_b == GeoType.MESH:
-        # Add to mesh-mesh collision buffer using atomic counter
-        mesh_mesh_pair_idx = wp.atomic_add(shape_pairs_mesh_mesh_count, 0, 1)
-        if mesh_mesh_pair_idx < shape_pairs_mesh_mesh.shape[0]:
-            shape_pairs_mesh_mesh[mesh_mesh_pair_idx] = pair
-        return True, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b
-
-    # Check for other mesh collisions (mesh vs non-mesh) - add to separate buffer for specialized handling
-    if type_a == GeoType.MESH or type_b == GeoType.MESH:
-        # Add to mesh collision buffer using atomic counter
-        mesh_pair_idx = wp.atomic_add(shape_pairs_mesh_count, 0, 1)
-        if mesh_pair_idx < shape_pairs_mesh.shape[0]:
-            shape_pairs_mesh[mesh_pair_idx] = pair
-        return True, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b
-
-    return False, is_infinite_plane_a, is_infinite_plane_b, bsphere_radius_a, bsphere_radius_b
 
 
 @wp.func
@@ -966,7 +787,7 @@ def transform_normal_with_scale(
 
 
 @wp.func
-def convex_mesh_interior_point(mesh_id: wp.uint64, scale: wp.vec3) -> wp.vec3:
+def convex_mesh_interior_point(mesh_id: wp.handle, scale: wp.vec3) -> wp.vec3:
     """Return the scaled volume centroid of a convex hull, which lies inside it.
 
     Unlike the vertex mean, the centroid does not depend on how densely each region
@@ -1030,7 +851,7 @@ def _compute_mesh_vs_convex_query_aabb(
     X_ws: wp.transform,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
@@ -1065,7 +886,7 @@ def _compute_mesh_vs_convex_query_aabb(
 
 @wp.func
 def _mesh_triangle_is_front_facing_local(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
@@ -1090,7 +911,7 @@ def _compute_mesh_vs_hull_query_aabb_tiled(
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     hull_center: wp.vec3,
     lane: int,
@@ -1123,6 +944,74 @@ def _compute_mesh_vs_hull_query_aabb_tiled(
     return _query_aabb_to_bvh(lower, upper, X_mesh_shape, shape_data[mesh_shape], contact_threshold, hull_center)
 
 
+MIDPHASE_THREAD_TRIANGLE_LIMIT = 32
+"""Overlapped triangles one thread buffers before its midphase query moves to a warp."""
+MIDPHASE_THREAD_VISIT_LIMIT = wp.constant(64)
+"""Triangles one thread visits before its midphase query moves to a warp."""
+_midphase_triangle_buffer = wp.types.vector(length=MIDPHASE_THREAD_TRIANGLE_LIMIT, dtype=wp.int32)
+
+
+@wp.func
+def mesh_vs_convex_midphase_thread(
+    mesh_shape: int,
+    non_mesh_shape: int,
+    X_mesh_ws: wp.transform,
+    X_ws: wp.transform,
+    mesh_id: wp.handle,
+    shape_type: wp.array[int],
+    shape_data: wp.array[wp.vec4],
+    shape_source_ptr: wp.array[wp.handle],
+    contact_threshold: float,
+    non_mesh_center: wp.vec3,
+    triangle_pairs: wp.array[wp.vec3i],
+    triangle_pairs_count: wp.array[int],
+) -> bool:
+    """Find the triangles of :func:`mesh_vs_convex_midphase` with one thread per pair.
+
+    Many queries that each overlap few triangles are bound by BVH traversal
+    latency, so independent per-thread queries outpace one tiled query per warp.
+    A query that overlaps many triangles would walk them serially on one thread
+    instead, so the thread buffers what it finds and gives up once the query
+    exceeds :data:`MIDPHASE_THREAD_VISIT_LIMIT` triangles or the buffer fills.
+    The caller then runs the pair with :func:`mesh_vs_convex_midphase`.
+
+    Returns:
+        Whether the pair was deferred without emitting triangles.
+    """
+    # The serial bounds equal the tiled ones (min and max are order independent).
+    aabb_lower, aabb_upper, center_in_bvh = _compute_mesh_vs_convex_query_aabb(
+        mesh_shape,
+        non_mesh_shape,
+        X_mesh_ws,
+        X_ws,
+        shape_type,
+        shape_data,
+        shape_source_ptr,
+        contact_threshold,
+        non_mesh_center,
+    )
+    found = _midphase_triangle_buffer()
+    found_count = int(0)
+    visited = int(0)
+    query = wp.mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
+    tri_index = wp.int32(0)
+    while wp.mesh_query_aabb_next(query, tri_index):
+        visited += 1
+        if visited > MIDPHASE_THREAD_VISIT_LIMIT:
+            return True
+        if _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
+            if found_count == wp.static(MIDPHASE_THREAD_TRIANGLE_LIMIT):
+                return True
+            found[found_count] = tri_index
+            found_count += 1
+    if found_count > 0:
+        start = wp.atomic_add(triangle_pairs_count, 0, found_count)
+        for k in range(found_count):
+            if start + k < triangle_pairs.shape[0]:
+                triangle_pairs[start + k] = wp.vec3i(mesh_shape, non_mesh_shape, found[k])
+    return False
+
+
 @wp.func
 def mesh_vs_convex_midphase(
     idx_in_thread_block: int,
@@ -1130,10 +1019,10 @@ def mesh_vs_convex_midphase(
     non_mesh_shape: int,
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
@@ -1152,10 +1041,10 @@ def mesh_vs_convex_midphase(
         non_mesh_shape: Index of the non-mesh (convex) shape
         X_mesh_ws: Mesh world-space transform
         X_ws: Non-mesh shape world-space transform
-        mesh_id: Mesh BVH ID
+        mesh_id: Warp mesh ID for the mesh shape
         shape_type: Array of shape types
         shape_data: Array of shape data (vec4: scale.xyz, margin.w)
-        shape_source_ptr: Array of mesh/SDF source pointers
+        shape_source_ptr: Per-shape geometry source IDs, including convex mesh IDs
         contact_threshold: Contact candidate distance [m], including margin and gap
         non_mesh_center: Interior point of the convex shape in its scaled local frame [m]
         triangle_pairs: Output array for triangle pairs (mesh_shape, non_mesh_shape, tri_index)
@@ -1218,62 +1107,16 @@ def mesh_vs_convex_midphase(
         if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
             tri_index = -1
 
-        # Add this triangle pair to the output buffer if valid
-        # Store (mesh_shape, non_mesh_shape, tri_index) to guarantee mesh is always first
-        has_tri = 0
+        # Pair order is unconstrained; append without a block-wide scan and broadcast.
         if tri_index >= 0:
-            has_tri = 1
-        count_tile = wp.tile(has_tri)
-        inclusive_scan = wp.tile_scan_inclusive(count_tile)
-        offset = 0
-        if idx_in_thread_block == wp.block_dim() - 1:
-            offset = wp.atomic_add(triangle_pairs_count, 0, inclusive_scan[wp.block_dim() - 1])
-        offset_broadcast_tile = wp.tile(offset)
-        offset_broadcast = offset_broadcast_tile[wp.block_dim() - 1]
-
-        if tri_index >= 0:
-            out_idx = offset_broadcast + inclusive_scan[idx_in_thread_block] - has_tri
+            out_idx = wp.atomic_add(triangle_pairs_count, 0, 1)
             if out_idx < triangle_pairs.shape[0]:
                 triangle_pairs[out_idx] = wp.vec3i(mesh_shape, non_mesh_shape, tri_index)
 
 
 @wp.func
-def find_pair_from_cumulative_index(
-    global_idx: int,
-    cumulative_sums: wp.array[int],
-    pair_count: int,
-) -> tuple[int, int]:
-    """
-    Binary search to find which pair a global index belongs to.
-
-    This function is useful for mapping a flat global index to a (pair_index, local_index)
-    tuple when work is distributed across multiple pairs with varying sizes.
-
-    Args:
-        global_idx: Global index to search for
-        cumulative_sums: Array of inclusive cumulative sums (end indices for each pair)
-        pair_count: Number of pairs
-
-    Returns:
-        Tuple of (pair_index, local_index_within_pair)
-    """
-    # Use binary_search to find first index where cumulative_sums[i] > global_idx
-    # This gives us the bucket that contains global_idx
-    pair_idx = binary_search(cumulative_sums, global_idx, 0, pair_count)
-
-    # Get cumulative start for this pair to calculate local index
-    cumulative_start = int(0)
-    if pair_idx > 0:
-        cumulative_start = int(cumulative_sums[pair_idx - 1])
-
-    local_idx = global_idx - cumulative_start
-
-    return pair_idx, local_idx
-
-
-@wp.func
 def get_triangle_shape_from_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_scale: wp.vec3,
     X_mesh_ws: wp.transform,
     tri_idx: int,
@@ -1286,7 +1129,7 @@ def get_triangle_shape_from_mesh(
     vertex A as the origin.
 
     Args:
-        mesh_id: The mesh ID (use wp.mesh_get to retrieve the mesh object)
+        mesh_id: Warp mesh ID passed to ``wp.mesh_get``
         mesh_scale: Scale to apply to mesh vertices
         X_mesh_ws: Mesh world-space transform
         tri_idx: Triangle index in the mesh

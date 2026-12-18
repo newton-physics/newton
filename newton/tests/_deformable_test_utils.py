@@ -16,7 +16,6 @@ def _add_curve(builder, label=None, topology="chain"):
     return builder.add_rod(
         rod=newton.Rod(points, edges=edges, closed=topology == "closed", radius=0.02),
         label=label,
-        body_frame_origin="com",
     )
 
 
@@ -56,13 +55,30 @@ def _add_volume(builder, label=None, grid=False):
         )
 
 
+def _add_point_set(builder, label=None):
+    """Add a four-particle grid, which records one point set."""
+    builder.add_particle_grid(
+        pos=wp.vec3(0.0, 0.0, 4.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=2,
+        dim_y=2,
+        dim_z=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        cell_z=0.1,
+        mass=1.0,
+        jitter=0.0,
+        label=label,
+    )
+
+
 def _add_test_anchored_cable(builder, label="anchored_curve"):
     """Add a two-segment cable fixed to the world for collapse tests."""
     bodies, joints = builder.add_rod(
         rod=newton.Rod([(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.2, 0.0, 1.0)], radius=0.02),
         label=label,
         wrap_in_articulation=False,
-        body_frame_origin="com",
     )
     anchor = builder.add_joint_fixed(-1, bodies[0], label="anchor")
     builder.add_articulation([*joints, anchor])

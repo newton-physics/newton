@@ -14,9 +14,9 @@ Newton's coupled-solver framework lets one simulation step be split across
 multiple solver backends while those backends still exchange forces, poses, and
 constraint information through a shared :class:`Model`. This is useful when a
 scene combines material models or algorithms that are best handled by different
-solvers: for example a MuJoCo or Kamino rigid mechanism coupled to VBD cloth,
-XPBD particles coupled to MPM material, or rigid bodies connected to particles
-through an ADMM constraint.
+solvers: for example a MuJoCo, Kamino, or Steel rigid mechanism coupled to VBD
+cloth, XPBD particles coupled to MPM material, or rigid bodies connected to
+particles through an ADMM constraint.
 
 The framework is exposed as an experimental namespace rather than as flat
 symbols on :mod:`newton.solvers`. Import the coupled solver types directly from
@@ -290,16 +290,14 @@ the experimental API.
 Particle-body attachments cover interfaces that cannot be represented by a
 model joint because one endpoint is a particle. The coupler reads the model
 attachment rows described under :ref:`Particle-body attachments` and owns those
-whose body and particle endpoints belong to different entries; rows owned
+with finite stiffness whose body and particle endpoints belong to different entries; rows owned
 entirely by one entry are left to that entry's solver. The coupler logs a warning
-if that solver does not support attachments or if an endpoint is owned by no
-entry. Rows authored under the legacy ``coupling:body_particle_attachment``
+for finite attachments if that solver does not support attachments or if an endpoint is owned by no
+entry. Hard attachments require model-owned rows with both endpoints in one VBD entry;
+other arrangements raise an error. Rows authored under the legacy ``coupling:body_particle_attachment``
 custom frequency are also consumed by ADMM, so importers that write those
 attributes keep working; these legacy rows remain invisible to
 :class:`~newton.solvers.SolverVBD`.
-``SolverCoupledADMM.add_body_particle_attachment()`` is deprecated in favor of
-:meth:`newton.ModelBuilder.add_attachment_particle_body`, but keeps writing the
-legacy custom-row layout until it is removed.
 
 Contact coupling is enabled by adding one or more ``ContactPair`` values to
 ``SolverCoupledADMM.Config.contact_pairs``. A contact pair names two entries.
@@ -336,17 +334,19 @@ ADMM detects cross-entry contacts with its own collision pipeline. Set
 ``Config.contact_reduction_hashtable_size_factor`` to scale its contact-reduction
 hash table independently. Both default to ``None``, preserving the collision
 pipeline defaults. When rigid contact matching is ``"latest"`` or ``"sticky"``,
-the triangle-pair capacity must be less than ``2**20``. Larger capacities are
-allowed with matching disabled. Increase the hash table size factor when
-contact reduction needs more storage while retaining contact matching.
+an explicit ``Config.contact_max_triangle_pairs`` must be less than ``2**20``.
+Leave it at ``None`` to use the collision pipeline's automatic capacity
+estimate, which can exceed that value. Larger explicit capacities are allowed
+with matching disabled. Increase the hash table size factor when contact
+reduction needs more storage while retaining contact matching.
 
 When ``gamma`` is positive, the coupler scales owned body and particle masses in
 each entry ``ModelView``, asks sub-solvers to refresh model-derived caches, and
 shifts entry input velocities toward the previous ADMM iterate. Endpoint
 effective mass uses solver hooks when available and model fallbacks otherwise.
 This keeps the implementation compatible with solvers that can provide an
-articulated mass estimate, such as MuJoCo Warp, while still allowing simpler
-solvers to participate.
+articulated mass estimate, such as MuJoCo Warp and Steel, while still allowing
+simpler solvers to participate.
 
 Choosing Proxy or ADMM Coupling
 -------------------------------
@@ -393,7 +393,11 @@ Implicit MPM supports proxy body and proxy particle rewind/harvest hooks.
 Transfer-active proxy particles can participate in P2G/G2P momentum transfer
 while being excluded from material volume, stress, strain, and constitutive
 updates. Deformable collider particles registered through collider-particle ids
-use collider impulse collection rather than material transfer.
+use collider impulse collection rather than material transfer. MPM integrates the
+velocity of proxy bodies with a finite collider mass across its substeps, applying
+gravity and the response to its own contact impulses, and the harvested wrench sums
+the impulses of every substep. Deformable collider particles still report only the
+impulses of the last substep.
 
 XPBD understands proxy particles and proxy bodies in particle contact kernels.
 Owned particles may collide with destination proxy particles, but proxy-proxy,
@@ -428,7 +432,7 @@ one iteration; a standalone Steel on a ``ModelView`` keeps these options. The
 coupler routes contacts and sums coupling forces with atomics, so the contact
 order that run-to-run mode relies on is not fixed inside it. Acting as a proxy
 destination raises :class:`NotImplementedError` on the first coupled step.
-Coupled use is validated with ``solve_mode="matrix_free"`` and the
+Coupled use is validated with ``solve_mode="serial"`` and the
 ``"immediate"`` articulated contact response. Set ``model.rigid_contact_max`` to the capacity of
 the coupled contact buffer before constructing the coupled solver, because Steel
 sizes its contact scratch from the model.
@@ -440,7 +444,10 @@ The coupled-solver framework is useful today, but it is still experimental:
 
 - Proxy stability is tuning-sensitive. Virtual inertia scale, contact
   stiffness, solver iterations, and lagged versus staggered scheduling strongly
-  affect damping and convergence.
+  affect damping and convergence. A sub-stepped MPM destination with dynamic proxy
+  bodies resolves contact within the step and needs ``iterations=2`` or more to
+  avoid lagged oscillation; staggered proxies also need under-relaxed feedback,
+  such as ``proxy_relaxation_mode="aitken"``, for their iterations to converge.
 - Generic momentum harvesting is only a fallback. Solver-private contact modes
   should expose custom harvest hooks where possible.
 - ADMM contact detection is internal and does not consume arbitrary caller
