@@ -1,0 +1,1 @@
+Preserve loop joint endpoints and world-fixed supports in `ModelBuilder.collapse_fixed_joints()` regardless of body order, including chains reached only through a loop joint. Honor `joints_to_keep` for fixed loop closures.

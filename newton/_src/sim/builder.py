@@ -9033,6 +9033,10 @@ class ModelBuilder:
                 the collapse process.
 
         Note:
+            Collapse keeps a body frame when a surviving loop joint would
+            otherwise have identical endpoints or the world as its child.
+            Use ``joints_to_keep`` to preserve a fixed loop closure.
+
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
             a warning only when no segment bodies remain. Pass the relevant fixed joints
@@ -9042,13 +9046,29 @@ class ModelBuilder:
         if self._body_variants:
             raise NotImplementedError("collapse_fixed_joints() does not support bodies with variants.")
         joints_to_keep = set(joints_to_keep or ())
+        kept_fixed = set()
+        if joints_to_keep:
+            kept_fixed = {
+                j
+                for j in range(self.joint_count)
+                if self.joint_type[j] == JointType.FIXED
+                and (j in joints_to_keep or self.joint_label[j] in joints_to_keep)
+            }
 
-        # A FIXED joint outside every articulation whose child also has an articulated joint closes a loop (for
-        # example the weld of a link-break loop). The traversal below either merges across it or drops it, which
-        # opens the loop, so warn instead of failing silently.
-        incoming = {}
-        for j in range(self.joint_count):
-            incoming.setdefault(self.joint_child[j], []).append(j)
+        articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        articulated_parents = {self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
+        # An articulation may start at a body connected to world by a standalone
+        # joint. That joint is a traversal entry even if a weld points back to it.
+        standalone_roots = {
+            self.joint_child[j]
+            for j in range(self.joint_count)
+            if self.joint_parent[j] == -1
+            and self.joint_type[j] != JointType.FIXED
+            and self.joint_child[j] in articulated_parents
+            and self.joint_child[j] not in articulated_children
+        }
+        # A standalone FIXED joint to a body with a tree joint can close a loop.
+        # Warn because collapse may merge across it or drop it, opening the loop.
         # A converted MuJoCo weld keeps its equality row, which SolverMuJoCo enforces and SolverSteel rejects once
         # collapsing drops the joint (target kind 1 is a joint).
         target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
@@ -9065,8 +9085,9 @@ class ModelBuilder:
             for j in range(self.joint_count)
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
+            and j not in kept_fixed
             and j not in equality_joints
-            and any(k != j and self.joint_articulation[k] >= 0 for k in incoming[self.joint_child[j]])
+            and (self.joint_child[j] in articulated_children or self.joint_child[j] in standalone_roots)
         ]
         if loop_welds:
             labels = ", ".join(repr(self.joint_label[j]) for j in loop_welds)
@@ -9105,12 +9126,17 @@ class ModelBuilder:
             visited[i] = False
             body_children[i] = []
 
+        # As in orphan-joint validation, a loop can end at an articulation root
+        # that appears only as a parent (e.g. a support fixed to world separately).
+        articulated_bodies = articulated_children | articulated_parents
         joint_data = {}
+        deferred_loops = []
+        loop_neighbors: dict[int, set[int]] = {}
+        bodies_requiring_body_frame = standalone_roots.copy()
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
             child = self.joint_child[i]
-            body_children[parent].append(child)
 
             q_start = self.joint_q_start[i]
             qd_start = self.joint_qd_start[i]
@@ -9169,14 +9195,30 @@ class ModelBuilder:
                     }
                 )
 
-            joint_data.setdefault((parent, child), []).append(data)
+            # A standalone world joint can enter an articulation at its root,
+            # but must not displace an articulated joint at the chain's tip.
+            standalone = self.joint_articulation[i] < 0
+            if parent == -1:
+                defer = standalone and child in articulated_children
+            else:
+                defer = standalone and child in articulated_bodies and self.joint_type[i] != JointType.FIXED
+
+            if i in kept_fixed or (defer and self.joint_type[i] != JointType.FIXED):
+                bodies_requiring_body_frame.add(child)
+                loop_neighbors.setdefault(parent, set()).add(child)
+                loop_neighbors.setdefault(child, set()).add(parent)
+
+            if defer:
+                deferred_loops.append(data)
+            else:
+                body_children[parent].append(child)
+                joint_data.setdefault((parent, child), []).append(data)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
         # Preserve body frames still required by constraints when collapsing into world.
-        bodies_requiring_body_frame = set()
         for body1, body2 in zip(
             self._eq_list("equality_constraint_body1"),
             self._eq_list("equality_constraint_body2"),
@@ -9208,7 +9250,9 @@ class ModelBuilder:
             # Loop-closing joints: the child was already visited via another path (or the
             # pair has parallel joints). Retain them without re-processing the child body.
             for loop_joint in joints_for_pair:
-                if loop_joint["type"] == JointType.FIXED or loop_joint["original_id"] in retained_loop_joint_ids:
+                if loop_joint["type"] == JointType.FIXED and loop_joint["original_id"] not in kept_fixed:
+                    continue
+                if loop_joint["original_id"] in retained_loop_joint_ids:
                     continue
                 retained_loop_joint_ids.add(loop_joint["original_id"])
                 loop_joint["parent_xform"] = incoming_xform * loop_joint["parent_xform"]
@@ -9234,20 +9278,24 @@ class ModelBuilder:
             entry_xform = incoming_xform
             entry_last_dynamic_body = last_dynamic_body
             joint = joint_data[(parent_body, child_body)][0]
-            # These constraints still require an actual body frame.
             should_skip_merge = child_body in bodies_requiring_body_frame and last_dynamic_body == -1
+            # Either endpoint can be visited first. Keep the second one if the
+            # other endpoint already belongs to the proposed surviving body.
+            if joint["type"] == JointType.FIXED and child_body in loop_neighbors:
+                should_skip_merge = should_skip_merge or any(
+                    body_merged_parent.get(other, other) == last_dynamic_body for other in loop_neighbors[child_body]
+                )
 
             # Don't merge fixed joints listed in joints_to_keep list
-            joint_in_keep_list = joint["label"] in joints_to_keep or joint["original_id"] in joints_to_keep
+            joint_in_keep_list = joint["original_id"] in kept_fixed
 
             if should_skip_merge and joint["type"] == JointType.FIXED:
-                # Keep a body frame required by a constraint instead of merging it into world.
                 if verbose:
                     parent_lbl = self.body_label[parent_body] if parent_body > -1 else "world"
                     child_lbl = self.body_label[child_body]
                     logger.info(
-                        "Skipping collapse of fixed joint %s between %s and %s: %s is referenced by a "
-                        "constraint and cannot be merged into world",
+                        "Skipping collapse of fixed joint %s between %s and %s: a constraint requires "
+                        "a separate body frame for %s",
                         joint["label"],
                         parent_lbl,
                         child_lbl,
@@ -9382,11 +9430,14 @@ class ModelBuilder:
         # (e.g. when no PhysicsArticulationRootAPI exists but joints are present).
         children_in_joints = {c for p, cs in body_children.items() if p >= 0 for c in cs}
 
-        for body_id in range(self.body_count):
+        # Visit ordinary roots first. A back weld can give every body in a
+        # disconnected component an incoming edge. In that case prefer the
+        # articulation root, then cover any remaining cycle. Either endpoint
+        # of a deferred joint can belong to such a component.
+        remaining = [body for body in range(self.body_count) if not visited[body]]
+        remaining.sort(key=lambda body: (body in children_in_joints, body in articulated_children))
+        for body_id in remaining:
             if visited[body_id]:
-                continue
-            if body_id in children_in_joints:
-                # Not a root — will be visited when its parent root is processed.
                 continue
             # This body is a root of a disconnected subtree (or an isolated body).
             new_id = len(retained_bodies)
@@ -9402,6 +9453,15 @@ class ModelBuilder:
                     # The child was reached earlier through a loop-closing path (e.g. an
                     # attachment anchor); this root's joint to it must not be dropped.
                     retain_loop_joints(joint_data[(body_id, child)], child, wp.transform(), body_id)
+
+        for joint in deferred_loops:
+            parent = joint["parent"]
+            retain_loop_joints(
+                [joint],
+                joint["child"],
+                body_merged_transform.get(parent, wp.transform()),
+                body_merged_parent.get(parent, parent),
+            )
 
         # Reindex retained bodies in their original relative order: DFS discovery order
         # would reorder bodies whenever a loop-closing joint (e.g. an attachment anchor)
