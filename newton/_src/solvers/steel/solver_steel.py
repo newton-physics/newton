@@ -56,7 +56,7 @@ from .contact_torsion import (
     validate_torsion_step,
 )
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
-from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
+from .friction import BISECTION_BLOCK_CUDA, FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .kernels import (
     CONNECT_MAX_ROWS,
@@ -2715,11 +2715,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"fixed_normal"`` updates both tangent impulses
                 together on the friction disk of the current normal impulse: sticking uses the
                 inverse of their 2x2 block, sliding a bounded scalar solve that keeps isotropic
-                maximum dissipation. ``"bisection"`` bisects the normal impulse of each contact
-                and re-solves the 2x2 tangent problem at every probe, so normal and friction
-                impulses are updated together. ``"bisection_desaxce"`` adds the de Saxce
-                maximum-dissipation bias ``mu * |c_T|`` to the normal target velocity of
-                free-body contacts (Le Lidec and Carpentier, 2024). ``"coulomb_newton"`` solves
+                maximum dissipation. ``"bisection"`` searches the normal impulse of each contact
+                and at every probe solves the tangent pair on the friction disk of that load,
+                as ``"fixed_normal"`` does, so normal and friction impulses are updated
+                together. The search doubles a bracket from its first load (the larger of the
+                current and the frictionless load) and narrows it by Illinois regula falsi. It
+                is bounded: a contact whose residual has no sign change below 2^15 times the
+                larger of its first load and the load whose friction disk could stop its slip
+                or within 64 probes, or a jammed contact that sticks where its normal response is at float32
+                rounding, keeps its first load and that load's disk pair, which can leave it
+                approaching. A non-monotone residual can hide a root between probes, and a
+                one-DoF link that friction does not lock can report a normal load above its
+                frictionless one.
+                ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
+                ``mu * |c_T|`` to the normal target velocity of free-body contacts (Le Lidec and
+                Carpentier, 2024); on sliding, spinning contacts it is less accurate than
+                ``"bisection"``. ``"coulomb_newton"`` solves
                 each free-body contact's Coulomb cone exactly with a bracketed scalar Newton
                 iteration on the tangential-force ratio; articulated contacts keep the
                 ``"fixed_normal"`` update. The other modes replace each contact's normal and
@@ -2731,8 +2742,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"fixed_normal"``. The free-body and articulated rules above apply to
                 ``articulated_contact_response="immediate"``. ``solve_mode="colored"`` solves every
                 contact on a propagation row, articulated ones included, with the free-body update of
-                the selected mode; contacts between two links of one articulation stay on dense rows
-                and keep the articulated update. This option may change without the
+                the selected mode, except that a contact whose tangent block is singular (a link with
+                fewer than two tangential mobilities) keeps the normal impulse its contact row solved and
+                takes the ``"fixed_normal"`` pair on that load's disk; contacts between two links of one
+                articulation stay on dense rows and keep the articulated update. This option may change without the
                 normal deprecation period.
             row_schedule: Row order of the matrix-free sweeps.
                 ``"interleaved"`` sweeps every row family in each iteration: the dense rows,
@@ -2761,7 +2774,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 start cold. Carried impulses are scaled by the
                 ratio of the step to the previous one, including under graph replay; tangent
                 impulses are rotated into the current tangent frame and clamped to the
-                current friction cone; other rows start cold.
+                current friction cone; other rows start cold. The ``"bisection"`` and
+                ``"bisection_desaxce"`` friction modes reject it.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
@@ -3211,6 +3225,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._row_schedule = row_schedule
         self._contact_warmstart = bool(contact_warmstart)
+        # A bisection search starts at the carried load, so a jammed contact would keep the largest load it carried.
+        if self._contact_warmstart and friction_mode in ("bisection", "bisection_desaxce"):
+            raise ValueError(f"contact_warmstart=True does not support friction_mode={friction_mode!r}")
         # A subsequent solve in the same step can start from the first solve's
         # patch tractions, even when the step itself starts cold.
         self._momentum_patch_anchors = self._friction_anchors_enabled and (
@@ -17772,6 +17789,7 @@ def _get_pgs_solve_mf_gs_kernel(
 
     helpers = (
         FRICTION_PAIR_CUDA
+        + (BISECTION_BLOCK_CUDA if friction_mode in ("bisection", "bisection_desaxce") else "")
         + """
     // Each butterfly level adds the same pair as lane 0's down sweep, in either order, so every
     // lane ends with that sum and no broadcast is needed.
@@ -23748,7 +23766,8 @@ def _synchronize_streams(streams: list) -> None:
         wp.synchronize_stream(stream)
 
 
-# Contact updates of the non-default friction modes, spliced into the matrix-free kernel.
+# Contact updates of the non-default friction modes, spliced into the matrix-free kernel. The bisection updates call
+# bisection_block_solve (BISECTION_BLOCK_CUDA in friction.py).
 _DENSE_BISECTION_FRICTION_SOURCE = """
                 int parent_idx = (s_meta_dense[i] >> __DENSE_META_ROW_TYPE_BITS__) - 1;
                 int i_t1 = parent_idx + 1;
@@ -23804,82 +23823,13 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
 
                         // __DENSE_DESAXCE_BIAS__
 
-                        if (G_nn >= 1.0e-20f) {
-                            // At zero load the cone also zeroes the sliding pair.
-                            float u_n_at_zero = u_n - G_nn * old_lambda_n
-                                - G_nt1 * old_lambda_t1 - G_nt2 * old_lambda_t2;
-                            if (u_n_at_zero >= target_vel_n) {
-                                new_lambda_n = 0.0f;
-                                new_lambda_t1 = 0.0f;
-                                new_lambda_t2 = 0.0f;
-                            } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
-                                    }
-
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
-                                    }
-
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
-                                }
-
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(new_lambda_t1 * new_lambda_t1 + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
-                                }
-                            }
-
-                            d_n_total = new_lambda_n - old_lambda_n;
-                            d_t2_total = new_lambda_t2 - old_lambda_t2;
-                            s_lam_dense[parent_idx] = new_lambda_n;
-                            s_lam_dense[i_t2] = new_lambda_t2;
-                        }
+                        bisection_block_solve(
+                            u_n, u_t1, u_t2, G_nn, G_nt1, G_nt2, G_t1t1, G_t1t2, G_t2t2, target_vel_n, mu,
+                            old_lambda_n, old_lambda_t1, old_lambda_t2, new_lambda_n, new_lambda_t1, new_lambda_t2);
+                        d_n_total = new_lambda_n - old_lambda_n;
+                        d_t2_total = new_lambda_t2 - old_lambda_t2;
+                        s_lam_dense[parent_idx] = new_lambda_n;
+                        s_lam_dense[i_t2] = new_lambda_t2;
                     }
 
                     __syncwarp();
@@ -23902,7 +23852,6 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
-# contact_block_solve in friction.py repeats this arithmetic for the colored sweep; change both together.
 _MF_BISECTION_FRICTION_SOURCE = """
                 int i_t1 = mf_par + 1;
                 int i_t2 = mf_par + 2;
@@ -23992,83 +23941,13 @@ _MF_BISECTION_FRICTION_SOURCE = """
                             }
                         }
 
-                        if (G_nn >= 1.0e-20f) {
-                            // At zero load the cone also zeroes the sliding pair.
-                            float u_n_at_zero = u_n - G_nn * old_lambda_n
-                                - G_nt1 * old_lambda_t1 - G_nt2 * old_lambda_t2;
-                            if (u_n_at_zero >= target_vel_n) {
-                                new_lambda_n = 0.0f;
-                                new_lambda_t1 = 0.0f;
-                                new_lambda_t2 = 0.0f;
-                            } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
-                                    }
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(
-                                        trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
-                                    }
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
-                                }
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(
-                                    new_lambda_t1 * new_lambda_t1
-                                    + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
-                                }
-                            }
-                            d_n_total = new_lambda_n - old_lambda_n;
-                            d_t2_total = new_lambda_t2 - old_lambda_t2;
-                            s_lam_mf[mf_par] = new_lambda_n;
-                            s_lam_mf[i_t2]   = new_lambda_t2;
-                        }
+                        bisection_block_solve(
+                            u_n, u_t1, u_t2, G_nn, G_nt1, G_nt2, G_t1t1, G_t1t2, G_t2t2, target_vel_n, mu,
+                            old_lambda_n, old_lambda_t1, old_lambda_t2, new_lambda_n, new_lambda_t1, new_lambda_t2);
+                        d_n_total = new_lambda_n - old_lambda_n;
+                        d_t2_total = new_lambda_t2 - old_lambda_t2;
+                        s_lam_mf[mf_par] = new_lambda_n;
+                        s_lam_mf[i_t2]   = new_lambda_t2;
                     }
 
                     __syncwarp();
