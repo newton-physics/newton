@@ -400,8 +400,8 @@ def parse_joint(
                 continue
 
             def define_joint_targets(dof, joint_desc):
-                target_pos = (
-                    0.0  # TODO: parse target from state:*:physics:appliedForce usd attribute when no drive is present
+                target_pos: float | None = (
+                    None  # TODO: parse target from state:*:physics:appliedForce usd attribute when no drive is present
                 )
                 target_vel = 0.0
                 target_ke = 0.0
@@ -509,7 +509,7 @@ def parse_joint(
                         limit_upper=limit_upper,
                         limit_ke=current_joint_limit_ke / DegreesToRadian,
                         limit_kd=current_joint_limit_kd / DegreesToRadian,
-                        target_q=target_pos * DegreesToRadian,
+                        target_q=target_pos * DegreesToRadian if target_pos is not None else None,
                         target_qd=target_vel * DegreesToRadian,
                         target_ke=target_ke / DegreesToRadian / joint_drive_gains_scaling,
                         target_kd=target_kd / DegreesToRadian / joint_drive_gains_scaling,
