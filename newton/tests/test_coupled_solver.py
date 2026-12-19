@@ -4512,6 +4512,20 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         np.testing.assert_allclose(dst_view.particle_mass.numpy(), [2.0, 2.0])
         np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [0.5, 0.5])
 
+    def test_particle_properties_notify_reuses_view_index_data(self):
+        """Repeated particle property updates refresh the views without rebuilding their index data."""
+        _ParticleForceRecordingSolver.instances.clear()
+        coupled = self._make_coupled()
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+        self.model.particle_mass.assign([4.0, 2.0])
+        self.model.particle_inv_mass.assign([0.25, 0.5])
+        with mock.patch.object(SolverCoupled, "_expanded_row_indices", side_effect=AssertionError("rebuilt")):
+            coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+        np.testing.assert_allclose(coupled.view("src").particle_mass.numpy(), [4.0, 0.0])
+        np.testing.assert_allclose(coupled.view("dst").particle_mass.numpy(), [2.0, 2.0])
+
     def test_particle_proxy_feedback_is_applied_on_next_step(self):
         _ParticleForceRecordingSolver.instances.clear()
         coupled = self._make_coupled()
