@@ -16,9 +16,11 @@ from ...utils.mesh import MeshAdjacencyData
 from ..solver import _set_module_options_if_changed, particle_is_kinematic
 from .particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
+    VBD_DEBUG_PRINTING_OPTIONS,
     _accumulate_bending,
     _accumulate_membrane,
     _particle_correction,
+    _reduce_cloth_tile,
     _scalar_native_evaluate_tet,
     _scalar_native_material,
     _scalar_native_stage_points,
@@ -59,7 +61,9 @@ def _make_spring_accumulation():
 def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool, has_tets: bool, has_springs: bool):
     """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
     # Spring sums are already per vertex. Only element assembly needs a full tile.
-    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and has_tets else 1
+    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and (has_triangles or has_edges or has_tets) else 1
+    packed = width > 1 and not has_tets
+    use_cloth_tile = packed and "connectivity" not in VBD_DEBUG_PRINTING_OPTIONS
 
     @wp.func(module="unique")
     def tet_block(
@@ -156,7 +160,7 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool
             f, h = _add_inertia(f, h, i, dt, pos, inertia, mass[i])
         if wp.static(has_triangles):
             f, h = _accumulate_membrane(
-                i, dt, previous, pos, tri_indices, tri_poses, tri_materials, tri_areas, adjacency, f, h
+                i, dt, previous, pos, tri_indices, tri_poses, tri_materials, tri_areas, adjacency, f, h, lane, width
             )
         if wp.static(has_edges):
             f, h = _accumulate_bending(
@@ -171,9 +175,14 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool
                 adjacency,
                 f,
                 h,
+                lane,
+                width,
+                use_cloth_tile,
             )
         if wp.static(has_tets):
             f, h = tet_block(i, lane, dt, pos, previous, f, h, adjacency, tet_indices, tet_poses, tet_materials)
+        if wp.static(packed):
+            f, h = _reduce_cloth_tile(f, h, use_cloth_tile)
         if lane == 0:
             if wp.static(width > 1):
                 f, h = _add_inertia(f, h, i, dt, pos, inertia, mass[i])
@@ -417,7 +426,8 @@ class ParticleStep:
         prediction = self.sweep_starts[0] if self.iterations > 1 else None
         block_dim = width if width > 1 else None
         if (self.tri_indices is not None or self.edge_indices is not None) and pos.device.is_cuda:
-            # Smaller blocks spread a color's scalar cloth solves over more SMs.
+            # Cloth shuffles stay within each 16-lane group. Scalar cloth
+            # solves also benefit from spreading a color over more SMs.
             block_dim = 64
         # Warp requires a struct for the adjoint even though connectivity is discrete.
         adjacency_grad = MeshAdjacencyData()

@@ -71,19 +71,23 @@ NUM_THREADS_PER_COLLISION_PRIMITIVE = 4
 TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE = 16
 
 
-@wp.func_native(
-    """
+# Each half-warp sums its own particle. During replay the other half can
+# be fixed or absent, so only name the participating lanes in the mask.
+_HALF_WARP_SUM = """
     #if defined(__CUDA_ARCH__)
-    float r = v;
-    r += __shfl_xor_sync(0xffffffffu, r, 8, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 4, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 2, 16);
-    r += __shfl_xor_sync(0xffffffffu, r, 1, 16);
-    return r;
-    #else
-    return v;
+    const unsigned mask = 0xffffu << (threadIdx.x & 16);
+    r += __shfl_xor_sync(mask, r, 8, 16);
+    r += __shfl_xor_sync(mask, r, 4, 16);
+    r += __shfl_xor_sync(mask, r, 2, 16);
+    r += __shfl_xor_sync(mask, r, 1, 16);
     #endif
-    """
+"""
+
+
+# The sum is returned to every lane, so its transpose is the same sum.
+@wp.func_native(
+    f"float r = v;{_HALF_WARP_SUM}return r;",
+    adj_snippet=f"float r = adj_ret;{_HALF_WARP_SUM}adj_v += r;",
 )
 def _warp_half_reduce_sum(v: wp.float32) -> wp.float32: ...
 
@@ -1487,9 +1491,11 @@ def _accumulate_membrane(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    lane: int = 0,
+    stride: int = 1,
 ) -> tuple[wp.vec3, wp.mat33]:
     if tri_indices.shape[0] > 0:
-        for i_adj_tri in range(get_vertex_num_adjacent_faces(particle_adjacency, particle_index)):
+        for i_adj_tri in range(lane, get_vertex_num_adjacent_faces(particle_adjacency, particle_index), stride):
             tri_index, vertex_order = get_vertex_adjacent_face_id_order(particle_adjacency, particle_index, i_adj_tri)
 
             # fmt: off
@@ -1541,9 +1547,12 @@ def _accumulate_bending(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    lane: int = 0,
+    stride: int = 1,
+    selected_corner_only: bool = False,
 ) -> tuple[wp.vec3, wp.mat33]:
     if edge_indices.shape[0] > 0:
-        for i_adj_edge in range(get_vertex_num_adjacent_edges(particle_adjacency, particle_index)):
+        for i_adj_edge in range(lane, get_vertex_num_adjacent_edges(particle_adjacency, particle_index), stride):
             nei_edge_index, vertex_order_on_edge = get_vertex_adjacent_edge_id_order(
                 particle_adjacency, particle_index, i_adj_edge
             )
@@ -1559,6 +1568,7 @@ def _accumulate_bending(
                     edge_bending_properties[nei_edge_index, 0],
                     edge_bending_properties[nei_edge_index, 1],
                     dt,
+                    selected_corner_only,
                 )
 
                 f = f + f_edge
@@ -2334,6 +2344,26 @@ def scatter_particle_body_contact_force_and_hessian(
         contact_index += worker_count
 
 
+@wp.func(inline=True)
+def _reduce_cloth_tile(f: wp.vec3, h: wp.mat33, symmetric: bool) -> tuple[wp.vec3, wp.mat33]:
+    """Sum one particle's internal force and Hessian in the 16-lane butterfly order."""
+    force = wp.vec3(_warp_half_reduce_sum(f[0]), _warp_half_reduce_sum(f[1]), _warp_half_reduce_sum(f[2]))
+    xx = _warp_half_reduce_sum(h[0, 0])
+    xy = _warp_half_reduce_sum(h[0, 1])
+    xz = _warp_half_reduce_sum(h[0, 2])
+    yy = _warp_half_reduce_sum(h[1, 1])
+    yz = _warp_half_reduce_sum(h[1, 2])
+    zz = _warp_half_reduce_sum(h[2, 2])
+    if symmetric:
+        # Each upper off-diagonal receives both adjoints. External Hessians
+        # are added in full after this reduction.
+        return force, wp.mat33(xx, xy, xz, xy, yy, yz, xz, yz, zz)
+    yx = _warp_half_reduce_sum(h[1, 0])
+    zx = _warp_half_reduce_sum(h[2, 0])
+    zy = _warp_half_reduce_sum(h[2, 1])
+    return force, wp.mat33(xx, xy, xz, yx, yy, yz, zx, zy, zz)
+
+
 @functools.cache
 def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_particles_per_warp: bool):
     """Build the tiled per-particle elasticity kernel, specialized at code generation.
@@ -2391,8 +2421,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
 
         particle_slot_valid = True
         if wp.static(two_particles_per_warp):
-            # Odd color sizes leave the second half-warp slot empty; it must still reach the
-            # warp-wide reductions, so it cannot early-return.
+            # Odd color sizes leave the second half-warp empty.
             particle_slot_valid = particle_slot < particle_ids_in_color.shape[0]
 
         particle_index = wp.int32(0)
@@ -2618,35 +2647,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                             h += h_tet
 
         if wp.static(two_particles_per_warp):
-            # The legacy 16-thread tile reduction uses the same 8,4,2,1 butterfly tree for lane
-            # zero. Scalar shuffles retain that arithmetic order while allowing the two half-warps
-            # to solve independent particles in one full warp.
-            f_total = wp.vec3(
-                _warp_half_reduce_sum(f[0]),
-                _warp_half_reduce_sum(f[1]),
-                _warp_half_reduce_sum(f[2]),
-            )
-            if wp.static(use_cloth_tile):
-                # Internal force derivatives are symmetric; the external Hessian is added in full below.
-                xx = _warp_half_reduce_sum(h[0, 0])
-                xy = _warp_half_reduce_sum(h[0, 1])
-                xz = _warp_half_reduce_sum(h[0, 2])
-                yy = _warp_half_reduce_sum(h[1, 1])
-                yz = _warp_half_reduce_sum(h[1, 2])
-                zz = _warp_half_reduce_sum(h[2, 2])
-                h_total = wp.mat33(xx, xy, xz, xy, yy, yz, xz, yz, zz)
-            else:
-                h_total = wp.mat33(
-                    _warp_half_reduce_sum(h[0, 0]),
-                    _warp_half_reduce_sum(h[0, 1]),
-                    _warp_half_reduce_sum(h[0, 2]),
-                    _warp_half_reduce_sum(h[1, 0]),
-                    _warp_half_reduce_sum(h[1, 1]),
-                    _warp_half_reduce_sum(h[1, 2]),
-                    _warp_half_reduce_sum(h[2, 0]),
-                    _warp_half_reduce_sum(h[2, 1]),
-                    _warp_half_reduce_sum(h[2, 2]),
-                )
+            f_total, h_total = _reduce_cloth_tile(f, h, use_cloth_tile)
         else:
             f_tile = wp.tile(f, preserve_type=True)
             h_tile = wp.tile(h, preserve_type=True)

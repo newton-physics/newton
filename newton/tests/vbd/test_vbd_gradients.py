@@ -11,7 +11,9 @@ from warp.autograd import gradcheck
 
 import newton
 from newton._src.solvers.vbd.particle_vbd_kernels import (
+    TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
     _particle_correction,
+    _reduce_cloth_tile,
     _scalar_native_evaluate_tet,
     _scalar_native_stage_points,
     _scalar_native_stage_tet,
@@ -766,6 +768,74 @@ def test_vbd_bending_limits(test, device):
             tape.zero()
 
 
+@wp.kernel(module="unique")
+def _cloth_tile_sums(
+    forces: wp.array[wp.vec3],
+    hessians: wp.array[wp.mat33],
+    force_sums: wp.array[wp.vec3],
+    hessian_sums: wp.array[wp.mat33],
+):
+    i = wp.tid()
+    f, h = _reduce_cloth_tile(forces[i], hessians[i], True)
+    if i % TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE == 0:
+        particle = i // TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        force_sums[particle] = f
+        hessian_sums[particle] = h
+
+
+def test_vbd_cloth_tile_reduction(test, device):
+    """Broadcast independent seeds to two half-warps and an unpaired final particle."""
+    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+    f_seed = np.arange(9).reshape(3, 3)
+    h_seed = np.arange(27).reshape(3, 3, 3)
+    with wp.ScopedDevice(device):
+        f = wp.zeros(3 * width, dtype=wp.vec3, requires_grad=True)
+        h = wp.zeros(3 * width, dtype=wp.mat33, requires_grad=True)
+        f_sum = wp.zeros(3, dtype=wp.vec3, requires_grad=True)
+        h_sum = wp.zeros(3, dtype=wp.mat33, requires_grad=True)
+        with wp.Tape() as tape:
+            wp.launch(_cloth_tile_sums, dim=3 * width, block_dim=2 * width, inputs=[f, h], outputs=[f_sum, h_sum])
+        tape.backward(grads={f_sum: wp.array(f_seed, dtype=wp.vec3), h_sum: wp.array(h_seed, dtype=wp.mat33)})
+
+    # The packed forward solve mirrors the upper triangle and ignores the lower one.
+    upper = np.triu(h_seed) + np.triu(h_seed.transpose(0, 2, 1), 1)
+    np.testing.assert_array_equal(f.grad.numpy(), np.repeat(f_seed, width, axis=0))
+    np.testing.assert_array_equal(h.grad.numpy(), np.repeat(upper, width, axis=0))
+
+
+def test_vbd_cloth_tile_gradients(test, device):
+    """Check both halves of a CUDA warp and a center with a second batch of faces and hinges."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    center = 17
+    angles = np.arange(center) * (2.0 * np.pi / center)
+    positions = np.zeros((center + 1, 3))
+    positions[:center, 0] = np.cos(angles)
+    positions[:center, 1] = np.sin(angles)
+    rng = np.random.default_rng(12)
+    builder.add_particles(pos=positions, vel=rng.normal(size=positions.shape), mass=[0.0] + [1.0] * center)
+    for i in range(center):
+        j = (i + 1) % center
+        builder.add_triangle(center, i, j, tri_ke=90.0, tri_ka=160.0, tri_kd=1.8)
+        builder.add_edge((i - 1) % center, j, center, i, edge_ke=8.0, edge_kd=0.3)
+    # Each odd-sized color ends in a padded half-warp. The first also pairs a pinned and a free vertex.
+    builder.set_coloring([list(range(i, 15, 3)) for i in range(3)] + [[15], [16], [center]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    test.assertTrue(solver.use_particle_tile_solve)
+    start, end = model.state(), model.state()
+    start.particle_q.assign(positions + 0.03 * rng.normal(size=positions.shape))
+
+    def rollout():
+        solver.step(start, end, None, None, 0.05)
+
+    directions = {
+        "start": (start.particle_q, 0.1 * rng.normal(size=positions.shape)),
+        "area": (model.tri_areas, 0.1 * rng.normal(size=center)),
+        "rest angle": (model.edge_rest_angle, 0.2 * rng.normal(size=center)),
+    }
+    _check_particle_material_gradients(test, start, end, rollout, directions)
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -835,6 +905,12 @@ add_function_test(TestVBDGradients, "test_vbd_membrane_gradients", test_vbd_memb
 add_function_test(TestVBDGradients, "test_vbd_membrane_limits", test_vbd_membrane_limits, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_bending_gradients", test_vbd_bending_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_bending_limits", test_vbd_bending_limits, devices=devices)
+add_function_test(
+    TestVBDGradients, "test_vbd_cloth_tile_reduction", test_vbd_cloth_tile_reduction, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestVBDGradients, "test_vbd_cloth_tile_gradients", test_vbd_cloth_tile_gradients, devices=get_cuda_test_devices()
+)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
