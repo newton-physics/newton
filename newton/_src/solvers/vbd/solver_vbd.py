@@ -2672,8 +2672,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 :ref:`solver_residual_observable` and :ref:`vbd_residual_history`.
 
         Raises:
-            NotImplementedError: If recording gradients outside contact-free particle prediction or
-                tetrahedral solves, or when requesting observables.
+            NotImplementedError: If recording gradients outside contact-free particle prediction,
+                tetrahedral or spring solves, or when requesting observables.
             ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
@@ -2699,15 +2699,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if obj is not None
                 for array in vars(obj).values()
             ):
-                tet_solve = (
+                particle_solve = (
                     self.iterations > 0
-                    and self.model.tet_count > 0
+                    and (self.model.tet_count > 0 or self.model.spring_count > 0)
                     and not self.model.tri_count
                     and not self.model.edge_count
-                    and not self.model.spring_count
                 )
                 if (
-                    (self.iterations != 0 and not tet_solve)
+                    (self.iterations != 0 and not particle_solve)
                     or not self.model.particle_count
                     or self.model.body_count
                     or self.model.tendon_count
@@ -2720,7 +2719,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ):
                     raise NotImplementedError(
                         "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
-                        "or tetrahedral solves (iterations>0, no triangles, edges or springs), "
+                        "or solves with tetrahedra or springs (iterations>0, no triangles or edges), "
                         "without bodies, collisions or observables. "
                         "For forward simulation, call step() outside wp.Tape()."
                     )
@@ -2846,6 +2845,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if particle_step is not None:
                 particle_step.save_sweep(iter_num, state_in.particle_q)
             self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, record_tape=record_launches)
+            if particle_step is not None and self.model.spring_count:
+                particle_step.save_spring_sums(iter_num, self.particle_forces, self.particle_hessians)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -4326,6 +4327,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     outputs=[self.particle_forces, self.particle_hessians],
                     dim=model.spring_count,
                     device=self.device,
+                    record_tape=record_tape,
                 )
 
             if self.particle_enable_self_contact:

@@ -537,6 +537,93 @@ def test_vbd_beam_stiffness(test, device):
     test.assertAlmostEqual(np.exp(estimate) / reference_modulus, 1.0, delta=0.01)
 
 
+def test_vbd_spring_gradients(test, device):
+    """Differentiate two damped springs sharing a moving particle over two steps."""
+    active = newton.ParticleFlags.ACTIVE
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.6, 0.8, 0.0)],
+        vel=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.2, 1.6, -0.2)],
+        mass=[1.0, 0.8, 1.0],
+        flags=[active | newton.ParticleFlags.KINEMATIC, active, active],
+    )
+    builder.add_spring(0, 1, ke=80.0, kd=4.0, control=0.0)
+    builder.add_spring(1, 2, ke=110.0, kd=2.0, control=0.0)
+    builder.set_coloring([[0, 2], [1]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    start, middle, end = model.state(), model.state(), model.state()
+    control = model.control()
+    # The moving anchor compresses the first spring while the free end stretches the second.
+    control.particle_target_q.fill_(wp.vec3(0.16, -0.06, 0.1))
+
+    def rollout():
+        solver.step(start, middle, control, None, 0.05)
+        solver.step(middle, end, control, None, 0.05)
+
+    anchor_direction = np.array([[0.3, -0.2, 0.1], [0.0] * 3, [0.0] * 3])
+    directions = {
+        "rest_length": (model.spring_rest_length, np.array([0.2, -0.3])),
+        "stiffness": (model.spring_stiffness, np.array([50.0, -70.0])),
+        "damping": (model.spring_damping, np.array([-3.0, 5.0])),
+        "start": (start.particle_q, anchor_direction),
+        "target": (control.particle_target_q, anchor_direction),
+    }
+    values = {name: array.numpy().copy() for name, (array, _) in directions.items()}
+    with wp.Tape() as tape:
+        rollout()
+    # Backward needs the original parameters and the anchor position before prescribing its target.
+    for array, _ in directions.values():
+        array.zero_()
+    q_seed = np.array([[0.0] * 3, [-0.3, 0.2, 0.5], [0.9, -0.8, 0.35]])
+    v_seed = 0.05 * np.array([[0.0] * 3, [0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
+    tape.backward(
+        grads={
+            end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
+            end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
+        }
+    )
+    for name, (array, _) in directions.items():
+        array.assign(values[name])
+
+    for name, (array, direction) in directions.items():
+        with test.subTest(parameter=name):
+            derivative = np.sum(array.grad.numpy() * direction)
+            test.assertGreater(abs(derivative), 1.0e-4)
+            losses = []
+            for h in (0.01, -0.01):
+                start.particle_q.assign(values["start"])
+                array.assign(values[name] + h * direction)
+                rollout()
+                losses.append(np.sum(q_seed * end.particle_q.numpy() + v_seed * end.particle_qd.numpy()))
+            array.assign(values[name])
+            test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
+
+
+def test_vbd_spring_length_clamp(test, device):
+    """Check both endpoints of a same-color spring at the length clamp."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(pos=[(0.0, 0.0, 0.0), (5.0e-9, 0.0, 0.0)], vel=[(0.0, 0.0, 0.0)] * 2, mass=[1.0, 1.0])
+    builder.add_spring(0, 1, ke=4.0, kd=0.0, control=0.0)
+    builder.set_coloring([[0, 1]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=1)
+    start, end = model.state(), model.state()
+    seed = wp.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=wp.vec3, device=device)
+
+    # For r <= eps the new separation is r - 4r / (6 + 2(r/eps)^2).
+    # Warp's max(length, eps) selects the constant at equality. Above eps
+    # the two simultaneous corrections bring the spring to its rest length.
+    for length, slope in ((0.0, 1.0 / 3.0), (5.0e-9, 81.0 / 169.0), (1.0e-8, 0.75), (2.0e-8, 0.0)):
+        with test.subTest(length=length):
+            start.particle_q.assign(np.array([[0.0, 0.0, 0.0], [length, 0.0, 0.0]]))
+            with wp.Tape() as tape:
+                solver.step(start, end, None, None, 0.5)
+            tape.backward(grads={end.particle_q: seed})
+            np.testing.assert_allclose(start.particle_q.grad.numpy()[:, 0], [-slope, slope], atol=1.0e-6)
+            tape.zero()
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -600,6 +687,8 @@ add_function_test(
     TestVBDGradients, "test_vbd_tet_rollout_graph", test_vbd_tet_rollout_graph, devices=get_cuda_test_devices()
 )
 add_function_test(TestVBDGradients, "test_vbd_beam_stiffness", test_vbd_beam_stiffness, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_spring_gradients", test_vbd_spring_gradients, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_spring_length_clamp", test_vbd_spring_length_clamp, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 

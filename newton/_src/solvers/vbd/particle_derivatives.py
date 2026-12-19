@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reverse particle prediction and tetrahedral updates in SolverVBD."""
+"""Reverse particle prediction, tetrahedral and spring updates in SolverVBD."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .particle_vbd_kernels import (
     _scalar_native_stage_points,
     _scalar_native_stage_tet,
     _scalar_native_vertices,
+    accumulate_spring_force_and_hessian,
     evaluate_volumetric_neo_hookean_force_and_hessian,
     vbd_particle_is_fixed,
 )
@@ -45,9 +46,17 @@ def _add_inertia(
 
 
 @functools.cache
-def _make_tet_corrections(tiled: bool):
+def _make_spring_accumulation():
+    # Reuse the exact endpoint masks and atomic adds without enabling backward
+    # on the forward solver's entire kernel module.
+    return wp.kernel(accumulate_spring_force_and_hessian.func, module="unique", enable_backward=True)
+
+
+@functools.cache
+def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
     """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
-    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled else 1
+    # Spring sums are already per vertex. Only element assembly needs a full tile.
+    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and has_tets else 1
 
     @wp.func(module="unique")
     def tet_block(
@@ -106,7 +115,7 @@ def _make_tet_corrections(tiled: bool):
         return f, h
 
     @wp.kernel(module="unique")
-    def tet_corrections(
+    def particle_corrections(
         dt: float,
         vertices: wp.array[int],
         flags: wp.array[int],
@@ -119,6 +128,8 @@ def _make_tet_corrections(tiled: bool):
         indices: wp.array2d[int],
         poses: wp.array[wp.mat33],
         materials: wp.array2d[float],
+        spring_forces: wp.array[wp.vec3],
+        spring_hessians: wp.array[wp.mat33],
         corrections: wp.array[wp.vec3],
     ):
         tid = wp.tid()
@@ -131,13 +142,21 @@ def _make_tet_corrections(tiled: bool):
                 corrections[i] = previous[i] - pos[i]
             return
 
-        f, h = tet_block(i, lane, dt, pos, previous, inertia, mass[i], offsets, adjacency, indices, poses, materials)
+        if wp.static(has_tets):
+            f, h = tet_block(
+                i, lane, dt, pos, previous, inertia, mass[i], offsets, adjacency, indices, poses, materials
+            )
+        else:
+            f, h = _add_inertia(wp.vec3(0.0), wp.mat33(0.0), i, dt, pos, inertia, mass[i])
         if lane == 0:
+            if wp.static(has_springs):
+                f += spring_forces[i]
+                h += spring_hessians[i]
             dx, solved, _ = _particle_correction(f, h)
             if solved:
                 corrections[i] = dx
 
-    return tet_corrections, width
+    return particle_corrections, width
 
 
 @wp.kernel(enable_backward=False)
@@ -261,8 +280,14 @@ class ParticleStep:
             self.mass = model.particle_mass
             self.poses = model.tet_poses
             self.materials = model.tet_materials
-            self.indices = model.tet_indices
+            self.tet_indices = model.tet_indices
             self.adjacency = model.soft_mesh_adjacency_device
+            self.spring_count = model.spring_count
+            self.spring_parameters = ()
+            if self.spring_count:
+                self.spring_parameters = (model.spring_rest_length, model.spring_stiffness, model.spring_damping)
+                self.spring_indices = model.spring_indices
+                self.particle_colors = model.particle_colors
 
     def _check_outputs(self, previous: ParticleStep | None, inputs, outputs):
         # Count overlapping byte ranges without scanning every earlier step.
@@ -293,7 +318,9 @@ class ParticleStep:
         if self.target is not None:
             inputs += (self.target,)
         if self.colors:
-            inputs += (self.mass, self.poses, self.materials)
+            inputs += (self.mass, *self.spring_parameters)
+            if self.tet_indices is not None:
+                inputs += (self.poses, self.materials)
         outputs = (self.q, self.qd)
         self._check_outputs(previous, inputs, outputs)
 
@@ -309,8 +336,14 @@ class ParticleStep:
             self.final = work.particle_q
             self.sweep_starts = wp.empty((self.iterations, self.start.size), dtype=wp.vec3, device=self.start.device)
             self.saved_mass = wp.clone(self.mass, requires_grad=False)
-            self.saved_poses = wp.clone(self.poses, requires_grad=False)
-            self.saved_materials = wp.clone(self.materials, requires_grad=False)
+            self.saved_poses = wp.clone(self.poses, requires_grad=False) if self.tet_indices is not None else None
+            self.saved_materials = (
+                wp.clone(self.materials, requires_grad=False) if self.tet_indices is not None else None
+            )
+            if self.spring_count:
+                self.saved_spring_parameters = tuple(wp.clone(a, requires_grad=False) for a in self.spring_parameters)
+                self.spring_forces = wp.empty_like(self.sweep_starts)
+                self.spring_hessians = wp.empty(self.sweep_starts.shape, dtype=wp.mat33, device=self.start.device)
 
         arrays = [a for a in (*inputs, *outputs) if a.requires_grad]
         if wp.config.verify_autograd_array_access:
@@ -325,19 +358,42 @@ class ParticleStep:
         """Save the positions before the first color of this sweep overwrites them."""
         wp.copy(self.sweep_starts, pos, dest_offset=sweep * pos.size)
 
+    def save_spring_sums(self, sweep: int, forces: wp.array[wp.vec3], hessians: wp.array[wp.mat33]) -> None:
+        """Keep the exact atomic sums used by the solve, including their rounding."""
+        # Each color writes only its own rows, so the final buffers hold every color's inputs.
+        wp.copy(self.spring_forces, forces, dest_offset=sweep * forces.size)
+        wp.copy(self.spring_hessians, hessians, dest_offset=sweep * hessians.size)
+
     def _reverse_sweeps(self) -> tuple[wp.array[wp.vec3], wp.array[wp.vec3] | None]:
         """Return the gradients through the initial iterate and the shared inertial target."""
-        corrections, width = _make_tet_corrections(self.tiled)
+        corrections, width = _make_particle_corrections(
+            self.tiled, has_tets=self.tet_indices is not None, has_springs=self.spring_count > 0
+        )
         _set_module_options_if_changed({"fast_math": self.fast_math}, corrections.module)
         pos = wp.clone(self.final, requires_grad=False)
         position_grad = wp.zeros_like(pos)
         correction_grad = wp.empty_like(pos)
         inertia_grad = wp.zeros_like(pos) if self.iterations > 1 else None
         prediction = self.sweep_starts[0] if self.iterations > 1 else None
+        forces = hessians = None
+        force_grad = hessian_grad = None
+        if self.spring_count:
+            springs = _make_spring_accumulation()
+            _set_module_options_if_changed({"fast_math": self.fast_math}, springs.module)
+            force_grad = wp.empty_like(pos)
+            hessian_grad = wp.empty(pos.size, dtype=wp.mat33, device=pos.device)
+            spring_grads = [a.grad for a in self.spring_parameters]
         # Restoring all colors leaves pos at the end of the preceding sweep.
         # Only the iterate gradient flows through those earlier solves.
         for sweep in reversed(range(self.iterations)):
-            for vertices in reversed(self.colors):
+            if self.spring_count:
+                forces = self.spring_forces[sweep]
+                hessians = self.spring_hessians[sweep]
+                # Each row belongs to just one color, so one reset per sweep suffices.
+                force_grad.zero_()
+                hessian_grad.zero_()
+            for color in reversed(range(len(self.colors))):
+                vertices = self.colors[color]
                 wp.launch(
                     _restore_color,
                     dim=vertices.size,
@@ -352,7 +408,7 @@ class ParticleStep:
                 wp.launch(
                     corrections,
                     dim=vertices.size * width,
-                    block_dim=width if self.tiled else None,
+                    block_dim=width if width > 1 else None,
                     inputs=[
                         self.dt,
                         vertices,
@@ -363,9 +419,11 @@ class ParticleStep:
                         self.saved_mass,
                         self.adjacency.v_adj_tets_offsets,
                         self.adjacency.v_adj_tets,
-                        self.indices,
+                        self.tet_indices,
                         self.saved_poses,
                         self.saved_materials,
+                        forces,
+                        hessians,
                     ],
                     outputs=[None],
                     adjoint=True,
@@ -380,13 +438,38 @@ class ParticleStep:
                         None,
                         None,
                         None,
-                        self.poses.grad,
-                        self.materials.grad,
+                        self.poses.grad if self.poses is not None else None,
+                        self.materials.grad if self.materials is not None else None,
+                        force_grad,
+                        hessian_grad,
                     ],
                     adj_outputs=[correction_grad],
                     device=pos.device,
                     record_tape=False,
                 )
+                if self.spring_count:
+                    # Reverse the current endpoints before restoring the next color.
+                    # Damping also reads the positions before the kinematic targets were applied.
+                    wp.launch(
+                        springs,
+                        dim=self.spring_count,
+                        inputs=[
+                            self.dt,
+                            color,
+                            self.previous,
+                            pos,
+                            self.particle_colors,
+                            self.spring_count,
+                            self.spring_indices,
+                            *self.saved_spring_parameters,
+                        ],
+                        outputs=[None, None],
+                        adjoint=True,
+                        adj_inputs=[None, None, self.start.grad, position_grad, None, None, None, *spring_grads],
+                        adj_outputs=[force_grad, hessian_grad],
+                        device=pos.device,
+                        record_tape=False,
+                    )
         return position_grad, inertia_grad
 
     def backward(self) -> None:
