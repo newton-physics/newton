@@ -1,0 +1,1 @@
+Cache the index data of coupled solver entry views so that `SolverCoupled.notify_model_changed()` no longer walks every index in Python on each call, which took about 0.5 s per call for a model with two million particles.
