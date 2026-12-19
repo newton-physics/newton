@@ -1014,6 +1014,60 @@ add_function_test(
 )
 
 
+@requires("scipy")
+def test_convex_support_edge_under_yaw(test, device):
+    """Keep both ends of a resting edge when a tilted support sample reaches a raised vertex."""
+    vertices = list(product((-0.005, 0.005), (-0.005, 0.005), (0.005, 0.010)))
+    vertices.extend([(-0.001, 0.0, 0.0), (0.001, 0.0, 0.0), (0.002, 0.0006, 0.000038)])
+    hull = newton.Mesh(np.array(vertices), [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    cases = []
+    for yaw, swap in product((26.05, 26.15), (False, True)):
+        builder.begin_world()
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(np.radians(yaw)))
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -1.0e-5), rotation))
+        for is_hull in (swap, not swap):
+            if is_hull:
+                shape = builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+            else:
+                builder.add_shape_box(
+                    -1,
+                    xform=wp.transform(wp.vec3(0.0, 0.0, -0.025), wp.quat_identity()),
+                    hx=0.025,
+                    hy=0.025,
+                    hz=0.025,
+                    cfg=cfg,
+                )
+        cases.append((yaw, swap, shape))
+        builder.end_world()
+
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    point0 = contacts.rigid_contact_point0.numpy()[:count]
+    point1 = contacts.rigid_contact_point1.numpy()[:count]
+    for yaw, swap, shape in cases:
+        with test.subTest(yaw=yaw, swap=swap):
+            # Only the 2 mm edge penetrates. The adjacent vertex clears the box by 28 micrometers.
+            points = np.concatenate((point0[shape0 == shape], point1[shape1 == shape]))
+            test.assertGreaterEqual(len(points), 2)
+            np.testing.assert_allclose([points[:, 0].min(), points[:, 0].max()], [-0.001, 0.001], atol=1.0e-6)
+            np.testing.assert_allclose(points[:, 1:], 0.0, atol=1.0e-6)
+
+
+add_function_test(
+    TestBoxContactNormal,
+    "test_convex_support_edge_under_yaw",
+    test_convex_support_edge_under_yaw,
+    devices=get_test_devices(),
+)
+
+
 def test_crossed_plank_sliver_contact(test, device, *, split=False):
     """Collapse the sliver left by crossed planks to a line contact.
 
