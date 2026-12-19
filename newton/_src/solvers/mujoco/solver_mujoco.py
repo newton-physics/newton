@@ -10019,6 +10019,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             site_mapping,
         )
 
+        if target_filename:
+            # A position actuator saves damping as -biasprm[2], and MuJoCo reads a positive biasprm[2] as dampratio.
+            for source, dof in zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True):
+                if (
+                    source == SolverMuJoCo.CtrlSource.JOINT_TARGET
+                    and dof >= 0
+                    and joint_target_mode[dof] == JointTargetMode.POSITION
+                    and joint_target_kd[dof] < 0.0
+                ):
+                    j = int(np.searchsorted(joint_qd_start, dof, side="right") - 1)
+                    raise ValueError(
+                        f"Joint '{model.joint_label[j]}' axis {dof - joint_qd_start[j]} has negative joint_target_kd, "
+                        "which MJCF cannot represent on a position actuator. Omit save_to_mjcf to simulate it."
+                    )
+
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
         # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
         actuator_effort_limited = np.zeros((model.world_count, len(mjc_actuator_ctrl_source_list)), dtype=np.int32)
@@ -12562,7 +12577,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if kd[world, dof] == 0.0:
                 kd[world, dof] = -bias[world, actuator, 2]
             # Consume the placeholder, nonpositive for either kd sign, so rebuilding a solver respects later kd
-            # edits, including zero; the exported spec keeps the same sign, so MuJoCo does not read it as a ratio.
+            # edits, including zero; save_to_mjcf rejects a negative kd.
             biasprm[row, 2] = -abs(kd[world, dof])
             if world == 0:
                 spec.actuators[actuator].biasprm[2] = -abs(kd[world, dof])
