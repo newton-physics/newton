@@ -41,7 +41,6 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton._src.solvers.steel.solver_steel import (
-    _MFGS_TILE_SHARED_STORAGE_BYTES,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -3873,8 +3872,10 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
+        # Warp 1.19 adds 128 B of tile storage to each sweep block; later releases allocate only the sweep's arrays.
+        tile_storage = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
         # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
-        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        largest = (48 * 1024 - tile_storage - 4 * (16 + 8)) // 8
         for rows, limit, admitted in (
             (largest, device_limit, True),
             (largest + 1, device_limit, False),
