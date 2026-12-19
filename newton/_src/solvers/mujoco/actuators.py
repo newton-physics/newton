@@ -384,14 +384,7 @@ def _add_actuator(
         values["mujoco:actuator_label"] = label
     # Keep mixed shortcut/general rows dense, while allowing low-level callers
     # to author fields that this shortcut does not manage.
-    for name in (
-        "actuator_ctrlspec",
-        "actuator_damping",
-        "actuator_dampingpoly",
-        "actuator_armature",
-        "actuator_label",
-        "actuator_lengthrange",
-    ):
+    for name in ("actuator_ctrlspec", "actuator_damping", "actuator_dampingpoly", "actuator_armature"):
         key = f"mujoco:{name}"
         if key not in values and key not in (custom_attributes or {}):
             values[key] = builder.custom_attributes[key].default
