@@ -439,6 +439,31 @@ between detections, through the planar and the radius truncation of
 detection and found within the query radius; the rigid trajectory check is
 sampled unless ``rigid_soft_dat_use_interval_arithmetic`` is on.
 
+.. _vbd-relative-truncation:
+
+For fast-moving cloth, ``particle_self_contact_relative_truncation=True``
+applies the self-contact limits in a translating frame. Components whose
+swept bounds come within the query radius share a frame. On each world
+axis the solver removes only the displacement shared by all vertices.
+A rigid contact excludes an axis if its normal has any nonzero component
+on that axis. A table with normal ``(0, 0, 1)`` permits shared translation
+along X and Y. A normal proportional to ``(1, 1, 1)`` excludes all three
+axes, so even a slide parallel to that surface remains subject to the cap.
+
+The option requires self-contact and is incompatible with rigid-soft DAT.
+Rigid-soft collision accuracy still depends on the rigid collision schedule
+and gap. The extra work includes reductions at each truncation and a BVH
+refit for multiple components.
+
+Relative truncation runs once during initialization and once per particle
+colour in each iteration. With four colours and ten iterations, that makes
+41 calls per step. In a CUDA graph on an NVIDIA L4 with 16,000 to 19,000
+particles, it added about 0.08 ms per call for one sheet and 0.18 to 0.23 ms
+for 16 or 64 separate sheets. Measure the cost with your own contact density,
+colour count and iteration count. After large rearrangements, call
+:meth:`~newton.solvers.SolverVBD.rebuild_bvh` to rebuild the component
+hierarchy along with the triangle and edge hierarchies.
+
 How to set the distances, and what they cost, is on the tuning page:
 :ref:`vbd-contact-handling` and :ref:`vbd-margin-gap-guide`. The contact
 methods are described in:
@@ -1025,10 +1050,20 @@ intersect at detection time has no strict separator and is left unconstrained
 in that pass.
 
 **Radius truncation** acts on every particle (``apply_truncation_ts``). After
-the planar factor is applied, the length of the accumulated displacement is
-capped at one half of ``dat_conservative_bound_relaxation`` times the query
-radius, isotropically. Two primitives farther apart than the query radius at
-detection therefore cannot meet before the next detection.
+applying the planar factor, DAT caps the displacement length at one half of
+``dat_conservative_bound_relaxation`` times the query radius. By default the
+cap applies to the accumulated world-space displacement. Two primitives
+farther apart than the query radius at detection therefore cannot meet
+before the next detection.
+
+With :ref:`relative truncation <vbd-relative-truncation>`, DAT subtracts the
+group's common translation before both tests and restores it afterwards.
+The same translation cancels from pairwise separations, so only the residual
+displacement counts against the budget. For an isolated component with no
+fixed vertices or contact candidates, the solver can also accept a rigid
+turn of up to 90 degrees if every vertex stays within the budget relative
+to the proposed rigid motion. In both cases a vertex can travel farther
+than the budget in world space.
 
 **Rigid-soft DAT** (``rigid_soft_enable_dat``, off by default) applies the
 same two parts to contacts between soft geometry and shapes. One thread per
@@ -1066,10 +1101,9 @@ move outside the solver and are not truncated. A pair for which no separating
 plane can be certified freezes. :ref:`vbd-contact-handling` describes the
 parts for tuning and illustrates the planes.
 
-The guarantee has a price: a vertex cannot move faster than about one motion
-budget per detection cycle. The motion that the truncation removes is called
-**DAT damping** here and in :ref:`Tuning VBD`. It is not related to any ``kd``
-damping coefficient.
+Motion lost to either truncation is called **DAT damping**. It is independent
+of the ``kd`` damping coefficients. See :ref:`vbd-fail-dat-damping` for ways
+to reduce it.
 
 Examples
 --------
