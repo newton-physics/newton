@@ -2005,6 +2005,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._proxy_collider_body_qd = None
         self._backward_collider_body_qd = None
         self._backward_collider_body_q_prev = None
+        self._coupling_collider_body_q_prev = None
         if model.body_count > 0 and np.any(model.body_flags.numpy() & int(newton.BodyFlags.PROXY)):
             self._proxy_body_impulse = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
             self._proxy_body_step_impulse = wp.zeros_like(self._proxy_body_impulse)
@@ -2713,6 +2714,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if out_particle_acceleration is not None:
             super().coupling_eval_gravity_acceleration(None, out_particle_acceleration)
 
+    def coupling_notify_iteration_restarts(self, enabled: bool) -> None:
+        """Reserve previous collider poses for repeated solves of the same step."""
+        self._coupling_collider_body_q_prev = (
+            wp.empty_like(self.model.body_q) if enabled and self.model.body_count > 0 else None
+        )
+
     def coupling_notify_input_state_update(
         self,
         state: newton.State,
@@ -2724,9 +2731,25 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Synchronize deformable collider meshes after particle input-state updates.
 
         A proxy body pose or velocity sync, or an iteration restart, drops the accumulated proxy-body impulses.
+        Backward collider motion also needs the original previous poses on a restart.
         """
-        del dt
         flags = int(flags)
+        saved_poses = self._coupling_collider_body_q_prev
+        # The coupler also sends a restart notification with dt=0 before reset().
+        # Let reset() update the previous poses for the selected worlds.
+        if (
+            dt != 0.0
+            and self.collider_velocity_mode == "backward"
+            and saved_poses is not None
+            and state.body_q is not None
+            and (iteration_restart or flags & int(StateFlags.BODY_Q))
+        ):
+            self._last_step_data.require_collider_previous_position(state.body_q)
+            previous_poses = self._last_step_data.body_q_prev
+            if iteration_restart:
+                wp.copy(previous_poses, saved_poses)
+            else:
+                wp.copy(saved_poses, previous_poses)
         if self._proxy_body_impulse is not None and (
             iteration_restart or flags & int(StateFlags.BODY_Q | StateFlags.BODY_QD)
         ):
