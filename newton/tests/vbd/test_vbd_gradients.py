@@ -569,22 +569,27 @@ def test_vbd_spring_gradients(test, device):
         "start": (start.particle_q, anchor_direction),
         "target": (control.particle_target_q, anchor_direction),
     }
-    values = {name: array.numpy().copy() for name, (array, _) in directions.items()}
+    _check_particle_material_gradients(test, start, end, rollout, directions)
+
+
+def _check_particle_material_gradients(test, start, end, rollout, directions):
+    """Check a three-particle rollout with position and velocity seeds on its two free particles."""
+    values = {array: array.numpy().copy() for array, _ in directions.values()}
     with wp.Tape() as tape:
         rollout()
-    # Backward needs the original parameters and the anchor position before prescribing its target.
-    for array, _ in directions.values():
+    # Later steps can replace the parameters and positions before backward.
+    for array in values:
         array.zero_()
     q_seed = np.array([[0.0] * 3, [-0.3, 0.2, 0.5], [0.9, -0.8, 0.35]])
     v_seed = 0.05 * np.array([[0.0] * 3, [0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
     tape.backward(
         grads={
-            end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
-            end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
+            end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=end.particle_q.device),
+            end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=end.particle_q.device),
         }
     )
-    for name, (array, _) in directions.items():
-        array.assign(values[name])
+    for array, value in values.items():
+        array.assign(value)
 
     for name, (array, direction) in directions.items():
         with test.subTest(parameter=name):
@@ -592,11 +597,11 @@ def test_vbd_spring_gradients(test, device):
             test.assertGreater(abs(derivative), 1.0e-4)
             losses = []
             for h in (0.01, -0.01):
-                start.particle_q.assign(values["start"])
-                array.assign(values[name] + h * direction)
+                start.particle_q.assign(values[start.particle_q])
+                array.assign(values[array] + h * direction)
                 rollout()
                 losses.append(np.sum(q_seed * end.particle_q.numpy() + v_seed * end.particle_qd.numpy()))
-            array.assign(values[name])
+            array.assign(values[array])
             test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
 
 
@@ -621,6 +626,72 @@ def test_vbd_spring_length_clamp(test, device):
                 solver.step(start, end, None, None, 0.5)
             tape.backward(grads={end.particle_q: seed})
             np.testing.assert_allclose(start.particle_q.grad.numpy()[:, 0], [-slope, slope], atol=1.0e-6)
+            tape.zero()
+
+
+def test_vbd_membrane_gradients(test, device):
+    """Check a damped, skew triangle with independent rest geometry and material inputs."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.3, 0.8, 0.0)],
+        vel=[(0.0, 0.0, 0.0), (-0.3, 0.7, 0.2), (1.0, 0.2, -0.6)],
+        mass=[0.0, 0.8, 1.1],
+    )
+    builder.add_triangle(0, 1, 2, tri_ke=90.0, tri_ka=160.0, tri_kd=1.8)
+    builder.set_coloring([[0], [1], [2]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2, particle_enable_tile_solve=False)
+    start, end = model.state(), model.state()
+    start.particle_q.assign(np.array([[0.0, 0.0, 0.0], [1.3, 0.12, 0.15], [0.45, 1.14, 0.2]]))
+
+    def rollout():
+        solver.step(start, end, None, None, 0.05)
+
+    directions = {
+        "start": (start.particle_q, np.array([[0.2, -0.1, 0.4], [0.1, 0.3, -0.2], [-0.3, 0.1, 0.2]])),
+        "rest pose": (model.tri_poses, np.array([[[0.2, -0.3], [0.1, 0.4]]])),
+        "area": (model.tri_areas, np.array([0.25])),
+        "material": (model.tri_materials, np.array([[70.0, -100.0, 2.0, 0.0, 0.0]])),
+    }
+    _check_particle_material_gradients(test, start, end, rollout, directions)
+
+
+def test_vbd_membrane_limits(test, device):
+    """Check the area floor and the projection of the normal stiffness."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 1.0, 1.0)],
+        vel=[(0.0, 0.0, 0.0)] * 4,
+        mass=[0.0, 0.0, 1.0, 0.0],
+    )
+    builder.add_triangle(0, 1, 2, tri_ke=2.0, tri_ka=2.0, tri_kd=0.0)
+    builder.add_triangle(0, 2, 3, tri_ke=0.0, tri_ka=0.0, tri_kd=1.0)
+    builder.add_spring(2, 3, ke=1.0, kd=0.0, control=0.0)
+    builder.set_coloring([[0, 1, 3], [2]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
+    start, end = model.state(), model.state()
+
+    # Move both spring endpoints in y to keep a unit load normal to the triangle.
+    # With J = max(y, 1e-10), the y correction is 3(y/J - y) / (2.5 + 2(y/J)^2).
+    # The z correction is 1 / (3 + max(0, 2 - 3/J)). At the tie max selects its second argument.
+    for y, axis, slope in (
+        (5.0e-11, 1, 1.0 + (3.0e10 - 3.0) * 2.0 / 9.0),
+        (2.0e-10, 1, 1.0 / 3.0),
+        (1.0, 2, 0.0),
+        (1.5, 2, -4.0 / 27.0),
+        (2.0, 2, -3.0 / 49.0),
+    ):
+        with test.subTest(height=y):
+            start.particle_q.assign(np.array([[0, 0, 0], [1, 0, 0], [0, y, 0], [0, y, 2]]))
+            seed = np.zeros((4, 3))
+            seed[2, axis] = 1.0
+            with wp.Tape() as tape:
+                solver.step(start, end, None, None, 1.0)
+            tape.backward(grads={end.particle_q: wp.array(seed, dtype=wp.vec3, device=device)})
+            np.testing.assert_allclose(start.particle_q.grad.numpy()[2:, 1].sum(), slope, rtol=2.0e-6, atol=1.0e-6)
+            # The second triangle has no active stiffness, even though its damping is nonzero.
+            np.testing.assert_array_equal(model.tri_materials.grad.numpy()[1], 0.0)
             tape.zero()
 
 
@@ -689,6 +760,8 @@ add_function_test(
 add_function_test(TestVBDGradients, "test_vbd_beam_stiffness", test_vbd_beam_stiffness, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_spring_gradients", test_vbd_spring_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_spring_length_clamp", test_vbd_spring_length_clamp, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_membrane_gradients", test_vbd_membrane_gradients, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_membrane_limits", test_vbd_membrane_limits, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 

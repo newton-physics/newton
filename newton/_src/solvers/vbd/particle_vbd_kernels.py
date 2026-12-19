@@ -349,6 +349,30 @@ def compute_cofactor(F: wp.mat33) -> wp.mat33:
     )
 
 
+_MIN_MEMBRANE_AREA_SQ = 1.0e-20
+
+
+@wp.func(inline=True)
+def _membrane_area_and_normal(area_vector: wp.vec3):
+    ratio = wp.sqrt(wp.max(wp.length_sq(area_vector), _MIN_MEMBRANE_AREA_SQ))
+    return ratio, area_vector * (1.0 / ratio)
+
+
+@wp.func_grad(_membrane_area_and_normal)
+def _adj_membrane_area_and_normal(area_vector: wp.vec3, ratio_grad: float, normal_grad: wp.vec3):
+    area_sq = wp.length_sq(area_vector)
+    inv_ratio = 1.0 / wp.sqrt(wp.max(area_sq, _MIN_MEMBRANE_AREA_SQ))
+    if area_sq > _MIN_MEMBRANE_AREA_SQ:
+        normal = area_vector * inv_ratio
+        # Project before scaling by 1/J. Differentiating the quotient directly
+        # can cancel the area derivative on nearly collapsed triangles.
+        tangent = wp.cross(normal, wp.cross(normal_grad, normal))
+        wp.adjoint[area_vector] += ratio_grad * normal + inv_ratio * tangent
+    else:
+        # max(area_sq, floor) selects the constant at equality.
+        wp.adjoint[area_vector] += inv_ratio * normal_grad
+
+
 @wp.func
 def _evaluate_membrane_from_vertices(
     v0: int,
@@ -385,11 +409,8 @@ def _evaluate_membrane_from_vertices(
     # The Gram determinant subtracts nearly equal large values for stretched,
     # almost collinear columns. Use the equivalent cross-product area instead.
     area_vector = wp.cross(f0, f1)
-    J_s_sq = wp.length_sq(area_vector)
-    J_s_sq = wp.max(J_s_sq, 1.0e-20)
-    J_s = wp.sqrt(J_s_sq)
+    J_s, normal = _membrane_area_and_normal(area_vector)
     inv_J_s = 1.0 / J_s
-    normal = area_vector * inv_J_s
 
     # Convert Lamé parameters to stable Neo-Hookean parameters per Smith et al.
     # 2018, §3.4 (eq. 13): mu_NH = mu_Lamé, lambda_NH = lambda_Lamé + mu_Lamé.

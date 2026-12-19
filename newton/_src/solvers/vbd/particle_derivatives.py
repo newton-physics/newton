@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reverse particle prediction, tetrahedral and spring updates in SolverVBD."""
+"""Reverse particle prediction and elastic updates in SolverVBD."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from bisect import bisect_left, bisect_right, insort
 import warp as wp
 
 from ...sim import Control, Model, State
+from ...utils.mesh import MeshAdjacencyData
 from ..solver import _set_module_options_if_changed, particle_is_kinematic
 from .particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
+    _accumulate_membrane,
     _particle_correction,
     _scalar_native_evaluate_tet,
     _scalar_native_material,
@@ -53,7 +55,7 @@ def _make_spring_accumulation():
 
 
 @functools.cache
-def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
+def _make_particle_corrections(tiled: bool, has_triangles: bool, has_tets: bool, has_springs: bool):
     """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
     # Spring sums are already per vertex. Only element assembly needs a full tile.
     width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and has_tets else 1
@@ -65,23 +67,20 @@ def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
         dt: float,
         pos: wp.array[wp.vec3],
         previous: wp.array[wp.vec3],
-        inertia: wp.array[wp.vec3],
-        mass: float,
-        offsets: wp.array[int],
-        adjacency: wp.array[int],
+        f: wp.vec3,
+        h: wp.mat33,
+        adjacency: MeshAdjacencyData,
         indices: wp.array2d[int],
         poses: wp.array[wp.mat33],
         materials: wp.array2d[float],
     ):
-        f = wp.vec3(0.0)
-        h = wp.mat33(0.0)
-        if wp.static(not tiled):
-            f, h = _add_inertia(f, h, i, dt, pos, inertia, mass)
         # Warp replays the complete sum before differentiating the solve. Read each
         # entry directly so the reverse loop needs no history of the lookahead slots.
+        offsets = adjacency.v_adj_tets_offsets
+        entries = adjacency.v_adj_tets
         for j in range(offsets[i] + 2 * lane, offsets[i + 1], 2 * width):
-            t = adjacency[j]
-            entry = wp.vec2i(t, adjacency[j + 1])
+            t = entries[j]
+            entry = wp.vec2i(t, entries[j + 1])
             tet = _scalar_native_stage_tet(
                 entry, _scalar_native_material(t, materials), _scalar_native_vertices(t, indices), poses
             )
@@ -108,10 +107,9 @@ def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
                 h += dh
         if wp.static(tiled):
             # tile_sum uses the forward tile_reduce(add) tree and broadcasts its
-            # adjoint to every lane. The tiled solve adds inertia after reduction.
+            # adjoint to every lane.
             f = wp.tile_sum(wp.tile(f, preserve_type=True))[0]
             h = wp.tile_sum(wp.tile(h, preserve_type=True))[0]
-            f, h = _add_inertia(f, h, i, dt, pos, inertia, mass)
         return f, h
 
     @wp.kernel(module="unique")
@@ -123,11 +121,14 @@ def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
         previous: wp.array[wp.vec3],
         inertia: wp.array[wp.vec3],
         mass: wp.array[float],
-        offsets: wp.array[int],
-        adjacency: wp.array[int],
-        indices: wp.array2d[int],
-        poses: wp.array[wp.mat33],
-        materials: wp.array2d[float],
+        adjacency: MeshAdjacencyData,
+        tri_indices: wp.array2d[int],
+        tet_indices: wp.array2d[int],
+        tri_poses: wp.array[wp.mat22],
+        tri_materials: wp.array2d[float],
+        tri_areas: wp.array[float],
+        tet_poses: wp.array[wp.mat33],
+        tet_materials: wp.array2d[float],
         spring_forces: wp.array[wp.vec3],
         spring_hessians: wp.array[wp.mat33],
         corrections: wp.array[wp.vec3],
@@ -142,13 +143,21 @@ def _make_particle_corrections(tiled: bool, has_tets: bool, has_springs: bool):
                 corrections[i] = previous[i] - pos[i]
             return
 
-        if wp.static(has_tets):
-            f, h = tet_block(
-                i, lane, dt, pos, previous, inertia, mass[i], offsets, adjacency, indices, poses, materials
+        # Match the forward sum order. Scalar solves start with inertia and
+        # add membranes before tetrahedra. Tiled solves reduce before adding inertia.
+        f = wp.vec3(0.0)
+        h = wp.mat33(0.0)
+        if wp.static(width == 1):
+            f, h = _add_inertia(f, h, i, dt, pos, inertia, mass[i])
+        if wp.static(has_triangles):
+            f, h = _accumulate_membrane(
+                i, dt, previous, pos, tri_indices, tri_poses, tri_materials, tri_areas, adjacency, f, h
             )
-        else:
-            f, h = _add_inertia(wp.vec3(0.0), wp.mat33(0.0), i, dt, pos, inertia, mass[i])
+        if wp.static(has_tets):
+            f, h = tet_block(i, lane, dt, pos, previous, f, h, adjacency, tet_indices, tet_poses, tet_materials)
         if lane == 0:
+            if wp.static(width > 1):
+                f, h = _add_inertia(f, h, i, dt, pos, inertia, mass[i])
             if wp.static(has_springs):
                 f += spring_forces[i]
                 h += spring_hessians[i]
@@ -278,9 +287,15 @@ class ParticleStep:
         self.colors = tuple(model.particle_color_groups) if iterations else ()
         if self.colors:
             self.mass = model.particle_mass
-            self.poses = model.tet_poses
-            self.materials = model.tet_materials
+            self.tri_indices = model.tri_indices
             self.tet_indices = model.tet_indices
+            self.element_parameters = (
+                model.tri_poses,
+                model.tri_materials,
+                model.tri_areas,
+                model.tet_poses,
+                model.tet_materials,
+            )
             self.adjacency = model.soft_mesh_adjacency_device
             self.spring_count = model.spring_count
             self.spring_parameters = ()
@@ -319,8 +334,7 @@ class ParticleStep:
             inputs += (self.target,)
         if self.colors:
             inputs += (self.mass, *self.spring_parameters)
-            if self.tet_indices is not None:
-                inputs += (self.poses, self.materials)
+            inputs += tuple(a for a in self.element_parameters if a is not None)
         outputs = (self.q, self.qd)
         self._check_outputs(previous, inputs, outputs)
 
@@ -336,9 +350,8 @@ class ParticleStep:
             self.final = work.particle_q
             self.sweep_starts = wp.empty((self.iterations, self.start.size), dtype=wp.vec3, device=self.start.device)
             self.saved_mass = wp.clone(self.mass, requires_grad=False)
-            self.saved_poses = wp.clone(self.poses, requires_grad=False) if self.tet_indices is not None else None
-            self.saved_materials = (
-                wp.clone(self.materials, requires_grad=False) if self.tet_indices is not None else None
+            self.saved_element_parameters = tuple(
+                wp.clone(a, requires_grad=False) if a is not None else None for a in self.element_parameters
             )
             if self.spring_count:
                 self.saved_spring_parameters = tuple(wp.clone(a, requires_grad=False) for a in self.spring_parameters)
@@ -367,7 +380,10 @@ class ParticleStep:
     def _reverse_sweeps(self) -> tuple[wp.array[wp.vec3], wp.array[wp.vec3] | None]:
         """Return the gradients through the initial iterate and the shared inertial target."""
         corrections, width = _make_particle_corrections(
-            self.tiled, has_tets=self.tet_indices is not None, has_springs=self.spring_count > 0
+            self.tiled,
+            has_triangles=self.tri_indices is not None,
+            has_tets=self.tet_indices is not None,
+            has_springs=self.spring_count > 0,
         )
         _set_module_options_if_changed({"fast_math": self.fast_math}, corrections.module)
         pos = wp.clone(self.final, requires_grad=False)
@@ -375,7 +391,13 @@ class ParticleStep:
         correction_grad = wp.empty_like(pos)
         inertia_grad = wp.zeros_like(pos) if self.iterations > 1 else None
         prediction = self.sweep_starts[0] if self.iterations > 1 else None
-        forces = hessians = None
+        block_dim = width if width > 1 else None
+        if self.tri_indices is not None and pos.device.is_cuda:
+            # Smaller blocks spread a color's scalar membrane solves over more SMs.
+            block_dim = 64
+        # Warp requires a struct for the adjoint even though connectivity is discrete.
+        adjacency_grad = MeshAdjacencyData()
+        element_grads = [a.grad if a is not None else None for a in self.element_parameters]
         force_grad = hessian_grad = None
         if self.spring_count:
             springs = _make_spring_accumulation()
@@ -383,12 +405,60 @@ class ParticleStep:
             force_grad = wp.empty_like(pos)
             hessian_grad = wp.empty(pos.size, dtype=wp.mat33, device=pos.device)
             spring_grads = [a.grad for a in self.spring_parameters]
+
+        # Pack the shared element arrays and their adjoints once. Only the
+        # sweep inputs and the current color change during replay.
+        reverse_corrections = wp.launch(
+            corrections,
+            dim=width,
+            block_dim=block_dim,
+            inputs=[
+                self.dt,
+                None,  # vertices
+                self.flags,
+                pos,
+                self.previous,
+                prediction,
+                self.saved_mass,
+                self.adjacency,
+                self.tri_indices,
+                self.tet_indices,
+                *self.saved_element_parameters,
+                None,  # spring_forces
+                None,  # spring_hessians
+            ],
+            outputs=[None],
+            adjoint=True,
+            adj_inputs=[
+                None,
+                None,
+                None,
+                position_grad,
+                self.start.grad,
+                inertia_grad,
+                self.mass.grad,
+                adjacency_grad,
+                None,
+                None,
+                *element_grads,
+                force_grad,
+                hessian_grad,
+            ],
+            adj_outputs=[correction_grad],
+            device=pos.device,
+            record_tape=False,
+            record_cmd=True,
+        )
+
         # Restoring all colors leaves pos at the end of the preceding sweep.
         # Only the iterate gradient flows through those earlier solves.
         for sweep in reversed(range(self.iterations)):
+            if sweep == 0 and prediction is not None:
+                reverse_corrections.set_param_by_name("inertia", None)
+                reverse_corrections.set_param_by_name("inertia", None, adjoint=True)
             if self.spring_count:
-                forces = self.spring_forces[sweep]
-                hessians = self.spring_hessians[sweep]
+                reverse_corrections.set_param_by_name("spring_forces", self.spring_forces[sweep])
+                reverse_corrections.set_param_by_name("spring_hessians", self.spring_hessians[sweep])
                 # Each row belongs to just one color, so one reset per sweep suffices.
                 force_grad.zero_()
                 hessian_grad.zero_()
@@ -402,51 +472,11 @@ class ParticleStep:
                     device=pos.device,
                     record_tape=False,
                 )
-                # The additive correction preserves the identity path. Warp replays
-                # the solve without storing its output and atomically accumulates
-                # shared position and material derivatives.
-                wp.launch(
-                    corrections,
-                    dim=vertices.size * width,
-                    block_dim=width if width > 1 else None,
-                    inputs=[
-                        self.dt,
-                        vertices,
-                        self.flags,
-                        pos,
-                        self.previous,
-                        prediction if sweep else None,
-                        self.saved_mass,
-                        self.adjacency.v_adj_tets_offsets,
-                        self.adjacency.v_adj_tets,
-                        self.tet_indices,
-                        self.saved_poses,
-                        self.saved_materials,
-                        forces,
-                        hessians,
-                    ],
-                    outputs=[None],
-                    adjoint=True,
-                    adj_inputs=[
-                        None,
-                        None,
-                        None,
-                        position_grad,
-                        self.start.grad,
-                        inertia_grad if sweep else None,
-                        self.mass.grad,
-                        None,
-                        None,
-                        None,
-                        self.poses.grad if self.poses is not None else None,
-                        self.materials.grad if self.materials is not None else None,
-                        force_grad,
-                        hessian_grad,
-                    ],
-                    adj_outputs=[correction_grad],
-                    device=pos.device,
-                    record_tape=False,
-                )
+                reverse_corrections.set_param_by_name("vertices", vertices)
+                reverse_corrections.set_dim(vertices.size * width)
+                # The additive correction preserves the identity path. Warp
+                # accumulates shared position and material derivatives atomically.
+                reverse_corrections.launch()
                 if self.spring_count:
                     # Reverse the current endpoints before restoring the next color.
                     # Damping also reads the positions before the kinematic targets were applied.
