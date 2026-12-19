@@ -30,7 +30,6 @@ import warp as wp
 import newton
 from newton.tests.unittest_utils import find_nan_members
 
-_DEPRECATED_WARP_CONFIG_KEYS = {"quiet", "verbose"}
 logger = logging.getLogger(__name__)
 
 
@@ -949,9 +948,6 @@ def _apply_warp_config(parser, args):
             parser.error(f"invalid --warp-config format '{entry}': expected KEY=VALUE")
 
         key, value_str = entry.split("=", 1)
-
-        if key in _DEPRECATED_WARP_CONFIG_KEYS:
-            parser.error(f"invalid --warp-config key '{key}': use 'log_level' instead")
 
         if not hasattr(wp.config, key):
             parser.error(f"invalid --warp-config key '{key}': not a recognized warp.config setting")

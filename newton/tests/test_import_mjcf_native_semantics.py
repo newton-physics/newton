@@ -15,6 +15,7 @@ import warp as wp
 import newton
 from newton import NewtonWarning
 from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
+from newton._src.solvers.mujoco.reference import build_ref_q, compute_body_poses_at_qref
 from newton.solvers import SolverFeatherstone, SolverMuJoCo
 from newton.tests.unittest_utils import requires
 
@@ -1668,8 +1669,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 np.testing.assert_array_equal(model.mujoco.native_equality_auto_relpose.numpy(), False)
                 np.testing.assert_array_equal(builder.finalize().mujoco.equality_constraint_relpose.numpy(), poses)
                 if convert:
-                    qref = SolverMuJoCo._build_ref_q(model)
-                    bodies = SolverMuJoCo._compute_body_poses_at_qref(model, qref).numpy()
+                    bodies = compute_body_poses_at_qref(model, build_ref_q(model)).numpy()
                     parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
                     xp, xc = model.joint_X_p.numpy(), model.joint_X_c.numpy()
                     for joint in model.mujoco.equality_constraint_target.numpy():
