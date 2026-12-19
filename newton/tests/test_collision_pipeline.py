@@ -7349,6 +7349,43 @@ def test_full_surface_contact_order(test, device):
     test.assertLess(check_order(), initial_count)
 
 
+def test_full_surface_backward_preserves_contacts(test, device):
+    """Keep edge and face records fixed when differentiating through collision detection."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(body=-1, hx=0.5, hy=0.5, hz=0.5)
+    builder.add_cloth_grid(
+        pos=wp.vec3(-0.1, -0.1, 0.45),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.2,
+        cell_y=0.2,
+        mass=0.1,
+    )
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(
+        model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.1, soft_contact_max=64
+    )
+    state, contacts = model.state(), pipeline.contacts()
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
+
+    count = int(contacts.soft_contact_count.numpy()[0])
+    tids = contacts.soft_contact_tids.numpy().copy()
+    corners = contacts.soft_contact_indices.numpy()[:count]
+    test.assertTrue(np.any((corners[:, 1] >= 0) & (corners[:, 2] < 0)))
+    test.assertTrue(np.any(corners[:, 2] >= 0))
+
+    # Edge and face locations are frozen. Only seed those rows, leaving particle contacts alone.
+    seed = np.zeros((contacts.soft_contact_max, 3), dtype=np.float32)
+    seed[np.flatnonzero(corners[:, 1] >= 0)] = 1.0
+    tape.backward(grads={contacts.soft_contact_body_pos: wp.array(seed, dtype=wp.vec3, device=device)})
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), count)
+    np.testing.assert_array_equal(contacts.soft_contact_tids.numpy(), tids)
+    np.testing.assert_array_equal(state.particle_q.grad.numpy(), 0.0)
+
+
 def test_full_surface_replay_spans_candidate_space(test, device):
     """The pipeline sizes soft_contact_tids to the full particle+edge+face candidate space even when
     soft_contact_max is overridden smaller, so differentiable backward never loses a thread (E2)."""
@@ -7527,11 +7564,14 @@ def test_small_heightfield_between_deformable_vertices(test, device):
     )
     state = model.state()
     contacts = pipeline.contacts()
-    pipeline.collide(state, contacts)
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
     total = int(contacts.soft_contact_count.numpy()[0])
     test.assertGreater(total, 0)
     indices = contacts.soft_contact_indices.numpy()[:total]
     test.assertGreater(int(np.sum(indices[:, 1] >= 0)), 0)
+    tape.backward()
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), total)
 
     positions = state.particle_q.numpy()
     positions[:, 2] = 0.08
@@ -7625,6 +7665,7 @@ def test_full_surface_nonuniform_mesh_accurate_distance(test, device):
 for _name, _fn in (
     ("test_soft_contact_tids_decoupled_from_capacity", test_soft_contact_tids_decoupled_from_capacity),
     ("test_full_surface_contact_order", test_full_surface_contact_order),
+    ("test_full_surface_backward_preserves_contacts", test_full_surface_backward_preserves_contacts),
     ("test_full_surface_replay_spans_candidate_space", test_full_surface_replay_spans_candidate_space),
     ("test_collide_syncs_full_surface_marker", test_collide_syncs_full_surface_marker),
     ("test_full_surface_supports_finite_plane", test_full_surface_supports_finite_plane),
