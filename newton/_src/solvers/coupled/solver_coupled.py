@@ -3570,37 +3570,26 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if filtered.rigid_contact_force is not None:
             filtered.rigid_contact_force.zero_()
 
-        contact_update_dim = max(
-            contacts.rigid_contact_max, contacts.soft_contact_max, filtered.contact_counters.shape[0]
+        wp.launch(
+            _prepare_filtered_contact_update_kernel,
+            dim=1,
+            inputs=[
+                contacts.contact_generation,
+                filtered.contact_generation,
+                contacts._mesh_recovery_contacts.generation if contacts._mesh_recovery_contacts is not None else None,
+                filtered._mesh_recovery_contacts.generation if filtered._mesh_recovery_contacts is not None else None,
+                self._entry_rigid_contact_generation[entry.name],
+                self._entry_soft_contact_generation[entry.name],
+                self._entry_rigid_contact_update[entry.name],
+                self._entry_soft_contact_update[entry.name],
+                contacts.contact_counters,
+                filtered.contact_counters,
+                min(contacts.contact_counters.shape[0], filtered.contact_counters.shape[0]),
+                contacts.soft_contact_max,
+                force_contact_update,
+            ],
+            device=self.model.device,
         )
-        if contact_update_dim > 0:
-            wp.launch(
-                _prepare_filtered_contact_update_kernel,
-                dim=contact_update_dim,
-                inputs=[
-                    contacts.contact_generation,
-                    filtered.contact_generation,
-                    contacts._mesh_recovery_contacts.generation
-                    if contacts._mesh_recovery_contacts is not None
-                    else None,
-                    filtered._mesh_recovery_contacts.generation
-                    if filtered._mesh_recovery_contacts is not None
-                    else None,
-                    self._entry_rigid_contact_generation[entry.name],
-                    self._entry_soft_contact_generation[entry.name],
-                    self._entry_rigid_contact_update[entry.name],
-                    self._entry_soft_contact_update[entry.name],
-                    contacts.contact_counters,
-                    filtered.contact_counters,
-                    min(contacts.contact_counters.shape[0], filtered.contact_counters.shape[0]),
-                    self._entry_rigid_contact_src_to_dst[entry.name],
-                    contacts.rigid_contact_max,
-                    self._entry_soft_contact_src_to_dst[entry.name],
-                    contacts.soft_contact_max,
-                    force_contact_update,
-                ],
-                device=self.model.device,
-            )
 
         if contacts.rigid_contact_max > 0:
             rigid_src_to_dst = self._entry_rigid_contact_src_to_dst[entry.name]
@@ -4530,54 +4519,45 @@ def _prepare_filtered_contact_update_kernel(
     src_counters: wp.array[wp.int32],
     dst_counters: wp.array[wp.int32],
     counter_count: int,
-    rigid_src_to_dst: wp.array[wp.int32],
-    rigid_contact_max: int,
-    soft_src_to_dst: wp.array[wp.int32],
     soft_contact_max: int,
     force_update: int,
 ):
-    tid = wp.tid()
     rigid_update = wp.int32(0)
     if force_update != 0 or src_generation[0] != rigid_generation[0]:
         rigid_update = wp.int32(1)
     soft_update = wp.int32(0)
     if force_update != 0 or src_generation[0] != soft_generation[0]:
         soft_update = wp.int32(1)
-    if tid == 0:
-        rigid_update_out[0] = rigid_update
-        soft_update_out[0] = soft_update
-        if rigid_update != 0 or soft_update != 0:
-            generation = dst_generation[0]
-            if generation == 2147483647:
-                generation = 0
-            else:
-                generation = generation + 1
-            dst_generation[0] = generation
-        if dst_recovery_generation:
-            dst_recovery_generation[0] = dst_generation[0] if src_recovery_generation[0] == src_generation[0] else -1
-        if rigid_update != 0:
-            rigid_generation[0] = src_generation[0]
-        if soft_update != 0:
-            soft_generation[0] = src_generation[0]
-        if rigid_update != 0 and counter_count > 0:
-            dst_counters[0] = 0
-        if soft_update != 0 and counter_count > 1:
-            dst_counters[1] = 0
-        # Slot 2 flags contact-reduction loss for the whole source pass. Filtering cannot tell which
-        # entry lost contacts, so every filtered buffer mirrors the source flag, refreshed or cached.
-        if counter_count > 2:
-            dst_counters[2] = src_counters[2]
-        # Slot 4 flags a body-pair reduction fallback, also a whole-pass property.
-        if counter_count > 4:
-            dst_counters[4] = src_counters[4]
-        # Packing truncates the source count to its stored prefix. Preserve overflow
-        # provenance (including an upstream coupled copy) for the force consumer.
-        if soft_update != 0 and counter_count > 3:
-            dst_counters[3] = wp.int32(src_counters[1] > soft_contact_max or src_counters[3] != 0)
-    if rigid_update != 0 and tid < rigid_contact_max:
-        rigid_src_to_dst[tid] = -1
-    if soft_update != 0 and tid < soft_contact_max:
-        soft_src_to_dst[tid] = -1
+    rigid_update_out[0] = rigid_update
+    soft_update_out[0] = soft_update
+    if rigid_update != 0 or soft_update != 0:
+        generation = dst_generation[0]
+        if generation == 2147483647:
+            generation = 0
+        else:
+            generation = generation + 1
+        dst_generation[0] = generation
+    if dst_recovery_generation:
+        dst_recovery_generation[0] = dst_generation[0] if src_recovery_generation[0] == src_generation[0] else -1
+    if rigid_update != 0:
+        rigid_generation[0] = src_generation[0]
+    if soft_update != 0:
+        soft_generation[0] = src_generation[0]
+    if rigid_update != 0 and counter_count > 0:
+        dst_counters[0] = 0
+    if soft_update != 0 and counter_count > 1:
+        dst_counters[1] = 0
+    # Slot 2 flags contact-reduction loss for the whole source pass. Filtering cannot tell which
+    # entry lost contacts, so every filtered buffer mirrors the source flag, refreshed or cached.
+    if counter_count > 2:
+        dst_counters[2] = src_counters[2]
+    # Slot 4 flags a body-pair reduction fallback, also a whole-pass property.
+    if counter_count > 4:
+        dst_counters[4] = src_counters[4]
+    # Packing truncates the source count to its stored prefix. Preserve overflow
+    # provenance (including an upstream coupled copy) for the force consumer.
+    if soft_update != 0 and counter_count > 3:
+        dst_counters[3] = wp.int32(src_counters[1] > soft_contact_max or src_counters[3] != 0)
 
 
 @wp.kernel(enable_backward=False)
@@ -4615,6 +4595,7 @@ def _filter_rigid_contacts_global_shape_ids_kernel(
         return
 
     contact_id = wp.tid()
+    src_to_dst[contact_id] = -1
     if contact_id >= src_count[0]:
         return
 
@@ -4740,6 +4721,7 @@ def _filter_soft_contacts_global_shape_ids_kernel(
         return
 
     contact_id = wp.tid()
+    src_to_dst[contact_id] = -1
     if contact_id >= src_count[0]:
         return
 

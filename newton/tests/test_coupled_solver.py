@@ -1487,6 +1487,34 @@ class TestSolverCoupledBasic(unittest.TestCase):
             self.assertIs(reused, filtered)
             self.assertEqual(reused.contact_matching_mode, mode)
 
+    def test_entry_contacts_drop_rows_the_source_no_longer_routes(self):
+        """Copy per-contact properties only from the source rows routed in the current pass."""
+        builder = newton.ModelBuilder()
+        for _ in range(3):
+            body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_shape_sphere(body=body, radius=0.1)
+        # CPU runs kernel threads in order, so a row routed in an earlier pass
+        # writes after the row that now owns its filtered slot.
+        model = builder.finalize(device="cpu")
+        coupled = SolverCoupled(model, [SolverCoupled.Entry("A", SolverSemiImplicit, bodies=[0, 1], shapes=[0, 1])])
+
+        contact_count = 8
+        contacts = newton.Contacts(contact_count, 0, device="cpu", per_contact_shape_properties=True)
+        contacts.rigid_contact_count.fill_(contact_count)
+        contacts.rigid_contact_shape0.zero_()
+        contacts.rigid_contact_friction.assign(np.arange(contact_count, dtype=np.float32))
+        lower = np.arange(contact_count) < contact_count // 2
+
+        def collide(routed):
+            # Pairs with shape 2 leave entry A, which owns only shapes 0 and 1.
+            contacts.rigid_contact_shape1.assign(np.where(routed, 1, 2).astype(np.int32))
+            contacts.contact_generation.assign(contacts.contact_generation.numpy() + 1)
+            filtered = coupled.entry_contacts("A", contacts)
+            return filtered.rigid_contact_friction.numpy()[: int(filtered.rigid_contact_count.numpy()[0])]
+
+        collide(~lower)
+        np.testing.assert_array_equal(collide(lower), np.flatnonzero(lower))
+
     def test_configure_view_applies_after_compaction(self):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         cloth_body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
