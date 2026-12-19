@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from newton._src.solvers.kamino._src.linalg.sparse_matrix import BlockSparseMatrices
     from newton._src.solvers.kamino._src.linalg.sparse_operator import BlockSparseLinearOperators
 
-    from ...core.joints import D6JointAxes
 
 ###
 # Module interface
@@ -60,15 +59,7 @@ class FKJointDoFType(IntEnum):
     """
 
     FREE = 0
-    REVOLUTE = 1
-    PRISMATIC = 2
-    CYLINDRICAL = 3
-    UNIVERSAL = 4
     SPHERICAL = 5
-    CARTESIAN = 6
-    FIXED = 7
-    GIMBAL = 8
-    GIMBAL_LEFT_HANDED = 9
     AXIS = 10
     D6 = 11
 
@@ -363,8 +354,8 @@ class FKJointsModel:
     Shape of ``(num_joints_tot,)``.
     """
 
-    d6_axes: wp.array[D6JointAxes] | None = None
-    """D6 bases indexed by FK joint when the model contains a general D6 joint."""
+    d6_layout: wp.array[wp.int32] | None = None
+    """Packed D6 layouts indexed by FK joint. Empty when the model has no D6 joints."""
 
     source_id: wp.array[wp.int32] | None = None
     """
@@ -415,9 +406,6 @@ class FKJointsModel:
     Base joint id per world (-1 = none).
     Shape of ``(num_worlds,)``.
     """
-
-    has_universal_actuators: bool = False
-    """True iff the model has at least one actuated universal joint."""
 
     built_actuated: wp.array[wp.int32] | None = None
     """

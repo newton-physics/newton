@@ -858,7 +858,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             and/or a global transformation at the base.
             For body poses, the supplied coordinates are the reference for selecting equivalent angle sets
             and quaternion signs.
-            General D6 angles follow the solver's rotation correction mode.
+            D6 angles follow the solver's rotation correction mode.
             """
 
             joint_q: wp.array[wp.float32] | None = None
@@ -880,7 +880,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             """
             Reset option, to set body poses from actuator coordinates, using position-level Forward Kinematics.
             The supplied coordinates are the reference for angle sets and quaternion signs of actuated joints.
-            Passive joints use the model's initial coordinates as the reference. General D6 angles follow
+            Passive joints use the model's initial coordinates as the reference. D6 angles follow
             the solver's rotation correction mode.
             """
 
@@ -1096,7 +1096,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         self._validate_model_compatibility(model, self._config)
         joint_types = model.joint_type.numpy() if model.joint_count > 0 else np.empty(0, int)
         self._rod_joints = np.flatnonzero(joint_types == JointType.ROD)
-        self._has_d6_joints = bool(np.any(joint_types == JointType.D6))
+        d6_joints = joint_types == JointType.D6
+        self._has_multi_axis_d6_joints = bool(
+            np.any(d6_joints) and np.any(model.joint_dof_dim.numpy()[d6_joints].sum(axis=1) > 1)
+        )
 
         # Create a Kamino model from the Newton model
         # LOX simulates massless bodies, so only kinematic bodies are immovable for it
@@ -1727,7 +1730,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
             | ModelFlags.ACTUATOR_PROPERTIES
         )
-        if self._has_d6_joints:
+        if self._has_multi_axis_d6_joints:
             flags |= ModelFlags.JOINT_PROPERTIES
         if self._solver_kamino._detects_redundant_kinematics_once():
             # Detecting the redundant kinematic joint constraints again allocates and reads results on the host.
@@ -2166,9 +2169,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             flags
             & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES)
         )
-        # JOINT_PROPERTIES includes axis edits. Only D6 layouts need this host check.
+        # Single-axis joints normalize their axes during frame conversion.
         check_axes = bool(
-            flags & ModelFlags.JOINT_DOF_PROPERTIES or (self._has_d6_joints and flags & ModelFlags.JOINT_PROPERTIES)
+            flags & ModelFlags.JOINT_DOF_PROPERTIES
+            or (self._has_multi_axis_d6_joints and flags & ModelFlags.JOINT_PROPERTIES)
         )
         check_body_immovability = bool(flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES))
         if not (check_dof or check_actuation or check_axes or check_body_immovability):
@@ -2192,9 +2196,6 @@ class SolverKamino(SolverBase, CouplingInterface):
         actuation_joint = violations[self._kamino.StructuralUpdateViolation.ACTUATION_PARTITION]
         invalid_joint = violations[self._kamino.StructuralUpdateViolation.INVALID_TARGET_MODE]
         axis_joint = violations[self._kamino.StructuralUpdateViolation.NONORTHONORMAL_AXES]
-        gimbal_handedness_joint = violations[self._kamino.StructuralUpdateViolation.GIMBAL_HANDEDNESS]
-        cartesian_handedness_joint = violations[self._kamino.StructuralUpdateViolation.CARTESIAN_HANDEDNESS]
-        cylindrical_axes_joint = violations[self._kamino.StructuralUpdateViolation.CYLINDRICAL_AXES]
         d6_axis_frame_joint = violations[self._kamino.StructuralUpdateViolation.D6_AXIS_FRAME]
         immovability_flip_body = violations[self._kamino.StructuralUpdateViolation.IMMOVABILITY_FLIP]
         friction_joint = violations[self._kamino.StructuralUpdateViolation.FRICTION_CTS]
@@ -2243,40 +2244,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             raise ValueError(f"Unsupported joint target mode for joint {joint}")
 
         if axis_joint != sentinel:
-            joint = int(axis_joint)
-            raise ValueError(
-                f"Invalid joint configuration for SolverKamino:\n"
-                f"  - joint {joint} ({self.model.joint_label[joint]!r}): "
-                "universal, Cartesian, and gimbal axes must be unit length and orthogonal. "
-                "D6 linear and angular bases must each be orthonormal."
-            )
+            raise ValueError(self._kamino.d6_axis_error(self.model, int(axis_joint), shared_frame=False))
 
         if d6_axis_frame_joint != sentinel:
-            raise ValueError(self._kamino.d6_axis_frame_error(self.model, int(d6_axis_frame_joint)))
-
-        if gimbal_handedness_joint != sentinel:
-            joint = int(gimbal_handedness_joint)
-            raise ValueError(
-                f"Invalid joint configuration for SolverKamino:\n"
-                f"  - joint {joint} ({self.model.joint_label[joint]!r}): "
-                "gimbal axes must preserve the solver's original handedness"
-            )
-
-        if cartesian_handedness_joint != sentinel:
-            joint = int(cartesian_handedness_joint)
-            raise ValueError(
-                f"Invalid joint configuration for SolverKamino:\n"
-                f"  - joint {joint} ({self.model.joint_label[joint]!r}): "
-                "Changing the handedness of this Cartesian basis requires recreating SolverKamino."
-            )
-
-        if cylindrical_axes_joint != sentinel:
-            joint = int(cylindrical_axes_joint)
-            raise ValueError(
-                f"Changing the common axis of cylindrical joint {joint} "
-                f"({self.model.joint_label[joint]!r}) into distinct linear and angular axes "
-                "requires recreating SolverKamino."
-            )
+            raise ValueError(self._kamino.d6_axis_error(self.model, int(d6_axis_frame_joint), shared_frame=True))
 
         if immovability_flip_body != sentinel:
             body = int(immovability_flip_body)

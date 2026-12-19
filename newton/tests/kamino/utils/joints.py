@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType, d6_layout_counts
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton.tests import get_kamino_testing_asset
 
@@ -172,6 +172,7 @@ def actuator_coords_from_units(
     """Helper generating actuator coords for a model, given one value to use per type of physical unit."""
     coords = []
     joint_dof_type_np = model.joints.dof_type.numpy()
+    linear_counts, angular_counts = d6_layout_counts(model.joints.d6_layout.numpy())
     joint_act_type_np = model.joints.act_type.numpy()
     if use_fk_actuators and model.joints.fk_act_flag is not None:
         fk_act_flags = model.joints.fk_act_flag.numpy()
@@ -183,24 +184,13 @@ def actuator_coords_from_units(
         if joint_act_type_np[jid] == JointActuationType.PASSIVE:
             continue
         dof_type = joint_dof_type_np[jid]
-        if dof_type == JointDoFType.CARTESIAN:
-            coords.extend([pos_val, pos_val, pos_val])
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            coords.extend([pos_val, angle_val])
-        elif dof_type == JointDoFType.FIXED:
-            pass
+        if dof_type == JointDoFType.D6:
+            coords.extend([pos_val] * linear_counts[jid])
+            coords.extend([angle_val] * angular_counts[jid])
         elif dof_type == JointDoFType.FREE:
             coords.extend([pos_val, pos_val, pos_val, quat_val, quat_val, quat_val, quat_val])
-        elif dof_type == JointDoFType.PRISMATIC:
-            coords.extend([pos_val])
-        elif dof_type == JointDoFType.REVOLUTE:
-            coords.extend([angle_val])
         elif dof_type == JointDoFType.SPHERICAL:
             coords.extend([quat_val, quat_val, quat_val, quat_val])
-        elif dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-            coords.extend([angle_val, angle_val, angle_val])
-        elif dof_type == JointDoFType.UNIVERSAL:
-            coords.extend([angle_val, angle_val])
     return np.asarray(coords)
 
 
@@ -213,6 +203,7 @@ def actuator_dofs_from_units(
     """Helper generating actuator dofs for a model, given one value to use per type of physical unit."""
     dofs = []
     joint_dof_type_np = model.joints.dof_type.numpy()
+    linear_counts, angular_counts = d6_layout_counts(model.joints.d6_layout.numpy())
     joint_act_type_np = model.joints.act_type.numpy()
     if use_fk_actuators and model.joints.fk_act_flag is not None:
         fk_act_flags = model.joints.fk_act_flag.numpy()
@@ -224,22 +215,11 @@ def actuator_dofs_from_units(
         if joint_act_type_np[jid] == JointActuationType.PASSIVE:
             continue
         dof_type = joint_dof_type_np[jid]
-        if dof_type == JointDoFType.CARTESIAN:
-            dofs.extend([lin_vel_val, lin_vel_val, lin_vel_val])
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            dofs.extend([lin_vel_val, ang_vel_val])
-        elif dof_type == JointDoFType.FIXED:
-            pass
+        if dof_type == JointDoFType.D6:
+            dofs.extend([lin_vel_val] * linear_counts[jid])
+            dofs.extend([ang_vel_val] * angular_counts[jid])
         elif dof_type == JointDoFType.FREE:
             dofs.extend([lin_vel_val, lin_vel_val, lin_vel_val, ang_vel_val, ang_vel_val, ang_vel_val])
-        elif dof_type == JointDoFType.PRISMATIC:
-            dofs.extend([lin_vel_val])
-        elif dof_type == JointDoFType.REVOLUTE:
-            dofs.extend([ang_vel_val])
         elif dof_type == JointDoFType.SPHERICAL:
             dofs.extend([ang_vel_val, ang_vel_val, ang_vel_val])
-        elif dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-            dofs.extend([ang_vel_val, ang_vel_val, ang_vel_val])
-        elif dof_type == JointDoFType.UNIVERSAL:
-            dofs.extend([ang_vel_val, ang_vel_val])
     return np.asarray(dofs)
