@@ -3507,6 +3507,9 @@ def parse_mjcf(
                 )
 
         else:
+            if joint_type == JointType.D6 and (len(linear_axes) > 3 or len(angular_axes) > 3):
+                raise ValueError(f"MJCF body {body_name!r} exceeds the D6 limit of 3 linear and 3 angular axes.")
+
             # The body's MJCF joints become one Newton joint, which applies slides in the parent frame before hinges
             # about a single anchor. Warn about joints that this cannot represent. Hinges rotate about the anchor, so
             # it must lie on every hinge axis line; a slide's position does not affect its motion.

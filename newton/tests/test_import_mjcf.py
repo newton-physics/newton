@@ -2361,6 +2361,18 @@ class TestImportMjcfBasic(unittest.TestCase):
         # note we need to swap quaternion order wxyz -> xyzw
         np.testing.assert_allclose(joint_x_p.q, [0, 0, 0.7071068, 0.7071068], atol=1e-6)
 
+    def test_combined_joint_axis_count_limit(self):
+        """Reject excessive compound axes unless the root joint is overridden."""
+        for kind in ("slide", "hinge"):
+            with self.subTest(kind=kind):
+                joints = "".join(f'<joint name="j{i}" type="{kind}" axis="1 0 0"/>' for i in range(4))
+                mjcf = f'<mujoco><worldbody><body name="b">{joints}</body></worldbody></mujoco>'
+                with self.assertRaisesRegex(ValueError, "MJCF body 'b'.*3 linear and 3 angular axes"):
+                    newton.ModelBuilder().add_mjcf(mjcf)
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf, floating=False)
+                self.assertEqual(builder.joint_type, [newton.JointType.FIXED])
+
     @requires(*MUJOCO_MODULES)
     def test_combined_joint_dof_attributes_follow_newton_dof_order(self):
         """Per-DOF attributes and actuators of combined joints must map to Newton's DOF order.
