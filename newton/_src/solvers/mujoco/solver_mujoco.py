@@ -8795,7 +8795,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Only chains with no MuJoCo joints can carry planes. World and
         # mocap roots have no fixed child transform to update.
         zero_dof_body_joints: dict[int, int | None] = {-1: None}
-        plane_bodies: set[int] = set()
+        jointless_bodies: dict[int, int] = {}
 
         def add_geoms(newton_body_id: int):
             body = mj_bodies[body_mapping[newton_body_id]]
@@ -8858,7 +8858,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "Attach the plane to the world or a fixed body in a jointless chain. "
                             "A kinematic root exported as a mocap body is also supported (see kinematic_root_mode)."
                         )
-                    plane_bodies.add(newton_body_id)
                 geom_params = {
                     "type": geom_type_mapping[stype],
                     "name": name,
@@ -9715,8 +9714,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             if is_fixed_root:
                 zero_dof_body_joints[child] = None
-            elif parent in zero_dof_body_joints and num_mjc_joints == first_mjc_joint:
-                zero_dof_body_joints[child] = int(j)
+            elif num_mjc_joints == first_mjc_joint:
+                jointless_bodies[child] = int(j)
+                if parent in zero_dof_body_joints:
+                    zero_dof_body_joints[child] = int(j)
             add_geoms(child)
 
         def get_body_name(body_idx: int) -> str:
@@ -10330,14 +10331,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             joints_per_world = model.joint_count // model.world_count
             dofs_per_world = model.joint_dof_count // model.world_count
 
-            # Every fixed ancestor of a plane can contribute a per-world
-            # transform. Mocap roots are already updated from their joint state.
-            plane_fixed_joints: dict[int, int] = {}
-            for plane_body in sorted(plane_bodies):
-                body = plane_body
-                while (joint := zero_dof_body_joints[body]) is not None and body not in plane_fixed_joints:
-                    plane_fixed_joints[body] = joint
-                    body = int(joint_parent[joint])
+            # Every body attached by a fixed joint can have per-world joint frames.
+            # Mocap roots are already updated from their joint state.
+            plane_fixed_joints = jointless_bodies
             if plane_fixed_joints:
                 body_ids = [body_mapping[body] for body in plane_fixed_joints]
                 template_joints = np.asarray(list(plane_fixed_joints.values()), dtype=np.int32)
@@ -11673,7 +11669,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def _update_joint_properties(self):
         """Update MuJoCo joint positions, joint axes, and relative body transforms.
 
-        For jointless bodies along a plane's attachment path, synchronize each world's fixed joint frames.
+        For bodies attached by fixed joints, synchronize each world's joint frames.
         """
         if self.model.joint_count == 0:
             return

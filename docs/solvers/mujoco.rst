@@ -1803,10 +1803,9 @@ for a fixed-root articulation after constructing the solver, call
 :attr:`~newton.ModelFlags.JOINT_PROPERTIES` flag to
 synchronize the updated fixed-root poses into MuJoCo.
 
-MuJoCo also uses each world's joint frames for fixed descendants along a
-plane's attachment path, both at construction and after
-:attr:`~newton.ModelFlags.JOINT_PROPERTIES` updates. Other jointless
-fixed descendants use the template world's joint frames.
+MuJoCo also uses each world's joint frames for bodies attached by fixed
+joints, both at construction and after
+:attr:`~newton.ModelFlags.JOINT_PROPERTIES` updates.
 
 .. _mujoco-kinematic-root-mode:
 

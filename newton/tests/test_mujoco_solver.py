@@ -9900,35 +9900,40 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_body_plane_nested_transforms_are_per_world(self):
-        """A plane follows every fixed ancestor at construction and after joint edits."""
-        scene = newton.ModelBuilder()
-        for parent_height, floor_height in ((0.1, 0.2), (0.3, 0.5)):
-            world = newton.ModelBuilder()
-            root = world.add_link(mass=0.0)
-            parent = world.add_link(mass=0.0)
-            floor = world.add_link(mass=0.0)
-            world.add_shape_plane(body=floor)
-            joints = [
-                world.add_joint_fixed(-1, root),
-                world.add_joint_fixed(root, parent, parent_xform=wp.transform(p=(0, 0, parent_height))),
-                world.add_joint_fixed(parent, floor, parent_xform=wp.transform(p=(0, 0, floor_height))),
-            ]
-            world.add_articulation(joints)
-            scene.add_world(world)
+        """A floor follows every fixed ancestor at construction and after joint edits."""
+        for shape in ("plane", "box"):
+            with self.subTest(shape=shape):
+                scene = newton.ModelBuilder()
+                for parent_height, floor_height in ((0.1, 0.2), (0.3, 0.5)):
+                    world = newton.ModelBuilder()
+                    root = world.add_link(mass=0.0)
+                    parent = world.add_link(mass=0.0)
+                    floor = world.add_link(mass=0.0)
+                    if shape == "plane":
+                        world.add_shape_plane(body=floor)
+                    else:
+                        world.add_shape_box(body=floor, hx=1.0, hy=1.0, hz=0.05)
+                    joints = [
+                        world.add_joint_fixed(-1, root),
+                        world.add_joint_fixed(root, parent, parent_xform=wp.transform(p=(0, 0, parent_height))),
+                        world.add_joint_fixed(parent, floor, parent_xform=wp.transform(p=(0, 0, floor_height))),
+                    ]
+                    world.add_articulation(joints)
+                    scene.add_world(world)
 
-        model = scene.finalize(device="cuda:0" if wp.is_cuda_available() else "cpu")
-        solver = SolverMuJoCo(model)
-        np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.3, 0.8], atol=1e-6)
+                model = scene.finalize(device="cuda:0" if wp.is_cuda_available() else "cpu")
+                solver = SolverMuJoCo(model)
+                np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.3, 0.8], atol=1e-6)
 
-        joint_x_p = model.joint_X_p.numpy()
-        joint_x_p[1, 2] = 0.4
-        joint_x_p[5, 2] = 0.7
-        model.joint_X_p.assign(joint_x_p)
-        with wp.ScopedDevice("cpu"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-        state_in, state_out, control = model.state(), model.state(), model.control()
-        solver.step(state_in, state_out, control, None, 0.005)
-        np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
+                joint_x_p = model.joint_X_p.numpy()
+                joint_x_p[1, 2] = 0.4
+                joint_x_p[5, 2] = 0.7
+                model.joint_X_p.assign(joint_x_p)
+                with wp.ScopedDevice("cpu"):
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                solver.step(state_in, state_out, control, None, 0.005)
+                np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
 
     @requires(*MUJOCO_MODULES)
     def test_body_plane_below_moving_joint_is_rejected(self):
