@@ -5094,6 +5094,8 @@ def parse_mjcf(
                 used_negative_ids.add(next_negative_id)
                 next_negative_id += 1
 
+            # Builder merges renumber a negative group only while its shapes keep the compiled value.
+            compiled_group_values = builder.custom_attributes["mujoco:compiled_collision_group"].values
             for local_shape, shape in enumerate(colliding_shapes):
                 group = int(compiled.groups[local_shape])
                 if group > 0:
@@ -5101,6 +5103,7 @@ def parse_mjcf(
                 elif group < 0:
                     group = negative_group_map[group]
                 builder.shape_collision_group[int(shape)] = group
+                compiled_group_values[int(shape)] = group
 
             for shape_a, shape_b in compiled.excluded_pairs:
                 builder.add_shape_collision_filter_pair(

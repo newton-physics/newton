@@ -394,6 +394,183 @@ class TestModelAttributeSpecs(unittest.TestCase):
         self.assertFalse(model.joint_parent.requires_grad)
 
 
+class TestMergeNegativeCollisionGroups(unittest.TestCase):
+    @staticmethod
+    def _negative_group_source(groups=(-1, -2, 1, 0), compiled=(True, True, True, True)) -> ModelBuilder:
+        """Build one sphere per group, marking ``compiled`` shapes as compiled by ``add_mjcf``."""
+        source = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(source)
+        for group, is_compiled in zip(groups, compiled, strict=True):
+            source.add_shape_sphere(
+                source.add_body(),
+                radius=0.1,
+                cfg=ModelBuilder.ShapeConfig(collision_group=group),
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
+            )
+        return source
+
+    def test_add_builder_keeps_negative_collision_groups_distinct(self):
+        """Renumber negative groups of copies merged into one world so they stay distinct."""
+        source = self._negative_group_source()
+
+        builder = ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.add_builder(source)
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -3, -2, 1, 0, -4, -5, 1, 0])
+
+        # Copies in one world get the same groups as repeated add_builder calls.
+        replicated = ModelBuilder()
+        replicated.add_shape_sphere(replicated.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        replicated.replicate(source, 2, separate_worlds=False)
+        self.assertEqual(replicated.shape_collision_group, builder.shape_collision_group)
+
+    def test_add_world_keeps_negative_collision_groups_per_world(self):
+        """Keep negative groups of copies in separate worlds unless global shapes use them."""
+        source = self._negative_group_source()
+
+        # Copies in separate worlds cannot collide, so they keep the source groups.
+        builder = ModelBuilder()
+        builder.replicate(source, 2)
+        builder.add_world(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -2, 1, 0] * 3)
+
+        # Global shapes collide with every world, so world copies avoid their groups.
+        builder = ModelBuilder()
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.replicate(source, 2)
+        self.assertEqual(builder.shape_collision_group, [-1, -3, -2, 1, 0, -3, -2, 1, 0])
+
+        # A global copy avoids the groups of every world.
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-4:], [-4, -5, 1, 0])
+
+    def test_add_builder_renumbers_only_clashing_negative_collision_groups(self):
+        """Move only clashing negative groups, to the smallest unused IDs."""
+        source = self._negative_group_source((-1, -1000), (True, True))
+
+        builder = ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-5))
+        # Nothing in scope uses -1 or -1000 yet, so the first copy keeps them.
+        builder.add_builder(source)
+        # Clashing groups take the smallest unused IDs instead of growing with each copy.
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-5, -1, -1000, -2, -3])
+
+        # Shapes added between merges count as used.
+        builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-4))
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-2:], [-6, -7])
+
+        # Groups written in place count as used.
+        builder.shape_collision_group[0] = -8
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group[-2:], [-5, -9])
+
+    def test_merge_keeps_hand_set_negative_collision_groups(self):
+        """Keep negative groups assigned by hand and renumber only groups compiled by add_mjcf."""
+        source = self._negative_group_source((-1, -2), (False, True))
+
+        def destination():
+            builder = ModelBuilder()
+            builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+            return builder
+
+        builder = destination()
+        builder.add_builder(source)
+        builder.add_builder(source)
+        # The hand-set -1 stays shared with the ground and between copies; the compiled -2 moves.
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -2, -1, -3])
+
+        replicated = destination()
+        replicated.replicate(source, 2, separate_worlds=False)
+        self.assertEqual(replicated.shape_collision_group, builder.shape_collision_group)
+
+        # A group that also contains a hand-set shape is treated as hand-set.
+        mixed = self._negative_group_source((-1, -1, -2), (True, False, True))
+        builder = ModelBuilder()
+        builder.add_builder(mixed)
+        builder.add_builder(mixed)
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -2, -1, -1, -3])
+
+    def test_merge_keeps_negative_collision_groups_set_on_imported_shapes(self):
+        """Keep a negative group assigned by hand to a shape imported with add_mjcf."""
+        part = ModelBuilder()
+        part.add_mjcf(
+            """<mujoco><worldbody><body name="wheel" pos="0 0 0.1"><freejoint/>
+            <geom name="wheel" type="sphere" size="0.1"/></body></worldbody></mujoco>"""
+        )
+        # The wheel shares the ground's group, so it must not touch the ground.
+        part.shape_collision_group[0] = -1
+
+        builder = ModelBuilder()
+        builder.add_ground_plane(cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.replicate(part, 2)
+        self.assertEqual(builder.shape_collision_group, [-1, -1, -1])
+        model = builder.finalize(device="cpu")
+        self.assertFalse(any(0 in (int(a), int(b)) for a, b in model.shape_contact_pairs.numpy()))
+
+        # A group renumbered by a merge still counts as compiled when the result is merged again.
+        source = self._negative_group_source((-1,), (True,))
+        builder = ModelBuilder()
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, cfg=ModelBuilder.ShapeConfig(collision_group=-1))
+        builder.add_builder(source)
+        self.assertEqual(builder.shape_collision_group, [-1, -2])
+        twice = ModelBuilder()
+        twice.add_builder(builder)
+        twice.add_builder(builder)
+        self.assertEqual(twice.shape_collision_group, [-1, -2, -1, -3])
+
+    def test_add_builder_into_itself_renumbers_compiled_negative_collision_groups(self):
+        """Read the source groups from before the merge when a builder is merged into itself."""
+        builder = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        for group, is_compiled in ((-1, True), (-2, False)):
+            builder.add_shape_sphere(
+                -1,
+                radius=0.1,
+                cfg=ModelBuilder.ShapeConfig(collision_group=group),
+                custom_attributes={"mujoco:compiled_collision_group": group} if is_compiled else None,
+            )
+        builder.add_builder(builder)
+        # The compiled -1 moves away from the original; the hand-set -2 stays shared.
+        self.assertEqual(builder.shape_collision_group, [-1, -2, -3, -2])
+
+    def test_merged_builders_keep_negative_collision_groups_distinct(self):
+        """Assets merged with add_builder collide like assets imported into one builder."""
+        chain = """<mujoco><worldbody><body name="base" pos="{x} 0 0.5"><freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            <body name="link" pos="0.2 0 0"><joint type="hinge" axis="0 0 1"/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            <body name="tip" pos="0.2 0 0"><joint type="hinge" axis="0 0 1"/>
+            <geom type="box" size="0.05 0.05 0.05" contype="{contype}" conaffinity="{conaffinity}"/>
+            </body></body></body></worldbody></mujoco>"""
+        assets = (
+            chain.format(x=0.0, contype=2, conaffinity=1),
+            chain.format(x=1.0, contype=1, conaffinity=2),
+        )
+
+        def cross_asset_pairs(builder):
+            model = builder.finalize(device="cpu")
+            pairs = {(int(a), int(b)) for a, b in model.shape_contact_pairs.numpy() if (a < 3) != (b < 3)}
+            return pairs, model.shape_collision_group.numpy().tolist()
+
+        imported = newton.ModelBuilder()
+        merged = newton.ModelBuilder()
+        for asset in assets:
+            imported.add_mjcf(asset)
+            part = newton.ModelBuilder()
+            part.add_mjcf(asset)
+            merged.add_builder(part)
+
+        imported_pairs, imported_groups = cross_asset_pairs(imported)
+        merged_pairs, merged_groups = cross_asset_pairs(merged)
+        self.assertEqual(imported_groups, [-1, -1, -1, -2, -2, -2])
+        self.assertEqual(merged_groups, imported_groups)
+        self.assertEqual(len(imported_pairs), 9)
+        self.assertEqual(merged_pairs, imported_pairs)
+
+
 class TestParallelJointWarning(unittest.TestCase):
     """Warn on parallel joints between the same pair of bodies."""
 

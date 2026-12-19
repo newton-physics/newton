@@ -1685,6 +1685,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mjcf_attribute_name="conaffinity",
             )
         )
+        # Record the collision group add_mjcf() compiled for each shape, or 0 if
+        # none. Builder merges renumber a negative group only while its shapes
+        # still have this value, so groups assigned later are kept.
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="compiled_collision_group",
+                frequency=AttributeFrequency.SHAPE,
+                assignment=AttributeAssignment.MODEL,
+                dtype=wp.int32,
+                default=0,
+                namespace="mujoco",
+            )
+        )
         # Record which add_mjcf() call supplied each shape's masks. This is not
         # another mask: it prevents equal bit numbers from separate files from
         # being treated as if they were authored together. The importer uses
