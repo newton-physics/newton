@@ -7,7 +7,7 @@ Provides O(N^2) broad phase using AABB overlap tests. Simple and effective
 for worlds with few shapes. For larger worlds, consider SAP broad phase.
 
 See Also:
-    :class:`BroadPhaseSAP` in ``broad_phase_sap.py`` for O(N log N) performance.
+    :class:`BroadPhaseSAP` in ``broad_phase_sap.py`` for pruning by projected overlap.
 """
 
 from __future__ import annotations
