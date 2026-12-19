@@ -240,9 +240,16 @@ def test_soft_contact_accumulation_thread_counts(test, device):
         solver = newton.solvers.SolverVBD(
             model,
             iterations=2,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if threads == 4 else wp.DeterministicMode.NOT_GUARANTEED,
             rigid_body_particle_contact_buffer_size=1024,
         )
         solver._body_particle_contact_threads = threads
+        if threads == 4:
+            # Unused lanes must not leak old values into the next contact family.
+            for partial in solver._body_contact_partials:
+                partial.view(wp.float32).fill_(float("nan"))
+        else:
+            test.assertIsNone(solver._body_contact_partials)
         state_in, state_out = model.state(), model.state()
         contacts = pipeline.contacts()
         pipeline.collide(state_in, contacts)
