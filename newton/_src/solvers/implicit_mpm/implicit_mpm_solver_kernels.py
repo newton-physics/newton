@@ -1119,6 +1119,7 @@ def reset_mpm_grid_warmstart(
 
 
 wp.overload(reset_mpm_grid_warmstart, {"values": wp.array[wp.vec3]})
+wp.overload(reset_mpm_grid_warmstart, {"values": wp.array[wp.vec4]})
 wp.overload(reset_mpm_grid_warmstart, {"values": wp.array[vec6]})
 
 
@@ -1159,7 +1160,54 @@ def compute_lattice_node_keys(
 
 
 @wp.kernel
-def gather_sorted_node_values(sorted_nodes: wp.array[int], values: wp.array[wp.vec3], sorted_values: wp.array[wp.vec3]):
+def load_grid_contact_history(
+    history: wp.array[wp.vec4],
+    inv_mass: wp.array[float],
+    offsets: wp.array[int],
+    columns: wp.array[int],
+    weights: wp.array[float],
+    impulse: wp.array[wp.vec3],
+):
+    """Limit the cached impulse and its isolated velocity response on the current grid."""
+    i = wp.tid()
+    # Grid contribution to diag(G M^-1 G^T). Nodal contacts use G = I.
+    current = float(0.0)
+    if offsets:
+        for k in range(offsets[i], offsets[i + 1]):
+            current += weights[k] * weights[k] * inv_mass[columns[k]]
+    else:
+        current = inv_mass[i]
+
+    saved = history[i]
+    previous = saved[3]
+    j = wp.vec3(0.0)
+    if previous > 0.0 and current > 0.0 and wp.isfinite(previous) and wp.isfinite(current):
+        # Preserve the velocity response when support drops. Never amplify the impulse.
+        j = wp.vec3(saved[0], saved[1], saved[2]) * (previous / wp.max(previous, current))
+    impulse[i] = j
+    # The mass and interpolation weights remain fixed throughout the solve.
+    history[i] = wp.vec4(0.0, 0.0, 0.0, current)
+
+
+@wp.kernel
+def save_grid_contact_history(
+    space_node_indices: wp.array[int],
+    impulse: wp.array[wp.vec3],
+    history: wp.array[wp.vec4],
+    dest: wp.array[wp.vec4],
+):
+    """Pack the solved impulse and grid inverse mass for both grid and keyed transfers."""
+    i = wp.tid()
+    j = impulse[i]
+    value = wp.vec4(j[0], j[1], j[2], history[i][3])
+    history[i] = value
+    sid = space_node_indices[i]
+    if sid != fem.NULL_NODE_INDEX:
+        dest[sid] = value
+
+
+@wp.kernel
+def gather_sorted_node_values(sorted_nodes: wp.array[int], values: wp.array[wp.vec4], sorted_values: wp.array[wp.vec4]):
     j = wp.tid()
     sorted_values[j] = values[sorted_nodes[j]]
 
@@ -1170,9 +1218,9 @@ def load_values_by_lattice_key(
     environment_offsets: wp.array[int],
     inv_half_voxel: float,
     saved_keys: wp.array[wp.int64],
-    saved_values: wp.array[wp.vec3],
+    saved_values: wp.array[wp.vec4],
     saved_count: int,
-    values: wp.array[wp.vec3],
+    values: wp.array[wp.vec4],
 ):
     """Warm-start nodes from the saved node with the same lattice key, or zero."""
     i = wp.tid()
@@ -1180,7 +1228,7 @@ def load_values_by_lattice_key(
     if environment_offsets:
         environment = wp.lower_bound(environment_offsets, i + 1) - 1
     key = lattice_node_key(positions[i], inv_half_voxel, environment)
-    value = wp.vec3(0.0)
+    value = wp.vec4(0.0)
     if key != NODE_KEY_SENTINEL:
         j = wp.lower_bound(saved_keys, 0, saved_count, key)
         if j < saved_count and saved_keys[j] == key:
@@ -1193,7 +1241,7 @@ def reset_values_by_lattice_key(
     world_mask: wp.array[wp.bool],
     world_count: int,
     saved_keys: wp.array[wp.int64],
-    saved_values: wp.array[wp.vec3],
+    saved_values: wp.array[wp.vec4],
 ):
     """Clear saved values of selected environments, keeping keys sorted."""
     j = wp.tid()
@@ -1201,7 +1249,7 @@ def reset_values_by_lattice_key(
     if key != NODE_KEY_SENTINEL:
         environment = int(key // wp.int64(281474976710656))
         if environment < world_count and world_mask[environment]:
-            saved_values[j] = wp.vec3(0.0)
+            saved_values[j] = wp.vec4(0.0)
 
 
 @wp.kernel
@@ -1583,23 +1631,6 @@ def mark_active_cells_by_environment(
         active_cells[s_grid.element_index] = 1
 
 
-@wp.kernel(module="unique")
-def scatter_field_dof_values(
-    space_node_indices: wp.array[int],
-    src: wp.array[Any],
-    dest: wp.array[Any],
-):
-    nid = wp.tid()
-
-    sid = space_node_indices[nid]
-    if sid != fem.NULL_NODE_INDEX:
-        dest[sid] = src[nid]
-
-
-wp.overload(scatter_field_dof_values, {"src": wp.array[wp.vec3], "dest": wp.array[wp.vec3]})
-wp.overload(scatter_field_dof_values, {"src": wp.array[vec6], "dest": wp.array[vec6]})
-
-
 @wp.kernel
 def scatter_point_dof_values(
     space_node_indices: wp.array[int],
@@ -1784,26 +1815,31 @@ def integrate_gimp_point_stress(
     return wp.ddot(tau(s), value) * inv_cell_volume
 
 
-def make_contact_cell_keys_kernel(
+def make_contact_group_keys_kernel(
     domain: fem.GeometryDomain, partition: fem.SpacePartition, nodes_per_cell: int, domain_indices: bool
 ):
+    """Group PIC rows by strain cell and wider contact rows by the color of their home cell."""
+
     @fem.cache.dynamic_kernel(suffix=(domain.name, partition.name, nodes_per_cell, domain_indices))
-    def contact_cell_keys(
+    def contact_group_keys(
         domain_arg: domain.ElementIndexArg,
         partition_arg: partition.PartitionArg,
         space_node_indices: wp.array[int],
         evaluation_particles: wp.array[int],
         particle_cells: wp.array[int],
         contact_offsets: wp.array[int],
+        friction: wp.array[float],
+        cell_colors: wp.array[int],
+        row_colors: wp.array[int],
         keys: wp.array[int],
         rows: wp.array[int],
-        cell_offsets: wp.array[int],
+        group_offsets: wp.array[int],
     ):
         i = wp.tid()
-        cell_count = cell_offsets.shape[0] - 1
-        cell = cell_count
+        group_count = group_offsets.shape[0] - 1
+        group = group_count
         node = space_node_indices[i]
-        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1]:
+        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1] and friction[i] >= 0.0:
             particle = evaluation_particles[node]
             domain_cell = particle_cells[particle]
             if domain_cell >= 0:
@@ -1811,11 +1847,19 @@ def make_contact_cell_keys_kernel(
                 if wp.static(domain_indices):
                     geometry_cell = domain.element_index(domain_arg, domain_cell)
                 node_index = partition.partition_node_index(partition_arg, geometry_cell * nodes_per_cell)
-                candidate = wp.where(node_index >= 0, node_index // nodes_per_cell, -1)
-                if candidate >= 0 and candidate < cell_count:
-                    cell = candidate
-                    wp.atomic_add(cell_offsets, cell + 1, 1)
-        keys[i] = cell
+                if node_index >= 0:
+                    cell = node_index // nodes_per_cell
+                    if cell_colors:
+                        if cell < cell_colors.shape[0]:
+                            group = cell_colors[cell]
+                    elif cell < group_count:
+                        group = cell
+        if group < group_count:
+            wp.atomic_add(group_offsets, group + 1, 1)
+        if row_colors:
+            # Keep the original row order for the transpose used in mass splitting.
+            row_colors[i] = group
+        keys[i] = group
         rows[i] = i
 
-    return contact_cell_keys
+    return contact_group_keys

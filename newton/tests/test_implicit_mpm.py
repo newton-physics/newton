@@ -29,7 +29,7 @@ from newton._src.solvers.implicit_mpm.rheology_solver_kernels import (
     _symmetric_part_op,
     _symmetric_part_transposed_op,
     apply_stress_gs,
-    compute_delassus_diagonal,
+    make_compute_delassus_diagonal,
     make_solve_flow_rule,
     mat55,
     mat66,
@@ -453,7 +453,10 @@ def test_delassus_majorizer(test, device):
         ]
         outputs = [rotation, diagonal]
         wp.launch(
-            compute_delassus_diagonal, count, inputs=[*inputs, True, wp.ones(1, dtype=float), None], outputs=outputs
+            make_compute_delassus_diagonal(False),
+            count,
+            inputs=[*inputs, True, wp.ones(1, dtype=float), None],
+            outputs=outputs,
         )
         for i, (d, R) in enumerate(zip(diagonal.numpy(), rotation.numpy(), strict=True)):
             with test.subTest(block=i):
@@ -465,6 +468,38 @@ def test_delassus_majorizer(test, device):
                 target /= np.sqrt(np.outer(d.astype(float), d.astype(float)))
                 test.assertLessEqual(np.linalg.eigvalsh(target)[-1], 1.0 + 3e-6)
         np.testing.assert_allclose(diagonal.numpy()[0], 1.0 + reg, rtol=1e-5)
+
+
+def test_batched_compliance_bound(test, device):
+    """Bound signed compliance couplings only within the simultaneous strain update."""
+    # A rank-one compliance in mode space. The first two modes are updated
+    # together and have opposite signs. The third belongs to another batch.
+    with wp.ScopedDevice(device):
+        signs = np.array([1.0, -1.0, 1.0])
+        blocks = np.outer(signs, signs).reshape(-1, 1, 1) * np.eye(6)
+        diagonal = wp.empty(3, dtype=vec6)
+        wp.launch(
+            make_compute_delassus_diagonal(True),
+            dim=3,
+            inputs=[
+                wp.zeros(4, dtype=int),
+                wp.empty(0, dtype=int),
+                wp.empty(0, dtype=wp.vec3),
+                wp.empty(0, dtype=float),
+                wp.array([0, 3, 6, 9], dtype=int),
+                wp.array([0, 1, 2] * 3, dtype=int),
+                None,
+                wp.array(blocks, dtype=mat66),
+                wp.array([0, 0, 1], dtype=int),
+                wp.ones((2, 1), dtype=float),
+                True,
+                wp.ones(1, dtype=float),
+                None,
+            ],
+            outputs=[wp.empty(3, dtype=mat55), diagonal],
+        )
+        expected = np.tile([2.0, 2.0, 1.0], (6, 1)).T + float(_DELASSUS_SCALED_REG)
+        np.testing.assert_allclose(diagonal.numpy(), expected, rtol=1e-6)
 
 
 def test_coupled_iteration_bound(test, device):
@@ -3724,6 +3759,7 @@ add_function_test(
     TestImplicitMPM, "test_point_warmstart_unbinned_particles", test_point_warmstart_unbinned_particles, devices=devices
 )
 add_function_test(TestImplicitMPM, "test_delassus_majorizer", test_delassus_majorizer, devices=devices)
+add_function_test(TestImplicitMPM, "test_batched_compliance_bound", test_batched_compliance_bound, devices=devices)
 add_function_test(TestImplicitMPM, "test_coupled_iteration_bound", test_coupled_iteration_bound, devices=devices)
 add_function_test(TestImplicitMPM, "test_reconstruction_factors", test_reconstruction_factors, devices=devices)
 add_function_test(
