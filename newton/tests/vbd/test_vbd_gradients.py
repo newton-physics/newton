@@ -7,9 +7,15 @@ import unittest
 
 import numpy as np
 import warp as wp
+from warp.autograd import gradcheck
 
 import newton
-from newton._src.solvers.vbd.particle_vbd_kernels import _particle_correction
+from newton._src.solvers.vbd.particle_vbd_kernels import (
+    _particle_correction,
+    _scalar_native_evaluate_tet,
+    _scalar_native_stage_points,
+    _scalar_native_stage_tet,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -164,6 +170,53 @@ def test_vbd_particle_correction_gradients(test, device):
     np.testing.assert_allclose(hessians.grad.numpy(), [-np.outer(z, dx), np.zeros((3, 3))], rtol=2.0e-6)
 
 
+@wp.kernel(module="unique")
+def _tet_force_and_hessian(
+    pos: wp.array[wp.vec3],
+    pos_prev: wp.array[wp.vec3],
+    poses: wp.array[wp.mat33],
+    materials: wp.array[wp.vec3],
+    forces: wp.array[wp.vec3],
+    hessians: wp.array[wp.mat33],
+):
+    i = wp.tid()
+    tet = _scalar_native_stage_tet(wp.vec2i(0, i), materials[0], wp.vec4i(0, 1, 2, 3), poses)
+    if tet.active:
+        points = _scalar_native_stage_points(tet, pos, pos_prev)
+        force, hessian = _scalar_native_evaluate_tet(
+            points, i, tet.pose, tet.material[0], tet.material[1], tet.material[2], 0.25
+        )
+        forces[i] = force
+        hessians[i] = hessian
+
+
+def test_vbd_tet_gradients(test, device):
+    """Check force and Hessian derivatives at all four corners of a damped tetrahedron."""
+    previous = np.vstack((np.zeros(3), np.eye(3)))
+    current = previous + np.random.default_rng(42).uniform(-0.15, 0.15, (4, 3))
+    rest_inverse = [[1.0, -0.25, 0.0], [0.0, 1.0, 0.125], [0.0, 0.0, 1.0]]
+
+    with wp.ScopedDevice(device):
+        pos = wp.array(current, dtype=wp.vec3, requires_grad=True)
+        pos_prev = wp.array(previous, dtype=wp.vec3, requires_grad=True)
+        poses = wp.array([rest_inverse], dtype=wp.mat33, requires_grad=True)
+        materials = wp.array([[2.0, 3.0, 0.125]], dtype=wp.vec3, requires_grad=True)
+        forces = wp.zeros(4, dtype=wp.vec3, requires_grad=True)
+        hessians = wp.zeros(4, dtype=wp.mat33, requires_grad=True)
+
+        # A binary step near float32 epsilon ** (1/3) balances cancellation and truncation.
+        gradcheck(
+            _tet_force_and_hessian,
+            dim=4,
+            inputs=[pos, pos_prev, poses, materials],
+            outputs=[forces, hessians],
+            eps=1.0 / 256.0,
+            atol=3.0e-4,
+            rtol=1.0e-4,
+            show_summary=False,
+        )
+
+
 def test_vbd_gradient_guard(test, device):
     """Reject a recorded step before changing the loaded tetrahedron or consuming solver history."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -246,6 +299,7 @@ add_function_test(TestVBDGradients, "test_vbd_prediction_buffers", test_vbd_pred
 add_function_test(
     TestVBDGradients, "test_vbd_particle_correction_gradients", test_vbd_particle_correction_gradients, devices=devices
 )
+add_function_test(TestVBDGradients, "test_vbd_tet_gradients", test_vbd_tet_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
