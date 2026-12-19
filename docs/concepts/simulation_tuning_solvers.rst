@@ -280,7 +280,7 @@ repository examples spend tuning effort, not a shared solver API.
        The solver sets up this load term only if some coefficient is positive
        at construction; to randomize coefficients after construction, make at
        least one positive before creating the solver.
-       Contacts and joint limits are hard
+       By default, contacts and joint limits are hard
        constraints solved by projected Gauss-Seidel, so contact ``ke`` / ``kd``
        are not used; more ``iterations`` reduce residual penetration and
        slip, and ``baumgarte`` sets how much position error is corrected per
@@ -328,10 +328,17 @@ repository examples spend tuning effort, not a shared solver API.
        (spin, bounded by ``mu_torsional`` times the normal load) or rolling
        friction (bounded by ``mu_rolling`` times the normal load).
        The experimental ``contact_compliance`` option solves hydroelastic
-       contacts with positive stiffness as implicit spring-dampers instead; it
-       uses point friction and prepares its rows on the device, so a compliant
-       step can be captured, and ``check_constraint_capacity()`` reports input
-       a captured step rejected.
+       contacts with positive stiffness as implicit spring-dampers instead.
+       Enable ``HydroelasticSDF.Config.generate_damping`` to generate damping
+       from the shapes' ``kd / ke`` ratios. Compliance uses point friction by
+       default. A positive ``friction_anchor_beta`` enables persistent patches
+       that pool normal loads among contacts with matching friction weights.
+       Compliant anchors retain solved slip that float32 poses can lose.
+       With contact matching enabled in the collision pipeline,
+       ``contact_warmstart=True`` carries compliant impulses and bounds the
+       tangents by the current material's Coulomb limit. Steel prepares these
+       rows on the device, so a compliant step can be captured, and
+       ``check_constraint_capacity()`` reports input a captured step rejected.
        Joint drives are integrated implicitly by default, which keeps large
        drive gains stable at ordinary ``dt`` but removes a share of the
        energy a drive stores every step, so a mechanism that flexes on impact

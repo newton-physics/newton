@@ -16,6 +16,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from newton._src.solvers.steel.friction_patches import (
     _pose_motion,
+    _velocity_motion_error,
     finish_patch_impulses,
     link_patch_rows,
     seed_patch_impulses,
@@ -44,6 +45,7 @@ from newton.tests.steel._fixtures import (
     select_colored_variant,
     set_torsion_radius,
 )
+from newton.tests.steel.test_warmstart import _gather_rows
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -1369,10 +1371,17 @@ def _pose_motion_probe(
     before: wp.array[wp.transform],
     after: wp.array[wp.transform],
     point: wp.array[wp.vec3],
+    velocity: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    dt: wp.array[float],
     result: wp.array[wp.vec3],
+    error: wp.array[wp.vec3],
 ):
     i = wp.tid()
-    result[i] = _pose_motion(after, before, i, point[i])
+    result[i] = _pose_motion(after, before, i, point[i], wp.vec3(0.0))
+    lever = point[i] - wp.transform_point(after[i], com[i])
+    v = wp.spatial_top(velocity[i]) + wp.cross(wp.spatial_bottom(velocity[i]), lever)
+    error[i] = _velocity_motion_error(before, after, v, i, point[i], dt[i], wp.vec3(0.0))
 
 
 def _ground_box(device, **solver_kwargs):
@@ -1580,6 +1589,12 @@ class TestFrictionPatchHistory(unittest.TestCase):
             wp.transform(wp.vec3(0.002, 0, 0), wp.quat_identity()),
         ]
         points = [pivot, wp.vec3(0)]
+        angular = 0.7 * wp.normalize(wp.vec3(1, 2, 3))
+        velocity = [
+            wp.spatial_vector(*wp.cross(angular, wp.transform_get_translation(after[0]) - pivot), *angular),
+            wp.spatial_vector(0.002, 0, 0, 0, 0, 0),
+        ]
+        timesteps = [1.0, 1.0]
         for rate in (60, 120, 240):
             advance = 1.0 / rate
             # The rigid integrator advances translation and normalizes its
@@ -1589,7 +1604,10 @@ class TestFrictionPatchHistory(unittest.TestCase):
             before.append(wp.transform(wp.vec3(0, 0, 0.05), wp.quat_identity()))
             after.append(wp.transform(wp.vec3(advance, 0, 0.05), wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)))
             points.append(wp.vec3(advance, 0, 0))
+            velocity.append(wp.spatial_vector(1, 0, 0, 0, 20, 0))
+            timesteps.append(advance)
         result = wp.zeros(len(points), dtype=wp.vec3, device=device)
+        error = wp.zeros_like(result)
         wp.launch(
             _pose_motion_probe,
             dim=len(points),
@@ -1597,7 +1615,11 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 wp.array(before, dtype=wp.transform, device=device),
                 wp.array(after, dtype=wp.transform, device=device),
                 wp.array(points, dtype=wp.vec3, device=device),
+                wp.array(velocity, dtype=wp.spatial_vector, device=device),
+                wp.zeros(len(points), dtype=wp.vec3, device=device),
+                wp.array(timesteps, dtype=float, device=device),
                 result,
+                error,
             ],
             device=device,
         )
@@ -1605,6 +1627,9 @@ class TestFrictionPatchHistory(unittest.TestCase):
         np.testing.assert_allclose(values[0], 0.0, atol=1.0e-7)
         np.testing.assert_allclose(values[1], [0.002, 0, 0], atol=1.0e-7)
         np.testing.assert_allclose(values[2:, :2], 0.0, atol=1.0e-7)
+
+        np.testing.assert_allclose(error.numpy()[:2], 0.0, atol=1.0e-7)
+        np.testing.assert_allclose(error.numpy()[2:, :2], 0.0, atol=1.0e-7)
 
     def test_supported_normal_turn_preserves_friction_history(self):
         """Retain supported history during small relative rotations on either body."""
@@ -1837,7 +1862,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip; release it under motion against friction at or just inside the cone."""
-        _, state, contacts, patches = _patch_fixture([[0, 0, 0]])
+        model, state, contacts, patches = _patch_fixture([[0, 0, 0]])
         zeros = wp.zeros(1, dtype=int, device=_DEVICE)
         lengths = wp.array([3], dtype=int, device=_DEVICE)
         parents = wp.array([[0, 0, 0]], dtype=int, device=_DEVICE)
@@ -1863,6 +1888,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             mu,
             impulses,
             0.005,
+            *([None] * 14),
         ]
         impulses.zero_()
         wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
@@ -1888,6 +1914,59 @@ class TestFrictionPatchHistory(unittest.TestCase):
         articulation.fill_(-1)
         wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
         self.assertEqual(patches.current.valid.numpy()[0], 1)
+
+        # At 5 mm, these solved motions are smaller than one float32 pose increment.
+        pose = wp.transform(wp.vec3(0.005), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.5 * math.pi))
+        state.body_q.assign([pose, pose])
+        articulation.zero_()
+        impulses.assign([[2, 0, 0]])
+        velocity.assign([[0, 4e-9, 3e-9, 0, 0, 0], [0, 2e-9, 0, 0, 0, 0]])
+        args[19:] = [
+            wp.array([0, 1], dtype=int, device=_DEVICE),
+            wp.full(2, -1, dtype=int, device=_DEVICE),
+            wp.full(2, int(newton.JointType.FREE), dtype=int, device=_DEVICE),
+            wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=_DEVICE),
+            wp.array([0, 7, 14], dtype=int, device=_DEVICE),
+            wp.array([0, 6, 12], dtype=int, device=_DEVICE),
+            None,
+            wp.zeros((2, 2), dtype=int, device=_DEVICE),
+            wp.array(state.body_q.numpy().ravel(), dtype=float, device=_DEVICE),
+            wp.array(velocity.numpy().ravel(), dtype=float, device=_DEVICE),
+            wp.zeros(2, dtype=int, device=_DEVICE),
+            wp.ones(2, dtype=int, device=_DEVICE),
+        ]
+        for stiffness in (0.0, 3000.0):
+            with self.subTest(stiffness=stiffness):
+                args[17] = wp.full(1, stiffness, device=_DEVICE)
+                patches.previous.valid.zero_()
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+                for _ in range(16):
+                    wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
+                    patches.store(state)
+                    patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+                expected = 16 * 0.005 * 2e-9 if stiffness else 0.0
+                np.testing.assert_allclose(
+                    patches.current.displacement.numpy()[0], [expected, 0, 0], rtol=1e-5, atol=1e-17
+                )
+
+        # Body damping changes the published velocity, not this step's integrated motion.
+        model, solver, contacts, _ = _ground_box(_DEVICE, contact_compliance=True, friction_anchor_beta=0.2)
+        solver._rigid_body_linear_damping.fill_(200.0)
+        solver._rigid_body_angular_damping.fill_(200.0)
+        initial, output = model.state(), model.state()
+        initial.joint_qd.assign([0.05, 0, 0, 0, 0, 0])
+        newton.eval_fk(model, initial.joint_q, initial.joint_qd, initial)
+        newton.CollisionPipeline(model, rigid_contact_max=64).collide(initial, contacts)
+        contacts.rigid_contact_stiffness = wp.full(64, 3000.0, device=_DEVICE)
+        contacts.rigid_contact_damping = wp.full(64, 20.0, device=_DEVICE)
+        contacts.rigid_contact_friction = wp.ones(64, device=_DEVICE)
+        solver.step(initial, output, model.control(), contacts, 0.005)
+        self.assertGreater(float(output.body_q.numpy()[0, 0]), 1e-5)
+        np.testing.assert_allclose(output.body_qd.numpy(), 0.0, atol=1e-7)
+        frame = solver._friction_patches.current
+        active = frame.valid.numpy() != 0
+        self.assertTrue(active.any())
+        np.testing.assert_allclose(frame.displacement.numpy()[active], 0.0, atol=1e-7)
 
     def test_convex_shapes_share_one_body_patch(self):
         """Pool friction load across adjacent convex pieces with compatible materials."""
@@ -2065,20 +2144,41 @@ class TestFrictionPatchHistory(unittest.TestCase):
         self.assertEqual(int(patches.current.source.numpy()[0]), -1)
         slots = wp.zeros(1, dtype=int, device=_DEVICE)
         lengths = wp.array([3], dtype=int, device=_DEVICE)
-        mu = wp.array([[0.5, 0.25, 0.25] + [0.0] * 5], dtype=float, device=_DEVICE)
+        mu = wp.array([[0.5, 0.25, 0.25, 0.5]], dtype=float, device=_DEVICE)
         # Cone radius is 0.25 times the region load: 1.0 or 0.0 on the anchor alone, or 0.5 on a linked row 3.
-        unlinked = [-1] * 8
-        linked = [3, -1, -1, 0] + [-1] * 4
+        unlinked = [-1] * 4
+        linked = [3, -1, -1, 0]
         cases = (
-            (unlinked, 1.0, 0.0, (0.15, -0.1), (0.15, -0.1)),
-            (unlinked, 1.0, 0.0, (0.3, -0.2), (0.2080, -0.1387)),
-            (linked, 0.0, 0.5, (0.3, -0.2), (0.1040, -0.0693)),
-            (unlinked, 0.0, 0.0, (0.3, -0.2), (0.0, 0.0)),
+            (unlinked, 1.0, 0.0, (0.15, -0.1), 1.0, (0.15, -0.1)),
+            (unlinked, 1.0, 0.0, (0.3, -0.2), 1.0, (0.2080, -0.1387)),
+            (linked, 0.0, 0.5, (0.3, -0.2), 1.0, (0.1040, -0.0693)),
+            (unlinked, 0.0, 0.0, (0.3, -0.2), 1.0, (0.0, 0.0)),
+            (linked, 0.0, 0.5, (0.3, 0.0), 0.5, (0.0625, 0.0)),
         )
-        for row_parents, anchor_normal, linked_normal, seeded_tangent, expected_tangent in cases:
-            with self.subTest(anchor_normal=anchor_normal, linked_normal=linked_normal, seed=seeded_tangent):
+        material = patches.current.mu.numpy()
+        for row_parents, anchor_normal, linked_normal, seeded_tangent, weight, expected_tangent in cases:
+            with self.subTest(anchor_normal=anchor_normal, linked_normal=linked_normal, weight=weight):
+                material[0, 2] = weight
+                patches.current.mu.assign(material)
                 parents = wp.array([row_parents], dtype=int, device=_DEVICE)
-                seeded = [anchor_normal, *seeded_tangent, linked_normal] + [0.0] * 4
+                normal, tangent = PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
+                kinds = [normal, tangent, tangent, normal]
+                seeded = _gather_rows(
+                    _DEVICE,
+                    route=0,
+                    prev_impulses=[anchor_normal, *seeded_tangent, linked_normal],
+                    prev_types=kinds,
+                    prev_parents=[-1, 0, 0, -1],
+                    prev_slots=[0, 3],
+                    current_types=kinds,
+                    current_parents=[-1, 0, 0, -1],
+                    current_slots=[0, 3],
+                    match_indices=[0, 1],
+                    count=4,
+                    stiffness=[1.0, 1.0],
+                    friction=[weight, weight],
+                    patch=True,
+                )
                 impulses = wp.array([seeded], dtype=float, device=_DEVICE)
                 wp.launch(
                     seed_patch_impulses,
@@ -2142,6 +2242,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
                         mu,
                         impulses,
                         0.005,
+                        *([None] * 14),
                     ],
                     device=_DEVICE,
                 )
@@ -2855,15 +2956,17 @@ def _check_notified_friction_edit(test, device, replace, capture):
         solver.step(state_0, state_1, control, contacts, 0.005)
         state_0.assign(state_1)
 
-    def patch_mu():
+    def assert_patch_material(expected_mu):
         count = int(contacts.rigid_contact_count.numpy()[0])
         test.assertGreater(count, 0)
-        return solver._friction_patches.current.mu.numpy()[:count]
+        material = solver._friction_patches.current.mu.numpy()[:count]
+        np.testing.assert_array_equal(material[:, :2], np.float32(expected_mu))
+        np.testing.assert_array_equal(material[:, 2], 1.0)
 
     for _ in range(20):
         advance()
     test.assertGreater(int(solver._friction_patches.previous.valid.numpy().sum()), 0)
-    np.testing.assert_array_equal(patch_mu(), np.float32(0.5))
+    assert_patch_material(0.5)
     if capture:
         with wp.ScopedCapture(device=device) as graph:
             advance()
@@ -2881,11 +2984,11 @@ def _check_notified_friction_edit(test, device, replace, capture):
         model.shape_material_mu.assign(mu)
     solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
     run()
-    np.testing.assert_array_equal(patch_mu(), np.float32(0.8))
+    assert_patch_material(0.8)
     # Like the contact rows, the builder sees friction edits only through a notification.
     model.shape_material_mu.fill_(0.3)
     run()
-    np.testing.assert_array_equal(patch_mu(), np.float32(0.8))
+    assert_patch_material(0.8)
 
 
 def test_disabled_material_options_keep_default_patches(test, device):

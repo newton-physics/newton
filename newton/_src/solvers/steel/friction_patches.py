@@ -37,9 +37,10 @@ import warp as wp
 
 from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
+from ...sim.articulation import eval_joint_motion
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
-from .friction import contact_tangent_basis
+from .friction import contact_friction_weight, contact_tangent_basis
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
 # Every Steel kernel module sets this option.
@@ -66,7 +67,7 @@ class _PatchFrame:
     center: wp.array[wp.vec3]
     normal: wp.array[wp.vec3]
     displacement: wp.array[wp.vec3]
-    mu: wp.array[wp.vec2]
+    mu: wp.array[wp.vec3]
     # Gated free-rigid (torsional, rolling) pair coefficients [m]; zero unless angular rows are enabled.
     angular: wp.array[wp.vec2]
     radius: wp.array[float]
@@ -156,6 +157,8 @@ def _prepare(
     margin1: wp.array[float],
     shape_body: wp.array[int],
     shape_mu: wp.array[float],
+    contact_stiffness: wp.array[float],
+    contact_friction: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     shape_gap: wp.array[float],
     body_radius: wp.array[float],
@@ -249,7 +252,9 @@ def _prepare(
     if contact_friction_mode(shape_material_friction_mode, sa, sb) == int(ShapeFrictionMode.NONE):
         mu_a = 0.0
         mu_b = 0.0
-    frame.mu[c] = wp.vec2(mu_a, mu_b)
+    # Only contacts with matching friction weights can share a friction budget.
+    weight = contact_friction_weight(c, contact_stiffness, contact_friction)
+    frame.mu[c] = wp.vec3(mu_a, mu_b, weight)
     # One patch carries one set of angular rows, so its free-rigid contacts must share the angular coefficients.
     # Contacts that cannot take the free-rigid route keep a zero key and group as without angular rows.
     angular = wp.vec2(0.0)
@@ -281,8 +286,7 @@ def _compatible(frame: _PatchFrame, seed: int, c: int):
     dg = wp.float64(0.5) * (wp.float64(frame.gap[c]) - wp.float64(frame.gap[seed]))
     return (
         wp.dot(frame.normal[seed], frame.normal[c]) >= 0.995
-        and frame.mu[seed][0] == frame.mu[c][0]
-        and frame.mu[seed][1] == frame.mu[c][1]
+        and frame.mu[seed] == frame.mu[c]
         and frame.angular[seed][0] == frame.angular[c][0]
         and frame.angular[seed][1] == frame.angular[c][1]
         and wp.min(wp.abs(dn + dg), wp.abs(dn - dg)) <= wp.float64(0.02 * r)
@@ -316,7 +320,13 @@ def _geometry_adjacent(sa: int, sb: int, ta: int, tb: int, transforms: wp.array[
 
 
 @wp.func
-def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], body: int, point: wp.vec3):
+def _pose_motion(
+    q: wp.array[wp.transform],
+    previous_q: wp.array[wp.transform],
+    body: int,
+    point: wp.vec3,
+    projection: wp.vec3,
+):
     """Evaluate the rigid pose increment's SE(3) logarithm at a world point.
 
     The midpoint form avoids subtracting large world-origin moments. It is
@@ -328,7 +338,7 @@ def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], 
         current = q[body]
         previous = previous_q[body]
         x0 = wp.transform_get_translation(previous)
-        x1 = wp.transform_get_translation(current)
+        x1 = wp.transform_get_translation(current) - projection
         r0 = wp.transform_get_rotation(previous)
         r1 = wp.transform_get_rotation(current)
         # An unchanged pose has no motion. The quaternion product below is not exactly the
@@ -355,14 +365,7 @@ def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], 
 
 
 @wp.func
-def _carried_displacement(q: wp.array[wp.transform], prev: _PatchFrame, p: int, normal: wp.vec3):
-    """Rotate stored spring displacement into the current tangent plane."""
-    a = prev.body_a[p]
-    error = prev.displacement[p]
-    old_normal = prev.normal[p]
-    if a >= 0:
-        error = wp.transform_vector(q[a], error)
-        old_normal = wp.transform_vector(q[a], old_normal)
+def _transport_displacement(error: wp.vec3, old_normal: wp.vec3, normal: wp.vec3):
     # Parallel transport preserves spring length when the tangent plane turns;
     # projection alone would dissipate history on every small rocking motion.
     cosine = wp.dot(old_normal, normal)
@@ -371,6 +374,83 @@ def _carried_displacement(q: wp.array[wp.transform], prev: _PatchFrame, p: int, 
         cross_error = wp.cross(axis, error)
         error += cross_error + wp.cross(axis, cross_error) / (1.0 + cosine)
     return error
+
+
+@wp.func
+def _carried_displacement(q: wp.array[wp.transform], prev: _PatchFrame, p: int, normal: wp.vec3):
+    """Rotate stored spring displacement into the current tangent plane."""
+    a = prev.body_a[p]
+    error = prev.displacement[p]
+    old_normal = prev.normal[p]
+    if a >= 0:
+        error = wp.transform_vector(q[a], error)
+        old_normal = wp.transform_vector(q[a], old_normal)
+    return _transport_displacement(error, old_normal, normal)
+
+
+@wp.func
+def _integrated_point_velocity(
+    q: wp.array[wp.transform],
+    com: wp.array[wp.vec3],
+    body_to_joint: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_type: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_axis: wp.array[wp.vec3],
+    joint_dof_dim: wp.array2d[int],
+    joint_q: wp.array[float],
+    solved_qd: wp.array[float],
+    kinematic_joint: wp.array[int],
+    joint_active: wp.array[int],
+    body: int,
+    point: wp.vec3,
+):
+    """Evaluate the rates integrated this step, before body damping and without prescribed rates."""
+    velocity = wp.vec3(0.0)
+    while body >= 0:
+        joint = body_to_joint[body]
+        if joint < 0:
+            break
+        parent = joint_parent[joint]
+        if kinematic_joint[joint] == 0 and joint_active[joint] != 0:
+            kind = joint_type[joint]
+            X_j, v_j = eval_joint_motion(
+                kind,
+                joint_q_start[joint],
+                joint_qd_start[joint],
+                joint_dof_dim[joint, 0],
+                joint_dof_dim[joint, 1],
+                joint_q,
+                solved_qd,
+                joint_axis,
+            )
+            X_wpj = joint_X_p[joint]
+            if parent >= 0:
+                X_wpj = q[parent] * X_wpj
+            origin = wp.transform_get_translation(X_wpj * X_j)
+            if kind == JointType.FREE or kind == JointType.DISTANCE:
+                origin = wp.transform_point(q[body], com[body])
+            linear = wp.transform_vector(X_wpj, wp.spatial_top(v_j))
+            angular = wp.transform_vector(X_wpj, wp.spatial_bottom(v_j))
+            velocity += linear + wp.cross(angular, point - origin)
+        body = parent
+    return velocity
+
+
+@wp.func
+def _velocity_motion_error(
+    q: wp.array[wp.transform],
+    q_out: wp.array[wp.transform],
+    velocity: wp.vec3,
+    body: int,
+    point: wp.vec3,
+    dt: float,
+    projection: wp.vec3,
+):
+    """Recover integrated motion at a world point that the stored poses did not retain."""
+    return dt * velocity - _pose_motion(q_out, q, body, point, projection)
 
 
 _FLOOD_CUDA = """
@@ -419,7 +499,7 @@ _FLOOD_CUDA = """
         const wp::vec3 seed_center = center.data[seed];
         wp::vec3 first_center = seed_center;
         const wp::vec3 seed_normal = normal.data[seed];
-        const wp::vec2 seed_mu = mu.data[seed];
+        const wp::vec3 seed_mu = mu.data[seed];
         const wp::vec2 seed_angular = angular.data[seed];
         const float seed_gap = gap.data[seed];
         const float r = radius.data[seed];
@@ -444,13 +524,13 @@ _FLOOD_CUDA = """
                         if (owner.data[c] < 0) {
                             position = center.data[c];
                             const wp::vec3 d = wp::sub(position, seed_center);
-                            const wp::vec2 cmu = mu.data[c];
+                            const wp::vec3 cmu = mu.data[c];
                             const wp::vec2 cangular = angular.data[c];
                             const double dn = double(d[0]) * double(seed_normal[0]) + double(d[1]) * double(seed_normal[1])
                                 + double(d[2]) * double(seed_normal[2]);
                             const double dg = 0.5 * (double(gap.data[c]) - double(seed_gap));
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
-                                && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1]
+                                && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1] && seed_mu[2] == cmu[2]
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
                                 && fmin(fabs(dn + dg), fabs(dn - dg)) <= double(0.02f * r)
                                 && wp::length_sq(d) <= 4.0f * r * r;
@@ -602,7 +682,7 @@ def _flood_native(
     touch_tolerance: float,
     center: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
-    mu: wp.array[wp.vec2],
+    mu: wp.array[wp.vec3],
     angular: wp.array[wp.vec2],
     radius: wp.array[float],
     shape_a: wp.array[int],
@@ -1003,9 +1083,11 @@ def _build(
             nearest = float(1.0e30)
             motion = wp.vec3(0.0)
             if prev_start < prev_stop:
-                motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
+                motion = _pose_motion(q, previous_q, a, location, wp.vec3(0.0))
+                motion -= _pose_motion(q, previous_q, b, location, wp.vec3(0.0))
             for j in range(prev_start, prev_anchor_stop):
                 p = prev.members[j]
+                # Reduction can change the weight between steps without changing either material.
                 if (
                     prev.valid[p] == 0
                     or prev.used[p] != 0
@@ -1218,7 +1300,7 @@ def _check_frozen_carry(count: wp.array[int], frozen_bodies: wp.array[int], fram
     c = frame.indices[i]
     p = prev.indices[prev_start + k]
     prev.used[p] = k
-    if frame.shape_a[c] != prev.shape_a[p] or frame.shape_b[c] != prev.shape_b[p]:
+    if frame.shape_a[c] != prev.shape_a[p] or frame.shape_b[c] != prev.shape_b[p] or not (frame.mu[c] == prev.mu[p]):
         frame.carry_failed[start] = 1
 
 
@@ -1565,7 +1647,7 @@ class _FrictionPatchState:
             "tangent_impulse",
         ):
             setattr(frame, field, wp.zeros(n, dtype=wp.vec3, device=device))
-        frame.mu = wp.zeros(n, dtype=wp.vec2, device=device)
+        frame.mu = wp.zeros(n, dtype=wp.vec3, device=device)
         frame.angular = wp.zeros(n, dtype=wp.vec2, device=device)
         frame.radius = wp.zeros(n, dtype=float, device=device)
         frame.support_gap_limit = wp.zeros(n, dtype=float, device=device)
@@ -1598,6 +1680,7 @@ class _FrictionPatchState:
         contacts,
         *,
         shape_material_mu,
+        contact_compliance=False,
         contact_gap_limit=float("inf"),
         friction_gap_limit=float("inf"),
         frozen_bodies=None,
@@ -1625,6 +1708,8 @@ class _FrictionPatchState:
                 contacts.rigid_contact_margin1,
                 model.shape_body,
                 shape_material_mu,
+                contacts.rigid_contact_stiffness if contact_compliance else None,
+                contacts.rigid_contact_friction if contact_compliance else None,
                 model.shape_material_friction_mode,
                 model.shape_gap,
                 self.body_radius,
@@ -1870,7 +1955,8 @@ def seed_patch_impulses(
             tangent = -tangent
         t0, t1 = contact_tangent_basis(n)
         value = wp.vec2(wp.dot(tangent, t0), wp.dot(tangent, t1))
-    radius = wp.max(mu[w, s + 1] * patch_normal_load(parents, impulses, w, s), 0.0)
+    # The row material is applied after warm starting. Use the current patch's weight here too.
+    radius = wp.max(mu[w, s + 1] * frame.mu[c][2] * patch_normal_load(parents, impulses, w, s), 0.0)
     magnitude = wp.length(value)
     if magnitude > radius and magnitude > 0.0:
         value *= radius / magnitude
@@ -1921,6 +2007,20 @@ def finish_patch_impulses(
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     dt: float,
+    contact_stiffness: wp.array[float],
+    distance_projection: wp.array[wp.vec3],
+    body_to_joint: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_type: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_axis: wp.array[wp.vec3],
+    joint_dof_dim: wp.array2d[int],
+    joint_q: wp.array[float],
+    solved_qd: wp.array[float],
+    kinematic_joint: wp.array[int],
+    joint_active: wp.array[int],
 ):
     """Cache solved friction and release saturated anchors with tangential motion.
 
@@ -1964,6 +2064,47 @@ def finish_patch_impulses(
     speed = _point_velocity(q_out, qd_out, com, body_to_articulation, a, frame.anchor_a[c]) - _point_velocity(
         q_out, qd_out, com, body_to_articulation, b, frame.anchor_b[c]
     )
+    if contact_stiffness and contact_stiffness[c] > 0.0:
+        # Use one world point: advected material anchors can mistake rolling for slip.
+        center = 0.5 * (_world_point(q, a, frame.anchor_a[c]) + _world_point(q, b, frame.anchor_b[c]))
+        error = wp.vec3(0.0)
+        for side in range(2):
+            body = a
+            sign = float(1.0)
+            if side == 1:
+                body = b
+                sign = -1.0
+            # A distance limit translates the articulation after integration. Leave that move to pose history.
+            projection = wp.vec3(0.0)
+            if distance_projection and body >= 0 and body_to_articulation[body] >= 0:
+                projection = distance_projection[body_to_articulation[body]]
+            velocity = _integrated_point_velocity(
+                q_out,
+                com,
+                body_to_joint,
+                joint_parent,
+                joint_type,
+                joint_X_p,
+                joint_q_start,
+                joint_qd_start,
+                joint_axis,
+                joint_dof_dim,
+                joint_q,
+                solved_qd,
+                kinematic_joint,
+                joint_active,
+                body,
+                center + projection,
+            )
+            error += sign * _velocity_motion_error(q, q_out, velocity, body, center, dt, projection)
+        error -= n * wp.dot(n, error)
+        if a >= 0:
+            local_normal = wp.transform_vector(wp.transform_inverse(q[a]), n)
+            next_normal = wp.transform_vector(q_out[a], local_normal)
+            # Undo the next build's normal transport without shrinking the correction.
+            error = _transport_displacement(error, n, next_normal)
+            error = wp.transform_vector(wp.transform_inverse(q_out[a]), error)
+        frame.displacement[c] += error
     if contact_surface_velocity:
         if frame.flipped[c] == 0:
             speed -= contact_surface_velocity[c]
