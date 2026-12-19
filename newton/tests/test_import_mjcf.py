@@ -14702,6 +14702,51 @@ class TestImportMjcfHeightfieldOrientation(unittest.TestCase):
             png = '<hfield name="terrain" file="terrain.png" nrow="4" ncol="4" size="2 2 1 0.1"/>'
             np.testing.assert_allclose(imported_grid(png, {"terrain.png": png_payload}), flipped)
 
+    def _import_hfield_file(self, filename, write_file, attributes=""):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            write_file(os.path.join(tmpdir, filename))
+            model_path = os.path.join(tmpdir, "model.xml")
+            with open(model_path, "w") as f:
+                f.write(f"""\
+<mujoco>
+    <asset>
+        <hfield name="terrain" file="{filename}" {attributes} size="2 2 1 0.1"/>
+    </asset>
+    <worldbody>
+        <geom type="hfield" hfield="terrain"/>
+    </worldbody>
+</mujoco>""")
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(model_path)
+            return builder.shape_source[0]
+
+    def test_hfield_file_sets_grid_size(self):
+        """Use the file's grid size whether nrow and ncol are missing or different."""
+        elevation = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+        def write_binary(path):
+            with open(path, "wb") as f:
+                f.write(struct.pack("<ii", 2, 3) + elevation.tobytes())
+
+        for attributes in ("", 'nrow="3" ncol="2"', 'nrow="4" ncol="5"'):
+            with self.subTest(attributes=attributes):
+                heightfield = self._import_hfield_file("terrain.bin", write_binary, attributes)
+                self.assertEqual((heightfield.nrow, heightfield.ncol), (2, 3))
+                np.testing.assert_allclose(heightfield.data, elevation / 5.0)
+
+    @unittest.skipUnless(has_module("PIL"), "Requires Pillow")
+    def test_hfield_16_bit_png(self):
+        """Keep the relief of a 16-bit PNG, using the high byte like MuJoCo."""
+        from PIL import Image
+
+        pixels = np.array([[0x0000, 0x40FF, 0x8000], [0xC001, 0xFF00, 0x2080]], dtype=np.uint16)
+        heightfield = self._import_hfield_file(
+            "terrain.png", lambda path: Image.fromarray(pixels).save(path), 'nrow="2" ncol="3"'
+        )
+
+        self.assertEqual((heightfield.nrow, heightfield.ncol), (2, 3))
+        np.testing.assert_allclose(heightfield.data, (pixels >> 8)[::-1] / 255.0, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
