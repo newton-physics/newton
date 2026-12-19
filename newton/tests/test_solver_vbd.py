@@ -11037,5 +11037,138 @@ add_function_test(
     devices=devices,
 )
 
+
+def _aerodynamic_triangle_model(device, tri_drag: float, tri_lift: float, velocity, rot=None):
+    """One zero-stiffness cloth triangle in zero gravity, all vertices moving with ``velocity``."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_cloth_mesh(
+        pos=wp.vec3(0.0, 0.0, 0.0),
+        rot=rot if rot is not None else wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(*velocity),
+        vertices=[wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0)],
+        indices=[0, 1, 2],
+        density=3.0,
+        tri_ke=0.0,
+        tri_ka=0.0,
+        tri_kd=0.0,
+        edge_ke=0.0,
+        edge_kd=0.0,
+        tri_drag=tri_drag,
+        tri_lift=tri_lift,
+    )
+    builder.color()
+    return builder.finalize(device=device)
+
+
+def _step_particles(model, solver, steps: int, dt: float) -> np.ndarray:
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    for _ in range(steps):
+        state_0.clear_forces()
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+    return state_0.particle_qd.numpy()
+
+
+def test_triangle_aerodynamics_normal_motion(test, device):
+    """Drag and lift decelerate a triangle moving along its normal by the semi-implicit model's amounts."""
+    dt = 1.0e-3
+    speed = 2.0
+    area = 0.5
+    k_drag, k_lift = 0.4, 0.3
+    for drag, lift, force_z in (
+        (k_drag, 0.0, k_drag * area * speed * speed),
+        (0.0, k_lift, k_lift * area * 0.5 * math.pi * speed * speed),
+        (k_drag, k_lift, (k_drag + 0.5 * math.pi * k_lift) * area * speed * speed),
+    ):
+        model = _aerodynamic_triangle_model(device, drag, lift, (0.0, 0.0, -speed))
+        qd = _step_particles(model, newton.solvers.SolverVBD(model), 1, dt)
+        mass = model.particle_mass.numpy()
+        expected = np.zeros((3, 3))
+        expected[:, 2] = -speed + force_z / mass * dt
+        np.testing.assert_allclose(qd, expected, rtol=0.0, atol=1.0e-5)
+
+
+def test_triangle_aerodynamics_edge_on_and_disabled(test, device):
+    """Edge-on motion feels no lift or drag, and zero coefficients leave the motion unchanged."""
+    dt = 1.0e-2
+    edge_on = _aerodynamic_triangle_model(device, 2.0, 1.5, (1.5, -0.5, 0.0))
+    np.testing.assert_allclose(
+        _step_particles(edge_on, newton.solvers.SolverVBD(edge_on), 10, dt), [[1.5, -0.5, 0.0]] * 3, atol=1.0e-4
+    )
+
+    disabled = _aerodynamic_triangle_model(device, 0.0, 0.0, (0.3, 0.2, -2.0))
+    solver = newton.solvers.SolverVBD(disabled)
+    test.assertIsNone(solver.particle_aerodynamic_forces)
+    np.testing.assert_allclose(_step_particles(disabled, solver, 10, dt), [[0.3, 0.2, -2.0]] * 3, atol=1.0e-4)
+
+
+def test_triangle_aerodynamics_match_semi_implicit(test, device):
+    """With no elastic forces, VBD follows SolverSemiImplicit's lift and drag for an oblique tilted triangle."""
+    dt = 1.0e-2
+    rot = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.6)
+    velocity = (0.8, -0.3, -1.5)
+    results = []
+    for solver_type in (newton.solvers.SolverVBD, newton.solvers.SolverSemiImplicit):
+        model = _aerodynamic_triangle_model(device, 2.0, 1.5, velocity, rot=rot)
+        results.append(_step_particles(model, solver_type(model), 10, dt))
+    test.assertGreater(np.abs(results[1] - np.array(velocity)).max(), 0.3)
+    np.testing.assert_allclose(results[0], results[1], rtol=0.0, atol=1.0e-3)
+
+
+def test_triangle_aerodynamics_kinematic_vertex(test, device):
+    """A driven vertex uses the step-start geometry and the velocity its target imposes this step."""
+    dt = 1.0e-2
+    results = []
+    for solver_type in (newton.solvers.SolverVBD, newton.solvers.SolverSemiImplicit):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_cloth_mesh(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=wp.vec3(0.0, 0.0, -1.0),
+            vertices=[wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0)],
+            indices=[0, 1, 2],
+            density=3.0,
+            tri_ke=0.0,
+            tri_ka=0.0,
+            tri_kd=0.0,
+            edge_ke=0.0,
+            edge_kd=0.0,
+            tri_drag=1.0,
+            tri_lift=0.5,
+        )
+        builder.particle_flags[0] |= int(newton.ParticleFlags.KINEMATIC)
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = solver_type(model)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for k in range(5):
+            # vertex 0 sweeps outward, doubling the triangle area by the end
+            target = control.particle_target_q.numpy()
+            target[0] = (-0.2 * (k + 1), 0.0, 0.0)
+            control.particle_target_q.assign(target)
+            state_0.clear_forces()
+            solver.step(state_0, state_1, control, None, dt)
+            state_0, state_1 = state_1, state_0
+        results.append((state_0.particle_q.numpy(), state_0.particle_qd.numpy()))
+    test.assertGreater(np.abs(results[1][1][1:] - np.array([0.0, 0.0, -1.0])).max(), 1.0e-3)
+    np.testing.assert_allclose(results[0][0], results[1][0], rtol=0.0, atol=1.0e-4)
+    np.testing.assert_allclose(results[0][1], results[1][1], rtol=0.0, atol=1.0e-4)
+
+
+class TestVBDTriangleAerodynamics(unittest.TestCase):
+    pass
+
+
+for _name, _func in (
+    ("test_triangle_aerodynamics_normal_motion", test_triangle_aerodynamics_normal_motion),
+    ("test_triangle_aerodynamics_edge_on_and_disabled", test_triangle_aerodynamics_edge_on_and_disabled),
+    ("test_triangle_aerodynamics_match_semi_implicit", test_triangle_aerodynamics_match_semi_implicit),
+    ("test_triangle_aerodynamics_kinematic_vertex", test_triangle_aerodynamics_kinematic_vertex),
+):
+    add_function_test(TestVBDTriangleAerodynamics, _name, _func, devices=devices)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
