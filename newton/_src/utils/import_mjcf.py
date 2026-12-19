@@ -2334,7 +2334,9 @@ def parse_mjcf(
                     elevation = hfield_asset["elevation"]
                     flip_rows = True
                 elif hfield_asset["file"] is not None:
-                    elevation = load_heightfield_elevation(hfield_asset["file"], nrow, ncol)
+                    # MuJoCo takes the grid size from the file and ignores nrow/ncol.
+                    elevation = load_heightfield_elevation(hfield_asset["file"])
+                    nrow, ncol = elevation.shape
                     flip_rows = hfield_asset["file"].lower().endswith(".png")
                 else:
                     elevation = np.zeros((nrow, ncol), dtype=np.float32)
