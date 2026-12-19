@@ -393,6 +393,9 @@ def test_small_convex_contact_footprint(test, device, *, split=False):
     ):
         with test.subTest(scale=scale, geometry=geometry, swap=swap):
             builder = newton.ModelBuilder()
+            if geometry == "square" and scale == 1.0:
+                # The 0.8 mm square has a valid axial moment of about 9.9e-13 kg m^2.
+                builder.inertia_absolute_tolerance = 1.0e-13
             cylinder = geometry.startswith("cylinder")
             phase = wp.pi / 64 if geometry == "cylinder_face" else 0.0
             rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -wp.pi / 2)
