@@ -4,8 +4,8 @@
 """
 Rigid body VBD solver kernels and utilities.
 
-This module contains all rigid body-specific kernels, device functions, data structures,
-and constants for the VBD solver's rigid body domain.
+This module assembles rigid-body and joint forces for VBD. The optional rod relaxation
+kernels in ``rod_relaxation_kernels`` prepare each step's material response and commit history.
 
 Rigid joint and body-body contact rows use compliant ALM, which pairs finite
 material stiffness with an augmented-Lagrangian metric. Body-particle contacts
@@ -52,6 +52,7 @@ from newton._src.solvers.vbd.interval_arithmetic import (
 )
 
 from ..tendon_kernels import TendonElasticity
+from .rod_relaxation_kernels import _rod_visco_twist_shift
 from .tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
 
 wp.set_module_options({"enable_backward": False})
@@ -1534,7 +1535,7 @@ def evaluate_rod_bend_twist_force_hessian_z(
     K_elastic_diag: wp.vec3,
     C0_force: wp.vec3,
     sigma0: wp.vec3,
-    H_fric_diag: wp.vec3,
+    H_history_diag: wp.vec3,
     lambda_projected: wp.vec3,
     K_damp_diag: wp.vec3,
     damping_active: bool,
@@ -1553,10 +1554,10 @@ def evaluate_rod_bend_twist_force_hessian_z(
 
     # Bend and twist decouple in the material basis: the angular energy is a sum
     # of independent quadratics in [bend_x, bend_y, twist_z], so elastic stiffness
-    # and the friction Hessian have no off-diagonal coupling. Carry them as vec3
-    # row scales; the dense angular block reappears below via J^T diag(H) J.
+    # and the history-dependent Hessian are diagonal in rod coordinates.
+    # The dense angular block reappears below via J^T diag(H) J.
     f_local = wp.cw_mul(K_elastic_diag, kappa_now_vec) - C0_force + sigma0 + lambda_projected
-    H_local_diag = K_elastic_diag + H_fric_diag
+    H_local_diag = K_elastic_diag + H_history_diag
 
     if damping_active:
         prev_measure = measure_rod_bend_twist_z(q_wp_prev, q_wc_prev)
@@ -1754,6 +1755,9 @@ def evaluate_rod_stretch_shear_force_hessian(
     kd_diag: wp.vec3,
     damping_active: bool,
     dt: float,
+    visco_gain: float = 0.0,
+    visco_center: float = 0.0,
+    visco_center_force: float = 0.0,
 ):
     """Rod-joint stretch/shear anchor force, torque, and PSD Gauss-Newton self-Hessian.
 
@@ -1779,8 +1783,14 @@ def evaluate_rod_stretch_shear_force_hessian(
 
     k_s = k_diag[0]
     k_z = k_diag[2]
-    h_s = k_s
-    h_z = k_z
+    # Split off the frame-invariant elastic term before adding smaller material tangents.
+    # Subtracting it from the rounded total can erase damping or relaxation on the parent arm.
+    k_iso = wp.min(k_s, k_z) if is_parent else 0.0
+    h_s = k_s - k_iso
+    h_z = k_z - k_iso
+    if visco_gain > 0.0:
+        psi[2] += visco_center_force + visco_gain * (u[2] - visco_center)
+        h_z += visco_gain
     if damping_active:
         inv_dt = 1.0 / dt
         x_p_prev = wp.transform_get_translation(X_wp_prev)
@@ -1795,14 +1805,14 @@ def evaluate_rod_stretch_shear_force_hessian(
 
     t = quat_rotate_local_z(q_wp)
     identity = wp.identity(3, float)
-    K_eff = h_s * identity + (h_z - h_s) * wp.outer(t, t)
-    H_ll = K_eff
+    axial = wp.outer(t, t)
+    # Add the stiffness difference in the stiffer subspace to reduce cancellation.
+    stiff_projector = wp.where(h_z >= h_s, axial, identity - axial)
+    K_material = wp.min(h_s, h_z) * identity + wp.abs(h_z - h_s) * stiff_projector
+    H_ll = K_material
     if is_parent:
-        # Isotropic elastic energy is frame-invariant, so it takes the parent-anchor arm that
-        # evaluate_linear_constraint_force_hessian also uses; min() extracts the largest such block
-        # leaving a PSD remainder. Damping keeps the material arm: u_prev is frozen one step back.
-        k_iso = wp.min(k_s, k_z)
-        K_material = K_eff - k_iso * identity
+        # Only isotropic elasticity uses the parent anchor. Frozen references use the material arm.
+        H_ll = K_material + k_iso * identity
         r_elastic = x_p - com_w
         rx_material = wp.skew(r)
         H_al = k_iso * wp.skew(r_elastic) + rx_material * K_material
@@ -1810,8 +1820,8 @@ def evaluate_rod_stretch_shear_force_hessian(
         H_aa = H_aa + wp.transpose(rx_material) * K_material * rx_material
     else:
         rx = wp.skew(r)
-        H_al = rx * K_eff
-        H_aa = wp.transpose(rx) * K_eff * rx
+        H_al = rx * K_material
+        H_aa = wp.transpose(rx) * K_material * rx
 
     torque = wp.cross(r, force)
     return force, torque, H_ll, H_al, H_aa
@@ -3116,6 +3126,9 @@ def evaluate_joint_force_hessian(
     joint_penalty_kd: wp.array[float],
     joint_sigma_start: wp.array[wp.vec3],
     joint_C_fric: wp.array[wp.vec3],
+    visco_step: wp.vec4,
+    visco_center: wp.vec4,
+    visco_center_force: wp.vec4,
     # Drive parameters (DOF-indexed via joint_qd_start)
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
@@ -3140,6 +3153,10 @@ def evaluate_joint_force_hessian(
     dt: float,
 ):
     """Compute VBD joint force and Hessian contributions for one body.
+
+    ``visco_step`` holds the bend, twist and stretch step stiffnesses and the input twist angle.
+    ``visco_center`` is the rounded gain-weighted deformation (bend_x, bend_y, twist, axial).
+    ``visco_center_force`` holds the remaining branch force in each row at that center.
 
     Supported joint types: ROD, BALL, FIXED, REVOLUTE, PRISMATIC, D6.
     Rod joints use split stretch/shear and bend/twist helpers; other joints use
@@ -3234,8 +3251,8 @@ def evaluate_joint_force_hessian(
 
         bend_stiff = material_bend > 0.0
         twist_stiff = material_twist > 0.0
-        bend_active = bend_stiff or kd_bend > 0.0
-        twist_active = twist_stiff or kd_twist > 0.0
+        bend_active = bend_stiff or kd_bend > 0.0 or visco_step[0] > 0.0
+        twist_active = twist_stiff or kd_twist > 0.0 or visco_step[1] > 0.0
         if bend_active or twist_active:
             lambda_ang = joint_lambda_ang[joint_index]
             C0_ang = joint_C0_ang[joint_index]
@@ -3251,7 +3268,7 @@ def evaluate_joint_force_hessian(
             damping_active = kd_bend > 0.0 or kd_twist > 0.0
 
             sigma = wp.vec3(0.0)
-            H_fric_diag = wp.vec3(0.0)
+            H_history_diag = wp.vec3(0.0)
             lambda_projected = bend_dual_eff + twist_dual_eff
             C0_force = bend_primal_k * stab_alpha * wp.vec3(C0_ang[0], C0_ang[1], 0.0)
             C0_force = C0_force + twist_primal_k * stab_alpha * wp.vec3(0.0, 0.0, C0_ang[2])
@@ -3259,12 +3276,14 @@ def evaluate_joint_force_hessian(
             dahl_fric = joint_C_fric[joint_index]
             if bend_stiff:
                 sigma = sigma + wp.vec3(dahl_sigma[0], dahl_sigma[1], 0.0)
-                H_fric_diag = H_fric_diag + wp.vec3(dahl_fric[0], dahl_fric[1], 0.0)
+                H_history_diag = H_history_diag + wp.vec3(dahl_fric[0], dahl_fric[1], 0.0)
             if twist_stiff:
                 sigma = sigma + wp.vec3(0.0, 0.0, dahl_sigma[2])
-                H_fric_diag = H_fric_diag + wp.vec3(0.0, 0.0, dahl_fric[2])
-
-            rod_torque, rod_H_aa, _rod_kappa, _rod_J = evaluate_rod_bend_twist_force_hessian_z(
+                H_history_diag = H_history_diag + wp.vec3(0.0, 0.0, dahl_fric[2])
+            # Transient rows add their tangents and moments independently of the equilibrium ALM terms.
+            if visco_step[0] > 0.0:
+                H_history_diag = H_history_diag + wp.vec3(visco_step[0], visco_step[0], 0.0)
+            rod_torque, rod_H_aa, rod_kappa, rod_J = evaluate_rod_bend_twist_force_hessian_z(
                 q_wp,
                 q_wc,
                 joint_rod_rest_kb_local[joint_index],
@@ -3275,18 +3294,32 @@ def evaluate_joint_force_hessian(
                 K_elastic_diag,
                 C0_force,
                 sigma,
-                H_fric_diag,
+                H_history_diag,
                 lambda_projected,
                 K_damp_diag,
                 damping_active,
                 dt,
             )
+            if visco_step[0] > 0.0:
+                moment_bend = wp.vec3(
+                    visco_center_force[0] + visco_step[0] * (rod_kappa[0] - visco_center[0]),
+                    visco_center_force[1] + visco_step[0] * (rod_kappa[1] - visco_center[1]),
+                    0.0,
+                )
+                rod_torque = rod_torque - wp.transpose(rod_J) * moment_bend
+            if visco_step[1] > 0.0:
+                # The transient twist follows the input angle's chart; the equilibrium row stays principal.
+                twist = rod_kappa[2] - _rod_visco_twist_shift(rod_kappa[2], visco_step[3])
+                moment = visco_center_force[2] + visco_step[1] * (twist - visco_center[2])
+                J_twist = wp.vec3(rod_J[2, 0], rod_J[2, 1], rod_J[2, 2])
+                rod_torque = rod_torque - moment * J_twist
+                rod_H_aa = rod_H_aa + visco_step[1] * wp.outer(J_twist, J_twist)
             total_torque = total_torque + rod_torque
             total_H_aa = total_H_aa + rod_H_aa
 
         stretch_stiff = material_stretch > 0.0
         shear_stiff = material_shear > 0.0
-        stretch_active = stretch_stiff or kd_stretch > 0.0
+        stretch_active = stretch_stiff or kd_stretch > 0.0 or visco_step[2] > 0.0
         shear_active = shear_stiff or kd_shear > 0.0
         if stretch_active or shear_active:
             lambda_lin = joint_lambda_lin[joint_index]
@@ -3324,6 +3357,9 @@ def evaluate_joint_force_hessian(
                 kd_diag,
                 damping_active,
                 dt,
+                visco_step[2],
+                visco_center[3],
+                visco_center_force[3],
             )
             total_force = total_force + f_l
             total_torque = total_torque + t_l
@@ -6365,12 +6401,13 @@ def record_world_residual(world_residual: wp.array[float], world: int, decrement
 
 
 @functools.cache
-def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
+def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool, has_rod_visco: bool):
     """Specialize tendon and joint assembly and joint-aware contact compliance to the model.
 
     Args:
         has_tendons: Compile tendon assembly.
         has_joint_constraints: Compile joint assembly and the joint-aware contact compliance refresh.
+        has_rod_visco: Compile rod relaxation.
     """
 
     # Separate module so SolverVBD can enable fast math; keep small-angle sin/cos out of reachable code
@@ -6412,6 +6449,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         # Dahl hysteresis parameters (frozen for this timestep, component-wise vec3 per joint)
         joint_sigma_start: wp.array[wp.vec3],
         joint_C_fric: wp.array[wp.vec3],
+        # Rod relaxation terms frozen for this timestep (read only with has_rod_visco)
+        joint_visco_step: wp.array[wp.vec4],
+        joint_visco_center: wp.array[wp.vec4],
+        joint_visco_center_force: wp.array[wp.vec4],
         # Drive parameters (DOF-indexed via joint_qd_start)
         joint_target_ke: wp.array[float],
         joint_target_kd: wp.array[float],
@@ -6640,6 +6681,13 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         # Accumulate joint forces (constraints)
         for joint_counter in range(num_adj_joints):
             joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+            visco_step = wp.vec4(0.0)
+            visco_center = wp.vec4(0.0)
+            visco_center_force = wp.vec4(0.0)
+            if wp.static(has_rod_visco):
+                visco_step = joint_visco_step[joint_idx]
+                visco_center = joint_visco_center[joint_idx]
+                visco_center_force = joint_visco_center_force[joint_idx]
             joint_force, joint_torque, joint_H_ll, joint_H_al, joint_H_aa = evaluate_joint_force_hessian(
                 body_index,
                 joint_idx,
@@ -6666,6 +6714,9 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
                 joint_penalty_kd,
                 joint_sigma_start,
                 joint_C_fric,
+                visco_step,
+                visco_center,
+                visco_center_force,
                 joint_target_ke,
                 joint_target_kd,
                 joint_target_q,

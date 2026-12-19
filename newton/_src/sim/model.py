@@ -444,6 +444,9 @@ class Model:
         POINT_SET = 28
         """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
+        ROD_MATERIAL = 29
+        """Experimental frequency for rod material rows (see :attr:`~newton.Model.rod_material_count`)."""
+
     @dataclass(frozen=True)
     class AttributeSpec:
         """Semantic metadata for an indexed model attribute.
@@ -779,6 +782,12 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_rod_material": AttributeSpec(
+            AttributeFrequency.JOINT,
+            references=AttributeFrequency.ROD_MATERIAL,
+            default=-1,
+            notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -856,6 +865,8 @@ class Model:
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
+        # rod materials
+        "rod_material_label": AttributeSpec(AttributeFrequency.ROD_MATERIAL),
         # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
@@ -948,6 +959,7 @@ class Model:
         AttributeFrequency.TRIANGLE: "tri_count",
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
+        AttributeFrequency.ROD_MATERIAL: "rod_material_count",
         AttributeFrequency.TENDON: "tendon_count",
         AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
@@ -1674,6 +1686,9 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
+        self.joint_rod_material: wp.array[wp.int32] | None = None
+        """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
+        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1819,6 +1834,16 @@ class Model:
 
             num_global_joint_constraints = joint_constraint_world_start[-1] - joint_constraint_world_start[-2] + joint_constraint_world_start[0]
         """
+
+        # rod materials
+        self.rod_material_count: int = 0
+        """Number of experimental rod material rows.
+
+        :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
+        Rows carry no world index.
+        """
+        self.rod_material_label: list[str] = []
+        """Experimental material labels, shape [rod_material_count], str."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.
