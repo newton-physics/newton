@@ -1646,6 +1646,23 @@ class TestSolverCoupledBasic(unittest.TestCase):
         """Evaluate and step synthetic roots beside an unrelated child-first articulation."""
         world_count = 2
         template = newton.ModelBuilder()
+
+        def register_joint_slices(target_builder: newton.ModelBuilder) -> None:
+            target_builder.add_custom_frequency(
+                newton.ModelBuilder.CustomFrequency(name="joint_slice", namespace="test")
+            )
+            for attr_name, refs in (("slice_adr", "joint"), ("slice_num", None), ("slice_world", "world")):
+                target_builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name=attr_name,
+                        frequency="test:joint_slice",
+                        dtype=wp.int32,
+                        namespace="test",
+                        references=refs,
+                    )
+                )
+
+        register_joint_slices(template)
         inertia = wp.mat33(np.eye(3) * 0.01)
         base = template.add_link(mass=1.0, inertia=inertia)
         upper = template.add_link(
@@ -1669,7 +1686,21 @@ class TestSolverCoupledBasic(unittest.TestCase):
             template.add_joint_fixed(-1, unrelated_parent),
         ]
         template.add_articulation(unrelated_joints)
+        template.add_custom_values(
+            **{"test:slice_adr": elbow, "test:slice_num": 1, "test:slice_world": template.current_world}
+        )
+        template.add_custom_values(
+            **{
+                "test:slice_adr": template.joint_count,
+                "test:slice_num": 0,
+                "test:slice_world": template.current_world,
+            }
+        )
+        template.add_custom_values(
+            **{"test:slice_adr": shoulder, "test:slice_num": 2, "test:slice_world": template.current_world}
+        )
         builder = newton.ModelBuilder()
+        register_joint_slices(builder)
         builder.replicate(template, world_count)
         model = builder.finalize(device=device)
 
@@ -1708,6 +1739,9 @@ class TestSolverCoupledBasic(unittest.TestCase):
         entry = coupled._entries["arm"]
         np.testing.assert_array_equal(entry.joint_coord_local_to_global.numpy()[:7], [-1] * 7)
         self.assertEqual(entry.joint_dynamics_disabled_local_indices.shape[0], 0)
+        self.assertEqual(view.test.joint_slice_count, 2 * world_count)
+        np.testing.assert_array_equal(view.test.slice_num.numpy(), [1, 0, 1, 0])
+        np.testing.assert_array_equal(view.test.slice_adr.numpy(), [1, 1, 3, 2])
 
         # An unrelated articulation's order must not omit the view's synthetic roots.
         state = view.state()
@@ -4945,7 +4979,7 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         for frequency in ("linkage", "entity", "link"):
             builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name=frequency, namespace="test"))
 
-        def add_attribute(name, frequency, dtype, *, references=None, assignment=None):
+        def add_attribute(name, frequency, dtype, *, references=None, assignment=None, default=None):
             builder.add_custom_attribute(
                 newton.ModelBuilder.CustomAttribute(
                     name=name,
@@ -4953,6 +4987,7 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                     dtype=dtype,
                     namespace="test",
                     references=references,
+                    default=default,
                     assignment=assignment or newton.Model.AttributeAssignment.MODEL,
                 )
             )
@@ -4960,6 +4995,10 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         add_attribute("linkage_body0", "test:linkage", wp.int32, references="body")
         add_attribute("linkage_body1", "test:linkage", wp.int32, references="body")
         add_attribute("linkage_bodies", "test:linkage", wp.vec2i, references="body")
+        add_attribute("links_adr", "test:linkage", wp.vec2i, references="body")
+        add_attribute("links_num", "test:linkage", wp.int32)
+        add_attribute("empty_adr", "test:linkage", wp.int32, references="body", default=0.0)
+        add_attribute("empty_num", "test:linkage", wp.int32, default=0.0)
         add_attribute("linkage_world", "test:linkage", wp.int32, references="world")
         add_attribute("linkage_weight", "test:linkage", wp.float32)
         add_attribute("linkage_history", "test:linkage", wp.float32, assignment=newton.Model.AttributeAssignment.STATE)
@@ -4985,6 +5024,10 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_body0": 0,
                 "test:linkage_body1": 2,
                 "test:linkage_bodies": wp.vec2i(0, 2),
+                "test:links_adr": wp.vec2i(0, 2),
+                "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 2.0,
                 "test:linkage_history": 20.0,
@@ -4995,6 +5038,10 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_body0": 1,
                 "test:linkage_body1": 3,
                 "test:linkage_bodies": wp.vec2i(1, 3),
+                "test:links_adr": wp.vec2i(1, 3),
+                "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 4.0,
                 "test:linkage_history": 40.0,
@@ -5005,6 +5052,10 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_body0": -1,
                 "test:linkage_body1": 1,
                 "test:linkage_bodies": wp.vec2i(-1, 1),
+                "test:links_adr": wp.vec2i(-1, 1),
+                "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 6.0,
                 "test:linkage_history": 60.0,
@@ -5058,6 +5109,10 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         np.testing.assert_array_equal(view.test.linkage_body0.numpy(), [0, -1])
         np.testing.assert_array_equal(view.test.linkage_body1.numpy(), [1, 0])
         np.testing.assert_array_equal(view.test.linkage_bodies.numpy(), [[0, 1], [-1, 0]])
+        np.testing.assert_array_equal(view.test.links_adr.numpy(), [[0, 1], [-1, 0]])
+        np.testing.assert_array_equal(view.test.links_num.numpy(), [2, 2])
+        np.testing.assert_array_equal(view.test.empty_adr.numpy(), [0, 0])
+        np.testing.assert_array_equal(view.test.empty_num.numpy(), [0, 0])
         np.testing.assert_array_equal(view.test.entity_body.numpy(), [0, 1])
         np.testing.assert_array_equal(view.test.link_entity.numpy(), [0, 1])
         np.testing.assert_allclose(view.test.linkage_weight.numpy(), [4.0, 6.0])
@@ -5423,6 +5478,150 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
             view.mark_proxy_particles(wp.array([2], dtype=int, device="cpu"))
         view.mark_proxy_particles(wp.array([0], dtype=int, device="cpu"))
         self.assertTrue(view.particle_flags.numpy()[0] & int(ParticleFlags.PROXY))
+
+
+class TestSolverCoupledMuJoCoTendonSlices(unittest.TestCase):
+    @requires(*MUJOCO_MODULES)
+    def test_spatial_only_and_fixed_only_tendons_survive_coupled_compaction(self):
+        """Retain MuJoCo spatial-only and fixed-only tendons when the unused companion table is empty."""
+        spatial_mjcf = """
+        <mujoco model="spatial_tendon_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <site name="anchor" pos="0 0 0.2"/>
+            <body name="link" pos="0 0 0">
+              <joint name="hinge" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+              <site name="tip" pos="0.1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="cable">
+              <site site="anchor"/>
+              <site site="tip"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <muscle name="cable_muscle" tendon="cable"/>
+          </actuator>
+        </mujoco>
+        """
+        fixed_mjcf = """
+        <mujoco model="fixed_tendon_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <body name="link" pos="0 0 0">
+              <joint name="hinge" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="drive_tendon">
+              <joint joint="hinge" coef="1.0"/>
+            </fixed>
+          </tendon>
+          <actuator>
+            <motor name="tendon_motor" tendon="drive_tendon" gear="5"/>
+          </actuator>
+        </mujoco>
+        """
+        for label, mjcf in (("spatial", spatial_mjcf), ("fixed", fixed_mjcf)):
+            with self.subTest(tendon_kind=label):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf, ctrl_direct=True, parse_sites=True)
+                builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=0.1)
+                model = builder.finalize(device="cpu")
+
+                coupled = SolverCoupled(
+                    model,
+                    [
+                        SolverCoupled.Entry(
+                            "mjc",
+                            lambda v: SolverMuJoCo(model=v, use_mujoco_cpu=True),
+                            bodies=list(range(model.body_count)),
+                            joints=list(range(model.joint_count)),
+                        ),
+                        SolverCoupled.Entry(
+                            "particles",
+                            _StepCountingCopySolver,
+                            particles=[0],
+                        ),
+                    ],
+                )
+                mjc_solver = coupled.solver("mjc")
+                self.assertEqual(mjc_solver.mj_model.ntendon, 1)
+                self.assertEqual(mjc_solver.mj_model.nu, 1)
+
+    @requires(*MUJOCO_MODULES)
+    def test_mixed_tendon_slice_addresses_remap_and_drop_partial_spans(self):
+        """Remap custom ``*_adr`` slice offsets across retained tendons and drop cross-entry spans."""
+        two_arm_mjcf = """
+        <mujoco model="mixed_tendons_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <site name="s0_anchor" pos="-0.5 0 0.2"/>
+            <body name="b0" pos="-0.5 0 0">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom type="sphere" size="0.05"/>
+              <site name="s0_tip" pos="0.1 0 0"/>
+            </body>
+            <site name="s1_anchor" pos="0.5 0 0.2"/>
+            <body name="b1" pos="0.5 0 0">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom type="sphere" size="0.05"/>
+              <site name="s1_tip" pos="0.1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="t0_fixed">
+              <joint joint="j0" coef="1.0"/>
+            </fixed>
+            <spatial name="t0_spatial">
+              <site site="s0_anchor"/>
+              <site site="s0_tip"/>
+            </spatial>
+            <fixed name="cross_fixed">
+              <joint joint="j1" coef="1.0"/>
+              <joint joint="j0" coef="-1.0"/>
+            </fixed>
+            <fixed name="t1_fixed">
+              <joint joint="j1" coef="0.75"/>
+            </fixed>
+            <spatial name="t1_spatial">
+              <site site="s1_anchor"/>
+              <site site="s1_tip"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(two_arm_mjcf, ctrl_direct=True, parse_sites=True)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("first", _StepCountingCopySolver, bodies=[0], joints=[0]),
+                SolverCoupled.Entry(
+                    "second",
+                    lambda v: SolverMuJoCo(model=v, use_mujoco_cpu=True),
+                    bodies=[1],
+                    joints=[1],
+                ),
+            ],
+        )
+        second_view = coupled.view("second")
+        np.testing.assert_array_equal(second_view.mujoco.tendon_label, ["t1_fixed", "t1_spatial"])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_joint_adr.numpy(), [1, 0])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_joint_num.numpy(), [1, 0])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_wrap_adr.numpy(), [0, 1])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_wrap_num.numpy(), [0, 2])
+        second_solver = coupled.solver("second")
+        self.assertEqual(second_solver.mj_model.ntendon, 2)
+        self.assertAlmostEqual(float(second_solver.mj_model.wrap_prm[0]), 0.75, places=6)
+        coupled.step(model.state(), model.state(), model.control(), None, 0.002)
 
 
 if __name__ == "__main__":
