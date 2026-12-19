@@ -528,6 +528,12 @@ class SolverKamino(SolverBase, CouplingInterface):
             config.LOXSolverConfig.register_custom_attributes(builder)
             config.MaterialManagerConfig.register_custom_attributes(builder)
             config._register_dynamics_solver_settings(builder)
+            config._register_scene_setting(
+                builder, "max_contacts_per_world", wp.int32, "newton:kamino:maxContactsPerWorld"
+            )
+            config._register_scene_setting(
+                builder, "contact_capacity_method", str, "newton:kamino:contactCapacityMethod"
+            )
 
             # Register KaminoSceneAPI custom attributes for each individual solver-level configurations
             builder.add_custom_attribute(
@@ -579,6 +585,21 @@ class SolverKamino(SolverBase, CouplingInterface):
             if kamino_attrs is not None:
                 if hasattr(kamino_attrs, "joint_correction"):
                     cfg.rotation_correction = kamino_attrs.joint_correction[0]
+
+            # Parse the per-world contact capacity, where -1 selects the capacity method
+            capacity = config._model_scene_setting(model, "max_contacts_per_world")
+            method = config._model_scene_setting(model, "contact_capacity_method")
+            methods = {"estimate": "estimate", "upperBound": "upper_bound"}
+            if capacity is not None and capacity < -1:
+                raise ValueError(f"newton:kamino:maxContactsPerWorld must be -1 or non-negative, got {capacity}.")
+            if method is not None and method not in methods:
+                raise ValueError(
+                    f'newton:kamino:contactCapacityMethod must be "estimate" or "upperBound", got {method!r}.'
+                )
+            if capacity is not None and capacity >= 0:
+                cfg.max_contacts_per_world = int(capacity)
+            elif capacity is not None or method is not None:
+                cfg.max_contacts_per_world = methods[method or "estimate"]
 
             # Parse sub-configurations from the provided kwargs, if available, otherwise use defaults
             subconfigs: dict[str, ConfigBase] = {
