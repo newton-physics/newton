@@ -3808,10 +3808,12 @@ class CollisionPipeline:
         # ignore them. Mirrors the assignment in CollisionPipeline.contacts().
         contacts._enable_rigid_soft_full_surface_contact = self.enable_rigid_soft_full_surface_contact
 
-        if self._soft_contact_matcher is not None and contacts.soft_contact_match_index is None:
+        if self._soft_contact_matcher is not None and (
+            contacts.soft_contact_match_index is None or contacts.soft_contact_max != self._soft_contact_max
+        ):
             raise ValueError(
-                "CollisionPipeline has soft_contact_matching enabled but the Contacts buffer was "
-                "created without it. Use pipeline.contacts() to create a compatible buffer."
+                "CollisionPipeline has soft_contact_matching enabled, which needs a Contacts buffer with match "
+                "indices and this pipeline's soft_contact_max. Use pipeline.contacts() to create one."
             )
 
         # A reused buffer can retain mesh tags from a full-surface pipeline. The mesh pass

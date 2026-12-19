@@ -1935,6 +1935,11 @@ def test_soft_contact_matching_buffers(test, device):
         plain = newton.CollisionPipeline(model, soft_contact_gap=0.01).contacts()
         with test.assertRaisesRegex(ValueError, "soft_contact_matching"):
             pipeline.collide(state, plain)
+        larger = newton.CollisionPipeline(
+            model, soft_contact_gap=0.01, soft_contact_matching=True, soft_contact_max=pipeline.soft_contact_max + 1
+        ).contacts()
+        with test.assertRaisesRegex(ValueError, "soft_contact_max"):
+            pipeline.collide(state, larger)
         with test.assertRaises(ValueError):
             newton.CollisionPipeline(model, soft_contact_matching=True, requires_grad=True)
 
