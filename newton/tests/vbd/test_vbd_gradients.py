@@ -355,6 +355,65 @@ def test_vbd_tet_tile_gradients(test, device):
         test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
 
 
+def test_vbd_tet_rollout(test, device):
+    """Check each load and moving support against a three-step axial solution."""
+    active = newton.ParticleFlags.ACTIVE
+    tet = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    tet.add_particles(
+        pos=[(0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        vel=[(0.0, 0.0, 0.0)] * 4,
+        mass=[1.0] * 4,
+        flags=[active] + [active | newton.ParticleFlags.KINEMATIC] * 3,
+    )
+    tet.add_tetrahedron(1, 2, 3, 0, k_mu=96.0, k_lambda=192.0, k_damp=0.0)
+    builder = newton.ModelBuilder()
+    builder.replicate(tet, copy_count=2)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    loads = np.array([8.0, -4.0, 12.0])
+    supports = np.array([0.03125, -0.125, 0.0625])
+    states = [model.state() for _ in range(4)]
+    controls = [model.control() for _ in range(3)]
+    losses = [wp.zeros(1, device=device, requires_grad=True) for _ in range(3)]
+    rest = model.particle_q.numpy()
+    for i, control in enumerate(controls):
+        states[i].particle_f.fill_(wp.vec3(0.0, 0.0, loads[i]))
+        target = rest.copy()
+        target[:, 2] += supports[i]
+        control.particle_target_q.assign(target)
+
+    with wp.Tape() as tape:
+        for i, control in enumerate(controls):
+            solver.step(states[i], states[i + 1], control, None, 0.125)
+            # Only the first world's free tip contributes to the loss.
+            wp.launch(_squared_position, dim=1, inputs=[states[i + 1].particle_q], outputs=[losses[i]], device=device)
+
+    # Overwrite the solver's scratch while the recorded rollout is still live.
+    solver.step(model.state(), model.state(), None, None, 0.125)
+
+    # Axial stiffness (2 mu + lambda) / 6 and m / dt**2 both equal 64.
+    # Tip displacement follows x[n] = x[n-1] - x[n-2]/2 + (support[n] + load[n]/64)/2.
+    response = np.array([[0.5, 0.0, 0.0], [0.5, 0.5, 0.0], [0.25, 0.5, 0.5]])
+    heights = 1.0 + response @ (supports + loads / 64.0)
+    expected = 2.0 * response.T @ heights
+    seeds = dict.fromkeys(losses, wp.ones(1, device=device))
+    for scale in (1, 2):
+        tape.backward(grads=seeds)
+        for i, control in enumerate(controls):
+            force_grad = states[i].particle_f.grad.numpy()
+            target_grad = control.particle_target_q.grad.numpy()
+            test.assertAlmostEqual(force_grad[0, 2], scale * expected[i] / 64.0, delta=1.0e-7)
+            test.assertAlmostEqual(target_grad[1:4, 2].sum(), scale * expected[i], delta=5.0e-6)
+            np.testing.assert_array_equal(force_grad[4:], 0.0)
+            np.testing.assert_array_equal(target_grad[4:], 0.0)
+            test.assertAlmostEqual(states[i + 1].particle_q.numpy()[0, 2], heights[i], delta=1.0e-6)
+    tape.zero()
+    for i, control in enumerate(controls):
+        np.testing.assert_array_equal(states[i].particle_f.grad.numpy(), 0.0)
+        np.testing.assert_array_equal(control.particle_target_q.grad.numpy(), 0.0)
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -413,6 +472,7 @@ add_function_test(TestVBDGradients, "test_vbd_tet_sweep_gradients", test_vbd_tet
 add_function_test(
     TestVBDGradients, "test_vbd_tet_tile_gradients", test_vbd_tet_tile_gradients, devices=get_cuda_test_devices()
 )
+add_function_test(TestVBDGradients, "test_vbd_tet_rollout", test_vbd_tet_rollout, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
