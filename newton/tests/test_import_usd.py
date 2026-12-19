@@ -9952,10 +9952,10 @@ def Xform "Articulation" (
         parent = builder.add_link(label="Parent", mass=1.0, inertia=wp.mat33(np.eye(3)))
         builder.add_articulation([builder.add_joint_free(parent)])
         result = builder.add_usd(stage, parent_body=parent, convert_mjc_equality_constraints=False)
-        self.assertEqual(builder.joint_articulation[result["path_joint_map"]["/World/OrphanJoint"]], -1)
+        orphan_articulation = builder.joint_articulation[result["path_joint_map"]["/World/OrphanJoint"]]
+        self.assertEqual(builder.articulation_label[orphan_articulation], "/World/Orphan")
         model = builder.finalize(device="cpu")
-        with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone world roots"):
-            solver = SolverMuJoCo(model, use_mujoco_cpu=True, njmax=16, nconmax=0)
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True, njmax=16, nconmax=0)
         mj_model = solver.mj_model
         connect_ids = np.flatnonzero(mj_model.eq_type == mujoco.mjtEq.mjEQ_CONNECT)
         self.assertEqual(len(connect_ids), 1)
@@ -10162,7 +10162,8 @@ def Xform "Articulation" (
                 self.assertEqual(builder.joint_child[tree_joint], tip_id)
                 self.assertEqual(builder.joint_articulation[tree_joint], external_articulation)
                 orphan_joint = result["path_joint_map"]["/World/OrphanJoint"]
-                self.assertEqual(builder.joint_articulation[orphan_joint], -1)
+                orphan_articulation = builder.joint_articulation[orphan_joint]
+                self.assertEqual(builder.articulation_label[orphan_articulation], "/World/Orphan")
                 self.assertEqual(builder.joint_child[orphan_joint], bodies["/World/Orphan"])
                 model = builder.finalize(device="cpu")
                 self.assertEqual(model.mujoco.equality_constraint_count, 1)
