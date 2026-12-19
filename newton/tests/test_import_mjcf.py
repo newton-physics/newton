@@ -7247,7 +7247,8 @@ class TestImportMjcfSolverParams(unittest.TestCase):
 </mujoco>
 """
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf, legacy_margin_gap=True)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
+            builder.add_mjcf(mjcf, legacy_margin_gap=True)
         model = builder.finalize()
         shape_margin = model.shape_margin.numpy()
         shape_gap = model.shape_gap.numpy()
