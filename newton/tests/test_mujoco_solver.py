@@ -9926,6 +9926,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         model.joint_X_p.assign(joint_x_p)
         with wp.ScopedDevice("cpu"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        solver.step(state_in, state_out, control, None, 0.005)
         np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
 
     @requires(*MUJOCO_MODULES)

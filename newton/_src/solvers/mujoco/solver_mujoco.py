@@ -11732,15 +11732,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mj_model.body_pos[:] = self.mjw_model.body_pos.numpy()[0]
             self.mj_model.body_quat[:] = self.mjw_model.body_quat.numpy()[0]
 
-        if self._plane_fixed_joints is not None:
-            if self.use_mujoco_cpu:
-                self._mujoco.mj_kinematics(self.mj_model, self.mj_data)
-            else:
-                with wp.ScopedDevice(self.model.device):
-                    self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
-                    self._sync_static_geom_xposes()
-                    self._sync_site_xposes()
-
         # BALL spring rest is stored in the child joint frame.
         nworld = self.mjw_model.qpos_spring.shape[0]
         joints_per_world = self.model.joint_count // nworld
