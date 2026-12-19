@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check gradient recording at the SolverVBD step boundary."""
+"""Check SolverVBD gradients and the boundary of supported recording."""
 
 import unittest
 
@@ -10,6 +10,118 @@ import warp as wp
 
 import newton
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def test_vbd_prediction_gradients(test, device):
+    """Propagate independent position and velocity seeds through each particle branch."""
+    dt = 0.25
+    active = newton.ParticleFlags.ACTIVE
+    builder = newton.ModelBuilder(gravity=(0.0, -2.0, -8.0))
+    builder.add_particles(
+        pos=[(float(i), 0.0, 0.0) for i in range(5)],
+        vel=[(1.0, 2.0, -1.0)] * 5,
+        mass=[2.0, 0.0, 2.0, 2.0, 4.0],
+        flags=[0, active, active | newton.ParticleFlags.KINEMATIC, active, active],
+    )
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=0)
+    control = model.control()
+    control.particle_target_q.fill_(wp.vec3(2.0, 0.25, 0.0))
+    state_in, state_out = model.state(), model.state()
+    force = np.arange(15, dtype=np.float32).reshape(5, 3) - 6.0
+    state_in.particle_f.assign(force)
+    with wp.Tape() as tape:
+        solver.step(state_in, state_out, control, None, dt)
+
+    # A later step can release a driven particle or replace the applied load.
+    model.particle_flags.fill_(int(active))
+    state_in.clear_forces()
+    q_seed = np.array([[1, 2, -1], [0, 1, 3], [1, -2, 0], [-2, 3, 1], [2, 1, 0]], dtype=np.float32)
+    v_seed = np.array([[2, 1, 0], [1, 2, -1], [3, 1, 2], [0, 2, -1], [1, 0, 3]], dtype=np.float32)
+    tape.backward(
+        grads={
+            state_out.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
+            state_out.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
+        }
+    )
+
+    # The prescribed velocity is (target - start) / dt. Free particles share gravity.
+    start_grad = q_seed.copy()
+    start_grad[2] = -v_seed[2] / dt
+    target_grad = np.zeros_like(q_seed)
+    target_grad[2] = q_seed[2] + v_seed[2] / dt
+    velocity_grad = np.zeros_like(q_seed)
+    velocity_grad[3:] = dt * q_seed[3:] + v_seed[3:]
+    acceleration_grad = dt * velocity_grad
+    gravity_grad = np.zeros_like(model.gravity.numpy())
+    gravity_grad[model.particle_world.numpy()[3]] = acceleration_grad.sum(axis=0)
+    np.testing.assert_array_equal(state_in.particle_q.grad.numpy(), start_grad)
+    np.testing.assert_array_equal(control.particle_target_q.grad.numpy(), target_grad)
+    np.testing.assert_array_equal(state_in.particle_qd.grad.numpy(), velocity_grad)
+    np.testing.assert_array_equal(
+        state_in.particle_f.grad.numpy(), acceleration_grad * model.particle_inv_mass.numpy()[:, None]
+    )
+    np.testing.assert_array_equal(model.particle_inv_mass.grad.numpy(), (acceleration_grad * force).sum(axis=1))
+    np.testing.assert_array_equal(model.gravity.grad.numpy(), gravity_grad)
+
+
+@wp.kernel
+def _squared_position(q: wp.array[wp.vec3], loss: wp.array[float]):
+    loss[0] = wp.dot(q[0], q[0])
+
+
+def test_vbd_prediction_rollout(test, device):
+    """Preserve an earlier loss's inputs and accumulate a shared force across two steps."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=2.0)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=0)
+    a, b, c = model.state(), model.state(), model.state()
+    a.particle_f.fill_(wp.vec3(4.0, 0.0, 0.0))
+    b.particle_f = a.particle_f
+    loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        wp.launch(_squared_position, dim=1, inputs=[a.particle_q], outputs=[loss], device=device)
+        solver.step(a, b, None, None, 0.5)
+        solver.step(b, c, None, None, 0.5)
+
+    # The second position includes three copies of dt**2 * force / mass.
+    seed = wp.array([[1.0, 0.0, 0.0]], dtype=wp.vec3, device=device)
+    for scale in (1, 2):
+        tape.backward(loss, grads={c.particle_q: seed})
+        np.testing.assert_array_equal(a.particle_q.grad.numpy()[0], (3.0 * scale, 0.0, 0.0))
+        np.testing.assert_array_equal(a.particle_f.grad.numpy()[0], (0.375 * scale, 0.0, 0.0))
+        np.testing.assert_array_equal(model.particle_inv_mass.grad.numpy(), [3.0 * scale])
+    for state, x in ((a, 1.0), (b, 1.5), (c, 2.5)):
+        np.testing.assert_array_equal(state.particle_q.numpy()[0], (x, 0.0, 0.0))
+    tape.zero()
+    for array in (a.particle_q, a.particle_f, model.particle_inv_mass):
+        np.testing.assert_array_equal(array.grad.numpy(), 0.0)
+
+
+def test_vbd_prediction_buffers(test, device):
+    """Reject overlapping destinations before writing and release them on tape reset."""
+    builder = newton.ModelBuilder()
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=wp.vec3(0.0), mass=1.0)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=0)
+    a, b = model.state(), model.state()
+    with wp.Tape() as tape:
+        with test.assertRaisesRegex(ValueError, "overlapping"):
+            solver.step(a, a, None, None, 0.1)
+        with test.assertRaisesRegex(NotImplementedError, "SolverVBD.*gradient"):
+            solver.step(a, b, None, newton.Contacts(0, 1, device=device), 0.1)
+        solver.step(a, b, None, None, 0.1)
+        with test.assertRaisesRegex(ValueError, "overlapping"):
+            solver.step(b, a, None, None, 0.1)
+    np.testing.assert_array_equal(a.particle_q.numpy(), model.particle_q.numpy())
+    tape.reset()
+    with tape:
+        solver.step(b, a, None, None, 0.1)
+    test.assertLess(a.particle_q.numpy()[0, 2], b.particle_q.numpy()[0, 2])
 
 
 def test_vbd_gradient_guard(test, device):
@@ -88,6 +200,9 @@ class TestVBDGradients(unittest.TestCase):
 
 
 devices = get_test_devices()
+add_function_test(TestVBDGradients, "test_vbd_prediction_gradients", test_vbd_prediction_gradients, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_prediction_rollout", test_vbd_prediction_rollout, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_prediction_buffers", test_vbd_prediction_buffers, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
