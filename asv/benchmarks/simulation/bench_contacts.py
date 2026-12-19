@@ -8,6 +8,7 @@ wp.config.enable_backward = False
 wp.config.log_level = wp.LOG_WARNING
 
 import importlib
+import inspect
 import os
 import sys
 from typing import ClassVar
@@ -516,6 +517,45 @@ class FastExampleContactSdfCollide(_ExampleCollideBenchmark):
     module_names: ClassVar[list[str]] = ["newton.examples.contacts.example_nut_bolt_sdf"]
 
 
+class FastExampleContactSdfWavesCollide(_ExampleCollideBenchmark):
+    """Collision-only benchmark of the mesh-SDF nut-bolt scene at 200 worlds with ``mesh_sdf_waves``."""
+
+    module_names: ClassVar[list[str]] = ["newton.examples.contacts.example_nut_bolt_sdf"]
+
+    def setup(self):
+        if (
+            "mesh_sdf_waves" not in inspect.signature(newton.CollisionPipeline).parameters
+            or not wp.is_conditional_graph_supported()
+        ):
+            raise SkipNotImplemented
+        super().setup()
+        fused_count = int(self.contacts.rigid_contact_count.numpy()[0])
+        # Rebuild the example's pipeline with waves; release the old one first so two never coexist.
+        example = self.example
+        self.pipeline = self.contacts = self.graph = example.collision_pipeline = example.contacts = None
+        self.pipeline = newton.CollisionPipeline(
+            example.model,
+            reduce_contacts=True,
+            rigid_contact_max=example.rigid_contact_max,
+            broad_phase=example.broad_phase,
+            mesh_sdf_waves=True,
+        )
+        if not self.pipeline.narrow_phase._mesh_sdf_waves:
+            raise RuntimeError("mesh_sdf_waves did not apply to the nut-bolt scene")
+        self.contacts = self.pipeline.contacts()
+
+        for _ in range(3):
+            self.pipeline.collide(self.state, self.contacts)
+        with wp.ScopedCapture(device=wp.get_device()) as capture:
+            self.pipeline.collide(self.state, self.contacts)
+        self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wave_count = int(self.contacts.rigid_contact_count.numpy()[0])
+        if wave_count == 0 or wave_count != fused_count:
+            raise RuntimeError(f"Unexpected nut-bolt contact counts (fused={fused_count}, waves={wave_count})")
+
+
 class FastExampleContactHydroCollide(_ExampleCollideBenchmark):
     """Collision-only benchmark of the hydroelastic nut-bolt scene at 200 worlds."""
 
@@ -831,6 +871,7 @@ if __name__ == "__main__":
         "FastExampleContactSdfDefaults": FastExampleContactSdfDefaults,
         "FastExampleContactHydroWorkingDefaults": FastExampleContactHydroWorkingDefaults,
         "FastExampleContactSdfCollide": FastExampleContactSdfCollide,
+        "FastExampleContactSdfWavesCollide": FastExampleContactSdfWavesCollide,
         "FastExampleContactHydroCollide": FastExampleContactHydroCollide,
         "FastExampleContactPyramidDefaults": FastExampleContactPyramidDefaults,
         "FastConvexCollision": FastConvexCollision,
@@ -856,4 +897,7 @@ if __name__ == "__main__":
 
     for key in benchmarks:
         benchmark = benchmark_list[key]
-        run_benchmark(benchmark)
+        try:
+            run_benchmark(benchmark)
+        except SkipNotImplemented:
+            print(f"Skipping {key} (unsupported configuration)")
