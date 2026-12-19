@@ -1,0 +1,1 @@
+Record each entry of a plain `SolverCoupled` step as an independent branch while the step is recorded in a CUDA graph, since the base class exchanges nothing between entries during the step. Set `records_tasks = False` on the solver to record the sequential step. `SolverCoupledProxy` is unchanged
