@@ -764,8 +764,7 @@ class SDF:
                 winding_threshold = 0.5
                 if sign_method_resolved == "winding":
                     tex_mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-                    signed_volume = compute_mesh_signed_volume(pos, indices)
-                    winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
+                    winding_threshold = compute_mesh_winding_threshold(pos, indices)
                 else:
                     # Parity and pseudo-normal queries need no winding-number
                     # acceleration on the mesh.
@@ -907,26 +906,150 @@ def create_empty_sdf_data() -> SDFData:
     return sdf_data
 
 
-@wp.kernel
-def compute_mesh_signed_volume_kernel(
+_SIGNED_VOLUME_CHUNK = 256
+"""Triangles (or points, for the bounds) per partial result of :func:`compute_mesh_signed_volume`, in array order."""
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_bounds_partials_kernel(
+    points: wp.array[wp.vec3],
+    num_points: int,
+    chunk: int,
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+):
+    """Compute the bounds of one fixed chunk of points."""
+    c = wp.tid()
+    start = c * chunk
+    end = wp.min(start + chunk, num_points)
+    lo = points[start]
+    hi = lo
+    for i in range(start + 1, end):
+        p = points[i]
+        lo = wp.min(lo, p)
+        hi = wp.max(hi, p)
+    lower[c] = lo
+    upper[c] = hi
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_signed_volume_partials_kernel(
     points: wp.array[wp.vec3],
     indices: wp.array[wp.int32],
-    volume_sum: wp.array[wp.float32],
+    center: wp.vec3d,
+    num_tris: int,
+    chunk: int,
+    partials: wp.array[wp.float64],
 ):
-    """Compute signed volume contribution from each triangle."""
-    tri_idx = wp.tid()
-    v0 = points[indices[tri_idx * 3 + 0]]
-    v1 = points[indices[tri_idx * 3 + 1]]
-    v2 = points[indices[tri_idx * 3 + 2]]
-    wp.atomic_add(volume_sum, 0, wp.dot(v0, wp.cross(v1, v2)) / 6.0)
+    """Sum six times the signed volume of one fixed chunk of triangles about ``center``, in triangle order, in float64."""
+    c = wp.tid()
+    start = c * chunk
+    end = wp.min(start + chunk, num_tris)
+    total = wp.float64(0.0)
+    for t in range(start, end):
+        v0 = wp.vec3d(points[indices[t * 3 + 0]]) - center
+        v1 = wp.vec3d(points[indices[t * 3 + 1]]) - center
+        v2 = wp.vec3d(points[indices[t * 3 + 2]]) - center
+        total += wp.dot(v0, wp.cross(v1, v2))
+    partials[c] = total
+
+
+def _compute_mesh_signed_volume_and_diagonal(points: wp.array, indices: wp.array) -> tuple[float, float]:
+    """Return the signed volume about the AABB center [m^3] and the AABB diagonal [m] of a mesh."""
+    num_points = points.shape[0]
+    num_tris = indices.shape[0] // 3
+    if num_points == 0 or num_tris == 0:
+        return 0.0, 0.0
+    device = points.device
+    chunk = _SIGNED_VOLUME_CHUNK
+
+    bound_chunks = (num_points + chunk - 1) // chunk
+    lower = wp.empty(bound_chunks, dtype=wp.vec3, device=device)
+    upper = wp.empty(bound_chunks, dtype=wp.vec3, device=device)
+    wp.launch(
+        compute_mesh_bounds_partials_kernel,
+        dim=bound_chunks,
+        inputs=[points, num_points, chunk],
+        outputs=[lower, upper],
+        device=device,
+    )
+    # Minimum and maximum are exact, so the bounds do not depend on the order.
+    lo = lower.numpy().min(axis=0).astype(np.float64)
+    hi = upper.numpy().max(axis=0).astype(np.float64)
+    center = 0.5 * (lo + hi)
+
+    volume_chunks = (num_tris + chunk - 1) // chunk
+    partials = wp.empty(volume_chunks, dtype=wp.float64, device=device)
+    wp.launch(
+        compute_mesh_signed_volume_partials_kernel,
+        dim=volume_chunks,
+        inputs=[points, indices, wp.vec3d(*center), num_tris, chunk],
+        outputs=[partials],
+        device=device,
+    )
+    return float(partials.numpy().sum() / 6.0), float(np.linalg.norm(hi - lo))
 
 
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
-    """Compute signed volume of a mesh on GPU. Positive = correct winding, negative = inverted."""
-    num_tris = indices.shape[0] // 3
-    volume_sum = wp.zeros(1, dtype=wp.float32)
-    wp.launch(compute_mesh_signed_volume_kernel, dim=num_tris, inputs=[points, indices, volume_sum])
-    return float(volume_sum.numpy()[0])
+    """Compute the signed volume of a mesh about the center of its AABB. Positive = correct winding, negative = inverted.
+
+    The volume is taken about the center of the axis-aligned bounds of ``points``. For a closed mesh this is the
+    enclosed volume. For an open mesh the volume depends on the reference point, so a fixed point in the mesh's
+    own bounds makes the sign independent of where the mesh origin is.
+
+    Each thread sums a fixed chunk of triangles in triangle order in float64, and the host sums the chunk totals
+    in a fixed order, so the result is the same in every run on a device. For meshes whose signed volume is near
+    zero, an unordered float32 sum could give either sign. The extra memory is one float64 per chunk of triangles
+    and two vectors per chunk of points.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices; trailing indices that do not form a triangle are ignored.
+
+    Returns:
+        The signed volume [m^3], or 0.0 for a mesh without points or triangles.
+    """
+    return _compute_mesh_signed_volume_and_diagonal(points, indices)[0]
+
+
+def mesh_volume_orientation(signed_volume: float, aabb_diagonal: float, num_tris: int) -> float:
+    """Return the orientation of a mesh from its signed volume about the AABB center.
+
+    Volumes within the rounding tolerance ``eps * aabb_diagonal^3 * max(num_tris, 1)`` give 0.0: for such
+    meshes (for example flat or open sheets) the sign carries no information and could differ between devices or
+    summation orders. Each centered triangle term is at most ``aabb_diagonal^3 / 8``, so the tolerance scales
+    with the mesh and small inverted meshes keep their sign.
+
+    Args:
+        signed_volume: Signed volume about the AABB center [m^3].
+        aabb_diagonal: Length of the AABB diagonal [m].
+        num_tris: Number of triangles.
+
+    Returns:
+        1.0 for outward winding, -1.0 for inverted winding, 0.0 when the sign is not known.
+    """
+    tolerance = np.finfo(np.float64).eps * aabb_diagonal**3 * max(num_tris, 1)
+    if abs(signed_volume) <= tolerance:
+        return 0.0
+    return 1.0 if signed_volume > 0.0 else -1.0
+
+
+def compute_mesh_winding_threshold(points: wp.array, indices: wp.array) -> float:
+    """Return the winding-number threshold that classifies the inside of a mesh.
+
+    The threshold is -0.5 for a mesh with inverted winding, and 0.5 otherwise, including meshes whose signed
+    volume is within the tolerance of :func:`mesh_volume_orientation`.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices.
+
+    Returns:
+        0.5 or -0.5.
+    """
+    signed_volume, diagonal = _compute_mesh_signed_volume_and_diagonal(points, indices)
+    orientation = mesh_volume_orientation(signed_volume, diagonal, indices.shape[0] // 3)
+    return -0.5 if orientation < 0.0 else 0.5
 
 
 @wp.func
@@ -1198,11 +1321,9 @@ def _compute_sdf_from_shape_impl(
             pos = wp.array(verts, dtype=wp.vec3)
             indices = wp.array(shape_geo.indices, dtype=wp.int32)
 
-            winding_threshold = 0.5
             mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-            signed_volume = compute_mesh_signed_volume(pos, indices)
-            winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
-            if verbose and signed_volume < 0:
+            winding_threshold = compute_mesh_winding_threshold(pos, indices)
+            if verbose and winding_threshold < 0.0:
                 logger.info("Mesh has inverted winding (negative volume), using threshold -0.5")
             m_id = mesh.id
 
