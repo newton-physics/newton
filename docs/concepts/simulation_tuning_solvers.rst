@@ -229,8 +229,7 @@ repository examples spend tuning effort, not a shared solver API.
        derivative bound. See
        :ref:`Tuning VBD` for the VBD-specific tuning page.
    * - :class:`~newton.solvers.SolverFeatherstone`
-     - ``angular_damping``,
-       ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
+     - ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
      - This semi-implicit articulated solver is tuned mainly through ``dt``,
        contact materials, drive gains, joint limits, and armature. Large stiffness
        generally requires smaller ``dt``. Examples use
