@@ -6325,6 +6325,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         naconmax = self.mjw_data.naconmax
         recovery_contacts = contacts._mesh_recovery_contacts
         compact_stale = self._compact_stale_contacts or recovery_contacts is not None
+        # Adhesion and body transmissions also consume the packed list.
+        box_slots = getattr(contacts, "_box_contact_slots", None)
+        repack_faces = self._compact_stale_contacts and box_slots is not None
         # A stale row can precede an eligible row beyond the solver's capacity.
         launch_dim = contacts.rigid_contact_max if compact_stale else min(contacts.rigid_contact_max, naconmax)
         if launch_dim > self._contact_tid_to_cid.shape[0]:
@@ -6372,6 +6375,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 state_in.body_q,
                 model.shape_body,
                 model.shape_type,
+                box_slots,
+                contacts._box_detection_poses if box_slots is not None else None,
+                model.shape_transform,
+                model.shape_scale,
                 model.body_flags,
                 self.mjw_model.geom_bodyid,
                 self.mjw_model.body_weldid,
@@ -6453,6 +6460,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.timestep,
                 not is_discrete and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
+                repack_faces,
             ],
             device=model.device,
             block_dim=block_dim,
@@ -6478,6 +6486,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.timestep,
                 recovery,
                 compact_stale,
+                repack_faces,
                 naconmax,
             ],
             device=model.device,

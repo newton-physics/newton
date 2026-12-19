@@ -174,6 +174,9 @@ class Contacts:
             raise ValueError("contact_report=True requires contact_matching=True")
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
+        # Valid only for ordinary box manifolds written by CollisionPipeline.
+        self._box_contact_slots: wp.array[wp.int32] | None = None
+        self._box_detection_poses: wp.array[wp.transform] | None = None
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
         self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
@@ -238,7 +241,7 @@ class Contacts:
             self.rigid_contact_margin1 = wp.zeros(rigid_contact_max, dtype=wp.float32)
             """Surface thickness for shape 1: effective radius + margin [m], shape (rigid_contact_max,), dtype float."""
             self.rigid_contact_tids = wp.full(rigid_contact_max, -1, dtype=wp.int32)
-            # to be filled by the solver (currently unused)
+            """Solver scratch. Positive values carry an admitted box slot and its face provenance."""
             self.rigid_contact_force = wp.zeros(rigid_contact_max, dtype=wp.vec3)
             """Contact force [N], shape (rigid_contact_max,), dtype :class:`vec3`."""
 
@@ -439,6 +442,7 @@ class Contacts:
                 generation via another fused kernel (e.g. :func:`compute_shape_aabbs`) can pass
                 ``False`` to avoid an unnecessary double-bump per collision pass.
         """
+        self._box_contact_slots = None
         # Clear all counters and (optionally) bump generation in a single kernel launch.
         num_counters = self.contact_counters.shape[0]
         wp.launch(

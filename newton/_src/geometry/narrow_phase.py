@@ -513,7 +513,7 @@ def write_contact_simple(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
-):
+) -> bool:
     """
     Write a contact to the output arrays using the simplified API format.
 
@@ -522,17 +522,21 @@ def write_contact_simple(
         writer_data: ContactWriterData struct containing output arrays
         output_index: If -1, allocate the next index for contacts within the inclusive pair gap.
             If >= 0, use this index directly and skip the gap check.
+
+    Returns:
+        True if a contact was stored.
     """
     contact_normal_a_to_b = wp.normalize(contact_data.contact_normal_a_to_b)
     d = contact_separation(contact_data)
 
     if output_index < 0:
         if not contact_passes_gap_check(contact_data):
-            return
+            return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
     else:
         index = output_index
     _write_contact_simple_at_index(contact_data, writer_data, index, contact_normal_a_to_b, d)
+    return index < writer_data.contact_max
 
 
 @wp.func
@@ -540,7 +544,7 @@ def _write_contact_simple_speculative(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
-):
+) -> bool:
     """Write a present or exactly predicted contact through the simple API."""
     contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     normal, _point_a_world, _point_b_world, separation = prepare_speculative_contact(contact_data)
@@ -555,10 +559,15 @@ def _write_contact_simple_speculative(
             writer_data.collision_update_dt,
             writer_data.max_speculative_extension,
         ):
-            return
+            return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     _write_contact_simple_at_index(contact_data, writer_data, index, normal, separation)
+    return index < writer_data.contact_max
+
+
+write_contact_simple.reports_admission = True
+_write_contact_simple_speculative.reports_admission = True
 
 
 @wp.func

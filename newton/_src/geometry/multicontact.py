@@ -24,12 +24,15 @@ from newton._src.math import orthonormal_basis
 
 from .contact_data import ContactData, contact_separation
 from .mpr import create_support_map_function
+from .penetration import _box_box_depth
 from .types import GeoType
 
 # Constants
 EPS = 0.00001
 # Upper bound [m], preserving the cleanup radius used before #4643.
 MAX_CLIP_VERTEX_MERGE_DISTANCE = 0.0031622776601683794
+# Three low bits hold a one-based emitted row (at most five).
+BOX_FACE_SLOT = wp.constant(1 << 3)
 # The tilt angle defines how much the search direction gets tilted while searching for
 # points on the contact manifold.
 TILT_ANGLE_RAD = wp.static(2.0 * math.pi / 180.0)
@@ -182,6 +185,91 @@ def update_incremental_plane_tracker(
             tracker.normal = cross
         tracker.previous_point = current_point
     return tracker
+
+
+@wp.func
+def _box_face_axis(direction: wp.vec3) -> int:
+    """Select the local box face most aligned with a direction."""
+    return int(wp.argmax(wp.abs(direction)))
+
+
+@wp.func
+def _box_face_aligned(direction: wp.vec3, axis: int) -> bool:
+    """Allow roundoff when a local coordinate axis changes frames."""
+    tangent = direction
+    tangent[axis] = 0.0
+    return wp.length_sq(tangent) <= 1.0e-12
+
+
+@wp.func
+def _project_box_face(
+    half: wp.vec3,
+    rotation: wp.quat,
+    translation: wp.vec3,
+    direction: wp.vec3,
+    center: wp.vec3,
+    tangent_x: wp.vec3,
+    tangent_y: wp.vec3,
+    on_b: bool,
+    polygon: wp.array[wp.vec2],
+) -> BodyProjector:
+    """Use the box face most aligned with the query direction, in A's frame."""
+    axis = _box_face_axis(direction)
+    u = (axis + 1) % 3
+    v = (axis + 2) % 3
+    sign = 1.0 if direction[axis] >= 0.0 else -1.0
+    face = wp.vec3()
+    face[axis] = sign
+    projector = BodyProjector()
+    projector.normal = wp.quat_rotate(rotation, face)
+    projector.plane_d = -half[axis] - wp.dot(translation, projector.normal)
+    # Both polygons wind counterclockwise about the A-to-B normal.
+    for i in range(4):
+        corner = face * half[axis]
+        corner[u] = half[u] if i == 1 or i == 2 else -half[u]
+        corner[v] = (half[v] if i >= 2 else -half[v]) * (-sign if on_b else sign)
+        local = wp.quat_rotate(rotation, corner) + (translation - center)
+        polygon[i] = wp.vec2(wp.dot(tangent_x, local), wp.dot(tangent_y, local))
+    return projector
+
+
+@wp.func
+def _reduce_box_polygon(
+    loop: wp.array[wp.vec2],
+    count: int,
+    center: wp.vec3,
+    tangent_x: wp.vec3,
+    tangent_y: wp.vec3,
+    normal: wp.vec3,
+    a: BodyProjector,
+    b: BodyProjector,
+    margin: float,
+) -> int:
+    """Preserve penetrating support before reducing a finite face to four rows."""
+    active = int(0)
+    for i in range(count):
+        p = center + (tangent_x * loop[i][0] + tangent_y * loop[i][1])
+        gap = wp.dot(body_projector_project(b, p, normal) - body_projector_project(a, p, normal), normal)
+        if gap <= margin:
+            active |= 1 << i
+    # Clipping two rectangles yields at most eight vertices. Remove the
+    # separated vertex with least area loss first, preserving cyclic order.
+    # Homogeneous polygons still use the ordinary area reduction below.
+    size = count
+    while size > 4 and active != 0 and active != (1 << size) - 1:
+        least = float(wp.inf)
+        drop = int(0)
+        for i in range(size):
+            if (active & (1 << i)) == 0:
+                area = wp.abs(signed_area(loop[(i + size - 1) % size], loop[i], loop[(i + 1) % size]))
+                if area < least:
+                    least = area
+                    drop = i
+        for i in range(drop, size - 1):
+            loop[i] = loop[i + 1]
+        active = (active & ((1 << drop) - 1)) | ((active >> (drop + 1)) << drop)
+        size -= 1
+    return size
 
 
 @wp.func
@@ -815,13 +903,32 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
     Args:
         support_func: Support mapping function for shapes that takes
                      (geometry, direction, data_provider) and returns a support point
-        writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
+        writer_func: Contact writer. Built-in writers optionally accept a
+            one-based box slot and report whether they emitted the candidate.
         post_process_contact: Function to post-process contact data
 
     Returns:
         build_manifold function that generates up to 5 contact points between two shapes
         using perturbed support mapping and polygon clipping.
     """
+
+    reports_admission = getattr(writer_func, "reports_admission", False)
+    accepts_box_slot = getattr(writer_func, "accepts_box_slot", False)
+
+    @wp.func
+    def write_manifold_point(contact: ContactData, writer: Any, a: Any, b: Any, written: int, face: bool) -> bool:
+        """Assign dense slots after gap filtering, even when different pairs interleave."""
+        if wp.static(accepts_box_slot):
+            if a.shape_type == int(GeoType.BOX) and b.shape_type == int(GeoType.BOX):
+                slot = written + 1
+                if face:
+                    slot |= BOX_FACE_SLOT
+                return writer_func(contact, writer, -1, slot)
+        if wp.static(reports_admission):
+            return writer_func(contact, writer, -1)
+        else:
+            writer_func(contact, writer, -1)
+            return contact_separation(contact) <= 0.0
 
     @wp.func
     def contact_plane_is_supporting(geom: Any, direction: wp.vec3, plane_d: float, provider: Any) -> bool:
@@ -932,7 +1039,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         quaternion_a: wp.quat,
         quaternion_b: wp.quat,
         deepest_depth: float,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, int]:
         """
         Extract up to 4 contact points from two convex contact polygons and write them immediately.
 
@@ -961,9 +1068,10 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             position_b: World position of shape B (for post_process_contact).
             quaternion_a: Orientation of shape A (for post_process_contact).
             quaternion_b: Orientation of shape B (for post_process_contact).
+            deepest_depth: Signed separation of the original witnesses.
 
         Returns:
-            Number of clipped points written (0-4) and whether the deepest witness is still needed.
+            Clipped vertex count, whether the deepest witness is needed, and number of rows admitted.
         """
 
         normal_dot = wp.abs(wp.dot(projector_a.normal, projector_b.normal))
@@ -980,6 +1088,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             MAX_CLIP_VERTEX_MERGE_DISTANCE,
         )
 
+        written = int(0)
         redundant = bool(False)
         loop_count = trim_all_in_place(
             m_a,
@@ -991,9 +1100,22 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         )
 
         loop_count = remove_zero_length_edges(m_b, loop_count, merge_distance)
+        whole_face = loop_count == 4 and m_a_count == 4 and m_b_count == 4
 
         if loop_count > 1:
             result = wp.vec4i()
+            if loop_count > 4 and geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+                loop_count = _reduce_box_polygon(
+                    m_b,
+                    loop_count,
+                    center_local,
+                    cross_vector_1,
+                    cross_vector_2,
+                    normal_local,
+                    projector_a,
+                    projector_b,
+                    contact_template.margin_a + contact_template.margin_b,
+                )
             if loop_count > 4:
                 result = approx_max_quadrilateral_area_with_calipers(m_b, loop_count)
                 loop_count = 4
@@ -1014,6 +1136,18 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
 
+                # A positive-gap point can stand in for a matching separated
+                # witness only if the writer actually accepts the point.
+                matches = bool(False)
+                if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+                    margin = contact_template.margin_a + contact_template.margin_b
+                    delta = 0.5 * deepest_depth * normal_local
+                    matches = (
+                        (signed_distance <= margin or deepest_depth > margin)
+                        and wp.length_sq(a - (center_local - delta)) <= EPS * EPS
+                        and wp.length_sq(b - (center_local + delta)) <= EPS * EPS
+                    )
+
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
 
@@ -1027,7 +1161,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
                 penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
-                writer_func(contact_data, writer_data, -1)
+                if write_manifold_point(contact_data, writer_data, geom_a, geom_b, written, whole_face):
+                    written += 1
+                    redundant = redundant or matches
 
             # Two penetrating endpoints are required to support the deepest point.
             if (
@@ -1056,7 +1192,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             normal_dot = 0.0
             loop_count = 0
 
-        return loop_count, should_include_deepest_contact(normal_dot) and not redundant
+        return loop_count, should_include_deepest_contact(normal_dot) and not redundant, written
 
     @wp.func
     def point_in_contact_polygon(
@@ -1207,8 +1343,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             position_a_world: World position of shape A (for final world-space transform).
             relative_orientation_b: Orientation of B relative to A.
             relative_position_b: Position of B relative to A (in A-local frame).
-            p_a: Anchor contact point on shape A in A-local frame (from GJK/MPR).
-            p_b: Anchor contact point on shape B in A-local frame (from GJK/MPR).
+            p_a: Anchor contact point on shape A in A-local frame.
+            p_b: Anchor contact point on shape B in A-local frame.
             normal: Contact normal in A-local frame pointing from A to B.
             data_provider: Support mapping data provider for shape queries.
             writer_data: Data structure for contact writer.
@@ -1230,8 +1366,26 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         PENT_COS_4 = wp.static(math.cos(8.0 * math.pi / 5.0))
         PENT_SIN_4 = wp.static(math.sin(8.0 * math.pi / 5.0))
 
+        written = int(0)
         a_count = int(0)
         b_count = int(0)
+
+        # Coincident witnesses give no direction. Near a finite edge, an
+        # approximate portal normal can also be off both face axes. Resolve
+        # ambiguous overlaps against the actual box separating axes.
+        if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+            relative_normal = wp.quat_rotate_inv(relative_orientation_b, -normal)
+            touching = wp.length_sq(p_b - p_a) <= 1.0e-12 * wp.max(1.0, wp.length_sq(p_a))
+            if touching or (
+                wp.dot(p_b - p_a, normal) < 0.0
+                and not _box_face_aligned(normal, _box_face_axis(normal))
+                and not _box_face_aligned(relative_normal, _box_face_axis(relative_normal))
+            ):
+                axis, depth = _box_box_depth(geom_a.scale, geom_b.scale, relative_orientation_b, relative_position_b)
+                # A small but positive edge gap still has a meaningful
+                # closest-point direction. SAT alone cannot recover it.
+                if depth >= 0.0 or (depth >= -EPS and wp.length_sq(normal) == 0.0):
+                    normal = axis
 
         feature_normal_a = normal
         if (
@@ -1277,7 +1431,34 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         local_ta_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_a)
         local_tb_b = wp.quat_rotate_inv(relative_orientation_b, -tangent_b)
 
-        for e in range(5):
+        # A normal perturbation can stay inside one vertex's normal cone
+        # regardless of penetration. When one supporting box face is known,
+        # get its incident face from topology rather than sampling that cone.
+        reference_a = bool(False)
+        box_faces = bool(False)
+        sample_features = bool(True)
+        if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+            face_axis_a = _box_face_axis(normal)
+            face_axis_b = _box_face_axis(local_normal_b)
+            anchor_b = wp.quat_rotate_inv(relative_orientation_b, p_b - relative_position_b)
+            reference_a = (
+                _box_face_aligned(normal, face_axis_a)
+                and wp.abs(p_a[face_axis_a] * normal[face_axis_a] - geom_a.scale[face_axis_a]) <= EPS
+            )
+            reference_b = (
+                _box_face_aligned(local_normal_b, face_axis_b)
+                and wp.abs(anchor_b[face_axis_b] * local_normal_b[face_axis_b] - geom_b.scale[face_axis_b]) <= EPS
+            )
+            box_faces = reference_a != reference_b
+            if box_faces:
+                # Keep the established clipping order when all four corners
+                # are already reachable within the perturbation cone.
+                sample_features = (
+                    wp.abs(normal[face_axis_a]) >= COS_TILT_ANGLE
+                    and wp.abs(local_normal_b[face_axis_b]) >= COS_TILT_ANGLE
+                )
+
+        for e in range(5 if sample_features else 0):
             c = PENT_COS_0
             s = PENT_SIN_0
             if e == 1:
@@ -1329,7 +1510,11 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
 
         feature_a_flat = not planar_a or contact_feature_supports_anchor(plane_tracker_a, p_a)
         feature_b_flat = not planar_b or contact_feature_supports_anchor(plane_tracker_b, p_b)
-        if a_count < 2 or b_count < 2 or not feature_a_flat or not feature_b_flat:
+        sampled_face = box_faces and a_count == 4 and b_count == 4
+        if sampled_face:
+            box_faces = False
+        complete_face = bool(False)
+        if not box_faces and (a_count < 2 or b_count < 2 or not feature_a_flat or not feature_b_flat):
             count_out = 0
             include_deepest = True
             # A tessellated feature that is not flat to EPS can still rest on a
@@ -1405,15 +1590,44 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                             quaternion_b_ws,
                         )
         else:
-            projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
-
-            valid_planes = not excess_normal_deviation(normal, projector_a.normal) and not excess_normal_deviation(
-                normal, projector_b.normal
-            )
+            if box_faces:
+                projector_a = _project_box_face(
+                    geom_a.scale, wp.quat_identity(), wp.vec3(), normal, center, tangent_a, tangent_b, False, a_buffer
+                )
+                projector_b = _project_box_face(
+                    geom_b.scale,
+                    relative_orientation_b,
+                    relative_position_b,
+                    local_normal_b,
+                    center,
+                    tangent_a,
+                    tangent_b,
+                    True,
+                    b_buffer,
+                )
+                a_count = 4
+                b_count = 4
+                valid_planes = True
+            else:
+                projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
+                valid_planes = not excess_normal_deviation(normal, projector_a.normal) and not excess_normal_deviation(
+                    normal, projector_b.normal
+                )
+            if box_faces or sampled_face:
+                # Along a fixed normal the gap is affine on the incident
+                # plane. If all four corners fit, an extra (approximate)
+                # deepest point cannot add support.
+                complete_face = True
+                for i in range(4):
+                    if reference_a:
+                        complete_face = complete_face and point_in_contact_polygon(b_buffer[i], a_buffer, 4)
+                    else:
+                        complete_face = complete_face and point_in_contact_polygon(a_buffer[i], b_buffer, 4)
             # The collision normal certifies parallel planes through witnesses.
             # Line projectors use sampled midpoints, so they also need a bound.
             if (
                 valid_planes
+                and not box_faces
                 and planar_a
                 and (plane_tracker_a.largest_area_sq == 0.0 or wp.length_sq(wp.cross(normal, projector_a.normal)) > 0.0)
             ):
@@ -1422,6 +1636,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 )
             if (
                 valid_planes
+                and not box_faces
                 and planar_b
                 and (plane_tracker_b.largest_area_sq == 0.0 or wp.length_sq(wp.cross(normal, projector_b.normal)) > 0.0)
             ):
@@ -1432,7 +1647,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 count_out = 0
                 include_deepest = True
             else:
-                num_manifold_points, include_deepest = extract_4_point_contact_manifolds(
+                num_manifold_points, include_deepest, written = extract_4_point_contact_manifolds(
                     a_buffer,
                     a_count,
                     b_buffer,
@@ -1457,6 +1672,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     wp.dot(p_b - p_a, normal),
                 )
                 count_out = wp.min(num_manifold_points, 4)
+                if complete_face and written == 4:
+                    include_deepest = False
 
         if include_deepest or count_out == 0:
             deepest_center_local = 0.5 * (p_a + p_b)
@@ -1473,7 +1690,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             contact_data = post_process_contact(
                 contact_data, geom_a, position_a_ws, quaternion_a_ws, geom_b, position_b_ws, quaternion_b_ws
             )
-            writer_func(contact_data, writer_data, -1)
+            write_manifold_point(contact_data, writer_data, geom_a, geom_b, written, False)
 
             count_out += 1
 

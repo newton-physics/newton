@@ -10,6 +10,7 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
+from ...geometry.box_contact import box_pair_motion, transport_box_contact
 from ...geometry.heightfield_recovery import heightfield_recovery_speed
 from ...geometry.inertia import _eig_inertia
 from ...geometry.sdf_planar_recovery import (
@@ -18,6 +19,7 @@ from ...geometry.sdf_planar_recovery import (
     has_recovery_contacts,
     recovery_step_depth,
 )
+from ...geometry.types import GeoType
 from ...sim import BodyFlags, JointTargetMode, JointType, ShapeFrictionMode
 from ...sim.articulation import eval_joint_motion
 from ...sim.contacts import contact_surface_point, contact_surface_separation
@@ -520,11 +522,14 @@ def _contact_conversion_mode(
     timestep: float,
     recovery: MeshRecoveryData,
     compact_stale: bool,
+    repack_faces: bool,
 ):
     """Return whether to convert every contact field and whether the contact set is new."""
     # An expired recovery row must release its slot even when the detection
     # generation is held. Actuators also consume the packed table directly.
-    full = generation != last_generation or (compact_stale and has_recovery_contacts(recovery, generation))
+    full = (
+        generation != last_generation or repack_faces or (compact_stale and has_recovery_contacts(recovery, generation))
+    )
     new_set = False
     if converted_set:
         last = converted_set[0]
@@ -635,6 +640,10 @@ def convert_newton_contacts_to_mjwarp_kernel(
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
     shape_types: wp.array[int],
+    box_slot: wp.array[int],
+    detection_pose: wp.array[wp.transform],
+    shape_transform: wp.array[wp.transform],
+    shape_scale: wp.array[wp.vec3],
     body_flags: wp.array[int],
     # Model:
     geom_bodyid: wp.array[int],
@@ -718,16 +727,13 @@ def convert_newton_contacts_to_mjwarp_kernel(
     world_timestep: wp.array[float],
     refsafe: bool,
     compact_stale: bool,
+    repack_faces: bool,
 ):
     # nacon_out is scratch storage, initialized to zero by the solver and
     # reset by _sync_nacon_count after each pass.
     #
-    # When the contact set hasn't changed since the last full pass
-    # (see _contact_conversion_mode), the kernel takes a
-    # fast path that only recomputes the body-q-dependent fields (dist, pos)
-    # and resets efc_address.  All other MJWarp contact fields (frame,
-    # friction, solref, solimp, condim, geom, worldid, includemargin) are
-    # still valid from the previous full pass.
+    # Both paths reconstruct current geometry. Only the full path packs
+    # the rows and combines material properties.
 
     tid = wp.tid()
 
@@ -745,36 +751,89 @@ def convert_newton_contacts_to_mjwarp_kernel(
         world_timestep[0],
         recovery,
         compact_stale,
+        repack_faces,
     )
 
-    if needs_full:
-        # ── FULL PATH ────────────────────────────────────────────────────
-        # Runs when _contact_conversion_mode asks for it, normally on the first
-        # substep after collision detection.  Records the tid→cid mapping.
-
-        if new_contact_set:
-            # A row that is skipped below stays an ordinary contact while this set is held.
-            hydroelastic_pressure[tid] = False
-
-        if tid == 0 and not compact_stale and count > naconmax:
-            wp.printf(
-                "Number of Newton contacts (%d) exceeded MJWarp limit (%d). Increase nconmax.\n",
-                count,
-                naconmax,
-            )
-
-        shape_a = rigid_contact_shape0[tid]
-        shape_b = rigid_contact_shape1[tid]
-
-        if shape_a < 0 or shape_b < 0:
-            tid_to_cid[tid] = -1
+    cid = int(-1)
+    if not needs_full:
+        cid = tid_to_cid[tid]
+        if cid < 0 or cid >= naconmax:
             return
+    elif tid == 0 and not compact_stale and count > naconmax:
+        wp.printf(
+            "Number of Newton contacts (%d) exceeded MJWarp limit (%d). Increase nconmax.\n",
+            count,
+            naconmax,
+        )
 
+    if new_contact_set:
+        hydroelastic_pressure[tid] = False
+    shape_a = rigid_contact_shape0[tid]
+    shape_b = rigid_contact_shape1[tid]
+    if shape_a < 0 or shape_b < 0:
+        if needs_full:
+            tid_to_cid[tid] = -1
+        return
+    body_a = shape_body[shape_a]
+    body_b = shape_body[shape_b]
+    X_wb_a = body_q[body_a] if body_a >= 0 else wp.transform_identity()
+    X_wb_b = body_q[body_b] if body_b >= 0 else wp.transform_identity()
+    n = rigid_contact_normal[tid]
+    valid = True
+    box_pair = (
+        box_slot.shape[0] > 0
+        and box_slot[tid] > 0
+        and shape_types[shape_a] == int(GeoType.BOX)
+        and shape_types[shape_b] == int(GeoType.BOX)
+    )
+    if box_pair:
+        # An ordinary box has true surface witnesses and no rounded core.
+        point_a = wp.transform_point(X_wb_a, rigid_contact_point0[tid])
+        point_b = wp.transform_point(X_wb_b, rigid_contact_point1[tid])
+        pose_a = X_wb_a * shape_transform[shape_a]
+        pose_b = X_wb_b * shape_transform[shape_b]
+        old_a = detection_pose[shape_a]
+        old_b = detection_pose[shape_b]
+        moved, n = box_pair_motion(pose_a, pose_b, old_a, old_b, n)
+        if moved:
+            point_a, point_b, n, valid = transport_box_contact(
+                pose_a,
+                shape_scale[shape_a],
+                pose_b,
+                shape_scale[shape_b],
+                point_a,
+                point_b,
+                n,
+                box_slot[tid] - 1,
+                old_a,
+                old_b,
+            )
+        dist = wp.dot(point_b - point_a, n)
+    else:
+        # Strip artificial shape margins from Newton offsets before computing MuJoCo's geometry-surface anchor.
+        offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
+        offset_scale_b = safe_div(rigid_contact_margin1[tid] - shape_margin[shape_b], rigid_contact_margin1[tid])
+        offset_a = rigid_contact_offset0[tid] * offset_scale_a
+        offset_b = rigid_contact_offset1[tid] * offset_scale_b
+
+        bx_a = wp.transform_point(X_wb_a, rigid_contact_point0[tid])
+        bx_b = wp.transform_point(X_wb_b, rigid_contact_point1[tid])
+        point_a = contact_surface_point(X_wb_a, rigid_contact_point0[tid], offset_a)
+        point_b = contact_surface_point(X_wb_b, rigid_contact_point1[tid], offset_b)
+
+        # rigid_contact_margin includes shape_margin; MuJoCo handles it explicitly, subtract to recover radius_eff.
+        dist = contact_surface_separation(
+            bx_a,
+            bx_b,
+            n,
+            rigid_contact_margin0[tid] - shape_margin[shape_a],
+            rigid_contact_margin1[tid] - shape_margin[shape_b],
+        )
+    pos = 0.5 * (point_a + point_b)
+
+    if needs_full:
         geom_a = newton_shape_to_mjc_geom[shape_a]
         geom_b = newton_shape_to_mjc_geom[shape_b]
-
-        body_a = shape_body[shape_a]
-        body_b = shape_body[shape_b]
 
         mj_body_a = geom_bodyid[geom_a]
         mj_body_b = geom_bodyid[geom_b]
@@ -791,13 +850,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
             tid_to_cid[tid] = -1
             return
 
-        X_wb_a = wp.transform_identity()
-        X_wb_b = wp.transform_identity()
-        if body_a >= 0:
-            X_wb_a = body_q[body_a]
-        if body_b >= 0:
-            X_wb_b = body_q[body_b]
-
         recovery_slot = active_recovery_contact(
             recovery,
             gen,
@@ -808,31 +860,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
             rigid_contact_normal[tid],
         )
 
-        if compact_stale and recovery_slot < -1:
+        if (compact_stale and recovery_slot < -1) or (repack_faces and not valid):
             tid_to_cid[tid] = -1
             return
-
-        # Strip artificial shape margins from Newton offsets before computing MuJoCo's geometry-surface anchor.
-        offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
-        offset_scale_b = safe_div(rigid_contact_margin1[tid] - shape_margin[shape_b], rigid_contact_margin1[tid])
-        offset_a = rigid_contact_offset0[tid] * offset_scale_a
-        offset_b = rigid_contact_offset1[tid] * offset_scale_b
-
-        bx_a = wp.transform_point(X_wb_a, rigid_contact_point0[tid])
-        bx_b = wp.transform_point(X_wb_b, rigid_contact_point1[tid])
-        point_a = contact_surface_point(X_wb_a, rigid_contact_point0[tid], offset_a)
-        point_b = contact_surface_point(X_wb_b, rigid_contact_point1[tid], offset_b)
-
-        n = rigid_contact_normal[tid]
-        # rigid_contact_margin includes shape_margin; MuJoCo handles it explicitly, subtract to recover radius_eff.
-        dist = contact_surface_separation(
-            bx_a,
-            bx_b,
-            n,
-            rigid_contact_margin0[tid] - shape_margin[shape_a],
-            rigid_contact_margin1[tid] - shape_margin[shape_b],
-        )
-        pos = 0.5 * (point_a + point_b)
 
         frame = make_frame(n)
 
@@ -1051,7 +1081,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
         tid_to_cid[tid] = cid
         # Keep a stable compacted slot for a held certificate. Its validity
         # can change at each predictor pose without moving ordinary rows.
-        contact_type_out[cid] = 0 if recovery_slot < -1 else constraint_contact_type
+        contact_type_out[cid] = 0 if recovery_slot < -1 or not valid else constraint_contact_type
 
         write_contact(
             dist_in=dist,
@@ -1080,91 +1110,12 @@ def convert_newton_contacts_to_mjwarp_kernel(
             contact_worldid_out=contact_worldid_out,
         )
 
-        if rigid_contact_surface_velocity or mocap_twist:
-            # Newton contacts carry a linear surface velocity only; mocap roots add their twist.
-            velocity = wp.vec3(0.0)
-            spin = wp.vec3(0.0)
-            if rigid_contact_surface_velocity:
-                velocity = rigid_contact_surface_velocity[tid]
-            if mocap_twist:
-                linear, spin = kinematic_surface_velocity(
-                    geom_bodyid, body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geoms, pos
-                )
-                velocity += linear
-            contact_surfacevel_out[cid] = wp.vec3(
-                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
-            )
     else:
-        # ── FAST PATH ────────────────────────────────────────────────────
-        # Subsequent substeps with the same contact set.  Only dist, pos,
-        # and efc_address need updating; all other MJWarp fields are still
-        # valid from the full pass.
-        #
-        # NOTE: rigid_contact_normal is computed once by the narrow phase
-        # and is invariant across substeps.  The fast path is only correct
-        # when collide() has not been called since the last full pass.
-
-        cid = tid_to_cid[tid]
-        # Defensive bounds check: a stale tid_to_cid (e.g. cached from a
-        # previous mjw_data with larger naconmax) could otherwise produce
-        # out-of-bounds writes that corrupt the GPU allocator state.
-        if cid < 0 or cid >= naconmax:
-            return
-
-        shape_a = rigid_contact_shape0[tid]
-        shape_b = rigid_contact_shape1[tid]
-        if shape_a < 0 or shape_b < 0:
-            return
-        body_a = shape_body[shape_a]
-        body_b = shape_body[shape_b]
-
-        X_wb_a = wp.transform_identity()
-        X_wb_b = wp.transform_identity()
-        if body_a >= 0:
-            X_wb_a = body_q[body_a]
-        if body_b >= 0:
-            X_wb_b = body_q[body_b]
-
-        offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
-        offset_scale_b = safe_div(rigid_contact_margin1[tid] - shape_margin[shape_b], rigid_contact_margin1[tid])
-        offset_a = rigid_contact_offset0[tid] * offset_scale_a
-        offset_b = rigid_contact_offset1[tid] * offset_scale_b
-
-        bx_a = wp.transform_point(X_wb_a, rigid_contact_point0[tid])
-        bx_b = wp.transform_point(X_wb_b, rigid_contact_point1[tid])
-        point_a = contact_surface_point(X_wb_a, rigid_contact_point0[tid], offset_a)
-        point_b = contact_surface_point(X_wb_b, rigid_contact_point1[tid], offset_b)
-
-        n = rigid_contact_normal[tid]
-        # rigid_contact_margin includes shape_margin; MuJoCo handles it explicitly, subtract to recover radius_eff.
-        dist = contact_surface_separation(
-            bx_a,
-            bx_b,
-            n,
-            rigid_contact_margin0[tid] - shape_margin[shape_a],
-            rigid_contact_margin1[tid] - shape_margin[shape_b],
-        )
         contact_dist_out[cid] = dist
-        pos = 0.5 * (point_a + point_b)
         contact_pos_out[cid] = pos
-        if mocap_twist:
-            # The twist and the contact point change between substeps.
-            velocity, spin = kinematic_surface_velocity(
-                geom_bodyid,
-                body_rootid,
-                body_mocapid,
-                mocap_pos,
-                mocap_twist,
-                contact_worldid_out[cid],
-                contact_geom_out[cid],
-                pos,
-            )
-            if rigid_contact_surface_velocity:
-                velocity += rigid_contact_surface_velocity[tid]
-            frame = contact_frame_out[cid]
-            contact_surfacevel_out[cid] = wp.vec3(
-                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
-            )
+        if box_pair:
+            contact_type_out[cid] = constraint_contact_type if valid else 0
+            contact_frame_out[cid] = make_frame(n)
         speed = heightfield_recovery_speed(shape_types, shape_a, shape_b)
         depth = contact_includemargin_out[cid] - dist
         if wp.isfinite(speed):
@@ -1188,6 +1139,28 @@ def convert_newton_contacts_to_mjwarp_kernel(
         for i in range(contact_efc_address_out.shape[1]):
             contact_efc_address_out[cid, i] = -1
 
+    if mocap_twist or rigid_contact_surface_velocity:
+        # The twist and the contact point change between substeps.
+        velocity = wp.vec3()
+        spin = wp.vec3()
+        if mocap_twist:
+            velocity, spin = kinematic_surface_velocity(
+                geom_bodyid,
+                body_rootid,
+                body_mocapid,
+                mocap_pos,
+                mocap_twist,
+                contact_worldid_out[cid],
+                contact_geom_out[cid],
+                pos,
+            )
+        if rigid_contact_surface_velocity:
+            velocity += rigid_contact_surface_velocity[tid]
+        frame = contact_frame_out[cid]
+        contact_surfacevel_out[cid] = wp.vec3(
+            wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+        )
+
 
 @wp.kernel(enable_backward=False)
 def _sync_nacon_count(
@@ -1202,6 +1175,7 @@ def _sync_nacon_count(
     world_timestep: wp.array[float],
     recovery: MeshRecoveryData,
     compact_stale: bool,
+    repack_faces: bool,
     naconmax: int,
 ):
     """Publish the compacted count and reset scratch storage for the next pass."""
@@ -1214,6 +1188,7 @@ def _sync_nacon_count(
         world_timestep[0],
         recovery,
         compact_stale,
+        repack_faces,
     )
     if converted_set:
         converted = ConvertedContactSet()

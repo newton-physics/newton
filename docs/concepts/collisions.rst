@@ -327,6 +327,9 @@ shown above.
      - Face contact forms an area-supporting manifold; edge and corner contacts
        use fewer points.
      - Newton and both MuJoCo backends generate multi-point face contacts.
+       For a tilted box on a box face, Newton clips the projected incident face
+       to the finite support. Each retained location has its own signed distance.
+       A positive detection gap can include corners above the surface.
      - Prefer a single box for box-like parts; it is cheaper and usually more
        stable than a tessellated mesh.
    * - Cylinder--box
@@ -2045,6 +2048,21 @@ and increase it while the task behavior remains acceptable:
                 pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, dt=sim_dt)
             state_0, state_1 = state_1, state_0
+
+Reusing box contacts
+^^^^^^^^^^^^^^^^^^^^
+
+With the built-in collision pipeline, :class:`~newton.solvers.SolverMuJoCo`
+can reuse ordinary box contacts with ``use_mujoco_contacts=False``. Each
+contact buffer retains the shape poses from its last collision pass.
+Under a common rigid motion, the witnesses and normal move together.
+For relative motion, the solver updates the point and normal sent to
+MuJoCo Warp. A row without a valid supporting feature is inactive.
+
+The original :class:`~newton.Contacts` buffer still describes the last
+collision pass. Reuse cannot discover new pairs or add rows. Call
+``collide()`` again when the set of touching shapes changes. Custom contact
+writers and body-pair reduction remain responsible for refreshing geometry.
 
 .. _Contact Generation:
 

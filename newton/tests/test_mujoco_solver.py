@@ -6179,6 +6179,243 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         n_stale = int((efc_address[inactive] >= 0).sum())
         self.assertEqual(n_stale, 0, f"{n_stale}/{inactive.sum()} inactive contacts have stale efc_address")
 
+    def test_sliding_box_contact_points(self):
+        """Keep the normal line on the moving box in both full and cached conversions."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.1, margin=0.0, density=1000.0, mu=0.3)
+        builder.add_shape_box(-1, hx=0.5, hy=0.3, hz=0.05, cfg=cfg)
+        q = wp.quat(0.1, 0.15, 0.0, math.sqrt(1.0 - 0.1**2 - 0.15**2))
+        body = builder.add_body(xform=wp.transform(wp.vec3(-0.15, 0.0, 0.095), q))
+        builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=32)
+        current = model.state()
+        pose = current.body_q.numpy().copy()
+        pose[body, :3] = (0.0, 0.0, 0.068)
+        current.body_q.assign(pose)
+        current.joint_q.assign(pose.ravel())
+        velocity = np.array([[5.0, 0.0, -1.1, 0.0, 35.0, 0.0]], np.float32)
+        current.body_qd.assign(velocity)
+        current.joint_qd.assign(velocity.ravel())
+        data = solver.mjw_data
+        other = pipeline.contacts()
+        for trial in ("full", "reuse", "fresh"):
+            with self.subTest(trial=trial):
+                if trial == "reuse":
+                    pipeline.collide(state, contacts)
+                    solver._convert_contacts_to_mjwarp(model, state, contacts)
+                # Running the same pipeline into a different buffer must
+                # not replace the poses belonging to our original rows.
+                pipeline.collide(current, contacts if trial == "fresh" else other)
+                solver.step(current, model.state(), model.control(), contacts, 0.01)
+                count = int(data.nacon.numpy()[0])
+                address = data.contact.efc_address.numpy()[:count, 0]
+                active = address >= 0
+                self.assertTrue(active.any())
+                points = data.contact.pos.numpy()[:count][active]
+                # The entire box is descending. A stale midpoint 75 mm behind
+                # the current features changes the sign of the constraint speed.
+                self.assertLess(np.linalg.norm(points[:, :2], axis=1).max(), math.sqrt(3.0) * 0.02)
+                speeds = data.efc.vel.numpy()[0, address[active]]
+                np.testing.assert_allclose(speeds, -1.1 - 35.0 * points[:, 0], atol=2.0e-5)
+                self.assertLess(speeds.max(), 0.0)
+                # A pure slide of a complete face keeps its material corners.
+                # Reassigning a slot to a different corner would misattribute
+                # contact forces even if the total force happened to agree.
+                first = contacts.rigid_contact_shape0.numpy()[:count] == 1
+                local = np.where(
+                    first[:, None],
+                    contacts.rigid_contact_point0.numpy()[:count],
+                    contacts.rigid_contact_point1.numpy()[:count],
+                )
+                rotation = np.asarray(wp.quat_to_matrix(q)).reshape(3, 3)
+                mapping = solver._contact_tid_to_cid.numpy()[:count]
+                np.testing.assert_allclose(
+                    data.contact.pos.numpy()[mapping, :2], (local @ rotation.T)[:, :2], atol=1.0e-6
+                )
+
+    def test_zero_gap_box_slide_preserves_slots(self):
+        """Keep material corner identities when only the incident face fits the gap."""
+        # The narrower support covers every corner but not the full
+        # bounding sphere. Neither case needs a positive detection gap.
+        for half, shift, tilt in ((0.075, 0.012, 0.0), (0.028, 0.003, 0.0), (0.075, 0.012, 0.006)):
+            with self.subTest(half=half, tilt=tilt):
+                builder = newton.ModelBuilder()
+                cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+                builder.add_shape_box(-1, hx=half, hy=half, hz=0.025, cfg=cfg)
+                # At zero center clearance only the two equally deep
+                # corners of the tilted face pass the gap filter.
+                z = 0.045 if tilt else 0.041
+                rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+                body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), rotation))
+                builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+                model = builder.finalize()
+                pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+                contacts = pipeline.contacts()
+                state = model.state()
+                pipeline.collide(state, contacts)
+                solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=16)
+                solver._convert_contacts_to_mjwarp(model, state, contacts)
+                data = solver.mjw_data
+                n = 2 if tilt else 4
+                self.assertEqual(int(data.nacon.numpy()[0]), n)
+                mapping = solver._contact_tid_to_cid.numpy()[:n]
+                before = data.contact.pos.numpy()[mapping].copy()
+                pose = state.body_q.numpy().copy()
+                pose[body, 0] += shift
+                state.body_q.assign(pose)
+                state.joint_q.assign(pose.ravel())
+                solver._convert_contacts_to_mjwarp(model, state, contacts)
+                np.testing.assert_allclose(
+                    data.contact.pos.numpy()[mapping], before + np.array([shift, 0.0, 0.0]), atol=1.0e-6
+                )
+
+    def test_box_witness_transport(self):
+        """Rotate a held support, leave its finite face, then return, without replacing the detection."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.05, margin=0.001)
+        base = builder.add_body(is_kinematic=True)
+        builder.add_shape_box(
+            base, hx=0.4, hy=0.3, hz=0.1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()), cfg=cfg
+        )
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.045), wp.quat_identity()))
+        builder.add_shape_box(box, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        state = model.state()
+        pipeline.collide(state, contacts)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=32)
+        solver._convert_contacts_to_mjwarp(model, state, contacts)
+        data = solver.mjw_data
+        count = int(data.nacon.numpy()[0])
+        self.assertEqual(count, 4)
+        generation = int(contacts.contact_generation.numpy()[0])
+        points = contacts.rigid_contact_point1.numpy()[:count].copy()
+        # Rotate the support normal onto +X and turn the incident box over.
+        # Its cached material points are now on the far face.
+        h = math.sqrt(0.5)
+        for y in (0.55, 0.05):
+            poses = np.array([[0.0, 0.0, 0.0, 0.0, h, 0.0, h], [0.018, y, 0.0, h, 0.0, -h, 0.0]], np.float32)
+            state.body_q.assign(poses)
+            state.joint_q.assign(poses.ravel())
+            solver.step(state, model.state(), model.control(), contacts, 0.01)
+            mask = data.contact.efc_address.numpy()[:count, 0] >= 0
+            if y > 0.3:
+                self.assertFalse(mask.any())
+            else:
+                self.assertTrue(mask.all())
+                centers = data.contact.pos.numpy()[:count]
+                np.testing.assert_allclose(centers[:, 0], -0.001, atol=1.0e-6)
+                np.testing.assert_allclose(np.abs(centers[:, 1:] - [y, 0.0]), 0.02, atol=1.0e-6)
+                np.testing.assert_allclose(data.contact.frame.numpy()[:count, 0, 0], 1.0, atol=1.0e-6)
+            self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation)
+            np.testing.assert_array_equal(contacts.rigid_contact_point1.numpy()[:count], points)
+
+        # With one overhanging corner the clip has five vertices.
+        # The four available rows must all represent penetrating support.
+        rotation = wp.quat(0.04, 0.15, 0.1, math.sqrt(1.0 - 0.04**2 - 0.15**2 - 0.1**2))
+        poses = model.state().body_q.numpy().copy()
+        poses[box] = (-0.374, 0.0, 0.012, *rotation)
+        state.body_q.assign(poses)
+        state.joint_q.assign(poses.ravel())
+        solver._convert_contacts_to_mjwarp(model, state, contacts)
+        self.assertTrue((data.contact.type.numpy()[:count] != 0).all())
+        self.assertTrue((data.contact.dist.numpy()[:count] < 0.0).all())
+        self.assertAlmostEqual(float(data.contact.pos.numpy()[:count, 0].min()), -0.4, delta=1.0e-6)
+
+        # Pivot about the old closest vertex at the rim. Neither witness
+        # moves, but a different corner now lies below the support.
+        start = wp.quat(0.1, 0.15, 0.0, math.sqrt(1.0 - 0.1**2 - 0.15**2))
+        end = wp.quat_inverse(start)
+        pivot = wp.vec3(0.02, -0.02, -0.02)
+        center = wp.vec3(0.378, 0.0, 0.03)
+        moved = center + wp.quat_rotate(start, pivot) - wp.quat_rotate(end, pivot)
+        expected = moved[2] + wp.quat_rotate(end, wp.vec3(-0.02, 0.02, -0.02))[2]
+        poses = model.state().body_q.numpy().copy()
+        for detect, pos, quat in ((True, center, start), (False, moved, end)):
+            poses[box] = (*pos, *quat)
+            state.body_q.assign(poses)
+            state.joint_q.assign(poses.ravel())
+            if detect:
+                pipeline.collide(state, contacts)
+            solver._convert_contacts_to_mjwarp(model, state, contacts)
+        n = int(data.nacon.numpy()[0])
+        live = data.contact.type.numpy()[:n] != 0
+        self.assertTrue(live.any())
+        self.assertAlmostEqual(float(data.contact.dist.numpy()[:n][live].min()), expected, delta=1.0e-6)
+
+        # The caller can clear the buffer and supply its own geometry.
+        contacts.clear()
+        contacts.rigid_contact_count.fill_(1)
+        contacts.rigid_contact_shape0.fill_(0)
+        contacts.rigid_contact_shape1.fill_(1)
+        contacts.rigid_contact_point0.fill_(wp.vec3(-0.1, 0.0, 0.0))
+        contacts.rigid_contact_point1.fill_(wp.vec3(0.0))
+        contacts.rigid_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+        contacts.rigid_contact_margin0.fill_(0.001)
+        contacts.rigid_contact_margin1.fill_(0.001)
+        solver._convert_contacts_to_mjwarp(model, model.state(), contacts)
+        self.assertAlmostEqual(float(data.contact.pos.numpy()[0, 0]), -0.05, delta=1.0e-6)
+
+    def test_box_face_to_edge_transport(self):
+        """Rebuild one crossed-edge contact when the old tilted face leaves a finite support."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+        builder.add_shape_box(-1, hx=0.05, hy=0.04, hz=0.02, cfg=cfg)
+        tilt = wp.quat(0.04, 0.15, 0.0, math.sqrt(1.0 - 0.04**2 - 0.15**2))
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.042), tilt))
+        builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        state = model.state()
+        pipeline.collide(state, contacts)
+        # The current edge must be recovered even if the detector
+        # retained only the deepest point at the previous pose.
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=16)
+        solver._convert_contacts_to_mjwarp(model, state, contacts)
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 4.0) * wp.quat_from_axis_angle(
+            wp.vec3(1.0, 0.0, 0.0), math.pi / 6.0
+        )
+        pose = np.array([[0.06, 0.03, 0.035, *rotation]], np.float32)
+        state.body_q.assign(pose)
+        state.joint_q.assign(pose.ravel())
+        solver.step(state, model.state(), model.control(), contacts, 0.01)
+        data = solver.mjw_data
+        count = int(data.nacon.numpy()[0])
+        active = np.flatnonzero(data.contact.efc_address.numpy()[:count, 0] >= 0)
+        self.assertEqual(len(active), 1)
+        index = active[0]
+        normal = data.contact.frame.numpy()[index, 0]
+        center = data.contact.pos.numpy()[index]
+        distance = data.contact.dist.numpy()[index]
+        on_table = center - 0.5 * distance * normal
+        on_box = center + 0.5 * distance * normal
+        # Table edge parallel to Y and the rotated box edge parallel to local Y.
+        np.testing.assert_allclose(on_table[[0, 2]], [0.05, 0.02], atol=1.0e-6)
+        local = np.asarray(wp.quat_rotate_inv(rotation, wp.vec3(on_box - pose[0, :3])))
+        np.testing.assert_allclose(np.abs(local[[0, 2]]), 0.02, atol=1.0e-6)
+        self.assertLess(abs(local[1]), 0.02)
+        self.assertLess(abs(on_table[1]), 0.04)
+
+        # Return to nearly parallel faces. A crossed axis can round a
+        # few ulps below the face depth, but its infinite edge lines
+        # intersect outside the finite segments. The overlap is real.
+        flat = np.array([[0.02, 0.025, 0.03, 1.0e-7, 3.0e-8, 0.0, 1.0]], np.float32)
+        state.body_q.assign(flat)
+        state.joint_q.assign(flat.ravel())
+        solver._convert_contacts_to_mjwarp(model, state, contacts)
+        n = int(data.nacon.numpy()[0])
+        live = data.contact.type.numpy()[:n] != 0
+        self.assertTrue(live.any())
+        np.testing.assert_allclose(data.contact.dist.numpy()[:n][live], -0.01, atol=1.0e-6)
+
     def test_notify_body_inertial_invalidates_contact_fast_path(self):
         """notify_model_changed(BODY_INERTIAL_PROPERTIES) must invalidate the
         cached contact conversion fast path, and so must ACTUATOR_PROPERTIES,
