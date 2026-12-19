@@ -70,7 +70,7 @@ def test_tgs_compliance_diagonal(test, device):
         np.testing.assert_array_equal(diagonal.numpy(), [[4, 2], [6, 3], [0, 0]])
 
 
-def test_tgs_compliant_sweeps(test, device):
+def test_igs_compliant_sweeps(test, device):
     """Compare coupled elastic shear rows to a scalar virtual-velocity solve."""
     with wp.ScopedDevice(device):
         # Three orthogonal gradients give an isotropic inertial block. Only xy
@@ -122,7 +122,7 @@ def test_tgs_compliant_sweeps(test, device):
             incoming_momentum=wp.array(u * shear, dtype=wp.vec3),
         )
         # Keep proximal regularization below float32 resolution for this system.
-        solve_rheology("tgs", 3, 0.0, momentum, rheology, collision, wp.array([1.0e-7], dtype=float), use_graph=False)
+        solve_rheology("igs", 3, 0.0, momentum, rheology, collision, wp.array([1.0e-7], dtype=float), use_graph=False)
 
         # The two equal velocity entries give twice the shear rate. Each
         # stress increment changes both velocities by the same amount.
@@ -140,10 +140,10 @@ def test_tgs_compliant_sweeps(test, device):
         np.testing.assert_allclose(momentum.velocity.numpy(), u * shear, atol=1e-6)
 
 
-def test_tgs_rigid_feedback(test, device, capture=False):
+def test_igs_rigid_feedback(test, device, capture=False):
     """Compare truncated sweeps with two normal contacts sharing one moving body."""
     if capture and (not wp.is_mempool_enabled(device) or not wp.is_conditional_graph_supported()):
-        test.skipTest("Capturing TGS requires CUDA conditional graphs and memory pools.")
+        test.skipTest("Capturing IGS requires CUDA conditional graphs and memory pools.")
     with _coupled_rheology(device) as (op, store):
         # Isolate contact from the flow law. The two grid nodes have different
         # masses and closing speeds, so the shared body couples unequal impulses.
@@ -181,7 +181,7 @@ def test_tgs_rigid_feedback(test, device, capture=False):
 
         def solve():
             return solve_rheology(
-                "tgs",
+                "igs",
                 count,
                 0.0,
                 m,
@@ -227,7 +227,7 @@ class TestImplicitMPMTGS(unittest.TestCase):
 
 basic_cuda_devices = get_cuda_test_devices(mode="basic")
 add_function_test(
-    TestImplicitMPMTGS, "test_tgs_compliant_sweeps", test_tgs_compliant_sweeps, devices=get_test_devices(mode="basic")
+    TestImplicitMPMTGS, "test_igs_compliant_sweeps", test_igs_compliant_sweeps, devices=get_test_devices(mode="basic")
 )
 add_function_test(
     TestImplicitMPMTGS,
@@ -246,12 +246,12 @@ add_function_test(
     TestImplicitMPMTGS, "test_tgs_strain_sweep", test_tgs_strain_sweep, devices=get_test_devices(mode="basic")
 )
 add_function_test(
-    TestImplicitMPMTGS, "test_tgs_rigid_feedback", test_tgs_rigid_feedback, devices=get_test_devices(mode="basic")
+    TestImplicitMPMTGS, "test_igs_rigid_feedback", test_igs_rigid_feedback, devices=get_test_devices(mode="basic")
 )
 add_function_test(
     TestImplicitMPMTGS,
-    "test_tgs_rigid_feedback_capture",
-    test_tgs_rigid_feedback,
+    "test_igs_rigid_feedback_capture",
+    test_igs_rigid_feedback,
     devices=basic_cuda_devices,
     capture=True,
 )

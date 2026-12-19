@@ -476,12 +476,14 @@ class TestImportUsdMPM(unittest.TestCase):
         self.assertEqual(config.velocity_basis, "B2")
 
     def test_config_tgs_solver(self):
-        """Read virtual Gauss-Seidel as a standalone solver."""
+        """Read the temporal and inertia-scaled Gauss-Seidel solver tokens."""
         from pxr import Vt
 
         _stage, scene = self._stage()
-        scene.GetAttribute("newton:mpm:rheologySolvers").Set(Vt.TokenArray(["tgs"]))
-        self.assertEqual(SolverImplicitMPM.Config.create_from_usd(scene).solver, ("tgs",))
+        for solver in ("tgs", "igs"):
+            with self.subTest(solver=solver):
+                scene.GetAttribute("newton:mpm:rheologySolvers").Set(Vt.TokenArray([solver]))
+                self.assertEqual(SolverImplicitMPM.Config.create_from_usd(scene).solver, (solver,))
 
     def test_config_maps_schema_rheology_solver_tokens(self):
         """Map descriptive USD rheology tokens to Newton solver names."""

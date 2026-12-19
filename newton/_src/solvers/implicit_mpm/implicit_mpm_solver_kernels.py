@@ -360,11 +360,19 @@ def average_elastic_parameters(
     elastic_parameters_avg[i] = elastic_parameters_int[i] / wp.max(pvol, EPSILON)
 
 
+@wp.func
+def limit_velocity(v: wp.vec3, max_vel: float):
+    speed_sq = wp.length_sq(v)
+    return wp.where(speed_sq > max_vel * max_vel, v * max_vel / wp.sqrt(speed_sq), v)
+
+
 @fem.integrand
 def advect_particles(
     s: fem.Sample,
     domain: fem.Domain,
     grid_vel: fem.Field,
+    advection_vel: fem.Field,
+    incremental: bool,
     dt: float,
     max_vel: float,
     particle_flags: wp.array[wp.int32],
@@ -376,14 +384,10 @@ def advect_particles(
     if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
         return
 
-    p_vel = grid_vel(s)
-    vel_n_sq = wp.length_sq(p_vel)
-
-    p_vel_cfl = wp.where(vel_n_sq > max_vel * max_vel, p_vel * max_vel / wp.sqrt(vel_n_sq), p_vel)
-
+    # TGS advects with the interval mean but transfers endpoint momentum and APIC gradients.
+    p_vel_cfl = limit_velocity(grid_vel(s), max_vel)
     p_vel_grad = fem.grad(grid_vel, s)
-
-    delta_pos = dt * p_vel_cfl
+    delta_pos = dt * (limit_velocity(advection_vel(s), max_vel) if incremental else p_vel_cfl)
 
     gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
     wp.atomic_add(pos, s.qp_index, gimp_weight * delta_pos)
@@ -576,6 +580,56 @@ def stress_strain_relationship(sig: wp.mat33, compliance: float, poisson: float)
 
 
 @fem.integrand
+def interval_history_weight(
+    s: fem.Sample,
+    elastic_parameters: fem.Field,
+    particle_flags: wp.array[int],
+    young_modulus: wp.array[float],
+    inv_cell_volume: float,
+    dt: float,
+):
+    """Damped quadrature weight shared by the initial RHS and each TGS interval."""
+    if (~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE) or young_modulus[s.qp_index] >= INFINITY:
+        return 0.0
+    return inv_cell_volume / (1.0 + elastic_parameters(s)[2] / dt)
+
+
+@fem.integrand
+def interval_history_diagonal(
+    s: fem.Sample,
+    phi: fem.Field,
+    elastic_parameters: fem.Field,
+    particle_flags: wp.array[int],
+    young_modulus: wp.array[float],
+    inv_cell_volume: float,
+    dt: float,
+):
+    return phi(s) * interval_history_weight(s, elastic_parameters, particle_flags, young_modulus, inv_cell_volume, dt)
+
+
+@fem.integrand
+def interval_history_block(
+    s: fem.Sample,
+    phi: fem.Field,
+    psi: fem.Field,
+    modes: fem.Field,
+    elastic_parameters: fem.Field,
+    particle_flags: wp.array[int],
+    young_modulus: wp.array[float],
+    inv_cell_volume: float,
+    dt: float,
+):
+    i = fem.node_index(phi, s) % fem.node_count(phi, s)
+    j = fem.node_index(psi, s) % fem.node_count(psi, s)
+    basis = modes(s)
+    return (
+        basis[i]
+        * basis[j]
+        * interval_history_weight(s, elastic_parameters, particle_flags, young_modulus, inv_cell_volume, dt)
+    )
+
+
+@fem.integrand
 def strain_rhs(
     s: fem.Sample,
     tau: fem.Field,
@@ -586,11 +640,9 @@ def strain_rhs(
     dt: float,
     particle_flags: wp.array[wp.int32],
 ):
-    if (~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE) or young_modulus[s.qp_index] >= INFINITY:
+    alpha = interval_history_weight(s, elastic_parameters, particle_flags, young_modulus, inv_cell_volume, dt)
+    if alpha == 0.0:
         return 0.0
-
-    _compliance, _poisson, damping = extract_elastic_parameters(elastic_parameters(s))
-    alpha = 1.0 / (1.0 + damping / dt)
 
     F_prev = elastic_strains[s.qp_index]
     U_prev, xi_prev, _V_prev = wp.svd3(F_prev)
@@ -605,7 +657,7 @@ def strain_rhs(
         Id = wp.identity(n=3, dtype=float)
         strain = -alpha * wp.ddot(tau(s), RSinvRt_prev - Id)
 
-    return strain * inv_cell_volume
+    return strain
 
 
 @fem.integrand

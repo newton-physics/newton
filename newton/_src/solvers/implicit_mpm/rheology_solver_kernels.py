@@ -310,6 +310,22 @@ def preprocess_stress_and_strain(
     stress[tau_i] = project_stress(sig, yield_params)
 
 
+@wp.struct
+class IntervalTotals:
+    """Optional TGS accumulation targets. An empty struct requests ordinary postprocessing."""
+
+    elastic: wp.array[vec6]
+    plastic: wp.array[vec6]
+    stress: wp.array[vec6]
+    velocity: wp.array[wp.vec3]
+    impulse: wp.array[wp.vec3]
+    current_impulse: wp.array[wp.vec3]
+    history: wp.array[float]
+    fraction: float
+    remaining: wp.array[int]
+    volume_only: bool
+
+
 @wp.kernel
 def postprocess_stress_and_strain(
     compliance_mat_offsets: wp.array[int],
@@ -328,6 +344,7 @@ def postprocess_stress_and_strain(
     stress: wp.array[vec6],
     velocity: wp.array[wp.vec3],
     include_unconverged_strain: bool,
+    totals: IntervalTotals,
     elastic_strain: wp.array[vec6],
     plastic_strain: wp.array[vec6],
 ):
@@ -339,12 +356,24 @@ def postprocess_stress_and_strain(
     also receives the flow-rule residual left by an unconverged solve.
     """
     tau_i = wp.tid()
+    if totals.remaining:
+        if tau_i == 0:
+            totals.remaining[0] -= 1
+        if totals.velocity and tau_i < velocity.shape[0]:
+            totals.velocity[tau_i] += totals.fraction * velocity[tau_i]
+        if totals.impulse and tau_i < totals.impulse.shape[0]:
+            totals.impulse[tau_i] += totals.current_impulse[tau_i]
+        if tau_i >= stress.shape[0]:
+            return
+        totals.stress[tau_i] += totals.fraction * stress[tau_i]
 
     strain_block_beg = strain_mat_offsets[tau_i]
     strain_block_end = strain_mat_offsets[tau_i + 1]
     if strain_block_beg == strain_block_end:
-        elastic_strain[tau_i] = vec6(0.0)
-        plastic_strain[tau_i] = vec6(0.0)
+        if not totals.history:
+            elastic_strain[tau_i] = vec6(0.0)
+        if not totals.remaining:
+            plastic_strain[tau_i] = vec6(0.0)
         return
 
     offset_strain = unilateral_offset_to_strain_rhs(unilateral_strain_offset[tau_i])
@@ -371,15 +400,30 @@ def postprocess_stress_and_strain(
 
     yp = yield_params[tau_i]
     loc_plastic_strain_new = wp.static(make_solve_flow_rule())(
-        diag, loc_plastic_strain - wp.cw_mul(loc_stress, diag), loc_stress, yp, strain_node_volume[tau_i]
+        diag,
+        loc_plastic_strain - wp.cw_mul(loc_stress, diag),
+        loc_stress,
+        yp,
+        strain_node_volume[tau_i],
+        totals.volume_only,
     )
     world_plastic_strain_new = _local_to_world(loc_plastic_strain_new, rot) - offset_strain
 
     if include_unconverged_strain:
         minus_elastic_strain -= world_plastic_strain - world_plastic_strain_new
 
-    elastic_strain[tau_i] = -minus_elastic_strain
-    plastic_strain[tau_i] = world_plastic_strain_new
+    if totals.remaining:
+        totals.elastic[tau_i] -= minus_elastic_strain
+        totals.plastic[tau_i] += world_plastic_strain_new
+        if totals.history:
+            if strain_node_volume[tau_i] > 0.0:
+                strain_rhs[tau_i] -= (totals.history[tau_i] / strain_node_volume[tau_i]) * minus_elastic_strain
+        else:
+            # Coupled rows read the completed interval in a separate pass.
+            elastic_strain[tau_i] = -minus_elastic_strain
+    else:
+        elastic_strain[tau_i] = -minus_elastic_strain
+        plastic_strain[tau_i] = world_plastic_strain_new
 
 
 @wp.func
@@ -629,6 +673,7 @@ def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True)
         r_guess: vec6,
         yield_params: YieldParamVec,
         strain_node_volume: float,
+        volume_only: bool = False,
     ):
         if wp.static(has_dilatancy):
             dilatancy = get_dilatancy(yield_params)
@@ -656,7 +701,8 @@ def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True)
         r_T = r_0
         r_T[0] = 0.0
         r_T_n = wp.length(r_T)
-        if r_T_n <= ys:
+        # Without dilatancy the plastic trace is independent of shear.
+        if r_T_n <= ys or (volume_only and dilatancy == 0.0):
             u = vec6(0.0)
             u[0] = u_N0
             return u

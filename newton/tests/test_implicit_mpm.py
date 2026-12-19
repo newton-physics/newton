@@ -25,6 +25,7 @@ from newton._src.solvers.implicit_mpm.rasterized_collisions import (
 )
 from newton._src.solvers.implicit_mpm.rheology_solver_kernels import (
     _DELASSUS_SCALED_REG,
+    IntervalTotals,
     YieldParamVec,
     _symmetric_part_op,
     _symmetric_part_transposed_op,
@@ -554,6 +555,7 @@ def _postprocessed_plastic_strain(diagonal_scale, device):
             wp.array([[0.01, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=vec6, device=device),
             wp.zeros(1, dtype=wp.vec3, device=device),
             False,
+            IntervalTotals(),
         ],
         outputs=[elastic_strain, plastic_strain],
         device=device,

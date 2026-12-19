@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""Virtual temporal Gauss-Seidel sweeps within one backward Euler solve.
+"""Inertia-scaled Gauss-Seidel sweeps and shared initialization for temporal Gauss-Seidel.
 
 With k sweeps left, move the current grid velocity a fraction 1/k toward
 the ballistic velocity plus the velocity induced by the current reactions.
-Scale only the material inverse mass. Rigid bodies respond to the full
-current contact impulse on every sweep.
+Only the material inverse mass follows the schedule. Rigid contacts use
+the backward Euler response to the estimated full-step impulse.
 The last sweep uses the full inverse mass, so the final reactions and
 velocity satisfy the physical momentum equation even at a fixed budget.
 The grid, contact geometry and material state stay fixed across sweeps.
@@ -38,6 +38,7 @@ def predict(
     q: wp.array[wp.vec3],
     inv: wp.array[float],
     velocity: wp.array[wp.vec3],
+    increment: wp.array[wp.vec3],
 ):
     i = wp.tid()
     f = wp.vec3(0.0)
@@ -45,7 +46,10 @@ def predict(
         f += _symmetric_part_transposed_op(bv[k], stress[bc[k]])
     for k in range(gt[i], gt[i + 1]):
         f += gv[k] * q[gc[k]]
-    velocity[i] = velocity[i] + inv[i] * f
+    v = velocity[i]
+    if increment:
+        v += increment[i]
+    velocity[i] = v + inv[i] * f
 
 
 @wp.kernel
@@ -95,7 +99,6 @@ def prepare_sweep(
         else:
             v[i] = v[i] + a * (free[i] - v[i])
     if i < contact.shape[0]:
-        # Only the grid contribution to the contact diagonal follows the schedule.
         contact[i] = a * full_contact[i] + (1.0 - a) * rigid_inv_mass[i]
     if i < d.shape[0]:
         # Only the inertial term scales with a. Isotropic compliance is
@@ -108,9 +111,74 @@ def prepare_sweep(
         d[i] = row
 
 
-def prepare_sweeps(op, contact, gs, free, full_im, remaining):
+@wp.kernel
+def _predict_rigid_impulse(
+    remaining: wp.array[int],
+    accepted: wp.array[wp.vec3],
+    trial: wp.array[wp.vec3],
+    full_diagonal: wp.array[float],
+    rigid_inv_mass: wp.array[float],
+    impulse: wp.array[wp.vec3],
+    diagonal: wp.array[float],
+):
+    i = wp.tid()
+    # The trial impulse represents each of the k uncommitted intervals.
+    # Its rigid derivative is k times the physical inverse mass.
+    k = float(remaining[0])
+    impulse[i] = accepted[i] + k * trial[i]
+    diagonal[i] = full_diagonal[i] + (k - 1.0) * rigid_inv_mass[i]
+
+
+def prepare_rigid_response(contact, remaining=None, accepted=None):
+    """Evaluate the end-of-step rigid velocity from the free boundary each time."""
+    c = contact.collision
+    if c.rigidity_operator is None:
+        return None
+    boundary = wp.clone(c.collider_velocities)
+    if accepted is not None:
+        diagonal = contact.collider_delassus_diagonal
+        full_diagonal = wp.clone(diagonal)
+        predicted = wp.empty_like(c.collider_impulse)
+        predict_impulse = wp.launch(
+            _predict_rigid_impulse,
+            len(predicted),
+            inputs=[remaining, accepted, c.collider_impulse, full_diagonal, contact.collider_inv_mass],
+            outputs=[predicted, diagonal],
+            record_cmd=True,
+        )
+
+    def update(final=False):
+        impulse = c.collider_impulse
+        if accepted is not None and not final:
+            predict_impulse.launch()
+            impulse = predicted
+        wp.copy(c.collider_velocities, boundary)
+        contact.apply_rigidity_operator(impulse)
+
+    return update
+
+
+def prepare_predictor(op, contact, increment):
+    """Gather the current stress and contact reactions onto the grid."""
+    r, c, m = op.rheology, contact.collision, op.momentum
+    op.require_strain_mat_transpose()
+    bt, gt = r.transposed_strain_mat, c.transposed_collider_mat
+    rows = [
+        bt.offsets,
+        bt.columns,
+        bt.values.view(wp.vec3),
+        r.stress,
+        gt.offsets,
+        gt.columns,
+        gt.values,
+        c.collider_impulse,
+    ]
+    return wp.launch(predict, len(m.velocity), inputs=[*rows, m.inv_volume, m.velocity, increment], record_cmd=True)
+
+
+def prepare_sweeps(op, contact, gs, free, full_im, remaining, predictor):
     """Prepare a virtual strain/contact sweep and the final full-step rigid velocity update."""
-    m, r, c = op.momentum, op.rheology, contact.collision
+    m, r = op.momentum, op.rheology
     mat = r.compliance_mat
     im, v = m.inv_volume, m.velocity
     d = op.delassus_diagonal
@@ -125,25 +193,7 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
             inputs=[mat.offsets, mat.columns, mat.row_counts, mat.values],
             outputs=[compliance],
         )
-    bt, gt = r.transposed_strain_mat, c.transposed_collider_mat
-    rows = [
-        bt.offsets,
-        bt.columns,
-        bt.values.view(wp.vec3),
-        r.stress,
-        gt.offsets,
-        gt.columns,
-        gt.values,
-        c.collider_impulse,
-    ]
-    rigid = c.rigidity_operator is not None
-    if rigid:
-        boundary = wp.clone(c.collider_velocities)
-
-    def set_rigid_velocity(impulse):
-        # The free boundary includes prescribed motion and gap allowances.
-        wp.copy(c.collider_velocities, boundary)
-        contact.apply_rigidity_operator(impulse)
+    rigid = prepare_rigid_response(contact)
 
     def sweep():
         wp.launch(
@@ -151,14 +201,14 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
             max(len(v), len(h), len(d)),
             inputs=[remaining, free, v, full_im, im, full_d, d, compliance, full_h, contact.collider_inv_mass, h],
         )
-        wp.launch(predict, len(v), inputs=[*rows, im, v])
+        predictor.launch()
         gs.solve()
         if rigid:
-            set_rigid_velocity(c.collider_impulse)
+            rigid()
         contact.solve_material()
 
     def finish():
         if rigid:
-            set_rigid_velocity(c.collider_impulse)
+            rigid(final=True)
 
     return sweep, finish

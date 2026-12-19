@@ -65,7 +65,15 @@ from .rasterized_collisions import (
     stabilize_collider_velocity,
 )
 from .render_grains import sample_render_grains, update_render_grains
-from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, _validate_tgs, solve_rheology
+from .solve_rheology import (
+    _FIXED_SWEEP_SOLVERS,
+    CollisionData,
+    MomentumData,
+    RheologyData,
+    YieldParamVec,
+    _validate_fixed_sweeps,
+    solve_rheology,
+)
 
 __all__ = ["SolverImplicitMPM"]
 
@@ -107,6 +115,8 @@ from .implicit_mpm_solver_kernels import (
     integrate_velocity,
     integrate_velocity_apic,
     integrate_yield_parameters,
+    interval_history_block,
+    interval_history_diagonal,
     inverse_scale_sym_tensor,
     inverse_scale_vector,
     invert_point_particle_indices,
@@ -301,6 +311,7 @@ _RheologySolverName = Literal[
     "auto",
     "gs",
     "tgs",
+    "igs",
     "gauss-seidel",
     "gs-soa",
     "gauss-seidel-soa",
@@ -377,6 +388,7 @@ class ImplicitMPMScratchpad:
 
         self.inv_mass_matrix = None
         self.incoming_momentum = None
+        self.interval_damping = None
 
         self.collider_fraction_test = None
 
@@ -1044,11 +1056,18 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         .. experimental::
 
-            ``"tgs"`` performs exactly :attr:`max_iterations` virtual temporal
-            Gauss-Seidel sweeps within one backward Euler step. It uses
-            colored strain updates followed by parallel subgrid contacts
-            with optional rigid feedback. TGS supports P0 and P1d strain and accepts
-            the same optional linear and Jacobi warm starts as GS. The TGS
+            ``"tgs"`` performs exactly :attr:`max_iterations` temporal Gauss-Seidel
+            sweeps on a fixed grid. Each sweep advances strain and momentum
+            over an equal fraction of the step. Particle positions use the mean
+            velocity and momentum uses the final velocity.
+
+            ``"igs"`` (inertia-scaled Gauss-Seidel) solves one backward Euler
+            step. With k sweeps remaining, it applies 1/k of the remaining
+            momentum correction and scales the inverse mass by 1/k.
+
+            Both methods use colored strain updates followed by parallel subgrid
+            contacts with optional rigid feedback. They support P0 and P1d strain
+            and the same optional linear and Jacobi warm starts as GS. Their
             sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
             They run in a fixed host loop when CUDA conditional graphs
             are unavailable.
@@ -1429,6 +1448,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 solver_names = {
                     "auto": "auto",
                     "tgs": "tgs",
+                    "igs": "igs",
                     "gauss-seidel": "gauss-seidel",
                     "gauss-seidel-soa": "gauss-seidel-soa",
                     "gauss-seidel-batched": "gauss-seidel-batched",
@@ -1991,12 +2011,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._stress_warmstart = "" if warmstart_mode == "none" else warmstart_mode
 
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
-        if "tgs" in self.solver:
-            _validate_tgs(self.solver, self.max_iterations)
+        if any(name in _FIXED_SWEEP_SOLVERS for name in self.solver):
+            _validate_fixed_sweeps(self.solver, self.max_iterations)
             if self.strain_basis not in ("P0", "P1d"):
-                raise ValueError("TGS requires P0 or P1d strain.")
+                raise ValueError("TGS and IGS require P0 or P1d strain.")
             if self.collider_basis == self.velocity_basis:
-                raise ValueError("TGS requires subgrid contacts, for example S2 or pic8 with Q1 velocities.")
+                raise ValueError("TGS and IGS require subgrid contacts, for example S2 or pic8 with Q1 velocities.")
 
         self._timers_use_nvtx = False
 
@@ -3939,15 +3959,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._require_strain_space_fields(scratch, last_step_data)
 
         # Build elasticity compliance matrix and right-hand-side
-        self._build_elasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        incremental = self.solver[-1] == "tgs"
+        strain_dt = dt / self.max_iterations if incremental else dt
+        self._build_elasticity_system(state_in, strain_dt, pic, scratch, inv_cell_volume)
 
         # Build strain matrix and offset, setup yield surface parameters
-        self._build_plasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        self._build_plasticity_system(state_in, strain_dt, pic, scratch, inv_cell_volume)
 
-        # Solve implicit system
         self._load_warmstart(state_in, last_step_data, scratch, pic, inv_cell_volume)
 
         # Solve implicit system
+        scratch.advection_field = scratch.velocity_field
         # Keep _solve_graph alive until end of function as destruction may cause sync point
         _solve_graph = self._solve_rheology(scratch, rigidity_operator)
 
@@ -3993,13 +4015,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 temporary_store=self.temporary_store,
             )
 
-            use_tgs = self.solver[-1] == "tgs"
-            if use_tgs:
+            fixed_sweeps = self.solver[-1] in _FIXED_SWEEP_SOLVERS
+            if fixed_sweeps:
                 scratch.incoming_momentum = fem.borrow_temporary(
                     self.temporary_store, shape=scratch.velocity_node_count, dtype=wp.vec3
                 )
 
-            # Share the affine momentum between the TGS seed and the ballistic target.
+            # Share the affine momentum between the initial velocity and the ballistic target.
             if self.apic:
                 fem.integrate(
                     integrate_velocity_apic,
@@ -4011,14 +4033,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         "particle_flags": mpm_model.particle_flags,
                         "inv_cell_volume": inv_cell_volume,
                     },
-                    output=scratch.incoming_momentum if use_tgs else velocity_int,
-                    add=not use_tgs,
+                    output=scratch.incoming_momentum if fixed_sweeps else velocity_int,
+                    add=not fixed_sweeps,
                     temporary_store=self.temporary_store,
                 )
-                if use_tgs:
+                if fixed_sweeps:
                     array_axpy(x=scratch.incoming_momentum, y=velocity_int)
 
-            if use_tgs:
+            if fixed_sweeps:
                 fem.integrate(
                     integrate_velocity,
                     quadrature=pic,
@@ -4561,6 +4583,30 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         scratch.strain_basis_transform, scratch.strain_stress_transform = self._build_strain_basis_transform(
             pic, scratch, inv_cell_volume
         )
+        scratch.interval_damping = None
+        if self.solver[-1] == "tgs":
+            # The history projection needs both the elastic parameters and the completed strain basis.
+            if not mpm_model.enable_compliance:
+                scratch.interval_damping = wp.zeros(scratch.strain_node_count, dtype=float)
+            else:
+                fields = {"phi": scratch.divergence_test, "elastic_parameters": scratch.elastic_parameters_field}
+                transformed = scratch.strain_basis_transform is not None
+                if transformed:
+                    fields.update(psi=scratch.divergence_trial, modes=scratch.strain_basis_transform_field)
+                scratch.interval_damping = fem.integrate(
+                    interval_history_block if transformed else interval_history_diagonal,
+                    quadrature=pic,
+                    fields=fields,
+                    values={
+                        "particle_flags": mpm_model.material_particle_flags,
+                        "dt": dt,
+                        "inv_cell_volume": inv_cell_volume,
+                        "young_modulus": mpm_model.material_parameters.young_modulus,
+                    },
+                    assembly="generic",
+                    output_dtype=float,
+                    temporary_store=self.temporary_store,
+                )
         with self._timer("Interpolated yield parameters"):
             integrand = integrate_yield_parameters
             fields = {"u": scratch.strain_yield_parameters_test}
@@ -4967,7 +5013,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 velocity=scratch.velocity_field.dof_values,
                 velocity_environment_offsets=scratch.velocity_environment_offsets,
             )
+            mean_velocity = None
+            if scratch.interval_damping is not None:
+                scratch.advection_field = scratch._velocity_space.make_field(
+                    space_partition=scratch.velocity_test.space_restriction.space_partition
+                )
+                mean_velocity = scratch.advection_field.dof_values
+
             rheology_data = RheologyData(
+                mean_velocity=mean_velocity,
                 strain_mat=scratch.strain_matrix,
                 transposed_strain_mat=scratch.transposed_strain_matrix,
                 compliance_mat=scratch.compliance_matrix,
@@ -4988,7 +5042,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     if not self.strain_basis.startswith("pic") and _parse_grid_basis_name(self.strain_basis)[2]
                     else 0
                 ),
-                include_unconverged_strain=self.carry_residual_strain == "unconverged",
+                interval_damping=scratch.interval_damping,
+                plastic_volume_only=self.carry_residual_strain == "none",
+                include_unconverged_strain=self.carry_residual_strain == "unconverged"
+                or (scratch.interval_damping is not None and self.carry_residual_strain == "sampled"),
                 has_compliance=self._has_compliance,
             )
             contact_temporaries = []
@@ -5126,7 +5183,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     "material_parameters": mpm_model.material_parameters,
                 },
                 fields={
-                    "grid_vel": scratch.velocity_field,
+                    "grid_vel": scratch.advection_field,
                     "plastic_strain_delta": scratch.plastic_strain_delta_field,
                     "elastic_strain_delta": scratch.elastic_strain_delta_field,
                     "stress": scratch.stress_field,
@@ -5160,6 +5217,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 values={
                     "particle_flags": mpm_model.particle_flags,
                     "particle_volume": mpm_model.particle_volume,
+                    "incremental": scratch.advection_field is not scratch.velocity_field,
                     "pos": state_out.particle_q,
                     "vel": state_out.particle_qd,
                     "vel_grad": state_out.mpm.particle_qd_grad,
@@ -5168,6 +5226,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 },
                 fields={
                     "grid_vel": scratch.velocity_field,
+                    "advection_vel": scratch.advection_field,
                 },
                 temporary_store=self.temporary_store,
             )

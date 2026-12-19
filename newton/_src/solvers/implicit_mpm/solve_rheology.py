@@ -34,6 +34,7 @@ from .contact_solver_kernels import (
     solve_subgrid_friction,
 )
 from .rheology_solver_kernels import (
+    IntervalTotals,
     StrainMatrixRows,
     StrainMatrixRowsSoA,
     YieldParamVec,
@@ -638,6 +639,9 @@ class RheologyData:
             single shared solve.
         include_unconverged_strain: Whether the elastic strain increment
             includes the flow-rule residual of an unconverged solve.
+        interval_damping: Projected interval history weights, diagonal for P0 and block sparse for P1d.
+        plastic_volume_only: Only the trace of the plastic increment is consumed.
+        mean_velocity: Mean grid velocity for advection over the step.
         has_compliance: Whether ``compliance_mat`` holds active entries, as a
             host value or as a single-element device flag (nonzero when
             active). During a graph capture, a device flag selects the solver
@@ -665,6 +669,9 @@ class RheologyData:
     strain_nodes_per_cell: int = 0
     include_unconverged_strain: bool = False
     has_compliance: bool | wp.array[wp.int32] = True
+    interval_damping: wp.array[float] | sp.BsrMatrix | None = None
+    mean_velocity: wp.array[wp.vec3] | None = None
+    plastic_volume_only: bool = False
 
 
 @dataclass
@@ -890,33 +897,37 @@ class _DelassusOperator:
             record_cmd=record_cmd,
         )
 
-    def postprocess_stress_and_strain(self):
-        # Convert stress back to world space,
-        # and compute final elastic strain
-        wp.launch(
+    def postprocess_stress_and_strain(self, *, totals=None, elastic_out=None, record_cmd=False):
+        r = self.rheology
+        size = self.size
+        if totals is not None:
+            size = max(1, size, len(self.momentum.velocity), len(totals.impulse) if totals.impulse is not None else 0)
+        return wp.launch(
             kernel=postprocess_stress_and_strain,
-            dim=self.size,
+            record_cmd=record_cmd,
+            dim=size,
             inputs=[
-                self.rheology.compliance_mat.offsets,
-                self.rheology.compliance_mat.columns,
-                self.rheology.compliance_mat.row_counts,
-                self.rheology.compliance_mat.values,
-                self.rheology.strain_mat.offsets,
-                self.rheology.strain_mat.columns,
-                self.rheology.strain_mat.values.view(dtype=mat13),
+                r.compliance_mat.offsets,
+                r.compliance_mat.columns,
+                r.compliance_mat.row_counts,
+                r.compliance_mat.values,
+                r.strain_mat.offsets,
+                r.strain_mat.columns,
+                r.strain_mat.values.view(dtype=mat13),
                 self.delassus_diagonal,
                 self.delassus_rotation,
-                self.rheology.unilateral_strain_offset,
-                self.rheology.yield_params,
-                self.rheology.strain_node_volume,
-                self.rheology.elastic_strain_delta,
-                self.rheology.stress,
+                r.unilateral_strain_offset,
+                r.yield_params,
+                r.strain_node_volume,
+                r.elastic_strain_delta,
+                r.stress,
                 self.momentum.velocity,
-                self.rheology.include_unconverged_strain,
+                r.include_unconverged_strain,
+                IntervalTotals() if totals is None else totals,
             ],
             outputs=[
-                self.rheology.elastic_strain_delta,
-                self.rheology.plastic_strain_delta,
+                r.elastic_strain_delta if elastic_out is None else elastic_out,
+                r.plastic_strain_delta,
             ],
         )
 
@@ -1667,6 +1678,7 @@ _USE_GRAPH_KWARG = "use_graph" if "use_graph" in inspect.signature(cg).parameter
 
 _RHEOLOGY_SOLVERS = {
     "tgs": _GaussSeidelSolver,
+    "igs": _GaussSeidelSolver,
     "gauss-seidel": _GaussSeidelSolver,
     "gauss-seidel-soa": _ReorderedGaussSeidelSolver,
     "gauss-seidel-batched": _BatchedGaussSeidelSolver,
@@ -2097,27 +2109,108 @@ def _capture_solver_graph(device, record):
     return capture.graph
 
 
-def _validate_tgs(solvers: tuple[str, ...], count: int) -> None:
+_FIXED_SWEEP_SOLVERS = ("tgs", "igs")
+
+
+def _validate_fixed_sweeps(solvers: tuple[str, ...], count: int) -> None:
     """Accept the same optional linear and Jacobi warm starts as GS."""
     stages = solvers[1:] if solvers[0] in _ITERATIVE_LINEAR_SOLVERS else solvers
-    if stages not in (("tgs",), ("jacobi", "tgs")):
-        raise ValueError("TGS must be the final solver after optional linear and Jacobi warm starts.")
+    if stages[-1] not in _FIXED_SWEEP_SOLVERS or stages[:-1] not in ((), ("jacobi",)):
+        raise ValueError("TGS or IGS must be the final solver after optional linear and Jacobi warm starts.")
     if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or not 1 <= count <= np.iinfo(np.int32).max:
-        raise ValueError("TGS requires a positive 32-bit sweep count.")
+        raise ValueError("TGS and IGS require a positive 32-bit sweep count.")
 
 
-def _run_tgs_loop(gs, contact, free, full_im, count, use_graph):
+@wp.kernel
+def _advance_coupled_history(
+    offsets: wp.array[int],
+    columns: wp.array[int],
+    weights: wp.array[float],
+    volumes: wp.array[float],
+    elastic: wp.array[vec6],
+    rhs: wp.array[vec6],
+):
+    i = wp.tid()
+    for k in range(offsets[i], offsets[i + 1]):
+        j = columns[k]
+        if volumes[j] > 0.0:
+            rhs[i] += (weights[k] / volumes[j]) * elastic[j]
+
+
+def _prepare_intervals(op, contact, gs, count, remaining, predictor):
+    r, c = op.rheology, contact.collision
+    weights = r.interval_damping
+    coupled = isinstance(weights, sp.BsrMatrix)
+    rhs = r.elastic_strain_delta
+    totals = IntervalTotals()
+    totals.remaining = remaining
+    totals.fraction = 1.0 / count
+    totals.elastic = wp.zeros_like(rhs)
+    totals.plastic = wp.zeros_like(rhs)
+    totals.stress = wp.zeros_like(r.stress)
+    totals.volume_only = r.plastic_volume_only
+    if r.mean_velocity is not None:
+        totals.velocity = r.mean_velocity
+        totals.velocity.zero_()
+    if c.has_colliders:
+        totals.current_impulse = c.collider_impulse
+        totals.impulse = wp.zeros_like(c.collider_impulse)
+        rigid = tgs.prepare_rigid_response(contact, remaining, totals.impulse)
+    elastic = None
+    if coupled:
+        elastic = wp.empty_like(rhs)
+        history = wp.launch(
+            _advance_coupled_history,
+            op.size,
+            inputs=[weights.offsets, weights.columns, weights.values, r.strain_node_volume, elastic, rhs],
+            record_cmd=True,
+        )
+    else:
+        totals.history = weights
+    advance = op.postprocess_stress_and_strain(totals=totals, elastic_out=elastic, record_cmd=True)
+
+    def sweep():
+        if c.has_colliders:
+            contact.project_initial_guess()
+        predictor.launch()
+        gs.solve()
+        if c.has_colliders:
+            if rigid:
+                rigid()
+            contact.solve_material()
+        advance.launch()
+        if coupled:
+            history.launch()
+
+    def finish():
+        if c.has_colliders:
+            wp.copy(c.collider_impulse, totals.impulse)
+            if rigid:
+                rigid(final=True)
+        wp.copy(r.stress, totals.stress)
+        wp.copy(rhs, totals.elastic)
+        wp.copy(r.plastic_strain_delta, totals.plastic)
+
+    return sweep, finish
+
+
+def _run_fixed_sweep_loop(gs, contact, free, full_im, count, use_graph, incremental):
     """Run the same fixed number of sweeps with or without a conditional graph."""
     op = gs.delassus_operator
-    op.require_strain_mat_transpose()
-    wp.launch(tgs.seed, len(full_im), inputs=[full_im, gs.momentum.incoming_momentum, gs.momentum.velocity])
     remaining = wp.full(1, count, dtype=int)
-    sweep, finish = tgs.prepare_sweeps(op, contact, gs, free, full_im, remaining)
+    wp.launch(tgs.seed, len(full_im), inputs=[full_im, gs.momentum.incoming_momentum, gs.momentum.velocity])
+    predictor = tgs.prepare_predictor(op, contact, free if incremental else None)
+    if incremental:
+        array_axpy(x=gs.momentum.velocity, y=free, alpha=-1.0 / count, beta=1.0 / count)
+        sweep, finish = _prepare_intervals(op, contact, gs, count, remaining, predictor)
+    else:
+        sweep, finish = tgs.prepare_sweeps(op, contact, gs, free, full_im, remaining, predictor)
 
     def advance(n):
         for _ in range(n):
             sweep()
-            wp.launch(tgs.next_stage, 1, inputs=[remaining])
+            if not incremental:
+                wp.launch(tgs.next_stage, 1, inputs=[remaining])
 
     def record():
         # Match the GS graph batch size without rounding up the sweep budget.
@@ -2387,7 +2480,7 @@ def solve_rheology(
       the local stress projection problem per strain node.
     - Applies collider impulses and, when provided, a rigidity coupling step on
       collider velocities each iteration.
-    - Except for fixed-budget TGS, iterates until the residual on the stress update falls below
+    - Except for fixed-budget TGS and IGS, iterates until the residual on the stress update falls below
       ``tolerance`` or ``max_iterations`` is reached. Optionally records and
       executes CUDA graphs to reduce CPU overhead.
       With separate environments, retains each environment's first converged
@@ -2404,8 +2497,10 @@ def solve_rheology(
             ``"jacobi"``, ``"conjugate-gradient"`` (or ``"cg"``),
             ``"conjugate-residual"`` (or ``"cr"``), and
             ``"generalized-minimal-residual"`` (or ``"gmres"``).
-            ``"tgs"`` runs a fixed number of virtual strain and contact sweeps
-            without Nesterov acceleration or early stopping. It accepts the
+            ``"tgs"`` advances strain and momentum incrementally using interval assembly.
+            ``"igs"`` (inertia-scaled Gauss-Seidel) uses full-step assembly.
+            Both use backward Euler rigid-body feedback from the estimated full-step impulse.
+            Both run fixed sweeps without Nesterov acceleration or early stopping and accept the
             same optional linear and Jacobi warm starts as Gauss-Seidel.
             Chained solvers run left-to-right as warmstarts for the
             final solver, e.g. ``("cr", "gs")`` runs CR then Gauss-Seidel,
@@ -2456,20 +2551,38 @@ def solve_rheology(
         raise ValueError(f"Invalid acceleration {acceleration!r}. Accepted values: ['none', 'nesterov'].")
     device = momentum.velocity.device
     solvers = (solver,) if isinstance(solver, str) else tuple(solver)
-    use_tgs = "tgs" in solvers
-    if use_tgs:
-        _validate_tgs(solvers, max_iterations)
+    if not solvers:
+        raise ValueError("Solver sequence must contain at least one solver.")
+    incremental = solvers[-1] == "tgs"
+    fixed_sweeps = any(name in _FIXED_SWEEP_SOLVERS for name in solvers)
+    if fixed_sweeps:
+        _validate_fixed_sweeps(solvers, max_iterations)
         if collision.colored_cell_offsets is not None or collision.collider_mat.ncol != len(momentum.velocity):
-            raise ValueError("TGS requires uncolored subgrid contacts.")
+            raise ValueError("TGS and IGS require uncolored subgrid contacts.")
         if momentum.incoming_momentum is None:
-            raise ValueError("TGS requires incoming grid momentum.")
+            raise ValueError("TGS and IGS require incoming grid momentum.")
         use_graph = use_graph and device.is_cuda and wp.is_conditional_graph_supported()
         # Preserve the physical mass and free velocity across warm starts.
         full_im = momentum.inv_volume
-        momentum = replace(momentum, inv_volume=wp.clone(full_im))
+        if not incremental:
+            momentum = replace(momentum, inv_volume=wp.clone(full_im))
+        elif collision.has_colliders:
+            # Rasterization sets the full-step target velocity. Only impulses
+            # and adhesion bounds need conversion to one interval.
+            adhesion = wp.zeros_like(collision.collider_adhesion)
+            array_axpy(x=collision.collider_adhesion, y=adhesion, alpha=1.0 / max_iterations, beta=0.0)
+            collision = replace(collision, collider_adhesion=adhesion)
+            q = collision.collider_impulse
+            array_axpy(x=q, y=q, alpha=0.0, beta=1.0 / max_iterations)
         free = wp.clone(momentum.velocity)
+        if incremental and len(solvers) > 1:
+            # Warm-start the first interval with its free velocity. The sweep
+            # loop reseeds momentum and applies the resulting reactions once.
+            wp.launch(tgs.seed, len(full_im), inputs=[full_im, momentum.incoming_momentum, momentum.velocity])
+            a = 1.0 / max_iterations
+            array_axpy(x=free, y=momentum.velocity, alpha=a, beta=1.0 - a)
     environment_status = None
-    if not use_tgs and tolerance > 0.0 and rheology.strain_environment_offsets is not None:
+    if not fixed_sweeps and tolerance > 0.0 and rheology.strain_environment_offsets is not None:
         environment_status = fem.borrow_temporary(
             temporary_store, shape=rheology.strain_environment_offsets.shape[0] - 1, dtype=int, device=device
         )
@@ -2484,8 +2597,8 @@ def solve_rheology(
 
     # Select the compliance kernel variants: on the host when known, on the device during graph capture.
     compliance_flag = None
-    if use_tgs:
-        # TGS always runs its full budget. Avoid synchronizing to select a variant.
+    if fixed_sweeps:
+        # Both methods run their full budget. Avoid synchronizing to select a variant.
         compliance_variants = (bool(rheology.compliance_mat.values.size),)
     elif rheology.compliance_mat.nnz == 0:
         compliance_variants = (False,)
@@ -2498,15 +2611,15 @@ def solve_rheology(
     else:
         compliance_variants = (bool(rheology.has_compliance),)
 
-    subgrid_collisions = use_tgs or collision.colored_cell_offsets is not None or collision.collider_mat.nnz > 0
+    subgrid_collisions = fixed_sweeps or collision.colored_cell_offsets is not None or collision.collider_mat.nnz > 0
     if subgrid_collisions:
         contact_solver = _SubgridContactSolver(momentum, collision, temporary_store, gates)
     else:
         contact_solver = _NodalContactSolver(momentum, collision, temporary_store, gates)
 
-    if use_tgs:
-        # Prefix solvers need the warm impulse on the grid. TGS reconstructs
-        # the rigid response from the full impulse and free boundary.
+    if fixed_sweeps:
+        # Prefix solvers need the warm impulse on the grid. Both fixed-sweep methods
+        # reconstruct the full rigid response from the free boundary.
         contact_solver.project_initial_guess()
         if len(solvers) > 1:
             contact_solver.apply_collider_impulse_launch.launch()
@@ -2515,7 +2628,7 @@ def solve_rheology(
 
     delassus_operator = _DelassusOperator(rheology, momentum, delassus_scale, temporary_store)
     batch_tolerance_scales = None
-    if rheology.strain_environment_offsets is None or (use_tgs and solvers[0] not in _ITERATIVE_LINEAR_SOLVERS):
+    if rheology.strain_environment_offsets is None or (fixed_sweeps and solvers[0] not in _ITERATIVE_LINEAR_SOLVERS):
         tolerance_scale = math.sqrt(1 + delassus_operator.size)
     else:
         environment_count = rheology.strain_environment_offsets.shape[0] - 1
@@ -2533,9 +2646,6 @@ def solve_rheology(
             device=momentum.velocity.device,
         )
         tolerance_scale = batch_tolerance_scales
-
-    if len(solvers) == 0:
-        raise ValueError("Solver sequence must contain at least one solver.")
 
     if len(solvers) == 1 and solvers[0] in _ITERATIVE_LINEAR_SOLVERS:
         if collision.has_colliders:
@@ -2609,9 +2719,11 @@ def solve_rheology(
             compliance_variants=compliance_variants,
             environment_gates=gates,
         )
-    if use_tgs:
+    if fixed_sweeps:
         with wp.ScopedDevice(device):
-            solve_graph = _run_tgs_loop(rheology_solver, contact_solver, free, full_im, max_iterations, use_graph)
+            solve_graph = _run_fixed_sweep_loop(
+                rheology_solver, contact_solver, free, full_im, max_iterations, use_graph, incremental
+            )
     else:
         rheology_solver.apply_initial_guess()
         nesterov = None
@@ -2643,7 +2755,8 @@ def solve_rheology(
     if environment_status is not None:
         environment_status.release()
 
-    delassus_operator.postprocess_stress_and_strain()
+    if not incremental:
+        delassus_operator.postprocess_stress_and_strain()
     delassus_operator.release()
 
     return solve_graph
