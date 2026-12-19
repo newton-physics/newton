@@ -1119,6 +1119,15 @@ def vbd_apply_particle_kinematic_targets(
         pos[particle] = target_q[particle]
 
 
+@wp.func(inline=True)
+def _predict_particle_displacement(
+    dt: float, vel: wp.vec3, gravity: wp.vec3, external_force: wp.vec3, inv_mass: float
+) -> wp.vec3:
+    """Return the inertial displacement of a dynamic particle before contact truncation."""
+    vel_new = vel + (gravity + external_force * inv_mass) * dt
+    return vel_new * dt
+
+
 @wp.kernel
 def forward_step(
     dt: float,
@@ -1142,11 +1151,12 @@ def forward_step(
         return
     world_idx = particle_world[particle]
     world_g = gravity[world_idx]
-    vel_new = vel[particle] + (world_g + external_force[particle] * inv_mass[particle]) * dt
-    inertia = pos[particle] + vel_new * dt
-    inertia_out[particle] = inertia
+    displacement = _predict_particle_displacement(
+        dt, vel[particle], world_g, external_force[particle], inv_mass[particle]
+    )
+    inertia_out[particle] = pos[particle] + displacement
     if displacements_out:
-        displacements_out[particle] = vel_new * dt
+        displacements_out[particle] = displacement
 
 
 @wp.kernel

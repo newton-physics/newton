@@ -10865,6 +10865,43 @@ def test_kinematic_particle_dat_large_jump(test, device):
     np.testing.assert_array_equal(state.particle_q.numpy()[0], target[0])
 
 
+def test_particle_prediction(test, device):
+    """Check inactive, massless, driven and free particles before and after VBD iterations."""
+    dt = 0.25
+    active = newton.ParticleFlags.ACTIVE
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -8.0))
+    builder.add_particles(
+        pos=[(float(i), 0.0, 0.0) for i in range(4)],
+        vel=[(1.0, 1.0, 1.0)] * 4,
+        mass=[2.0, 0.0, 2.0, 2.0],
+        flags=[0, active, active | newton.ParticleFlags.KINEMATIC, active],
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    control = model.control()
+    target = (2.0, 0.25, 0.0)
+    control.particle_target_q.fill_(wp.vec3(target))
+
+    # The free particle accelerates at (4, -2, -6) m/s². All increments are exact in float32.
+    force = wp.vec3(8.0, -4.0, 4.0)
+    displacement = np.zeros((4, 3), dtype=np.float32)
+    displacement[3] = (0.5, 0.125, -0.125)
+    start = model.particle_q.numpy()
+    expected = start + displacement
+    expected[2] = target
+
+    for iterations in (0, 2):
+        with test.subTest(iterations=iterations):
+            solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            state_in, state_out = model.state(), model.state()
+            state_in.particle_f.fill_(force)
+            solver.step(state_in, state_out, control, None, dt)
+            np.testing.assert_array_equal(solver.inertia.numpy(), expected)
+            np.testing.assert_array_equal(solver.particle_displacements.numpy(), displacement)
+            np.testing.assert_array_equal(state_out.particle_q.numpy(), expected)
+            np.testing.assert_array_equal(state_out.particle_qd.numpy(), (expected - start) / dt)
+
+
 def test_kinematic_particle_zero_iterations(test, device):
     """With iterations=0 the output state still receives the kinematic target."""
     dt = 1.0e-3
@@ -10922,6 +10959,7 @@ for _name, _func, _devices in (
     ("test_kinematic_particle_friction_drag", test_kinematic_particle_friction_drag, _kinematic_devices),
     ("test_kinematic_particle_release", test_kinematic_particle_release, _kinematic_devices),
     ("test_kinematic_particle_dat_large_jump", test_kinematic_particle_dat_large_jump, _kinematic_devices),
+    ("test_particle_prediction", test_particle_prediction, _kinematic_devices),
     ("test_kinematic_particle_zero_iterations", test_kinematic_particle_zero_iterations, _kinematic_devices),
     ("test_kinematic_particle_graph_capture", test_kinematic_particle_graph_capture, cuda_devices),
 ):
