@@ -16,6 +16,7 @@ from ...utils.mesh import MeshAdjacencyData
 from ..solver import _set_module_options_if_changed, particle_is_kinematic
 from .particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
+    _accumulate_bending,
     _accumulate_membrane,
     _particle_correction,
     _scalar_native_evaluate_tet,
@@ -55,7 +56,7 @@ def _make_spring_accumulation():
 
 
 @functools.cache
-def _make_particle_corrections(tiled: bool, has_triangles: bool, has_tets: bool, has_springs: bool):
+def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool, has_tets: bool, has_springs: bool):
     """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
     # Spring sums are already per vertex. Only element assembly needs a full tile.
     width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and has_tets else 1
@@ -123,10 +124,14 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_tets: bool,
         mass: wp.array[float],
         adjacency: MeshAdjacencyData,
         tri_indices: wp.array2d[int],
+        edge_indices: wp.array2d[int],
         tet_indices: wp.array2d[int],
         tri_poses: wp.array[wp.mat22],
         tri_materials: wp.array2d[float],
         tri_areas: wp.array[float],
+        edge_rest_angle: wp.array[float],
+        edge_rest_length: wp.array[float],
+        edge_bending_properties: wp.array2d[float],
         tet_poses: wp.array[wp.mat33],
         tet_materials: wp.array2d[float],
         spring_forces: wp.array[wp.vec3],
@@ -143,8 +148,8 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_tets: bool,
                 corrections[i] = previous[i] - pos[i]
             return
 
-        # Match the forward sum order. Scalar solves start with inertia and
-        # add membranes before tetrahedra. Tiled solves reduce before adding inertia.
+        # Match the forward sum order. Scalar solves start with inertia.
+        # Tiled solves reduce the element contributions before adding inertia.
         f = wp.vec3(0.0)
         h = wp.mat33(0.0)
         if wp.static(width == 1):
@@ -152,6 +157,20 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_tets: bool,
         if wp.static(has_triangles):
             f, h = _accumulate_membrane(
                 i, dt, previous, pos, tri_indices, tri_poses, tri_materials, tri_areas, adjacency, f, h
+            )
+        if wp.static(has_edges):
+            f, h = _accumulate_bending(
+                i,
+                dt,
+                previous,
+                pos,
+                edge_indices,
+                edge_rest_angle,
+                edge_rest_length,
+                edge_bending_properties,
+                adjacency,
+                f,
+                h,
             )
         if wp.static(has_tets):
             f, h = tet_block(i, lane, dt, pos, previous, f, h, adjacency, tet_indices, tet_poses, tet_materials)
@@ -288,11 +307,15 @@ class ParticleStep:
         if self.colors:
             self.mass = model.particle_mass
             self.tri_indices = model.tri_indices
+            self.edge_indices = model.edge_indices
             self.tet_indices = model.tet_indices
             self.element_parameters = (
                 model.tri_poses,
                 model.tri_materials,
                 model.tri_areas,
+                model.edge_rest_angle,
+                model.edge_rest_length,
+                model.edge_bending_properties,
                 model.tet_poses,
                 model.tet_materials,
             )
@@ -382,6 +405,7 @@ class ParticleStep:
         corrections, width = _make_particle_corrections(
             self.tiled,
             has_triangles=self.tri_indices is not None,
+            has_edges=self.edge_indices is not None,
             has_tets=self.tet_indices is not None,
             has_springs=self.spring_count > 0,
         )
@@ -392,8 +416,8 @@ class ParticleStep:
         inertia_grad = wp.zeros_like(pos) if self.iterations > 1 else None
         prediction = self.sweep_starts[0] if self.iterations > 1 else None
         block_dim = width if width > 1 else None
-        if self.tri_indices is not None and pos.device.is_cuda:
-            # Smaller blocks spread a color's scalar membrane solves over more SMs.
+        if (self.tri_indices is not None or self.edge_indices is not None) and pos.device.is_cuda:
+            # Smaller blocks spread a color's scalar cloth solves over more SMs.
             block_dim = 64
         # Warp requires a struct for the adjoint even though connectivity is discrete.
         adjacency_grad = MeshAdjacencyData()
@@ -422,6 +446,7 @@ class ParticleStep:
                 self.saved_mass,
                 self.adjacency,
                 self.tri_indices,
+                self.edge_indices,
                 self.tet_indices,
                 *self.saved_element_parameters,
                 None,  # spring_forces
@@ -438,6 +463,7 @@ class ParticleStep:
                 inertia_grad,
                 self.mass.grad,
                 adjacency_grad,
+                None,
                 None,
                 None,
                 *element_grads,

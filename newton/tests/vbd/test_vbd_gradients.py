@@ -573,15 +573,17 @@ def test_vbd_spring_gradients(test, device):
 
 
 def _check_particle_material_gradients(test, start, end, rollout, directions):
-    """Check a three-particle rollout with position and velocity seeds on its two free particles."""
+    """Check a rollout with independent position and velocity seeds on the last two particles."""
     values = {array: array.numpy().copy() for array, _ in directions.values()}
     with wp.Tape() as tape:
         rollout()
     # Later steps can replace the parameters and positions before backward.
     for array in values:
         array.zero_()
-    q_seed = np.array([[0.0] * 3, [-0.3, 0.2, 0.5], [0.9, -0.8, 0.35]])
-    v_seed = 0.05 * np.array([[0.0] * 3, [0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
+    q_seed = np.zeros((end.particle_q.size, 3))
+    v_seed = np.zeros_like(q_seed)
+    q_seed[-2:] = [[-0.3, 0.2, 0.5], [0.9, -0.8, 0.35]]
+    v_seed[-2:] = 0.05 * np.array([[0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
     tape.backward(
         grads={
             end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=end.particle_q.device),
@@ -695,6 +697,75 @@ def test_vbd_membrane_limits(test, device):
             tape.zero()
 
 
+def test_vbd_bending_gradients(test, device):
+    """Differentiate a moving hinge through two sweeps with a nonzero rest angle."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=[(0.0, 0.0, 0.0), (1.2, 0.0, 0.0), (0.25, 0.9, 0.15), (0.6, -0.7, 0.5)],
+        vel=[(0.0, 0.0, 0.0), (-0.3, 0.7, 0.2), (0.1, 0.2, -0.6), (0.4, -0.3, 0.9)],
+        mass=[0.0, 0.9, 1.1, 1.2],
+    )
+    builder.add_edge(2, 3, 0, 1, rest=0.2, edge_ke=45.0, edge_kd=2.0)
+    builder.set_coloring([[0], [1], [2], [3]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2, particle_enable_tile_solve=False)
+    start, end = model.state(), model.state()
+
+    def rollout():
+        solver.step(start, end, None, None, 0.05)
+
+    directions = {
+        "start": (start.particle_q, np.array([[0.2, -0.1, 0.4], [0.1, 0.3, -0.2], [-0.3, 0.1, 0.2], [0.1, -0.2, 0.3]])),
+        "rest angle": (model.edge_rest_angle, np.array([0.4])),
+        "rest length": (model.edge_rest_length, np.array([0.6])),
+        "stiffness": (model.edge_bending_properties, np.array([[30.0, 0.0]])),
+        "damping": (model.edge_bending_properties, np.array([[0.0, 1.5]])),
+    }
+    _check_particle_material_gradients(test, start, end, rollout, directions)
+
+
+def test_vbd_bending_limits(test, device):
+    """Check angle wrapping, a boundary edge and collapsed triangles on a single free tip."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=[(0.0, -1.0, -1.0), (0.0, -1.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+        vel=[(0.0, 0.0, 0.0)] * 4,
+        mass=[1.0, 0.0, 0.0, 0.0],
+    )
+    builder.add_edge(0, 1, 2, 3, rest=0.0, edge_ke=2.0, edge_kd=2.0)
+    builder.add_edge(0, -1, 2, 3, rest=0.0, edge_ke=2.0, edge_kd=2.0)
+    builder.set_coloring([[1, 2, 3], [0]])
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
+    start, end = model.state(), model.state()
+    seed = wp.array([[0.0, 0.0, 1.0]] + [[0.0] * 3] * 3, dtype=wp.vec3, device=device)
+    positions = model.particle_q.numpy().copy()
+    velocity = np.zeros_like(positions)
+
+    # At either fold, the tip's z correction is -(2*(theta-rest) + kd*delta)/(4+kd).
+    # Only the angle change delta wraps, from -3π/2 to π/2 or from 3π/2 to -π/2.
+    # A degenerate start skips damping. A degenerate prediction skips bending entirely.
+    for before, after, rest_grad, damping_grad in (
+        ((-1, -1), (-1, 1), 1.0 / 3.0, -7.0 * np.pi / 72.0),
+        ((-1, 1), (-1, -1), 1.0 / 3.0, 7.0 * np.pi / 72.0),
+        ((0, 0), (-1, 1), 0.5, 0.0),
+        ((-1, 1), (0, 0), 0.0, 0.0),
+    ):
+        with test.subTest(before=before, after=after):
+            positions[0, 1:] = before
+            velocity[0, 1:] = np.subtract(after, before)
+            start.particle_q.assign(positions)
+            start.particle_qd.assign(velocity)
+            with wp.Tape() as tape:
+                solver.step(start, end, None, None, 1.0)
+            tape.backward(grads={end.particle_q: seed})
+            np.testing.assert_allclose(model.edge_rest_angle.grad.numpy(), [rest_grad, 0.0], atol=1.0e-6)
+            np.testing.assert_allclose(
+                model.edge_bending_properties.grad.numpy()[:, 1], [damping_grad, 0.0], atol=1.0e-6
+            )
+            tape.zero()
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -762,6 +833,8 @@ add_function_test(TestVBDGradients, "test_vbd_spring_gradients", test_vbd_spring
 add_function_test(TestVBDGradients, "test_vbd_spring_length_clamp", test_vbd_spring_length_clamp, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_membrane_gradients", test_vbd_membrane_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_membrane_limits", test_vbd_membrane_limits, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_bending_gradients", test_vbd_bending_gradients, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_bending_limits", test_vbd_bending_limits, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 

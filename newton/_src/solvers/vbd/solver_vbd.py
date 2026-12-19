@@ -2673,7 +2673,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         Raises:
             NotImplementedError: If recording gradients outside contact-free particle prediction,
-                tetrahedral, spring or scalar membrane solves, or when requesting observables.
+                tetrahedral, spring or scalar cloth solves, or when requesting observables.
             ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
@@ -2699,11 +2699,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if obj is not None
                 for array in vars(obj).values()
             ):
+                has_cloth = self.model.tri_count > 0 or self.model.edge_count > 0
                 particle_solve = (
                     self.iterations > 0
-                    and (self.model.tet_count > 0 or self.model.spring_count > 0 or self.model.tri_count > 0)
-                    and not (self.model.tri_count and self.use_particle_tile_solve)
-                    and not self.model.edge_count
+                    and (self.model.tet_count > 0 or self.model.spring_count > 0 or has_cloth)
+                    and not (has_cloth and self.use_particle_tile_solve)
                 )
                 if (
                     (self.iterations != 0 and not particle_solve)
@@ -2719,9 +2719,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ):
                     raise NotImplementedError(
                         "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
-                        "or solves with tetrahedra, springs or membranes (iterations>0), "
-                        "without bending edges, bodies, collisions or observables. "
-                        "For membranes, set particle_enable_tile_solve=False. "
+                        "or solves with tetrahedra, springs or cloth (iterations>0), "
+                        "without bodies, collisions or observables. "
+                        "For membranes or bending, set particle_enable_tile_solve=False. "
                         "For forward simulation, call step() outside wp.Tape()."
                     )
                 # The tape owns the callbacks. Resetting it releases the tracked array ranges.
