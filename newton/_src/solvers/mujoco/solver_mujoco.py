@@ -161,6 +161,16 @@ AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
 
 
+def _unique_name(label: str, used: set[str]) -> str:
+    """Return ``label`` or ``label_<n>``, the first name not in ``used``, and add it to ``used``."""
+    name, suffix = label, 1
+    while name in used:
+        name = f"{label}_{suffix}"
+        suffix += 1
+    used.add(name)
+    return name
+
+
 def _remap_actuator_trnid(values: list[Any], context: dict[str, Any]) -> list[Any]:
     """Remap heterogeneous MuJoCo actuator targets during builder composition.
 
@@ -4205,12 +4215,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             selected_tendons.append(i)
 
             # Use the label resolved earlier; ensure unique names for the spec.
-            tendon_name = tendon_label
-            suffix = 1
-            while tendon_name in used_tendon_names:
-                tendon_name = f"{tendon_label}_{suffix}"
-                suffix += 1
-            used_tendon_names.add(tendon_name)
+            tendon_name = _unique_name(tendon_label, used_tendon_names)
 
             tendon_names.append(tendon_name)
             t = spec.add_tendon()
@@ -4638,13 +4643,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if isinstance(actuator_label_arr, list) and mujoco_act_idx < len(actuator_label_arr):
                 actuator_label = str(actuator_label_arr[mujoco_act_idx]).strip()
             if actuator_label:
-                actuator_name = actuator_label
-                suffix = 1
-                while actuator_name in used_actuator_names:
-                    actuator_name = f"{actuator_label}_{suffix}"
-                    suffix += 1
-                used_actuator_names.add(actuator_name)
-                act.name = actuator_name
+                act.name = _unique_name(actuator_label, used_actuator_names)
             # CTRL_DIRECT actuators - store MJCF-order index into control.mujoco.ctrl
             # mujoco_act_idx is the index in Newton's mujoco:actuator frequency (MJCF order)
             mjc_actuator_ctrl_source_list.append(1)  # CTRL_DIRECT
@@ -8607,13 +8606,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if info is None:
                 return kwargs
             if info["label"]:
-                act_name = info["label"]
-                suffix = 1
-                while act_name in used_jt_actuator_names:
-                    act_name = f"{info['label']}_{suffix}"
-                    suffix += 1
-                used_jt_actuator_names.add(act_name)
-                kwargs["name"] = act_name
+                kwargs["name"] = _unique_name(info["label"], used_jt_actuator_names)
             kwargs["damping"] = info["damping"]
             kwargs["armature"] = info["armature"]
             if info["ctrllimited"] is not None:
@@ -9246,13 +9239,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             eq_label = str(raw_label).strip()
             if not eq_label:
                 return
-            eq_name = eq_label
-            suffix = 1
-            while eq_name in used_equality_names:
-                eq_name = f"{eq_label}_{suffix}"
-                suffix += 1
-            used_equality_names.add(eq_name)
-            eq.name = eq_name
+            eq.name = _unique_name(eq_label, used_equality_names)
 
         mjc_eq_to_newton_eq_dict = {}
         converted_loop_joint_targets = set()
