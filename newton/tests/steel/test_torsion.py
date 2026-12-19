@@ -123,7 +123,17 @@ def held_box(radius, torque, *, device="cuda:0", steps=20, dt=0.0025, mu=0.5, ma
 
 
 def patch_rows(
-    points, *, device, slots, slots_needed, row_type, parents, mu, patches_enabled=True, shape_type=GeoType.BOX
+    points,
+    *,
+    device,
+    slots,
+    slots_needed,
+    row_type,
+    parents,
+    mu,
+    patches_enabled=True,
+    shape_type=GeoType.BOX,
+    shares=None,
 ):
     """Link one patch region into dense rows and return the torsion host view of it.
 
@@ -151,6 +161,8 @@ def patch_rows(
         _friction_patches=patches,
         _contact_torsion_shape_radius=wp.full(model.shape_body.shape[0], 0.01, dtype=float, device=device),
     )
+    if shares is not None:
+        patches.view.share.assign(np.asarray(shares, dtype=np.float32))
     if patches_enabled:
         wp.launch(
             link_patch_rows,
@@ -191,6 +203,26 @@ def test_two_anchor_region_pools_the_undivided_coefficient(test, device):
     test.assertAlmostEqual(coefficient, 0.5)
     test.assertEqual(sorted(w.slot for w in anchors), [0, 4])
     test.assertEqual(len(touching), 3)
+
+
+def test_unequal_anchor_shares_pool_the_undivided_coefficient(test, device):
+    """Budget a region whose anchors split the coefficient unequally by the sum of their coefficients."""
+    solver, state, contacts = patch_rows(
+        [[-0.1, 0, 0], [0, 0, 0], [0.1, 0, 0]],
+        device=device,
+        slots=[0, 3, 4],
+        slots_needed=[3, 1, 3],
+        row_type=[0, 2, 2, 0, 0, 2, 2],
+        parents=[-1, 0, 0, -1, -1, 4, 4],
+        mu=[0.5] * 7,
+        shares=[0.2, 0.5, 0.8],
+    )
+    np.testing.assert_allclose(solver._row_mu.numpy()[0], [0.5, 0.1, 0.1, 0.5, 0.5, 0.4, 0.4], rtol=1e-6)
+    groups = _contact_groups(solver, state, contacts)
+    test.assertEqual(len(groups), 1)
+    coefficient, anchors, _touching = _group_budget(solver, groups[0], solver._row_mu.numpy())
+    test.assertAlmostEqual(coefficient, 0.5, places=6)
+    test.assertEqual(sorted(w.slot for w in anchors), [0, 4])
 
 
 def test_single_anchor_region_keeps_the_coefficient(test, device):
@@ -552,6 +584,7 @@ class TestContactTorsionWithPatches(unittest.TestCase):
 
 for _fn in (
     test_two_anchor_region_pools_the_undivided_coefficient,
+    test_unequal_anchor_shares_pool_the_undivided_coefficient,
     test_single_anchor_region_keeps_the_coefficient,
     test_point_friction_grouping_is_unchanged,
     test_region_without_anchor_rows_carries_no_spin,
@@ -1290,6 +1323,28 @@ def test_patch_segments_match_world_scan(test, device):
                 np.testing.assert_array_equal(segmented, legacy)
 
 
+def test_unequal_anchor_shares_keep_the_region_coefficient(test, device):
+    """Give each region's torsion row the sum of its anchors' coefficients when their shares differ, on the host
+    oracle and on both device scans."""
+    for patch_segments in (None, False, True):
+        solver, state, augmented, contacts = synthetic_fixture(worlds=1, witnesses=4, device=device)
+        slots = solver._contact_slot.numpy()[:4]
+        owners = solver._friction_patches.current.owner.numpy()[:4]
+        mu = solver._row_mu.numpy()
+        for region in np.unique(owners):
+            for slot, share in zip(np.sort(slots[owners == region]), (0.2, 0.8), strict=True):
+                mu[0, slot + 1 : slot + 3] = 0.7 * share
+        solver._row_mu.assign(mu)
+        if patch_segments is None:
+            run_oracle(solver, state, augmented, contacts)
+        else:
+            DeviceTorsionPreparation(solver, patch_segments=patch_segments).prepare(state, augmented, contacts)
+        spin = solver._row_type.numpy()[0] == PGS_CONSTRAINT_TYPE_TORSION
+        with test.subTest(patch_segments=patch_segments):
+            test.assertEqual(int(np.count_nonzero(spin)), 2)
+            np.testing.assert_allclose(solver._row_mu.numpy()[0][spin], 0.7, rtol=1e-6)
+
+
 def test_patch_eligibility_and_point_cluster_edges(test, device):
     """Match mixed-anchor patches, selector rejection and nontransitive clusters."""
     for scenario in ("nonanchor", "positive_gap", "selector", "nontransitive"):
@@ -1805,6 +1860,7 @@ for _fn in (
     test_ring_and_input_errors_are_latched,
     test_capacity_losses_drop_rows_of_their_world_only,
     test_patch_segments_match_world_scan,
+    test_unequal_anchor_shares_keep_the_region_coefficient,
     test_patch_eligibility_and_point_cluster_edges,
     test_touching_threshold_preserves_host_rounding,
     test_rejected_region_and_normal_clusters,

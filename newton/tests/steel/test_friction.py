@@ -1400,6 +1400,11 @@ def _ground_box(device, **solver_kwargs):
     return model, solver, contacts, step
 
 
+def _turning_surface_velocity(world, center, rot, sign, dt):
+    """Surface velocity samples of a surface turning by ``rot`` about ``center`` over ``dt``, signed per contact order."""
+    return (sign[:, None] * ((world - center) @ rot.T + center - world) / dt).astype(np.float32)
+
+
 @unittest.skipUnless(wp.is_cuda_available(), "SolverSteel requires CUDA")
 class TestFrictionPatchHistory(unittest.TestCase):
     def test_surface_motion_transports_with_relocated_anchors(self):
@@ -1435,6 +1440,69 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
                 np.testing.assert_array_equal(patches.current.source.numpy()[:2] >= 0, True)
                 self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
+
+    def test_surface_motion_keeps_tripod_anchors_on_their_contacts(self):
+        """Leave an odd footprint's anchors on their sampled contacts, instead of centering them, under a turning surface,
+        also when one anchor's contact has its shapes reversed, and keep zero anchor error over a step."""
+        theta, dt = 0.01, 1.0 / 240.0
+        rot = np.array([[np.cos(theta), -np.sin(theta), 0.0], [np.sin(theta), np.cos(theta), 0.0], [0.0, 0.0, 1.0]])
+        angles = np.radians([90.0, 210.0, 330.0])
+        points = (0.05 * np.stack([np.cos(angles), np.sin(angles), np.zeros(3)], axis=1)).astype(np.float32)
+        centroid = np.zeros(3, dtype=np.float32)
+        # Turning about the anchors' midpoint gives them opposite surface velocities. The farthest pair of the
+        # equilateral footprint is a tie, so only the first build's anchor choice is pinned there.
+        midpoint = 0.5 * (points[0] + points[1])
+        for center, reversed_contact in ((centroid, None), (centroid, 1), (midpoint, 1)):
+            with self.subTest(center=center.tolist(), reversed_contact=reversed_contact):
+                # A reversed contact swaps its shapes and points and negates its normal and surface velocity.
+                sign = np.ones(3, dtype=np.float32)
+                if reversed_contact is not None:
+                    sign[reversed_contact] = -1.0
+                model, state, contacts, patches = _patch_fixture(
+                    points.tolist(),
+                    shape0=[1 if s < 0 else 0 for s in sign],
+                    normals=[[0.0, 0.0, -float(s)] for s in sign],
+                )
+                contacts.rigid_contact_shape1.assign([0 if s < 0 else 1 for s in sign])
+                contacts.rigid_contact_surface_velocity = wp.array(
+                    _turning_surface_velocity(points, center, rot, sign, dt), dtype=wp.vec3, device=_DEVICE
+                )
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+                weights = patches.view.weight.numpy()[:3]
+                np.testing.assert_array_equal(weights > 0.0, [True, True, False])
+                np.testing.assert_array_equal(patches.view.point_a.numpy()[:2], points[:2])
+                if center is midpoint:
+                    continue
+                patches.store(state)
+                # Body 0 turns with the surface.
+                q = state.body_q.numpy()
+                q[0, 3:] = (0.0, 0.0, np.sin(theta / 2), np.cos(theta / 2))
+                state.body_q.assign(q)
+                turned = (points @ rot.T).astype(np.float32)
+                contacts.rigid_contact_point0.assign(np.where(sign[:, None] < 0, turned, points))
+                contacts.rigid_contact_point1.assign(np.where(sign[:, None] < 0, points, turned))
+                contacts.rigid_contact_surface_velocity.assign(_turning_surface_velocity(turned, center, rot, sign, dt))
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+                np.testing.assert_array_equal(patches.current.source.numpy()[:2] >= 0, True)
+                self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
+
+    def test_surface_velocity_normal_part_does_not_hide_a_tangential_difference(self):
+        """Leave an odd footprint's anchors on their contacts when their surface velocities differ by 5 mm/s
+        tangentially and share a 100 m/s normal part, which the rows do not drive."""
+        dt = 1.0 / 240.0
+        angles = np.radians([90.0, 210.0, 330.0])
+        points = (0.05 * np.stack([np.cos(angles), np.sin(angles), np.zeros(3)], axis=1)).astype(np.float32)
+        # The anchor pair is 0.05 * sqrt(3) apart, so this turn rate gives them 5 mm/s of relative surface velocity.
+        theta = 0.005 / (0.05 * np.sqrt(3.0)) * dt
+        rot = np.array([[np.cos(theta), -np.sin(theta), 0.0], [np.sin(theta), np.cos(theta), 0.0], [0.0, 0.0, 1.0]])
+        sign = np.ones(3, dtype=np.float32)
+        velocity = _turning_surface_velocity(points, np.zeros(3, dtype=np.float32), rot, sign, dt)
+        velocity[:, 2] += 100.0
+        model, state, contacts, patches = _patch_fixture(points.tolist(), normals=[[0.0, 0.0, -1.0]] * 3)
+        contacts.rigid_contact_surface_velocity = wp.array(velocity, dtype=wp.vec3, device=_DEVICE)
+        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+        np.testing.assert_array_equal(patches.view.weight.numpy()[:3] > 0.0, [True, True, False])
+        np.testing.assert_array_equal(patches.view.point_a.numpy()[:2], points[:2])
 
     def test_surface_motion_keeps_only_its_tangential_part_when_the_normal_turns(self):
         """Carry a surface step's tangential displacement at full length, and none of its normal part, across a turned normal."""
@@ -2835,6 +2903,320 @@ for _fn in (
     test_separated_region_leaves_touching_anchor_history,
 ):
     add_function_test(TestSteelFrictionAnchorGaps, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _cylinder_on_ground(device, velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+    """A cylinder standing on the ground plane: collision gives three rim contacts, an isotropic footprint."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_cylinder(body, radius=0.05, half_height=0.02, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    solver._default_angular_damping.fill_(0.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    for _ in range(12):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        states.reverse()
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    states[0].body_qd.assign(np.array([velocity], dtype=np.float32))
+    return model, solver, pipeline, contacts, states
+
+
+def test_isotropic_footprint_anchors_straddle_the_centroid(test, device):
+    """Put an odd footprint's two anchors on a line through its contacts' centroid."""
+    _model, solver, pipeline, contacts, states = _cylinder_on_ground(device)
+    pipeline.collide(states[0], contacts)
+    solver.step(states[0], states[1], _model.control(), contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertEqual(count, 3)
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    test.assertEqual(len(anchors), 2)
+    centroid = np.mean(contacts.rigid_contact_point1.numpy()[:count], axis=0)
+    np.testing.assert_allclose(anchors.mean(axis=0)[:2], centroid[:2], atol=1.0e-6)
+
+
+def test_cylinder_pushed_straight_slides_without_spin(test, device):
+    """A cylinder sliding on its face decelerates at mu g and gains no spin about the normal."""
+    model, solver, pipeline, contacts, states = _cylinder_on_ground(device, velocity=(0.5, 0, 0, 0, 0, 0))
+    steps = 6
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+        states.reverse()
+    qd = states[0].body_qd.numpy()[0]
+    deceleration = (0.5 - qd[0]) / (steps / 240.0)
+    test.assertAlmostEqual(deceleration / (0.5 * 9.81), 1.0, delta=0.01)
+    test.assertLess(abs(qd[1]), 1.0e-4)
+    # Off-centre chord anchors spun it to -0.88 rad/s within these 25 ms and pushed it sideways.
+    test.assertLess(abs(qd[5]), 1.0e-3)
+
+
+def test_square_footprint_anchors_stay_at_its_corners(test, device):
+    """A box face's diagonal corner pair already straddles the centroid and keeps its contact points."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+    pipeline.collide(s0, contacts)
+    solver.step(s0, s1, model.control(), contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    corners = contacts.rigid_contact_point1.numpy()[:count][weights > 0.0]
+    np.testing.assert_array_equal(anchors[:, :2], corners[:, :2])
+    np.testing.assert_allclose(anchors[0, :2], -anchors[1, :2])
+
+
+class TestSteelFrictionAnchorCentering(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_isotropic_footprint_anchors_straddle_the_centroid,
+    test_cylinder_pushed_straight_slides_without_spin,
+    test_square_footprint_anchors_stay_at_its_corners,
+):
+    add_function_test(TestSteelFrictionAnchorCentering, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _end_loaded_plate(device, gravity=(0.0, 0.0, -9.81), velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), table=False):
+    """A light 1 m x 0.1 m plate with a heavy block at its +x end, flat on the ground or a static ``table``: its center
+    of pressure is 0.43 m from the middle of its footprint, where equal anchor shares put the friction resultant."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=gravity)
+    support = newton.ModelBuilder.ShapeConfig(mu=0.5)
+    if table:
+        builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.05), wp.quat_identity()), hx=0.6, hy=0.5, hz=0.05, cfg=support
+        )
+    else:
+        builder.add_ground_plane(cfg=support)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=newton.ModelBuilder.ShapeConfig(density=100.0, mu=0.5))
+    builder.add_shape_box(
+        body,
+        xform=wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity()),
+        hx=0.05,
+        hy=0.05,
+        hz=0.02,
+        cfg=newton.ModelBuilder.ShapeConfig(density=20000.0, mu=0.5),
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    newton.eval_fk(model, model.joint_q, states[0].joint_qd, states[0])
+    return model, solver, pipeline, contacts, states
+
+
+def _yaw_degrees(q):
+    return math.degrees(2.0 * math.atan2(float(q[5]), float(q[6])))
+
+
+def test_end_loaded_body_slides_without_turning(test, device):
+    """A pure slide stays a pure slide: friction acts at the center of pressure, under the center of mass."""
+    for table in (False, True):
+        with test.subTest(table=table):
+            model, solver, pipeline, contacts, states = _end_loaded_plate(
+                device, velocity=(0.0, 1.0, 0.0, 0.0, 0.0, 0.0), table=table
+            )
+            for _ in range(15):
+                pipeline.collide(states[0], contacts)
+                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+                states.reverse()
+            q = states[0].body_q.numpy()[0]
+            # Equal shares turned it 9.8 deg in these 0.25 s.
+            test.assertLess(abs(_yaw_degrees(q)), 0.05)
+            test.assertLess(abs(float(q[0])), 1.0e-4)
+
+
+def test_end_loaded_body_holds_on_a_slope(test, device):
+    """Hold an end-loaded body on a slope with tan(slope) = 0.8 mu, as Coulomb friction does."""
+    slope = math.atan(0.8 * 0.5)
+    gravity = (0.0, -9.81 * math.sin(slope), -9.81 * math.cos(slope))
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device, gravity=gravity)
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    q = states[0].body_q.numpy()[0]
+    # Equal shares cap the loaded end at mu N / 2: it slid 0.29 m in this second.
+    test.assertLess(abs(float(q[1])), 1.0e-4)
+    test.assertLess(abs(_yaw_degrees(q)), 0.01)
+
+
+def test_end_loaded_anchor_shares_follow_the_center_of_pressure(test, device):
+    """Split the region's budget by the lever rule at the center of pressure; a symmetric box keeps equal shares."""
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device)
+    for _ in range(3):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    shares = solver._friction_patches.view.share.numpy()[:count][weights > 0.0]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    com_x = float(model.body_com.numpy()[0][0])
+    test.assertAlmostEqual(float(shares.sum()), 1.0, places=6)
+    # The shares' lever-rule point along the plate is the center of mass.
+    np.testing.assert_allclose(float(shares @ anchors[:, 0]), com_x, atol=1.0e-3)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, model.control(), contacts, 1.0 / 60.0)
+        s0, s1 = s1, s0
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], [0.5, 0.5])
+
+
+def _plate_on_two_tables(device, seam, velocity):
+    """A uniform 1 m x 0.1 m plate across two static boxes that meet at ``seam`` along x, settled, then given
+    ``velocity``: two static support regions, whose shares of the load the center of mass does not determine."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+    for low, high in ((-0.6, seam), (seam, 0.6)):
+        pose = wp.transform(wp.vec3(0.5 * (low + high), 0.0, -0.05), wp.quat_identity())
+        builder.add_shape_box(-1, xform=pose, hx=0.5 * (high - low), hy=0.5, hz=0.05, cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=newton.ModelBuilder.ShapeConfig(density=100.0, mu=0.5))
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    for _ in range(10):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    states[0].body_qd.assign(np.array([velocity], dtype=np.float32))
+    return model, solver, pipeline, contacts, states
+
+
+def test_split_support_keeps_equal_shares(test, device):
+    """A body on two static regions keeps equal anchor shares, settled and sliding, even with its center of mass
+    inside one of them."""
+    model, solver, pipeline, contacts, states = _plate_on_two_tables(device, 0.25, (0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    test.assertEqual(int(np.count_nonzero(weights)), 4)
+    np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], 0.5)
+    for _ in range(15):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    test.assertGreater(int(np.count_nonzero(weights)), 0)
+    np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], 0.5)
+
+
+def test_split_support_resists_twist(test, device):
+    """A plate spinning across two static regions that meet under its center of mass keeps its twist friction."""
+    model, solver, pipeline, contacts, states = _plate_on_two_tables(device, 0.0, (0.0, 0.0, 0.0, 0.0, 0.0, 2.0))
+    steps = 6
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    # Equal shares hold half of each region's budget at the plate's ends, 0.5 m from the spin axis.
+    mass = float(model.body_mass.numpy()[0])
+    inertia = float(model.body_inertia.numpy()[0][2, 2])
+    expected = 0.25 * 0.5 * mass * 9.81 / inertia * steps / 60.0
+    # Both regions' anchors at the seam left the spin to the torsional rows: it lost 0.05 rad/s here.
+    test.assertAlmostEqual((2.0 - float(states[0].body_qd.numpy()[0][5])) / expected, 1.0, delta=0.05)
+
+
+def test_contact_with_another_body_keeps_equal_shares(test, device):
+    """Keep equal anchor shares on a static region when another free body contacts the body: a plate partly on a
+    free box, and an end-loaded plate with a free box resting on its other end."""
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, density=1000.0)
+    for case in ("moving_support", "resting_load"):
+        with test.subTest(case=case):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            if case == "moving_support":
+                # Static slab under x in [-0.6, 0.1]; a free box on a static base under x in [0.2, 0.6].
+                slab = wp.transform(wp.vec3(-0.25, 0.0, 0.05), wp.quat_identity())
+                builder.add_shape_box(-1, xform=slab, hx=0.35, hy=0.2, hz=0.05, cfg=cfg)
+                base = wp.transform(wp.vec3(0.4, 0.0, -0.45), wp.quat_identity())
+                builder.add_shape_box(-1, xform=base, hx=0.2, hy=0.2, hz=0.05, cfg=cfg)
+                other = builder.add_body(xform=wp.transform(wp.vec3(0.4, 0.0, -0.15), wp.quat_identity()))
+                builder.add_shape_box(other, hx=0.2, hy=0.2, hz=0.25, cfg=cfg)
+                plate = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.12), wp.quat_identity()))
+                builder.add_shape_box(plate, hx=0.5, hy=0.05, hz=0.02, cfg=cfg)
+            else:
+                builder.add_ground_plane(cfg=cfg)
+                plate = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+                builder.add_shape_box(plate, hx=0.5, hy=0.05, hz=0.02, cfg=cfg)
+                weight = wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity())
+                heavy = newton.ModelBuilder.ShapeConfig(mu=0.5, density=20000.0)
+                builder.add_shape_box(plate, xform=weight, hx=0.05, hy=0.05, hz=0.02, cfg=heavy)
+                other = builder.add_body(xform=wp.transform(wp.vec3(-0.4, 0.0, 0.09), wp.quat_identity()))
+                builder.add_shape_box(other, hx=0.05, hy=0.05, hz=0.05, cfg=heavy)
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            states = [model.state(), model.state()]
+            newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+            for _ in range(10):
+                pipeline.collide(states[0], contacts)
+                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+                states.reverse()
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            weights = solver._friction_patches.view.weight.numpy()[:count]
+            body = model.shape_body.numpy()
+            pairs = np.stack(
+                [
+                    body[contacts.rigid_contact_shape0.numpy()[:count]],
+                    body[contacts.rigid_contact_shape1.numpy()[:count]],
+                ]
+            )
+            static_plate = (weights > 0.0) & (pairs.min(axis=0) < 0) & (pairs.max(axis=0) == plate)
+            test.assertEqual(int(np.count_nonzero(static_plate)), 2)
+            # The plate's center of mass locates the resultant of all its supports, not of its static region alone.
+            np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][static_plate], 0.5)
+
+
+class TestSteelFrictionAnchorLoadSplit(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_end_loaded_body_slides_without_turning,
+    test_end_loaded_body_holds_on_a_slope,
+    test_end_loaded_anchor_shares_follow_the_center_of_pressure,
+    test_split_support_keeps_equal_shares,
+    test_split_support_resists_twist,
+    test_contact_with_another_body_keeps_equal_shares,
+):
+    add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
 
 
 def _check_notified_friction_edit(test, device, replace, capture):

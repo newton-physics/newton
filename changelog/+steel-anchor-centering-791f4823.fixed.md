@@ -1,0 +1,1 @@
+Center the two friction anchors of an isotropic Steel friction patch, such as a cylinder's three rim contacts, on the contacts' centroid, so that a cylinder sliding on its face no longer spins and drifts sideways.
