@@ -4,6 +4,7 @@
 """Tests for the VBD solver."""
 
 import gc
+import itertools
 import math
 import sys
 import unittest
@@ -2974,12 +2975,30 @@ def _anchored_soft_contact_restarts_off_contact_plane(test, device):
         np.testing.assert_allclose(anchor_after_moving_to(0.4), fresh, atol=1.0e-6)
 
 
+def _reverse_soft_contact_records(contacts):
+    count = contacts.soft_contact_count.numpy()[0]
+    records = [
+        contacts.soft_contact_indices,
+        contacts.soft_contact_rigid_indices,
+        contacts.soft_contact_particle,
+        contacts.soft_contact_barycentric,
+        contacts.soft_contact_shape,
+        contacts.soft_contact_body_pos,
+        contacts.soft_contact_body_vel,
+        contacts.soft_contact_normal,
+    ]
+    for array in records:
+        values = array.numpy()
+        values[:count] = values[:count][::-1]
+        array.assign(values)
+
+
 def _anchored_soft_contacts_hold_with_owned_pipeline(test, device):
     """Anchors carry over the collision passes a solver-owned pipeline runs inside a step.
 
-    Detection before every third iteration rewrites the contact records mid-step. VBD saves its anchors before
-    each pass and finds them again through the match indices after it; otherwise every step would start from
-    fresh points and the block would creep as without matching.
+    Detection before every third iteration rewrites the contact records mid-step, and every other pass lists
+    them in reverse. VBD saves its anchors before each pass and finds them again through the match indices
+    after it; otherwise the block would creep as without matching.
     """
     Slot = newton.solvers.SolverBase.CollisionSlot
     Frequency = newton.solvers.SolverBase.CollisionFrequencyType
@@ -2989,12 +3008,23 @@ def _anchored_soft_contacts_hold_with_owned_pipeline(test, device):
         model, _, _ = _soft_block_on_box(mu, False, True)
         tilt = math.atan(0.5 * mu)
         model.set_gravity((9.81 * math.sin(tilt), 0.0, -9.81 * math.cos(tilt)))
+        pipeline = newton.CollisionPipeline(
+            model, soft_contact_gap=0.01, contact_matching="latest", soft_contact_matching=True
+        )
+        matcher = pipeline._soft_contact_matcher
+        match = matcher.match
+        passes = itertools.count()
+
+        def match_reordered(model, state, contacts):
+            if next(passes) % 2:
+                _reverse_soft_contact_records(contacts)
+            match(model, state, contacts)
+
+        matcher.match = match_reordered
         solver = newton.solvers.SolverVBD(
             model,
             iterations=10,
-            collision_pipeline=newton.CollisionPipeline(
-                model, soft_contact_gap=0.01, contact_matching="latest", soft_contact_matching=True
-            ),
+            collision_pipeline=pipeline,
             collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS},
             collision_frequency={Slot.RIGID: 3},
         )
