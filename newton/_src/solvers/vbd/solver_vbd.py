@@ -51,7 +51,7 @@ from .joint_mimic_kernels import (
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
 )
-from .particle_derivatives import ParticlePrediction
+from .particle_derivatives import ParticleStep
 from .particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -1111,7 +1111,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_rest_shape_contact_exclusion_radius = particle_rest_shape_contact_exclusion_radius
 
         # Particle state storage
-        self._particle_predictions: weakref.WeakValueDictionary[int, ParticlePrediction] | None = None
+        self._particle_steps: weakref.WeakValueDictionary[int, ParticleStep] | None = None
         self.particle_q_prev = wp.zeros_like(
             model.particle_q, device=self.device
         )  # per-substep previous q (for velocity)
@@ -2672,8 +2672,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 :ref:`solver_residual_observable` and :ref:`vbd_residual_history`.
 
         Raises:
-            NotImplementedError: If gradient recording is requested outside contact-free particle
-                prediction with zero iterations and no observables.
+            NotImplementedError: If recording gradients outside contact-free particle prediction or
+                one scalar tetrahedral sweep, or when requesting observables.
             ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
@@ -2688,7 +2688,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Check for unsupported gradient recording before validate_observables()
         # so a rejected step leaves observables.contacts unchanged.
         tape = wp._src.context.runtime.tape
-        record_launches = True
+        particle_step = None
         if tape is not None:
             # State.requires_grad only checks the first pose array. Forces,
             # controls and outputs can each have gradients enabled separately.
@@ -2699,8 +2699,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if obj is not None
                 for array in vars(obj).values()
             ):
+                scalar_tet_sweep = (
+                    self.iterations == 1
+                    and not self.use_particle_tile_solve
+                    and self.model.tet_count > 0
+                    and not self.model.tri_count
+                    and not self.model.edge_count
+                    and not self.model.spring_count
+                )
                 if (
-                    self.iterations != 0
+                    (self.iterations != 0 and not scalar_tet_sweep)
                     or not self.model.particle_count
                     or self.model.body_count
                     or self.model.tendon_count
@@ -2712,18 +2720,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     or observables is not None
                 ):
                     raise NotImplementedError(
-                        "SolverVBD.step() supports gradient recording only for particles with iterations=0, "
-                        "no collisions and no observables. For forward simulation, call step() outside wp.Tape()."
+                        "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
+                        "or one tetrahedral sweep (iterations=1, particle_enable_tile_solve=False, no triangles, "
+                        "edges or springs), without bodies, collisions or observables. "
+                        "For forward simulation, call step() outside wp.Tape()."
                     )
                 # The tape owns the callbacks. Resetting it releases the tracked array ranges.
-                if self._particle_predictions is None:
-                    self._particle_predictions = weakref.WeakValueDictionary()
-                prediction = ParticlePrediction(self.model, state_in, state_out, control, dt)
-                state_in = prediction.record(tape, state_in, self._particle_predictions.get(id(tape)))
-                self._particle_predictions[id(tape)] = prediction
-                # The callback owns the entire prediction, including velocity reconstruction.
-                record_launches = False
+                if self._particle_steps is None:
+                    self._particle_steps = weakref.WeakValueDictionary()
+                particle_step = ParticleStep(self.model, state_in, state_out, control, dt, self.iterations)
+                state_in = particle_step.record(tape, state_in, self._particle_steps.get(id(tape)))
+                self._particle_steps[id(tape)] = particle_step
 
+        # The callback owns the entire particle step, including velocity reconstruction.
+        record_launches = particle_step is None
         self.validate_observables(observables, contacts)
         if (
             observables is not None
@@ -2780,6 +2790,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
             self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)
         self._initialize_particles(state_in, state_out, contacts, dt, record_tape=record_launches)
+        if particle_step is not None and self.iterations:
+            particle_step.save_prediction(state_in.particle_q, self._module_options[particle_vbd_kernels]["fast_math"])
         if self.model.attachment_particle_body_count > 0:
             self._initialize_particle_body_attachments(state_in, dt)
 
@@ -2825,7 +2837,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, record_tape=record_launches)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -4156,6 +4168,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         world_residual: wp.array[float] | None = None,
+        *,
+        record_tape: bool = True,
     ):
         """Solve one VBD iteration for particles."""
         model = self.model
@@ -4416,8 +4430,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         world_residual,
                     ],
                     device=self.device,
+                    record_tape=record_tape,
                 )
-            self._penetration_free_truncation(state_in, contacts)
+            self._penetration_free_truncation(state_in, contacts, record_tape=record_tape)
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 

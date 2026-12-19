@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reverse the particle prediction in SolverVBD."""
+"""Reverse particle prediction and scalar tetrahedral updates in SolverVBD."""
 
 from __future__ import annotations
 
@@ -11,8 +11,102 @@ from bisect import bisect_left, bisect_right, insort
 import warp as wp
 
 from ...sim import Control, Model, State
-from ..solver import particle_is_kinematic
-from .particle_vbd_kernels import vbd_particle_is_fixed
+from ..solver import _set_module_options_if_changed, particle_is_kinematic
+from .particle_vbd_kernels import (
+    _particle_correction,
+    _scalar_native_evaluate_tet,
+    _scalar_native_material,
+    _scalar_native_stage_points,
+    _scalar_native_stage_tet,
+    _scalar_native_vertices,
+    vbd_particle_is_fixed,
+)
+
+
+@wp.func
+def _tet_block(
+    i: int,
+    dt: float,
+    pos: wp.array[wp.vec3],
+    previous: wp.array[wp.vec3],
+    mass: float,
+    offsets: wp.array[int],
+    adjacency: wp.array[int],
+    indices: wp.array2d[int],
+    poses: wp.array[wp.mat33],
+    materials: wp.array2d[float],
+):
+    # On the first visit pos[i] equals its inertial target. Their force terms cancel.
+    f = wp.vec3(0.0)
+    h = mass * (1.0 / (dt * dt)) * wp.identity(n=3, dtype=float)
+    # Warp replays the complete sum before differentiating the solve. Read each
+    # entry directly so the reverse loop needs no history of the lookahead slots.
+    for j in range(offsets[i], offsets[i + 1], 2):
+        t = adjacency[j]
+        entry = wp.vec2i(t, adjacency[j + 1])
+        tet = _scalar_native_stage_tet(
+            entry, _scalar_native_material(t, materials), _scalar_native_vertices(t, indices), poses
+        )
+        if tet.active:
+            points = _scalar_native_stage_points(tet, pos, previous)
+            df, dh = _scalar_native_evaluate_tet(
+                points, tet.order, tet.pose, tet.material[0], tet.material[1], tet.material[2], dt
+            )
+            f += df
+            h += dh
+    return f, h
+
+
+@wp.kernel(module="unique")
+def _tet_corrections(
+    dt: float,
+    vertices: wp.array[int],
+    flags: wp.array[int],
+    pos: wp.array[wp.vec3],
+    previous: wp.array[wp.vec3],
+    mass: wp.array[float],
+    offsets: wp.array[int],
+    adjacency: wp.array[int],
+    indices: wp.array2d[int],
+    poses: wp.array[wp.mat33],
+    materials: wp.array2d[float],
+    corrections: wp.array[wp.vec3],
+):
+    i = vertices[wp.tid()]
+    if vbd_particle_is_fixed(flags[i], mass[i]):
+        # A fixed solve clears the displacement. Prescribed particles already
+        # have zero displacement relative to their target.
+        if not particle_is_kinematic(flags[i]):
+            corrections[i] = previous[i] - pos[i]
+        return
+
+    f, h = _tet_block(i, dt, pos, previous, mass[i], offsets, adjacency, indices, poses, materials)
+    dx, solved, _ = _particle_correction(f, h)
+    if solved:
+        corrections[i] = dx
+
+
+@wp.kernel(enable_backward=False)
+def _restore_color(
+    vertices: wp.array[int],
+    predicted: wp.array[wp.vec3],
+    dt: float,
+    q_grad: wp.array[wp.vec3],
+    qd_grad: wp.array[wp.vec3],
+    position_grad: wp.array[wp.vec3],
+    pos: wp.array[wp.vec3],
+    correction_grad: wp.array[wp.vec3],
+):
+    i = vertices[wp.tid()]
+    # Restore and seed the whole color before any neighbor reads it or
+    # scatters gradients to it, including corners grouped by set_coloring().
+    pos[i] = predicted[i]
+    seed = position_grad[i]
+    if q_grad:
+        seed += q_grad[i]
+    if qd_grad:
+        seed += qd_grad[i] / dt
+    correction_grad[i] = seed
 
 
 @wp.kernel(enable_backward=False)
@@ -25,6 +119,7 @@ def _reverse_prediction(
     has_target: bool,
     q_grad: wp.array[wp.vec3],
     qd_grad: wp.array[wp.vec3],
+    position_grad: wp.array[wp.vec3],
     retain_q: bool,
     retain_qd: bool,
     start_grad: wp.array[wp.vec3],
@@ -45,6 +140,9 @@ def _reverse_prediction(
         velocity_seed = qd_grad[i]
         if not retain_qd:
             qd_grad[i] = wp.vec3(0.0)
+
+    if position_grad:
+        position_seed += position_grad[i]
 
     # Only a prescribed position breaks the identity path from start to end.
     # Otherwise the two start derivatives in (end - start) / dt cancel.
@@ -72,10 +170,12 @@ def _reverse_prediction(
         wp.atomic_add(gravity_grad, world[i], acceleration_grad)
 
 
-class ParticlePrediction:
-    """Keep one prediction's inputs alive until Warp releases its backward callback."""
+class ParticleStep:
+    """Keep one particle step's inputs alive until Warp releases its backward callback."""
 
-    def __init__(self, model: Model, state_in: State, state_out: State, control: Control | None, dt: float):
+    def __init__(
+        self, model: Model, state_in: State, state_out: State, control: Control | None, dt: float, iterations: int
+    ):
         self.dt = dt
         self.start = state_in.particle_q
         self.velocity = state_in.particle_qd
@@ -87,8 +187,15 @@ class ParticlePrediction:
         self.inv_mass = model.particle_inv_mass
         self.q = state_out.particle_q
         self.qd = state_out.particle_qd
+        self.colors = tuple(model.particle_color_groups) if iterations else ()
+        if self.colors:
+            self.mass = model.particle_mass
+            self.poses = model.tet_poses
+            self.materials = model.tet_materials
+            self.indices = model.tet_indices
+            self.adjacency = model.soft_mesh_adjacency_device
 
-    def _check_outputs(self, previous: ParticlePrediction | None, inputs, outputs):
+    def _check_outputs(self, previous: ParticleStep | None, inputs, outputs):
         # Count overlapping byte ranges without scanning every earlier step.
         # Repeated reads (e.g. a shared force) are fine, but an output could
         # overwrite an earlier loss's inputs even through a different view.
@@ -96,9 +203,12 @@ class ParticlePrediction:
         self._ends = previous._ends if previous is not None else []
         current = []
         for array in (*inputs, *outputs):
-            last = array.ptr + (array.size - 1) * array.strides[0]
-            start = min(array.ptr, last)
-            end = max(array.ptr, last) + wp.types.type_size_in_bytes(array.dtype)
+            start = array.ptr
+            end = start + wp.types.type_size_in_bytes(array.dtype)
+            for size, stride in zip(array.shape, array.strides, strict=True):
+                offset = (size - 1) * stride
+                start += min(0, offset)
+                end += max(0, offset)
             if array is self.q or array is self.qd:
                 overlaps = bisect_left(self._starts, end) > bisect_right(self._ends, start)
                 if overlaps or any(start < hi and lo < end for lo, hi in current):
@@ -108,11 +218,13 @@ class ParticlePrediction:
             insort(self._starts, start)
             insort(self._ends, end)
 
-    def record(self, tape: wp.Tape, state_in: State, previous: ParticlePrediction | None) -> State:
+    def record(self, tape: wp.Tape, state_in: State, previous: ParticleStep | None) -> State:
         """Register the pullback and return a state with private working positions."""
         inputs = (self.start, self.velocity, self.force, self.gravity, self.inv_mass)
         if self.target is not None:
             inputs += (self.target,)
+        if self.colors:
+            inputs += (self.mass, self.poses, self.materials)
         outputs = (self.q, self.qd)
         self._check_outputs(previous, inputs, outputs)
 
@@ -123,6 +235,12 @@ class ParticlePrediction:
         self.flags = wp.clone(self.flags, requires_grad=False)
         self.saved_inv_mass = wp.clone(self.inv_mass, requires_grad=False)
         self.saved_force = wp.clone(self.force, requires_grad=False) if self.inv_mass.requires_grad else None
+        if self.colors:
+            self.previous = wp.clone(self.start, requires_grad=False)
+            self.final = work.particle_q
+            self.saved_mass = wp.clone(self.mass, requires_grad=False)
+            self.saved_poses = wp.clone(self.poses, requires_grad=False)
+            self.saved_materials = wp.clone(self.materials, requires_grad=False)
 
         arrays = [a for a in (*inputs, *outputs) if a.requires_grad]
         if wp.config.verify_autograd_array_access:
@@ -133,7 +251,68 @@ class ParticlePrediction:
         tape.record_func(self.backward, arrays)
         return work
 
+    def save_prediction(self, pos: wp.array[wp.vec3], fast_math: bool) -> None:
+        """Save the positions before the first color overwrites them."""
+        self.predicted = wp.clone(pos, requires_grad=False)
+        self.fast_math = fast_math
+
+    def _reverse_sweep(self) -> wp.array[wp.vec3]:
+        """Reverse the color updates and return their contribution to the prediction gradient."""
+        _set_module_options_if_changed({"fast_math": self.fast_math}, _tet_corrections.module)
+        pos = wp.clone(self.final, requires_grad=False)
+        position_grad = wp.zeros_like(pos)
+        correction_grad = wp.empty_like(pos)
+        for vertices in reversed(self.colors):
+            wp.launch(
+                _restore_color,
+                dim=vertices.size,
+                inputs=[vertices, self.predicted, self.dt, self.q.grad, self.qd.grad, position_grad],
+                outputs=[pos, correction_grad],
+                device=pos.device,
+                record_tape=False,
+            )
+            # The additive correction preserves the identity path. Warp replays
+            # the solve without storing its output and atomically accumulates
+            # shared position and material derivatives.
+            wp.launch(
+                _tet_corrections,
+                dim=vertices.size,
+                inputs=[
+                    self.dt,
+                    vertices,
+                    self.flags,
+                    pos,
+                    self.previous,
+                    self.saved_mass,
+                    self.adjacency.v_adj_tets_offsets,
+                    self.adjacency.v_adj_tets,
+                    self.indices,
+                    self.saved_poses,
+                    self.saved_materials,
+                ],
+                outputs=[None],
+                adjoint=True,
+                adj_inputs=[
+                    None,
+                    None,
+                    None,
+                    position_grad,
+                    self.start.grad,
+                    self.mass.grad,
+                    None,
+                    None,
+                    None,
+                    self.poses.grad,
+                    self.materials.grad,
+                ],
+                adj_outputs=[correction_grad],
+                device=pos.device,
+                record_tape=False,
+            )
+        return position_grad
+
     def backward(self) -> None:
+        position_grad = self._reverse_sweep() if self.colors else None
         wp.launch(
             _reverse_prediction,
             dim=self.start.size,
@@ -146,6 +325,7 @@ class ParticlePrediction:
                 self.target is not None,
                 self.q.grad,
                 self.qd.grad,
+                position_grad,
                 self.q.retain_grad,
                 self.qd.retain_grad,
             ],

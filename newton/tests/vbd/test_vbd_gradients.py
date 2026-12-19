@@ -218,14 +218,14 @@ def test_vbd_tet_gradients(test, device):
 
 
 def test_vbd_gradient_guard(test, device):
-    """Reject a recorded step before changing the loaded tetrahedron or consuming solver history."""
+    """Reject an unsupported recording before solving the same loaded tetrahedron with one sweep."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     for point, mass in zip(np.vstack((np.zeros(3), np.eye(3))), (0.0, 0.0, 0.0, 1.0), strict=True):
         builder.add_particle(pos=tuple(point), vel=wp.vec3(0.0), mass=mass)
     builder.add_tetrahedron(0, 1, 2, 3, k_mu=1200.0, k_lambda=1800.0, k_damp=0.0)
     builder.color()
     model = builder.finalize(device=device, requires_grad=True)
-    solver = newton.solvers.SolverVBD(model, iterations=1)
+    solver = newton.solvers.SolverVBD(model, iterations=2, particle_enable_tile_solve=False)
     state_in, state_out = model.state(), model.state()
     state_in.particle_f.assign(np.array([[0.0, 0.0, 0.0]] * 3 + [[0.0, 0.0, 120.0]], dtype=np.float32))
     solver.set_rigid_history_update(False)
@@ -241,9 +241,73 @@ def test_vbd_gradient_guard(test, device):
         np.testing.assert_array_equal(array.numpy(), expected)
 
     # The axial stiffness is (2 mu + lambda) / 6 and the inertial term is m / dt**2.
+    compliance = 1.0 / (700.0 + 400.0)
     solver.step(state_in, state_out, None, None, 0.05)
-    test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 / (700.0 + 400.0), delta=2.0e-7)
+    test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 * compliance, delta=2.0e-7)
     test.assertTrue(solver._update_rigid_history)
+
+    # One sweep solves this axial problem exactly.
+    state_in.particle_q.assign(model.particle_q)
+    solver.iterations = 1
+    with wp.Tape() as tape:
+        solver.step(state_in, state_out, None, None, 0.05)
+    test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 * compliance, delta=2.0e-7)
+    seed = wp.array([[0.0] * 3] * 3 + [[0.0, 0.0, 1.0]], dtype=wp.vec3, device=device)
+    tape.backward(grads={state_out.particle_q: seed})
+    test.assertAlmostEqual(state_in.particle_f.grad.numpy()[3, 2], compliance, delta=2.0e-9)
+    test.assertAlmostEqual(state_in.particle_q.grad.numpy()[3, 2], 400.0 * compliance, delta=2.0e-6)
+    np.testing.assert_allclose(
+        model.tet_materials.grad.numpy()[0], -120.0 * compliance**2 * np.array([2.0, 1.0, 0.0]) / 6.0, rtol=5.0e-6
+    )
+
+
+def test_vbd_tet_sweep_gradients(test, device):
+    """Differentiate two damped one-sweep steps in both color orders."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particles(
+        pos=np.vstack((np.zeros(3), np.eye(3), [0.0, 0.0, -1.0])),
+        vel=[(0.0, 0.0, 0.0)] * 5,
+        mass=[0.0, 0.0, 0.8, 1.0, 0.0],
+    )
+    builder.add_tetrahedron(0, 1, 2, 3, k_mu=1200.0, k_lambda=1800.0, k_damp=7.0)
+    builder.add_tetrahedron(0, 2, 1, 4, k_mu=500.0, k_lambda=900.0, k_damp=3.0)
+    force = np.zeros((5, 3), dtype=np.float32)
+    force[2:4] = [[-9.0, 30.0, 15.0], [40.0, -12.0, 63.0]]
+    q_seed = np.zeros((5, 3))
+    v_seed = np.zeros((5, 3))
+    q_seed[2:4] = [[-0.3, 1.0, 0.5], [0.9, -0.8, 0.35]]
+    v_seed[2:4] = 0.05 * np.array([[0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
+
+    def rollout(solver):
+        a, b, c = solver.model.state(), solver.model.state(), solver.model.state()
+        a.particle_f.assign(force)
+        solver.step(a, b, None, None, 0.05)
+        solver.step(b, c, None, None, 0.05)
+        return c
+
+    # Vertex 2 accumulates both elements. Its update depends on which neighbor has already moved.
+    for first, second in ((2, 3), (3, 2)):
+        builder.set_coloring([[0], [1], [4], [first], [second]])
+        model = builder.finalize(device=device, requires_grad=True)
+        solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
+        material = model.tet_materials.numpy().copy()
+        with wp.Tape() as tape:
+            end = rollout(solver)
+        model.tet_materials.zero_()
+        tape.backward(
+            grads={
+                end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
+                end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
+            }
+        )
+        derivative = np.sum(model.tet_materials.grad.numpy() * material)
+        test.assertGreater(abs(derivative), 1.0e-3)
+        losses = []
+        for scale in (1.01, 0.99):
+            model.tet_materials.assign(material * scale)
+            result = rollout(solver)
+            losses.append(np.sum(q_seed * result.particle_q.numpy() + v_seed * result.particle_qd.numpy()))
+        test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
 
 
 def test_vbd_gradient_guard_fields(test, device):
@@ -300,6 +364,7 @@ add_function_test(
     TestVBDGradients, "test_vbd_particle_correction_gradients", test_vbd_particle_correction_gradients, devices=devices
 )
 add_function_test(TestVBDGradients, "test_vbd_tet_gradients", test_vbd_tet_gradients, devices=devices)
+add_function_test(TestVBDGradients, "test_vbd_tet_sweep_gradients", test_vbd_tet_sweep_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
