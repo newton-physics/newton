@@ -20,7 +20,7 @@ from .particle_vbd_kernels import (
     _accumulate_bending,
     _accumulate_membrane,
     _particle_correction,
-    _reduce_cloth_tile,
+    _reduce_particle_tile,
     _scalar_native_evaluate_tet,
     _scalar_native_material,
     _scalar_native_stage_points,
@@ -62,8 +62,7 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool
     """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
     # Spring sums are already per vertex. Only element assembly needs a full tile.
     width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled and (has_triangles or has_edges or has_tets) else 1
-    packed = width > 1 and not has_tets
-    use_cloth_tile = packed and "connectivity" not in VBD_DEBUG_PRINTING_OPTIONS
+    use_cloth_tile = width > 1 and not has_tets and "connectivity" not in VBD_DEBUG_PRINTING_OPTIONS
 
     @wp.func(module="unique")
     def tet_block(
@@ -110,11 +109,6 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool
                     )
                 f += df
                 h += dh
-        if wp.static(tiled):
-            # tile_sum uses the forward tile_reduce(add) tree and broadcasts its
-            # adjoint to every lane.
-            f = wp.tile_sum(wp.tile(f, preserve_type=True))[0]
-            h = wp.tile_sum(wp.tile(h, preserve_type=True))[0]
         return f, h
 
     @wp.kernel(module="unique")
@@ -181,8 +175,10 @@ def _make_particle_corrections(tiled: bool, has_triangles: bool, has_edges: bool
             )
         if wp.static(has_tets):
             f, h = tet_block(i, lane, dt, pos, previous, f, h, adjacency, tet_indices, tet_poses, tet_materials)
-        if wp.static(packed):
-            f, h = _reduce_cloth_tile(f, h, use_cloth_tile)
+        if wp.static(width > 1):
+            # The half-warp sum matches the 8, 4, 2, 1 reduction order of the
+            # forward tet tile. Mixed tiles reduce all nine Hessian entries.
+            f, h = _reduce_particle_tile(f, h, use_cloth_tile)
         if lane == 0:
             if wp.static(width > 1):
                 f, h = _add_inertia(f, h, i, dt, pos, inertia, mass[i])
@@ -296,6 +292,7 @@ class ParticleStep:
         dt: float,
         iterations: int,
         tiled: bool,
+        include_surface: bool,
         fast_math: bool,
     ):
         self.dt = dt
@@ -315,19 +312,22 @@ class ParticleStep:
         self.colors = tuple(model.particle_color_groups) if iterations else ()
         if self.colors:
             self.mass = model.particle_mass
-            self.tri_indices = model.tri_indices
-            self.edge_indices = model.edge_indices
+            # Soft grids can have surface connectivity even when the forward
+            # tile omits all surface terms. Skip their snapshots and replay too.
+            self.tri_indices = model.tri_indices if include_surface else None
+            self.edge_indices = model.edge_indices if include_surface else None
             self.tet_indices = model.tet_indices
-            self.element_parameters = (
+            surface = (
                 model.tri_poses,
                 model.tri_materials,
                 model.tri_areas,
                 model.edge_rest_angle,
                 model.edge_rest_length,
                 model.edge_bending_properties,
-                model.tet_poses,
-                model.tet_materials,
             )
+            if not include_surface:
+                surface = (None,) * len(surface)
+            self.element_parameters = (*surface, model.tet_poses, model.tet_materials)
             self.adjacency = model.soft_mesh_adjacency_device
             self.spring_count = model.spring_count
             self.spring_parameters = ()
@@ -424,10 +424,10 @@ class ParticleStep:
         correction_grad = wp.empty_like(pos)
         inertia_grad = wp.zeros_like(pos) if self.iterations > 1 else None
         prediction = self.sweep_starts[0] if self.iterations > 1 else None
-        block_dim = width if width > 1 else None
-        if (self.tri_indices is not None or self.edge_indices is not None) and pos.device.is_cuda:
-            # Cloth shuffles stay within each 16-lane group. Scalar cloth
-            # solves also benefit from spreading a color over more SMs.
+        block_dim = None
+        if pos.device.is_cuda and (width > 1 or self.tri_indices is not None or self.edge_indices is not None):
+            # Four independent half-warps per block for tiled solves. Scalar
+            # cloth also benefits from spreading a color over more SMs.
             block_dim = 64
         # Warp requires a struct for the adjoint even though connectivity is discrete.
         adjacency_grad = MeshAdjacencyData()

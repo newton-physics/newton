@@ -2345,7 +2345,7 @@ def scatter_particle_body_contact_force_and_hessian(
 
 
 @wp.func(inline=True)
-def _reduce_cloth_tile(f: wp.vec3, h: wp.mat33, symmetric: bool) -> tuple[wp.vec3, wp.mat33]:
+def _reduce_particle_tile(f: wp.vec3, h: wp.mat33, symmetric: bool) -> tuple[wp.vec3, wp.mat33]:
     """Sum one particle's internal force and Hessian in the 16-lane butterfly order."""
     force = wp.vec3(_warp_half_reduce_sum(f[0]), _warp_half_reduce_sum(f[1]), _warp_half_reduce_sum(f[2]))
     xx = _warp_half_reduce_sum(h[0, 0])
@@ -2647,7 +2647,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                             h += h_tet
 
         if wp.static(two_particles_per_warp):
-            f_total, h_total = _reduce_cloth_tile(f, h, use_cloth_tile)
+            f_total, h_total = _reduce_particle_tile(f, h, use_cloth_tile)
         else:
             f_tile = wp.tile(f, preserve_type=True)
             h_tile = wp.tile(h, preserve_type=True)

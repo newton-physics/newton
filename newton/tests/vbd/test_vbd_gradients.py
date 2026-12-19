@@ -4,6 +4,7 @@
 """Check SolverVBD gradients and the boundary of supported recording."""
 
 import unittest
+from functools import partial
 
 import numpy as np
 import warp as wp
@@ -13,7 +14,7 @@ import newton
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
     _particle_correction,
-    _reduce_cloth_tile,
+    _reduce_particle_tile,
     _scalar_native_evaluate_tet,
     _scalar_native_stage_points,
     _scalar_native_stage_tet,
@@ -575,7 +576,7 @@ def test_vbd_spring_gradients(test, device):
 
 
 def _check_particle_material_gradients(test, start, end, rollout, directions):
-    """Check a rollout with independent position and velocity seeds on the last two particles."""
+    """Seed the last two particles and return the tape so callers can inspect and clear gradients."""
     values = {array: array.numpy().copy() for array, _ in directions.values()}
     with wp.Tape() as tape:
         rollout()
@@ -607,6 +608,7 @@ def _check_particle_material_gradients(test, start, end, rollout, directions):
                 losses.append(np.sum(q_seed * end.particle_q.numpy() + v_seed * end.particle_qd.numpy()))
             array.assign(values[array])
             test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
+    return tape
 
 
 def test_vbd_spring_length_clamp(test, device):
@@ -769,22 +771,23 @@ def test_vbd_bending_limits(test, device):
 
 
 @wp.kernel(module="unique")
-def _cloth_tile_sums(
+def _particle_tile_sums(
     forces: wp.array[wp.vec3],
     hessians: wp.array[wp.mat33],
+    symmetric: bool,
     force_sums: wp.array[wp.vec3],
     hessian_sums: wp.array[wp.mat33],
 ):
     i = wp.tid()
-    f, h = _reduce_cloth_tile(forces[i], hessians[i], True)
+    f, h = _reduce_particle_tile(forces[i], hessians[i], symmetric)
     if i % TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE == 0:
         particle = i // TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
         force_sums[particle] = f
         hessian_sums[particle] = h
 
 
-def test_vbd_cloth_tile_reduction(test, device):
-    """Broadcast independent seeds to two half-warps and an unpaired final particle."""
+def test_vbd_particle_tile_reduction(test, device):
+    """Broadcast force and matrix seeds to two half-warps and an unpaired final particle."""
     width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
     f_seed = np.arange(9).reshape(3, 3)
     h_seed = np.arange(27).reshape(3, 3, 3)
@@ -793,14 +796,22 @@ def test_vbd_cloth_tile_reduction(test, device):
         h = wp.zeros(3 * width, dtype=wp.mat33, requires_grad=True)
         f_sum = wp.zeros(3, dtype=wp.vec3, requires_grad=True)
         h_sum = wp.zeros(3, dtype=wp.mat33, requires_grad=True)
-        with wp.Tape() as tape:
-            wp.launch(_cloth_tile_sums, dim=3 * width, block_dim=2 * width, inputs=[f, h], outputs=[f_sum, h_sum])
-        tape.backward(grads={f_sum: wp.array(f_seed, dtype=wp.vec3), h_sum: wp.array(h_seed, dtype=wp.mat33)})
-
-    # The packed forward solve mirrors the upper triangle and ignores the lower one.
-    upper = np.triu(h_seed) + np.triu(h_seed.transpose(0, 2, 1), 1)
-    np.testing.assert_array_equal(f.grad.numpy(), np.repeat(f_seed, width, axis=0))
-    np.testing.assert_array_equal(h.grad.numpy(), np.repeat(upper, width, axis=0))
+        # Only the packed cloth solve mirrors the upper triangle.
+        upper = np.triu(h_seed) + np.triu(h_seed.transpose(0, 2, 1), 1)
+        for symmetric, expected in ((False, h_seed), (True, upper)):
+            with test.subTest(symmetric=symmetric):
+                with wp.Tape() as tape:
+                    wp.launch(
+                        _particle_tile_sums,
+                        dim=3 * width,
+                        block_dim=2 * width,
+                        inputs=[f, h, symmetric],
+                        outputs=[f_sum, h_sum],
+                    )
+                tape.backward(grads={f_sum: wp.array(f_seed, dtype=wp.vec3), h_sum: wp.array(h_seed, dtype=wp.mat33)})
+                np.testing.assert_array_equal(f.grad.numpy(), np.repeat(f_seed, width, axis=0))
+                np.testing.assert_array_equal(h.grad.numpy(), np.repeat(expected, width, axis=0))
+                tape.zero()
 
 
 def test_vbd_cloth_tile_gradients(test, device):
@@ -834,6 +845,68 @@ def test_vbd_cloth_tile_gradients(test, device):
         "rest angle": (model.edge_rest_angle, 0.2 * rng.normal(size=center)),
     }
     _check_particle_material_gradients(test, start, end, rollout, directions)
+
+
+def test_vbd_mixed_particle_gradients(test, device):
+    """Differentiate two soft grids before and after enabling surface elasticity."""
+    grid = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    grid.add_soft_grid(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=1,
+        dim_y=1,
+        dim_z=1,
+        cell_x=1.0,
+        cell_y=1.0,
+        cell_z=1.0,
+        density=1.0,
+        k_mu=120.0,
+        k_lambda=170.0,
+        k_damp=0.5,
+        fix_left=True,
+        tri_kd=0.8,
+        edge_kd=0.1,
+    )
+    grid.add_spring(0, 7, ke=80.0, kd=2.0, control=0.0)
+    builder = newton.ModelBuilder()
+    builder.replicate(grid, copy_count=2)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    rng = np.random.default_rng(47)
+    velocity = rng.normal(size=(model.particle_count, 3))
+
+    # Damping alone leaves the surface inactive. Rebuild the solver when stiffness changes.
+    for active in (False, True):
+        with test.subTest(active=active):
+            if active:
+                triangles = model.tri_materials.numpy().copy()
+                triangles[:, :2] = [90.0, 160.0]
+                model.tri_materials.assign(triangles)
+                edges = model.edge_bending_properties.numpy().copy()
+                edges[:, 0] = 8.0
+                model.edge_bending_properties.assign(edges)
+            solver = newton.solvers.SolverVBD(model, iterations=2)
+            start, end = model.state(), model.state()
+            start.particle_qd.assign(velocity)
+            rollout = partial(solver.step, start, end, None, None, 0.05)
+
+            directions = {
+                "start": (start.particle_q, 0.1 * velocity),
+                "tetrahedra": (model.tet_materials, model.tet_materials.numpy().copy()),
+                "springs": (model.spring_rest_length, np.ones(model.spring_count)),
+            }
+            if active:
+                directions["area"] = (model.tri_areas, model.tri_areas.numpy().copy())
+                directions["rest angle"] = (model.edge_rest_angle, 0.2 * rng.normal(size=model.edge_count))
+            tape = _check_particle_material_gradients(test, start, end, rollout, directions)
+            if not active:
+                np.testing.assert_array_equal(model.tri_materials.grad.numpy(), 0.0)
+                np.testing.assert_array_equal(model.edge_bending_properties.grad.numpy(), 0.0)
+            # Only the second world's tip was seeded.
+            for array, _ in directions.values():
+                np.testing.assert_array_equal(array.grad.numpy()[: array.shape[0] // 2], 0.0)
+            tape.zero()
 
 
 def test_vbd_gradient_guard_fields(test, device):
@@ -906,10 +979,16 @@ add_function_test(TestVBDGradients, "test_vbd_membrane_limits", test_vbd_membran
 add_function_test(TestVBDGradients, "test_vbd_bending_gradients", test_vbd_bending_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_bending_limits", test_vbd_bending_limits, devices=devices)
 add_function_test(
-    TestVBDGradients, "test_vbd_cloth_tile_reduction", test_vbd_cloth_tile_reduction, devices=get_cuda_test_devices()
+    TestVBDGradients,
+    "test_vbd_particle_tile_reduction",
+    test_vbd_particle_tile_reduction,
+    devices=get_cuda_test_devices(),
 )
 add_function_test(
     TestVBDGradients, "test_vbd_cloth_tile_gradients", test_vbd_cloth_tile_gradients, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestVBDGradients, "test_vbd_mixed_particle_gradients", test_vbd_mixed_particle_gradients, devices=devices
 )
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)

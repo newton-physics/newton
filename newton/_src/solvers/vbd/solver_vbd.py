@@ -1143,12 +1143,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # or edge stiffness so the specialization is recomputed.
         self._tiled_elasticity_kernel = None
         self._tiled_elasticity_particles_per_block = 1
+        self._use_tet_only_tile = self.use_particle_tile_solve and _is_tet_only_elasticity_model(model)
         if self.use_particle_tile_solve:
             include_tets = model.tet_count > 0
-            include_triangles = not _is_tet_only_elasticity_model(model)
             two_particles_per_warp = not include_tets
             self._tiled_elasticity_kernel = make_solve_elasticity_tile(
-                include_triangles, include_tets, two_particles_per_warp
+                not self._use_tet_only_tile, include_tets, two_particles_per_warp
             )
             self._set_module_options({"fast_math": enable_fast_math}, module=self._tiled_elasticity_kernel.module)
             self._tiled_elasticity_particles_per_block = 2 if two_particles_per_warp else 1
@@ -2673,8 +2673,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         Raises:
             NotImplementedError: If recording gradients outside contact-free particle prediction
-                or elastic solves, or when requesting observables. Recording a mix of cloth and
-                tetrahedra requires a scalar solve.
+                or elastic solves, or when requesting observables.
             ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
@@ -2700,11 +2699,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if obj is not None
                 for array in vars(obj).values()
             ):
-                has_cloth = self.model.tri_count > 0 or self.model.edge_count > 0
-                particle_solve = (
-                    self.iterations > 0
-                    and (self.model.tet_count > 0 or self.model.spring_count > 0 or has_cloth)
-                    and not (has_cloth and self.model.tet_count > 0 and self.use_particle_tile_solve)
+                particle_solve = self.iterations > 0 and (
+                    self.model.tet_count > 0
+                    or self.model.spring_count > 0
+                    or self.model.tri_count > 0
+                    or self.model.edge_count > 0
                 )
                 if (
                     (self.iterations != 0 and not particle_solve)
@@ -2722,7 +2721,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
                         "or solves with tetrahedra, springs or cloth (iterations>0), "
                         "without bodies, collisions or observables. "
-                        "For cloth with tetrahedra, set particle_enable_tile_solve=False. "
                         "For forward simulation, call step() outside wp.Tape()."
                     )
                 # The tape owns the callbacks. Resetting it releases the tracked array ranges.
@@ -2736,6 +2734,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     dt,
                     self.iterations,
                     tiled=self.use_particle_tile_solve,
+                    include_surface=not self._use_tet_only_tile,
                     fast_math=self._module_options[particle_vbd_kernels]["fast_math"],
                 )
                 state_in = particle_step.record(tape, state_in, self._particle_steps.get(id(tape)))
