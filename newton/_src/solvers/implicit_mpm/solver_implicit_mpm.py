@@ -21,6 +21,7 @@ import numpy as np
 import warp as wp
 import warp.fem as fem
 import warp.sparse as wps
+from warp.fem.linalg import array_axpy
 
 import newton
 
@@ -65,7 +66,7 @@ from .rasterized_collisions import (
     stabilize_collider_velocity,
 )
 from .render_grains import sample_render_grains, update_render_grains
-from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, solve_rheology
+from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, _validate_tgs, solve_rheology
 
 __all__ = ["SolverImplicitMPM"]
 
@@ -304,6 +305,7 @@ def _make_pic_basis_space(pic: fem.PicQuadrature, basis_str: str):
 _RheologySolverName = Literal[
     "auto",
     "gs",
+    "tgs",
     "gauss-seidel",
     "gs-soa",
     "gauss-seidel-soa",
@@ -379,6 +381,7 @@ class ImplicitMPMScratchpad:
         self.color_indices = None
 
         self.inv_mass_matrix = None
+        self.incoming_momentum = None
 
         self.collider_fraction_test = None
 
@@ -794,6 +797,9 @@ class ImplicitMPMScratchpad:
     def release_temporaries(self):
         """Release previously allocated temporaries to the store."""
         self.inv_mass_matrix.release()
+        if self.incoming_momentum is not None:
+            self.incoming_momentum.release()
+            self.incoming_momentum = None
         self.collider_velocity.release()
         self.collider_friction.release()
         self.collider_adhesion.release()
@@ -1039,7 +1045,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         (or ``"cr"``), ``"generalized-minimal-residual"`` (or ``"gmres"``).
         Pass an ordered sequence to warmstart solvers left-to-right, e.g.
         ``("conjugate-residual", "gauss-seidel")`` or
-        ``("conjugate-gradient", "jacobi", "gauss-seidel")``."""
+        ``("conjugate-gradient", "jacobi", "gauss-seidel")``.
+
+        .. experimental::
+
+            ``"tgs"`` performs exactly :attr:`max_iterations` virtual temporal
+            Gauss-Seidel sweeps within one backward Euler step. It uses
+            colored strain updates followed by parallel subgrid contacts
+            with optional rigid feedback. TGS supports P0 and P1d strain and accepts
+            the same optional linear and Jacobi warm starts as GS. The TGS
+            sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
+            They run in a fixed host loop when CUDA conditional graphs
+            are unavailable.
+        """
         warmstart_mode: Literal["none", "auto", "particles", "grid", "smoothed"] = "auto"
         """Warmstart mode to use for the rheology solver.
 
@@ -1432,6 +1450,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 solvers = tuple(str(item) for item in value)
                 solver_names = {
                     "auto": "auto",
+                    "tgs": "tgs",
                     "gauss-seidel": "gauss-seidel",
                     "gauss-seidel-soa": "gauss-seidel-soa",
                     "gauss-seidel-batched": "gauss-seidel-batched",
@@ -1994,6 +2013,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._stress_warmstart = "" if warmstart_mode == "none" else warmstart_mode
 
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
+        if "tgs" in self.solver:
+            _validate_tgs(self.solver, self.max_iterations)
+            if self.strain_basis not in ("P0", "P1d"):
+                raise ValueError("TGS requires P0 or P1d strain.")
+            if self.collider_basis == self.velocity_basis:
+                raise ValueError("TGS requires subgrid contacts, for example S2 or pic8 with Q1 velocities.")
 
         self._timers_use_nvtx = False
 
@@ -4036,25 +4061,33 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         mpm_model = self._mpm_model
 
         with self._timer("Unconstrained velocity"):
+            velocity_values = {
+                "velocities": state_in.particle_qd,
+                "dt": dt,
+                "gravity": model.gravity,
+                "particle_world": model.particle_world,
+                "particle_f": state_in.particle_f,
+                "particle_inv_mass": model.particle_inv_mass,
+                "particle_density": mpm_model.particle_density,
+                "particle_flags": mpm_model.particle_flags,
+                "inv_cell_volume": inv_cell_volume,
+            }
             velocity_int = fem.integrate(
                 integrate_velocity,
                 quadrature=pic,
                 fields={"u": scratch.velocity_test},
-                values={
-                    "velocities": state_in.particle_qd,
-                    "dt": dt,
-                    "gravity": model.gravity,
-                    "particle_world": model.particle_world,
-                    "particle_f": state_in.particle_f,
-                    "particle_inv_mass": model.particle_inv_mass,
-                    "particle_density": mpm_model.particle_density,
-                    "particle_flags": mpm_model.particle_flags,
-                    "inv_cell_volume": inv_cell_volume,
-                },
+                values=velocity_values,
                 output_dtype=wp.vec3,
                 temporary_store=self.temporary_store,
             )
 
+            use_tgs = self.solver[-1] == "tgs"
+            if use_tgs:
+                scratch.incoming_momentum = fem.borrow_temporary(
+                    self.temporary_store, shape=scratch.velocity_node_count, dtype=wp.vec3
+                )
+
+            # Share the affine momentum between the TGS seed and the ballistic target.
             if self.apic:
                 fem.integrate(
                     integrate_velocity_apic,
@@ -4066,8 +4099,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         "particle_flags": mpm_model.particle_flags,
                         "inv_cell_volume": inv_cell_volume,
                     },
-                    output=velocity_int,
-                    add=True,
+                    output=scratch.incoming_momentum if use_tgs else velocity_int,
+                    add=not use_tgs,
+                    temporary_store=self.temporary_store,
+                )
+                if use_tgs:
+                    array_axpy(x=scratch.incoming_momentum, y=velocity_int)
+
+            if use_tgs:
+                fem.integrate(
+                    integrate_velocity,
+                    quadrature=pic,
+                    fields={"u": scratch.velocity_test},
+                    values={**velocity_values, "dt": 0.0},
+                    output=scratch.incoming_momentum,
+                    add=self.apic,
                     temporary_store=self.temporary_store,
                 )
 
@@ -5004,6 +5050,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         with self._timer("Strain solve"):
             momentum_data = MomentumData(
+                incoming_momentum=scratch.incoming_momentum,
                 inv_volume=scratch.inv_mass_matrix,
                 velocity=scratch.velocity_field.dof_values,
                 velocity_environment_offsets=scratch.velocity_environment_offsets,
