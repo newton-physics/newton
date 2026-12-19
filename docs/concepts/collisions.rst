@@ -327,6 +327,9 @@ shown above.
      - Face contact forms an area-supporting manifold; edge and corner contacts
        use fewer points.
      - Newton and both MuJoCo backends generate multi-point face contacts.
+       For a tilted box on a box face, Newton clips the projected incident face
+       to the finite support. Each retained location has its own signed distance.
+       A positive detection gap can include corners above the surface.
      - Prefer a single box for box-like parts; it is cheaper and usually more
        stable than a tessellated mesh.
    * - Cylinder--box
