@@ -205,8 +205,9 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
                         if absolute
                         else mujoco.ActuatorTarget.joint(joint, dof=dof)
                     )
-                    mujoco.add_actuator_motor(builder, target, gear=(2.0,))
+                    mujoco.add_actuator_motor(builder, target, gear=(2.0,), label="drive")
                 solver = newton.solvers.SolverMuJoCo(builder.finalize(), use_mujoco_cpu=True, disable_contacts=True)
+                self.assertEqual([solver.mj_model.actuator(i).name for i in range(2)], ["drive", "drive_1"])
                 data = native.MjData(solver.mj_model)
                 for dof in range(2):
                     data.ctrl[:] = 0.0
