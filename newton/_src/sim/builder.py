@@ -14744,6 +14744,15 @@ class ModelBuilder:
                 (tet_materials[:, 0] != 0.0) | (tet_materials[:, 1] != 0.0) if len(tet_materials) else None
             )
 
+            spring_indices = None
+            spring_active_mask = None
+            if self.spring_indices:
+                spring_indices = np.array(self.spring_indices, dtype=np.int32).reshape(-1, 2)
+                spring_stiffness = np.asarray(self.spring_stiffness, dtype=np.float32)
+                spring_damping = np.asarray(self.spring_damping, dtype=np.float32)
+                # Active if either stiffness or damping is non-zero
+                spring_active_mask = (spring_stiffness != 0.0) | (spring_damping != 0.0)
+
             graph_edge_indices = construct_particle_graph(
                 tri_indices,
                 tri_active_mask,
@@ -14751,6 +14760,8 @@ class ModelBuilder:
                 bending_edge_active_mask,
                 tet_indices,
                 tet_active_mask,
+                spring_indices,
+                spring_active_mask,
             )
 
             if len(graph_edge_indices) > 0:
