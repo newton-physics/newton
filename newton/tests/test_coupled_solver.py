@@ -4200,15 +4200,15 @@ class TestSolverCoupledBodyProxyInertia(unittest.TestCase):
         coupled = SolverCoupledProxy(
             model=model,
             entries=[
-                SolverCoupled.Entry(name="src", solver=_BodyForceRecordingSolver, bodies=[0]),
-                SolverCoupled.Entry(name="dst", solver=_ProxyBodyHookSolver, bodies=[1]),
+                SolverCoupled.Entry(name="src", solver=_BodyForceRecordingSolver, bodies=[1]),
+                SolverCoupled.Entry(name="dst", solver=_ProxyBodyHookSolver, bodies=[0]),
             ],
             coupling=SolverCoupledProxy.Config(
                 proxies=[
                     SolverCoupledProxy.Proxy(
                         source="src",
                         destination="dst",
-                        bodies=[0],
+                        bodies=[1],
                         proxy_bodies=[2],
                     ),
                 ],
@@ -4226,6 +4226,10 @@ class TestSolverCoupledBodyProxyInertia(unittest.TestCase):
         expected = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
         self.assertEqual(src_solver.input_body_f[1].shape[0], 1)
         np.testing.assert_allclose(src_solver.input_body_f[1][0], expected, atol=1.0e-6)
+
+        wrenches = coupled.get_coupling_body_wrenches().numpy()
+        np.testing.assert_allclose(wrenches[1], expected, atol=1.0e-6)
+        np.testing.assert_allclose(wrenches[[0, 2]], 0.0)
 
     def test_body_proxy_feedback_relaxation_blends_next_step_force_input(self):
         _BodyForceRecordingSolver.instances.clear()

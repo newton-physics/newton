@@ -8466,6 +8466,7 @@ def test_edge_face_reacts_through_coupled_proxy(test, device):
         state_in, state_out = state_out, state_in
 
     test.assertGreater(float(state_in.body_qd.numpy()[body, 2]), 0.0)
+    test.assertGreater(float(coupled.get_coupling_body_wrenches().numpy()[body, 2]), 0.0)
 
 
 def _set_slot(arr, idx, value):
