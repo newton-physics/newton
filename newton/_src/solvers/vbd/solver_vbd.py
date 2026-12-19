@@ -2743,8 +2743,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
                 self.tendon_segment_lambda.zero_()
 
-        body_q_for_particles = self._body_poses_for_particles(state_in, state_out)[0]
-        self._restore_soft_contact_anchors(state_in.particle_q, body_q_for_particles, contacts, dt)
+        # The pose the records were detected at, before rigid initialization predicts a new one.
+        self._restore_soft_contact_anchors(state_in.particle_q, state_in.body_q, contacts, dt)
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
         if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
             self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)

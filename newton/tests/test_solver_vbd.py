@@ -2974,6 +2974,98 @@ def _anchored_soft_contact_restarts_off_contact_plane(test, device):
         np.testing.assert_allclose(anchor_after_moving_to(0.4), fresh, atol=1.0e-6)
 
 
+def _anchored_soft_contacts_hold_with_owned_pipeline(test, device):
+    """Anchors carry over the collision passes a solver-owned pipeline runs inside a step.
+
+    Detection before every third iteration rewrites the contact records mid-step. VBD saves its anchors before
+    each pass and finds them again through the match indices after it; otherwise every step would start from
+    fresh points and the block would creep as without matching.
+    """
+    Slot = newton.solvers.SolverBase.CollisionSlot
+    Frequency = newton.solvers.SolverBase.CollisionFrequencyType
+    mu = 0.5
+    dt = 1.0 / 300.0
+    with wp.ScopedDevice(device):
+        model, _, _ = _soft_block_on_box(mu, False, True)
+        tilt = math.atan(0.5 * mu)
+        model.set_gravity((9.81 * math.sin(tilt), 0.0, -9.81 * math.cos(tilt)))
+        solver = newton.solvers.SolverVBD(
+            model,
+            iterations=10,
+            collision_pipeline=newton.CollisionPipeline(
+                model, soft_contact_gap=0.01, contact_matching="latest", soft_contact_matching=True
+            ),
+            collision_frequency_type={Slot.RIGID: Frequency.ITERATIONS},
+            collision_frequency={Slot.RIGID: 3},
+        )
+        state_0, state_1 = model.state(), model.state()
+        positions = []
+        for duration in (0.3, 0.2):
+            for _ in range(round(duration / dt)):
+                solver.step(state_0, state_1, None, None, dt)
+                state_0, state_1 = state_1, state_0
+            positions.append(state_0.particle_q.numpy().mean(axis=0))
+    settled, held = positions
+    test.assertGreater(settled[2], 0.0)
+    test.assertLess(abs(held[0] - settled[0]), 2.0e-5)
+
+
+def _anchored_soft_contacts_ride_externally_integrated_body(test, device):
+    """A block under a static load rides along with a box that another solver moves.
+
+    VBD only integrates the particles and reads the box's pose from the step's output state. The anchors are
+    body-frame points, so once the block has caught up with the box's sudden start, it keeps its place on it.
+    """
+    mu = 0.5
+    dt = 1.0 / 300.0
+    speed = 0.05
+    builder = newton.ModelBuilder()
+    body = builder.add_body()
+    builder.add_shape_box(body=body, xform=wp.transform(wp.vec3(0.0, 0.0, -0.01)), hx=0.5, hy=0.5, hz=0.01)
+    builder.add_soft_grid(
+        pos=wp.vec3(0.0, 0.0, 0.006),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=3,
+        dim_y=3,
+        dim_z=1,
+        cell_x=0.02,
+        cell_y=0.02,
+        cell_z=0.02,
+        density=200.0,
+        k_mu=3.0e4,
+        k_lambda=3.0e4,
+        k_damp=0.0,
+        particle_radius=0.004,
+    )
+    builder.color()
+    with wp.ScopedDevice(device):
+        model = builder.finalize()
+        model.soft_contact_mu = mu
+        model.shape_material_mu.fill_(mu)
+        tilt = math.atan(0.5 * mu)
+        model.set_gravity((9.81 * math.sin(tilt), 0.0, -9.81 * math.cos(tilt)))
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        solver = newton.solvers.SolverVBD(model, iterations=10, integrate_with_external_rigid_solver=True)
+        state_0, state_1, contacts = model.state(), model.state(), pipeline.contacts()
+
+        def offsets(duration, velocity):
+            nonlocal state_0, state_1
+            for _ in range(round(duration / dt)):
+                x = state_0.body_q.numpy()[0][0]
+                state_1.body_q.assign([wp.transform(wp.vec3(x + velocity * dt, 0.0, 0.0), wp.quat_identity())])
+                state_1.body_qd.assign([wp.spatial_vector(velocity, 0.0, 0.0, 0.0, 0.0, 0.0)])
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, None, contacts, dt)
+                state_0, state_1 = state_1, state_0
+            return state_0.particle_q.numpy()[:, 0].mean() - state_0.body_q.numpy()[0][0]
+
+        offsets(0.3, 0.0)
+        caught_up = offsets(0.05, speed)
+        held = offsets(0.2, speed)
+    test.assertLess(abs(held - caught_up), 2.0e-5)
+
+
 def _anchored_soft_contacts_ride_moving_surface(test, device):
     """A soft block on a conveyor mesh rides it with soft contact matching as without it.
 
@@ -8308,6 +8400,18 @@ add_function_test(
     TestSolverVBD,
     "test_anchored_soft_contact_restarts_off_contact_plane",
     _anchored_soft_contact_restarts_off_contact_plane,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contacts_hold_with_owned_pipeline",
+    _anchored_soft_contacts_hold_with_owned_pipeline,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contacts_ride_externally_integrated_body",
+    _anchored_soft_contacts_ride_externally_integrated_body,
     devices=devices,
 )
 add_function_test(
