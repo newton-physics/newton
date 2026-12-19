@@ -2669,6 +2669,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 :ref:`solver_residual_observable` and :ref:`vbd_residual_history`.
 
         Raises:
+            NotImplementedError: If a Warp tape is active and the model or any step array requires gradients.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
             RuntimeError: If required rigid contact-matching data is unavailable, or contact-history storage would
@@ -2678,6 +2679,24 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
             raise ValueError("Direct tendon material solving requires iterations >= 1 and internal rigid integration")
         contacts = self._resolve_step_contacts(contacts)
+
+        # Check for unsupported gradient recording before validate_observables()
+        # so a rejected step leaves observables.contacts unchanged.
+        if wp._src.context.runtime.tape is not None:
+            # State.requires_grad only checks the first pose array. Forces,
+            # controls and outputs can each have gradients enabled separately.
+            fields = (state_in, state_out, control, contacts, observables, self.model, getattr(self.model, "vbd", None))
+            if self.model.requires_grad or any(
+                isinstance(array, wp.array) and array.requires_grad and array.size > 0
+                for obj in fields
+                if obj is not None
+                for array in vars(obj).values()
+            ):
+                raise NotImplementedError(
+                    "SolverVBD.step() does not support gradient recording. For forward simulation, "
+                    "call step() outside wp.Tape()."
+                )
+
         self.validate_observables(observables, contacts)
         if (
             observables is not None
