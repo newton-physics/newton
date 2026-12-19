@@ -4,7 +4,8 @@
 
 With k sweeps left, move the current grid velocity a fraction 1/k toward
 the ballistic velocity plus the velocity induced by the current reactions.
-Use that same fraction of the inverse mass for strain and contact updates.
+Scale only the material inverse mass. Rigid bodies respond to the full
+current contact impulse on every sweep.
 The last sweep uses the full inverse mass, so the final reactions and
 velocity satisfy the physical momentum equation even at a fixed budget.
 The grid, contact geometry and material state stay fixed across sweeps.
@@ -80,6 +81,7 @@ def prepare_sweep(
     d: wp.array[vec6],
     compliance: wp.array[wp.vec2],
     full_contact: wp.array[float],
+    rigid_inv_mass: wp.array[float],
     contact: wp.array[float],
 ):
     i = wp.tid()
@@ -93,7 +95,8 @@ def prepare_sweep(
         else:
             v[i] = v[i] + a * (free[i] - v[i])
     if i < contact.shape[0]:
-        contact[i] = a * full_contact[i]
+        # Only the grid contribution to the contact diagonal follows the schedule.
+        contact[i] = a * full_contact[i] + (1.0 - a) * rigid_inv_mass[i]
     if i < d.shape[0]:
         # Only the inertial term scales with a. Isotropic compliance is
         # scalar on pressure and deviatoric modes in the full GS eigenbasis.
@@ -103,20 +106,6 @@ def prepare_sweep(
             c[0] = compliance[i][0]
             row += (1.0 - a) * c
         d[i] = row
-
-
-@wp.kernel
-def _blend_impulses(
-    remaining: wp.array[int],
-    previous: wp.array[wp.vec3],
-    impulse: wp.array[wp.vec3],
-    result: wp.array[wp.vec3],
-):
-    i = wp.tid()
-    if remaining[0] == 1:
-        result[i] = impulse[i]
-    else:
-        result[i] = previous[i] + (impulse[i] - previous[i]) / float(remaining[0])
 
 
 def prepare_sweeps(op, contact, gs, free, full_im, remaining):
@@ -150,7 +139,6 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
     rigid = c.rigidity_operator is not None
     if rigid:
         boundary = wp.clone(c.collider_velocities)
-        virtual_impulse = wp.zeros_like(c.collider_impulse)
 
     def set_rigid_velocity(impulse):
         # The free boundary includes prescribed motion and gap allowances.
@@ -161,24 +149,13 @@ def prepare_sweeps(op, contact, gs, free, full_im, remaining):
         wp.launch(
             prepare_sweep,
             max(len(v), len(h), len(d)),
-            inputs=[remaining, free, v, full_im, im, full_d, d, compliance, full_h, h],
+            inputs=[remaining, free, v, full_im, im, full_d, d, compliance, full_h, contact.collider_inv_mass, h],
         )
         wp.launch(predict, len(v), inputs=[*rows, im, v])
         gs.solve()
         if rigid:
-            # Linearity lets us blend in impulse space. Before projection the
-            # rigid response uses (1-a) s + a r, where s is the last virtual
-            # impulse. The material response already uses the same a.
-            wp.launch(
-                _blend_impulses, len(h), inputs=[remaining, virtual_impulse, c.collider_impulse, contact.delta_impulse]
-            )
-            set_rigid_velocity(contact.delta_impulse)
+            set_rigid_velocity(c.collider_impulse)
         contact.solve_material()
-        if rigid:
-            # Adding a times the impulse change gives (1-a) s + a r_new.
-            # Defer the rigid matvec until the next contact solve. Only the
-            # physical r_new is warm-started and exported.
-            wp.launch(_blend_impulses, len(h), inputs=[remaining, virtual_impulse, c.collider_impulse, virtual_impulse])
 
     def finish():
         if rigid:

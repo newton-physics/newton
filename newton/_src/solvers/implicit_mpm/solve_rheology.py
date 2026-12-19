@@ -2505,8 +2505,8 @@ def solve_rheology(
         contact_solver = _NodalContactSolver(momentum, collision, temporary_store, gates)
 
     if use_tgs:
-        # Prefix solvers need the warm impulse on the grid. TGS itself blends
-        # both sides of the contact from the free state on the first sweep.
+        # Prefix solvers need the warm impulse on the grid. TGS reconstructs
+        # the rigid response from the full impulse and free boundary.
         contact_solver.project_initial_guess()
         if len(solvers) > 1:
             contact_solver.apply_collider_impulse_launch.launch()

@@ -205,16 +205,15 @@ def test_tgs_rigid_feedback(test, device, capture=False):
             else:
                 test.assertIsNone(solve())
 
-            # Advance the rigid velocity directly, independently of the GPU
-            # implementation's accumulated virtual impulse.
+            # Only the grid follows the schedule. The body uses the full impulse.
             u, body, impulse = incoming.copy(), 0.1, np.array(warm)
             for k in range(count, 0, -1):
                 u += (free + inv * impulse - u) / k
-                body += (0.1 - 0.5 * impulse.sum() - body) / k
+                body = 0.1 - 0.5 * impulse.sum()
                 # Both contacts share the rigid mass, so its diagonal is split in two.
-                delta = np.maximum(-impulse, k * (body - u) / (inv + 2 * 0.5))
+                delta = np.maximum(-impulse, (body - u) / (inv / k + 2 * 0.5))
                 impulse += delta
-                body -= 0.5 * delta.sum() / k
+                body -= 0.5 * delta.sum()
                 u += inv * delta / k
             np.testing.assert_allclose(collision.collider_impulse.numpy()[:, 2], impulse, atol=1e-6)
             np.testing.assert_allclose(collision.collider_velocities.numpy()[:, 2], body, atol=1e-6)
