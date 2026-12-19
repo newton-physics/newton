@@ -1555,11 +1555,11 @@ Sleeping
 --------
 
 MuJoCo Warp can exclude stationary constraint islands from collision
-detection and the compact Newton solver. Newton keeps this optimization
+detection and the constraint solver. Newton keeps this optimization
 disabled by default. Enable it when simulating many passive objects that
-spend substantial time at rest. Sleeping adds island bookkeeping and uses the
-compact-solver path even while everything remains awake, so scenes in which
-most degrees of freedom remain awake can be slower than with sleeping disabled.
+spend substantial time at rest. Sleeping adds island bookkeeping, so scenes in
+which most degrees of freedom remain awake can be slower than with sleeping
+disabled.
 Benchmark representative workloads before enabling it::
 
     solver = SolverMuJoCo(
@@ -1599,22 +1599,13 @@ adding the body::
         },
     )
 
-``INIT`` makes the tree start asleep and is the intended way to construct a
-solver with compact ``nvmax`` storage. The setting applies to the shared model,
+``INIT`` makes the tree start asleep. The setting applies to the shared model,
 so replicated worlds receive the same initial tree policies. Their default
 joint velocities must also match because MuJoCo Warp uses one shared initial
 sleep state; solver construction rejects differing per-world defaults.
 
-``nvmax`` sizes the compact solver's active-DOF workspace per world. If it is
-``None``, MuJoCo Warp uses the model's full ``nv``. This is the safe starting
-point but does not reduce compact-workspace memory. Tune a smaller value to
-the maximum number of DOFs expected to be awake simultaneously. The capacity
-must include every DOF that is awake in the initial MuJoCo state; Newton rejects
-smaller values before allocating solver data. ``nvmax`` is rejected when
-sleeping is disabled because MuJoCo Warp would otherwise allocate unused
-compact-solver workspace. If more than ``nvmax`` DOFs become active later,
-MuJoCo Warp sets the ``NVMAX`` bit in
-``solver.mjw_data.overflow``; increase ``nvmax`` and recreate the solver.
+MuJoCo Warp solves only the awake islands, so sleeping needs no active-DOF
+capacity; the deprecated ``nvmax`` argument is ignored.
 
 MuJoCo Warp automatically wakes islands for applied forces and contacts.
 Actuated trees are not allowed to sleep by default. If their sleep policy is
@@ -1629,9 +1620,9 @@ capture.
 
 See MuJoCo's `sleeping-islands documentation
 <https://mujoco.readthedocs.io/en/stable/programming/simulation.html#sleeping-islands>`_
-and `MuJoCo Warp compact-solver guide
-<https://mujoco.readthedocs.io/en/latest/mjwarp/#compact-solver>`_ for the
-underlying sleep policy, wake triggers, and ``nvmax`` tuning guidance.
+and `MuJoCo Warp island-solver guide
+<https://mujoco.readthedocs.io/en/latest/mjwarp/#island-solver>`_ for the
+underlying sleep policy and wake triggers.
 
 
 .. _mujoco-custom-attributes:

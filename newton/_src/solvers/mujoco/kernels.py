@@ -3471,7 +3471,7 @@ def update_site_properties_kernel(
     site_to_shape: wp.array2d[wp.int32],
     site_pos: wp.array2d[wp.vec3],
     site_quat: wp.array2d[wp.quat],
-    site_size: wp.array[wp.vec3],
+    site_size: wp.array2d[wp.vec3],
 ):
     """Update MuJoCo site poses and sizes from Newton shape properties."""
     world, site = wp.tid()
@@ -3483,26 +3483,23 @@ def update_site_properties_kernel(
     site_pos[world, site] = tf.p
     site_quat[world, site] = quat_xyzw_to_wxyz(tf.q)
 
-    # site_size has no world dimension in mujoco_warp, so world 0 is the
-    # source of truth; per-world site sizes are not representable.
-    if world == 0:
-        scale = shape_scale[shape]
-        # Mirror export: fill zero components with the first positive one.
-        nonzero = 0.0
-        if scale[0] > 0.0:
-            nonzero = scale[0]
-        elif scale[1] > 0.0:
-            nonzero = scale[1]
-        elif scale[2] > 0.0:
-            nonzero = scale[2]
-        if nonzero > 0.0:
-            site_size[site] = wp.vec3(
-                wp.where(scale[0] == 0.0, nonzero, scale[0]),
-                wp.where(scale[1] == 0.0, nonzero, scale[1]),
-                wp.where(scale[2] == 0.0, nonzero, scale[2]),
-            )
-        else:
-            site_size[site] = wp.vec3(0.01, 0.01, 0.01)
+    scale = shape_scale[shape]
+    # Mirror export: fill zero components with the first positive one.
+    nonzero = 0.0
+    if scale[0] > 0.0:
+        nonzero = scale[0]
+    elif scale[1] > 0.0:
+        nonzero = scale[1]
+    elif scale[2] > 0.0:
+        nonzero = scale[2]
+    if nonzero > 0.0:
+        site_size[world, site] = wp.vec3(
+            wp.where(scale[0] == 0.0, nonzero, scale[0]),
+            wp.where(scale[1] == 0.0, nonzero, scale[1]),
+            wp.where(scale[2] == 0.0, nonzero, scale[2]),
+        )
+    else:
+        site_size[world, site] = wp.vec3(0.01, 0.01, 0.01)
 
 
 @wp.kernel
