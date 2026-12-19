@@ -1,0 +1,1 @@
+Add `CollisionPipeline.buffer_usage()`, which reports the peak use and capacity of the rigid-contact, broad-phase, triangle-pair, contact-reduction, and hydroelastic buffers over all collision passes, so a large batch of worlds can be sized from a short run with a few worlds.

@@ -4737,6 +4737,222 @@ def test_mesh_face_contacts_fit_automatic_capacity(test, device):
             test.assertLessEqual(count, contacts.rigid_contact_max)
 
 
+def _resting_mesh_worlds(device, world_count: int) -> newton.Model:
+    """Build worlds with a mesh plate and a box resting on a mesh ground, so every mesh buffer is used."""
+    ground = _flat_mesh(8)
+    plate = newton.Mesh.create_box(0.4, 0.4, 0.02, duplicate_vertices=False, compute_inertia=False)
+    builder = newton.ModelBuilder()
+    for _ in range(world_count):
+        builder.begin_world()
+        builder.add_shape_mesh(body=-1, mesh=ground)
+        body = builder.add_body(xform=wp.transform(wp.vec3(-0.5, 0.0, 0.019), wp.quat_identity()))
+        builder.add_shape_mesh(body=body, mesh=plate)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.099), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+    return builder.finalize(device=device)
+
+
+def test_buffer_usage_sizes_a_larger_batch(test, device):
+    """Size a large batch from the peaks of a small one, and keep every contact."""
+    small = _resting_mesh_worlds(device, 2)
+    pipeline = newton.CollisionPipeline(small, publish_capacity=False)
+    contacts = pipeline.contacts()
+    pipeline.collide(small.state(), contacts)
+    small_count = int(contacts.rigid_contact_count.numpy()[0])
+    usage = pipeline.buffer_usage()
+    test.assertEqual(
+        set(usage),
+        {"broad_phase_pairs", "triangle_pairs", "contact_reduction", "contact_reduction_hashtable", "rigid_contacts"},
+    )
+    test.assertEqual(
+        usage["rigid_contacts"], {"peak": small_count, "capacity": pipeline.rigid_contact_max, "overflow_passes": 0}
+    )
+    test.assertGreater(usage["triangle_pairs"]["peak"], 0)
+    test.assertGreater(usage["contact_reduction"]["peak"], 0)
+    for name, entry in usage.items():
+        test.assertEqual(entry["overflow_passes"], 0, name)
+        test.assertLessEqual(entry["peak"], entry["capacity"], name)
+
+    # Scale by the world ratio with a margin of two.
+    worlds = 8
+    scale = 2 * worlds // 2
+    large = _resting_mesh_worlds(device, worlds)
+    # max_triangle_pairs also sizes the reduction hashtable, by the default factor of 0.25.
+    candidates = max(
+        usage["triangle_pairs"]["peak"],
+        usage["contact_reduction"]["peak"],
+        usage["contact_reduction_hashtable"]["peak"] * 4,
+    )
+    sized = newton.CollisionPipeline(
+        large,
+        rigid_contact_max=scale * usage["rigid_contacts"]["peak"],
+        max_triangle_pairs=scale * candidates,
+        publish_capacity=False,
+    )
+    automatic = newton.CollisionPipeline(large, publish_capacity=False)
+    test.assertLess(sized.rigid_contact_max, automatic.rigid_contact_max)
+    counts = []
+    for p in (sized, automatic):
+        contacts = p.contacts()
+        p.collide(large.state(), contacts)
+        counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+        test.assertTrue(all(entry["overflow_passes"] == 0 for entry in p.buffer_usage().values()))
+    test.assertEqual(counts, [worlds // 2 * small_count] * 2)
+
+
+def test_buffer_usage_primitive_scene(test, device):
+    """Report only the buffers a primitive scene allocates, at the unchanged automatic capacity."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i in range(3):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * i), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, publish_capacity=False)
+    contacts = pipeline.contacts()
+    state = model.state()
+    pipeline.collide(state, contacts)
+    usage = pipeline.buffer_usage()
+    test.assertEqual(set(usage), {"broad_phase_pairs", "rigid_contacts"})
+    test.assertEqual(usage["rigid_contacts"]["capacity"], _estimate_rigid_contact_max(model))
+    test.assertEqual(usage["rigid_contacts"]["peak"], int(contacts.rigid_contact_count.numpy()[0]))
+    test.assertGreater(usage["rigid_contacts"]["peak"], 0)
+
+    # A quieter pass with the boxes apart and in the air keeps the earlier peaks.
+    body_q = state.body_q.numpy()
+    body_q[:, 0] = 5.0 * np.arange(len(body_q))
+    body_q[:, 2] += 5.0
+    state.body_q.assign(body_q)
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+    test.assertLess(int(pipeline.broad_phase_pair_count.numpy()[0]), usage["broad_phase_pairs"]["peak"])
+    test.assertEqual(pipeline.buffer_usage(), usage)
+
+
+def test_buffer_overflow_warns(test, device):
+    """Warn once per overflowing buffer, from collide() every few passes and from buffer_usage()."""
+    model = _resting_mesh_worlds(device, 2)
+    state = model.state()
+    for name, option, kwargs in (
+        ("rigid_contacts", "rigid_contact_max", {"rigid_contact_max": 8}),
+        ("triangle_pairs", "max_triangle_pairs", {"max_triangle_pairs": 4}),
+    ):
+        with test.subTest(name=name):
+            # verify_buffers=False turns off the device printf, not the usage record.
+            pipeline = newton.CollisionPipeline(model, verify_buffers=False, publish_capacity=False, **kwargs)
+            pipeline._buffer_usage_poll_interval = 2
+            contacts = pipeline.contacts()
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                pipeline.collide(state, contacts)
+            with test.assertWarnsRegex(newton.NewtonWarning, rf"{name} in 2 passes \(peak .*increase {option}\)"):
+                pipeline.collide(state, contacts)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                for _ in range(2):
+                    pipeline.collide(state, contacts)
+                usage = pipeline.buffer_usage()[name]
+            test.assertEqual(usage["overflow_passes"], 4)
+            test.assertGreater(usage["peak"], usage["capacity"])
+
+    # A pipeline that has not polled yet warns from buffer_usage().
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8, verify_buffers=False, publish_capacity=False)
+    pipeline.collide(state, pipeline.contacts())
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 1 passes"):
+        pipeline.buffer_usage()
+
+
+def test_buffer_usage_reports_hydroelastic_stages(test, device):
+    """Report the hydroelastic stages of two resting cubes within their capacities."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        sdf_max_resolution=32, is_hydroelastic=True, sdf_narrow_band_range=(-0.1, 0.1), gap=0.1
+    )
+    builder.add_ground_plane()
+    for i in range(2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5 + i), wp.quat_identity()))
+        builder.add_shape_box(body=body, hx=0.5, hy=0.5, hz=0.5)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="explicit", sdf_hydroelastic_config=newton.geometry.HydroelasticSDF.Config()
+    )
+    pipeline.collide(model.state(), pipeline.contacts())
+    usage = pipeline.buffer_usage()
+    stages = [name for name in usage if name.startswith("hydroelastic_")]
+    test.assertEqual(len(stages), 7)
+    for name in stages:
+        test.assertGreater(usage[name]["peak"], 0, name)
+        test.assertLessEqual(usage[name]["peak"], usage[name]["capacity"], name)
+        test.assertEqual(usage[name]["overflow_passes"], 0, name)
+
+
+def test_buffer_usage_reports_hydroelastic_hashtable_failures(test, device):
+    """Count the passes in which the hydroelastic reduction hashtable failed an insert."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        sdf_max_resolution=16, is_hydroelastic=True, sdf_narrow_band_range=(-0.1, 0.1), gap=0.1
+    )
+    builder.add_ground_plane()
+    # 49 small cubes on the ground need more than the smallest hashtable of 1024 entries.
+    for i in range(7):
+        for j in range(7):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.3 * j, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    config = newton.geometry.HydroelasticSDF.Config(contact_reduction_hashtable_size_factor=1.0e-6)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="explicit", sdf_hydroelastic_config=config, publish_capacity=False
+    )
+    contacts = pipeline.contacts()
+    for _ in range(2):
+        pipeline.collide(model.state(), contacts)
+    usage = pipeline.buffer_usage()
+    test.assertEqual(usage["hydroelastic_face_contacts"]["overflow_passes"], 0)
+    usage = usage["hydroelastic_contact_reduction_hashtable"]
+    test.assertEqual(usage, {"peak": 1024, "capacity": 1024, "overflow_passes": 2})
+
+
+def test_buffer_usage_records_graph_replays(test, device):
+    """Record buffer use and overflows in every replay of a captured collision pass."""
+    model = _resting_mesh_worlds(device, 2)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8, verify_buffers=False, publish_capacity=False)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    with wp.ScopedCapture(device) as capture:
+        pipeline.collide(state, contacts)
+    for _ in range(3):
+        wp.capture_launch(capture.graph)
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 4 passes"):
+        usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage["capacity"], 8)
+    test.assertGreater(usage["peak"], 8)
+
+
+def test_buffer_usage_reports_replayed_contact_capacity(test, device):
+    """Report the rigid-contact capacity that the latest pass checked, also when it was a graph replay."""
+    model = _resting_mesh_worlds(device, 2)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, verify_buffers=False, publish_capacity=False)
+    small = newton.Contacts(8, 0, device=device)
+    large = pipeline.contacts()
+    pipeline.collide(state, small)
+    with wp.ScopedCapture(device) as capture:
+        pipeline.collide(state, small)
+    # Capture does not run the pass. An eager pass with a larger buffer, then a replay that checks the
+    # captured small buffer.
+    pipeline.collide(state, large)
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 1 passes"):
+        usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage["capacity"], pipeline.rigid_contact_max)
+    wp.capture_launch(capture.graph)
+    usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage["overflow_passes"], 2)
+    test.assertEqual(usage["capacity"], 8)
+    test.assertGreater(usage["peak"], usage["capacity"])
+
+
 def test_sdf_edge_pairs_get_mesh_pair_budget(test, device):
     """Budget pairs routed to the SDF path, except box-box, at the mesh-pair cap in the automatic capacity."""
     mesh = newton.Mesh.create_box(0.5, 0.5, 0.5, duplicate_vertices=False, compute_inertia=False)
@@ -5995,6 +6211,49 @@ add_function_test(
     "test_mesh_face_contacts_fit_automatic_capacity",
     test_mesh_face_contacts_fit_automatic_capacity,
     devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_sizes_a_larger_batch",
+    test_buffer_usage_sizes_a_larger_batch,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_primitive_scene",
+    test_buffer_usage_primitive_scene,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_overflow_warns",
+    test_buffer_overflow_warns,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_reports_hydroelastic_stages",
+    test_buffer_usage_reports_hydroelastic_stages,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_reports_hydroelastic_hashtable_failures",
+    test_buffer_usage_reports_hydroelastic_hashtable_failures,
+    devices=get_cuda_test_devices(),
+    check_output=False,  # The hydroelastic stage prints its own overflow message.
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_records_graph_replays",
+    test_buffer_usage_records_graph_replays,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_usage_reports_replayed_contact_capacity",
+    test_buffer_usage_reports_replayed_contact_capacity,
+    devices=get_cuda_test_devices(),
 )
 
 add_function_test(
