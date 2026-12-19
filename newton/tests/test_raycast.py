@@ -366,15 +366,30 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
     geom_to_world = wp.transform_identity()
     size = wp.vec3(1.0, 1.0, 0.0)  # r, h (total height = 2*h)
 
-    # (name, origin, direction, expected, delta)
+    # outward side normal at (0.5, 0, 0)
+    body_normal = (2.0 / np.sqrt(5.0), 0.0, 1.0 / np.sqrt(5.0))
+
+    # (name, origin, direction, expected, delta, expected normal or None)
     cases = [
-        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, 1e-3),
-        ("hit_base", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, 1e-3),  # base at z=-1
-        ("hit_tip", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-3),  # tip at z=+1
-        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5),
+        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, 1e-3, None),
+        ("hit_base", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, 1e-3, None),  # base at z=-1
+        ("hit_tip", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-3, None),  # tip at z=+1
+        # radius 0.5 at z=0
+        ("inside_exit_body", wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, 1e-5, body_normal),
+        ("inside_exit_base", wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-5, (0.0, 0.0, -1.0)),
+        # parallel to the generator from (-1, 0, -1) to the tip, exits the side at (0.25, 0, 0.5)
+        (
+            "inside_exit_parallel",
+            wp.vec3(0.0, 0.0, 0.0),
+            wp.normalize(wp.vec3(1.0, 0.0, 2.0)),
+            np.sqrt(5.0) / 4.0,
+            1e-5,
+            body_normal,
+        ),
+        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5, None),
     ]
 
-    for name, origin, direction, expected, delta in cases:
+    for name, origin, direction, expected, delta, normal in cases:
         with test.subTest(name):
             wp.launch(
                 kernel_test_geom,
@@ -383,6 +398,34 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
                 device=device,
             )
             test.assertAlmostEqual(out_t.numpy()[0], expected, delta=delta)
+            if normal is not None:
+                np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
+
+    # The quadratic coefficients scale with a high power of the cone size, so
+    # they can leave the float32 range on very small and very large cones.
+    generator = wp.normalize(wp.vec3(1.0, 0.0, 2.0))
+    scaled_cases = [
+        # (name, scale, origin / scale, direction, expected / scale, expected normal)
+        ("small_hit_body", 2.0**-11, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
+        ("small_inside_exit_body", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, body_normal),
+        ("small_inside_exit_parallel", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), generator, np.sqrt(5.0) / 4.0, body_normal),
+        ("tiny_hit_body", 2.0**-14, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
+        ("tiny_inside_exit_body", 2.0**-14, wp.vec3(-0.25, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.75, body_normal),
+        ("underflow_inside_exit_body", 2.0**-16, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, body_normal),
+        ("large_hit_body", 2.0**14, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
+    ]
+
+    for name, scale, origin, direction, expected, normal in scaled_cases:
+        with test.subTest(name):
+            wp.launch(
+                kernel_test_geom,
+                dim=1,
+                inputs=[out_t, out_n, geom_to_world, size * scale, GeoType.CONE, origin * scale, direction, 0],
+                device=device,
+            )
+            test.assertAlmostEqual(out_t.numpy()[0] / scale, expected, delta=1e-5)
+            if normal is not None:
+                np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
 
 
 def test_ray_intersect_ellipsoid(test: TestRaycast, device: str):
