@@ -153,6 +153,7 @@ def body_to_affine_kernel(
     body_inv_mass: wp.array[float],
     body_inv_inertia: wp.array[wp.mat33],
     body_flags: wp.array[int],
+    body_gravity_scale: wp.array[float],
     body_world: wp.array[int],
     gravity: wp.array[wp.vec3],
     dt: float,
@@ -185,7 +186,7 @@ def body_to_affine_kernel(
             body_inertia[body],
             body_inv_mass[body],
             body_inv_inertia[body],
-            gravity[body_world[body]],
+            gravity[body_world[body]] * body_gravity_scale[body],
             0.0,  # angular_damping
             dt,
         )
@@ -335,6 +336,7 @@ class AffineBody:
                 self.model.body_inv_mass,
                 self.model.body_inv_inertia,
                 self.model.body_flags,
+                self.model.body_gravity_scale,
                 self.model.body_world,
                 self.model.gravity,
                 dt,

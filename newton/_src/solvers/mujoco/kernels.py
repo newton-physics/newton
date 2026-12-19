@@ -350,9 +350,12 @@ def find_mujoco_body_from_newton_body(
 def eval_mujoco_coupling_gravity_acceleration_kernel(
     gravity: wp.array[wp.vec3],
     body_world: wp.array[wp.int32],
+    body_gravity_scale: wp.array[wp.float32],
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_gravcomp: wp.array2d[float],
     option_world: int,
+    gravity_enabled: int,
+    gravcomp_enabled: int,
     out: wp.array[wp.vec3],
 ):
     body = wp.tid()
@@ -374,10 +377,11 @@ def eval_mujoco_coupling_gravity_acceleration_kernel(
 
     gravcomp = float(0.0)
     mjc_body = find_mujoco_body_from_newton_body(mujoco_world, body, mjc_body_to_newton)
-    if mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
+    if gravcomp_enabled != 0 and mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
         gravcomp = body_gravcomp[mujoco_world, mjc_body]
 
-    out[body] = (1.0 - gravcomp) * g
+    # MuJoCo's gravcomp is already scaled, s * mujoco:gravcomp.
+    out[body] = wp.where(gravity_enabled != 0, (body_gravity_scale[body] - gravcomp) * g, wp.vec3(0.0, 0.0, 0.0))
 
 
 @wp.kernel
@@ -2428,6 +2432,11 @@ def apply_mjc_body_f_func(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
     world: int,
@@ -2436,14 +2445,26 @@ def apply_mjc_body_f_func(
     """Apply Newton body forces to MuJoCo xfrc_applied array.
 
     Iterates over MuJoCo bodies [world, mjc_body], looks up the Newton body
-    index, and copies its force (zero if ``body_f`` is not given).
+    index, and writes its force (zero if ``body_f`` is not given) plus the
+    gravity scale correction ``m * (s - 1) * g`` at its center of mass.
     """
     newton_body = mjc_body_to_newton[world, mjc_body]
-    if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0 or not body_f:
+    if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0:
         xfrc_applied[world, mjc_body] = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
         return
 
-    xfrc_applied[world, mjc_body] = body_f[newton_body]
+    f = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
+    if body_f:
+        f = body_f[newton_body]
+    scale = body_gravity_scale[newton_body]
+    if gravity_enabled != 0 and scale != 1.0:
+        # The gravity MuJoCo applies to this world; see update_model_properties_kernel.
+        gravity_index = world
+        if option_world < 0:
+            gravity_index = gravity.shape[0] - 1
+        correction = body_mass[newton_body] * (scale - 1.0) * gravity[gravity_index]
+        f = f + wp.spatial_vector(correction, wp.vec3(0.0, 0.0, 0.0))
+    xfrc_applied[world, mjc_body] = f
 
 
 @wp.kernel
@@ -2451,6 +2472,11 @@ def apply_mjc_body_f_kernel(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
 ):
@@ -2459,6 +2485,11 @@ def apply_mjc_body_f_kernel(
         mjc_body_to_newton,
         body_flags,
         body_f,
+        body_mass,
+        body_gravity_scale,
+        gravity,
+        option_world,
+        gravity_enabled,
         xfrc_applied,
         world,
         mjc_body,
@@ -2647,6 +2678,22 @@ def update_body_mass_ipos_kernel(
     # update gravcomp
     if body_gravcomp:
         body_gravcomp_out[world, mjc_body] = body_gravcomp[newton_body]
+
+
+@wp.kernel
+def update_body_gravcomp_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_gravcomp: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    # outputs
+    body_gravcomp_out: wp.array2d[float],
+):
+    """Write MuJoCo body gravcomp ``s * gravcomp`` for each body's gravity scale ``s``."""
+    world, mjc_body = wp.tid()
+    newton_body = mjc_body_to_newton[world, mjc_body]
+    if newton_body < 0:
+        return
+    body_gravcomp_out[world, mjc_body] = body_gravity_scale[newton_body] * body_gravcomp[newton_body]
 
 
 @wp.func
@@ -4812,6 +4859,11 @@ def push_inputs_to_mjwarp_kernel(
     qfrc_applied: wp.array2d[wp.float32],
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     xfrc_applied: wp.array2d[wp.spatial_vector],
     body_free_qd_start: wp.array[wp.int32],
     mjc_actuator_ctrl_source: wp.array[wp.int32],
@@ -4933,7 +4985,19 @@ def push_inputs_to_mjwarp_kernel(
             tid,
         )
     if push_forces and tid < nbody:
-        apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
+        apply_mjc_body_f_func(
+            mjc_body_to_newton,
+            body_flags,
+            body_f,
+            body_mass,
+            body_gravity_scale,
+            gravity,
+            option_world,
+            gravity_enabled,
+            xfrc_applied,
+            worldid,
+            tid,
+        )
         if has_joint_f:
             apply_mjc_free_joint_f_to_body_f_func(
                 mjc_body_to_newton, body_flags, body_free_qd_start, joint_f, xfrc_applied, worldid, tid

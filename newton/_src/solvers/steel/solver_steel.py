@@ -3117,6 +3117,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
         super().__init__(model)
+        self._validate_body_gravity_scale(applies_scale=True)
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -4047,7 +4048,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         reads the result of its device checks of the scaled friction coefficients (and, with free-body angular rows,
         of the friction modes and angular coefficients) on the host as one status of at most two entries, and raises
         :class:`ValueError` when a coefficient is not finite in float32; a captured one leaves the error to
-        :meth:`check_constraint_capacity`.
+        :meth:`check_constraint_capacity`. A ``MODEL_PROPERTIES`` notification, as after a gravity or
+        :attr:`~newton.Model.body_gravity_scale` change, wakes every sleeping island.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -9765,6 +9767,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             0,
             model.body_world,
             model.gravity,
+            model.body_gravity_scale,
         ]
         fk_outputs = [
             state_in.body_q,
@@ -9848,6 +9851,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     0,
                     model.body_world,
                     model.gravity,
+                    model.body_gravity_scale,
                     state_aug._body_v_s,
                     state_aug._body_a_s,
                     self._dynamics_body_active,
@@ -12298,6 +12302,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         0,
                         model.body_world,
                         model.gravity,
+                        model.body_gravity_scale,
                         self._body_v_s,
                         self._body_a_s,
                         self._dynamics_body_active,

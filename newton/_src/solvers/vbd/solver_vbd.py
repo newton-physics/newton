@@ -1015,6 +1015,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             collision_frequency_type=collision_frequency_type,
         )
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
+        # Bodies integrated by another solver get their gravity there.
+        self._validate_body_gravity_scale(applies_scale=not integrates_rigid_bodies)
         # The solver's warm-start setting is authoritative for an owned pipeline:
         # multiplier restores ride the pipeline's matched contact indices, so
         # history without matching silently cold-starts every refresh (k times per
@@ -1706,6 +1708,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
+        if self._integrates_rigid_bodies:
+            self._notify_body_gravity_scale(flags)
         self._apply_module_options()
         dof_changed = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
         joints_changed = bool(flags & ModelFlags.JOINT_PROPERTIES)
