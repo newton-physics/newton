@@ -979,6 +979,32 @@ def _eval_spring_damping_kernel(
 
 
 @wp.kernel
+def _eval_spring_both_vertices_kernel(
+    pos: wp.array[wp.vec3],
+    pos_anchor: wp.array[wp.vec3],
+    spring_indices: wp.array[int],
+    spring_rest_length: wp.array[float],
+    spring_stiffness: wp.array[float],
+    spring_damping: wp.array[float],
+    forces: wp.array[wp.vec3],
+    hessian: wp.array[wp.mat33],
+):
+    _v0, _v1, force_v0, force_v1, spring_hessian = evaluate_spring_force_and_hessian_both_vertices(
+        0,
+        0.1,
+        pos,
+        pos_anchor,
+        spring_indices,
+        spring_rest_length,
+        spring_stiffness,
+        spring_damping,
+    )
+    forces[0] = force_v0
+    forces[1] = force_v1
+    hessian[0] = spring_hessian
+
+
+@wp.kernel
 def _eval_bending_degenerate_anchor_kernel(
     pos: wp.array[wp.vec3],
     pos_anchor: wp.array[wp.vec3],
@@ -3600,6 +3626,173 @@ def _spring_damping_is_axial(test, device):
             rtol=1.0e-6,
             atol=1.0e-6,
         )
+
+
+def _vbd_spring_step_energy(
+    q: np.ndarray,
+    y_inertia: np.ndarray,
+    masses: np.ndarray,
+    spring_indices: np.ndarray,
+    rest_lengths: np.ndarray,
+    stiffnesses: np.ndarray,
+    dt: float,
+) -> float:
+    """Implicit-Euler VBD variational objective for zero-gravity, zero-damping springs."""
+    inv_dt2 = 1.0 / (dt * dt)
+    e_inertia = 0.5 * inv_dt2 * float(np.sum(masses * np.sum((q - y_inertia) ** 2, axis=1)))
+    pairs = spring_indices.reshape(-1, 2)
+    lengths = np.linalg.norm(q[pairs[:, 0]] - q[pairs[:, 1]], axis=1)
+    e_spring = 0.5 * float(np.sum(stiffnesses * (lengths - rest_lengths) ** 2))
+    return e_inertia + e_spring
+
+
+def _compressed_spring_hessian_is_psd(test, device):
+    """Verify compressed spring Hessians remain PSD while tension Hessians remain exact."""
+    with wp.ScopedDevice(device):
+        spring_indices = wp.array([0, 1], dtype=int, device=device)
+        spring_rest_length = wp.array([1.0], dtype=float, device=device)
+        spring_stiffness = wp.array([5000.0], dtype=float, device=device)
+        spring_damping = wp.array([0.0], dtype=float, device=device)
+
+        cases = (
+            # (p1_x, expected_force_x, expected_diag)
+            (0.5, -2500.0, (5000.0, 0.0, 0.0)),
+            (2.0, 5000.0, (5000.0, 2500.0, 2500.0)),
+            (0.0, 0.0, (0.0, 0.0, 0.0)),
+        )
+        for p1_x, expected_fx, expected_diag in cases:
+            pos = wp.array([[0.0, 0.0, 0.0], [p1_x, 0.0, 0.0]], dtype=wp.vec3, device=device)
+            force_single = wp.zeros(1, dtype=wp.vec3, device=device)
+            hessian_single = wp.zeros(1, dtype=wp.mat33, device=device)
+            forces_both = wp.zeros(2, dtype=wp.vec3, device=device)
+            hessian_both = wp.zeros(1, dtype=wp.mat33, device=device)
+
+            wp.launch(
+                _eval_spring_damping_kernel,
+                dim=1,
+                inputs=[pos, pos, spring_indices, spring_rest_length, spring_stiffness, spring_damping],
+                outputs=[force_single, hessian_single],
+                device=device,
+            )
+            wp.launch(
+                _eval_spring_both_vertices_kernel,
+                dim=1,
+                inputs=[pos, pos, spring_indices, spring_rest_length, spring_stiffness, spring_damping],
+                outputs=[forces_both, hessian_both],
+                device=device,
+            )
+
+            expected_h = np.diag(expected_diag)
+            np.testing.assert_allclose(force_single.numpy()[0], [expected_fx, 0.0, 0.0], rtol=1.0e-5, atol=1.0e-4)
+            np.testing.assert_allclose(forces_both.numpy()[0], [expected_fx, 0.0, 0.0], rtol=1.0e-5, atol=1.0e-4)
+            np.testing.assert_allclose(forces_both.numpy()[1], [-expected_fx, 0.0, 0.0], rtol=1.0e-5, atol=1.0e-4)
+            np.testing.assert_allclose(hessian_single.numpy()[0], expected_h, rtol=1.0e-5, atol=1.0e-4)
+            np.testing.assert_allclose(hessian_both.numpy()[0], expected_h, rtol=1.0e-5, atol=1.0e-4)
+
+
+def _compressed_spring_vbd_step_stability(test, device):
+    """Verify compressed and near-singular spring VBD steps move along transverse load and lower step energy."""
+    with wp.ScopedDevice(device):
+        dt = 1.0 / 60.0
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a = builder.add_particle(pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.0)
+        c = builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=0.01)
+        d = builder.add_particle(pos=(0.5, 0.5, 0.0), vel=(0.0, 0.0, 0.0), mass=0.0)
+        builder.add_spring(a, c, ke=5000.0, kd=0.0, control=0.0)
+        builder.add_spring(d, c, ke=100.0, kd=0.0, control=0.0)
+        builder.color()
+        model = builder.finalize(device=device)
+        rest_lengths = model.spring_rest_length.numpy().copy()
+        rest_lengths[1] = 0.0
+        model.spring_rest_length.assign(rest_lengths)
+
+        masses = model.particle_mass.numpy().copy()
+        s_idx = model.spring_indices.numpy().copy()
+        s_ke = model.spring_stiffness.numpy().copy()
+
+        for compressed_x in (0.5, 0.97352):
+            q_init = model.state().particle_q.numpy().copy()
+            q_init[1] = [compressed_x, 0.0, 0.0]
+            e_prev = _vbd_spring_step_energy(q_init, q_init, masses, s_idx, rest_lengths, s_ke, dt)
+
+            for iters in (1, 3, 10):
+                state_0 = model.state()
+                state_1 = model.state()
+                control = model.control()
+                state_0.particle_q.assign(q_init)
+
+                solver = newton.solvers.SolverVBD(model, iterations=iters, particle_enable_tile_solve=False)
+                solver.step(state_0, state_1, control, None, dt)
+                q_after = state_1.particle_q.numpy().copy()
+                test.assertTrue(
+                    np.all(np.isfinite(q_after)), f"Non-finite position at x={compressed_x}, iters={iters}: {q_after}"
+                )
+                if iters == 1:
+                    test.assertGreater(
+                        q_after[1, 1], 0.0, f"Particle moved opposite to +Y pull at x={compressed_x}: {q_after[1]}"
+                    )
+                    test.assertLess(
+                        q_after[1, 1], 0.5, f"Particle overshot transverse anchor at x={compressed_x}: {q_after[1]}"
+                    )
+                e_curr = _vbd_spring_step_energy(q_after, q_init, masses, s_idx, rest_lengths, s_ke, dt)
+                test.assertLessEqual(
+                    e_curr,
+                    e_prev + 1.0e-4,
+                    f"VBD step energy increased at x={compressed_x}, iters={iters}: {e_prev} -> {e_curr}",
+                )
+                e_prev = e_curr
+
+
+def _compressed_spring_chain_buckling(test, device):
+    """Verify an axially compressed spring chain escapes the collinear saddle point and buckles to lower energy."""
+    with wp.ScopedDevice(device):
+        dt = 1.0 / 60.0
+        chain_n = 6
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for i in range(chain_n):
+            mass = 0.0 if (i == 0 or i == chain_n - 1) else 0.01
+            builder.add_particle(pos=(float(i), 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=mass)
+        for i in range(chain_n - 1):
+            builder.add_spring(i, i + 1, ke=5000.0, kd=0.0, control=0.0)
+        builder.set_coloring([[0, 2, 4], [1, 3, 5]])
+        model = builder.finalize(device=device)
+
+        masses = model.particle_mass.numpy().copy()
+        s_idx = model.spring_indices.numpy().copy()
+        rest_lengths = model.spring_rest_length.numpy().copy()
+        s_ke = model.spring_stiffness.numpy().copy()
+
+        q_init = np.zeros((chain_n, 3), dtype=np.float32)
+        for i in range(chain_n):
+            q_init[i, 0] = 0.7 * float(i)
+            if 0 < i < chain_n - 1:
+                q_init[i, 1] = 0.02 * np.sin(np.pi * i / (chain_n - 1))
+
+        e0 = _vbd_spring_step_energy(q_init, q_init, masses, s_idx, rest_lengths, s_ke, dt)
+        e_prev = e0
+        q_final = q_init
+        for iters in (1, 5, 10):
+            state_0 = model.state()
+            state_1 = model.state()
+            control = model.control()
+            state_0.particle_q.assign(q_init)
+
+            solver = newton.solvers.SolverVBD(model, iterations=iters, particle_enable_tile_solve=False)
+            solver.step(state_0, state_1, control, None, dt)
+            q_final = state_1.particle_q.numpy().copy()
+            test.assertTrue(np.all(np.isfinite(q_final)))
+            e_curr = _vbd_spring_step_energy(q_final, q_init, masses, s_idx, rest_lengths, s_ke, dt)
+            test.assertLess(
+                e_curr,
+                e_prev,
+                f"Compressed chain VBD energy failed to decrease at iters={iters}: {e_prev} -> {e_curr}",
+            )
+            e_prev = e_curr
+
+        test.assertLess(
+            e_prev, 0.1 * e0, f"Compressed chain failed to buckle out of high-energy state: {e0} -> {e_prev}"
+        )
+        test.assertTrue(np.all(np.abs(q_final[1:-1, 1]) > 0.05), f"Chain failed to buckle laterally: {q_final}")
 
 
 @wp.kernel
@@ -8054,6 +8247,24 @@ add_function_test(
     TestSolverVBD,
     "test_spring_damping_is_axial",
     _spring_damping_is_axial,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_compressed_spring_hessian_is_psd",
+    _compressed_spring_hessian_is_psd,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_compressed_spring_vbd_step_stability",
+    _compressed_spring_vbd_step_stability,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_compressed_spring_chain_buckling",
+    _compressed_spring_chain_buckling,
     devices=devices,
 )
 add_function_test(
