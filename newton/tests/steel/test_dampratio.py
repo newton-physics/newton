@@ -228,9 +228,18 @@ def test_tendon_armature_is_rejected(test, device):
     split = fixed.replace('<body name="b" pos="0.4 0 0">', '</body><body name="b" pos="1 0 1">').replace(
         "</body></body></worldbody>", "</body></worldbody>"
     )
-    for name, case in (("fixed", fixed), ("spatial", spatial), ("across articulations", split)):
+    for name, case, kinematic in (
+        ("fixed", fixed, False),
+        ("spatial", spatial, False),
+        ("across articulations", split, False),
+        ("fixed, kinematic driven DOF", fixed, True),
+    ):
         with test.subTest(tendon=name):
             model = _model(case, device)
+            if kinematic:
+                flags = model.body_flags.numpy()
+                flags[0] |= int(newton.BodyFlags.KINEMATIC)
+                model.body_flags.assign(flags)
             with test.assertRaisesRegex(ValueError, "tendon 0's armature"):
                 SolverSteel(model)
             np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
@@ -238,20 +247,16 @@ def test_tendon_armature_is_rejected(test, device):
     model = _model(fixed.replace('kp="80" dampratio="1"', 'kp="80" kv="3"'), device)
     SolverSteel(model)
     np.testing.assert_allclose(model.joint_target_kd.numpy()[0], 3.0)
-    # So do a supplied gain, a mode that does not drive position and a kinematic DOF; only the gain consumes the ratio.
-    for name, edit, marker in (("supplied kd", "kd", -3.0), ("mode NONE", "mode", 1.0), ("kinematic", "flags", 1.0)):
+    # So do a supplied gain and a mode that does not drive position; only the gain consumes the ratio.
+    for name, edit, marker in (("supplied kd", "kd", -3.0), ("mode NONE", "mode", 1.0)):
         with test.subTest(case=name):
             model = _model(fixed, device)
             if edit == "kd":
                 model.joint_target_kd.assign(np.array([3.0, 0.0], dtype=np.float32))
-            elif edit == "mode":
+            else:
                 mode = model.joint_target_mode.numpy()
                 mode[0] = int(newton.JointTargetMode.NONE)
                 model.joint_target_mode.assign(mode)
-            else:
-                flags = model.body_flags.numpy()
-                flags[0] |= int(newton.BodyFlags.KINEMATIC)
-                model.body_flags.assign(flags)
             SolverSteel(model)
             np.testing.assert_array_equal(model.joint_target_kd.numpy(), [3.0 if edit == "kd" else 0.0, 0.0])
             test.assertEqual(float(model.mujoco.actuator_biasprm.numpy()[0, 2]), marker)
@@ -276,62 +281,25 @@ def test_inactive_joint_target_armature_is_ignored(test, device):
     np.testing.assert_allclose(models[0].joint_target_kd.numpy()[0], models[1].joint_target_kd.numpy()[0], rtol=1e-5)
 
 
-def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
-    """Resolve a drive pending on a kinematic DOF when a body notification makes the DOF dynamic."""
-    model = _model(_FLOATING, device)
-    flags = model.body_flags.numpy()
-    flags[1] |= int(newton.BodyFlags.KINEMATIC)
-    model.body_flags.assign(flags)
-    solver = SolverSteel(model)
-    test.assertEqual(float(model.joint_target_kd.numpy()[-1]), 0.0)
-    test.assertGreater(float(model.mujoco.actuator_biasprm.numpy()[0, 2]), 0.0)
-    flags[1] &= ~int(newton.BodyFlags.KINEMATIC)
-    model.body_flags.assign(flags)
-    # A failed resolution keeps the DOF pending, so the corrected retry resolves it.
-    ke = model.joint_target_ke.numpy().copy()
-    model.joint_target_ke.assign(-ke)
-    with test.assertRaisesRegex(ValueError, "joint_target_ke >= 0"):
-        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
-    test.assertEqual(float(model.joint_target_kd.numpy()[-1]), 0.0)
-    model.joint_target_ke.assign(ke)
-    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
-    expected = _native_kv(_FLOATING)[0]
-    np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], expected, rtol=1e-5)
-    np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -expected, rtol=1e-5)
+def test_kinematic_dof_resolves_at_construction(test, device):
+    """Resolve a drive on a kinematic DOF at construction like SolverMuJoCo, and keep it once the DOF is dynamic."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
 
-
-def test_rejected_retry_applies_the_rest_of_the_notification(test, device):
-    """Refresh armature and inertia for the new flags when the ratio of a DOF made dynamic is rejected."""
-    model = _model(_FLOATING, device)
-    flags = model.body_flags.numpy()
-    flags[1] |= int(newton.BodyFlags.KINEMATIC)
-    model.body_flags.assign(flags)
-    solver = SolverSteel(model)
-    flags[1] &= ~int(newton.BodyFlags.KINEMATIC)
-    model.body_flags.assign(flags)
-    armature = model.joint_armature.numpy()
-    armature[-1] = 0.03
-    model.joint_armature.assign(armature)
-    mass = model.body_mass.numpy()
-    mass[1] = 0.8
-    model.body_mass.assign(mass)
-    ke = model.joint_target_ke.numpy().copy()
-    model.joint_target_ke.assign(-ke)
-    solver._mass_update_requested.zero_()
-    changed = (
-        newton.ModelFlags.BODY_PROPERTIES
-        | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
-        | newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
-    )
-    with test.assertRaisesRegex(ValueError, "joint_target_ke >= 0"):
-        solver.notify_model_changed(changed)
-    np.testing.assert_array_equal(solver._mass_update_requested.numpy(), 1)
-    model.joint_target_ke.assign(ke)
-    fresh = SolverSteel(model)
-    np.testing.assert_array_equal(solver._joint_armature_device.numpy(), fresh._joint_armature_device.numpy())
-    for size in solver._size_groups:
-        np.testing.assert_array_equal(solver._R_by_size[size].numpy(), fresh._R_by_size[size].numpy())
-    np.testing.assert_array_equal(solver._body_I_m.numpy(), fresh._body_I_m.numpy())
+    expected = _native_kv(_CHAIN) * np.array([1.0, 4.0])
+    for order in ((SolverSteel, SolverMuJoCo), (SolverMuJoCo, SolverSteel)):
+        with test.subTest(first=order[0].__name__):
+            model = _model(_CHAIN, device)
+            flags = model.body_flags.numpy()
+            flags[0] |= int(newton.BodyFlags.KINEMATIC)
+            model.body_flags.assign(flags)
+            for solver_type in order:
+                solver = solver_type(model, **({"disable_contacts": True} if solver_type is SolverMuJoCo else {}))
+                np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
+            if isinstance(solver, SolverSteel):
+                flags[0] &= ~int(newton.BodyFlags.KINEMATIC)
+                model.body_flags.assign(flags)
+                solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+                np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
 
 
 def test_free_joint_target_stays_out_of_the_resolution(test, device):
@@ -387,15 +355,49 @@ def test_resolved_drive_steps_like_explicit_damping(test, device):
     np.testing.assert_allclose(results[0], results[1], atol=1e-6)
 
 
-def test_kinematic_root_is_held_fixed(test, device):
-    """Resolve against a kinematic root as if it were welded to the world."""
-    model = _model(_FLOATING, device)
+def test_kinematic_root_keeps_its_inertia_like_solver_mujoco(test, device):
+    """Resolve against a kinematic root's own inertia, and hold a massless one fixed, in either construction order."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    free = _native_kv(_FLOATING)[0]
+    fixed = _native_kv(_FLOATING.replace("<freejoint/>", ""))[0]
+    # A massless root with a massive body fixed to it keeps its inertia, as in SolverMuJoCo.
+    pad = _FLOATING.replace(
+        '<body name="child"',
+        '<body name="pad" pos="0 0 -0.2"><geom type="box" size="0.05 0.05 0.05" mass="2"/></body><body name="child"',
+    )
+    for name, xml, massless, expected in (
+        ("massive", _FLOATING, False, free),
+        ("massless", _FLOATING, True, fixed),
+        ("massless with a fixed body", pad, True, None),
+    ):
+        gains = []
+        for order in ((SolverSteel, SolverMuJoCo), (SolverMuJoCo, SolverSteel)):
+            with test.subTest(root=name, first=order[0].__name__):
+                model = _model(xml, device)
+                flags = model.body_flags.numpy()
+                flags[0] |= int(newton.BodyFlags.KINEMATIC)
+                model.body_flags.assign(flags)
+                if massless:
+                    mass, inertia = model.body_mass.numpy(), model.body_inertia.numpy()
+                    mass[0], inertia[0] = 0.0, 0.0
+                    model.body_mass.assign(mass)
+                    model.body_inertia.assign(inertia)
+                for solver_type in order:
+                    solver_type(model, **({"disable_contacts": True} if solver_type is SolverMuJoCo else {}))
+                    gains.append(float(model.joint_target_kd.numpy()[-1]))
+        np.testing.assert_allclose(gains, gains[0], rtol=1e-5)
+        if expected is not None:
+            np.testing.assert_allclose(gains[0], expected, rtol=1e-5)
+        else:
+            test.assertLess(gains[0], fixed * (1.0 - 1e-3))
+    # The root is kinematic in one world only; both worlds get the same gain.
+    model = _model(_FLOATING, device, worlds=2)
     flags = model.body_flags.numpy()
     flags[0] |= int(newton.BodyFlags.KINEMATIC)
     model.body_flags.assign(flags)
     SolverSteel(model)
-    fixed = _FLOATING.replace("<freejoint/>", "")
-    np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], _native_kv(fixed)[0], rtol=1e-5)
+    np.testing.assert_allclose(model.joint_target_kd.numpy().reshape(2, -1)[:, -1], free, rtol=1e-5)
 
 
 def test_authored_damping_wins(test, device):
@@ -480,7 +482,10 @@ for _name, _func in (
         test_resolves_at_the_reference_pose_like_solver_mujoco,
     ),
     ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
-    ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    (
+        "test_kinematic_root_keeps_its_inertia_like_solver_mujoco",
+        test_kinematic_root_keeps_its_inertia_like_solver_mujoco,
+    ),
     ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
     (
         "test_shared_target_damping_is_independent_of_solver_order",
@@ -499,11 +504,7 @@ for _name, _func in (
     ("test_tendon_armature_is_rejected", test_tendon_armature_is_rejected),
     ("test_negative_damping_is_not_saved", test_negative_damping_is_not_saved),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
-    ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
-    (
-        "test_rejected_retry_applies_the_rest_of_the_notification",
-        test_rejected_retry_applies_the_rest_of_the_notification,
-    ),
+    ("test_kinematic_dof_resolves_at_construction", test_kinematic_dof_resolves_at_construction),
     ("test_free_joint_target_stays_out_of_the_resolution", test_free_joint_target_stays_out_of_the_resolution),
     ("test_failed_construction_leaves_the_model_unchanged", test_failed_construction_leaves_the_model_unchanged),
     ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),

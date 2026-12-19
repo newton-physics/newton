@@ -1786,10 +1786,10 @@ class SolverSteel(SolverBase, CouplingInterface):
       update and clamps its impulse, which bounds the complete reaction.
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
-      does, from the joint-space inertia at MuJoCo's ``qpos0`` with kinematic DOFs held fixed.
+      does, from the physical joint-space inertia at MuJoCo's ``qpos0``: kinematic DOFs move with their
+      own inertia there, except those of a kinematic body without mass or inertia, which are held fixed.
       Gains on BALL DOFs are resolved for :class:`~newton.solvers.SolverMuJoCo` and not applied by
-      SolverSteel; neither solver drives a FREE joint, so its targets keep their ratio. A ratio left
-      pending on a kinematic DOF is resolved when a ``BODY_PROPERTIES`` notification makes that DOF dynamic.
+      SolverSteel; neither solver drives a FREE joint, so its targets keep their ratio.
       :attr:`~newton.Model.joint_armature` is applied. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
       integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
@@ -3372,7 +3372,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._has_prescribed_response = bool(np.any(self._model_plan.prescribed_articulation != 0))
         resolved_damping = self._resolve_joint_target_dampratio()
-        self._dampratio_pending_dofs = np.zeros(model.joint_dof_count, dtype=bool)
         # A body variant row can take a surface-velocity mesh after construction.
         self._has_surface_velocity = any(
             properties is not None and bool(np.any(properties.numpy() & int(MeshProperties.SURFACE_VELOCITY)))
@@ -3887,18 +3886,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         """The model's per-shape torsion radius [m], or ``None`` when it is not registered."""
         return self._namespaced_attribute("min_torsional_patch_radius")
 
-    def _resolve_joint_target_dampratio(
-        self, dynamic_dofs: np.ndarray | None = None
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    def _resolve_joint_target_dampratio(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Return ``(joint_target_kd, actuator_biasprm)`` with imported MJCF ``dampratio`` drives resolved, or ``None``.
 
         The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
         each driven DOF gets ``kd = 2 * dampratio * sqrt(ke / w)``, where ``w`` is the DOF's diagonal entry of the
-        inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``,
-        with kinematic DOFs held fixed. Consuming the selected row's placeholder (``biasprm[2] = -|kd|``) lets a later
-        solver keep these gains and respect subsequent ``joint_target_kd`` edits. ``dynamic_dofs`` limits the drives
-        resolved to those on the masked DOFs. The model is left unchanged; the caller publishes the result.
+        inverse joint-space inertia (including joint and joint-actuator armature) at MuJoCo's ``qpos0``.
+        Consuming the selected row's placeholder (``biasprm[2] = -|kd|``) lets a later solver keep these gains and
+        respect subsequent ``joint_target_kd`` edits. The model is left unchanged; the caller publishes the result.
         """
         model = self.model
         attrs = getattr(model, "mujoco", None)
@@ -3922,7 +3918,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         mode = model.joint_target_mode.numpy()
         ke = model.joint_target_ke.numpy().astype(np.float64)
         kd = model.joint_target_kd.numpy().copy()
-        kinematic = self._kinematic_dof_mask_host
 
         # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row,
         # and none on a FREE joint.
@@ -3939,8 +3934,6 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         drives: list[tuple[int, int, float]] = []
         for (dof, velocity), row in targets.items():
-            if dynamic_dofs is not None and not dynamic_dofs[dof]:
-                continue
             ratio = float(biasprm[row, 2])
             kp = float(gainprm[row, 0])
             # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
@@ -3953,6 +3946,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         tree_end = self._model_plan.articulation_joint_end
         joint_articulation = model.joint_articulation.numpy()
         joint_label = list(getattr(model, "joint_label", None) or ())
+        # As in SolverMuJoCo, kinematic DOFs keep their physical inertia, so the gains do not depend on body flags or
+        # on which solver is constructed first. A kinematic body that has no mass or inertia, counting the bodies fixed
+        # to it, has none to keep: SolverMuJoCo makes such a root a mocap body, so its DOFs are held fixed.
+        joint_parent, joint_child = model.joint_parent.numpy(), model.joint_child.numpy()
+        tree_joint = np.zeros(model.joint_count, dtype=bool)
+        for art in range(model.articulation_count):
+            tree_joint[int(articulation_start[art]) : int(tree_end[art])] = True
+        fixed = tree_joint & (joint_parent >= 0) & (model.joint_dof_dim.numpy().sum(axis=1) == 0)
+        weld_root = np.arange(model.body_count)
+        weld_root[joint_child[fixed]] = joint_parent[fixed]
+        while not np.array_equal(weld_root[weld_root], weld_root):
+            weld_root = weld_root[weld_root]
+        eps = np.finfo(np.float64).eps
+        inertia_min = np.linalg.eigvalsh(model.body_inertia.numpy().astype(np.float64)).min(axis=1)
+        group_has_mass = np.zeros(model.body_count, dtype=bool)
+        np.logical_or.at(group_has_mass, weld_root, (model.body_mass.numpy() > eps) & (inertia_min > eps))
+        dof_joint = np.searchsorted(joint_qd_start, np.arange(model.joint_dof_count), side="right") - 1
+        held = (self._kinematic_dof_mask_host != 0) & ~group_has_mass[weld_root[joint_child[dof_joint]]]
         # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
         # A free root's pose does not change the inertia its descendants' DOFs see.
         joint_q_start = model.joint_q_start.numpy()
@@ -4018,7 +4029,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dofs = [base_dof]
                 if joint_type[joint] == JointType.BALL:
                     dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
-                if any(not kinematic[d] and mode[d] == int(JointTargetMode.POSITION) and kd[d] == 0.0 for d in dofs):
+                if any(not held[d] and mode[d] == int(JointTargetMode.POSITION) and kd[d] == 0.0 for d in dofs):
                     driven.add(int(joint_articulation[joint]))
             driven.discard(-1)
             tendon_armature = tendon_armature.numpy()
@@ -4040,7 +4051,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     owners = set(joint_articulation[joints[joints >= 0]].tolist())
                 if not owners.isdisjoint(driven):
                     raise ValueError(f"SolverSteel: dampratio beside tendon {tendon}'s armature is not supported")
-        # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
+        # Per articulation: its first DOF and the diagonal of the inverse inertia over the DOFs not held fixed.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
         for row, base_dof, ratio in drives:
             joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
@@ -4051,7 +4062,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if art not in inverse_weight:
                 dof_start = int(joint_qd_start[int(articulation_start[art])])
                 dof_count = int(joint_qd_start[int(tree_end[art])]) - dof_start
-                dynamic = np.nonzero(kinematic[dof_start : dof_start + dof_count] == 0)[0]
+                dynamic = np.nonzero(~held[dof_start : dof_start + dof_count])[0]
                 w = np.full(dof_count, np.inf)
                 if dynamic.shape[0]:
                     h = mass_matrix[art][np.ix_(dynamic, dynamic)]
@@ -4072,7 +4083,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dofs = range(int(joint_qd_start[joint]), int(joint_qd_start[joint + 1]))
             consumed_dof = None
             for dof in dofs:
-                if kinematic[dof] or mode[dof] != int(JointTargetMode.POSITION):
+                if held[dof] or mode[dof] != int(JointTargetMode.POSITION):
                     continue
                 consumed_dof = dof
                 if kd[dof] != 0.0:
@@ -4090,7 +4101,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if not damping <= float(np.finfo(np.float32).max):
                     raise ValueError(f"SolverSteel: dampratio on {name} gives damping {damping}, outside float32")
                 kd[dof] = damping
-            # Consume the placeholder after any dynamic position axis, the last one winning as in SolverMuJoCo,
+            # Consume the placeholder after any position axis not held fixed, the last one winning as in SolverMuJoCo,
             # so a later solver keeps subsequent joint_target_kd edits; it stays nonpositive for either kd sign.
             if consumed_dof is not None:
                 biasprm[row, 2] = -abs(float(kd[consumed_dof]))
@@ -4168,9 +4179,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         transforms, is read every step; with ``reuse_kinematics`` on, a gravity change reaches the
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
-        again; reconstruct the solver in that case. Body notifications resolve imported ``dampratio`` drives
-        left pending on DOFs that became dynamic, as construction does, after applying every other update; a
-        rejected ratio stays pending for the next body notification. They also re-read the rigid-body velocity
+        again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
         limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
         solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
@@ -4244,11 +4253,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The carried kinematics and inverse-dynamics terms read these properties.
             self._fk_id_valid.zero_()
         if flags & ModelFlags.BODY_PROPERTIES:
-            was_kinematic = self._kinematic_dof_mask_host
             self._update_kinematic_state()
-            # DOFs that became dynamic stay pending until a resolution succeeds, so a corrected retry resolves them.
-            self._dampratio_pending_dofs |= (was_kinematic != 0) & (self._kinematic_dof_mask_host == 0)
-            self._dampratio_pending_dofs &= self._kinematic_dof_mask_host == 0
         if flags & (ModelFlags.BODY_PROPERTIES | dof_inertial):
             self._update_effective_armature()
             self._mass_update_requested.fill_(1)
@@ -4304,13 +4309,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             | ModelFlags.SHAPE_PROPERTIES
         ):
             self._clear_warmstart_history(world_mask)
-        # Resolve after every other refresh, so a rejected ratio leaves the solver consistent with the new flags.
-        if flags & ModelFlags.BODY_PROPERTIES and self._dampratio_pending_dofs.any():
-            resolved_damping = self._resolve_joint_target_dampratio(self._dampratio_pending_dofs)
-            if resolved_damping is not None:
-                self.model.joint_target_kd.assign(resolved_damping[0])
-                self.model.mujoco.actuator_biasprm.assign(resolved_damping[1])
-            self._dampratio_pending_dofs[:] = False
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
         shape_status = None
