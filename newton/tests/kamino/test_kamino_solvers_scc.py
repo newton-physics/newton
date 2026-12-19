@@ -2949,6 +2949,7 @@ class TestSCCSolver(NewtonTestCase):
         np.testing.assert_array_equal(v_plus_after[1], np.zeros_like(v_plus_after[1]))
 
     def test_12_scc_opening_contact_releases_warmstarted_force(self):
+        """Discard a warm-started normal force on a matched, opening contact."""
         radius = 0.1
         separation = 0.005
         gap = 0.03
@@ -2993,9 +2994,12 @@ class TestSCCSolver(NewtonTestCase):
             ),
         )
         config.dynamics.cull_unreachable_contacts = False
-        solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 8))
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest", contact_matching_pos_threshold=0.01)
+        contacts = pipeline.contacts()
+        solver = SolverKamino(model, config=config)
 
-        solver.step(state_0, state_1, control=None, contacts=None, dt=1e-3)
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control=None, contacts=contacts, dt=1e-3)
         self.assertEqual(int(solver._contacts_kamino.model_active_contacts.numpy()[0]), 1)
 
         cache = solver._solver_kamino._ws_contacts.cache
@@ -3008,7 +3012,18 @@ class TestSCCSolver(NewtonTestCase):
         velocity[:, :] = 0.0
         cache.velocity.assign(velocity)
 
-        solver.step(state_1, state_0, control=None, contacts=None, dt=1e-3)
+        backend = solver._solver_kamino.solver_fd
+        warmstart = backend.warmstart
+
+        def check_restored_reaction(*, contacts, **kwargs):
+            self.assertAlmostEqual(float(contacts.reaction.numpy()[0, 2]), 10000.0, delta=0.01)
+            warmstart(contacts=contacts, **kwargs)
+
+        pipeline.collide(state_1, contacts)
+        with mock.patch.object(backend, "warmstart", side_effect=check_restored_reaction) as probe:
+            solver.step(state_1, state_0, control=None, contacts=contacts, dt=1e-3)
+        probe.assert_called_once()
+        self.assertEqual(int(solver._contacts_kamino.data.matched_slots.numpy()[0]), 0)
 
         contact_count = int(solver._contacts_kamino.model_active_contacts.numpy()[0])
         gaps = solver._contacts_kamino.gapfunc.numpy()[:contact_count, 3]

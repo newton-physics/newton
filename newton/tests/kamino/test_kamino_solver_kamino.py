@@ -1256,13 +1256,16 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
     def test_moreau_settles_with_owned_pipeline(self):
         """Settle the sphere on the ground when Moreau-Jean owns the pipeline."""
         model = self._make_model()
-        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model))
+        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model, contact_matching="latest"))
         self.assertIsInstance(solver._solver_kamino._integrator, IntegratorMoreauJean)
         state_in, state_out = model.state(), model.state()
         for _ in range(200):
             solver.step(state_in, state_out, None, None, 0.005)
             state_in, state_out = state_out, state_in
         self.assertAlmostEqual(float(state_in.body_q.numpy()[0, 2]), 0.1, delta=1e-4)
+        contacts = solver._contacts_kamino
+        count = int(contacts.model_active_contacts.numpy()[0])
+        self.assertTrue(np.any(contacts.data.matched_slots.numpy()[:count] >= 0))
 
     def test_collision_schedules(self):
         """Support user-driven detection and reject unsupported schedules and inputs."""
@@ -2411,6 +2414,118 @@ class TestSolverKaminoImpl(NewtonTestCase):
 
         # Check that state was correctly preserved or reset based on mask
         assert_states_close_masked(model, state_n, state_n_reset_ref, state_n_stepped_ref, world_mask)
+
+    def test_pipeline_matching_dispatch(self):
+        """Use pipeline misses only for positional container warm starts that opt in."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        builder.add_ground_plane()
+        model = builder.finalize(device=self.default_device)
+        for mode, method, use_matching, pipeline_mode, expect_map in (
+            ("containers", "key_and_position", True, "latest", True),
+            ("containers", "key_and_position", False, "latest", False),
+            ("containers", "key_and_position", True, "disabled", False),
+            ("containers", "geom_pair_net_force", True, "latest", False),
+            ("internal", "key_and_position", True, "latest", False),
+            ("none", "key_and_position", True, "latest", False),
+        ):
+            with self.subTest(mode=mode, method=method, use_matching=use_matching, pipeline_mode=pipeline_mode):
+                config = SolverKamino.Config()
+                config.padmm.warmstart_mode = mode
+                config.padmm.contact_warmstart_method = method
+                solver = SolverKamino(model, config=config, use_pipeline_contact_matching=use_matching)
+                pipeline = newton.CollisionPipeline(model, contact_matching=pipeline_mode)
+                contacts = pipeline.contacts()
+                state_in, state_out = model.state(), model.state()
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, 1e-3)
+                self.assertEqual(solver._contacts_kamino.data.matched_slots is not None, expect_map)
+                if mode != "containers":
+                    continue
+
+                # Keep the point stationary so Kamino's position search succeeds even on a pipeline miss.
+                pipeline.collide(state_in, contacts)
+                if contacts.rigid_contact_match_index is not None:
+                    contacts.rigid_contact_match_index.fill_(-1)
+                native = solver._contacts_kamino
+                solver._convert_newton_contacts(state_in, contacts, native, 1e-3)
+                impl = solver._solver_kamino
+                impl._ws_contacts.warmstart(impl._model, impl._data, native)
+                reaction = native.reaction.numpy()[0, 2]
+                if expect_map:
+                    self.assertEqual(reaction, 0.0)
+                else:
+                    self.assertGreater(reaction, 0.0)
+
+    def test_pipeline_match_history(self):
+        """Preserve pipeline match history across selective resets and invalidate skipped or failed solves."""
+        single = newton.ModelBuilder()
+        body = single.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+        single.add_shape_sphere(body, radius=0.1)
+        single.add_ground_plane()
+        builder = newton.ModelBuilder()
+        builder.replicate(single, 2)
+        model = builder.finalize(device=self.default_device)
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+        contacts = pipeline.contacts()
+        solver = SolverKamino(model)
+        state_in, state_out = model.state(), model.state()
+
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, 1e-3)
+        solver.reset(
+            state_out,
+            # The final mask entry selects the global world, which Kamino ignores.
+            world_mask=wp.array([True] + [False] * model.world_count, dtype=wp.bool, device=model.device),
+            config=SolverKamino.ResetConfig.preserve(),
+        )
+
+        # Check the warm start itself using the collision generation already solved by Kamino.
+        # Only the reset world's cached reaction should be invalidated.
+        native = solver._contacts_kamino
+        self.assertEqual(int(native.model_active_contacts.numpy()[0]), 2)
+        solver._contact_match_map.resolve(contacts, native)
+        impl = solver._solver_kamino
+        impl._ws_contacts.warmstart(impl._model, impl._data, native)
+        world = native.wid.numpy()[:2]
+        reaction = native.reaction.numpy()[:2, 2]
+        self.assertEqual(float(reaction[world == 0].item()), 0.0)
+        self.assertGreater(float(reaction[world == 1].item()), 0.0)
+
+        # Matches from a collision pass that Kamino skipped cannot index its solved reactions.
+        pipeline.collide(state_out, contacts)
+        pipeline.collide(state_out, contacts)
+        solver.step(state_out, state_in, None, contacts, 1e-3)
+        count = int(native.model_active_contacts.numpy()[0])
+        self.assertGreater(count, 0)
+        np.testing.assert_array_equal(native.data.matched_slots.numpy()[:count], -1)
+
+        def collide_after_solve(_solver, _state_in, _state_out, _control, _contacts):
+            # The first collision pass is skipped by the solver.
+            pipeline.collide(state_out, contacts)
+            pipeline.collide(state_out, contacts)
+
+        with mock.patch.object(solver._solver_kamino, "_post_step_cb", collide_after_solve):
+            solver.step(state_in, state_out, None, contacts, 1e-3)
+        solver.step(state_out, state_in, None, contacts, 1e-3)
+        count = int(native.model_active_contacts.numpy()[0])
+        self.assertGreater(count, 0)
+        np.testing.assert_array_equal(native.data.matched_slots.numpy()[:count], -1)
+
+        def fail_after_solve(*_args):
+            raise RuntimeError("post-step callback failed")
+
+        with (
+            mock.patch.object(solver._solver_kamino, "_post_step_cb", fail_after_solve),
+            self.assertRaisesRegex(RuntimeError, "post-step callback failed"),
+        ):
+            solver.step(state_in, state_out, None, contacts, 1e-3)
+        # Retry with fresh input and the same contacts, whose old slot map is no longer usable.
+        solver.step(model.state(), state_out, None, contacts, 1e-3)
+        count = int(native.model_active_contacts.numpy()[0])
+        self.assertGreater(count, 0)
+        np.testing.assert_array_equal(native.data.matched_slots.numpy()[:count], -1)
 
     def test_10_reset_warmstarting_for_select_worlds(self):
         """Test resetting the contacts warmstarting cache for select worlds."""

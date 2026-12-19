@@ -482,6 +482,16 @@ class SolverKaminoImpl(SolverBase):
         return self._metrics
 
     @property
+    def uses_positional_contact_warmstart(self) -> bool:
+        """Return whether the selected warm starter looks up individual contact points."""
+        return self._ws_contacts is not None and self._contact_warmstart_method in (
+            WarmstarterContacts.Method.KEY_AND_POSITION,
+            WarmstarterContacts.Method.KEY_AND_POSITION_WITH_NET_FORCE_BACKUP,
+            WarmstarterContacts.Method.KEY_AND_POSITION_WITH_TANGENTIAL_NET_FORCE,
+            WarmstarterContacts.Method.KEY_AND_POSITION_WITH_NET_FORCE_BACKUP_AND_TANGENTIAL_NET_FORCE,
+        )
+
+    @property
     def cull_unreachable_contacts(self) -> bool:
         """
         Returns whether the speculative contacts that cannot close their gap within the step are culled.

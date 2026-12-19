@@ -1042,6 +1042,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         config: Config | None = None,
         *,
         collision_pipeline: CollisionPipeline | None = None,
+        use_pipeline_contact_matching: bool = True,
     ):
         """
         Constructs a Kamino solver for the given model and optional configurations.
@@ -1059,6 +1060,11 @@ class SolverKamino(SolverBase, CouplingInterface):
                 Optional Newton collision pipeline owned and run by the solver inside
                 :meth:`step`: at the start of the step with the ``"euler"`` integrator,
                 and at the mid-point with ``"moreau"``.
+            use_pipeline_contact_matching:
+                Use pipeline matches for positional contact warm starts when available.
+                Set to ``False`` to retain Kamino's position search while other consumers
+                use pipeline matching. Applies only to positional container warm starts;
+                the configured force redistribution and fallback strategies still apply.
 
         Raises:
             ValueError: If the ``"moreau"`` integrator is selected without ``collision_pipeline``.
@@ -1165,6 +1171,17 @@ class SolverKamino(SolverBase, CouplingInterface):
             config=self._config,
             midpoint_detection=midpoint_detection,
         )
+
+        self._contact_match_map = None
+        if (
+            self._contacts_kamino is not None
+            and use_pipeline_contact_matching
+            and self._solver_kamino.uses_positional_contact_warmstart
+            and (collision_pipeline is None or collision_pipeline.contact_matching != "disabled")
+        ):
+            self._contact_match_map = self._kamino.ContactMatchMap(
+                model.device, self._contacts_kamino.model_max_contacts_host, rigid_contact_max
+            )
 
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
             from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
@@ -1490,6 +1507,11 @@ class SolverKamino(SolverBase, CouplingInterface):
         non-``None`` contacts (for example, populated by :meth:`~newton.CollisionPipeline.collide`)
         are converted to Kamino's internal format and used directly.
 
+        Positional contact warm starts use :attr:`Contacts.rigid_contact_match_index` when the
+        pipeline enables matching and ``use_pipeline_contact_matching`` is true. Otherwise
+        Kamino searches by position. The configured warm-start strategy still controls
+        force redistribution.
+
         Args:
             state_in: The input state.
             state_out: The output state.
@@ -1534,6 +1556,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                     "SolverKamino with the 'moreau' integrator detects contacts at the mid-point of every step and "
                     "does not support collision_frequency_type NONE; use PRE_INIT."
                 )
+        self._contact_stream = 0
         midpoint_detector = None
         if self._pipeline_detector is not None:
             midpoint_detector = self._pipeline_detector
@@ -1582,12 +1605,17 @@ class SolverKamino(SolverBase, CouplingInterface):
                 body_parent_f=body_parent_f,
             )
         except BaseException:
+            if self._contact_match_map is not None:
+                # The reaction cache may already contain rows from the failed step.
+                self._contact_match_map.update(self._contacts_kamino, 0)
             self._kamino.convert_body_com_to_origin(
                 body_com=self._model_kamino.bodies.i_r_com_i,
                 body_q_com=state_in_kamino.q_i,
                 body_q=state_in_kamino.q_i,
             )
             raise
+        if self._contact_match_map is not None:
+            self._contact_match_map.update(self._contacts_kamino, self._contact_stream)
         if midpoint_detector is not None:
             midpoint_detector.rebase_to_input()
 
@@ -1640,6 +1668,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             dt=dt,
             deterministic=self._deterministic == wp.DeterministicMode.RUN_TO_RUN,
         )
+
+        # Moreau detects at the midpoint, so resolve only once conversion has produced the row map.
+        if self._contact_match_map is not None:
+            self._contact_stream = self._contact_match_map.resolve(contacts_in, contacts_out)
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
