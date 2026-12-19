@@ -899,10 +899,18 @@ python -m newton.examples --describe robot_omniwheel
         <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_diffsim_anymal_backflip.jpg" alt="DiffSim Anymal Backflip">
       </a>
     </td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/diffsim/example_diffsim_vbd_beam.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_diffsim_vbd_beam.jpg" alt="DiffSim VBD Beam">
+      </a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">
       <code>python -m newton.examples diffsim_anymal_backflip</code>
+    </td>
+    <td align="center" width="33%">
+      <code>python -m newton.examples diffsim_vbd_beam</code>
     </td>
   </tr>
   <tr>
