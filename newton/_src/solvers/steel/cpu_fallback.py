@@ -119,6 +119,7 @@ def pgs_solve_mf_gs_cpu(
     world_row_parent: wp.array2d[int],
     has_drive_rows: int,
     fuse_vel_limits: int,
+    stateless_velocity_limits: int,
     drive_target_vel_bias: wp.array2d[float],
     drive_vel_multiplier: wp.array2d[float],
     drive_impulse_multiplier: wp.array2d[float],
@@ -391,13 +392,20 @@ def pgs_solve_mf_gs_cpu(
                 denom = world_diag[world, i]
                 if denom <= 0.0:
                     continue
-                # Stateless projection onto the velocity box: each visit applies only the
-                # impulse needed for the current overshoot.
                 residual = _dense_dot(J_world, world, i, v_scratch, D) + rhs_bias[world, i]
                 delta_impulse = float(0.0)
-                if residual < 0.0:
-                    delta_impulse = -residual / denom
-                world_impulses[world, i] = delta_impulse
+                if stateless_velocity_limits != 0:
+                    # Stateless projection onto the velocity box: each visit applies only the
+                    # impulse needed for the current overshoot.
+                    if residual < 0.0:
+                        delta_impulse = -residual / denom
+                    world_impulses[world, i] = delta_impulse
+                else:
+                    # Unrelaxed projection of the accumulated impulse, which a satisfied row releases.
+                    old_impulse = world_impulses[world, i]
+                    new_impulse = wp.max(old_impulse - residual / denom, 0.0)
+                    delta_impulse = new_impulse - old_impulse
+                    world_impulses[world, i] = new_impulse
                 if delta_impulse != 0.0:
                     changed = 1
                     _dense_apply(Y_world, world, i, delta_impulse, v_scratch, D)
@@ -427,9 +435,15 @@ def pgs_solve_mf_gs_cpu(
                 dof_b = mf_dof_b[world, i]
                 residual = _mf_dot(mf_J_a, mf_J_b, world, i, dof_a, dof_b, v_scratch) + mf_rhs[world, i]
                 delta_impulse = float(0.0)
-                if residual < 0.0:
-                    delta_impulse = -residual * mf_diag
-                mf_impulses[world, i] = delta_impulse
+                if stateless_velocity_limits != 0:
+                    if residual < 0.0:
+                        delta_impulse = -residual * mf_diag
+                    mf_impulses[world, i] = delta_impulse
+                else:
+                    old_impulse = mf_impulses[world, i]
+                    new_impulse = wp.max(old_impulse - residual * mf_diag, 0.0)
+                    delta_impulse = new_impulse - old_impulse
+                    mf_impulses[world, i] = new_impulse
                 if delta_impulse != 0.0:
                     changed = 1
                     _mf_apply(mf_MiJt_a, mf_MiJt_b, world, i, dof_a, dof_b, delta_impulse, v_scratch)

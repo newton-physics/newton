@@ -32,7 +32,7 @@ from newton._src.solvers.steel.kernels import (
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
-from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING, _trajectory, _tree
+from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING, _build_four_bar, _trajectory, _tree
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -1257,6 +1257,192 @@ for _name, _func in (
     ("test_fused_clamp_holds_limit_through_impact", test_fused_clamp_holds_limit_through_impact),
 ):
     add_function_test(TestSteelFusedVelocityLimitOrdering, _name, _func, devices=devices)
+
+
+# A slider pushing a row of boxes: masses [kg] of the slider, two light boxes and the heavy box.
+PUSHED_MASSES = (1.0, 0.5, 0.5, 3.0)
+
+
+def _pushed_boxes_model(device, limited: str):
+    """A prismatic slider behind three free boxes 1 mm apart along +x, frictionless and weightless.
+
+    ``limited="joint"`` limits the slider's joint speed to 1 m/s; ``limited="free_body"`` limits the first box's
+    linear speed to 1 m/s instead.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0, margin=0.0, gap=0.01)
+    half = 0.1
+    slider = builder.add_link(mass=PUSHED_MASSES[0], inertia=wp.mat33(np.eye(3) * 0.01))
+    builder.add_shape_box(slider, hx=half, hy=half, hz=half, cfg=cfg)
+    joint = builder.add_joint_prismatic(
+        -1, slider, axis=(1.0, 0.0, 0.0), armature=0.0, velocity_limit=1.0 if limited == "joint" else None
+    )
+    builder.add_articulation([joint])
+    for k, mass in enumerate(PUSHED_MASSES[1:]):
+        attributes = {"steel:rigid_body_max_linear_velocity": 1.0} if limited == "free_body" and k == 0 else {}
+        body = builder.add_body(
+            xform=wp.transform(((k + 1) * (2.0 * half + 1.0e-3), 0.0, 0.0), wp.quat_identity()),
+            mass=mass,
+            inertia=wp.mat33(np.eye(3) * 0.01),
+            custom_attributes=attributes,
+        )
+        builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
+    return builder.finalize(device=device)
+
+
+def _push_boxes(device, limited: str, v_hat: float, **options):
+    """Step once from rest with the force that gives the slider ``v_hat`` [m/s] before the solve.
+
+    Returns the x velocities [m/s] of the slider and the boxes and the net x impulse [N s] of the velocity-limit rows
+    as the solver stores it.
+    """
+    model = _pushed_boxes_model(device, limited)
+    # A separated contact keeps its approach bound; the speculative bias would let the 1 mm gap close for free.
+    solver = SolverSteel(
+        model,
+        enable_joint_velocity_limits=limited == "joint",
+        contact_speculative_scale=0.0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        **options,
+    )
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    dt = 1.0 / 60.0
+    force = control.joint_f.numpy()
+    force[0] = v_hat * PUSHED_MASSES[0] / dt
+    control.joint_f.assign(force)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_0, contacts)
+    solver.step(state_0, state_1, control, contacts, dt)
+    velocity = np.array([state_1.joint_qd.numpy()[0], *state_1.body_qd.numpy()[1:, 0]], dtype=np.float64)
+    if limited == "joint":
+        slots, signs = solver._velocity_limit_slot.numpy()[:2], solver._velocity_limit_sign.numpy()[:2]
+        impulses = solver._impulses.numpy()[0]
+    else:
+        # The first box is the first free body; its linear x rows are the first two of its twelve.
+        slots = solver._rigid_velocity_limit_slot.numpy()[:2]
+        signs = solver._rigid_velocity_limit_sign.numpy()[:2]
+        impulses = solver._mf_impulses.numpy()[0]
+    limit_impulse = sum(float(signs[k]) * float(impulses[slots[k]]) for k in range(2) if slots[k] >= 0)
+    return velocity, limit_impulse
+
+
+_PUSH_ROUTES = {
+    "gauss_seidel": {},
+    "nesterov": {"nesterov_momentum": True},
+    "colored_propagation": {"solve_mode": "colored", "articulated_contact_response": "propagation"},
+    "phased": {"row_schedule": "phased"},
+}
+
+
+def _push_routes(device):
+    return {"cpu": {}} if device.is_cpu else _PUSH_ROUTES
+
+
+def test_velocity_limit_is_released_when_contacts_slow_the_dof(test, device):
+    """Release a velocity-limit impulse once contacts slow the limited DOF below its limit.
+
+    The slider's predicted speed is 4 m/s. The first sweep stops it against the first box only (4 / 1.5 m/s), and that
+    box against the second (4 / 2 m/s), so the slider and the first box are still past the 1 m/s limit when the limit
+    row (on either) acts, before the heavy box takes its share. The step's solution is every body leaving together at
+    4 / 5 = 0.8 m/s with an idle limit (momentum is conserved). A limit that keeps its early correction instead
+    removes that momentum for good, on every route.
+    """
+    for limited in ("joint", "free_body"):
+        for route, options in _push_routes(device).items():
+            with test.subTest(limited=limited, route=route):
+                velocity, limit_impulse = _push_boxes(device, limited, 4.0, iterations=256, **options)
+                np.testing.assert_allclose(velocity, 0.8, atol=1.0e-4)
+                test.assertAlmostEqual(limit_impulse, 0.0, delta=1.0e-5)
+
+
+def test_velocity_limit_impulse_balances_the_step(test, device):
+    """Account for the step's momentum change with the velocity-limit impulse the solver stores.
+
+    With a predicted slider speed of 8 m/s every body leaves together at the 1 m/s limit, and the limit carries
+    ``8 - 5 * 1 = 3`` N s: ``sum m v = m_slider v_hat + J^T lambda``, the only external impulse along x. A row that
+    stores only its last correction reported no impulse here.
+    """
+    masses = np.array(PUSHED_MASSES)
+    for limited in ("joint", "free_body"):
+        for route, options in _push_routes(device).items():
+            with test.subTest(limited=limited, route=route):
+                velocity, limit_impulse = _push_boxes(device, limited, 8.0, iterations=256, **options)
+                np.testing.assert_allclose(velocity, 1.0, atol=1.0e-4)
+                test.assertAlmostEqual(limit_impulse, -3.0, delta=1.0e-3)
+                # Nesterov's float32 velocity extrapolation drifts from the impulses by ~1e-4 N s here.
+                test.assertAlmostEqual(float(masses @ velocity), 8.0 + limit_impulse, delta=1.0e-3)
+
+
+def test_velocity_limits_converge_to_the_constrained_step_of_a_four_bar(test, device):
+    """Converge the velocity limits of a closed four-bar in the air to its velocity-bounded step.
+
+    The crank drive pulls the four-bar hard enough that every hinge reaches its 1 rad/s limit, but the first sweep's
+    unconverged loop closure moves the hinges at other rates, so each limit row acts on a transient. The step's own
+    rows certify its solution after any iteration count: the closure rows hold, every limit holds with a nonnegative
+    impulse that is zero unless its limit is reached, and ``v - v_hat = H^-1 J^T lambda`` over all rows (KKT of the
+    convex step). Limits that keep only their last correction end the hinges at the limit, but leave about 7 rad/s of
+    velocity change that no stored impulse accounts for, at 8 through 256 iterations.
+    """
+    for iterations in (8, 32, 256):
+        with test.subTest(iterations=iterations):
+            model = _build_four_bar().finalize(device=device)
+            qd_start = model.joint_qd_start.numpy()
+            hinges = [int(qd_start[j]) for j in np.flatnonzero(model.joint_type.numpy() == int(JointType.REVOLUTE))]
+            limits = model.joint_velocity_limit.numpy()
+            limits[hinges] = 1.0
+            model.joint_velocity_limit.assign(limits)
+            solver = SolverSteel(
+                model,
+                iterations=iterations,
+                enable_joint_velocity_limits=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            )
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            control = model.control()
+            target = control.joint_target_q.numpy()
+            target[0] = 1.5
+            control.joint_target_q.assign(target)
+            solver.step(state_0, state_1, control, None, 1.0 / 120.0)
+            np.testing.assert_allclose(np.abs(state_1.joint_qd.numpy()[hinges]), 1.0, atol=1.0e-5)
+            count = int(solver._constraint_count.numpy()[0])
+            kinds = solver._row_type.numpy()[0, :count]
+            impulses = solver._impulses.numpy()[0, :count].astype(np.float64)
+            dofs = solver._world_dof_indices.numpy()[0]
+            dofs = dofs[dofs >= 0]
+            J = solver._J_world.numpy()[0, :count, : dofs.size].astype(np.float64)
+            Y = solver._Y_world.numpy()[0, :count, : dofs.size].astype(np.float64)
+            v = solver._v_out.numpy()[dofs].astype(np.float64)
+            v_hat = solver._v_hat.numpy()[dofs].astype(np.float64)
+            residual = J @ v + solver._rhs.numpy()[0, :count]
+            limit = kinds == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+            test.assertEqual(int(limit.sum()), 6)
+            test.assertLess(float(np.abs(residual[~limit]).max()), 1.0e-5)
+            test.assertGreater(float(residual[limit].min()), -1.0e-5)
+            test.assertGreaterEqual(float(impulses[limit].min()), 0.0)
+            test.assertLess(float(np.abs(impulses[limit] * residual[limit]).max()), 1.0e-6)
+            np.testing.assert_allclose(v - v_hat, Y.T @ impulses, atol=1.0e-4 * float(np.abs(v - v_hat).max()))
+
+
+class TestSteelReleasableVelocityLimits(unittest.TestCase):
+    pass
+
+
+for _func in (
+    test_velocity_limit_is_released_when_contacts_slow_the_dof,
+    test_velocity_limit_impulse_balances_the_step,
+):
+    add_function_test(TestSteelReleasableVelocityLimits, _func.__name__, _func, devices=get_test_devices())
+add_function_test(
+    TestSteelReleasableVelocityLimits,
+    test_velocity_limits_converge_to_the_constrained_step_of_a_four_bar.__name__,
+    test_velocity_limits_converge_to_the_constrained_step_of_a_four_bar,
+    devices=devices,
+)
 
 
 DT = 1.0 / 120.0
