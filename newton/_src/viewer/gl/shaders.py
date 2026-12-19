@@ -1017,6 +1017,7 @@ in vec3 Facing[2];
 out vec3 lineColor;
 flat out float Detail;
 out float LineDepth;
+noperspective out float InverseDepth;
 
 uniform float inv_asp_ratio;
 uniform float line_width;
@@ -1058,19 +1059,19 @@ void main()
     vec3 color = selected ? vec3(1.0, 0.45, 0.08) : 0.5 * (vertexColor[0] + vertexColor[1]);
     vec2 xy = 0.5 * line_width * (selected ? 1.8 : 1.0) * right;
 
-    gl_Position = vec4(s_ndc - xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w;
+    gl_Position = vec4(s_ndc - xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w; InverseDepth = 1.0 / s.w;
     EmitVertex();
-    gl_Position = vec4(e_ndc + xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w;
+    gl_Position = vec4(e_ndc + xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w; InverseDepth = 1.0 / e.w;
     EmitVertex();
-    gl_Position = vec4(s_ndc + xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w;
+    gl_Position = vec4(s_ndc + xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w; InverseDepth = 1.0 / s.w;
     EmitVertex();
     EndPrimitive();
 
-    gl_Position = vec4(s_ndc - xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w;
+    gl_Position = vec4(s_ndc - xy, s_depth, 1); lineColor = color; Detail = detail; LineDepth = s.w; InverseDepth = 1.0 / s.w;
     EmitVertex();
-    gl_Position = vec4(e_ndc - xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w;
+    gl_Position = vec4(e_ndc - xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w; InverseDepth = 1.0 / e.w;
     EmitVertex();
-    gl_Position = vec4(e_ndc + xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w;
+    gl_Position = vec4(e_ndc + xy, e_depth, 1); lineColor = color; Detail = detail; LineDepth = e.w; InverseDepth = 1.0 / e.w;
     EmitVertex();
     EndPrimitive();
 }
@@ -1079,12 +1080,27 @@ void main()
 wireframe_fragment_shader = """
 #version 330 core
 in vec3 lineColor;
+noperspective in float InverseDepth;
 out vec4 FragColor;
 
 uniform float alpha;
+uniform sampler2D scene_depth;
+uniform bool use_scene_depth;
+uniform vec2 viewport_size;
 
 void main()
 {
+    if (use_scene_depth) {
+        vec2 uv = gl_FragCoord.xy / max(viewport_size, vec2(1.0));
+        uv.y = 1.0 - uv.y;
+        float linear_depth = texture(scene_depth, uv).r;
+        if (linear_depth > 0.0) {
+            // Compare camera-space depths so tolerance stays bounded at distance.
+            float tolerance = clamp(2e-5 * linear_depth, 1e-4, 0.01);
+            if (1.0 / InverseDepth > linear_depth + tolerance)
+                discard;
+        }
+    }
     FragColor = vec4(lineColor, alpha);
 }
 """
@@ -1141,6 +1157,9 @@ class ShaderLine(ShaderGL):
             self.loc_adaptive = self._get_uniform_location("adaptive_height")
             self.loc_selected_line = self._get_uniform_location("selected_line")
             self.loc_alpha = self._get_uniform_location("alpha")
+            self.loc_scene_depth = self._get_uniform_location("scene_depth")
+            self.loc_use_scene_depth = self._get_uniform_location("use_scene_depth")
+            self.loc_viewport_size = self._get_uniform_location("viewport_size")
             self.loc_fade_distance = self._get_uniform_location("fade_distance")
 
     def update_frame(
@@ -1150,6 +1169,8 @@ class ShaderLine(ShaderGL):
         inv_asp_ratio: float,
         line_width: float = 0.003,
         alpha: float = 0.7,
+        scene_depth_texture_unit: int | None = None,
+        viewport_size: tuple[int, int] = (1, 1),
     ):
         """Set per-frame uniforms (call once before rendering all wireframe shapes)."""
         self._gl.glUniformMatrix4fv(self.loc_view, 1, self._gl.GL_FALSE, arr_pointer(view_matrix))
@@ -1157,6 +1178,9 @@ class ShaderLine(ShaderGL):
         self._gl.glUniform1f(self.loc_inv_asp_ratio, float(inv_asp_ratio))
         self._gl.glUniform1f(self.loc_line_width, float(line_width))
         self._gl.glUniform1f(self.loc_alpha, float(alpha))
+        self._gl.glUniform1i(self.loc_scene_depth, int(scene_depth_texture_unit or 0))
+        self._gl.glUniform1i(self.loc_use_scene_depth, scene_depth_texture_unit is not None)
+        self._gl.glUniform2f(self.loc_viewport_size, float(viewport_size[0]), float(viewport_size[1]))
         self._gl.glUniform1f(self.loc_adaptive, 0.0)
         self._gl.glUniform1f(self.loc_fade_distance, 0.0)
         self._gl.glUniform1i(self.loc_selected_line, -1)
@@ -1174,6 +1198,7 @@ layout (triangle_strip, max_vertices = 9) out;
 
 in vec3 vertexColor[2];
 out vec3 lineColor;
+noperspective out float InverseDepth;
 
 uniform float inv_asp_ratio;
 uniform float line_width;
@@ -1194,6 +1219,8 @@ void main()
     vec2 e_ndc = e.xy / e.w;
     float s_depth = s.z / s.w;
     float e_depth = e.z / e.w;
+    float s_inv_depth = 1.0 / s.w;
+    float e_inv_depth = 1.0 / e.w;
 
     // Work in screen space (aspect-corrected) so arrows look correct on
     // non-square viewports.  screen_x = ndc_x / inv_asp_ratio.
@@ -1206,6 +1233,7 @@ void main()
         float fraction = max_length / len;
         e_ndc = mix(s_ndc, e_ndc, fraction);
         e_depth = mix(s_depth, e_depth, fraction);
+        e_inv_depth = mix(s_inv_depth, e_inv_depth, fraction);
         dir_scr *= fraction;
         len = max_length;
     }
@@ -1218,9 +1246,9 @@ void main()
         float r = arrow_size * 0.4;
         vec2 up = vec2(0.0, r);
         vec2 rt = vec2(r * safe_asp, 0.0);
-        gl_Position = vec4(e_ndc + up, e_depth, 1); lineColor = color; EmitVertex();
-        gl_Position = vec4(e_ndc - rt, e_depth, 1); lineColor = color; EmitVertex();
-        gl_Position = vec4(e_ndc + rt, e_depth, 1); lineColor = color; EmitVertex();
+        gl_Position = vec4(e_ndc + up, e_depth, 1); lineColor = color; InverseDepth = e_inv_depth; EmitVertex();
+        gl_Position = vec4(e_ndc - rt, e_depth, 1); lineColor = color; InverseDepth = e_inv_depth; EmitVertex();
+        gl_Position = vec4(e_ndc + rt, e_depth, 1); lineColor = color; InverseDepth = e_inv_depth; EmitVertex();
         EndPrimitive();
         return;
     }
@@ -1236,15 +1264,16 @@ void main()
     float head_size = tip_clipped ? 0.0 : min(arrow_size, len * 0.6);
     vec2 xy = 0.5 * (tip_clipped ? line_width : min(line_width, head_size * 0.6)) * right;
     vec2 e_body = e_ndc - fwd * head_size;
+    float base_inv_depth = mix(e_inv_depth, s_inv_depth, head_size / len);
 
-    gl_Position = vec4(s_ndc  - xy, s_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(e_body + xy, e_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(s_ndc  + xy, s_depth, 1); lineColor = color; EmitVertex();
+    gl_Position = vec4(s_ndc  - xy, s_depth, 1); lineColor = color; InverseDepth = s_inv_depth; EmitVertex();
+    gl_Position = vec4(e_body + xy, e_depth, 1); lineColor = color; InverseDepth = base_inv_depth; EmitVertex();
+    gl_Position = vec4(s_ndc  + xy, s_depth, 1); lineColor = color; InverseDepth = s_inv_depth; EmitVertex();
     EndPrimitive();
 
-    gl_Position = vec4(s_ndc  - xy, s_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(e_body - xy, e_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(e_body + xy, e_depth, 1); lineColor = color; EmitVertex();
+    gl_Position = vec4(s_ndc  - xy, s_depth, 1); lineColor = color; InverseDepth = s_inv_depth; EmitVertex();
+    gl_Position = vec4(e_body - xy, e_depth, 1); lineColor = color; InverseDepth = base_inv_depth; EmitVertex();
+    gl_Position = vec4(e_body + xy, e_depth, 1); lineColor = color; InverseDepth = base_inv_depth; EmitVertex();
     EndPrimitive();
 
     // Clipping the shaft must not invent an arrowhead at the camera plane.
@@ -1254,9 +1283,9 @@ void main()
     vec2 base_l = e_body - right * head_size * 0.5;
     vec2 base_r = e_body + right * head_size * 0.5;
 
-    gl_Position = vec4(tip,    e_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(base_l, e_depth, 1); lineColor = color; EmitVertex();
-    gl_Position = vec4(base_r, e_depth, 1); lineColor = color; EmitVertex();
+    gl_Position = vec4(tip,    e_depth, 1); lineColor = color; InverseDepth = e_inv_depth; EmitVertex();
+    gl_Position = vec4(base_l, e_depth, 1); lineColor = color; InverseDepth = base_inv_depth; EmitVertex();
+    gl_Position = vec4(base_r, e_depth, 1); lineColor = color; InverseDepth = base_inv_depth; EmitVertex();
     EndPrimitive();
 }
 """.replace("void main()", _line_near_clip_shader + "\nvoid main()")
@@ -1285,6 +1314,9 @@ class ShaderArrow(ShaderGL):
             self.loc_arrow_size = self._get_uniform_location("arrow_size")
             self.loc_max_length = self._get_uniform_location("max_length")
             self.loc_alpha = self._get_uniform_location("alpha")
+            self.loc_scene_depth = self._get_uniform_location("scene_depth")
+            self.loc_use_scene_depth = self._get_uniform_location("use_scene_depth")
+            self.loc_viewport_size = self._get_uniform_location("viewport_size")
 
     def update_frame(
         self,
@@ -1294,6 +1326,8 @@ class ShaderArrow(ShaderGL):
         line_width: float = 0.003,
         arrow_size: float = 0.01,
         alpha: float = 1.0,
+        scene_depth_texture_unit: int | None = None,
+        viewport_size: tuple[int, int] = (1, 1),
     ):
         """Set per-frame uniforms (call once before rendering all arrow batches)."""
         self._gl.glUniformMatrix4fv(self.loc_view, 1, self._gl.GL_FALSE, arr_pointer(view_matrix))
@@ -1303,6 +1337,9 @@ class ShaderArrow(ShaderGL):
         self._gl.glUniform1f(self.loc_arrow_size, float(arrow_size))
         self._gl.glUniform1f(self.loc_max_length, 0.0)
         self._gl.glUniform1f(self.loc_alpha, float(alpha))
+        self._gl.glUniform1i(self.loc_scene_depth, int(scene_depth_texture_unit or 0))
+        self._gl.glUniform1i(self.loc_use_scene_depth, scene_depth_texture_unit is not None)
+        self._gl.glUniform2f(self.loc_viewport_size, float(viewport_size[0]), float(viewport_size[1]))
 
     def set_world(self, world: np.ndarray):
         """Set the per-shape world matrix uniform."""

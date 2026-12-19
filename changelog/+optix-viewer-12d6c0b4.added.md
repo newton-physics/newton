@@ -1,0 +1,1 @@
+Add the experimental, optional `ViewerOptix` backend for interactive path tracing with DLSS Ray Reconstruction. Select it with `--viewer optix` after `uv sync --python 3.12 --extra examples --extra optix`.

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from .viewer_file import ViewerFile
     from .viewer_gl import ViewerGL
     from .viewer_null import ViewerNull
+    from .viewer_optix import ViewerOptix
     from .viewer_rerun import ViewerRerun
     from .viewer_rtx import ViewerRTX
     from .viewer_usd import ViewerUSD
@@ -59,6 +60,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "ViewerFile": (".viewer_file", "ViewerFile"),
     "ViewerGL": (".viewer_gl", "ViewerGL"),
     "ViewerNull": (".viewer_null", "ViewerNull"),
+    "ViewerOptix": (".viewer_optix", "ViewerOptix"),
     "ViewerRerun": (".viewer_rerun", "ViewerRerun"),
     "ViewerRTX": (".viewer_rtx", "ViewerRTX"),
     "ViewerUSD": (".viewer_usd", "ViewerUSD"),
@@ -72,6 +74,7 @@ __all__ = [
     "ViewerFile",
     "ViewerGL",
     "ViewerNull",
+    "ViewerOptix",
     "ViewerRTX",
     "ViewerRerun",
     "ViewerUSD",
