@@ -356,7 +356,9 @@ def Xform "Articulation" (
         }
     }
 
-    def PhysicsRevoluteJoint "Joint1"
+    def PhysicsRevoluteJoint "Joint1" (
+        prepend apiSchemas = ["NewtonJointAPI"]
+    )
     {
         rel physics:body0 = </Articulation/Body1>
         token physics:axis = "Z"
@@ -385,7 +387,9 @@ def Xform "Articulation" (
         }
     }
 
-    def PhysicsRevoluteJoint "Joint2"
+    def PhysicsRevoluteJoint "Joint2" (
+        prepend apiSchemas = ["NewtonJointAPI"]
+    )
     {
         rel physics:body0 = </Articulation/Body1>
         rel physics:body1 = </Articulation/Body2>
@@ -411,7 +415,9 @@ def Xform "Articulation" (
         }
     }
 
-    def PhysicsRevoluteJoint "Joint3"
+    def PhysicsRevoluteJoint "Joint3" (
+        prepend apiSchemas = ["NewtonJointAPI"]
+    )
     {
         rel physics:body0 = </Articulation/Body2>
         rel physics:body1 = </Articulation/Body3>
@@ -511,7 +517,9 @@ def Xform "Articulation" (
         }
     }
 
-    def PhysicsPrismaticJoint "Joint1"
+    def PhysicsPrismaticJoint "Joint1" (
+        prepend apiSchemas = ["NewtonJointAPI"]
+    )
     {
         rel physics:body0 = </Articulation/Body1>
         rel physics:body1 = </Articulation/Body2>
@@ -878,7 +886,7 @@ def Xform "Articulation" (
     }
 
     def PhysicsJoint "Joint1" (
-        prepend apiSchemas = ["PhysicsLimitAPI:transX", "PhysicsLimitAPI:rotX"]
+        prepend apiSchemas = ["PhysicsLimitAPI:transX", "PhysicsLimitAPI:rotX", "NewtonJointAPI"]
     )
     {
         rel physics:body0 = </Articulation/Body1>
@@ -1007,6 +1015,7 @@ def Xform "Articulation" (
 """
         stage = Usd.Stage.CreateInMemory()
         stage.GetRootLayer().ImportFromString(usd_content)
+        stage.GetPrimAtPath("/Articulation/Joint1").AddAppliedSchema("NewtonJointAPI")
 
         builder = newton.ModelBuilder()
         builder.add_usd(stage)
@@ -1088,6 +1097,7 @@ def Xform "Articulation" (
         stage.GetRootLayer().ImportFromString(usd_content)
         # Author Newton sentinels on the joint prim.
         joint_prim = stage.GetPrimAtPath("/Articulation/Joint")
+        joint_prim.AddAppliedSchema("NewtonJointAPI")
         joint_prim.CreateAttribute("newton:limitStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(float("-inf"))
         joint_prim.CreateAttribute("newton:limitDamping", Sdf.ValueTypeNames.Float, custom=True).Set(float("-inf"))
 

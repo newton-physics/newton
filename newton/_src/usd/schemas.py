@@ -315,6 +315,52 @@ class SchemaResolverNewton(SchemaResolver):
         PrimType.ACTUATOR: {},
     }
 
+    # Only schema-defined attributes require an applied API. Legacy custom
+    # attributes and joint state getters intentionally retain their warnings.
+    _owners: ClassVar[dict[PrimType, dict[str, str]]] = {
+        PrimType.SCENE: {
+            "max_solver_iterations": "NewtonSceneAPI",
+            "time_steps_per_second": "NewtonSceneAPI",
+            "gravity_enabled": "NewtonSceneAPI",
+        },
+        PrimType.JOINT: dict.fromkeys(
+            ("armature", "damping", "friction", "limit_ke", "limit_kd", "velocity_limit"), "NewtonJointAPI"
+        ),
+        PrimType.SHAPE: {
+            "max_hull_vertices": "NewtonMeshCollisionAPI",
+            "margin": "NewtonCollisionAPI",
+            "gap": "NewtonCollisionAPI",
+            **dict.fromkeys(
+                (
+                    "sdf_max_resolution",
+                    "sdf_narrow_band_inner",
+                    "sdf_narrow_band_outer",
+                    "sdf_target_voxel_size",
+                    "sdf_texture_format",
+                    "sdf_padding",
+                    "hydroelastic_enabled",
+                    "kh",
+                ),
+                "NewtonSDFCollisionAPI",
+            ),
+            "mass_model": "NewtonMassAPI",
+            "shell_thickness": "NewtonMassAPI",
+        },
+        PrimType.ARTICULATION: {"self_collision_enabled": "NewtonArticulationRootAPI"},
+        PrimType.MATERIAL: {
+            "mu_torsional": "NewtonMaterialAPI",
+            "mu_rolling": "NewtonMaterialAPI",
+            "ke": "NewtonMaterialAPI",
+            "kd": "NewtonMaterialAPI",
+            "kf": "NewtonMaterialAPI",
+            "ka": "NewtonMaterialAPI",
+        },
+    }
+    for _prim_type, _keys in _owners.items():
+        for _key, _schema in _keys.items():
+            mapping[_prim_type][_key].owning_schema = _schema
+    del _prim_type, _keys, _key, _schema
+
 
 class SchemaResolverPhysx(SchemaResolver):
     """Schema resolver for PhysX USD attributes.

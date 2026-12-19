@@ -740,8 +740,8 @@ def _resolve_shape_hydroelastic(
     # but meshes require either an attached mesh.sdf or a
     # resolution/voxel_size so one can be built deferred. Warn and
     # disable hydroelastic on this shape rather than aborting the whole
-    # import — typically reached when newton:hydroelasticEnabled=true
-    # is authored without applying NewtonSDFCollisionAPI.
+    # import. This can happen when builder defaults enable hydroelasticity
+    # without configuring an SDF.
     if is_hydroelastic and is_mesh and sdf.max_resolution is None and sdf.target_voxel_size is None:
         warnings.warn(
             f"{prim.GetPath()}: hydroelastic mesh requires newton:sdfMaxResolution "
