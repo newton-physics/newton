@@ -3072,25 +3072,15 @@ def _scalar_native_accumulate_elasticity(
 
 
 @wp.func(inline=True)
-def _apply_particle_correction(
-    particle_index: int,
-    f: wp.vec3,
-    h: wp.mat33,
-    particle_world: wp.array[wp.int32],
-    particle_displacements: wp.array[wp.vec3],
-    world_residual: wp.array[float],
-):
-    """Accumulate the particle correction and optionally update its world's residual."""
+def _particle_correction(f: wp.vec3, h: wp.mat33) -> tuple[wp.vec3, bool, float]:
+    """Return the displacement correction [m], solve status and residual contribution [J]."""
     det = wp.determinant(h)
     if abs(det) > 1e-8:
-        h_inv = wp.inverse(h)
-        dx = h_inv * f
-        particle_displacements[particle_index] = particle_displacements[particle_index] + dx
-        if world_residual:
-            record_world_residual(world_residual, particle_world[particle_index], wp.dot(f, dx))
-    elif world_residual and not wp.isfinite(det):
-        # A NaN determinant fails the comparison above and would otherwise go unreported.
-        record_world_residual(world_residual, particle_world[particle_index], wp.inf)
+        dx = wp.inverse(h) * f
+        return dx, True, wp.dot(f, dx)
+
+    # A NaN determinant fails the cutoff comparison but must still raise the residual.
+    return wp.vec3(0.0), False, wp.where(wp.isfinite(det), 0.0, wp.inf)
 
 
 @wp.kernel(launch_bounds=(256, 1))
@@ -3176,4 +3166,9 @@ def solve_elasticity(
     h = h + particle_hessians[particle_index]
     f = f + particle_forces[particle_index]
 
-    _apply_particle_correction(particle_index, f, h, particle_world, particle_displacements, world_residual)
+    # Warp replays the helper during backward. Keep the displacement write in the kernel.
+    dx, solved, decrement = _particle_correction(f, h)
+    if solved:
+        particle_displacements[particle_index] = particle_displacements[particle_index] + dx
+    if world_residual and decrement != 0.0:
+        record_world_residual(world_residual, particle_world[particle_index], decrement)

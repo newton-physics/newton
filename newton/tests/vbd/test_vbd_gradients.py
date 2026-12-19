@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.vbd.particle_vbd_kernels import _particle_correction
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -124,6 +125,45 @@ def test_vbd_prediction_buffers(test, device):
     test.assertLess(a.particle_q.numpy()[0, 2], b.particle_q.numpy()[0, 2])
 
 
+@wp.kernel
+def _correct_particles(
+    forces: wp.array[wp.vec3],
+    hessians: wp.array[wp.mat33],
+    displacements: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    dx, solved, _ = _particle_correction(forces[i], hessians[i])
+    if solved:
+        displacements[i] = displacements[i] + dx
+
+
+def test_vbd_particle_correction_gradients(test, device):
+    """Check the transpose solve and preserve both solved and skipped displacements through backward."""
+    # A nonsymmetric block distinguishes H^-T from H^-1. Equality at the cutoff skips the second solve.
+    h = np.array([[2.0, -0.5, 0.25], [0.5, 3.0, 1.0], [0.0, -0.75, -2.5]])
+    f = np.array([0.5, -1.0, 0.75])
+    seed = np.array([[0.25, 0.75, -0.5], [-1.0, 0.5, 0.25]])
+    initial = np.array([[0.5, 0.25, -1.0], [0.25, -0.5, 1.0]])
+    dx = np.linalg.solve(h, f)
+    z = np.linalg.solve(h.T, seed[0])
+
+    with wp.ScopedDevice(device):
+        forces = wp.array([f, f], dtype=wp.vec3, requires_grad=True)
+        hessians = wp.array([h, np.diag([1.0, 1.0, 1.0e-8])], dtype=wp.mat33, requires_grad=True)
+        start = wp.array(initial, dtype=wp.vec3, requires_grad=True)
+        with wp.Tape() as tape:
+            result = wp.clone(start)
+            wp.launch(_correct_particles, dim=2, inputs=[forces, hessians], outputs=[result])
+        before = result.numpy().copy()
+        tape.backward(grads={result: wp.array(seed, dtype=wp.vec3)})
+
+    np.testing.assert_allclose(before, [initial[0] + dx, initial[1]], rtol=2.0e-6)
+    np.testing.assert_array_equal(result.numpy(), before)
+    np.testing.assert_array_equal(start.grad.numpy(), seed)
+    np.testing.assert_allclose(forces.grad.numpy(), [z, np.zeros(3)], rtol=2.0e-6)
+    np.testing.assert_allclose(hessians.grad.numpy(), [-np.outer(z, dx), np.zeros((3, 3))], rtol=2.0e-6)
+
+
 def test_vbd_gradient_guard(test, device):
     """Reject a recorded step before changing the loaded tetrahedron or consuming solver history."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -203,6 +243,9 @@ devices = get_test_devices()
 add_function_test(TestVBDGradients, "test_vbd_prediction_gradients", test_vbd_prediction_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_prediction_rollout", test_vbd_prediction_rollout, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_prediction_buffers", test_vbd_prediction_buffers, devices=devices)
+add_function_test(
+    TestVBDGradients, "test_vbd_particle_correction_gradients", test_vbd_particle_correction_gradients, devices=devices
+)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
