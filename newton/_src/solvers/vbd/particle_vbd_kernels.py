@@ -3071,6 +3071,28 @@ def _scalar_native_accumulate_elasticity(
     return f, h
 
 
+@wp.func(inline=True)
+def _apply_particle_correction(
+    particle_index: int,
+    f: wp.vec3,
+    h: wp.mat33,
+    particle_world: wp.array[wp.int32],
+    particle_displacements: wp.array[wp.vec3],
+    world_residual: wp.array[float],
+):
+    """Accumulate the particle correction and optionally update its world's residual."""
+    det = wp.determinant(h)
+    if abs(det) > 1e-8:
+        h_inv = wp.inverse(h)
+        dx = h_inv * f
+        particle_displacements[particle_index] = particle_displacements[particle_index] + dx
+        if world_residual:
+            record_world_residual(world_residual, particle_world[particle_index], wp.dot(f, dx))
+    elif world_residual and not wp.isfinite(det):
+        # A NaN determinant fails the comparison above and would otherwise go unreported.
+        record_world_residual(world_residual, particle_world[particle_index], wp.inf)
+
+
 @wp.kernel(launch_bounds=(256, 1))
 def solve_elasticity(
     dt: float,
@@ -3154,13 +3176,4 @@ def solve_elasticity(
     h = h + particle_hessians[particle_index]
     f = f + particle_forces[particle_index]
 
-    det = wp.determinant(h)
-    if abs(det) > 1e-8:
-        h_inv = wp.inverse(h)
-        dx = h_inv * f
-        particle_displacements[particle_index] = particle_displacements[particle_index] + dx
-        if world_residual:
-            record_world_residual(world_residual, particle_world[particle_index], wp.dot(f, dx))
-    elif world_residual and not wp.isfinite(det):
-        # A non-finite Hessian also skips the update; report it instead of dropping the particle.
-        record_world_residual(world_residual, particle_world[particle_index], wp.inf)
+    _apply_particle_correction(particle_index, f, h, particle_world, particle_displacements, world_residual)

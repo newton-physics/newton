@@ -7038,6 +7038,32 @@ def _scalar_tet_lookahead_matches_reference(test, device):
         np.testing.assert_allclose(scalar, reference, rtol=2e-6, atol=2e-6)
 
 
+def _scalar_particle_correction(test, device):
+    """Check the displacement and residual on both sides of the determinant cutoff."""
+    for mass, correction in ((1.0e-3, 0.0), (2.0e-3, -0.125)):
+        with test.subTest(mass=mass):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.25))
+            builder.add_particles(
+                pos=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+                vel=[(0.0, 0.0, 0.0)] * 4,
+                mass=[0.0, 0.0, 0.0, mass],
+            )
+            builder.add_tetrahedron(0, 1, 2, 3, k_mu=0.0, k_lambda=6.0 * mass)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
+            observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
+            state_out = model.state()
+            solver.step(model.state(), state_out, None, None, 1.0, observables=observables)
+
+            # With dt = 1 and volume 1/6, H = diag(m, m, 2m). Its determinants are 2e-9 and 1.6e-8.
+            # The predicted extension is 0.25 m and the restoring force is -m/4.
+            expected = model.particle_q.numpy().copy()
+            expected[3, 2] += 0.25 + correction
+            np.testing.assert_allclose(state_out.particle_q.numpy(), expected, rtol=2.0e-7)
+            np.testing.assert_allclose(observables.solver_residual.numpy()[-1], -0.25 * mass * correction, rtol=2.0e-6)
+
+
 def _tet_only_tile_solve_matches_scalar(test, device):
     """Solve a high-valence tet mesh in tet-only and general tiles like the scalar kernel."""
     # The central particle has 17 adjacent tets, exercising a second 16-lane batch.
@@ -8020,6 +8046,12 @@ add_function_test(
     TestSolverVBD,
     "test_scalar_tet_lookahead_matches_reference",
     _scalar_tet_lookahead_matches_reference,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_scalar_particle_correction",
+    _scalar_particle_correction,
     devices=devices,
 )
 add_function_test(
