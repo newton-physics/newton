@@ -461,6 +461,82 @@ def test_vbd_tet_rollout_graph(test, device):
         tape.zero()
 
 
+@wp.kernel
+def _set_beam_modulus(log_modulus: wp.array[float], materials: wp.array2d[float]):
+    i = wp.tid()
+    nu = 0.3
+    mu = wp.exp(log_modulus[0]) / (2.0 * (1.0 + nu))
+    materials[i, 0] = mu
+    materials[i, 1] = 2.0 * nu * mu / (1.0 - 2.0 * nu)
+
+
+@wp.kernel
+def _tip_height_loss(tip: wp.array[wp.vec3], target: wp.array[wp.vec3], loss: wp.array[float]):
+    i = wp.tid()
+    error_mm = 1000.0 * (tip[i][2] - target[i][2])
+    wp.atomic_add(loss, 0, error_mm * error_mm)
+
+
+def test_vbd_beam_stiffness(test, device):
+    """Recover a shared Young's modulus from three tip measurements on a clamped beam."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    # Each pair of adjacent triangular cross sections spans three tetrahedra.
+    for i in range(4):
+        for y, z in ((0.0, 0.0), (0.05, 0.0), (0.0, 0.05)):
+            builder.add_particle(pos=(0.05 * i, y, z), vel=wp.vec3(0.0), mass=0.0 if i == 0 else 0.02)
+    for i in range(builder.particle_count - 3):
+        builder.add_tetrahedron(i, i + 1, i + 2, i + 3, k_mu=2.0e4, k_lambda=3.0e4, k_damp=1.0)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    states = [model.state() for _ in range(4)]
+    for state in states[:-1]:
+        state.particle_f[-3:].fill_(wp.vec3(0.0, 0.0, -0.3))
+
+    def tip_trajectory():
+        # Untaped steps overwrite their input positions.
+        states[0].particle_q.assign(model.particle_q)
+        for i in range(len(states) - 1):
+            solver.step(states[i], states[i + 1], None, None, 1.0 / 120.0)
+            yield states[i + 1].particle_q[-3:]
+
+    # The builder's Lamé parameters correspond to E = 52 kPa at a Poisson ratio of 0.3.
+    reference_modulus = 52000.0
+    # Save each observation before the next untaped step reuses its position buffer.
+    targets = [wp.clone(tip, requires_grad=False) for tip in tip_trajectory()]
+    log_modulus = wp.empty(1, device=device, requires_grad=True)
+    loss = wp.zeros(1, device=device, requires_grad=True)
+
+    def loss_at(value):
+        log_modulus.fill_(float(value))
+        loss.zero_()
+        wp.launch(
+            _set_beam_modulus, dim=model.tet_count, inputs=[log_modulus], outputs=[model.tet_materials], device=device
+        )
+        for tip, target in zip(tip_trajectory(), targets, strict=True):
+            wp.launch(_tip_height_loss, dim=3, inputs=[tip, target], outputs=[loss], device=device)
+        return float(loss.numpy()[0])
+
+    estimate = np.log(0.5 * reference_modulus)
+    h = 0.01
+    finite_difference = (loss_at(estimate + h) - loss_at(estimate - h)) / (2.0 * h)
+    for iteration in range(2):
+        with wp.Tape() as tape:
+            value = loss_at(estimate)
+        tape.backward(loss)
+        gradient = float(log_modulus.grad.numpy()[0])
+        tape.zero()
+        test.assertLess(gradient, 0.0)
+        if iteration == 0:
+            initial_loss = value
+            np.testing.assert_allclose(gradient, finite_difference, rtol=5.0e-3)
+        # Newton's step for the norm of the height residuals is -2 * loss / gradient.
+        estimate -= 2.0 * value / gradient
+
+    test.assertLess(loss_at(estimate), 1.0e-4 * initial_loss)
+    test.assertAlmostEqual(np.exp(estimate) / reference_modulus, 1.0, delta=0.01)
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -523,6 +599,7 @@ add_function_test(TestVBDGradients, "test_vbd_tet_rollout", test_vbd_tet_rollout
 add_function_test(
     TestVBDGradients, "test_vbd_tet_rollout_graph", test_vbd_tet_rollout_graph, devices=get_cuda_test_devices()
 )
+add_function_test(TestVBDGradients, "test_vbd_beam_stiffness", test_vbd_beam_stiffness, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
