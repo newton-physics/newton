@@ -516,6 +516,7 @@ def _compute_bias_forces_per_joint(
             model._fk_level_joint_start,  # pyright: ignore[reportPrivateUsage]
             model._fk_level_joints,  # pyright: ignore[reportPrivateUsage]
             mask,
+            None,
             model.joint_parent,
             model.joint_child,
         ],
