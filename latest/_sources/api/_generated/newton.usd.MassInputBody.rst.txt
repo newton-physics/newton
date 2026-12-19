@@ -1,0 +1,8 @@
+﻿newton.usd.MassInputBody
+========================
+
+.. autoclass:: newton.usd.MassInputBody
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

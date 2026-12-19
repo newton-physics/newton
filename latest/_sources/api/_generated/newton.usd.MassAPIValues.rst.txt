@@ -1,0 +1,8 @@
+﻿newton.usd.MassAPIValues
+========================
+
+.. autoclass:: newton.usd.MassAPIValues
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise
