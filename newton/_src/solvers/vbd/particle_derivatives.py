@@ -9,6 +9,7 @@ import copy
 import functools
 from bisect import bisect_left, bisect_right, insort
 
+import numpy as np
 import warp as wp
 
 from ...sim import Control, Model, State
@@ -280,6 +281,66 @@ def _reverse_prediction(
         wp.atomic_add(gravity_grad, world[i], acceleration_grad)
 
 
+def _correction_max_records(model: Model, width: int, include_surface: bool) -> int:
+    """Bound the number of gradient scatters per target and lane in a correction."""
+    adjacency = model.soft_mesh_adjacency
+
+    def visits(offsets: np.ndarray) -> np.ndarray | int:
+        if not offsets.size:
+            return 0
+        # Each adjacency entry stores an element index and a local corner.
+        counts = np.diff(offsets).astype(np.int64) // 2
+        return (counts + width - 1) // width
+
+    triangles = visits(adjacency.v_adj_tris_offsets) if include_surface else 0
+    edges = visits(adjacency.v_adj_edges_offsets) if include_surface else 0
+    tets = visits(adjacency.v_adj_tets_offsets)
+    # Each corner reads each position array once. Inertia reads pos once
+    # more. Only triangle materials can exceed that bound, with two
+    # stiffness checks and three parameter reads per triangle.
+    # Maximize after summing. The busiest surface and volume vertices can differ.
+    positions = 1 + 3 * triangles + 4 * (edges + tets)
+    return int(max(np.max(positions), 5 * np.max(triangles)))
+
+
+class ParticleAdjoint:
+    """Share the backward kernels and their launch options between steps of one solver."""
+
+    def __init__(
+        self,
+        model: Model,
+        tiled: bool,
+        include_surface: bool,
+        fast_math: bool,
+        deterministic: wp.DeterministicMode,
+    ):
+        self.include_surface = include_surface
+        self.corrections, self.width = _make_particle_corrections(
+            tiled,
+            has_triangles=include_surface and model.tri_indices is not None,
+            has_edges=include_surface and model.edge_indices is not None,
+            has_tets=model.tet_indices is not None,
+            has_springs=model.spring_count > 0,
+        )
+        self.springs = _make_spring_accumulation() if model.spring_count else None
+        options = {"deterministic": deterministic, "deterministic_max_records": 0}
+        self._module_options = {_reverse_prediction.module: options}
+        options = options | {"fast_math": fast_math}
+        if self.springs is not None:
+            self._module_options[self.springs.module] = options
+        if model.device.is_cuda and deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            # Warp's static estimate counts just one visit to each adjacency loop.
+            records = _correction_max_records(model, self.width, include_surface)
+            options = options | {"deterministic_max_records": records}
+        self._module_options[self.corrections.module] = options
+        self.apply_module_options()
+
+    def apply_module_options(self) -> None:
+        # Cached Warp modules may have been used by another solver since recording.
+        for module, options in self._module_options.items():
+            _set_module_options_if_changed(options, module)
+
+
 class ParticleStep:
     """Keep one particle step's inputs alive until Warp releases its backward callback."""
 
@@ -291,14 +352,11 @@ class ParticleStep:
         control: Control | None,
         dt: float,
         iterations: int,
-        tiled: bool,
-        include_surface: bool,
-        fast_math: bool,
+        adjoint: ParticleAdjoint,
     ):
         self.dt = dt
         self.iterations = iterations
-        self.tiled = tiled
-        self.fast_math = fast_math
+        self.adjoint = adjoint
         self.start = state_in.particle_q
         self.velocity = state_in.particle_qd
         self.force = state_in.particle_f
@@ -314,6 +372,7 @@ class ParticleStep:
             self.mass = model.particle_mass
             # Soft grids can have surface connectivity even when the forward
             # tile omits all surface terms. Skip their snapshots and replay too.
+            include_surface = adjoint.include_surface
             self.tri_indices = model.tri_indices if include_surface else None
             self.edge_indices = model.edge_indices if include_surface else None
             self.tet_indices = model.tet_indices
@@ -411,14 +470,7 @@ class ParticleStep:
 
     def _reverse_sweeps(self) -> tuple[wp.array[wp.vec3], wp.array[wp.vec3] | None]:
         """Return the gradients through the initial iterate and the shared inertial target."""
-        corrections, width = _make_particle_corrections(
-            self.tiled,
-            has_triangles=self.tri_indices is not None,
-            has_edges=self.edge_indices is not None,
-            has_tets=self.tet_indices is not None,
-            has_springs=self.spring_count > 0,
-        )
-        _set_module_options_if_changed({"fast_math": self.fast_math}, corrections.module)
+        width = self.adjoint.width
         pos = wp.clone(self.final, requires_grad=False)
         position_grad = wp.zeros_like(pos)
         correction_grad = wp.empty_like(pos)
@@ -434,8 +486,6 @@ class ParticleStep:
         element_grads = [a.grad if a is not None else None for a in self.element_parameters]
         force_grad = hessian_grad = None
         if self.spring_count:
-            springs = _make_spring_accumulation()
-            _set_module_options_if_changed({"fast_math": self.fast_math}, springs.module)
             force_grad = wp.empty_like(pos)
             hessian_grad = wp.empty(pos.size, dtype=wp.mat33, device=pos.device)
             spring_grads = [a.grad for a in self.spring_parameters]
@@ -443,7 +493,7 @@ class ParticleStep:
         # Pack the shared element arrays and their adjoints once. Only the
         # sweep inputs and the current color change during replay.
         reverse_corrections = wp.launch(
-            corrections,
+            self.adjoint.corrections,
             dim=width,
             block_dim=block_dim,
             inputs=[
@@ -517,7 +567,7 @@ class ParticleStep:
                     # Reverse the current endpoints before restoring the next color.
                     # Damping also reads the positions before the kinematic targets were applied.
                     wp.launch(
-                        springs,
+                        self.adjoint.springs,
                         dim=self.spring_count,
                         inputs=[
                             self.dt,
@@ -539,6 +589,7 @@ class ParticleStep:
         return position_grad, inertia_grad
 
     def backward(self) -> None:
+        self.adjoint.apply_module_options()
         position_grad, inertia_grad = self._reverse_sweeps() if self.colors else (None, None)
         wp.launch(
             _reverse_prediction,

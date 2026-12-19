@@ -51,7 +51,7 @@ from .joint_mimic_kernels import (
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
 )
-from .particle_derivatives import ParticleStep
+from .particle_derivatives import ParticleAdjoint, ParticleStep
 from .particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -2725,6 +2725,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     )
                 # The tape owns the callbacks. Resetting it releases the tracked array ranges.
                 if self._particle_steps is None:
+                    options = self._module_options[particle_vbd_kernels]
+                    self._particle_adjoint = ParticleAdjoint(
+                        self.model,
+                        tiled=self.use_particle_tile_solve,
+                        include_surface=not self._use_tet_only_tile,
+                        fast_math=options["fast_math"],
+                        deterministic=options["deterministic"],
+                    )
                     self._particle_steps = weakref.WeakValueDictionary()
                 particle_step = ParticleStep(
                     self.model,
@@ -2733,9 +2741,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     control,
                     dt,
                     self.iterations,
-                    tiled=self.use_particle_tile_solve,
-                    include_surface=not self._use_tet_only_tile,
-                    fast_math=self._module_options[particle_vbd_kernels]["fast_math"],
+                    self._particle_adjoint,
                 )
                 state_in = particle_step.record(tape, state_in, self._particle_steps.get(id(tape)))
                 self._particle_steps[id(tape)] = particle_step
