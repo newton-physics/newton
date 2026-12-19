@@ -1372,8 +1372,10 @@ def _surface_velocity_varies(
     v1 = contact_surface_velocity[second]
     if frame.flipped[second] == 0:
         v1 = -v1
+    # Rows drive only the tangential part, so a normal component must not widen the tolerance.
+    v0 -= normal * wp.dot(v0, normal)
+    v1 -= normal * wp.dot(v1, normal)
     difference = v1 - v0
-    difference -= normal * wp.dot(difference, normal)
     scale = wp.max(wp.length_sq(v0), wp.length_sq(v1))
     return wp.length_sq(difference) > _SURFACE_VELOCITY_TOLERANCE * _SURFACE_VELOCITY_TOLERANCE * scale
 

@@ -1486,6 +1486,24 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 np.testing.assert_array_equal(patches.current.source.numpy()[:2] >= 0, True)
                 self.assertLess(float(np.abs(patches.view.phi.numpy()).max()), 5.0e-6)
 
+    def test_surface_velocity_normal_part_does_not_hide_a_tangential_difference(self):
+        """Leave an odd footprint's anchors on their contacts when their surface velocities differ by 5 mm/s
+        tangentially and share a 100 m/s normal part, which the rows do not drive."""
+        dt = 1.0 / 240.0
+        angles = np.radians([90.0, 210.0, 330.0])
+        points = (0.05 * np.stack([np.cos(angles), np.sin(angles), np.zeros(3)], axis=1)).astype(np.float32)
+        # The anchor pair is 0.05 * sqrt(3) apart, so this turn rate gives them 5 mm/s of relative surface velocity.
+        theta = 0.005 / (0.05 * np.sqrt(3.0)) * dt
+        rot = np.array([[np.cos(theta), -np.sin(theta), 0.0], [np.sin(theta), np.cos(theta), 0.0], [0.0, 0.0, 1.0]])
+        sign = np.ones(3, dtype=np.float32)
+        velocity = _turning_surface_velocity(points, np.zeros(3, dtype=np.float32), rot, sign, dt)
+        velocity[:, 2] += 100.0
+        model, state, contacts, patches = _patch_fixture(points.tolist(), normals=[[0.0, 0.0, -1.0]] * 3)
+        contacts.rigid_contact_surface_velocity = wp.array(velocity, dtype=wp.vec3, device=_DEVICE)
+        patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, dt=dt)
+        np.testing.assert_array_equal(patches.view.weight.numpy()[:3] > 0.0, [True, True, False])
+        np.testing.assert_array_equal(patches.view.point_a.numpy()[:2], points[:2])
+
     def test_surface_motion_keeps_only_its_tangential_part_when_the_normal_turns(self):
         """Carry a surface step's tangential displacement at full length, and none of its normal part, across a turned normal."""
         dt, tilt = 1.0 / 60.0, 0.08
@@ -3136,7 +3154,7 @@ def test_split_support_resists_twist(test, device):
 
 
 def test_contact_with_another_body_keeps_equal_shares(test, device):
-    """A body in contact with another free body keeps equal anchor shares on its static region: a plate partly on a
+    """Keep equal anchor shares on a static region when another free body contacts the body: a plate partly on a
     free box, and an end-loaded plate with a free box resting on its other end."""
     cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, density=1000.0)
     for case in ("moving_support", "resting_load"):
