@@ -734,6 +734,10 @@ MJCF cannot represent a zero joint actuator-force range, so ``save_to_mjcf``
 raises an actionable error when such a joint has an actuator; omit that option
 to simulate it. Joints without actuators can be exported with the unused clamp
 disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
+A position actuator stores damping as ``-biasprm[2]``, and MuJoCo reads a positive
+``biasprm[2]`` as a damping ratio, so ``save_to_mjcf`` also raises a ``ValueError`` for a
+:attr:`~newton.JointTargetMode.POSITION` joint target with negative
+:attr:`~newton.Model.joint_target_kd`; the solver simulates it when that option is omitted.
 
 For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
 

@@ -5001,7 +5001,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.8
                     Passing any value is deprecated; Data will always be updated on every step.
-            save_to_mjcf: Optional path to save the generated MJCF model file.
+            save_to_mjcf: Optional path to save the generated MJCF model file. Raises :class:`ValueError` for an
+                actuated joint with a zero :attr:`~newton.Model.joint_effort_limit`, or a position joint target with
+                negative :attr:`~newton.Model.joint_target_kd`, which MJCF cannot represent; omit it to simulate them.
             use_mujoco_contacts: If True, use MuJoCo collision detection. If False, use Newton-generated contacts
                 supplied to :meth:`step`. Must be True with ``use_mujoco_cpu=True``.
                 Newton heightfield contacts limit the per-contact penetration recovery target to 1 m/s
@@ -10411,6 +10413,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             site_mapping,
         )
 
+        if target_filename:
+            # A position actuator saves damping as -biasprm[2], and MuJoCo reads a positive biasprm[2] as dampratio.
+            for source, dof in zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True):
+                if (
+                    source == SolverMuJoCo.CtrlSource.JOINT_TARGET
+                    and dof >= 0
+                    and joint_target_mode[dof] == JointTargetMode.POSITION
+                    and joint_target_kd[dof] < 0.0
+                ):
+                    j = int(np.searchsorted(joint_qd_start, dof, side="right") - 1)
+                    raise ValueError(
+                        f"Joint '{model.joint_label[j]}' axis {dof - joint_qd_start[j]} has negative joint_target_kd, "
+                        "which MJCF cannot represent on a position actuator. Omit save_to_mjcf to simulate it."
+                    )
+
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
         for actuator, (ctrl_source, newton_idx) in enumerate(
             zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True)
@@ -12939,10 +12956,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ratio[world, actuator] = 0.0
             if kd[world, dof] == 0.0:
                 kd[world, dof] = -bias[world, actuator, 2]
-            # Consume the placeholder so rebuilding a solver respects later kd edits, including zero.
-            biasprm[row, 2] = -kd[world, dof]
+            # Consume the placeholder, nonpositive for either kd sign, so rebuilding a solver respects later kd
+            # edits, including zero; save_to_mjcf rejects a negative kd.
+            biasprm[row, 2] = -abs(kd[world, dof])
             if world == 0:
-                spec.actuators[actuator].biasprm[2] = -kd[world, dof]
+                spec.actuators[actuator].biasprm[2] = -abs(kd[world, dof])
         self._actuator_dampratio.assign(ratio)
         self.mjw_model.actuator_biasprm.assign(bias)
         self.mj_model.actuator_biasprm[:] = bias[0]
