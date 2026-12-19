@@ -214,6 +214,20 @@ def _input_container_class(name: str, frequencies: tuple[tuple[str, Model.Attrib
     return cls
 
 
+@dataclass(slots=True)
+class _Actuation:
+    """A single control evaluation, retained until the electrical solve finishes."""
+
+    output: wp.array[float]
+    computed: wp.array[float]
+    applied: wp.array[float]
+    positions: wp.array[float]
+    pos_indices: wp.array[wp.uint32]
+    motor_velocities: wp.array[float]
+    motor_vel_indices: wp.array[wp.uint32]
+    targets: tuple[wp.array, wp.array, wp.array | None]
+
+
 class Actuator:
     """Composed actuator: sensor → transmission → command interface → control → clamping → motor → transmission.
 
@@ -965,11 +979,10 @@ class Actuator:
            read the actuator velocity of the simulated joints.
         1. **Command interface** — transforms the targets and feedforward, e.g.
            reads delayed targets from ``current_state``.
-        2. **Supply voltage** — the motor selects fixed or power-supply voltage
-           for duty clamping and conversion to motor voltage.
-        3. **Control** — raw effort into ``_computed_forces`` (explicit control
+        2. **Control** — raw effort into ``_computed_forces`` (explicit control
            law, or the implicit end-of-step solve). With a motor, the control
            writes signed duty into ``_control_output``.
+        3. **Supply voltage** — select fixed or power-supply voltage for motor duty clamping.
         4. **Clamping** — bounded effort into ``_applied_forces``. Explicit
            clamps after the control law; implicit enforces them inside the
            solve.
@@ -1009,6 +1022,11 @@ class Actuator:
                 rotates it into the joint's parent frame, the frame of ``A``,
                 using ``sim_state.body_q``.
         """
+        actuation = self._prepare_step(sim_state, sim_control, current_act_state, next_act_state, dt, bias_force)
+        self._apply_step(sim_state, sim_control, current_act_state, next_act_state, actuation)
+
+    def _prepare_step(self, sim_state, sim_control, current_act_state, next_act_state, dt, bias_force) -> _Actuation:
+        """Evaluate sensors, command interfaces and control exactly once, stopping at requested duty for motors."""
         if self.is_stateful() and (current_act_state is None or next_act_state is None):
             raise ValueError(
                 "Stateful actuator requires both current_act_state and next_act_state; create them via actuator.state()"
@@ -1023,15 +1041,9 @@ class Actuator:
         if self.control_feedforward_attr is not None:
             feedforward = _get_attribute(sim_control, self.control_feedforward_attr, None)
 
-        computed_forces, applied_forces, supply_voltage = (
-            self._computed_forces,
-            self._applied_forces,
-            self._supply_voltage,
-        )
+        computed_forces, applied_forces = self._computed_forces, self._applied_forces
         if self.requires_grad:
             computed_forces, applied_forces = wp.empty_like(computed_forces), wp.empty_like(applied_forces)
-            if supply_voltage is not None:
-                supply_voltage = wp.empty_like(supply_voltage)
 
         # --- 0. Sensor and transmission state: actuator position and velocity ---
         # Two velocities exist. The control models the firmware, so it reads the
@@ -1079,18 +1091,6 @@ class Actuator:
             )
             target_pos_indices = target_vel_indices = self._sequential_indices
 
-        # --- 2. Supply voltage from the motor ---
-        power_supply_voltage = supply_current = supply_conductance = None
-        if self._uses_power_supply:
-            power_supply_voltage = _require_array(sim_control, self.control_supply_voltage_attr)
-            supply_current = _require_array(sim_control, self.control_supply_current_attr)
-            supply_conductance = _require_array(sim_control, self.control_supply_conductance_attr)
-        if self.motor is not None:
-            self.motor.compute_supply_voltage(
-                power_supply_voltage, self.actuator_indices, supply_voltage, device=self.device
-            )
-
-        # --- 3-5. Effort mode: control, clamps, optional motor ---
         control_state = current_act_state.control_state if current_act_state else None
         custom_inputs = _collect_custom_inputs(sim_control, self.control.custom_inputs)
         output_forces = self._effort_mode.compute_force(
@@ -1110,13 +1110,45 @@ class Actuator:
             dt,
             custom_inputs,
             bias_force,
-            supply_voltage,
-            supply_current,
-            self.actuator_indices,
+            motor_velocities=motor_velocities,
+            motor_vel_indices=motor_vel_indices,
+        )
+        return _Actuation(
+            output_forces,
+            computed_forces,
+            applied_forces,
+            actuator_positions,
+            actuator_pos_indices,
             motor_velocities,
             motor_vel_indices,
-            supply_conductance=supply_conductance,
+            (orig_target_pos, orig_target_vel, orig_feedforward),
         )
+
+    def _supply_load(self, actuation, bus_voltage, supply_current, supply_conductance):
+        """Write the supply current and its slope over the bus voltage at a trial *bus_voltage*, applying nothing."""
+        supply_voltage = wp.empty_like(self._supply_voltage) if self.requires_grad else self._supply_voltage
+        self.motor.compute_supply_voltage(bus_voltage, self.actuator_indices, supply_voltage, device=self.device)
+        self._effort_mode.supply_load(
+            actuation, supply_voltage, self.actuator_indices, supply_current, supply_conductance
+        )
+
+    def _apply_step(self, sim_state, sim_control, current_act_state, next_act_state, actuation, scale=None):
+        """Convert duty at the resolved bus voltage, accumulate effort and commit controller state."""
+        positions = _require_array(sim_state, self.state_pos_attr)
+        velocities = _require_array(sim_state, self.state_vel_attr)
+        output_forces, computed_forces = actuation.output, actuation.computed
+        orig_target_pos, orig_target_vel, orig_feedforward = actuation.targets
+        if self.motor is not None:
+            bus_voltage = supply_current = supply_conductance = None
+            if self._uses_power_supply:
+                bus_voltage = _require_array(sim_control, self.control_supply_voltage_attr)
+                supply_current = _require_array(sim_control, self.control_supply_current_attr)
+                supply_conductance = _require_array(sim_control, self.control_supply_conductance_attr)
+            supply_voltage = wp.empty_like(self._supply_voltage) if self.requires_grad else self._supply_voltage
+            self.motor.compute_supply_voltage(bus_voltage, self.actuator_indices, supply_voltage, device=self.device)
+            output_forces = self._effort_mode.apply_duty(
+                actuation, supply_voltage, self.actuator_indices, supply_current, supply_conductance, scale
+            )
 
         # --- 6. Transmission: map effort onto the output DOFs ---
         applied_output = _require_array(sim_control, self.control_output_attr)

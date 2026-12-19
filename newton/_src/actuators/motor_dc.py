@@ -32,6 +32,8 @@ def _motor_dc_kernel(
     kt: wp.array[float],
     resistance: wp.array[float],
     voltage_command: wp.array[float],
+    supply_current_scale: wp.array[float],
+    duty_slope: wp.array[float],
     forces: wp.array[float],
     supply_current: wp.array[float],
     supply_conductance: wp.array[float],
@@ -39,16 +41,36 @@ def _motor_dc_kernel(
     i = wp.tid()
     limit = wp.max(supply_voltage[i], 0.0)
     voltage = wp.clamp(voltage_command[i], -limit, limit)
-    current = (voltage - kt[i] * velocities[vel_indices[i]]) / resistance[i]
-    forces[i] = kt[i] * current
+    back_emf = kt[i] * velocities[vel_indices[i]]
+    current = (voltage - back_emf) / resistance[i]
     duty = float(0.0)
     if supply_voltage[i] > 0.0:
         duty = voltage / supply_voltage[i]
+    if supply_current_scale and supply_voltage[i] > 0.0:
+        scale = supply_current_scale[actuator_indices[i]]
+        requested = duty * current
+        if scale < 1.0 and requested > 0.0:
+            # Duty of the same sign that draws scale * requested from the supply:
+            # duty * (duty * V - back_emf) / R = scale * requested.
+            target = wp.max(scale, 0.0) * requested
+            root = wp.sqrt(back_emf * back_emf + 4.0 * supply_voltage[i] * resistance[i] * target)
+            # Use the conjugate when duty opposes motion to avoid cancellation.
+            if back_emf * duty < 0.0:
+                duty = 2.0 * resistance[i] * target / (wp.sign(duty) * root - back_emf)
+            else:
+                duty = (back_emf + wp.sign(duty) * root) / (2.0 * supply_voltage[i])
+            voltage = duty * supply_voltage[i]
+            current = (voltage - back_emf) / resistance[i]
+    forces[i] = kt[i] * current
     if supply_current:
         supply_current[actuator_indices[i]] = duty * current
     if supply_conductance:
-        # At a fixed duty, the supply current duty * (duty * V - kt * qd) / R has the slope duty^2 / R.
-        supply_conductance[actuator_indices[i]] = duty * duty / resistance[i]
+        # The supply current duty * (duty * V - kt * qd) / R has the slope duty^2 / R at a fixed duty,
+        # plus the term of a duty that changes with V.
+        slope = duty * duty
+        if duty_slope and wp.abs(duty) < 1.0:
+            slope += duty_slope[i] * (2.0 * duty * supply_voltage[i] - back_emf)
+        supply_conductance[actuator_indices[i]] = slope / resistance[i]
 
 
 class MotorDC:
@@ -71,7 +93,9 @@ class MotorDC:
     fixed or power-supply voltage. The motor reports source current d * I,
     where d = u / V for positive V, and zero at zero supply voltage, and the
     slope d^2 / R of that current over V at a fixed duty, with which the
-    power supply solves for its voltage.
+    power supply solves for its voltage. When the power supply limits its
+    current (a supply current scale below 1), the motor lowers
+    its duty until it draws that fraction of the current it would draw.
     Effort clamps cannot be combined with this motor.
 
     .. note::
@@ -216,6 +240,8 @@ class MotorDC:
         device: wp.Device | None = None,
         *,
         supply_conductance: wp.array[float] | None = None,
+        supply_current_scale: wp.array[float] | None = None,
+        duty_slope: wp.array[float] | None = None,
     ) -> None:
         """Read the voltage command from *voltage_command*, write the motor effort to *forces*.
 
@@ -239,7 +265,18 @@ class MotorDC:
             supply_conductance: Slope of *supply_current* over the supply
                 voltage at a fixed duty [S], indexed like *supply_current*
                 (``actuator_supply_conductance``), or ``None`` to skip.
+            supply_current_scale: Fraction of its requested supply current
+                each actuator may draw, indexed by *actuator_indices*,
+                or ``None`` for no limit. Below 1, a motor drawing current
+                from its supply lowers its duty until it draws that fraction.
+            duty_slope: Derivative of each slot's duty over its supply voltage
+                [1/V], shape ``(N,)``, from duty clamps that depend on the supply
+                voltage, see
+                :meth:`ClampingBase.modify_duty_slope <newton.actuators.ClampingBase.modify_duty_slope>`.
+                ``None`` reports *supply_conductance* at a fixed duty.
         """
+        if supply_current_scale is not None and actuator_indices is None:
+            raise ValueError("supply_current_scale requires actuator_indices")
         wp.launch(
             kernel=_motor_dc_kernel,
             dim=len(voltage_command),
@@ -251,6 +288,8 @@ class MotorDC:
                 self.kt,
                 self.resistance,
                 voltage_command,
+                supply_current_scale,
+                duty_slope,
             ],
             outputs=[forces, supply_current, supply_conductance],
             device=device,
