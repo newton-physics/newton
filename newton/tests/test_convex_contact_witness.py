@@ -379,6 +379,88 @@ def test_convex_contact_tilted_edge(test, device):
                 test.assertGreater(np.diff(np.sort(depths)[:2])[0], 1.0e-5)
 
 
+def _contact_points_for_shape(contacts, shape, count):
+    """Return local witnesses for one shape regardless of pair order."""
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    p0 = contacts.rigid_contact_point0.numpy()[:count]
+    p1 = contacts.rigid_contact_point1.numpy()[:count]
+    return np.where((shape0 == shape)[:, None], p0, p1)
+
+
+def test_convex_contact_box_endpoint(test, device):
+    """Report both corners of a tilted cube edge once, with or without contact reduction."""
+    # In #6124 the deepest witness coincides exactly with one clipped corner.
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(margin=0.0, gap=0.1)
+    half_height = 0.9196429 / 2.0
+    support = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, -half_height), wp.quat_identity()), is_kinematic=True
+    )
+    cube = builder.add_body()
+    builder.add_shape_box(support, hx=1.209, hy=0.6045, hz=half_height, cfg=cfg)
+    cube_shape = builder.add_shape_box(cube, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    poses = state.body_q.numpy().copy()
+    poses[cube, 2] = 0.002
+    for reduce_contacts in (True, False):
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", reduce_contacts=reduce_contacts)
+        contacts = pipeline.contacts()
+        for y in (0.003, 0.001):
+            with test.subTest(reduce_contacts=reduce_contacts, y=y):
+                rotation = np.array([0.4, y, 0.0, 1.0])
+                poses[cube, 3:] = rotation / np.linalg.norm(rotation)
+                state.body_q.assign(poses)
+                pipeline.collide(state, contacts)
+                test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 2)
+                points = _contact_points_for_shape(contacts, cube_shape, 2)
+                expected = [[-0.02, -0.02, -0.02], [0.02, -0.02, -0.02]]
+                np.testing.assert_allclose(points[np.argsort(points[:, 0])], expected, atol=1.0e-6)
+
+
+@requires("scipy")
+def test_convex_contact_short_edge(test, device):
+    """Keep each penetrating endpoint of a short convex ridge exactly once."""
+    # A 2 mm edge tilts into the box. Its deepest witness can differ from
+    # the clipped endpoint by about a micrometer on both surfaces (#6140).
+    corners = [[x, y, z] for x in (-0.01, 0.01) for y in (-0.01, 0.01) for z in (0.003, 0.006)]
+    ends = np.array([[0.0, -0.001, 0.0], [0.0, 0.001, 0.0]])
+    vertices = np.vstack((corners, ends))
+    mesh = newton.Mesh(vertices, [0, 1, 2], compute_inertia=False).compute_convex_hull()
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    ridge = builder.add_body()
+    box = builder.add_body()
+    ridge_shape = builder.add_shape_convex_hull(ridge, mesh=mesh, cfg=cfg)
+    builder.add_shape_box(box, hx=0.025, hy=0.025, hz=0.025, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    poses = state.body_q.numpy().copy()
+    for split in (False, True) if device.is_cuda else (False,):
+        threshold = 0 if split else 1_000_000_000
+        with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
+        # Lowering the box to zero leaves only the deeper endpoint inside the gap.
+        for height in (0.0002, 0.0):
+            with test.subTest(split=split, height=height):
+                angle = 0.01
+                poses[box, 2] = height - 0.025
+                poses[ridge, 3:] = [math.sin(angle / 2), 0.0, 0.0, math.cos(angle / 2)]
+                state.body_q.assign(poses)
+                pipeline.collide(state, contacts)
+                expected = ends[:, 1] * math.sin(angle) - height
+                inside = expected < 0.0
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                test.assertEqual(count, int(inside.sum()))
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+                points = _contact_points_for_shape(contacts, ridge_shape, count)
+                order = np.argsort(points[:, 1])
+                np.testing.assert_allclose(points[order], ends[inside], atol=2.0e-6)
+                np.testing.assert_allclose(distances.numpy()[order], expected[inside], atol=1.0e-7)
+
+
 def test_convex_contact_sampled_line(test, device):
     """Keep the deepest contact when sampled endpoints lie below the supporting plane."""
     vertices = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 0.001], [0, -0.1, -0.1], [0, 0.1, -0.1]], dtype=np.float32)
@@ -593,6 +675,8 @@ for function in (
     test_convex_contact_unconverged_distance_query,
     test_convex_contact_bounded_refinement,
     test_convex_contact_sampled_line,
+    test_convex_contact_box_endpoint,
+    test_convex_contact_short_edge,
     test_convex_contact_tilted_edge,
     test_convex_contact_near_planar_face,
     test_convex_contact_witness_margin,
