@@ -32,7 +32,6 @@ from ..core.host_transform import (
     join_warp_values,
     pack_transforms,
     pack_warp_values,
-    quat_multiply_rows,
     quat_rotate_rows,
     quat_to_matrix,
     store_transform_rows,
@@ -962,10 +961,6 @@ class ModelBuilder:
         "muscle_bodies": Model.AttributeSpec("muscle_point", references=Model.AttributeFrequency.BODY),
         "muscle_points": Model.AttributeSpec("muscle_point"),
         "world_gravity": Model.AttributeSpec(Model.AttributeFrequency.WORLD, compaction_policy="passthrough"),
-        "_equality_constraint_world_start": Model.AttributeSpec(
-            Model.AttributeFrequency.WORLD,
-            compaction_policy="passthrough",
-        ),
         "_shape_collision_filter_pairs": Model.AttributeSpec(
             Model.AttributeFrequency.ONCE,
             compaction_policy="passthrough",
@@ -2492,8 +2487,6 @@ class ModelBuilder:
         """Per-world joint starts accumulated for :attr:`Model.joint_world_start`."""
         self.articulation_world_start: list[int] = []
         """Per-world articulation starts accumulated for :attr:`Model.articulation_world_start`."""
-        self._equality_constraint_world_start: list[int] = []
-        """Per-world equality-constraint starts accumulated for ``model.mujoco.equality_constraint_world_start``."""
         self.joint_dof_world_start: list[int] = []
         """Per-world joint DoF starts accumulated for :attr:`Model.joint_dof_world_start`."""
         self.joint_coord_world_start: list[int] = []
@@ -2523,6 +2516,10 @@ class ModelBuilder:
         """Running counts for custom string frequencies used to size custom attribute arrays."""
         self._custom_frequency_owner_resolved_counts: dict[str, int] = {}
         """Row counts covered by the latest custom-frequency owner resolution."""
+        self._custom_frequency_world_start: dict[str, list[int]] = {}
+        """Per-world row starts for custom frequencies that declare
+        :attr:`CustomFrequency.world_attribute`, keyed by frequency and rebuilt by
+        :meth:`finalize`. Each list uses the layout of :attr:`body_world_start`."""
         self._placement_filled_attribute_keys: set[str] = set()
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
@@ -2530,12 +2527,6 @@ class ModelBuilder:
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by control class and shared params."""
         self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
         """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
-
-        # Equality constraints are canonical MuJoCo custom attributes and must be available
-        # independently of SolverMuJoCo. Lazy import avoids a module-level solver dependency.
-        from ..solvers.mujoco.equality import _register_equality_constraint_attributes  # noqa: PLC0415
-
-        _register_equality_constraint_attributes(self)
 
         self._array_backed_attributes: dict[str, _ArrayBackedAttribute] = {}
         """Array-backed attributes and their list-materialization descriptors."""
@@ -2565,34 +2556,6 @@ class ModelBuilder:
             yield
         finally:
             self._raw_array_access_active = previous_value
-
-    def _eq_attr(self, name: str) -> ModelBuilder.CustomAttribute:
-        """Return the per-equality-constraint :class:`CustomAttribute` for the bare ``name`` (no ``mujoco:`` prefix)."""
-        return self.custom_attributes[f"mujoco:{name}"]
-
-    def _eq_values_raw(self, name: str) -> list[Any]:
-        """Backing values list for equality field ``name`` (no default-filling); empty list if unset.
-
-        Internal callers (``finalize`` validation/collapse) read this instead of :meth:`_eq_list`
-        to avoid materializing a dense, default-filled copy of every equality row up front.
-        """
-        return self._eq_attr(name).values or []
-
-    def _eq_list(self, name: str) -> list[Any]:
-        """Dense list of equality-constraint ``name`` values, default-filled to match :meth:`finalize`."""
-        attr = self._eq_attr(name)
-        count = self._equality_constraint_count
-        if not attr.values:
-            return [attr.default] * count
-        return [
-            (attr.values[i] if i < len(attr.values) and attr.values[i] is not None else attr.default)
-            for i in range(count)
-        ]
-
-    @property
-    def _equality_constraint_count(self) -> int:
-        """Number of equality constraints added to this builder (from the ``mujoco:equality_constraint`` counter)."""
-        return self._custom_frequency_counts.get("mujoco:equality_constraint", 0)
 
     @property
     def camera_count(self) -> int:
@@ -2713,6 +2676,10 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
+            and existing.preserve_referenced_bodies == incoming.preserve_referenced_bodies
+            and existing.merge_handler is incoming.merge_handler
+            and existing.collapse_fixed_joints_handler is incoming.collapse_fixed_joints_handler
+            and existing.loop_joint_resolver is incoming.loop_joint_resolver
             # A declaration without notify flags is compatible with any flags.
             and (
                 existing.notify_flags is None
@@ -2735,6 +2702,8 @@ class ModelBuilder:
             and existing.articulation_owner_attribute == incoming.articulation_owner_attribute
             and existing.articulation_owner_resolver is incoming.articulation_owner_resolver
             and existing.label_attribute == incoming.label_attribute
+            and existing.world_attribute == incoming.world_attribute
+            and existing.publish_empty == incoming.publish_empty
         )
 
     def add_custom_attribute(self, attribute: CustomAttribute) -> None:
@@ -2814,6 +2783,15 @@ class ModelBuilder:
                 f"Custom attribute '{key}' uses usd_attribute_name='*' but no usd_value_transformer is provided. "
                 f"A wildcard USD attribute requires a usd_value_transformer to compute values from prim data."
             )
+
+        if attribute.is_custom_frequency:
+            frequency = self.custom_frequencies[attribute.frequency]
+            row_count = self._custom_frequency_counts.get(attribute.frequency, 0)
+            if frequency.world_attribute == key and row_count and not attribute.values:
+                raise ValueError(
+                    f"World attribute '{key}' must be registered before rows of custom frequency "
+                    f"'{attribute.frequency}' are added; its {row_count} existing rows have no world"
+                )
 
         self.custom_attributes[key] = attribute
         self._custom_schema_epoch += 1
@@ -2982,6 +2960,92 @@ class ModelBuilder:
                 owners.append(owner_index)
             owner_attribute.values = owners
             self._custom_frequency_owner_resolved_counts[frequency_key] = count
+
+    def _custom_frequency_world_attributes(self) -> list[tuple[str, ModelBuilder.CustomAttribute]]:
+        """Return validated ``(frequency_key, attribute)`` pairs for declared world attributes."""
+        result = []
+        for frequency_key, frequency in self.custom_frequencies.items():
+            world_key = frequency.world_attribute
+            if world_key is None:
+                continue
+            attribute = self.custom_attributes.get(world_key)
+            if attribute is None:
+                raise ValueError(f"Custom frequency '{frequency_key}' declares unknown world attribute '{world_key}'")
+            if attribute.frequency != frequency_key:
+                raise ValueError(
+                    f"World attribute '{world_key}' uses frequency '{attribute.frequency}', expected '{frequency_key}'"
+                )
+            if attribute.assignment != Model.AttributeAssignment.MODEL:
+                raise ValueError(f"World attribute '{world_key}' must be assigned to Model")
+            if Model._normalize_attribute_reference(attribute.references) != Model.AttributeFrequency.WORLD:
+                raise ValueError(f"World attribute '{world_key}' must declare references='world'")
+            if attribute.dtype not in (wp.int8, wp.int16, wp.int32, wp.int64):
+                # Unsigned columns cannot store the global world -1.
+                raise ValueError(f"World attribute '{world_key}' must use a signed integer dtype")
+            result.append((frequency_key, attribute))
+        return result
+
+    def _custom_frequency_world_values(self, frequency_key: str, attribute: CustomAttribute) -> list[int]:
+        """Return the dense, default-filled world index of every row of ``frequency_key``."""
+        count = self._custom_frequency_counts.get(frequency_key, 0)
+        worlds = attribute._values_with_defaults(count)[:count]
+        try:
+            array = np.asarray(worlds)
+        except (TypeError, ValueError):
+            array = None
+        if array is not None and array.ndim == 1 and array.dtype.kind in "iu":
+            values = array.tolist()
+        else:
+            for row, world in enumerate(worlds):
+                if not self._is_integer_scalar(world):
+                    raise ValueError(
+                        f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
+                        f"of custom frequency '{frequency_key}'"
+                    )
+            values = [int(world) for world in worlds]
+        if values:
+            # The published column must hold the validated worlds without wrapping.
+            info = np.iinfo(wp.dtype_to_numpy(attribute.dtype))
+            lowest, highest = min(values), max(values)
+            if lowest < info.min or highest > info.max:
+                bad = lowest if lowest < info.min else highest
+                raise ValueError(
+                    f"World attribute '{attribute.key}' has world {bad} at row {values.index(bad)}, "
+                    f"which its dtype {attribute.dtype.__name__} cannot represent"
+                )
+        return values
+
+    def _finalize_custom_frequency_world_starts(self, model: Model) -> None:
+        """Publish ``<name>_count`` and ``<name>_world_start`` for frequencies with a world attribute."""
+        for frequency_key, world_start in self._custom_frequency_world_start.items():
+            frequency = self.custom_frequencies[frequency_key]
+            if frequency.namespace:
+                if not hasattr(model, frequency.namespace):
+                    setattr(model, frequency.namespace, Model.AttributeNamespace(frequency.namespace))
+                target = getattr(model, frequency.namespace)
+                if not isinstance(target, Model.AttributeNamespace):
+                    raise ValueError(
+                        f"Cannot publish metadata for custom frequency '{frequency_key}': "
+                        f"model.{frequency.namespace} is not an attribute namespace"
+                    )
+            else:
+                target = model
+            values = {
+                f"{frequency.name}_count": self._custom_frequency_counts.get(frequency_key, 0),
+                f"{frequency.name}_world_start": wp.array(world_start, dtype=wp.int32, device=model.device),
+            }
+            for name, value in values.items():
+                if isinstance(target, Model.AttributeNamespace):
+                    exists = name in target.__dict__ or name in target._deprecated_aliases
+                else:
+                    exists = hasattr(target, name)
+                if exists:
+                    location = f"{frequency.namespace}.{name}" if frequency.namespace else name
+                    raise ValueError(
+                        f"Cannot publish model.{location} for custom frequency '{frequency_key}': "
+                        "an attribute with that name already exists"
+                    )
+                setattr(target, name, value)
 
     def _finalize_custom_frequency_metadata(self, model: Model, device: Devicelike | None) -> None:
         """Materialize articulation ownership and label metadata on a model."""
@@ -4804,57 +4868,37 @@ class ModelBuilder:
         self.actuator_count += copy_count * counts["actuator"]
 
         self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
-        eq_count = builder._equality_constraint_count
-        if eq_count and len(moved_copies):
-            eq_base = self._equality_constraint_count - copy_count * eq_count
-            self._transform_world_equalities(builder, eq_base + moved_copies * eq_count, moved_xforms)
+        merge_handlers = self._custom_attribute_handlers(builder, "merge_handler")
+        if merge_handlers:
+            custom_frequency_starts = {
+                key: (self._custom_frequency_counts.get(key, 0) - copy_count * count)
+                + np.arange(copy_count, dtype=np.int64) * count
+                for key, count in builder._custom_frequency_counts.items()
+            }
+            context = {
+                "builder": builder,
+                "copy_count": copy_count,
+                "worlds": worlds,
+                "label_prefixes": label_prefixes,
+                "entity_counts": dict(counts),
+                "entity_starts": {kind: starts(kind) for kind in counts},
+                "custom_frequency_counts": dict(builder._custom_frequency_counts),
+                "custom_frequency_starts": custom_frequency_starts,
+                "moved_copies": moved_copies,
+                "moved_xforms": moved_xforms,
+            }
+            for handler in merge_handlers:
+                handler(self, context)
 
-    def _transform_world_equalities(self, builder: ModelBuilder, starts: np.ndarray, xforms: np.ndarray) -> None:
-        """Place the world-side equality frames of the copies of ``builder`` whose rows begin at ``starts``."""
-        # Import locally to avoid a cycle while the public simulation package initializes.
-        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
-        from ..solvers.mujoco.equality import MJC_OBJ_BODY, MJC_OBJ_UNKNOWN  # noqa: PLC0415
-
-        def source(name: str) -> list:
-            return builder._eq_list(f"equality_constraint_{name}")
-
-        def destination(name: str, targets: np.ndarray) -> list:
-            attr = self._eq_attr(f"equality_constraint_{name}")
-            if attr.values is None:
-                attr.values = []
-            if targets.max() >= len(attr.values):
-                # Rows past the authored column get values, so one added later without this frame is no missed row.
-                attr.values.extend([None] * (self._equality_constraint_count - len(attr.values)))
-                self._placement_filled_attribute_keys.add(attr.key)
-            return attr.values
-
-        # Rows are selected once in the source; arrays below are shaped (moved copy, row, ...).
-        kind, body1, body2 = (np.asarray(source(name)) for name in ("type", "body1", "body2"))
-        on_bodies = np.isin(source("objtype"), (MJC_OBJ_UNKNOWN, MJC_OBJ_BODY))
-        weld = on_bodies & (kind == EqType.WELD)
-        world_first = np.flatnonzero(weld & (body1 < 0))
-        world_second = np.flatnonzero(weld & (body1 >= 0) & (body2 < 0))
-        anchored = np.concatenate((np.flatnonzero(on_bodies & (kind == EqType.CONNECT) & (body1 < 0)), world_second))
-
-        if len(anchored):
-            anchors = source("anchor")
-            points = pack_warp_values([anchors[row] for row in anchored.tolist()], wp.vec3)
-            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
-            targets = starts[:, None] + anchored[None]
-            values = destination("anchor", targets)
-            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
-                values[target] = wp.vec3.from_buffer_copy(point)
-        welded = np.concatenate((world_first, world_second))
-        if len(welded):
-            relposes = source("relpose")
-            poses = pack_transforms([relposes[row] for row in welded.tolist()])
-            first = transform_multiply_rows(xforms[:, None], poses[None, : len(world_first)])
-            # Match collapse_fixed_joints: body2's anchor moves, but relpose.p stays in body1.
-            second = np.tile(poses[len(world_first) :], (len(xforms), 1, 1))
-            second[..., 3:] = quat_multiply_rows(second[..., 3:], transform_inverse_rows(xforms)[:, None, 3:])
-            targets = starts[:, None] + welded[None]
-            placed = np.concatenate((first, second), axis=1)
-            store_transform_rows(destination("relpose", targets), targets.ravel(), placed.reshape(-1, 7))
+    @staticmethod
+    def _custom_attribute_handlers(builder: ModelBuilder, name: str) -> list[Callable]:
+        """Return the distinct ``name`` callbacks declared by ``builder``'s custom attributes, in declaration order."""
+        handlers = []
+        for attribute in builder.custom_attributes.values():
+            handler = getattr(attribute, name)
+            if handler is not None and all(handler is not known for known in handlers):
+                handlers.append(handler)
+        return handlers
 
     def _model_value_key(self, attribute: CustomAttribute) -> int:
         """Return the value key of a ``ONCE`` or ``WORLD`` attribute in the current world context.
@@ -6266,10 +6310,9 @@ class ModelBuilder:
 
         for full_key, attr in attributes.items():
             freq_key = attr.frequency
-            if (
-                attr.reference_value_transformer is not None
-                or freq_key in (Model.AttributeFrequency.ONCE, Model.AttributeFrequency.WORLD)
-                or full_key == "mujoco:equality_constraint_target"
+            if attr.reference_value_transformer is not None or freq_key in (
+                Model.AttributeFrequency.ONCE,
+                Model.AttributeFrequency.WORLD,
             ):
                 fallback_attributes[full_key] = attr
                 continue
@@ -6405,9 +6448,6 @@ class ModelBuilder:
                 )
 
         if any(label_prefixes):
-            eq_count = builder._equality_constraint_count
-            eq_base = base_cf_offsets.get("mujoco:equality_constraint", 0)
-            eq_label_attr = self.custom_attributes.get("mujoco:equality_constraint_label") if eq_count > 0 else None
             freq_label_specs = []
             for frequency_key, frequency in builder.custom_frequencies.items():
                 label_key = frequency.label_attribute
@@ -6440,12 +6480,6 @@ class ModelBuilder:
                         label = label_vals[row]
                         if label:
                             label_vals[row] = f"{label_prefix}/{label}"
-                if eq_label_attr is not None and eq_label_attr.values:
-                    start = eq_base + copy_index * eq_count
-                    for i in range(start, min(start + eq_count, len(eq_label_attr.values))):
-                        label = eq_label_attr.values[i]
-                        if label:
-                            eq_label_attr.values[i] = f"{label_prefix}/{label}"
 
         for freq_key, freq_obj in builder.custom_frequencies.items():
             if freq_key not in self.custom_frequencies:
@@ -6516,7 +6550,6 @@ class ModelBuilder:
 
             use_current_world = reference == Model.AttributeFrequency.WORLD
             value_offset = 0 if use_current_world else get_offset(reference)
-            is_equality_target_attr = full_key == "mujoco:equality_constraint_target"
             source_values = attr.values
             if attr.reference_value_transformer is not None:
                 # Remap all rows of this attribute in one call so the transformer
@@ -6550,34 +6583,9 @@ class ModelBuilder:
                     source_values = list(transformed)
                 needs_remap = False
             else:
-                needs_remap = value_offset != 0 or use_current_world or is_equality_target_attr
+                needs_remap = value_offset != 0 or use_current_world
 
             if needs_remap:
-
-                def transform_equality_target_value(entity_idx: int, value: Any) -> Any:
-                    try:
-                        target = int(value)
-                    except (TypeError, ValueError):
-                        return value
-                    if target < 0:
-                        return value
-
-                    target_kind_attr = builder.custom_attributes.get("mujoco:equality_constraint_target_kind")
-                    target_kind = 0
-                    if (
-                        target_kind_attr is not None
-                        and target_kind_attr.values
-                        and entity_idx < len(target_kind_attr.values)
-                        and target_kind_attr.values[entity_idx] is not None
-                    ):
-                        try:
-                            target_kind = int(target_kind_attr.values[entity_idx])
-                        except (TypeError, ValueError):
-                            target_kind = 0
-
-                    if target_kind == 1:
-                        return target + entity_offsets["joint"]
-                    return value
 
                 def transform_value(
                     value: Any,
@@ -6611,10 +6619,7 @@ class ModelBuilder:
                 def transform_enum_value(
                     entity_idx: int,
                     value: Any,
-                    is_equality_target: bool = is_equality_target_attr,
                 ) -> Any:
-                    if is_equality_target:
-                        return transform_equality_target_value(entity_idx, value)
                     return transform_value(value)
 
                 if value_offset and not self._custom_attribute_defaults_match(
@@ -6713,16 +6718,6 @@ class ModelBuilder:
                     label = label_attribute.values[row]
                     if label:
                         label_attribute.values[row] = f"{label_prefix}/{label}"
-
-            if builder._equality_constraint_count > 0:
-                label_attr = self.custom_attributes.get("mujoco:equality_constraint_label")
-                if label_attr is not None and label_attr.values:
-                    start = self._equality_constraint_count
-                    for i in range(start, start + builder._equality_constraint_count):
-                        if i < len(label_attr.values):
-                            label = label_attr.values[i]
-                            if label:
-                                label_attr.values[i] = f"{label_prefix}/{label}"
 
         for freq_key, freq_obj in builder.custom_frequencies.items():
             if freq_key not in self.custom_frequencies:
@@ -6976,10 +6971,9 @@ class ModelBuilder:
             xform: Optional transform that places the copy. It moves the root bodies and
                 root joint frames, static shapes, particles, tetrahedral rest poses, and
                 free-root joint state and targets, and rotates their world-frame velocities.
-                It also moves the world-side ``mujoco:equality_constraint_anchor`` and
-                ``mujoco:equality_constraint_relpose`` frames of ``CONNECT`` and ``WELD``
-                equality constraints between a body and the world. Other world-frame data,
-                such as other custom attributes, is copied unchanged.
+                Custom attributes are copied unchanged unless they place world-frame data
+                themselves through :attr:`CustomAttribute.merge_handler`, as MuJoCo
+                equality constraints between a body and the world do.
             label_prefix: Optional prefix prepended to all entity labels
                 from the source builder. Labels are joined with ``/``
                 (e.g., ``"left/panda/base_link"``).
@@ -9049,23 +9043,15 @@ class ModelBuilder:
         incoming = {}
         for j in range(self.joint_count):
             incoming.setdefault(self.joint_child[j], []).append(j)
-        # A converted MuJoCo weld keeps its equality row, which SolverMuJoCo enforces and SolverSteel rejects once
-        # collapsing drops the joint (target kind 1 is a joint).
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        equality_joints = set()
-        if target_kind_attr is not None and target_attr is not None and target_attr.values:
-            for eq_idx, target in enumerate(target_attr.values):
-                kinds = target_kind_attr.values
-                if target is not None and kinds and eq_idx < len(kinds) and kinds[eq_idx] is not None:
-                    if int(kinds[eq_idx]) == 1:
-                        equality_joints.add(int(target))
+        # Loop joints that custom attributes declare keep their rows, which handle the removed joint in their
+        # collapse handler (for example a converted MuJoCo weld keeps its equality row).
+        declared_loop_joints = self._custom_loop_joint_mask()
         loop_welds = [
             j
             for j in range(self.joint_count)
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
-            and j not in equality_joints
+            and (declared_loop_joints is None or not declared_loop_joints[j])
             and any(k != j and self.joint_articulation[k] >= 0 for k in incoming[self.joint_child[j]])
         ]
         if loop_welds:
@@ -9175,17 +9161,8 @@ class ModelBuilder:
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
-        # Preserve body frames still required by constraints when collapsing into world.
-        bodies_requiring_body_frame = set()
-        for body1, body2 in zip(
-            self._eq_list("equality_constraint_body1"),
-            self._eq_list("equality_constraint_body2"),
-            strict=False,
-        ):
-            if body1 >= 0:
-                bodies_requiring_body_frame.add(body1)
-            if body2 >= 0:
-                bodies_requiring_body_frame.add(body2)
+        # Preserve body frames that custom attributes declare they need when collapsing into world.
+        bodies_requiring_body_frame = self._custom_attribute_preserved_bodies(original_counts)
 
         # A particle-body attachment needs a surviving body to anchor to and to receive the
         # reaction force, so its body must not be merged into the world.
@@ -9624,37 +9601,58 @@ class ModelBuilder:
         self._curve_joint_start = [record[4] for record in curve_records]
         self._curve_joint_end = [record[5] for record in curve_records]
 
-        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+        def map_reference_indices(value: Any, remap_index: Callable[[int, Any], Any]) -> Any:
+            """Apply ``remap_index(index, leaf)`` to every integer index in a reference value."""
             if isinstance(value, bool):
                 return value
             if isinstance(value, list):
-                return [remap_object_reference(v, remap) for v in value]
+                return [map_reference_indices(v, remap_index) for v in value]
             if isinstance(value, tuple):
-                return tuple(remap_object_reference(v, remap) for v in value)
+                return tuple(map_reference_indices(v, remap_index) for v in value)
             if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.integer):
                 transformed = value.copy()
                 for index in np.ndindex(value.shape):
-                    transformed[index] = remap_object_reference(value[index], remap)
+                    transformed[index] = map_reference_indices(value[index], remap_index)
                 return transformed
             value_type = type(value)
             if wp.types.type_is_vector(value_type) and wp.types.type_is_int(value_type._wp_scalar_type_):
-                return value_type(*(remap_object_reference(v, remap) for v in value))
+                return value_type(*(map_reference_indices(v, remap_index) for v in value))
             # Covers Python int as well as Warp scalar integer types (wp.int32 etc.),
             # whose default `dtype(0)` instances are not Python ints.
             try:
                 idx = int(value)
             except (TypeError, ValueError):
                 return value
-            return remap.get(idx, -1) if idx >= 0 else value
+            return remap_index(idx, value)
 
+        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+            return map_reference_indices(value, lambda idx, leaf: remap.get(idx, -1) if idx >= 0 else leaf)
+
+        # Body references follow merges: a reference to a body that was merged into its parent
+        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
+        # Negative values are sentinels and stay unchanged.
+        def remap_body_index(idx: int, leaf: Any) -> Any:
+            if idx in body_remap or idx in body_merged_parent:
+                return remap_body_frame(idx)[0]
+            return leaf
+
+        def remap_joint_index(idx: int, leaf: Any) -> Any:
+            return leaf if idx < 0 else joint_remap.get(idx, -1)
+
+        reference_remaps = {
+            Model.AttributeFrequency.ARTICULATION: lambda value: remap_object_reference(value, articulation_remap),
+            Model.AttributeFrequency.CURVE: lambda value: remap_object_reference(value, curve_remap),
+            Model.AttributeFrequency.BODY: lambda value: map_reference_indices(value, remap_body_index),
+            Model.AttributeFrequency.JOINT: lambda value: map_reference_indices(value, remap_joint_index),
+        }
         object_remaps = {
             Model.AttributeFrequency.ARTICULATION: articulation_remap,
             Model.AttributeFrequency.CURVE: curve_remap,
         }
         for custom_attr in self.custom_attributes.values():
-            remap = object_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
-            if remap is None or self._custom_attribute_defaults_match(
-                remap_object_reference(custom_attr.default, remap), custom_attr.default
+            remap_reference = reference_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
+            if remap_reference is None or self._custom_attribute_defaults_match(
+                remap_reference(custom_attr.default), custom_attr.default
             ):
                 continue
             # Fill old rows before their indices change; leave defaults for future rows alone.
@@ -9810,125 +9808,6 @@ class ModelBuilder:
                 merge_xform, axis_to_vec3(self.tendon_guide_axis[guide_idx])
             )
 
-        # Remap equality constraint body/joint indices and transform anchors for merged bodies.
-        # Import locally to avoid a cycle while the public simulation package initializes.
-        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
-
-        # Each ``*_values`` is the ``list`` backing the string-frequency CustomAttribute. These
-        # lists are sparse: ``add_custom_values`` only populates the fields that were supplied,
-        # so an omitted optional field can be ``None``, shorter than the row count, or absent
-        # entirely. Reads go through ``_at`` (default fallback), and writes pad the list to the
-        # row index before assignment.
-        body1_attr = self._eq_attr("equality_constraint_body1")
-        body2_attr = self._eq_attr("equality_constraint_body2")
-        type_attr = self._eq_attr("equality_constraint_type")
-        anchor_attr = self._eq_attr("equality_constraint_anchor")
-        relpose_attr = self._eq_attr("equality_constraint_relpose")
-        joint1_attr = self._eq_attr("equality_constraint_joint1")
-        joint2_attr = self._eq_attr("equality_constraint_joint2")
-        enabled_attr = self._eq_attr("equality_constraint_enabled")
-        body1_values = body1_attr.values or []
-        body2_values = body2_attr.values or []
-        type_values = type_attr.values or []
-        if anchor_attr.values is None:
-            anchor_attr.values = []
-        anchor_values = anchor_attr.values
-        if relpose_attr.values is None:
-            relpose_attr.values = []
-        relpose_values = relpose_attr.values
-        joint1_values = joint1_attr.values or []
-        joint2_values = joint2_attr.values or []
-        if enabled_attr.values is None:
-            enabled_attr.values = []
-        enabled_values = enabled_attr.values
-
-        def _at(values: list, idx: int, default: Any) -> Any:
-            if idx >= len(values):
-                return default
-            return default if values[idx] is None else values[idx]
-
-        # Body/joint index remapping for body1/body2/joint1/joint2 is handled generically below
-        # via the ``references`` field. Here we only apply the MuJoCo-specific fixups that depend
-        # on the original indices: anchor/relpose frame transforms when a referenced body was
-        # merged into its parent, and disabling rows whose joint reference was removed.
-        for i in range(self._equality_constraint_count):
-            old_body1 = _at(body1_values, i, body1_attr.default)
-            old_body2 = _at(body2_values, i, body2_attr.default)
-            constraint_type = _at(type_values, i, type_attr.default)
-
-            # Transform anchor/relpose from merged body's frame to parent body's frame
-            if old_body1 in body_merged_parent:
-                _, merge_xform = remap_body_frame(old_body1)
-                if constraint_type == EqType.CONNECT:
-                    anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
-                    while len(anchor_values) <= i:
-                        anchor_values.append(None)
-                    anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                if constraint_type == EqType.WELD:
-                    relpose = _at(relpose_values, i, relpose_attr.default)
-                    while len(relpose_values) <= i:
-                        relpose_values.append(None)
-                    relpose_values[i] = merge_xform * relpose
-
-            if old_body2 in body_merged_parent and constraint_type == EqType.WELD:
-                _, merge_xform = remap_body_frame(old_body2)
-                anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
-                relpose = _at(relpose_values, i, relpose_attr.default)
-                while len(anchor_values) <= i:
-                    anchor_values.append(None)
-                while len(relpose_values) <= i:
-                    relpose_values.append(None)
-                anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                # relpose.p is the anchor's held position in body1's frame, which body2's merge leaves in
-                # place; only body2's orientation relative to body1 picks up the merge.
-                relpose_values[i] = wp.transform(
-                    wp.transform_get_translation(relpose),
-                    wp.transform_get_rotation(relpose) * wp.quat_inverse(wp.transform_get_rotation(merge_xform)),
-                )
-
-            old_joint1 = _at(joint1_values, i, joint1_attr.default)
-            old_joint2 = _at(joint2_values, i, joint2_attr.default)
-
-            if old_joint1 != -1 and old_joint1 not in joint_remap:
-                if verbose:
-                    logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint1)
-                while len(enabled_values) <= i:
-                    enabled_values.append(None)
-                enabled_values[i] = False
-
-            if old_joint2 != -1 and old_joint2 not in joint_remap:
-                if verbose:
-                    logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint2)
-                while len(enabled_values) <= i:
-                    enabled_values.append(None)
-                enabled_values[i] = False
-
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        if target_kind_attr is not None and target_attr is not None and target_attr.values:
-            for eq_idx in range(len(target_attr.values)):
-                target = target_attr.values[eq_idx]
-                if target is None:
-                    continue
-                target_kind_value = (
-                    target_kind_attr.values[eq_idx]
-                    if target_kind_attr.values and eq_idx < len(target_kind_attr.values)
-                    else None
-                )
-                try:
-                    target_kind = int(target_kind_value) if target_kind_value is not None else 0
-                    old_target = int(target)
-                except (TypeError, ValueError):
-                    continue
-                if old_target < 0:
-                    continue
-                if target_kind == 1:
-                    if old_target in joint_remap:
-                        target_attr.values[eq_idx] = joint_remap[old_target]
-                    else:
-                        target_attr.values[eq_idx] = -1
-                        target_kind_attr.values[eq_idx] = 0
-
         # Remap particle-body attachments onto the reindexed bodies. When the anchored body was
         # merged into its parent, the local anchor must be re-expressed in the surviving parent's
         # frame so the attachment keeps its world-space position.
@@ -9949,42 +9828,27 @@ class ModelBuilder:
             else:
                 self.camera_body[camera] = body_remap[old_body]
 
-        # Generic entity-reference remap for any custom attribute that points at bodies or joints
-        # (e.g. ``mujoco:equality_constraint_body1/joint1`` and MuJoCo tendon joint references).
-        # Body references follow merges: a reference to a body that was merged into its parent
-        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
-        # Domain-specific fixups that need the original indices run above, before this rewrite.
-        def _remap_body_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx in body_remap or idx in body_merged_parent:
-                new_body, _ = remap_body_frame(idx)
-                return new_body
-            return value
+        # Attribute-specific fixups need the original body and joint indices, so they run before
+        # the generic reference rewrite below.
+        collapse_handlers = self._custom_attribute_handlers(self, "collapse_fixed_joints_handler")
+        if collapse_handlers:
+            handler_context = {
+                "body_remap": body_remap,
+                "joint_remap": joint_remap,
+                "articulation_remap": articulation_remap,
+                "body_merged_parent": body_merged_parent,
+                "body_merged_transform": body_merged_transform,
+                "verbose": verbose,
+            }
+            for handler in collapse_handlers:
+                handler(self, handler_context)
 
-        def _remap_joint_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx == -1:
-                return value
-            return joint_remap.get(idx, -1)
-
+        # Generic entity-reference remap for any custom attribute that points at bodies or joints.
         for custom_attr in self.custom_attributes.values():
             reference = Model._normalize_attribute_reference(custom_attr.references)
-            if reference == Model.AttributeFrequency.BODY:
-                remap_reference = _remap_body_reference
-            elif reference == Model.AttributeFrequency.JOINT:
-                remap_reference = _remap_joint_reference
-            else:
+            if reference not in (Model.AttributeFrequency.BODY, Model.AttributeFrequency.JOINT):
                 continue
+            remap_reference = reference_remaps[reference]
             if custom_attr.values is None:
                 continue
             if isinstance(custom_attr.values, dict):
@@ -14813,8 +14677,11 @@ class ModelBuilder:
                 ("shape_world", self.shape_world),
                 ("joint_world", self.joint_world),
                 ("articulation_world", self.articulation_world),
-                ("equality_constraint_world", self._eq_list("equality_constraint_world")),
             ]
+        for frequency_key, world_attribute in self._custom_frequency_world_attributes():
+            world_arrays.append(
+                (world_attribute.key, self._custom_frequency_world_values(frequency_key, world_attribute))
+            )
 
         all_world_indices = set()
 
@@ -15139,14 +15006,190 @@ class ModelBuilder:
             )
         return len(shapes_with_bad_gap) == 0
 
+    _VALIDATED_CUSTOM_REFERENCES: ClassVar[tuple[Model.AttributeFrequency, ...]] = (
+        Model.AttributeFrequency.PARTICLE,
+        Model.AttributeFrequency.BODY,
+        Model.AttributeFrequency.SHAPE,
+        Model.AttributeFrequency.JOINT,
+        Model.AttributeFrequency.ARTICULATION,
+    )
+
+    def _validate_custom_attribute_references(self) -> None:
+        """Check that integer custom attributes referencing built-in entities stay below the entity count.
+
+        Covers attributes whose :attr:`CustomAttribute.references` is ``"particle"``, ``"body"``,
+        ``"shape"``, ``"joint"``, or ``"articulation"``, on every frequency including ``ONCE`` and
+        ``WORLD``. Negative values are sentinels, such as ``-1`` for "no entity" (or the world for
+        bodies), which merging preserves. Only stored values and, when some row uses it, the
+        default are checked, so default-filled rows are never expanded. Rows whose label is
+        available, either through the custom frequency's :attr:`CustomFrequency.label_attribute`
+        or the built-in ``<entity>_label`` list, are named in the error message.
+
+        Raises:
+            ValueError: If a reference is out of range.
+        """
+        counts: dict[str, int] | None = None
+        for key, attribute in self.custom_attributes.items():
+            reference = Model._normalize_attribute_reference(attribute.references)
+            if reference not in self._VALIDATED_CUSTOM_REFERENCES:
+                continue
+            dtype = attribute.dtype
+            scalar_dtype = getattr(dtype, "_wp_scalar_type_", dtype)
+            if dtype is str or not wp.types.type_is_int(scalar_dtype):
+                continue
+            if counts is None:
+                # Owner resolvers replace placeholder rows; validate the resolved values.
+                self._resolve_custom_frequency_articulation_owners()
+                with self._raw_array_access():
+                    counts = self._builder_merge_counts(self)
+                variant_rows = getattr(self, "_variant_shape_rows", None)
+                if variant_rows is not None:
+                    # Detached variant shape rows are removed again at the end of finalize().
+                    counts["shape"] = variant_rows.start
+            row_count = self._custom_attribute_row_count(attribute, counts)
+            if row_count == 0:
+                continue
+            entity = self._builder_frequency_key(reference)
+            entity_count = counts.get(entity, 0)
+            invalid = self._first_invalid_reference(attribute, row_count, entity_count)
+            if invalid is None:
+                continue
+            row, bad_value = invalid
+            raise ValueError(
+                f"Invalid {entity} reference in custom attribute '{key}': row {row} "
+                f"('{self._custom_attribute_row_label(attribute, row)}') references {entity} {bad_value}, "
+                f"but {entity}_count is {entity_count}; use a negative value for no {entity}."
+            )
+
+    def _custom_attribute_row_count(self, attribute: CustomAttribute, counts: dict[str, int]) -> int:
+        """Return the number of rows ``attribute`` has at finalize."""
+        frequency = attribute.frequency
+        if attribute.is_custom_frequency:
+            return self._custom_frequency_counts.get(frequency, 0)
+        if frequency == Model.AttributeFrequency.ONCE:
+            return 1
+        if frequency == Model.AttributeFrequency.WORLD:
+            return self.world_count
+        return counts.get(self._builder_frequency_key(frequency), 0)
+
+    @staticmethod
+    def _first_invalid_reference(
+        attribute: CustomAttribute, row_count: int, entity_count: int
+    ) -> tuple[int, int] | None:
+        """Return ``(row, value)`` of the first reference at or above ``entity_count``.
+
+        Reads stored and deferred values without materializing them, and checks the default
+        once when a row uses it. ``WORLD`` attributes also check their global row ``-1``.
+        Values that are not integers yet, such as unresolved names, are skipped.
+        """
+        stored, blocks = attribute._value_state()
+        scalar_dtype = getattr(attribute.dtype, "_wp_scalar_type_", attribute.dtype)
+        # Keep unsigned values unsigned, so large references do not wrap to negative sentinels.
+        unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
+        np_dtype = np.uint64 if unsigned else np.int64
+        if isinstance(stored, list) and not blocks and len(stored) >= row_count > 0:
+            # Fast path for dense rows: check every row with one vectorized comparison.
+            try:
+                array = np.asarray(stored[:row_count], dtype=np_dtype).reshape(row_count, -1)
+            except (TypeError, ValueError, OverflowError):
+                # Unset rows, unresolved values, or values beyond 64 bits take the general path.
+                array = None
+            if array is not None:
+                invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
+                if len(invalid) == 0:
+                    return None
+                row = int(invalid[0])
+                return row, int(array[row][array[row] >= entity_count][0])
+        is_world = attribute.frequency == Model.AttributeFrequency.WORLD
+        rows: list[int] = []
+        values: list[Any] = []
+        if isinstance(stored, list):
+            for row, value in enumerate(stored[:row_count]):
+                if value is not None:
+                    rows.append(row)
+                    values.append(value)
+            explicit_rows = rows
+        else:
+            min_row = -1 if is_world else 0
+            for row, value in (stored or {}).items():
+                if min_row <= row < row_count:
+                    rows.append(row)
+                    values.append(value)
+            explicit_rows = [row for row in rows if row >= 0]
+        block_rows: list[np.ndarray] = []
+        for starts, keys, block_values in blocks:
+            if len(starts) == 0:
+                continue
+            # Every copy stores the same values; check them once at the first copy's rows.
+            rows.extend((int(starts[0]) + np.asarray(keys)).tolist())
+            values.extend(block_values)
+            block_rows.append((np.asarray(starts)[:, None] + np.asarray(keys)[None, :]).ravel())
+        if block_rows:
+            filled = np.unique(np.concatenate([np.asarray(explicit_rows, dtype=np.int64), *block_rows]))
+            filled = filled[(filled >= 0) & (filled < row_count)]
+        else:
+            filled = np.unique(np.asarray(explicit_rows, dtype=np.int64))
+        if len(filled) < row_count:
+            # Report the first row that uses the default.
+            missing = np.setdiff1d(np.arange(min(row_count, len(filled) + 1)), filled, assume_unique=True)
+            rows.append(int(missing[0]))
+            values.append(attribute.default)
+        if is_world and -1 not in (stored or {}):
+            # The global row of a WORLD attribute uses the default unless it is set explicitly.
+            rows.append(-1)
+            values.append(attribute.default)
+        if not values:
+            return None
+        try:
+            array = np.asarray(values, dtype=np_dtype).reshape(len(values), -1)
+        except OverflowError:
+            # Some value exceeds the integer range; compare exactly with Python integers.
+            for row, value in sorted(zip(rows, values, strict=True), key=lambda item: item[0]):
+                too_large = [
+                    int(item) for item in np.ravel(np.asarray(value, dtype=object)) if int(item) >= entity_count
+                ]
+                if too_large:
+                    return row, too_large[0]
+            return None
+        except (TypeError, ValueError):
+            # Unresolved values (e.g. not yet converted to indices) are not validated here.
+            return None
+        invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
+        if len(invalid) == 0:
+            return None
+        first = int(invalid[np.argmin(np.asarray(rows)[invalid])])
+        row_values = array[first]
+        return rows[first], int(row_values[row_values >= entity_count][0])
+
+    def _custom_attribute_row_label(self, attribute: CustomAttribute, row: int) -> str:
+        """Return a human-readable label for ``row`` of ``attribute``'s frequency."""
+        frequency = attribute.frequency
+        label = None
+        if attribute.is_custom_frequency:
+            custom_frequency = self.custom_frequencies.get(frequency)
+            label_key = custom_frequency.label_attribute if custom_frequency is not None else None
+            label_attribute = self.custom_attributes.get(label_key) if label_key is not None else None
+            if label_attribute is not None and isinstance(label_attribute.values, list):
+                if row < len(label_attribute.values):
+                    label = label_attribute.values[row]
+            name = frequency.rsplit(":", 1)[-1]
+        else:
+            name = self._builder_frequency_key(frequency)
+            if row < 0:
+                return "global"
+            labels = getattr(self, f"{name}_label", None)
+            if isinstance(labels, list) and row < len(labels):
+                label = labels[row]
+        return label or f"{name}_{row}"
+
     def _validate_structure(self) -> None:
         """Validate structural invariants of the model.
 
         This method performs consolidated validation of all structural constraints,
         using vectorized numpy operations for efficiency:
 
-        - Body references: shape_body, joint_parent, joint_child, equality_constraint_body1/2
-        - Joint references: equality_constraint_joint1/2
+        - Body references: shape_body, joint_parent, joint_child
+        - Custom attribute references to bodies, joints, shapes, articulations, and particles
         - Particle references: spring, triangle, edge, and tetrahedron connectivity
         - Self-referential joints: joint_parent[i] != joint_child[i]
         - Start array monotonicity: joint_q_start, joint_qd_start, articulation_start, articulation_end
@@ -15235,61 +15278,8 @@ class ModelBuilder:
                     f"Self-referential joint: joint {idx} ('{joint_label}') has parent and child both set to body {joint_parent[idx]}."
                 )
 
-        # Validate equality constraint body/joint references
-        equality_count = self._equality_constraint_count
-        if equality_count > 0:
-            label_values = self._eq_values_raw("equality_constraint_label")
-
-            def _eq_label(idx: int) -> str:
-                label = label_values[idx] if idx < len(label_values) and label_values[idx] is not None else None
-                return label or f"equality_constraint_{idx}"
-
-            def _eq_index_array(name: str) -> np.ndarray:
-                # Coerce raw custom-attribute values straight into the int32 array, applying the
-                # attribute default for missing/``None`` rows, without an intermediate Python list.
-                values = self._eq_values_raw(name)
-                count, default = len(values), self._eq_attr(name).default
-                return np.fromiter(
-                    (values[i] if i < count and values[i] is not None else default for i in range(equality_count)),
-                    dtype=np.int32,
-                    count=equality_count,
-                )
-
-            eq_body1 = _eq_index_array("equality_constraint_body1")
-            invalid_mask = (eq_body1 < -1) | (eq_body1 >= body_count)
-            if np.any(invalid_mask):
-                idx = int(np.where(invalid_mask)[0][0])
-                raise ValueError(
-                    f"Invalid body reference in equality_constraint_body1: constraint {idx} ('{_eq_label(idx)}') references body {eq_body1[idx]}, "
-                    f"but valid range is [-1, {body_count - 1}] (body_count={body_count})."
-                )
-
-            eq_body2 = _eq_index_array("equality_constraint_body2")
-            invalid_mask = (eq_body2 < -1) | (eq_body2 >= body_count)
-            if np.any(invalid_mask):
-                idx = int(np.where(invalid_mask)[0][0])
-                raise ValueError(
-                    f"Invalid body reference in equality_constraint_body2: constraint {idx} ('{_eq_label(idx)}') references body {eq_body2[idx]}, "
-                    f"but valid range is [-1, {body_count - 1}] (body_count={body_count})."
-                )
-
-            eq_joint1 = _eq_index_array("equality_constraint_joint1")
-            invalid_mask = (eq_joint1 < -1) | (eq_joint1 >= joint_count)
-            if np.any(invalid_mask):
-                idx = int(np.where(invalid_mask)[0][0])
-                raise ValueError(
-                    f"Invalid joint reference in equality_constraint_joint1: constraint {idx} ('{_eq_label(idx)}') references joint {eq_joint1[idx]}, "
-                    f"but valid range is [-1, {joint_count - 1}] (joint_count={joint_count})."
-                )
-
-            eq_joint2 = _eq_index_array("equality_constraint_joint2")
-            invalid_mask = (eq_joint2 < -1) | (eq_joint2 >= joint_count)
-            if np.any(invalid_mask):
-                idx = int(np.where(invalid_mask)[0][0])
-                raise ValueError(
-                    f"Invalid joint reference in equality_constraint_joint2: constraint {idx} ('{_eq_label(idx)}') references joint {eq_joint2[idx]}, "
-                    f"but valid range is [-1, {joint_count - 1}] (joint_count={joint_count})."
-                )
+        # Validate entity references declared by custom attributes
+        self._validate_custom_attribute_references()
 
         # Validate start array monotonicity
         if joint_count > 0:
@@ -15572,9 +15562,9 @@ class ModelBuilder:
         Constructs the per-world entity start indices.
 
         This method validates that the per-world start index lists for various entities
-        (particles, bodies, shapes, joints, articulations, equality constraints and joint
-        coordinates/DOFs/constraints) are cumulative and match the total counts of those
-        entities. Moreover, it appends the start of tail-end global entities and the
+        (particles, bodies, shapes, joints, articulations, joint coordinates/DOFs/constraints,
+        and custom frequencies that declare :attr:`CustomFrequency.world_attribute`) are
+        cumulative and match the total counts of those entities. Moreover, it appends the start of tail-end global entities and the
         overall total counts to the end of each start index lists.
 
         The format of the start index lists is as follows (where `*` can be `body`, `shape`, `joint`, etc.):
@@ -15602,13 +15592,18 @@ class ModelBuilder:
             (self.shape_world_start, self.shape_count, self.shape_world, "shape"),
             (self.joint_world_start, self.joint_count, self.joint_world, "joint"),
             (self.articulation_world_start, self.articulation_count, self.articulation_world, "articulation"),
-            (
-                self._equality_constraint_world_start,
-                self._equality_constraint_count,
-                self._eq_list("equality_constraint_world"),
-                "equality constraint",
-            ),
         ]
+        self._custom_frequency_world_start = {}
+        for frequency_key, world_attribute in self._custom_frequency_world_attributes():
+            world_start = self._custom_frequency_world_start.setdefault(frequency_key, [])
+            world_entity_start_arrays.append(
+                (
+                    world_start,
+                    self._custom_frequency_counts.get(frequency_key, 0),
+                    self._custom_frequency_world_values(frequency_key, world_attribute),
+                    f"'{frequency_key}' row",
+                )
+            )
 
         def build_entity_start_array(
             entity_count: int, entity_world: list[int], world_entity_start: list[int], name: str
@@ -17725,14 +17720,6 @@ class ModelBuilder:
                     setattr(m, f"{family}_{suffix}", wp.array(getattr(self, f"_{family}_{suffix}"), dtype=wp.int32))
 
             # ---------------------
-            # Ensure the ``mujoco`` namespace exists so the equality-constraint count (set below)
-            # can live on it. The per-row ``equality_constraint_*`` arrays are materialized by the
-            # standard custom-attribute pipeline below, which is exempted from the zero-count skip
-            # for this frequency so the arrays stay shape-stable (empty) even with no constraints.
-            if not hasattr(m, "mujoco"):
-                m.mujoco = Model.AttributeNamespace("mujoco")
-
-            # ---------------------
             # per-world start indices
             m.particle_world_start = wp.array(self.particle_world_start, dtype=wp.int32)
             m.body_world_start = wp.array(self.body_world_start, dtype=wp.int32)
@@ -17763,8 +17750,6 @@ class ModelBuilder:
             m.attachment_particle_body_count = self.attachment_particle_body_count
             m.muscle_count = len(self.muscle_start)
             m.articulation_count = len(self.articulation_start)
-            m.mujoco.equality_constraint_count = self._equality_constraint_count
-            m.mujoco.equality_constraint_world_start = wp.array(self._equality_constraint_world_start, dtype=wp.int32)
             m.actuator_count = self.actuator_count
 
             m._shape_contact_pair_data = _ShapeContactPairs(
@@ -18001,11 +17986,11 @@ class ModelBuilder:
 
                 freq_key = custom_attr.frequency
                 count = m._attribute_frequency_count(freq_key)
-
-                # Keep canonical MuJoCo equality attributes shape-stable at zero rows. This lets
-                # callers consume ``model.mujoco.equality_constraint_*`` without branching on
-                # whether the model contains any equality constraints.
-                if count == 0 and freq_key != "mujoco:equality_constraint":
+                if count == 0 and not (
+                    custom_attr.is_custom_frequency
+                    and freq_key in self.custom_frequencies
+                    and self.custom_frequencies[freq_key].publish_empty
+                ):
                     continue
 
                 result = custom_attr.build_array(count, device=device, requires_grad=requires_grad)
@@ -18026,6 +18011,7 @@ class ModelBuilder:
                 if spec is not None and custom_attr.notify_flags is not None:
                     m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
+            self._finalize_custom_frequency_world_starts(m)
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
 
@@ -18050,33 +18036,54 @@ class ModelBuilder:
                 )
             yield (shape_a, shape_b) if shape_a <= shape_b else (shape_b, shape_a)
 
-    def _equality_loop_joint_mask(self) -> np.ndarray | None:
-        """Mask of the joints that imported MuJoCo equality constraints target, ``None`` without any.
+    def _custom_loop_joint_mask(self) -> np.ndarray | None:
+        """Mask of the joints that custom attributes declare as loop closures, ``None`` without any.
 
-        Such joints (MJCF equality welds and connects imported as loop joints) never place a body;
-        see :func:`~newton._src.utils.topology.tree_joint_mask`. The mask comes from
-        :func:`~newton._src.solvers.mujoco.equality.equality_loop_joint_mask`, which
-        :class:`~newton.solvers.SolverMuJoCo` applies to the finalized rows.
+        Such joints never place a body; see :attr:`CustomAttribute.loop_joint_resolver` and
+        :func:`~newton._src.utils.topology.tree_joint_mask`.
         """
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        if target_kind_attr is None or target_attr is None or not target_attr.values:
-            return None
-        from ..solvers.mujoco.equality import equality_loop_joint_mask  # noqa: PLC0415
+        mask = None
+        for resolver in self._custom_attribute_handlers(self, "loop_joint_resolver"):
+            joints = np.fromiter((int(joint) for joint in resolver(self)), dtype=np.int64)
+            if len(joints) == 0:
+                continue
+            if np.any((joints < 0) | (joints >= self.joint_count)):
+                raise ValueError(
+                    f"loop_joint_resolver returned joint indices outside [0, {self.joint_count}): "
+                    f"{joints[(joints < 0) | (joints >= self.joint_count)].tolist()}"
+                )
+            if mask is None:
+                mask = np.zeros(self.joint_count, dtype=bool)
+            mask[joints] = True
+        return mask
 
-        kinds = target_kind_attr.values or {}
-        if not isinstance(kinds, dict):
-            kinds = dict(enumerate(kinds))
-        targets = target_attr.values
-        if not isinstance(targets, dict):
-            targets = dict(enumerate(targets))
-        rows = [row for row, target in targets.items() if target is not None]
-        kind_default = target_kind_attr.default
-        return equality_loop_joint_mask(
-            [kind_default if kinds.get(row) is None else kinds[row] for row in rows],
-            [targets[row] for row in rows],
-            self.joint_count,
-        )
+    def _custom_attribute_preserved_bodies(self, counts: dict[str, int]) -> set[int]:
+        """Bodies referenced by custom attributes that set :attr:`CustomAttribute.preserve_referenced_bodies`.
+
+        Args:
+            counts: Row counts of the built-in frequencies, keyed like :meth:`_builder_merge_counts`.
+        """
+        bodies: set[int] = set()
+        for attribute in self.custom_attributes.values():
+            if not attribute.preserve_referenced_bodies:
+                continue
+            count = self._custom_attribute_row_count(attribute, counts)
+            rows = []
+            if count > 0:
+                values = attribute._values_with_defaults(count)
+                rows = values[:count] if isinstance(values, list) else [values[row] for row in range(count)]
+            if attribute.frequency == Model.AttributeFrequency.WORLD:
+                # The global row ``-1`` of a WORLD attribute can reference a body too.
+                stored = attribute.values
+                rows.append(stored.get(-1, attribute.default) if isinstance(stored, dict) else attribute.default)
+            if not rows:
+                continue
+            try:
+                indices = np.asarray(rows, dtype=np.int64).ravel()
+            except (TypeError, ValueError):
+                continue
+            bodies.update(indices[indices >= 0].tolist())
+        return bodies
 
     def _weld_group_filter_pairs(self) -> np.ndarray:
         """Shape pairs that filtering tree joints add between weld groups, shape [pair_count, 2].
@@ -18089,8 +18096,9 @@ class ModelBuilder:
         keep colliding, and a joint below one of them filters that side alone. Tree joints come
         from :func:`~newton._src.utils.topology.tree_joint_mask`, shared with
         :class:`~newton.solvers.SolverMuJoCo`: the joints of articulations and the first world
-        joint of every other body, never a joint an imported MuJoCo equality constraint targets.
-        Loop-closure joints (MJCF equality welds among them) neither weld nor expand, they keep
+        joint of every other body, never a joint that a custom attribute declares a loop closure
+        through :attr:`CustomAttribute.loop_joint_resolver` (such as the loop joints of imported
+        MuJoCo equality constraints). Loop-closure joints neither weld nor expand, they keep
         their direct pair. Bodies welded to the world form no group, as in MuJoCo, so a joint
         below one of them filters that body alone. Shapes whose
         :attr:`ShapeConfig.collision_filter_parent` is ``False`` take no part.
@@ -18110,7 +18118,7 @@ class ModelBuilder:
         joint_type = np.asarray(self.joint_type, dtype=np.int64)
         dof_count = np.asarray(self.joint_dof_dim, dtype=np.int64).reshape(-1, 2).sum(axis=1)
         is_tree = tree_joint_mask(
-            joint_parent, joint_child, self.joint_articulation, body_count, self._equality_loop_joint_mask()
+            joint_parent, joint_child, self.joint_articulation, body_count, self._custom_loop_joint_mask()
         )
         joint_filters = np.asarray(self.joint_collision_filter_parent, dtype=bool)
         is_weld = is_tree & ((joint_type == JointType.FIXED) | (dof_count == 0))

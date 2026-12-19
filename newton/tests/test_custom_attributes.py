@@ -1831,6 +1831,33 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "returned 0 values, expected 1"):
             builder.finalize(device=self.device)
 
+        with self.subTest("global owner replaces the default"):
+            # Reference validation runs on resolved owners, not on the implicit default of 0.
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(
+                    name="item",
+                    namespace="test",
+                    articulation_owner_attribute="test:item_articulation",
+                    articulation_owner_resolver=lambda _builder: [-1],
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="item_articulation",
+                    namespace="test",
+                    frequency="test:item",
+                    dtype=wp.int32,
+                    references="articulation",
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(name="item_value", namespace="test", frequency="test:item", dtype=wp.int32)
+            )
+            builder.add_custom_values(**{"test:item_value": 1})
+            model = builder.finalize(device=self.device)
+            np.testing.assert_array_equal(model.test.item_articulation.numpy(), [-1])
+
     def test_custom_frequency_add_custom_values_rejects_enum_frequency(self):
         """Test that add_custom_values() rejects enum frequency attributes."""
         builder = ModelBuilder()
@@ -2799,6 +2826,667 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                     values={0: 4.0, key: 9.0},
                 )
                 np.testing.assert_array_equal(attr.build_array(2, device=self.device).numpy(), [4.0, 0.0])
+
+    @staticmethod
+    def _add_world_item_frequency(
+        builder: ModelBuilder, namespace: str | None = "test", **world_overrides
+    ) -> tuple[str, str]:
+        """Register an ``item`` frequency that declares a world attribute; return its world and value keys."""
+        prefix = f"{namespace}:" if namespace else ""
+        builder.add_custom_frequency(
+            ModelBuilder.CustomFrequency(name="item", namespace=namespace, world_attribute=f"{prefix}item_world")
+        )
+        world_spec = {"dtype": wp.int32, "references": "world", **world_overrides}
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="item_world", frequency=f"{prefix}item", namespace=namespace, **world_spec
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="item_value", frequency=f"{prefix}item", namespace=namespace, dtype=wp.int32
+            )
+        )
+        return f"{prefix}item_world", f"{prefix}item_value"
+
+    def test_custom_frequency_world_attribute_publishes_world_starts(self):
+        """Publish per-world starts and counts for frequencies that declare a world attribute."""
+        template = ModelBuilder()
+        _world_key, value_key = self._add_world_item_frequency(template)
+        template.add_custom_values(**{value_key: 1})
+        template.add_custom_values(**{value_key: 2})
+        self._add_world_item_frequency(template, namespace=None)
+
+        main = ModelBuilder()
+        self._add_world_item_frequency(main)
+        main.add_custom_values(**{value_key: 0})
+        main.replicate(template, 2)
+        main.add_world(template)
+        main.add_custom_values(**{value_key: 3})
+
+        model = main.finalize(device=self.device)
+        self.assertEqual(model.test.item_count, 8)
+        np.testing.assert_array_equal(model.test.item_world.numpy(), [-1, 0, 0, 1, 1, 2, 2, -1])
+        # [leading globals, world 0 end, world 1 end, world 2 end (trailing-global start), total]
+        np.testing.assert_array_equal(model.test.item_world_start.numpy(), [1, 3, 5, 7, 8])
+        self.assertEqual(model.test.item_world_start.dtype, wp.int32)
+
+        # A frequency without a namespace publishes on the model and still does so with zero rows.
+        self.assertEqual(model.item_count, 0)
+        np.testing.assert_array_equal(model.item_world_start.numpy(), [0, 0, 0, 0, 0])
+        self.assertFalse(hasattr(model, "item_world"))
+
+    def test_custom_frequency_world_attribute_validates_world_ordering(self):
+        """Reject out-of-range or unordered world indices of frequencies that declare a world attribute."""
+        cases = {
+            "out of range": ([0, 2], "Invalid world index in test:item_world"),
+            "decreasing": ([1, 0], "test:item_world"),
+            "global in middle": ([0, -1, 1], "Invalid world ordering in test:item_world"),
+        }
+        for name, (worlds, message) in cases.items():
+            with self.subTest(name):
+                builder = ModelBuilder()
+                world_key, _value_key = self._add_world_item_frequency(builder)
+                for _ in range(2):
+                    builder.begin_world()
+                    builder.add_body()
+                    builder.end_world()
+                builder.add_custom_values_batch([{world_key: world} for world in worlds])
+                with self.assertRaisesRegex(ValueError, message):
+                    builder.finalize(device=self.device)
+
+        with self.subTest("not representable"):
+            # The published column must hold every world without wrapping.
+            builder = ModelBuilder()
+            world_key, _value_key = self._add_world_item_frequency(builder, dtype=wp.int8)
+            builder.add_custom_values(**{world_key: 200})
+            with self.assertRaisesRegex(ValueError, "world 200 at row 0, which its dtype int8 cannot represent"):
+                builder.finalize(device=self.device)
+
+        # Ordering is only enforced for frequencies that opt in through ``world_attribute``.
+        builder = ModelBuilder()
+        builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="item", namespace="test"))
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="item_world", frequency="test:item", namespace="test", dtype=wp.int32, references="world"
+            )
+        )
+        for _ in range(2):
+            builder.begin_world()
+            builder.add_body()
+            builder.end_world()
+        builder.add_custom_values_batch([{"test:item_world": 1}, {"test:item_world": 0}])
+        model = builder.finalize(device=self.device)
+        np.testing.assert_array_equal(model.test.item_world.numpy(), [1, 0])
+        self.assertFalse(hasattr(model.test, "item_world_start"))
+
+    def test_custom_frequency_publish_empty(self):
+        """Publish zero-length arrays for an empty frequency only when it opts in."""
+        for publish_empty in (False, True):
+            with self.subTest(publish_empty=publish_empty):
+                builder = ModelBuilder()
+                builder.add_custom_frequency(
+                    ModelBuilder.CustomFrequency(name="item", namespace="test", publish_empty=publish_empty)
+                )
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="item_point", frequency="test:item", namespace="test", dtype=wp.vec3
+                    )
+                )
+                model = builder.finalize(device=self.device)
+                if publish_empty:
+                    self.assertEqual(model.test.item_point.shape, (0,))
+                    self.assertEqual(model.test.item_point.dtype, wp.vec3)
+                else:
+                    self.assertFalse(hasattr(model, "test") and hasattr(model.test, "item_point"))
+
+        builder = ModelBuilder()
+        builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="item", namespace="test"))
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="item", namespace="test", publish_empty=True)
+            )
+
+    def test_custom_frequency_world_attribute_rejects_invalid_declarations(self):
+        """Reject world attributes with the wrong name, frequency, assignment, dtype, or references."""
+        with self.assertRaisesRegex(ValueError, "test:item_world"):
+            ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:world")
+        # The world and publish options are keyword-only.
+        with self.assertRaises(TypeError):
+            ModelBuilder.CustomFrequency("item", "test", None, None, None, None, None, "test:item_world")
+
+        builder = ModelBuilder()
+        builder.add_custom_frequency(
+            ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+        )
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="item", namespace="test"))
+        with self.assertRaisesRegex(ValueError, "unknown world attribute 'test:item_world'"):
+            builder.finalize(device=self.device)
+
+        cases = {
+            "dtype": ({"dtype": wp.float32}, "signed integer dtype"),
+            "unsigned dtype": ({"dtype": wp.uint8}, "signed integer dtype"),
+            "references": ({"references": None}, "references='world'"),
+            "assignment": ({"assignment": AttributeAssignment.STATE}, "assigned to Model"),
+        }
+        for name, (overrides, message) in cases.items():
+            with self.subTest(name):
+                builder = ModelBuilder()
+                self._add_world_item_frequency(builder, **overrides)
+                with self.assertRaisesRegex(ValueError, message):
+                    builder.finalize(device=self.device)
+
+        with self.subTest("frequency"):
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+            )
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="other", namespace="test"))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="item_world", frequency="test:other", namespace="test", dtype=wp.int32, references="world"
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "uses frequency 'test:other'"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("name collision"):
+            builder = ModelBuilder()
+            self._add_world_item_frequency(builder)
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="item_count", frequency=AttributeFrequency.ONCE, namespace="test", dtype=wp.int32
+                )
+            )
+            with self.assertRaisesRegex(ValueError, r"model\.test\.item_count"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("nullable model field"):
+            builder = ModelBuilder()
+            self._add_world_item_frequency(builder, namespace="particle_grid")
+            with self.assertRaisesRegex(ValueError, "model.particle_grid is not an attribute namespace"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("registered after rows"):
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(name="item_value", frequency="test:item", namespace="test", dtype=wp.int32)
+            )
+            builder.add_custom_values(**{"test:item_value": 1})
+            with self.assertRaisesRegex(ValueError, "existing rows have no world"):
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="item_world", frequency="test:item", namespace="test", dtype=wp.int32, references="world"
+                    )
+                )
+
+        with self.subTest("non-integer world"):
+            builder = ModelBuilder()
+            world_key, value_key = self._add_world_item_frequency(builder)
+            builder.add_custom_values(**{value_key: 1})
+            builder.custom_attributes[world_key].values[0] = 0.5
+            with self.assertRaisesRegex(ValueError, "non-integer world 0.5 at row 0"):
+                builder.finalize(device=self.device)
+
+    def test_custom_attribute_references_are_validated(self):
+        """Reject custom-attribute references to missing bodies, joints, shapes, articulations, or particles."""
+
+        def make_builder() -> ModelBuilder:
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="link", namespace="test", label_attribute="test:link_label")
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="link_label", frequency="test:link", namespace="test", dtype=str, default=""
+                )
+            )
+            for entity in ("body", "joint", "shape", "articulation", "particle"):
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name=f"link_{entity}",
+                        frequency="test:link",
+                        namespace="test",
+                        dtype=wp.int32,
+                        default=-1,
+                        references=entity,
+                    )
+                )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="shape_pair",
+                    frequency=AttributeFrequency.BODY,
+                    namespace="test",
+                    dtype=wp.vec2i,
+                    default=wp.vec2i(-1, -1),
+                    references="shape",
+                )
+            )
+            body = builder.add_link(label="link_body")
+            builder.add_shape_sphere(body, radius=0.1)
+            joint = builder.add_joint_revolute(parent=-1, child=body)
+            builder.add_articulation([joint])
+            builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0)
+            entities = ("body", "joint", "shape", "articulation", "particle")
+            builder.add_custom_values_batch(
+                [
+                    {"test:link_label": label, **{f"test:link_{entity}": index for entity in entities}}
+                    for label, index in (("first", 0), ("second", -1), ("", -1))
+                ]
+            )
+            return builder
+
+        # Valid indices and the -1 sentinel are accepted.
+        model = make_builder().finalize(device=self.device)
+        np.testing.assert_array_equal(model.test.link_body.numpy(), [0, -1, -1])
+
+        for entity in ("body", "joint", "shape", "articulation", "particle"):
+            with self.subTest(entity):
+                builder = make_builder()
+                builder.custom_attributes[f"test:link_{entity}"].values[1] = 1
+                with self.assertRaises(ValueError) as context:
+                    builder.finalize(device=self.device)
+                message = str(context.exception)
+                self.assertIn(f"Invalid {entity} reference in custom attribute 'test:link_{entity}'", message)
+                self.assertIn("row 1 ('second')", message)
+                self.assertIn(f"{entity}_count is 1", message)
+
+        with self.subTest("unlabeled row"):
+            builder = make_builder()
+            builder.custom_attributes["test:link_body"].values[2] = 4
+            with self.assertRaisesRegex(ValueError, r"row 2 \('link_2'\) references body 4"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("negative sentinel"):
+            # Merging preserves negative references, so values below -1 remain valid sentinels.
+            builder = make_builder()
+            builder.custom_attributes["test:link_body"].values[2] = -2
+            model = builder.finalize(device=self.device)
+            np.testing.assert_array_equal(model.test.link_body.numpy(), [0, -1, -2])
+
+        for frequency, values, row in (
+            (AttributeFrequency.ONCE, {0: 3}, "row 0"),
+            (AttributeFrequency.WORLD, {0: 0, -1: 4}, r"row -1 \('global'\)"),
+        ):
+            with self.subTest(frequency=frequency.name):
+                builder = ModelBuilder()
+                builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="anchor_body",
+                        frequency=frequency,
+                        namespace="test",
+                        dtype=wp.int32,
+                        default=-1,
+                        references="body",
+                        values=values,
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, rf"'test:anchor_body': {row} .*references body [34]"):
+                    builder.finalize(device=self.device)
+                builder.custom_attributes["test:anchor_body"].values = {0: 0, -1: -1}
+                builder.finalize(device=self.device)
+
+        with self.subTest("WORLD global default"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="anchor_body",
+                    frequency=AttributeFrequency.WORLD,
+                    namespace="test",
+                    dtype=wp.int32,
+                    default=1,
+                    references="body",
+                    values={0: 0},
+                )
+            )
+            with self.assertRaisesRegex(ValueError, r"row -1 \('global'\) references body 1"):
+                builder.finalize(device=self.device)
+            builder.custom_attributes["test:anchor_body"].values[-1] = -1
+            builder.finalize(device=self.device)
+
+        with self.subTest("unsigned vector reference"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="pair", namespace="test"))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="pair_body",
+                    frequency="test:pair",
+                    namespace="test",
+                    dtype=wp.types.vector(2, wp.uint64),
+                    references="body",
+                )
+            )
+            # A large unsigned index must not wrap to a negative sentinel.
+            builder.add_custom_values(**{"test:pair_body": np.array([0, 2**63], dtype=np.uint64)})
+            with self.assertRaisesRegex(ValueError, f"references body {2**63}"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("overflowing reference"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="pair", namespace="test"))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="pair_body", frequency="test:pair", namespace="test", dtype=wp.int64, references="body"
+                )
+            )
+            builder.add_custom_values_batch([{"test:pair_body": 0}, {"test:pair_body": 2**64}])
+            with self.assertRaisesRegex(ValueError, rf"'test:pair_body': row 1 .*references body {2**64}"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("vector reference on built-in frequency"):
+            builder = make_builder()
+            builder.custom_attributes["test:shape_pair"].values = {0: wp.vec2i(0, 3)}
+            with self.assertRaisesRegex(ValueError, r"'test:shape_pair': row 0 \('link_body'\) references shape 3"):
+                builder.finalize(device=self.device)
+
+    @staticmethod
+    def _add_link_frequency(builder, target_transformer=None, **hooks):
+        """Register a ``test:link`` frequency whose target index depends on the row's kind.
+
+        ``hooks`` are passed to the ``test:link_kind`` attribute.
+        """
+        builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="link", namespace="test"))
+        for name, dtype, default, references, extra in (
+            ("link_kind", wp.int32, 0, None, hooks),
+            ("link_target", wp.int32, -1, None, {"reference_value_transformer": target_transformer}),
+            ("link_body", wp.int32, -1, "body", {}),
+            ("link_joint", wp.int32, -1, "joint", {}),
+            ("link_point", wp.vec3, wp.vec3(), None, {}),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency="test:link",
+                    dtype=dtype,
+                    default=default,
+                    namespace="test",
+                    references=references,
+                    **extra,
+                )
+            )
+
+    def test_custom_attribute_hook_validation(self):
+        """Reject non-callable hooks, misplaced body preservation, and re-registration with other hooks."""
+        for name in ("merge_handler", "collapse_fixed_joints_handler", "loop_joint_resolver"):
+            with self.subTest(hook=name), self.assertRaisesRegex(TypeError, name):
+                ModelBuilder.CustomAttribute(name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, **{name: "x"})
+        with self.assertRaisesRegex(ValueError, "preserve_referenced_bodies requires references='body'"):
+            ModelBuilder.CustomAttribute(
+                name="a",
+                frequency=AttributeFrequency.BODY,
+                dtype=wp.int32,
+                references="joint",
+                preserve_referenced_bodies=True,
+            )
+
+        builder = ModelBuilder()
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, merge_handler=lambda *_args: None
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "incompatible spec"):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, merge_handler=lambda *_args: None
+                )
+            )
+
+    def test_custom_attribute_kind_dependent_reference_transformer(self):
+        """Remap kind-dependent indices with a reference transformer across add_builder and replicate."""
+        contexts = []
+
+        def remap(values, context):
+            contexts.append(dict(context))
+            kinds = context["builder"].custom_attributes["test:link_kind"].values
+            offsets = {0: context["entity_offsets"]["body"], 1: context["entity_offsets"]["joint"]}
+            return [
+                target + offsets[kinds[row]] if target is not None and target >= 0 else target
+                for row, target in zip(context["row_indices"], values, strict=True)
+            ]
+
+        sub = ModelBuilder()
+        self._add_link_frequency(sub, target_transformer=remap)
+        sub.add_body(mass=1.0)
+        body1 = sub.add_body(mass=1.0)
+        sub.add_custom_values(**{"test:link_kind": 0, "test:link_target": body1})
+        sub.add_custom_values(**{"test:link_kind": 1, "test:link_target": 0})
+        # Sparse row: the target list stays shorter than the row count or holds None.
+        sub.add_custom_values(**{"test:link_kind": 1})
+        source_targets = list(sub.custom_attributes["test:link_target"].values)
+
+        # The destination does not register the frequency; the transformer comes from the source.
+        scene = ModelBuilder()
+        scene.add_body(mass=1.0)
+        scene.add_builder(sub)
+        scene.replicate(sub, 2)
+
+        self.assertEqual(len(contexts), 3)
+        self.assertEqual([context["entity_offsets"]["body"] for context in contexts], [1, 3, 5])
+        self.assertEqual([context["world"] for context in contexts], [-1, 0, 1])
+        self.assertEqual(sub.custom_attributes["test:link_target"].values, source_targets)
+        targets = list(scene.custom_attributes["test:link_target"].values)
+        targets += [None] * (9 - len(targets))
+        self.assertEqual(targets, [2, 1, None, 4, 3, None, 6, 5, None])
+
+    def test_custom_attribute_merge_handler(self):
+        """Call each distinct merge handler once per merge, after all copies are merged."""
+        calls = []
+
+        def on_merge(destination, context):
+            rows = destination.custom_attributes["test:link_kind"].values
+            calls.append((destination, dict(context), len(rows)))
+
+        sub = ModelBuilder()
+        # Declaring the same handler on two attributes still runs it once per merge.
+        self._add_link_frequency(sub, merge_handler=on_merge)
+        sub.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="link_extra", frequency="test:link", dtype=wp.float32, namespace="test", merge_handler=on_merge
+            )
+        )
+        sub.add_body(mass=1.0)
+        sub.add_shape_sphere(0, radius=0.1)
+        sub.add_custom_values(**{"test:link_kind": 0})
+
+        scene = ModelBuilder()
+        scene.add_body(mass=1.0)
+        scene.add_builder(sub, xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), label_prefix="a")
+        shift = wp.transform((0.0, 2.0, 0.0), wp.quat_identity())
+        scene.replicate(sub, 3, spacing=(0.0, 0.0, 0.0))
+        scene.add_world(sub, xform=shift)
+
+        self.assertEqual(len(calls), 3)
+        for destination, context, _ in calls:
+            self.assertIs(destination, scene)
+            self.assertIs(context["builder"], sub)
+        _, first, rows = calls[0]
+        self.assertEqual(rows, 1)
+        self.assertEqual(first["copy_count"], 1)
+        np.testing.assert_array_equal(first["worlds"], [-1])
+        self.assertEqual(list(first["label_prefixes"]), ["a"])
+        np.testing.assert_array_equal(first["entity_starts"]["body"], [1])
+        np.testing.assert_array_equal(first["entity_starts"]["shape"], [0])
+        np.testing.assert_array_equal(first["custom_frequency_starts"]["test:link"], [0])
+        self.assertEqual(first["entity_counts"]["body"], 1)
+        self.assertEqual(first["entity_counts"]["shape"], 1)
+        self.assertEqual(first["custom_frequency_counts"]["test:link"], 1)
+        np.testing.assert_array_equal(first["moved_copies"], [0])
+        np.testing.assert_allclose(first["moved_xforms"], [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+
+        _, replicated, rows = calls[1]
+        self.assertEqual(rows, 4)
+        self.assertEqual(replicated["copy_count"], 3)
+        np.testing.assert_array_equal(replicated["worlds"], [0, 1, 2])
+        np.testing.assert_array_equal(replicated["entity_starts"]["body"], [2, 3, 4])
+        np.testing.assert_array_equal(replicated["custom_frequency_starts"]["test:link"], [1, 2, 3])
+        self.assertEqual(len(replicated["moved_copies"]), 0)
+
+        _, added, _ = calls[2]
+        np.testing.assert_array_equal(added["worlds"], [3])
+        np.testing.assert_array_equal(added["custom_frequency_starts"]["test:link"], [4])
+        np.testing.assert_allclose(added["moved_xforms"], [[0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+
+    def test_custom_attribute_collapse_fixed_joints_handler(self):
+        """Pass original indices and merge transforms to the collapse handler before references are rewritten."""
+        seen = []
+
+        def collapse(builder, context):
+            bodies = builder.custom_attributes["test:link_body"].values
+            joints = builder.custom_attributes["test:link_joint"].values
+            seen.append((list(bodies), list(joints), dict(context)))
+            points = builder.custom_attributes["test:link_point"].values
+            for row, body in enumerate(bodies):
+                if body in context["body_merged_parent"]:
+                    points[row] = wp.transform_point(context["body_merged_transform"][body], points[row])
+
+        builder = ModelBuilder()
+        self._add_link_frequency(builder, collapse_fixed_joints_handler=collapse)
+        root = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+        child = builder.add_link(xform=wp.transform((1.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+        hinge = builder.add_joint_revolute(parent=-1, child=root, axis=wp.vec3(0.0, 0.0, 1.0))
+        weld = builder.add_joint_fixed(
+            parent=root, child=child, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
+        )
+        builder.add_articulation([hinge, weld])
+        builder.add_custom_values(
+            **{"test:link_body": child, "test:link_joint": weld, "test:link_point": wp.vec3(0.0, 0.0, 0.5)}
+        )
+
+        builder.collapse_fixed_joints(verbose=False)
+
+        self.assertEqual(len(seen), 1)
+        bodies, joints, context = seen[0]
+        self.assertEqual((bodies, joints), ([child], [weld]))
+        self.assertEqual(context["body_merged_parent"], {child: root})
+        self.assertEqual(context["body_remap"], {-1: -1, root: 0})
+        self.assertEqual(context["joint_remap"], {hinge: 0})
+        self.assertFalse(context["verbose"])
+        self.assertIn("articulation_remap", context)
+        np.testing.assert_allclose(
+            wp.transform_get_translation(context["body_merged_transform"][child]), [1.0, 0.0, 0.0]
+        )
+
+        self.assertEqual(builder.custom_attributes["test:link_body"].values, [0])
+        self.assertEqual(builder.custom_attributes["test:link_joint"].values, [-1])
+        np.testing.assert_allclose(builder.custom_attributes["test:link_point"].values[0], [1.0, 0.0, 0.5])
+
+    def test_collapse_fixed_joints_preserves_referenced_bodies(self):
+        """Keep bodies referenced by attributes with preserve_referenced_bodies out of the world."""
+        builder = ModelBuilder()
+        for name, frequency, preserve in (
+            ("kept_body", AttributeFrequency.SHAPE, True),
+            ("plain_body", AttributeFrequency.SHAPE, False),
+            # Only the global row ``-1`` of this WORLD attribute references a body.
+            ("global_body", AttributeFrequency.WORLD, True),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=frequency,
+                    dtype=wp.int32,
+                    default=-1,
+                    namespace="test",
+                    references="body",
+                    preserve_referenced_bodies=preserve,
+                )
+            )
+        bodies = []
+        for label in ("unreferenced", "kept", "plain", "global"):
+            body = builder.add_link(mass=1.0, label=label)
+            builder.add_articulation([builder.add_joint_fixed(parent=-1, child=body)])
+            bodies.append(body)
+        builder.add_shape_sphere(
+            bodies[0], radius=0.1, custom_attributes={"test:kept_body": bodies[1], "test:plain_body": bodies[2]}
+        )
+        builder.custom_attributes["test:global_body"].values = {-1: bodies[3]}
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_label, ["kept", "global"])
+        self.assertEqual(builder.custom_attributes["test:kept_body"].values, {0: 0})
+        self.assertEqual(builder.custom_attributes["test:plain_body"].values, {0: -1})
+        self.assertEqual(builder.custom_attributes["test:global_body"].values, {-1: 1})
+
+    def test_collapse_fixed_joints_remaps_vector_and_default_references(self):
+        """Remap vector body/joint references per component and rows that use a body default."""
+        builder = ModelBuilder()
+        removed = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_articulation([builder.add_joint_fixed(parent=-1, child=removed)])
+        body_a = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body_b = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joint_a = builder.add_joint_revolute(parent=-1, child=body_a, axis=(0.0, 0.0, 1.0))
+        joint_b = builder.add_joint_revolute(parent=body_a, child=body_b, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([joint_a, joint_b])
+        for name, dtype, references, default in (
+            ("body_pair", wp.vec2i, "body", wp.vec2i(-1, -1)),
+            ("joint_pair", wp.vec2i, "joint", wp.vec2i(-1, -1)),
+            # Rows without a stored value use this default, which points at a body that moves.
+            ("default_body", wp.int32, "body", body_a),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=AttributeFrequency.SHAPE,
+                    dtype=dtype,
+                    default=default,
+                    namespace="test",
+                    references=references,
+                )
+            )
+        builder.add_shape_sphere(
+            body_a,
+            radius=0.1,
+            custom_attributes={
+                "test:body_pair": wp.vec2i(body_a, body_b),
+                "test:joint_pair": wp.vec2i(joint_b, -2),
+            },
+        )
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_count, 2)
+        self.assertEqual(tuple(builder.custom_attributes["test:body_pair"].values[0]), (0, 1))
+        self.assertEqual(tuple(builder.custom_attributes["test:joint_pair"].values[0]), (1, -2))
+        self.assertEqual(builder.custom_attributes["test:default_body"].values, {0: 0})
+        self.assertEqual(builder.custom_attributes["test:default_body"].default, body_a)
+
+    def test_custom_attribute_loop_joint_resolver(self):
+        """Declared loop joints are not reported as loops that collapsing opens."""
+
+        def build(resolver=None):
+            builder = ModelBuilder()
+            self._add_link_frequency(builder, loop_joint_resolver=resolver)
+            base = builder.add_link(mass=1.0)
+            tip = builder.add_link(mass=1.0)
+            root = builder.add_joint_revolute(parent=-1, child=base, axis=(0.0, 0.0, 1.0))
+            hinge = builder.add_joint_revolute(parent=base, child=tip, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([root, hinge])
+            # A weld outside the articulation that closes a loop onto the tip.
+            weld = builder.add_joint_fixed(parent=-1, child=tip)
+            builder.add_custom_values(**{"test:link_joint": weld})
+            return builder, weld
+
+        builder, _ = build()
+        with self.assertWarnsRegex(newton.NewtonWarning, "loop-closing joints"):
+            builder.collapse_fixed_joints()
+
+        builder, _ = build(lambda b: b.custom_attributes["test:link_joint"].values)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            builder.collapse_fixed_joints()
+
+        builder, _ = build(lambda b: [b.joint_count])
+        with self.assertRaisesRegex(ValueError, "loop_joint_resolver returned joint indices outside"):
+            builder.collapse_fixed_joints()
 
 
 if __name__ == "__main__":
