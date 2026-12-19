@@ -4881,7 +4881,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.8
                     Passing any value is deprecated; Data will always be updated on every step.
-            save_to_mjcf: Optional path to save the generated MJCF model file.
+            save_to_mjcf: Optional path to save the generated MJCF model file. Raises :class:`ValueError` for an
+                actuated joint with a zero :attr:`~newton.Model.joint_effort_limit`, or a position joint target with
+                negative :attr:`~newton.Model.joint_target_kd`, which MJCF cannot represent; omit it to simulate them.
             use_mujoco_contacts: If True, use MuJoCo collision detection. If False, use Newton-generated contacts
                 supplied to :meth:`step`. Must be True with ``use_mujoco_cpu=True``.
                 Newton heightfield contacts limit the per-contact penetration recovery target to 1 m/s
