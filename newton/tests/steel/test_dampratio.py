@@ -50,6 +50,7 @@ def _model(xml: str, device, worlds: int = 1) -> newton.Model:
 
 
 def test_floating_base_matches_native_compile(test, device):
+    """Resolve a floating base drive to the gain MuJoCo's compiler gives, and consume its placeholder."""
     model = _model(_FLOATING, device)
     SolverSteel(model)
     kd = model.joint_target_kd.numpy()
@@ -60,6 +61,7 @@ def test_floating_base_matches_native_compile(test, device):
 
 
 def test_coupled_chain_with_gear_matches_native_compile_in_every_world(test, device):
+    """Resolve a geared coupled chain to MuJoCo's gains in every world."""
     model = _model(_CHAIN, device, worlds=2)
     SolverSteel(model)
     # Gear 2 folds into the joint drive as gear**2 times the actuator's gains.
@@ -316,22 +318,24 @@ def test_negative_damping_keeps_the_ratio_consumed(test, device):
                 np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
 
 
-def test_negative_damping_exports_as_damping(test, device):
-    """Export a consumed placeholder with a negative kd as nonpositive damping, which MuJoCo does not read as a ratio."""
-    import mujoco
-
+def test_negative_damping_is_not_saved(test, device):
+    """Reject saving a position drive with negative kd, which MJCF cannot represent, with or without a placeholder."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
 
-    model = _model(_FLOATING, device)
-    kd = model.joint_target_kd.numpy()
-    kd[-1] = -1.0
-    model.joint_target_kd.assign(kd)
-    with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, "model.xml")
-        with test.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="INFO"):
-            SolverMuJoCo(model, disable_contacts=True, save_to_mjcf=path)
-        exported = mujoco.MjModel.from_xml_path(path)
-    np.testing.assert_allclose(exported.actuator_biasprm[:, 2], -1.0)
+    plain = _FLOATING.replace('dampratio="0.7"', 'kv="2"')
+    for xml in (_FLOATING, plain):
+        model = _model(xml, device)
+        kd = model.joint_target_kd.numpy()
+        kd[-1] = -1.0
+        model.joint_target_kd.assign(kd)
+        biasprm = model.mujoco.actuator_biasprm.numpy()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.xml")
+            with test.assertRaisesRegex(ValueError, r"j1' axis 0 has negative joint_target_kd.*save_to_mjcf"):
+                SolverMuJoCo(model, disable_contacts=True, save_to_mjcf=path)
+            test.assertFalse(os.path.exists(path))
+        np.testing.assert_array_equal(model.joint_target_kd.numpy(), kd)
+        np.testing.assert_array_equal(model.mujoco.actuator_biasprm.numpy(), biasprm)
 
 
 def test_tendon_armature_is_rejected(test, device):
@@ -401,7 +405,7 @@ def test_inactive_joint_target_armature_is_ignored(test, device):
 
 
 def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
-    """A drive pending on a kinematic DOF resolves when a body notification makes the DOF dynamic."""
+    """Resolve a drive pending on a kinematic DOF when a body notification makes the DOF dynamic."""
     model = _model(_FLOATING, device)
     flags = model.body_flags.numpy()
     flags[1] |= int(newton.BodyFlags.KINEMATIC)
@@ -425,7 +429,7 @@ def test_dof_made_dynamic_resolves_its_pending_ratio(test, device):
 
 
 def test_rejected_retry_applies_the_rest_of_the_notification(test, device):
-    """A ratio rejected on a DOF made dynamic still leaves the armature and inertia refreshed for the new flags."""
+    """Refresh armature and inertia for the new flags when the ratio of a DOF made dynamic is rejected."""
     model = _model(_FLOATING, device)
     flags = model.body_flags.numpy()
     flags[1] |= int(newton.BodyFlags.KINEMATIC)
@@ -477,7 +481,7 @@ def test_free_joint_target_stays_out_of_the_resolution(test, device):
 
 
 def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
-    """A start pose away from qpos0 does not change the gains, which match SolverMuJoCo's on a twin model."""
+    """Resolve at qpos0 from a start pose away from it, matching SolverMuJoCo's gains on a twin model."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
 
     models = []
@@ -494,7 +498,7 @@ def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
 
 
 def test_resolved_drive_steps_like_explicit_damping(test, device):
-    """Nothing reads the drive gains before they are resolved."""
+    """Step a resolved drive like the same drive with explicit kv, so nothing reads the gains before they resolve."""
     resolved = _model(_FLOATING, device)
     explicit = _model(_FLOATING.replace('dampratio="0.7"', f'kv="{_native_kv(_FLOATING)[0]:.9g}"'), device)
     results = []
@@ -513,6 +517,7 @@ def test_resolved_drive_steps_like_explicit_damping(test, device):
 
 
 def test_kinematic_root_is_held_fixed(test, device):
+    """Resolve against a kinematic root as if it were welded to the world."""
     model = _model(_FLOATING, device)
     flags = model.body_flags.numpy()
     flags[0] |= int(newton.BodyFlags.KINEMATIC)
@@ -523,6 +528,7 @@ def test_kinematic_root_is_held_fixed(test, device):
 
 
 def test_authored_damping_wins(test, device):
+    """Keep an authored kv or a supplied joint_target_kd instead of resolving the ratio."""
     xml = _FLOATING.replace('dampratio="0.7"', 'kv="3" dampratio="0.7"')
     model = _model(xml, device)
     SolverSteel(model)
@@ -627,7 +633,7 @@ for _name, _func in (
     ),
     ("test_negative_damping_keeps_the_ratio_consumed", test_negative_damping_keeps_the_ratio_consumed),
     ("test_tendon_armature_is_rejected", test_tendon_armature_is_rejected),
-    ("test_negative_damping_exports_as_damping", test_negative_damping_exports_as_damping),
+    ("test_negative_damping_is_not_saved", test_negative_damping_is_not_saved),
     ("test_inactive_joint_target_armature_is_ignored", test_inactive_joint_target_armature_is_ignored),
     ("test_dof_made_dynamic_resolves_its_pending_ratio", test_dof_made_dynamic_resolves_its_pending_ratio),
     (
