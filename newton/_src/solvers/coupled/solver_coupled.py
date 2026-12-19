@@ -4795,7 +4795,9 @@ def _copy_filtered_soft_contact_match_index_kernel(
         return
 
     match_id = src_match_index[src_id]
-    dst_match_index[dst_id] = wp.where(matches_prev and match_id >= 0, prev_src_to_dst[match_id], -1)
+    dst_match_index[dst_id] = -1
+    if matches_prev and match_id >= 0:
+        dst_match_index[dst_id] = prev_src_to_dst[match_id]
 
 
 @wp.kernel(enable_backward=False)
