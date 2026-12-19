@@ -2935,12 +2935,53 @@ points and offsets, world-oriented witness offsets, and witness separation)
 are only allocated when the mode is ``"sticky"``; ``"latest"`` and
 ``"disabled"`` pay zero additional memory and launch no additional kernels.
 
+.. _soft-contact-anchors:
+
+**Rigid-soft contact matching**
+
+``soft_contact_matching=True`` on :class:`~CollisionPipeline` matches each
+rigid-soft record to a record of the previous pass, independently of
+``contact_matching``: it needs no deterministic sort and changes no rigid
+contact.  The fresh contact points stay as the narrow phase found them.
+
+A record matches the previous pass's record with the same key: its soft feature
+(:attr:`Contacts.soft_contact_indices`), its shape, and, for full-surface mesh
+records, its mesh feature pair.  Its previous and fresh normals must also point
+into the same hemisphere in the body's local frame, so moving to the opposite
+face of a thin wall starts a new record.  The result is
+:attr:`Contacts.soft_contact_match_index`, with
+:attr:`Contacts.soft_contact_match_generation` naming the contact set it refers
+to.  As for rigid contacts, the pipeline remembers only its last pass, so records
+match only when consecutive passes write the same buffer.  A reset that selects
+the world of the particle or of the shape leaves the record unmatched on the
+next pass.  The option requires a buffer from :meth:`~CollisionPipeline.contacts`
+and is not supported with ``requires_grad``.
+
+:class:`~newton.solvers.SolverVBD` keeps a friction anchor for each record: a
+soft-side material point and a body-frame point, where the record touched down.
+It solves the record at its anchor and measures friction slip as the drift
+between the two points, so soft bodies hold static tangential loads that the
+regularized friction law would otherwise let them creep under.  A matched record
+keeps its anchor if the anchor was saved for the same soft particles and shape,
+and while the anchor's body point lies within
+``friction_epsilon * dt`` of the fresh contact plane and its soft point still
+touches; every other record, and every record on a surface with surface
+velocity, starts at its fresh points.  After each step VBD drags the body anchor
+points to within ``friction_epsilon * dt`` of their soft anchor points: drift
+beyond that within a step is sliding, and friction then does not pull a body
+back once it stops.  Other solvers ignore the match indices.
+
 **Memory**
 
 Both enabled modes keep the previous frame's sorted keys, uniqueness claims,
 contact midpoints and normals in buffers owned by the pipeline: 40 bytes per
 ``rigid_contact_max`` slot.  ``"sticky"`` adds 84 bytes per slot and
 ``contact_report=True`` adds 4.  ``"disabled"`` allocates no matching history.
+With particles, ``soft_contact_matching=True`` keeps 32 bytes per
+``soft_contact_max`` slot (44 with full-surface mesh records) and 16 bytes per
+particle in the pipeline, and each of its :class:`~newton.Contacts` buffers
+carries a 4-byte match index per slot.  :class:`~newton.solvers.SolverVBD` keeps
+64 bytes per slot for the anchors of the current and previous records.
 
 The deterministic pipeline's sorter omits the unused simple-layout scratch,
 saving 48 bytes per ``rigid_contact_max`` slot. This more than offsets the

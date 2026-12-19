@@ -47,6 +47,7 @@ from ..geometry.sdf_planar_recovery import (
     empty_mesh_recovery,
     reset_mesh_recovery,
 )
+from ..geometry.soft_contact_match import SoftContactMatcher
 from ..geometry.soft_contacts_heightfield import _HEIGHTFIELD_CELLS_PER_TASK, launch_soft_heightfield_contacts
 from ..geometry.soft_contacts_mesh import (
     MeshContactData,
@@ -2156,6 +2157,7 @@ class CollisionPipeline:
         contact_matching_pos_threshold: float = 0.0005,
         contact_matching_normal_dot_threshold: float = 0.995,
         contact_report: bool = False,
+        soft_contact_matching: bool = False,
         verify_buffers: bool = True,
         contact_reduction_hashtable_size_factor: float = 0.25,
         speculative_contact_gap_max: float | None = None,
@@ -2365,6 +2367,18 @@ class CollisionPipeline:
                 / ``rigid_contact_broken_count`` on the :class:`Contacts`
                 container, populated each frame.  Requires a non-disabled
                 ``contact_matching`` mode.
+            soft_contact_matching: Match each rigid-soft contact record to the
+                previous pass's record with the same soft feature, shape, and mesh
+                feature (:attr:`Contacts.soft_contact_match_index`).
+                :class:`~newton.solvers.SolverVBD` carries friction anchors across
+                passes through it, so a tangential load inside the friction cone
+                holds still. Independent of ``contact_matching``. Requires buffers
+                created by :meth:`contacts`. Not supported with ``requires_grad``.
+                Defaults to ``False``.
+
+                .. experimental::
+
+                    May change without prior notice.
             verify_buffers: Run a ``dim=[1]`` diagnostic kernel at the end of
                 the narrow phase that prints warnings on any intermediate
                 candidate-pair or final rigid contact buffer overflow; see
@@ -2491,6 +2505,8 @@ class CollisionPipeline:
             raise ValueError("max_triangle_pairs must be > 0 or None")
         if requires_grad is None:
             requires_grad = model.requires_grad
+        if soft_contact_matching and requires_grad:
+            raise ValueError("soft_contact_matching is not supported with requires_grad=True")
 
         shape_world = getattr(model, "shape_world", None)
         shape_flags = getattr(model, "shape_flags", None)
@@ -3275,6 +3291,16 @@ class CollisionPipeline:
             )
         else:
             self._contact_matcher = None
+        if soft_contact_matching and model.particle_count > 0 and soft_contact_max > 0:
+            self._soft_contact_matcher = SoftContactMatcher(
+                soft_contact_max,
+                model.particle_count,
+                model.world_count,
+                mesh_features=self._soft_mesh_contact_data is not None,
+                device=device,
+            )
+        else:
+            self._soft_contact_matcher = None
 
         if body_pair_reduction is not None:
             self._body_pair_reducer = BodyPairReduction(
@@ -3471,6 +3497,7 @@ class CollisionPipeline:
             per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
             contact_matching=self._matching_enabled,
             contact_report=self.contact_report,
+            soft_contact_matching=self._soft_contact_matcher is not None,
             rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
         )
         contacts._contact_matching_mode = self.contact_matching
@@ -3675,7 +3702,8 @@ class CollisionPipeline:
         """Clear all or reset-selected previous-frame contact history.
 
         Masked selections accumulate until the next :meth:`collide` call
-        consumes them.
+        consumes them. Selected rigid-soft records are left unmatched on
+        the next pass.
 
         .. experimental::
 
@@ -3692,6 +3720,8 @@ class CollisionPipeline:
         )
         if self._contact_matcher is not None:
             self._contact_matcher.reset(world_mask)
+        if self._soft_contact_matcher is not None:
+            self._soft_contact_matcher.reset(world_mask)
 
     @staticmethod
     def _build_excluded_pairs(model: Model) -> wp.array[wp.vec2i] | None:
@@ -3777,6 +3807,14 @@ class CollisionPipeline:
         # particle-only solvers (XPBD, semi-implicit, Style3D) would not raise and would silently
         # ignore them. Mirrors the assignment in CollisionPipeline.contacts().
         contacts._enable_rigid_soft_full_surface_contact = self.enable_rigid_soft_full_surface_contact
+
+        if self._soft_contact_matcher is not None and (
+            contacts.soft_contact_match_index is None or contacts.soft_contact_max != self._soft_contact_max
+        ):
+            raise ValueError(
+                "CollisionPipeline has soft_contact_matching enabled, which needs a Contacts buffer with match "
+                "indices and this pipeline's soft_contact_max. Use pipeline.contacts() to create one."
+            )
 
         # A reused buffer can retain mesh tags from a full-surface pipeline. The mesh pass
         # resets them itself; without that pass, replacement particle rows need invalid tags.
@@ -4326,6 +4364,14 @@ class CollisionPipeline:
                 data=self._soft_mesh_contact_data,
                 sorter=self._soft_mesh_sorter,
             )
+
+        # Match the soft records once every soft producer has written them.
+        if self._soft_contact_matcher is not None and state.particle_q:
+            self._soft_contact_matcher.match(model, state, contacts)
+        elif contacts.soft_contact_match_index is not None:
+            # Do not leave a previous producer's indices behind.
+            contacts.soft_contact_match_index.fill_(-1)
+            contacts.soft_contact_match_generation.fill_(-1)
 
         # Preserve the previous provenance if validation or collision setup fails.
         contacts._contact_matching_mode = self.contact_matching
