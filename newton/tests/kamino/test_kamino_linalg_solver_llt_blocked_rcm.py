@@ -211,7 +211,8 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
         solver.compute(matrix_wp)
         solver.solve(rhs_wp, result_wp)
 
-        self.assertEqual(reorder_calls, 0)
+        if self.default_device.is_cuda:  # CPU checks live dimensions before reusing P.
+            self.assertEqual(reorder_calls, 0)
         np.testing.assert_array_equal(solver.P.numpy(), permutation_1)
         expected = np.linalg.solve(matrix_2, rhs_np)
         np.testing.assert_allclose(result_wp.numpy(), expected, rtol=1.0e-3, atol=1.0e-4)
@@ -392,6 +393,28 @@ class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
         )
         recompute()
         self.assertFalse(np.array_equal(recomputed.numpy(), cached))
+
+        # Discarding the first capture must not mark the solver's permutation initialized.
+        info = DenseSquareMultiLinearInfo()
+        info.finalize(dimensions=[n], dtype=wp.float32, device=device)
+        solver = LLTBlockedRCMSolver(
+            operator=DenseLinearOperatorData(info=info, mat=matrix_wp),
+            block_size=4,
+            capacity_stride=True,
+            device=device,
+        )
+        rhs = wp.array(np.arange(1, n + 1, dtype=np.float32), device=device)
+        result = wp.zeros_like(rhs)
+        with wp.ScopedCapture(device):
+            solver.compute(matrix_wp)
+        with wp.ScopedCapture(device) as capture:
+            solver.compute(matrix_wp)
+            solver.solve(rhs, result)
+        for dim in (n, n - 1):
+            info.dim.fill_(dim)
+            wp.capture_launch(capture.graph)
+            expected = np.linalg.solve(star_matrix[:dim, :dim], rhs.numpy()[:dim])
+            np.testing.assert_allclose(result.numpy()[:dim], expected, rtol=1.0e-5)
 
     def test_empty_block_is_skipped(self):
         """Verify a block emptied after a cached ordering leaves the shared scratch buffers untouched."""
