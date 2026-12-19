@@ -1,0 +1,1 @@
+Reduce the per-step overhead of `SolverFeatherstone` by issuing fewer kernel launches and array fills per step (11 operations instead of 20 for an articulated model on the default dense path). No API or configuration changes are required.
