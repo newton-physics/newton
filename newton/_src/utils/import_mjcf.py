@@ -821,13 +821,18 @@ def parse_mjcf(
               has an MJCF free joint keeps that joint's parameters.
             - ``False``: Creates a FIXED joint (0 DOF).
 
-            Cannot be specified together with ``base_joint``.
+            Cannot be specified together with ``base_joint``. World-root MJCF bodies authored with
+            ``mocap="true"`` always import as world-fixed ``BodyFlags.KINEMATIC`` bodies (0 DOF) and
+            ignore ``floating``.
         base_joint: Custom joint specification for connecting the root body to the world
             (or to ``parent_body`` if specified). This parameter enables hierarchical composition with
             custom mobility. Dictionary with joint parameters as accepted by
             :meth:`ModelBuilder.add_joint` (e.g., joint type, axes, limits, stiffness).
 
-            Cannot be specified together with ``floating``.
+            Cannot be specified together with ``floating``. World-root MJCF bodies authored with
+            ``mocap="true"`` remain world-fixed ``BodyFlags.KINEMATIC`` bodies when ``parent_body == -1``
+            and ignore ``base_joint``; attaching a ``mocap="true"`` root to ``parent_body != -1`` raises
+            a ``ValueError`` (kinematic bodies must be articulation roots).
         parent_body: Parent body index for hierarchical composition. If specified, attaches the
             imported root body to this existing body, making them part of the same kinematic articulation.
             The connection type is determined by ``floating`` or ``base_joint``. If ``-1`` (default),
@@ -3068,6 +3073,15 @@ def parse_mjcf(
         )
         has_inertial_definition = any(e.tag == "inertial" for e, _, _ in body_frame_children)
         has_joint_definition = any(e.tag in ("joint", "freejoint") for e, _, _ in body_frame_children)
+        mocap_raw = body_attrib.get("mocap", "false").strip().lower()
+        if mocap_raw not in ("true", "false", "1", "0"):
+            raise ValueError(f"MJCF body '{body_name}' mocap must be 'true' or 'false'; got {mocap_raw!r}.")
+        is_mocap_body = mocap_raw in ("true", "1")
+        if is_mocap_body:
+            if not is_mjcf_root:
+                raise ValueError(f"MJCF body '{body_name}' with mocap=\"true\" must be a child of <worldbody>.")
+            if has_joint_definition:
+                raise ValueError(f"MJCF body '{body_name}' with mocap=\"true\" cannot declare joints.")
         if (
             inertia_from_geom == "false"
             and not ignore_inertial_definitions
@@ -3407,6 +3421,7 @@ def parse_mjcf(
         link = builder.add_link(
             xform=world_xform,  # Use the composed world transform
             label=body_label_path,
+            is_kinematic=is_mocap_body,
             custom_attributes=body_custom_attributes,
         )
         body_name_to_idx[body_name] = link
@@ -3455,7 +3470,9 @@ def parse_mjcf(
         # This handles the case where a MJCF with a <freejoint> is being attached to an existing body
         is_free_joint_with_override = joint_type == JointType.FREE and is_mjcf_root and has_hierarchical_composition
 
-        if (is_mjcf_root and (has_override_params or has_hierarchical_composition)) or is_free_joint_with_override:
+        if (not is_mocap_body or has_hierarchical_composition) and (
+            (is_mjcf_root and (has_override_params or has_hierarchical_composition)) or is_free_joint_with_override
+        ):
             # Extract joint position (used for transform calculation)
             joint_pos = joint_pos[0] if len(joint_pos) > 0 else wp.vec3(0.0, 0.0, 0.0)
             # Rotate joint_pos by body orientation before adding to body position
