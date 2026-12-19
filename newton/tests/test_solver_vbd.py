@@ -2975,6 +2975,36 @@ def _anchored_soft_contact_restarts_off_contact_plane(test, device):
         np.testing.assert_allclose(anchor_after_moving_to(0.4), fresh, atol=1.0e-6)
 
 
+def _anchored_soft_contact_ignores_anchor_of_another_record(test, device):
+    """A match index that names another record's anchor starts the record fresh.
+
+    Two particles rest on one plane, so each would pass the geometric checks with the other's anchor. With the
+    match indices swapped, only the saved particle ids tell the anchors apart.
+    """
+    dt = 1.0 / 300.0
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(body=-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.01)), hx=0.5, hy=0.5, hz=0.01)
+    for x in (-0.05, 0.05):
+        builder.add_particle(pos=wp.vec3(x, 0.0, 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    builder.color()
+    with wp.ScopedDevice(device):
+        model = builder.finalize(device=device)
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        solver = newton.solvers.SolverVBD(model)
+        contacts = pipeline.contacts()
+        for swap in (False, True):
+            pipeline.collide(state, contacts)
+            if swap:
+                test.assertEqual(contacts.soft_contact_match_index.numpy()[:2].tolist(), [0, 1])
+                contacts.soft_contact_match_index.assign([1, 0])
+            solver._restore_soft_contact_anchors(state.particle_q, state.body_q, contacts, dt)
+            solver._save_soft_contact_anchors(state.particle_q, state.body_q, contacts, MAXVAL)
+        fresh = contacts.soft_contact_body_pos.numpy()[:2]
+        test.assertGreater(abs(fresh[0][0] - fresh[1][0]), 0.05)
+        np.testing.assert_allclose(solver._soft_anchors.body_pos.numpy()[:2], fresh, atol=1.0e-7)
+
+
 def _reverse_soft_contact_records(contacts):
     count = contacts.soft_contact_count.numpy()[0]
     records = [
@@ -8430,6 +8460,12 @@ add_function_test(
     TestSolverVBD,
     "test_anchored_soft_contact_restarts_off_contact_plane",
     _anchored_soft_contact_restarts_off_contact_plane,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contact_ignores_anchor_of_another_record",
+    _anchored_soft_contact_ignores_anchor_of_another_record,
     devices=devices,
 )
 add_function_test(

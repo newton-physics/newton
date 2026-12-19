@@ -2962,7 +2962,8 @@ soft-side material point and a body-frame point, where the record touched down.
 It solves the record at its anchor and measures friction slip as the drift
 between the two points, so soft bodies hold static tangential loads that the
 regularized friction law would otherwise let them creep under.  A matched record
-keeps its anchor while the anchor's body point lies within
+keeps its anchor if the anchor was saved for the same soft particles and shape,
+and while the anchor's body point lies within
 ``friction_epsilon * dt`` of the fresh contact plane and its soft point still
 touches; every other record, and every record on a surface with surface
 velocity, starts at its fresh points.  After each step VBD drags the body anchor
@@ -2980,7 +2981,7 @@ With particles, ``soft_contact_matching=True`` keeps 32 bytes per
 ``soft_contact_max`` slot (44 with full-surface mesh records) and 16 bytes per
 particle in the pipeline, and each of its :class:`~newton.Contacts` buffers
 carries a 4-byte match index per slot.  :class:`~newton.solvers.SolverVBD` keeps
-48 bytes per slot for the anchors of the current and previous records.
+64 bytes per slot for the anchors of the current and previous records.
 
 The deterministic pipeline's sorter omits the unused simple-layout scratch,
 saving 48 bytes per ``rigid_contact_max`` slot. This more than offsets the

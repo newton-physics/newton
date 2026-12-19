@@ -78,6 +78,7 @@ from .rigid_vbd_kernels import (
     CONTACT_HISTORY_NO_BUFFER,
     RigidContactHistory,
     RigidForceElementAdjacencyInfo,
+    SoftContactAnchorHistory,
     SoftContactAnchors,
     _count_body_particle_attachments_per_body,
     _fill_body_particle_attachments_per_body,
@@ -1470,7 +1471,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._particle_contact_worker_count = 0
         # Body-particle friction anchors of matched soft contacts, allocated on first use.
         self._soft_anchors: SoftContactAnchors | None = None
-        self._soft_anchor_history: SoftContactAnchors | None = None
+        self._soft_anchor_history: SoftContactAnchorHistory | None = None
         self._soft_anchor_frame: wp.array[wp.int32] | None = None
         self._contact_history_buffer_ids: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._last_contact_history_buffer_id = 0  # CONTACT_HISTORY_NO_BUFFER; real ids start at 1
@@ -2870,16 +2871,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         return contacts.soft_contact_body_pos
 
     def _allocate_soft_contact_anchors(self, soft_contact_max: int) -> None:
-        def anchors():
-            arrays = SoftContactAnchors()
+        def anchors(arrays):
             arrays.barycentric = wp.zeros(soft_contact_max, dtype=wp.vec3, device=self.device)
             arrays.body_pos = wp.zeros(soft_contact_max, dtype=wp.vec3, device=self.device)
             return arrays
 
         current = 0 if self._soft_anchors is None else self._soft_anchors.body_pos.shape[0]
         self._raise_if_capturing_resize("soft contact anchors", current, soft_contact_max)
-        self._soft_anchors = anchors()
-        self._soft_anchor_history = anchors()
+        self._soft_anchors = anchors(SoftContactAnchors())
+        self._soft_anchor_history = anchors(SoftContactAnchorHistory())
+        self._soft_anchor_history.indices = wp.full(soft_contact_max, wp.vec3i(-1), device=self.device)
+        self._soft_anchor_history.shape = wp.full(soft_contact_max, -1, dtype=int, device=self.device)
         # Fresh history holds no contact set, so every record starts at its fresh points.
         self._soft_anchor_frame = wp.full(2, CONTACT_HISTORY_NO_BUFFER, dtype=wp.int32, device=self.device)
 

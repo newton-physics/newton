@@ -2149,6 +2149,20 @@ class SoftContactAnchors:
     """Body-frame surface point [m]."""
 
 
+@wp.struct
+class SoftContactAnchorHistory:
+    """Anchors saved for the next step or collision pass, with the records they belong to."""
+
+    barycentric: wp.array[wp.vec3]
+    """Soft-side material point, as weights over the record's soft particles [unitless]."""
+    body_pos: wp.array[wp.vec3]
+    """Body-frame surface point [m]."""
+    indices: wp.array[wp.vec3i]
+    """Soft particles of the record [dimensionless]."""
+    shape: wp.array[int]
+    """Shape of the record [dimensionless]."""
+
+
 @wp.func
 def _soft_point(corners: wp.vec3i, bary: wp.vec3, particle_q: wp.array[wp.vec3]):
     x = bary[0] * particle_q[corners[0]]
@@ -2216,13 +2230,13 @@ def restore_body_particle_contact_anchors(
     contact_generation: wp.array[wp.int32],
     contact_buffer_id: int,
     history_frame: wp.array[wp.int32],
-    history: SoftContactAnchors,
+    history: SoftContactAnchorHistory,
     # out
     anchors: SoftContactAnchors,
 ):
     """Start each record at its saved anchor, or at its fresh points.
 
-    A saved anchor applies while its body point lies within ``max_offset`` of this pass's contact plane and its
+    A saved anchor applies to the record of the same soft particles and shape while its body point lies within ``max_offset`` of this pass's contact plane and its
     soft point still touches. A record on a moving surface (conveyor) starts fresh, since the surface carries its
     material away from any body-frame point.
     """
@@ -2238,6 +2252,9 @@ def restore_body_particle_contact_anchors(
         if slot < 0:
             continue
         shape = soft_contact_shape[i]
+        same_record = history.indices[slot] == corners and history.shape[slot] == shape
+        if not same_record:
+            continue
         X_wb = _anchor_frame(shape_body[shape], body_q)
         n = soft_contact_normal[i]
         surface = wp.transform_point(X_wb, history.body_pos[slot])
@@ -2270,7 +2287,7 @@ def save_body_particle_contact_anchors(
     anchors: SoftContactAnchors,
     # out
     history_frame: wp.array[wp.int32],
-    history: SoftContactAnchors,
+    history: SoftContactAnchorHistory,
 ):
     """Save the anchors, each body point dragged along so its soft point is at most ``max_slip`` away tangentially.
 
@@ -2284,6 +2301,8 @@ def save_body_particle_contact_anchors(
         history.barycentric[i] = anchors.barycentric[i]
         body_pos = anchors.body_pos[i]
         corners = soft_contact_indices[i]
+        history.indices[i] = corners
+        history.shape[i] = soft_contact_shape[i]
         if corners[0] >= 0 and wp.length_sq(soft_contact_body_vel[i]) == 0.0:
             X_wb = _anchor_frame(shape_body[soft_contact_shape[i]], body_q)
             bx = wp.transform_point(X_wb, body_pos)
