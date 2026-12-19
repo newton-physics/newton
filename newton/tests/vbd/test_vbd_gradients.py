@@ -218,7 +218,7 @@ def test_vbd_tet_gradients(test, device):
 
 
 def test_vbd_gradient_guard(test, device):
-    """Reject an unsupported recording before solving the same loaded tetrahedron with one sweep."""
+    """Reject recorded observables before differentiating a loaded tetrahedron."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     for point, mass in zip(np.vstack((np.zeros(3), np.eye(3))), (0.0, 0.0, 0.0, 1.0), strict=True):
         builder.add_particle(pos=tuple(point), vel=wp.vec3(0.0), mass=mass)
@@ -228,12 +228,13 @@ def test_vbd_gradient_guard(test, device):
     solver = newton.solvers.SolverVBD(model, iterations=2, particle_enable_tile_solve=False)
     state_in, state_out = model.state(), model.state()
     state_in.particle_f.assign(np.array([[0.0, 0.0, 0.0]] * 3 + [[0.0, 0.0, 120.0]], dtype=np.float32))
+    observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
     solver.set_rigid_history_update(False)
     arrays = (state_in.particle_q, state_out.particle_q, state_out.particle_qd, solver.particle_q_prev, solver.inertia)
     before = [array.numpy().copy() for array in arrays]
 
     with wp.Tape() as tape, test.assertRaisesRegex(NotImplementedError, "SolverVBD.*gradient"):
-        solver.step(state_in, state_out, None, None, 0.05)
+        solver.step(state_in, state_out, None, None, 0.05, observables=observables)
 
     test.assertFalse(tape.launches)
     test.assertFalse(solver._update_rigid_history)
@@ -246,12 +247,12 @@ def test_vbd_gradient_guard(test, device):
     test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 * compliance, delta=2.0e-7)
     test.assertTrue(solver._update_rigid_history)
 
-    # One sweep solves this axial problem exactly.
+    # The second sweep adds no displacement, but its inertial force still depends on the prediction.
     state_in.particle_q.assign(model.particle_q)
-    solver.iterations = 1
     with wp.Tape() as tape:
         solver.step(state_in, state_out, None, None, 0.05)
     test.assertAlmostEqual(state_out.particle_q.numpy()[3, 2], 1.0 + 120.0 * compliance, delta=2.0e-7)
+    before = [array.numpy().copy() for array in arrays]
     seed = wp.array([[0.0] * 3] * 3 + [[0.0, 0.0, 1.0]], dtype=wp.vec3, device=device)
     tape.backward(grads={state_out.particle_q: seed})
     test.assertAlmostEqual(state_in.particle_f.grad.numpy()[3, 2], compliance, delta=2.0e-9)
@@ -259,10 +260,12 @@ def test_vbd_gradient_guard(test, device):
     np.testing.assert_allclose(
         model.tet_materials.grad.numpy()[0], -120.0 * compliance**2 * np.array([2.0, 1.0, 0.0]) / 6.0, rtol=5.0e-6
     )
+    for array, expected in zip(arrays, before, strict=True):
+        np.testing.assert_array_equal(array.numpy(), expected)
 
 
 def test_vbd_tet_sweep_gradients(test, device):
-    """Differentiate two damped one-sweep steps in both color orders."""
+    """Differentiate two damped steps at the actual iteration count in both color orders."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_particles(
         pos=np.vstack((np.zeros(3), np.eye(3), [0.0, 0.0, -1.0])),
@@ -291,23 +294,28 @@ def test_vbd_tet_sweep_gradients(test, device):
         model = builder.finalize(device=device, requires_grad=True)
         solver = newton.solvers.SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
         material = model.tet_materials.numpy().copy()
-        with wp.Tape() as tape:
-            end = rollout(solver)
-        model.tet_materials.zero_()
-        tape.backward(
-            grads={
-                end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
-                end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
-            }
-        )
-        derivative = np.sum(model.tet_materials.grad.numpy() * material)
-        test.assertGreater(abs(derivative), 1.0e-3)
-        losses = []
-        for scale in (1.01, 0.99):
-            model.tet_materials.assign(material * scale)
-            result = rollout(solver)
-            losses.append(np.sum(q_seed * result.particle_q.numpy() + v_seed * result.particle_qd.numpy()))
-        test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
+        for iterations in (1, 2, 4):
+            with test.subTest(first=first, iterations=iterations):
+                solver.iterations = iterations
+                model.tet_materials.assign(material)
+                with wp.Tape() as tape:
+                    end = rollout(solver)
+                model.tet_materials.zero_()
+                tape.backward(
+                    grads={
+                        end.particle_q: wp.array(q_seed, dtype=wp.vec3, device=device),
+                        end.particle_qd: wp.array(v_seed, dtype=wp.vec3, device=device),
+                    }
+                )
+                derivative = np.sum(model.tet_materials.grad.numpy() * material)
+                tape.zero()
+                test.assertGreater(abs(derivative), 1.0e-3)
+                losses = []
+                for scale in (1.01, 0.99):
+                    model.tet_materials.assign(material * scale)
+                    result = rollout(solver)
+                    losses.append(np.sum(q_seed * result.particle_q.numpy() + v_seed * result.particle_qd.numpy()))
+                test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
 
 
 def test_vbd_gradient_guard_fields(test, device):
