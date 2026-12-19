@@ -11,6 +11,7 @@ import operator
 import re
 import warnings
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import wraps
@@ -23,6 +24,14 @@ import warp.fem as fem
 import warp.sparse as wps
 
 import newton
+
+# Remove this fallback once Newton's minimum Warp version includes warp.tasks.
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    wt = None
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
@@ -1142,6 +1151,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         air_drag: float = 1.0
         """Numerical drag for the background air."""
+        parallel_assembly: bool = dataclasses.field(default=False, kw_only=True)
+        """Experimentally overlap independent assemblies during CUDA graph capture.
+
+        Requires a Warp build with ``warp.tasks``. Other builds run sequentially.
+        Overlapping assemblies can increase temporary storage and may reduce
+        throughput when several simulations already share the GPU.
+        """
         enable_compliance: bool = dataclasses.field(default=True, kw_only=True)
         """Build the elasticity system for compliant particles (``mpm:young_modulus`` below 1e12 Pa).
 
@@ -1906,6 +1922,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.carry_residual_strain = config.carry_residual_strain
 
         self.temporary_store = temporary_store
+        self._parallel_assembly = config.parallel_assembly and wt is not None and model.device.is_cuda
+        # A store can recycle a buffer as soon as its Python owner releases it
+        # during capture. Only plasticity and its dependent warm start can share
+        # the step's store. Use the same pools during warm-up and capture.
+        # None can resolve to a global FEM store, so isolate those branches too.
+        self._velocity_store = fem.TemporaryStore() if self._parallel_assembly else temporary_store
+        self._collider_store = fem.TemporaryStore() if self._parallel_assembly else temporary_store
         # Pool for the elasticity assembly, which runs in a conditional graph node that
         # cannot allocate: the buffers are reserved when the solver is constructed.
         self._elasticity_temporary_store = fem.TemporaryStore()
@@ -3990,25 +4013,34 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._require_collision_space_fields(scratch, last_step_data)
         self._require_velocity_space_fields(scratch, mpm_model.enable_compliance)
 
-        # Rasterize colliders to discrete space
-        self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume, collider_body_qd)
-
-        # Velocity right-hand side and inverse mass matrix
-        self._compute_unconstrained_velocity(state_in, dt, pic, scratch, inv_cell_volume)
-
-        # Build collider rigidity matrix
-        rigidity_operator = self._build_collider_rigidity_operator(state_in, scratch, cell_volume)
-
         self._require_strain_space_fields(scratch, last_step_data)
 
-        # Build elasticity compliance matrix and right-hand-side
-        self._build_elasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        record = self._parallel_assembly and self.model.device.is_capturing
+        if record:
+            # FEM builds these device maps on first use. All branches need to
+            # follow their initialization, including on the first captured step.
+            pic.element_index_arg_value(self.model.device)
+            for field in (scratch.collider_normal_field, scratch.impulse_field, scratch.stress_field):
+                field.space_partition.space_node_indices()
+            colliders, strain = wt.Token(), wt.Token()
 
-        # Build strain matrix and offset, setup yield surface parameters
-        self._build_plasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        with wt.TaskGroup(on_unsupported="sequential") if record else nullcontext():
+            with wt.Task(colliders.write()) if record else nullcontext():
+                self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume, collider_body_qd)
+                rigidity_operator = self._build_collider_rigidity_operator(state_in, scratch, cell_volume)
 
-        # Solve implicit system
-        self._load_warmstart(state_in, last_step_data, scratch, pic, inv_cell_volume)
+            with wt.Task() if record else nullcontext():
+                self._compute_unconstrained_velocity(state_in, dt, pic, scratch, inv_cell_volume)
+
+            with wt.Task() if record else nullcontext():
+                self._build_elasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+
+            with wt.Task(strain.write()) if record else nullcontext():
+                self._build_plasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+
+            # Warm starts can read collider impulses and strain-node volumes.
+            with wt.Task(colliders.read(), strain.read()) if record else nullcontext():
+                self._load_warmstart(state_in, last_step_data, scratch, pic, inv_cell_volume)
 
         # Solve implicit system
         # Keep _solve_graph alive until end of function as destruction may cause sync point
@@ -4052,7 +4084,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     "inv_cell_volume": inv_cell_volume,
                 },
                 output_dtype=wp.vec3,
-                temporary_store=self.temporary_store,
+                temporary_store=self._velocity_store,
             )
 
             if self.apic:
@@ -4068,7 +4100,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     },
                     output=velocity_int,
                     add=True,
-                    temporary_store=self.temporary_store,
+                    temporary_store=self._velocity_store,
                 )
 
             node_particle_mass = fem.integrate(
@@ -4081,7 +4113,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     "particle_flags": mpm_model.particle_flags,
                 },
                 output_dtype=float,
-                temporary_store=self.temporary_store,
+                temporary_store=self._velocity_store,
             )
 
             drag = mpm_model.air_drag * dt
@@ -4129,13 +4161,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 values={"inv_cell_volume": inv_cell_volume},
                 assembly="nodal",
                 output=scratch.collider_node_volume,
-                temporary_store=self.temporary_store,
+                temporary_store=self._collider_store,
             )
 
             # Point contacts keep their particle's radius from collider surfaces
             node_radii = None
             if speculative:
-                node_radii = fem.borrow_temporary(self.temporary_store, shape=collider_node_count, dtype=float)
+                node_radii = fem.borrow_temporary(self._collider_store, shape=collider_node_count, dtype=float)
                 wp.launch(
                     point_contact_radii,
                     dim=collider_node_count,
@@ -4165,7 +4197,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 scratch.collider_friction,
                 scratch.collider_adhesion,
                 scratch.collider_ids,
-                temporary_store=self.temporary_store,
+                temporary_store=self._collider_store,
                 node_environment_offsets=scratch.collider_environment_offsets,
                 contact_gap=self._collider_contact_gap,
                 node_radii=node_radii,
@@ -4185,7 +4217,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     scratch.collider_normal_field.dof_values,
                     scratch.collider_distance_field.dof_values,
                     node_radii,
-                    self.temporary_store,
+                    self._collider_store,
                 )
                 interpolate_collider_normals(
                     scratch.collider_distance_field,
@@ -4200,7 +4232,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             if speculative and self.collider_contact_shielding:
                 shield_pic = scratch.collision_pic
-                shielded = fem.borrow_temporary(self.temporary_store, shape=collider_node_count, dtype=int)
+                shielded = fem.borrow_temporary(self._collider_store, shape=collider_node_count, dtype=int)
                 wp.launch(
                     make_shielded_contact_kernel(shield_pic),
                     dim=collider_node_count,
@@ -4273,7 +4305,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     at=scratch.collider_fraction_test.space_restriction,
                     reduction="first",
                     fields={"trial": scratch.fraction_trial, "normal": scratch.collider_normal_field},
-                    temporary_store=self.temporary_store,
+                    temporary_store=self._collider_store,
                     # Preserve first-sample arithmetic.
                     bsr_options={"construction": "auto"} if self._use_local_contact_construction(scratch) else None,
                 )
@@ -4306,7 +4338,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     ):
         """Push grid contacts out by the average penetration of the particle centers they carry, weighted by particle
         volume and the nonnegative part of the node shape function."""
-        penetration = fem.borrow_temporary(self.temporary_store, shape=state_in.particle_count, dtype=float)
+        penetration = fem.borrow_temporary(self._collider_store, shape=state_in.particle_count, dtype=float)
         wp.launch(
             particle_collider_penetration,
             dim=state_in.particle_count,
@@ -4333,7 +4365,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 "values": penetration,
             },
             output_dtype=float,
-            temporary_store=self.temporary_store,
+            temporary_store=self._collider_store,
         )
         node_volume = fem.integrate(
             integrate_particle_scalar,
@@ -4346,7 +4378,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 "values": None,
             },
             output_dtype=float,
-            temporary_store=self.temporary_store,
+            temporary_store=self._collider_store,
         )
         wp.launch(
             recover_node_penetration,

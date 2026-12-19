@@ -36,6 +36,7 @@ def _make_sparse_solver(
     collider_basis="Q1",
     voxel_size=0.1,
     warmstart_mode="none",
+    temporary_store=None,
     **config_kwargs,
 ):
     config = SolverImplicitMPM.Config(
@@ -49,7 +50,7 @@ def _make_sparse_solver(
         warmstart_mode=warmstart_mode,
         **config_kwargs,
     )
-    return SolverImplicitMPM(model, config, verbose=False)
+    return SolverImplicitMPM(model, config, temporary_store=temporary_store, verbose=False)
 
 
 def test_rebuildable_sparse_s2_is_enabled(test, device):
@@ -858,6 +859,23 @@ def test_material_change_reaches_captured_graph(test, device):
     np.testing.assert_allclose(graph, eager, rtol=1.0e-5, atol=1.0e-6)
 
 
+def test_parallel_assembly_replay(test, device):
+    """Check the elastic branch and repeated warm starts with shared FEM storage."""
+    if not wp.is_mempool_enabled(device):
+        test.skipTest("CUDA graph capture requires the Warp memory pool")
+
+    settings = {"capture": True, "change": _COMPLIANT_VISCOUS, "warmstart_mode": "particles"}
+    reference = _run_material_block(device, temporary_store=fem.TemporaryStore(), **settings)
+    result = _run_material_block(device, temporary_store=fem.TemporaryStore(), parallel_assembly=True, **settings)
+    for a, b in (
+        (result.particle_q, reference.particle_q),
+        (result.particle_qd, reference.particle_qd),
+        (result.mpm.particle_stress, reference.mpm.particle_stress),
+        (result.mpm.particle_Jp, reference.mpm.particle_Jp),
+    ):
+        np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=1.0e-5, atol=1.0e-6)
+
+
 def test_disabled_compliance_is_ignored(test, device):
     """Verify disabling compliance ignores the elastic material parameters."""
     # Cohesion keeps the sheared block below the yield surface, where elasticity matters
@@ -1057,6 +1075,13 @@ add_function_test(
     TestImplicitMPMRebuildableSparse,
     "test_material_change_reaches_captured_graph",
     test_material_change_reaches_captured_graph,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_parallel_assembly_replay",
+    test_parallel_assembly_replay,
     devices=cuda_devices,
     check_output=False,
 )
