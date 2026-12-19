@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reverse particle prediction and scalar tetrahedral updates in SolverVBD."""
+"""Reverse particle prediction and tetrahedral updates in SolverVBD."""
 
 from __future__ import annotations
 
 import copy
+import functools
 from bisect import bisect_left, bisect_right, insort
 
 import warp as wp
@@ -13,83 +14,130 @@ import warp as wp
 from ...sim import Control, Model, State
 from ..solver import _set_module_options_if_changed, particle_is_kinematic
 from .particle_vbd_kernels import (
+    TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
     _particle_correction,
     _scalar_native_evaluate_tet,
     _scalar_native_material,
     _scalar_native_stage_points,
     _scalar_native_stage_tet,
     _scalar_native_vertices,
+    evaluate_volumetric_neo_hookean_force_and_hessian,
     vbd_particle_is_fixed,
 )
 
 
-@wp.func
-def _tet_block(
+@wp.func(inline=True)
+def _add_inertia(
+    f: wp.vec3,
+    h: wp.mat33,
     i: int,
     dt: float,
     pos: wp.array[wp.vec3],
-    previous: wp.array[wp.vec3],
     inertia: wp.array[wp.vec3],
     mass: float,
-    offsets: wp.array[int],
-    adjacency: wp.array[int],
-    indices: wp.array2d[int],
-    poses: wp.array[wp.mat33],
-    materials: wp.array2d[float],
 ):
     # On the first visit pos[i] is the prediction. Later visits keep that
     # target fixed while the iterate moves, so both derivatives matter.
     inv_dt_sq = 1.0 / (dt * dt)
-    f = wp.vec3(0.0)
     if inertia:
-        f = mass * (inertia[i] - pos[i]) * inv_dt_sq
-    h = mass * inv_dt_sq * wp.identity(n=3, dtype=float)
-    # Warp replays the complete sum before differentiating the solve. Read each
-    # entry directly so the reverse loop needs no history of the lookahead slots.
-    for j in range(offsets[i], offsets[i + 1], 2):
-        t = adjacency[j]
-        entry = wp.vec2i(t, adjacency[j + 1])
-        tet = _scalar_native_stage_tet(
-            entry, _scalar_native_material(t, materials), _scalar_native_vertices(t, indices), poses
-        )
-        if tet.active:
-            points = _scalar_native_stage_points(tet, pos, previous)
-            df, dh = _scalar_native_evaluate_tet(
-                points, tet.order, tet.pose, tet.material[0], tet.material[1], tet.material[2], dt
+        f = f + mass * (inertia[i] - pos[i]) * inv_dt_sq
+    return f, h + mass * inv_dt_sq * wp.identity(n=3, dtype=float)
+
+
+@functools.cache
+def _make_tet_corrections(tiled: bool):
+    """Replay the scalar or CUDA tiled element assembly for the correction adjoint."""
+    width = TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE if tiled else 1
+
+    @wp.func(module="unique")
+    def tet_block(
+        i: int,
+        lane: int,
+        dt: float,
+        pos: wp.array[wp.vec3],
+        previous: wp.array[wp.vec3],
+        inertia: wp.array[wp.vec3],
+        mass: float,
+        offsets: wp.array[int],
+        adjacency: wp.array[int],
+        indices: wp.array2d[int],
+        poses: wp.array[wp.mat33],
+        materials: wp.array2d[float],
+    ):
+        f = wp.vec3(0.0)
+        h = wp.mat33(0.0)
+        if wp.static(not tiled):
+            f, h = _add_inertia(f, h, i, dt, pos, inertia, mass)
+        # Warp replays the complete sum before differentiating the solve. Read each
+        # entry directly so the reverse loop needs no history of the lookahead slots.
+        for j in range(offsets[i] + 2 * lane, offsets[i + 1], 2 * width):
+            t = adjacency[j]
+            entry = wp.vec2i(t, adjacency[j + 1])
+            tet = _scalar_native_stage_tet(
+                entry, _scalar_native_material(t, materials), _scalar_native_vertices(t, indices), poses
             )
-            f += df
-            h += dh
-    return f, h
+            if tet.active:
+                if wp.static(tiled):
+                    df, dh = evaluate_volumetric_neo_hookean_force_and_hessian(
+                        t,
+                        tet.order,
+                        previous,
+                        pos,
+                        indices,
+                        tet.pose,
+                        tet.material[0],
+                        tet.material[1],
+                        tet.material[2],
+                        dt,
+                    )
+                else:
+                    points = _scalar_native_stage_points(tet, pos, previous)
+                    df, dh = _scalar_native_evaluate_tet(
+                        points, tet.order, tet.pose, tet.material[0], tet.material[1], tet.material[2], dt
+                    )
+                f += df
+                h += dh
+        if wp.static(tiled):
+            # tile_sum uses the forward tile_reduce(add) tree and broadcasts its
+            # adjoint to every lane. The tiled solve adds inertia after reduction.
+            f = wp.tile_sum(wp.tile(f, preserve_type=True))[0]
+            h = wp.tile_sum(wp.tile(h, preserve_type=True))[0]
+            f, h = _add_inertia(f, h, i, dt, pos, inertia, mass)
+        return f, h
 
+    @wp.kernel(module="unique")
+    def tet_corrections(
+        dt: float,
+        vertices: wp.array[int],
+        flags: wp.array[int],
+        pos: wp.array[wp.vec3],
+        previous: wp.array[wp.vec3],
+        inertia: wp.array[wp.vec3],
+        mass: wp.array[float],
+        offsets: wp.array[int],
+        adjacency: wp.array[int],
+        indices: wp.array2d[int],
+        poses: wp.array[wp.mat33],
+        materials: wp.array2d[float],
+        corrections: wp.array[wp.vec3],
+    ):
+        tid = wp.tid()
+        i = vertices[tid // width]
+        lane = tid % width
+        if vbd_particle_is_fixed(flags[i], mass[i]):
+            # A fixed solve clears the displacement. Prescribed particles already
+            # have zero displacement relative to their target.
+            if lane == 0 and not particle_is_kinematic(flags[i]):
+                corrections[i] = previous[i] - pos[i]
+            return
 
-@wp.kernel(module="unique")
-def _tet_corrections(
-    dt: float,
-    vertices: wp.array[int],
-    flags: wp.array[int],
-    pos: wp.array[wp.vec3],
-    previous: wp.array[wp.vec3],
-    inertia: wp.array[wp.vec3],
-    mass: wp.array[float],
-    offsets: wp.array[int],
-    adjacency: wp.array[int],
-    indices: wp.array2d[int],
-    poses: wp.array[wp.mat33],
-    materials: wp.array2d[float],
-    corrections: wp.array[wp.vec3],
-):
-    i = vertices[wp.tid()]
-    if vbd_particle_is_fixed(flags[i], mass[i]):
-        # A fixed solve clears the displacement. Prescribed particles already
-        # have zero displacement relative to their target.
-        if not particle_is_kinematic(flags[i]):
-            corrections[i] = previous[i] - pos[i]
-        return
+        f, h = tet_block(i, lane, dt, pos, previous, inertia, mass[i], offsets, adjacency, indices, poses, materials)
+        if lane == 0:
+            dx, solved, _ = _particle_correction(f, h)
+            if solved:
+                corrections[i] = dx
 
-    f, h = _tet_block(i, dt, pos, previous, inertia, mass[i], offsets, adjacency, indices, poses, materials)
-    dx, solved, _ = _particle_correction(f, h)
-    if solved:
-        corrections[i] = dx
+    return tet_corrections, width
 
 
 @wp.kernel(enable_backward=False)
@@ -191,10 +239,12 @@ class ParticleStep:
         control: Control | None,
         dt: float,
         iterations: int,
+        tiled: bool,
         fast_math: bool,
     ):
         self.dt = dt
         self.iterations = iterations
+        self.tiled = tiled
         self.fast_math = fast_math
         self.start = state_in.particle_q
         self.velocity = state_in.particle_qd
@@ -277,7 +327,8 @@ class ParticleStep:
 
     def _reverse_sweeps(self) -> tuple[wp.array[wp.vec3], wp.array[wp.vec3] | None]:
         """Return the gradients through the initial iterate and the shared inertial target."""
-        _set_module_options_if_changed({"fast_math": self.fast_math}, _tet_corrections.module)
+        corrections, width = _make_tet_corrections(self.tiled)
+        _set_module_options_if_changed({"fast_math": self.fast_math}, corrections.module)
         pos = wp.clone(self.final, requires_grad=False)
         position_grad = wp.zeros_like(pos)
         correction_grad = wp.empty_like(pos)
@@ -299,8 +350,9 @@ class ParticleStep:
                 # the solve without storing its output and atomically accumulates
                 # shared position and material derivatives.
                 wp.launch(
-                    _tet_corrections,
-                    dim=vertices.size,
+                    corrections,
+                    dim=vertices.size * width,
+                    block_dim=width if self.tiled else None,
                     inputs=[
                         self.dt,
                         vertices,

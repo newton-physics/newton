@@ -2673,7 +2673,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         Raises:
             NotImplementedError: If recording gradients outside contact-free particle prediction or
-                scalar tetrahedral solves, or when requesting observables.
+                tetrahedral solves, or when requesting observables.
             ValueError: If recorded particle outputs overlap inputs or earlier recorded states.
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
@@ -2699,16 +2699,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if obj is not None
                 for array in vars(obj).values()
             ):
-                scalar_tet_solve = (
+                tet_solve = (
                     self.iterations > 0
-                    and not self.use_particle_tile_solve
                     and self.model.tet_count > 0
                     and not self.model.tri_count
                     and not self.model.edge_count
                     and not self.model.spring_count
                 )
                 if (
-                    (self.iterations != 0 and not scalar_tet_solve)
+                    (self.iterations != 0 and not tet_solve)
                     or not self.model.particle_count
                     or self.model.body_count
                     or self.model.tendon_count
@@ -2721,8 +2720,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ):
                     raise NotImplementedError(
                         "SolverVBD.step() supports gradient recording only for particle prediction (iterations=0) "
-                        "or scalar tetrahedral solves (iterations>0, particle_enable_tile_solve=False, no triangles, "
-                        "edges or springs), without bodies, collisions or observables. "
+                        "or tetrahedral solves (iterations>0, no triangles, edges or springs), "
+                        "without bodies, collisions or observables. "
                         "For forward simulation, call step() outside wp.Tape()."
                     )
                 # The tape owns the callbacks. Resetting it releases the tracked array ranges.
@@ -2735,6 +2734,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     control,
                     dt,
                     self.iterations,
+                    tiled=self.use_particle_tile_solve,
                     fast_math=self._module_options[particle_vbd_kernels]["fast_math"],
                 )
                 state_in = particle_step.record(tape, state_in, self._particle_steps.get(id(tape)))
@@ -4404,6 +4404,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         world_residual,
                     ],
                     device=self.device,
+                    record_tape=record_tape,
                 )
             else:
                 wp.launch(

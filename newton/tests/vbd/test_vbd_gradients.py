@@ -16,7 +16,7 @@ from newton._src.solvers.vbd.particle_vbd_kernels import (
     _scalar_native_stage_points,
     _scalar_native_stage_tet,
 )
-from newton.tests.unittest_utils import add_function_test, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
 def test_vbd_prediction_gradients(test, device):
@@ -264,6 +264,14 @@ def test_vbd_gradient_guard(test, device):
         np.testing.assert_array_equal(array.numpy(), expected)
 
 
+def _rollout_tets(solver, force):
+    a, b, c = solver.model.state(), solver.model.state(), solver.model.state()
+    a.particle_f.assign(force)
+    solver.step(a, b, None, None, 0.05)
+    solver.step(b, c, None, None, 0.05)
+    return c
+
+
 def test_vbd_tet_sweep_gradients(test, device):
     """Differentiate two damped steps at the actual iteration count in both color orders."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -281,13 +289,6 @@ def test_vbd_tet_sweep_gradients(test, device):
     q_seed[2:4] = [[-0.3, 1.0, 0.5], [0.9, -0.8, 0.35]]
     v_seed[2:4] = 0.05 * np.array([[0.8, -0.5, 0.3], [-0.6, 0.15, 1.2]])
 
-    def rollout(solver):
-        a, b, c = solver.model.state(), solver.model.state(), solver.model.state()
-        a.particle_f.assign(force)
-        solver.step(a, b, None, None, 0.05)
-        solver.step(b, c, None, None, 0.05)
-        return c
-
     # Vertex 2 accumulates both elements. Its update depends on which neighbor has already moved.
     for first, second in ((2, 3), (3, 2)):
         builder.set_coloring([[0], [1], [4], [first], [second]])
@@ -299,7 +300,7 @@ def test_vbd_tet_sweep_gradients(test, device):
                 solver.iterations = iterations
                 model.tet_materials.assign(material)
                 with wp.Tape() as tape:
-                    end = rollout(solver)
+                    end = _rollout_tets(solver, force)
                 model.tet_materials.zero_()
                 tape.backward(
                     grads={
@@ -313,9 +314,45 @@ def test_vbd_tet_sweep_gradients(test, device):
                 losses = []
                 for scale in (1.01, 0.99):
                     model.tet_materials.assign(material * scale)
-                    result = rollout(solver)
+                    result = _rollout_tets(solver, force)
                     losses.append(np.sum(q_seed * result.particle_q.numpy() + v_seed * result.particle_qd.numpy()))
                 test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
+
+
+def test_vbd_tet_tile_gradients(test, device):
+    """Propagate a tiled solve through all 16 lanes and a second batch on lane zero."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_particle(pos=(0.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+    for j in range(17):
+        first = 1 + 3 * j
+        builder.add_particles(pos=(1.0 + 0.01 * j) * np.eye(3), vel=[(0.0, 0.0, 0.0)] * 3, mass=[0.0, 0.0, 0.0])
+        builder.add_tetrahedron(0, first, first + 1, first + 2, k_mu=120.0, k_lambda=180.0, k_damp=1.0)
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    test.assertTrue(solver.use_particle_tile_solve)
+    force = np.zeros((model.particle_count, 3), dtype=np.float32)
+    force[0] = [40.0, -16.0, 20.0]
+
+    material = model.tet_materials.numpy().copy()
+    with wp.Tape() as tape:
+        end = _rollout_tets(solver, force)
+    seed = np.zeros_like(force)
+    seed[0] = [-0.3, 0.8, 0.5]
+    tape.backward(grads={end.particle_qd: wp.array(seed, dtype=wp.vec3, device=device)})
+    grad = model.tet_materials.grad.numpy()
+    # Check the first and last lanes independently of the extra element on lane zero.
+    incident_tets = model.soft_mesh_adjacency.v_adj_tets[::2]
+    for j in incident_tets[[0, 15, 16]]:
+        derivative = np.dot(grad[j], material[j])
+        test.assertGreater(abs(derivative), 1.0e-4)
+        losses = []
+        for scale in (1.01, 0.99):
+            perturbed = material.copy()
+            perturbed[j] *= scale
+            model.tet_materials.assign(perturbed)
+            losses.append(np.dot(seed[0], _rollout_tets(solver, force).particle_qd.numpy()[0]))
+        test.assertAlmostEqual(derivative, (losses[0] - losses[1]) / 0.02, delta=5.0e-5)
 
 
 def test_vbd_gradient_guard_fields(test, device):
@@ -373,6 +410,9 @@ add_function_test(
 )
 add_function_test(TestVBDGradients, "test_vbd_tet_gradients", test_vbd_tet_gradients, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_tet_sweep_gradients", test_vbd_tet_sweep_gradients, devices=devices)
+add_function_test(
+    TestVBDGradients, "test_vbd_tet_tile_gradients", test_vbd_tet_tile_gradients, devices=get_cuda_test_devices()
+)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
