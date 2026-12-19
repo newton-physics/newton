@@ -22,6 +22,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     accumulate_free_rigid_angular_wrenches_from_impulses,
+    add_free_rigid_angular_torques_to_contact_f,
     build_mf_angular_friction_rows,
     clamp_free_rigid_angular_coefficients,
 )
@@ -154,6 +155,29 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             inv_dt,
         ],
         outputs=[wrench],
+        device=solver.model.device,
+    )
+
+
+def report_free_rigid_angular_contact_torques(solver, contacts, inv_dt: float, contact_f) -> None:
+    """Write the solved rolling and spin torques of free-body contacts into the torque part of ``CONTACT_F``."""
+    wp.launch(
+        add_free_rigid_angular_torques_to_contact_f,
+        dim=contact_f.shape[0],
+        inputs=[
+            contacts.rigid_contact_count,
+            contacts.rigid_contact_max,
+            solver._contact_world,
+            solver._contact_slot,
+            solver._contact_path,
+            solver._contact_slots_needed,
+            contacts.rigid_contact_normal,
+            solver._mf_constraint_count,
+            solver._mf_row_type,
+            solver._mf_impulses,
+            inv_dt,
+        ],
+        outputs=[contact_f],
         device=solver.model.device,
     )
 

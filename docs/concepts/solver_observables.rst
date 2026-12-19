@@ -352,8 +352,9 @@ excess contacts are omitted with a warning.
 Solver notes
 ^^^^^^^^^^^^
 
-:class:`~newton.solvers.SolverSteel` reports only the linear part of each rigid
-contact force; the torque part is zero. Contacts whose rows were dropped for capacity
+:class:`~newton.solvers.SolverSteel` reports the linear part of each rigid contact force.
+The torque part is the couple of the rolling and spin friction rows of a free-body contact
+and zero for every other contact. Contacts whose rows were dropped for capacity
 report zero. Contacts of sleeping islands whose rows are skipped report the force from the
 previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
 and each collision pass matches to the preceding step's recorded contact set; otherwise they

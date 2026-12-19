@@ -7689,6 +7689,40 @@ def build_mf_angular_friction_rows(
                 mf_target_velocity[world, row] = -known
 
 
+@wp.func
+def free_rigid_angular_contact_torque(
+    c: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    mf_constraint_count: wp.array[wp.int32],
+    mf_row_type: wp.array2d[int],
+    mf_impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+):
+    """Return the world-frame torque on shape 0's body from the rolling and spin rows of free-body contact ``c``."""
+    torque = wp.vec3(0.0)
+    if contact_path[c] != 1:
+        return torque
+    slot = contact_slot[c]
+    if slot < 0:
+        return torque
+    world = contact_world[c]
+    # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
+    normal = -contact_normal[c]
+    t0, t1 = contact_tangent_basis(normal)
+    for row in range(slot + 3, wp.min(slot + contact_slots_needed[c], mf_constraint_count[world])):
+        axis = normal
+        if mf_row_type[world, row] == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+            axis = t0
+            if row == slot + 4:
+                axis = t1
+        torque += mf_impulses[world, row] * inv_dt * axis
+    return torque
+
+
 @wp.kernel
 def accumulate_free_rigid_angular_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -7712,25 +7746,59 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max) or contact_path[c] != 1:
         return
-    slot = contact_slot[c]
-    if slot < 0:
+    if contact_slot[c] < 0:
         return
-    world = contact_world[c]
-    # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
-    normal = -contact_normal[c]
-    t0, t1 = contact_tangent_basis(normal)
-    torque = wp.vec3(0.0)
-    for row in range(slot + 3, wp.min(slot + contact_slots_needed[c], mf_constraint_count[world])):
-        axis = normal
-        if mf_row_type[world, row] == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
-            axis = t0
-            if row == slot + 4:
-                axis = t1
-        torque += mf_impulses[world, row] * inv_dt * axis
+    torque = free_rigid_angular_contact_torque(
+        c,
+        contact_world,
+        contact_slot,
+        contact_path,
+        contact_slots_needed,
+        contact_normal,
+        mf_constraint_count,
+        mf_row_type,
+        mf_impulses,
+        inv_dt,
+    )
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape1[c]], wp.spatial_vector(wp.vec3(0.0), -torque))
+
+
+@wp.kernel
+def add_free_rigid_angular_torques_to_contact_f(
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    mf_constraint_count: wp.array[wp.int32],
+    mf_row_type: wp.array2d[int],
+    mf_impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+    # outputs
+    contact_f: wp.array[wp.spatial_vector],
+):
+    """Write the rolling and spin torque of each free-body contact into the torque part of its ``CONTACT_F`` row."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], rigid_contact_max):
+        return
+    torque = free_rigid_angular_contact_torque(
+        c,
+        contact_world,
+        contact_slot,
+        contact_path,
+        contact_slots_needed,
+        contact_normal,
+        mf_constraint_count,
+        mf_row_type,
+        mf_impulses,
+        inv_dt,
+    )
+    contact_f[c] = wp.spatial_vector(wp.spatial_top(contact_f[c]), torque)
 
 
 @wp.kernel

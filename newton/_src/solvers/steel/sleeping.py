@@ -49,10 +49,10 @@ class _SleepState:
         self.contact_response_mask = wp.clone(solver._body_has_response_dofs)
         # Solver steps finished, on the device so captured steps count during replay.
         self.step_stamp = wp.zeros(1, dtype=int, device=device)
-        # Last reported linear force [N] of each contact, and the step and contact set it was reported for.
+        # Last reported wrench of each contact, and the step and contact set it was reported for.
         self.contact_force_history = None
         if skip_constraints:
-            self.contact_force_history = wp.zeros(solver._max_contacts_alloc, dtype=wp.vec3, device=device)
+            self.contact_force_history = wp.zeros(solver._max_contacts_alloc, dtype=wp.spatial_vector, device=device)
             self.contact_force_history_step = wp.full(1, -1, dtype=int, device=device)
             self.contact_force_history_generation = wp.full(1, CONTACT_GENERATION_NONE, dtype=wp.int32, device=device)
             self.contact_force_history_stream = wp.zeros(1, dtype=wp.int32, device=device)
@@ -525,7 +525,7 @@ class _SleepState:
         return self.parent_wrench_history_active
 
     def latch_contact_forces(self, contacts, contact_f, contact_stream):
-        """Report the last force of contacts whose rows sleeping skipped, then record this step's forces.
+        """Report the last wrench of contacts whose rows sleeping skipped, then record this step's wrenches.
 
         A force carries only between consecutive solver steps that both request ``CONTACT_F``, on one buffer,
         through an unchanged contact set or matches to the preceding step's recorded one.
@@ -1370,10 +1370,10 @@ def _latch_contact_forces(
     history_stream: wp.array[wp.int32],
     step_stamp: wp.array[int],
     history_step: wp.array[int],
-    history: wp.array[wp.vec3],
+    history: wp.array[wp.spatial_vector],
     contact_f: wp.array[wp.spatial_vector],
 ):
-    """Write the previous step's force of each contact that got no rows because a sleeping island skipped them."""
+    """Write the previous step's wrench of each contact that got no rows because a sleeping island skipped them."""
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max):
         return
@@ -1398,10 +1398,10 @@ def _latch_contact_forces(
         source = c
     elif relation == 2 and c < match_index.shape[0]:
         source = match_index[c]
-    force = wp.vec3(0.0)
+    wrench = wp.spatial_vector()
     if source >= 0 and source < history.shape[0]:
-        force = history[source]
-    contact_f[c] = wp.spatial_vector(force, wp.vec3(0.0))
+        wrench = history[source]
+    contact_f[c] = wrench
 
 
 @wp.kernel(enable_backward=False)
@@ -1412,19 +1412,19 @@ def _record_contact_forces(
     contact_generation: wp.array[wp.int32],
     contact_stream: int,
     step_stamp: wp.array[int],
-    history: wp.array[wp.vec3],
+    history: wp.array[wp.spatial_vector],
     history_generation: wp.array[wp.int32],
     history_stream: wp.array[wp.int32],
     history_step: wp.array[int],
 ):
-    """Record each live contact's reported linear force and the contact set it belongs to."""
+    """Record each live contact's reported wrench and the contact set it belongs to."""
     c = wp.tid()
     if c == 0:
         history_generation[0] = contact_generation[0]
         history_stream[0] = contact_stream
         history_step[0] = step_stamp[0]
     if c < wp.min(contact_count[0], rigid_contact_max):
-        history[c] = wp.spatial_top(contact_f[c])
+        history[c] = contact_f[c]
 
 
 @wp.kernel(enable_backward=False)
