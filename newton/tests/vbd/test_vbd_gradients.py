@@ -272,8 +272,7 @@ def _rollout_tets(solver, force):
     return c
 
 
-def test_vbd_tet_sweep_gradients(test, device):
-    """Differentiate two damped steps at the actual iteration count in both color orders."""
+def _damped_tet_pair():
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_particles(
         pos=np.vstack((np.zeros(3), np.eye(3), [0.0, 0.0, -1.0])),
@@ -282,6 +281,12 @@ def test_vbd_tet_sweep_gradients(test, device):
     )
     builder.add_tetrahedron(0, 1, 2, 3, k_mu=1200.0, k_lambda=1800.0, k_damp=7.0)
     builder.add_tetrahedron(0, 2, 1, 4, k_mu=500.0, k_lambda=900.0, k_damp=3.0)
+    return builder
+
+
+def test_vbd_tet_sweep_gradients(test, device):
+    """Differentiate two damped steps at the actual iteration count in both color orders."""
+    builder = _damped_tet_pair()
     force = np.zeros((5, 3), dtype=np.float32)
     force[2:4] = [[-9.0, 30.0, 15.0], [40.0, -12.0, 63.0]]
     q_seed = np.zeros((5, 3))
@@ -414,6 +419,48 @@ def test_vbd_tet_rollout(test, device):
         np.testing.assert_array_equal(control.particle_target_q.grad.numpy(), 0.0)
 
 
+def test_vbd_tet_rollout_graph(test, device):
+    """Replay a captured rollout and its backward pass with different loads."""
+    if not wp.is_mempool_enabled(device):
+        test.skipTest("CUDA graph capture requires a memory pool")
+
+    builder = _damped_tet_pair()
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    start, middle, end = model.state(), model.state(), model.state()
+    seed = wp.full(model.particle_count, value=wp.vec3(0.0, 0.0, 1.0), device=device)
+
+    def rollout():
+        with wp.Tape() as tape:
+            solver.step(start, middle, None, None, 0.05)
+            solver.step(middle, end, None, None, 0.05)
+        tape.backward(grads={end.particle_qd: seed})
+        return tape
+
+    # Both references must survive the graph overwriting the same state and gradient buffers.
+    expected = {}
+    for load in (60.0, -30.0):
+        start.particle_f.fill_(wp.vec3(0.0, 0.0, load))
+        tape = rollout()
+        force_grad = start.particle_f.grad.numpy()
+        material_grad = model.tet_materials.grad.numpy()
+        test.assertGreater(np.max(np.abs(material_grad)), 1.0e-5)
+        expected[load] = end.particle_q.numpy(), end.particle_qd.numpy(), force_grad, material_grad
+        tape.zero()
+
+    with wp.ScopedCapture(device=device) as capture:
+        tape = rollout()
+    for load, (q, qd, force_grad, material_grad) in expected.items():
+        start.particle_f.fill_(wp.vec3(0.0, 0.0, load))
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(end.particle_q.numpy(), q)
+        np.testing.assert_array_equal(end.particle_qd.numpy(), qd)
+        np.testing.assert_allclose(start.particle_f.grad.numpy(), force_grad, rtol=1.0e-5, atol=1.0e-7)
+        np.testing.assert_allclose(model.tet_materials.grad.numpy(), material_grad, rtol=1.0e-5, atol=1.0e-7)
+        tape.zero()
+
+
 def test_vbd_gradient_guard_fields(test, device):
     """Detect individually enabled gradients in a mixed scene with a gradient-free model."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -473,6 +520,9 @@ add_function_test(
     TestVBDGradients, "test_vbd_tet_tile_gradients", test_vbd_tet_tile_gradients, devices=get_cuda_test_devices()
 )
 add_function_test(TestVBDGradients, "test_vbd_tet_rollout", test_vbd_tet_rollout, devices=devices)
+add_function_test(
+    TestVBDGradients, "test_vbd_tet_rollout_graph", test_vbd_tet_rollout_graph, devices=get_cuda_test_devices()
+)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard", test_vbd_gradient_guard, devices=devices)
 add_function_test(TestVBDGradients, "test_vbd_gradient_guard_fields", test_vbd_gradient_guard_fields, devices=devices)
 
