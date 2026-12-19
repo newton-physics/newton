@@ -1,0 +1,1 @@
+Add an experimental solid-fraction law to `SolverImplicitMPM`: with a positive `mpm:solid_fraction_slope` and the particle attributes `mpm:solid_fraction` and `mpm:solid_fraction_critical`, friction and dilatancy follow each particle's solid fraction, so dense granular material has a friction peak and dilates towards the critical state, and loose material has less friction.
