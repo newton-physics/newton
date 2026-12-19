@@ -435,6 +435,28 @@ def _mujoco_accepted_inertia(inertia: np.ndarray) -> np.ndarray:
     return inertia
 
 
+def _has_mass_and_inertia(
+    body_mass: np.ndarray, body_inertia: np.ndarray, world_count: int, template_bodies: int
+) -> np.ndarray:
+    """Whether each world's template body has a mass and a positive definite inertia, shape (worlds, bodies)."""
+    n = world_count * template_bodies
+    mass = body_mass[:n].reshape(world_count, template_bodies)
+    inertia = body_inertia[:n].reshape(world_count, template_bodies, 3, 3)
+    has_mass = mass > FLOAT64_EPS
+    positive = np.zeros_like(has_mass)
+    # Only massive bodies' inertias matter, and replicated worlds share them: reuse world 0's check where they match.
+    shared = has_mass & np.all(inertia == inertia[:1], axis=(2, 3))
+    columns = np.flatnonzero(shared.any(axis=0))
+    if columns.size:
+        template = np.zeros(template_bodies, dtype=bool)
+        template[columns] = np.linalg.eigvalsh(inertia[0, columns]).min(axis=1) > FLOAT64_EPS
+        positive[shared] = np.broadcast_to(template, positive.shape)[shared]
+    own = has_mass & ~shared
+    if own.any():
+        positive[own] = np.linalg.eigvalsh(inertia[own]).min(axis=1) > FLOAT64_EPS
+    return positive
+
+
 # MuJoCo Warp model fields allocated with one entry per world (instead of a
 # single shared entry) when ``separate_worlds`` is enabled. Passed to
 # ``mujoco_warp.put_model`` via ``batch_sizes`` so per-world values can be
@@ -9425,12 +9447,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         def any_world(mask: np.ndarray) -> np.ndarray:
             return mask[: template_bodies * model.world_count].reshape(model.world_count, -1).any(axis=0)
 
+        # The inertia update kernel decomposes every body's inertia, massless ones included.
+        if not np.isfinite(body_inertia).all():
+            non_finite = np.flatnonzero(~np.isfinite(body_inertia).all(axis=(1, 2)))
+            raise ValueError(f"Bodies {non_finite.tolist()} have a non-finite inertia.")
+
         # MuJoCo rejects movable bodies without mass and inertia, unless a body
         # welded to them has both. Such a massless body can never be dynamic,
         # so a massless kinematic root is driven like a fixed root: as a mocap
         # body without DOFs.
-        has_mass = (body_mass > FLOAT64_EPS) & (np.linalg.eigvalsh(body_inertia).min(axis=1) > FLOAT64_EPS)
-        has_mass = has_mass[: template_bodies * model.world_count].reshape(model.world_count, -1)
+        has_mass = _has_mass_and_inertia(body_mass, body_inertia, model.world_count, template_bodies)
         weld_group = np.arange(template_bodies)
         for j in joint_order:
             parent = int(joint_parent[j])
