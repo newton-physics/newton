@@ -14,6 +14,13 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    from . import _serial_tasks as wt
+
 from ...core.reset import reset_world_selected as _reset_world_selected
 from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
@@ -480,6 +487,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             couplers. The base class steps entries independently and
             reconciles owned state.
     """
+
+    #: The base step exchanges nothing between entries, so while it is recorded in a CUDA
+    #: graph each entry is recorded as a branch of its own (see
+    #: ``warp.tasks``). Entries must then not write data they share
+    #: during the step. Set to ``False`` on an instance to record the sequential step.
+    records_tasks = True
 
     @dataclass(frozen=True)
     class Entry:
@@ -3022,17 +3035,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        self._distribute_state(state_in, dt=dt)
-        self._active_observables = observables
-        try:
-            self._step_coupled(state_in, state_out, control, contacts, dt)
-        finally:
-            self._active_observables = None
-        # External force inputs are never written to the output state.
-        _copy_state(state_in, state_out, copy_forces=False)
-        self._reconcile_state(state_out)
-        if observables is not None:
-            self._reconcile_observables(observables)
+        # Even on opt-out, keep this solver's tasks out of the caller's group.
+        with (
+            wp.ScopedDevice(self.model.device),
+            wt.TaskGroup(enabled=self.records_tasks, on_unsupported="sequential"),
+        ):
+            self._distribute_state(state_in, dt=dt)
+            self._active_observables = observables
+            try:
+                self._step_coupled(state_in, state_out, control, contacts, dt)
+            finally:
+                self._active_observables = None
+            # External force inputs are never written to the output state.
+            _copy_state(state_in, state_out, copy_forces=False)
+            self._reconcile_state(state_out)
+            if observables is not None:
+                self._reconcile_observables(observables)
         self._entry_output_state_valid = True
 
     def _reconcile_observables(self, observables: Observables) -> None:
@@ -3208,9 +3226,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Template method for coupling algorithms."""
         del state_out
+        # The entries share no writable state. Each entry owns its internal ordering.
         for name in self._solver_order:
-            entry = self._entries[name]
-            self._step_entry(entry, control, contacts, dt)
+            with wt.Task():
+                self._step_entry(self._entries[name], control, contacts, dt)
 
     # ------------------------------------------------------------------
     # State distribution and reconciliation

@@ -241,6 +241,9 @@ for _dtype in (wp.vec3, wp.spatial_vector):
 class SolverCoupledProxy(SolverCoupled):
     """Couple two solvers with lagged-impulse virtual proxy bodies or particles."""
 
+    #: The proxy step is sequential: it does not record tasks.
+    records_tasks = False
+
     @dataclass(frozen=True)
     class Proxy:
         """Proxy mapping for virtual-inertia coupling.
