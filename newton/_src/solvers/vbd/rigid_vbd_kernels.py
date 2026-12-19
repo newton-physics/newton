@@ -31,7 +31,6 @@ import warp as wp
 from newton._src.core.types import MAXVAL
 from newton._src.geometry.kernels import triangle_closest_point
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
-from newton._src.geometry.soft_contact_match import SoftContactAnchors, _soft_point
 from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from newton._src.math import orthonormal_basis, quat_velocity
 from newton._src.sim import JointType, ShapeFrictionMode
@@ -2140,6 +2139,36 @@ def _evaluate_rigid_soft_contact_force_norm(
         return -k * penetration_depth, k
 
 
+@wp.struct
+class SoftContactAnchors:
+    """Contact points VBD solves rigid-soft records at; null arrays when records are not anchored."""
+
+    barycentric: wp.array[wp.vec3]
+    """Soft-side material point, as weights over the record's soft particles [unitless]."""
+    body_pos: wp.array[wp.vec3]
+    """Body-frame surface point [m]."""
+
+
+@wp.func
+def _soft_point(corners: wp.vec3i, bary: wp.vec3, particle_q: wp.array[wp.vec3]):
+    x = bary[0] * particle_q[corners[0]]
+    if corners[1] >= 0:
+        x += bary[1] * particle_q[corners[1]]
+    if corners[2] >= 0:
+        x += bary[2] * particle_q[corners[2]]
+    return x
+
+
+@wp.func
+def _soft_radius(corners: wp.vec3i, particle_radius: wp.array[float]):
+    radius = particle_radius[corners[0]]
+    if corners[1] >= 0:
+        radius = wp.max(radius, particle_radius[corners[1]])
+    if corners[2] >= 0:
+        radius = wp.max(radius, particle_radius[corners[2]])
+    return radius
+
+
 @wp.func
 def _friction_slip(
     anchors: SoftContactAnchors,
@@ -2153,13 +2182,78 @@ def _friction_slip(
     With anchors, ``x`` and ``bx`` are the anchor points, and the slip is their drift since the record was
     first seen. Without anchors, or on a moving surface, it is this step's motion.
     """
-    if anchors.enabled and anchors.enabled[0] and wp.length_sq(surface_velocity) == 0.0:
+    if anchors.body_pos and wp.length_sq(surface_velocity) == 0.0:
         return x - bx
     return relative_translation
 
 
+@wp.func
+def _anchor_frame(body: int, body_q: wp.array[wp.transform]):
+    if body >= 0:
+        return body_q[body]
+    return wp.transform_identity()
+
+
 @wp.kernel(enable_backward=False)
-def relax_body_particle_contact_anchors(
+def restore_body_particle_contact_anchors(
+    max_offset: float,
+    worker_count: int,
+    particle_q: wp.array[wp.vec3],
+    particle_radius: wp.array[float],
+    body_q: wp.array[wp.transform],
+    shape_body: wp.array[int],
+    shape_margin: wp.array[float],
+    soft_contact_count: wp.array[int],
+    soft_contact_max: int,
+    soft_contact_indices: wp.array[wp.vec3i],
+    soft_contact_shape: wp.array[int],
+    soft_contact_barycentric: wp.array[wp.vec3],
+    soft_contact_body_pos: wp.array[wp.vec3],
+    soft_contact_body_vel: wp.array[wp.vec3],
+    soft_contact_normal: wp.array[wp.vec3],
+    match_index: wp.array[wp.int32],
+    match_generation: wp.array[wp.int32],
+    contact_generation: wp.array[wp.int32],
+    contact_buffer_id: int,
+    history_frame: wp.array[wp.int32],
+    history: SoftContactAnchors,
+    # out
+    anchors: SoftContactAnchors,
+):
+    """Start each record at its saved anchor, or at its fresh points.
+
+    A saved anchor applies while its body point lies within ``max_offset`` of this pass's contact plane and its
+    soft point still touches. A record on a moving surface (conveyor) starts fresh, since the surface carries its
+    material away from any body-frame point.
+    """
+    for i in range(wp.tid(), wp.min(soft_contact_count[0], soft_contact_max), worker_count):
+        anchors.barycentric[i] = soft_contact_barycentric[i]
+        anchors.body_pos[i] = soft_contact_body_pos[i]
+        corners = soft_contact_indices[i]
+        if corners[0] < 0 or wp.length_sq(soft_contact_body_vel[i]) > 0.0:
+            continue
+        slot = _contact_history_slot(
+            i, match_index, match_generation, contact_generation, contact_buffer_id, history_frame
+        )
+        if slot < 0:
+            continue
+        shape = soft_contact_shape[i]
+        X_wb = _anchor_frame(shape_body[shape], body_q)
+        n = soft_contact_normal[i]
+        surface = wp.transform_point(X_wb, history.body_pos[slot])
+        if wp.abs(wp.dot(n, surface - wp.transform_point(X_wb, soft_contact_body_pos[i]))) > max_offset:
+            continue
+        contact_distance = _soft_radius(corners, particle_radius)
+        if shape_margin.shape[0] > 0:
+            contact_distance += shape_margin[shape]
+        if wp.dot(n, _soft_point(corners, history.barycentric[slot], particle_q) - surface) >= contact_distance:
+            continue
+        anchors.barycentric[i] = history.barycentric[slot]
+        anchors.body_pos[i] = history.body_pos[slot]
+
+
+@wp.kernel(enable_backward=False)
+def save_body_particle_contact_anchors(
     max_slip: float,
     worker_count: int,
     particle_q: wp.array[wp.vec3],
@@ -2171,35 +2265,36 @@ def relax_body_particle_contact_anchors(
     soft_contact_shape: wp.array[int],
     soft_contact_normal: wp.array[wp.vec3],
     soft_contact_body_vel: wp.array[wp.vec3],
-    anchor_barycentric: wp.array[wp.vec3],
-    anchors_enabled: wp.array[wp.bool],
-    # in/out
-    anchor_body_pos: wp.array[wp.vec3],
+    contact_generation: wp.array[wp.int32],
+    contact_buffer_id: int,
+    anchors: SoftContactAnchors,
+    # out
+    history_frame: wp.array[wp.int32],
+    history: SoftContactAnchors,
 ):
-    """Drag each body anchor point along so its soft anchor point is at most ``max_slip`` away tangentially.
+    """Save the anchors, each body point dragged along so its soft point is at most ``max_slip`` away tangentially.
 
     Drift beyond the friction regularization length within a step is sliding. Kept, it would pull a
-    body back once it stops; the collision pipeline replays the dragged anchor instead.
+    body back once it stops.
     """
-    if not anchors_enabled[0]:
-        return
+    if wp.tid() == 0:
+        history_frame[0] = contact_buffer_id
+        history_frame[1] = contact_generation[0]
     for i in range(wp.tid(), wp.min(soft_contact_count[0], soft_contact_max), worker_count):
+        history.barycentric[i] = anchors.barycentric[i]
+        body_pos = anchors.body_pos[i]
         corners = soft_contact_indices[i]
-        if corners[0] < 0 or wp.length_sq(soft_contact_body_vel[i]) > 0.0:
-            continue
-        x = _soft_point(corners, anchor_barycentric[i], particle_q)
-        X_wb = wp.transform_identity()
-        body = shape_body[soft_contact_shape[i]]
-        if body >= 0:
-            X_wb = body_q[body]
-        bx = wp.transform_point(X_wb, anchor_body_pos[i])
-        n = soft_contact_normal[i]
-        d = x - bx
-        slip = d - wp.dot(d, n) * n
-        slip_length = wp.length(slip)
-        if slip_length > max_slip:
-            bx += slip * (1.0 - max_slip / slip_length)
-            anchor_body_pos[i] = wp.transform_point(wp.transform_inverse(X_wb), bx)
+        if corners[0] >= 0 and wp.length_sq(soft_contact_body_vel[i]) == 0.0:
+            X_wb = _anchor_frame(shape_body[soft_contact_shape[i]], body_q)
+            bx = wp.transform_point(X_wb, body_pos)
+            n = soft_contact_normal[i]
+            d = _soft_point(corners, anchors.barycentric[i], particle_q) - bx
+            slip = d - wp.dot(d, n) * n
+            slip_length = wp.length(slip)
+            if slip_length > max_slip:
+                bx += slip * (1.0 - max_slip / slip_length)
+                body_pos = wp.transform_point(wp.transform_inverse(X_wb), bx)
+        history.body_pos[i] = body_pos
 
 
 @wp.func

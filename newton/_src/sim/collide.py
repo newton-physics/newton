@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import warnings
 from dataclasses import dataclass
 from functools import cache
@@ -13,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
-from ..core.reset import WorldResetEpochs, normalize_reset_world_mask
+from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
 from ..geometry.broad_phase_sap import BroadPhaseSAP
@@ -2039,9 +2038,6 @@ def _order_soft_contacts(source: Contacts, contacts: Contacts):
     wp.copy(contacts.soft_contact_count, source.soft_contact_count)
 
 
-_soft_contact_history_ids = itertools.count()
-
-
 class CollisionPipeline:
     """
     Full-featured collision pipeline with GJK/MPR narrow phase and pluggable broad phase.
@@ -2361,9 +2357,7 @@ class CollisionPipeline:
                 keeps fresh geometry if either transported witness exceeds the
                 position threshold or its fresh margin-aware gap opens wider than the
                 threshold; its identity is retained.
-                With ``soft_contact_matching``, a rigid-soft anchor restarts once
-                its soft and body points have slipped apart tangentially by more
-                than this. Defaults to ``0.0005``.
+                Defaults to ``0.0005``.
             contact_matching_normal_dot_threshold: Minimum dot product between
                 old and new contact normals for a match.
             contact_report: Allocate ``rigid_contact_new_indices`` /
@@ -2371,17 +2365,13 @@ class CollisionPipeline:
                 / ``rigid_contact_broken_count`` on the :class:`Contacts`
                 container, populated each frame.  Requires a non-disabled
                 ``contact_matching`` mode.
-            soft_contact_matching: Anchor each rigid-soft contact at the soft-side
-                and body-side points where it touched down, and keep the anchor
-                across collision passes while both points touch the same surface
-                and have slipped apart by at most ``contact_matching_pos_threshold``,
-                unless the surface moves (``Contacts.soft_contact_body_vel``).
-                :class:`~newton.solvers.SolverVBD` solves anchored records at the
-                anchors, so a tangential load inside the friction cone holds still.
-                Independent of ``contact_matching``; the contact points in
-                :class:`Contacts` stay fresh. Buffers not created by :meth:`contacts`
-                get their anchors on their first :meth:`collide`, which must run
-                outside CUDA graph capture. Not supported with ``requires_grad``.
+            soft_contact_matching: Match each rigid-soft contact record to the
+                previous pass's record with the same soft feature, shape, and mesh
+                feature (:attr:`Contacts.soft_contact_match_index`).
+                :class:`~newton.solvers.SolverVBD` carries friction anchors across
+                passes through it, so a tangential load inside the friction cone
+                holds still. Independent of ``contact_matching``. Requires buffers
+                created by :meth:`contacts`. Not supported with ``requires_grad``.
                 Defaults to ``False``.
 
                 .. experimental::
@@ -3278,21 +3268,15 @@ class CollisionPipeline:
             )
         else:
             self._contact_matcher = None
-        self._soft_contact_history_id = next(_soft_contact_history_ids)
         if soft_contact_matching and model.particle_count > 0 and soft_contact_max > 0:
-            # Anchors kept per Contacts buffer are stamped with these.
-            self._world_resets = WorldResetEpochs(model.world_count, device=device)
             self._soft_contact_matcher = SoftContactMatcher(
                 soft_contact_max,
                 model.particle_count,
-                self._soft_contact_history_id,
-                self._world_resets,
-                pos_threshold=contact_matching_pos_threshold,
+                model.world_count,
                 mesh_features=self._soft_mesh_contact_data is not None,
                 device=device,
             )
         else:
-            self._world_resets = None
             self._soft_contact_matcher = None
 
         if body_pair_reduction is not None:
@@ -3490,11 +3474,10 @@ class CollisionPipeline:
             per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
             contact_matching=self._matching_enabled,
             contact_report=self.contact_report,
+            soft_contact_matching=self._soft_contact_matcher is not None,
             rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
         )
         contacts._contact_matching_mode = self.contact_matching
-        if self._soft_contact_matcher is not None:
-            contacts._allocate_soft_contact_history()
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
         self._prepare_mesh_recovery(contacts)
         if self._soft_mesh_contact_data is not None:
@@ -3696,8 +3679,8 @@ class CollisionPipeline:
         """Clear all or reset-selected previous-frame contact history.
 
         Masked selections accumulate until the next :meth:`collide` call
-        consumes them. Rigid-soft contact anchors restart in every
-        :class:`~newton.Contacts` buffer, on that buffer's next pass.
+        consumes them. Selected rigid-soft records are left unmatched on
+        the next pass.
 
         .. experimental::
 
@@ -3714,8 +3697,8 @@ class CollisionPipeline:
         )
         if self._contact_matcher is not None:
             self._contact_matcher.reset(world_mask)
-        if self._world_resets is not None:
-            self._world_resets.advance(world_mask)
+        if self._soft_contact_matcher is not None:
+            self._soft_contact_matcher.reset(world_mask)
 
     @staticmethod
     def _build_excluded_pairs(model: Model) -> wp.array[wp.vec2i] | None:
@@ -3753,10 +3736,6 @@ class CollisionPipeline:
         dt: float | None = None,
     ):
         """Run the collision pipeline using NarrowPhase.
-
-        For sticky rigid-soft matching, call this once outside CUDA graph capture
-        with externally constructed buffers to allocate their history. Buffers
-        returned by this pipeline's :meth:`contacts` are already prepared.
 
         Safe to call inside a :class:`wp.Tape` context.  The non-differentiable
         broad-phase and narrow-phase kernels are launched with tape recording
@@ -3806,14 +3785,11 @@ class CollisionPipeline:
         # ignore them. Mirrors the assignment in CollisionPipeline.contacts().
         contacts._enable_rigid_soft_full_surface_contact = self.enable_rigid_soft_full_surface_contact
 
-        history = contacts._soft_contact_history
-        if self._soft_contact_matcher is not None:
-            history = contacts._allocate_soft_contact_history()
-            # Remember the buffer's anchors as the solver left them, before this pass rewrites its records.
-            self._soft_contact_matcher.save(contacts)
-        if history is not None:
-            # Any pass that rewrites the soft records makes them its own history.
-            history.owner.fill_(self._soft_contact_history_id)
+        if self._soft_contact_matcher is not None and contacts.soft_contact_match_index is None:
+            raise ValueError(
+                "CollisionPipeline has soft_contact_matching enabled but the Contacts buffer was "
+                "created without it. Use pipeline.contacts() to create a compatible buffer."
+            )
 
         # A reused buffer can retain mesh tags from a full-surface pipeline. The mesh pass
         # resets them itself; without that pass, replacement particle rows need invalid tags.
@@ -4364,11 +4340,13 @@ class CollisionPipeline:
                 sorter=self._soft_mesh_sorter,
             )
 
-        # Anchor the soft records once every soft producer has written them.
+        # Match the soft records once every soft producer has written them.
         if self._soft_contact_matcher is not None and state.particle_q:
-            self._soft_contact_matcher.replay(model, state, contacts)
-        elif history is not None:
-            history.use_fresh_points(contacts)
+            self._soft_contact_matcher.match(model, state, contacts)
+        elif contacts.soft_contact_match_index is not None:
+            # Do not leave a previous producer's indices behind.
+            contacts.soft_contact_match_index.fill_(-1)
+            contacts.soft_contact_match_generation.fill_(-1)
 
         # Preserve the previous provenance if validation or collision setup fails.
         contacts._contact_matching_mode = self.contact_matching

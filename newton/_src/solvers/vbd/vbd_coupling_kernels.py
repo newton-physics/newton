@@ -8,7 +8,6 @@ from __future__ import annotations
 import warp as wp
 
 from ...geometry.flags import ParticleFlags
-from ...geometry.soft_contact_match import SoftContactAnchors
 from ...geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from ...geometry.tri_mesh_collision import (
     TriMeshCollisionInfo,
@@ -23,6 +22,7 @@ from .particle_vbd_kernels import (
 )
 from .rigid_vbd_kernels import (
     _NUM_CONTACT_THREADS_PER_BODY,
+    SoftContactAnchors,
     _eval_body_particle_contact,
     _eval_soft_ef_contact,
 )

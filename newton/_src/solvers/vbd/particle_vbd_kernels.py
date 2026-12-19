@@ -16,9 +16,9 @@ import functools
 
 import warp as wp
 
-from newton._src.geometry.soft_contact_match import SoftContactAnchors
 from newton._src.math import orthonormal_basis
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
+    SoftContactAnchors,
     _attachment_auto_rho,
     _eval_body_particle_contact,
     _eval_soft_ef_contact,

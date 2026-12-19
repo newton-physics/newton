@@ -8,7 +8,6 @@ from typing import Literal
 import warp as wp
 from warp import DeviceLike as Devicelike
 
-from ..geometry.soft_contact_match import SoftContactHistory
 from ..geometry.tri_mesh_collision import TriMeshCollisionInfo, build_tri_mesh_collision_info
 
 GENERATION_SENTINEL = -1
@@ -109,6 +108,7 @@ class Contacts:
         clear_buffers: bool = False,
         contact_matching: bool = False,
         contact_report: bool = False,
+        soft_contact_matching: bool = False,
         rigid_contact_surface_velocity: bool = False,
         soft_self_contact: bool = False,
         particle_count: int = 0,
@@ -149,6 +149,9 @@ class Contacts:
                 :attr:`rigid_contact_broken_indices`,
                 :attr:`rigid_contact_broken_count`) populated each frame by
                 the collision pipeline.  Requires ``contact_matching=True``.
+            soft_contact_matching: Allocate :attr:`soft_contact_match_index` and
+                :attr:`soft_contact_match_generation`, filled by a collision pipeline
+                with ``soft_contact_matching=True``.
             rigid_contact_surface_velocity: Allocate per-contact rigid surface
                 velocities. The collision pipeline enables this only when the
                 model contains an opted-in mesh.
@@ -176,8 +179,6 @@ class Contacts:
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
-        # Rigid-soft contact anchors, attached by a pipeline with soft contact matching.
-        self._soft_contact_history: SoftContactHistory | None = None
         self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
             # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global
@@ -284,6 +285,28 @@ class Contacts:
             else:
                 self.rigid_contact_match_index = None
                 self.rigid_contact_match_generation = None
+
+            self.soft_contact_matching = soft_contact_matching
+            if soft_contact_matching:
+                self.soft_contact_match_index = wp.full(soft_contact_max, -1, dtype=wp.int32)
+                """Per-record match index from frame-to-frame soft contact matching.
+
+                Non-negative elements index the record with the same soft feature, shape, and mesh
+                feature in the contact set :attr:`soft_contact_match_generation` names. Negative
+                elements mark new records. Shape (soft_contact_max,), dtype int32.
+
+                .. experimental::
+                """
+                self.soft_contact_match_generation = wp.full(1, GENERATION_SENTINEL, dtype=wp.int32)
+                """:attr:`contact_generation` of this buffer's contact set that
+                :attr:`soft_contact_match_index` refers to, or ``-1`` when it refers to none.
+                Shape (1,), dtype int32.
+
+                .. experimental::
+                """
+            else:
+                self.soft_contact_match_index = None
+                self.soft_contact_match_generation = None
 
             if contact_report:
                 self.rigid_contact_new_indices = wp.zeros(rigid_contact_max, dtype=wp.int32)
@@ -424,18 +447,6 @@ class Contacts:
         self.soft_contact_max = soft_contact_max
         self._rigid_contact_body_pair_reduced = False
 
-    def _allocate_soft_contact_history(self) -> SoftContactHistory:
-        """Allocate soft contact anchors on first use, before capture for external buffers."""
-        if self._soft_contact_history is None:
-            if wp.get_device(self.device).is_capturing:
-                raise RuntimeError(
-                    "Soft contact anchors must be allocated before CUDA graph capture. "
-                    "Call pipeline.collide() once outside capture with this buffer, "
-                    "or create it with pipeline.contacts()."
-                )
-            self._soft_contact_history = SoftContactHistory(self.soft_contact_max, device=self.device)
-        return self._soft_contact_history
-
     def clear(self, bump_generation: bool = True):
         """
         Clear contact data, resetting counts and optionally clearing all buffers.
@@ -480,6 +491,10 @@ class Contacts:
             if self.rigid_contact_match_index is not None:
                 self.rigid_contact_match_index.fill_(-1)
                 self.rigid_contact_match_generation.fill_(GENERATION_SENTINEL)
+
+            if self.soft_contact_match_index is not None:
+                self.soft_contact_match_index.fill_(-1)
+                self.soft_contact_match_generation.fill_(GENERATION_SENTINEL)
 
             self.soft_contact_indices.view(wp.int32).fill_(-1)
             self.soft_contact_rigid_indices.view(wp.int32).fill_(-1)

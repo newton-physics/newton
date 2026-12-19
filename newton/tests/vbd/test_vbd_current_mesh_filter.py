@@ -10,13 +10,13 @@ import warp as wp
 
 import newton
 from newton._src.geometry import soft_contacts_mesh
-from newton._src.geometry.soft_contact_match import SoftContactAnchors
 from newton._src.geometry.soft_contacts_mesh import _make_soft_contact_filter_data
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     gather_particle_body_contact_force_and_hessian,
     scatter_particle_body_contact_force_and_hessian,
 )
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
+    SoftContactAnchors,
     accumulate_body_particle_contacts_per_body,
 )
 from newton.solvers import SolverSemiImplicit, SolverVBD

@@ -18,7 +18,6 @@ import newton
 from newton import NewtonDeprecationWarning
 from newton._src.core.types import MAXVAL
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData
-from newton._src.geometry.soft_contact_match import SoftContactAnchors
 from newton._src.geometry.soft_contacts_mesh import _SoftContactFilterData
 from newton._src.geometry.tri_mesh_collision import build_tri_mesh_collision_info
 from newton._src.solvers.vbd import particle_vbd_kernels, rigid_vbd_kernels
@@ -44,6 +43,7 @@ from newton._src.solvers.vbd.particle_vbd_kernels import (
 )
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
     RigidContactHistory,
+    SoftContactAnchors,
     _alm_relaxed_ascent,
     _anchor_hinge_angle,
     _angular_compliance_from_hessian,
@@ -2938,6 +2938,40 @@ def _anchored_soft_contacts_hold_pinched_block(test, device):
     # Without anchors, the block slides down about 0.13 mm/s.
     test.assertGreater(heights[0], 0.5 * width - 0.001)
     test.assertLess(abs(heights[1] - heights[0]), 2.0e-5)
+
+
+def _anchored_soft_contact_restarts_off_contact_plane(test, device):
+    """A matched record keeps its anchor while the body point lies within ``friction_epsilon * dt`` of the contact plane.
+
+    A particle slides over a sphere of 1 mm radius. The saved body point falls below the fresh contact plane by
+    ``radius * (1 - cos(angle))``: 5 um after 0.1 rad, within the 33 um regularization length, and 79 um after
+    0.4 rad, beyond it. The record keeps its key throughout, so only the solver's check restarts it.
+    """
+    radius = 0.001
+    dt = 1.0 / 300.0
+    builder = newton.ModelBuilder()
+    builder.add_shape_sphere(body=-1, radius=radius)
+    builder.add_particle(pos=wp.vec3(0.0, 0.0, radius + 0.009), vel=wp.vec3(0.0), mass=1.0, radius=0.01)
+    builder.color()
+    with wp.ScopedDevice(device):
+        model = builder.finalize(device=device)
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.01, soft_contact_matching=True)
+        solver = newton.solvers.SolverVBD(model, friction_epsilon=1.0e-2)
+        contacts = pipeline.contacts()
+
+        def anchor_after_moving_to(angle):
+            distance = radius + 0.009
+            state.particle_q.assign([[distance * math.sin(angle), 0.0, distance * math.cos(angle)]])
+            pipeline.collide(state, contacts)
+            solver._restore_soft_contact_anchors(state.particle_q, state.body_q, contacts, dt)
+            solver._save_soft_contact_anchors(state.particle_q, state.body_q, contacts, MAXVAL)
+            return solver._soft_anchors.body_pos.numpy()[0]
+
+        np.testing.assert_allclose(anchor_after_moving_to(0.0), [0.0, 0.0, radius], atol=1.0e-7)
+        np.testing.assert_allclose(anchor_after_moving_to(0.1), [0.0, 0.0, radius], atol=1.0e-7)
+        fresh = radius * np.array([math.sin(0.4), 0.0, math.cos(0.4)])
+        np.testing.assert_allclose(anchor_after_moving_to(0.4), fresh, atol=1.0e-6)
 
 
 def _anchored_soft_contacts_ride_moving_surface(test, device):
@@ -8268,6 +8302,12 @@ add_function_test(
     TestSolverVBD,
     "test_anchored_soft_contacts_ride_moving_surface",
     _anchored_soft_contacts_ride_moving_surface,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_anchored_soft_contact_restarts_off_contact_plane",
+    _anchored_soft_contact_restarts_off_contact_plane,
     devices=devices,
 )
 add_function_test(

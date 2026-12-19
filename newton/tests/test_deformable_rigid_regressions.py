@@ -15,7 +15,6 @@ import newton
 import newton.solvers
 from newton._src.geometry import soft_contacts_heightfield, soft_contacts_mesh
 from newton._src.geometry.sdf_texture import SLOT_LINEAR, TextureSDFData
-from newton._src.geometry.soft_contact_match import SoftContactAnchors
 from newton._src.geometry.soft_contacts_sdf import (
     _closest_edge_plane,
     _closest_face_plane,
@@ -23,7 +22,7 @@ from newton._src.geometry.soft_contacts_sdf import (
     optimize_edge_sdf,
     optimize_face_sdf,
 )
-from newton._src.solvers.vbd.rigid_vbd_kernels import compute_body_particle_contact_forces
+from newton._src.solvers.vbd.rigid_vbd_kernels import SoftContactAnchors, compute_body_particle_contact_forces
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import (
     StdOutCapture,

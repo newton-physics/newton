@@ -14,11 +14,10 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
-from ...core.types import override
+from ...core.types import MAXVAL, override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, empty_mesh_recovery
-from ...geometry.soft_contact_match import SoftContactAnchors, SoftContactHistory
 from ...geometry.soft_contacts_mesh import _make_soft_contact_filter_data
 from ...geometry.tri_mesh_collision import (
     TriMeshCollisionDetector,
@@ -79,6 +78,7 @@ from .rigid_vbd_kernels import (
     CONTACT_HISTORY_NO_BUFFER,
     RigidContactHistory,
     RigidForceElementAdjacencyInfo,
+    SoftContactAnchors,
     _count_body_particle_attachments_per_body,
     _fill_body_particle_attachments_per_body,
     accumulate_body_body_contacts_per_body,
@@ -102,9 +102,10 @@ from .rigid_vbd_kernels import (
     init_rod_rest_bend_twist,
     refresh_body_structural_k,
     refresh_joint_material_params,
-    relax_body_particle_contact_anchors,
     reset_particle_body_attachment_state,
     reset_rigid_state,
+    restore_body_particle_contact_anchors,
+    save_body_particle_contact_anchors,
     select_variant_bounding_radius,
     snapshot_body_body_contact_history,
     step_body_body_contact_C0_lambda,
@@ -217,29 +218,6 @@ def _validate_compliant_alm_material_coefficient(
         raise ValueError(f"{name} must contain nonnegative values")
     if np.any(values > np.finfo(np.float32).max):
         raise ValueError(f"{name} must not exceed the float32 maximum")
-
-
-def _soft_contact_history(contacts: Contacts | None) -> SoftContactHistory | None:
-    """Allocated contact history, whose geometry stays current even when anchoring is disabled."""
-    return contacts._soft_contact_history if contacts is not None else None
-
-
-def _soft_contact_anchors(contacts: Contacts) -> SoftContactAnchors:
-    """Allocated anchors, with a device flag selecting anchored or ordinary friction."""
-    history = _soft_contact_history(contacts)
-    return history.anchors if history is not None else SoftContactAnchors()
-
-
-def _soft_contact_barycentric(contacts: Contacts) -> wp.array:
-    """Soft-side contact points VBD solves at, mirrored from fresh points when anchoring is disabled."""
-    history = _soft_contact_history(contacts)
-    return history.anchors.barycentric if history is not None else contacts.soft_contact_barycentric
-
-
-def _soft_contact_body_pos(contacts: Contacts) -> wp.array:
-    """Body-side contact points VBD solves at, mirrored from fresh points when anchoring is disabled."""
-    history = _soft_contact_history(contacts)
-    return history.anchors.body_pos if history is not None else contacts.soft_contact_body_pos
 
 
 class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
@@ -547,11 +525,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Below it, friction is proportional to slip, so a contact measured only by its motion within
                 each collision pass creeps under any static tangential load. Body-particle contacts from a
                 ``CollisionPipeline(soft_contact_matching=True)`` instead measure slip from contact points
-                that persist across passes, and hold such a load. Up to the matching position threshold,
-                sliding friction then opposes the drift from those points rather than the current slip
-                direction. For static holding, the pipeline's ``contact_matching_pos_threshold`` should be
-                at least ``friction_epsilon * dt`` (with the solver substep duration ``dt``); smaller
-                thresholds can release anchors before sufficient friction develops.
+                that persist across passes, and hold such a load (see :ref:`soft-contact-anchors`).
             dat_conservative_bound_relaxation: Relaxation factor in (0, 1) shared by every Divide-and-Truncate
                 (DAT) truncation: soft self-contact (``particle_enable_self_contact``) and rigid-soft
                 (``rigid_soft_enable_dat``). It scales every truncation scalar, and each side's motion
@@ -1434,8 +1408,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             # device so captured graphs replay it. Generations count collision passes
             # per buffer, so each buffer gets its own positive id.
             self._prev_contact_frame = None
-            self._contact_history_buffer_ids: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-            self._last_contact_history_buffer_id = 0  # CONTACT_HISTORY_NO_BUFFER; real ids start at 1
 
             # Joint augmented-Lagrangian state (vec3, per-joint, bilateral)
             self.joint_lambda_lin = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
@@ -1496,6 +1468,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._particle_contact_next = wp.empty(0, dtype=wp.int32, device=self.device)
         self._particle_contact_adjacency_initialized = False
         self._particle_contact_worker_count = 0
+        # Body-particle friction anchors of matched soft contacts, allocated on first use.
+        self._soft_anchors: SoftContactAnchors | None = None
+        self._soft_anchor_history: SoftContactAnchors | None = None
+        self._soft_anchor_frame: wp.array[wp.int32] | None = None
+        self._contact_history_buffer_ids: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._last_contact_history_buffer_id = 0  # CONTACT_HISTORY_NO_BUFFER; real ids start at 1
         if model.particle_count > 0 and model.shape_count > 0:
             # Not shape_count * particle_count: that counts cross-world pairs, so it is quadratic in
             # world count and can exceed Warp's int32 array shape limit. A hint only -- the first step
@@ -1802,15 +1780,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.model.body_com,
                     float(self.friction_epsilon),
                     self.rigid_soft_contact_use_log_barrier,
-                    _soft_contact_anchors(contacts),
+                    self._soft_contact_anchors(contacts),
                     self.body_particle_contact_material_ke,
                     self.body_particle_contact_material_kd,
                     self.body_particle_contact_material_mu,
                     contacts.soft_contact_count,
                     contacts.soft_contact_indices,
-                    _soft_contact_barycentric(contacts),
+                    self._soft_contact_barycentric(contacts),
                     contacts.soft_contact_shape,
-                    _soft_contact_body_pos(contacts),
+                    self._soft_contact_body_pos(contacts),
                     contacts.soft_contact_body_vel,
                     contacts.soft_contact_normal,
                     self.model.shape_margin,
@@ -1884,7 +1862,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     int(ParticleFlags.PROXY),
                     self.friction_epsilon,
                     self.rigid_soft_contact_use_log_barrier,
-                    _soft_contact_anchors(contacts),
+                    self._soft_contact_anchors(contacts),
                     self.model.particle_radius,
                     contacts.soft_contact_count,
                     _make_soft_contact_filter_data(self.model, contacts, state_out.particle_q, body_q_for_particles),
@@ -1901,7 +1879,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     body_qd_for_particles,
                     self.model.body_com,
                     contacts.soft_contact_shape,
-                    _soft_contact_body_pos(contacts),
+                    self._soft_contact_body_pos(contacts),
                     contacts.soft_contact_body_vel,
                     contacts.soft_contact_normal,
                     self.model.shape_margin,
@@ -2765,6 +2743,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
                 self.tendon_segment_lambda.zero_()
 
+        body_q_for_particles = self._body_poses_for_particles(state_in, state_out)[0]
+        self._restore_soft_contact_anchors(state_in.particle_q, body_q_for_particles, contacts, dt)
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
         if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
             self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)
@@ -2860,7 +2840,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.iterations == 0 and self.model.particle_count > 0:
             wp.copy(state_out.particle_q, state_in.particle_q)
         self._finalize_particles(state_out, dt)
-        self._relax_body_particle_contact_anchors(state_out, contacts, dt)
+        self._save_soft_contact_anchors(state_out.particle_q, state_out.body_q, contacts, self.friction_epsilon * dt)
         self._save_tendon_history(state_out)
 
     def _body_poses_for_particles(self, state_in: State, state_out: State):
@@ -2870,30 +2850,109 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         body_q_prev = self.body_q_prev if self.model.body_count > 0 else None
         return state_in.body_q, body_q_prev, state_in.body_qd
 
-    def _relax_body_particle_contact_anchors(self, state_out: State, contacts: Contacts | None, dt: float):
-        """Keep body-particle contact anchors within the friction regularization length."""
-        history = _soft_contact_history(contacts)
-        if history is None or self._particle_contact_worker_count == 0:
+    def _anchors_soft_contacts(self, contacts: Contacts | None) -> bool:
+        return contacts is not None and contacts.soft_contact_match_index is not None and self._soft_anchors is not None
+
+    def _soft_contact_anchors(self, contacts: Contacts) -> SoftContactAnchors:
+        """Anchors VBD solves body-particle records at; null arrays when the records are not matched."""
+        return self._soft_anchors if self._anchors_soft_contacts(contacts) else SoftContactAnchors()
+
+    def _soft_contact_barycentric(self, contacts: Contacts) -> wp.array:
+        """Soft-side contact points VBD solves at."""
+        if self._anchors_soft_contacts(contacts):
+            return self._soft_anchors.barycentric
+        return contacts.soft_contact_barycentric
+
+    def _soft_contact_body_pos(self, contacts: Contacts) -> wp.array:
+        """Body-side contact points VBD solves at."""
+        if self._anchors_soft_contacts(contacts):
+            return self._soft_anchors.body_pos
+        return contacts.soft_contact_body_pos
+
+    def _allocate_soft_contact_anchors(self, soft_contact_max: int) -> None:
+        def anchors():
+            arrays = SoftContactAnchors()
+            arrays.barycentric = wp.zeros(soft_contact_max, dtype=wp.vec3, device=self.device)
+            arrays.body_pos = wp.zeros(soft_contact_max, dtype=wp.vec3, device=self.device)
+            return arrays
+
+        current = 0 if self._soft_anchors is None else self._soft_anchors.body_pos.shape[0]
+        self._raise_if_capturing_resize("soft contact anchors", current, soft_contact_max)
+        self._soft_anchors = anchors()
+        self._soft_anchor_history = anchors()
+        # Fresh history holds no contact set, so every record starts at its fresh points.
+        self._soft_anchor_frame = wp.full(2, CONTACT_HISTORY_NO_BUFFER, dtype=wp.int32, device=self.device)
+
+    def _restore_soft_contact_anchors(
+        self, particle_q: wp.array, body_q: wp.array | None, contacts: Contacts | None, dt: float
+    ) -> None:
+        """Start each matched body-particle record at its saved anchor, or at its fresh points."""
+        if contacts is None or contacts.soft_contact_match_index is None or self.model.particle_count == 0:
             return
+        soft_contact_max = contacts.soft_contact_max
+        if soft_contact_max == 0:
+            return
+        if self._soft_anchors is None or self._soft_anchors.body_pos.shape[0] < soft_contact_max:
+            self._allocate_soft_contact_anchors(soft_contact_max)
+        worker_count = _particle_contact_scatter_worker_count(soft_contact_max, self.model.particle_count, self.device)
         wp.launch(
-            relax_body_particle_contact_anchors,
-            dim=self._particle_contact_worker_count,
+            restore_body_particle_contact_anchors,
+            dim=worker_count,
             inputs=[
                 self.friction_epsilon * dt,
-                self._particle_contact_worker_count,
-                state_out.particle_q,
-                state_out.body_q,
+                worker_count,
+                particle_q,
+                self.model.particle_radius,
+                body_q,
+                self.model.shape_body,
+                self.model.shape_margin,
+                contacts.soft_contact_count,
+                soft_contact_max,
+                contacts.soft_contact_indices,
+                contacts.soft_contact_shape,
+                contacts.soft_contact_barycentric,
+                contacts.soft_contact_body_pos,
+                contacts.soft_contact_body_vel,
+                contacts.soft_contact_normal,
+                contacts.soft_contact_match_index,
+                contacts.soft_contact_match_generation,
+                contacts.contact_generation,
+                self._contact_history_buffer_id(contacts),
+                self._soft_anchor_frame,
+                self._soft_anchor_history,
+            ],
+            outputs=[self._soft_anchors],
+            device=self.device,
+        )
+
+    def _save_soft_contact_anchors(
+        self, particle_q: wp.array, body_q: wp.array | None, contacts: Contacts | None, max_slip: float
+    ) -> None:
+        """Save the anchors for the next step or collision pass, within ``max_slip`` of their soft points."""
+        if not self._anchors_soft_contacts(contacts):
+            return
+        soft_contact_max = contacts.soft_contact_max
+        worker_count = _particle_contact_scatter_worker_count(soft_contact_max, self.model.particle_count, self.device)
+        wp.launch(
+            save_body_particle_contact_anchors,
+            dim=worker_count,
+            inputs=[
+                max_slip,
+                worker_count,
+                particle_q,
+                body_q,
                 self.model.shape_body,
                 contacts.soft_contact_count,
-                contacts.soft_contact_max,
+                soft_contact_max,
                 contacts.soft_contact_indices,
                 contacts.soft_contact_shape,
                 contacts.soft_contact_normal,
                 contacts.soft_contact_body_vel,
-                history.anchors.barycentric,
-                history.anchors.enabled,
+                contacts.contact_generation,
+                self._contact_history_buffer_id(contacts),
+                self._soft_anchors,
             ],
-            outputs=[history.anchors.body_pos],
+            outputs=[self._soft_anchor_frame, self._soft_anchor_history],
             device=self.device,
         )
 
@@ -3390,9 +3449,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     contacts.soft_contact_count,
                     contacts.soft_contact_indices,
                     contacts.soft_contact_shape,
-                    _soft_contact_body_pos(contacts),
+                    self._soft_contact_body_pos(contacts),
                     contacts.soft_contact_normal,
-                    _soft_contact_barycentric(contacts),
+                    self._soft_contact_barycentric(contacts),
                     contacts.soft_contact_rigid_indices,
                     self.model.shape_body,
                     self.model.shape_transform,
@@ -3508,9 +3567,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     contacts.soft_contact_count,
                     contacts.soft_contact_indices,
                     contacts.soft_contact_shape,
-                    _soft_contact_body_pos(contacts),
+                    self._soft_contact_body_pos(contacts),
                     contacts.soft_contact_normal,
-                    _soft_contact_barycentric(contacts),
+                    self._soft_contact_barycentric(contacts),
                     contacts.soft_contact_rigid_indices,
                     self.model.shape_body,
                     self.model.shape_transform,
@@ -4233,11 +4292,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     body_qd_for_particles,
                     model.body_com,
                     contacts.soft_contact_shape,
-                    _soft_contact_body_pos(contacts),
+                    self._soft_contact_body_pos(contacts),
                     contacts.soft_contact_body_vel,
                     contacts.soft_contact_normal,
                     model.shape_margin,
-                    _soft_contact_barycentric(contacts),
+                    self._soft_contact_barycentric(contacts),
                 ]
                 if self._particle_contact_use_gather:
                     # Deterministic modes: one thread per colored particle, no output atomics.
@@ -4252,7 +4311,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             state_in.particle_q,
                             self.friction_epsilon,
                             self.rigid_soft_contact_use_log_barrier,
-                            _soft_contact_anchors(contacts),
+                            self._soft_contact_anchors(contacts),
                             model.particle_radius,
                             contacts.soft_contact_indices,
                             self._particle_contact_head,
@@ -4280,7 +4339,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.model.particle_colors,
                             self.friction_epsilon,
                             self.rigid_soft_contact_use_log_barrier,
-                            _soft_contact_anchors(contacts),
+                            self._soft_contact_anchors(contacts),
                             model.particle_radius,
                             contacts.soft_contact_indices,
                             contacts.soft_contact_count,
@@ -4617,17 +4676,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.shape_body,
                         self.friction_epsilon,
                         self.rigid_soft_contact_use_log_barrier,
-                        _soft_contact_anchors(contacts),
+                        self._soft_contact_anchors(contacts),
                         self.body_particle_contact_material_ke,
                         self.body_particle_contact_material_kd,
                         self.body_particle_contact_material_mu,
                         contacts.soft_contact_count,
                         contacts.soft_contact_indices,
                         contacts.soft_contact_shape,
-                        _soft_contact_body_pos(contacts),
+                        self._soft_contact_body_pos(contacts),
                         contacts.soft_contact_body_vel,
                         contacts.soft_contact_normal,
-                        _soft_contact_barycentric(contacts),
+                        self._soft_contact_barycentric(contacts),
                         model.shape_margin,
                         self.body_particle_contact_buffer_pre_alloc,
                         self.body_particle_contact_counts,
@@ -4979,7 +5038,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.body_com,
                 self.friction_epsilon,
                 self.rigid_soft_contact_use_log_barrier,
-                _soft_contact_anchors(contacts),
+                self._soft_contact_anchors(contacts),
                 self.body_particle_contact_material_ke,
                 self.body_particle_contact_material_kd,
                 self.body_particle_contact_material_mu,
@@ -4987,10 +5046,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 _make_soft_contact_filter_data(model, contacts, state_in.particle_q, body_q),
                 contacts.soft_contact_indices,
                 contacts.soft_contact_shape,
-                _soft_contact_body_pos(contacts),
+                self._soft_contact_body_pos(contacts),
                 contacts.soft_contact_body_vel,
                 contacts.soft_contact_normal,
-                _soft_contact_barycentric(contacts),
+                self._soft_contact_barycentric(contacts),
                 model.shape_margin,
             ],
             outputs=[contact_f],
@@ -5306,10 +5365,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         collision_state = self._rigid_iterate_view(state_in, state_out)
         if rigid_due and preserve_history:
             self._snapshot_rigid_contact_history(contacts, force=True)
+        if rigid_due:
+            # In-flight anchors carry over the refresh unrelaxed.
+            self._save_soft_contact_anchors(collision_state.particle_q, collision_state.body_q, contacts, MAXVAL)
         self._refresh_collision_sets(
             collision_state, dt, run_rigid_collision=rigid_due, run_soft_self_collision=soft_due
         )
         if rigid_due:
+            self._restore_soft_contact_anchors(collision_state.particle_q, collision_state.body_q, contacts, dt)
             self._refresh_rigid_contact_state(contacts, refresh=True, restore_history=preserve_history)
             self._step_body_body_contact_frame(contacts, collision_state.body_q, dt, 1.0, mid_step=True)
             self._refresh_body_particle_contact_state(contacts, refresh=True)
