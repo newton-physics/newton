@@ -10122,6 +10122,90 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         self.assertEqual(int(solver.mj_model.body_mocapid[1]), 0)
 
     @requires(*MUJOCO_MODULES)
+    def test_body_plane_on_zero_dof_root(self):
+        """Keep a plane attached to a fixed root or a free kinematic mocap root."""
+        for is_kinematic in (False, True):
+            with self.subTest(is_kinematic=is_kinematic):
+                builder = newton.ModelBuilder()
+                if is_kinematic:
+                    floor = builder.add_link(xform=wp.transform(p=(0.0, 0.0, 0.5)), mass=0.0, is_kinematic=True)
+                    floor_joint = builder.add_joint_free(floor)
+                    builder.add_articulation([floor_joint])
+                    builder.add_shape_plane(body=floor, width=2.0, length=2.0)
+                    solver_options = {"kinematic_root_mode": "mocap", "kinematic_switchable_roots": False}
+                else:
+                    builder.add_mjcf(
+                        """
+                        <mujoco>
+                          <worldbody>
+                            <body name="floor" pos="0 0 0.5">
+                              <geom type="plane" size="2 2 0.1"/>
+                            </body>
+                          </worldbody>
+                        </mujoco>
+                        """
+                    )
+                    solver_options = {}
+                ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.9)), mass=1.0, label="ball")
+                builder.add_shape_sphere(body=ball, radius=0.1)
+
+                model = builder.finalize(device="cpu")
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, **solver_options)
+                plane_body = int(solver.mj_model.geom_bodyid[0])
+                self.assertGreater(plane_body, 0)
+                self.assertEqual(int(solver.mj_model.body_jntnum[plane_body]), 0)
+                if is_kinematic:
+                    self.assertGreaterEqual(int(solver.mj_model.body_mocapid[plane_body]), 0)
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                for _ in range(80):
+                    solver.step(state_in, state_out, control, None, 0.005)
+                    state_in, state_out = state_out, state_in
+                self.assertAlmostEqual(float(state_in.body_q.numpy()[ball, 2]), 0.6, delta=0.02)
+
+    @requires(*MUJOCO_MODULES)
+    def test_body_plane_nested_transforms_are_per_world(self):
+        """A plane follows every fixed ancestor at construction and after joint edits."""
+        scene = newton.ModelBuilder()
+        for parent_height, floor_height in ((0.1, 0.2), (0.3, 0.5)):
+            world = newton.ModelBuilder()
+            root = world.add_link(mass=0.0)
+            parent = world.add_link(mass=0.0)
+            floor = world.add_link(mass=0.0)
+            world.add_shape_plane(body=floor)
+            joints = [
+                world.add_joint_fixed(-1, root),
+                world.add_joint_fixed(root, parent, parent_xform=wp.transform(p=(0, 0, parent_height))),
+                world.add_joint_fixed(parent, floor, parent_xform=wp.transform(p=(0, 0, floor_height))),
+            ]
+            world.add_articulation(joints)
+            scene.add_world(world)
+
+        model = scene.finalize(device="cuda:0" if wp.is_cuda_available() else "cpu")
+        solver = SolverMuJoCo(model)
+        np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.3, 0.8], atol=1e-6)
+
+        joint_x_p = model.joint_X_p.numpy()
+        joint_x_p[1, 2] = 0.4
+        joint_x_p[5, 2] = 0.7
+        model.joint_X_p.assign(joint_x_p)
+        with wp.ScopedDevice("cpu"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_body_plane_below_moving_joint_is_rejected(self):
+        """A fixed child still has the motion of its articulated ancestor."""
+        builder = newton.ModelBuilder()
+        root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        child = builder.add_link(mass=0.0, label="fixed_child")
+        builder.add_shape_plane(body=child, label="child_plane")
+        builder.add_articulation([builder.add_joint_revolute(-1, root), builder.add_joint_fixed(root, child)])
+        with self.assertRaisesRegex(
+            ValueError, r"Plane shape 'child_plane' on body 'fixed_child'.*chain to the world contains MuJoCo joints"
+        ):
+            SolverMuJoCo(builder.finalize())
+
+    @requires(*MUJOCO_MODULES)
     def test_articulated_world_dynamic_joint_types_are_exported(self):
         """Articulated world roots retain their MuJoCo coordinates and DOFs."""
         cases = {

@@ -137,6 +137,7 @@ from .kernels import (
     update_joint_limit_solref_mode_kernel,
     update_joint_mimic_eq_data_kernel,
     update_joint_transforms_kernel,
+    update_jointless_body_transforms_kernel,
     update_kinematic_weld_active_kernel,
     update_kinematic_weld_reference_kernel,
     update_mocap_geom_surfacevel_kernel,
@@ -5099,6 +5100,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Active welds per world that njmax has rows for, or None if unbounded.
         self._kinematic_weld_capacity: int | None = None
         self._jnt_mocap: wp.array[wp.int32] | None = None
+        self._plane_fixed_body_ids: wp.array[wp.int32] | None = None
+        self._plane_fixed_joints: wp.array2d[wp.int32] | None = None
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
         # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
         self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
@@ -9028,6 +9031,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 elif shape_type[shape] == GeoType.CONE:
                     add_cone_asset(int(shape))
 
+        # Only chains with no MuJoCo joints can carry planes. World and
+        # mocap roots have no fixed child transform to update.
+        zero_dof_body_joints: dict[int, int | None] = {-1: None}
+        plane_bodies: set[int] = set()
+
         def add_geoms(newton_body_id: int):
             body = mj_bodies[body_mapping[newton_body_id]]
             shapes = export_body_shapes.get(newton_body_id)
@@ -9081,8 +9089,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     site_mapping[shape] = name
                     continue
 
-                if stype == GeoType.PLANE and newton_body_id != -1:
-                    raise ValueError("Planes can only be attached to static bodies")
+                if stype == GeoType.PLANE:
+                    if newton_body_id not in zero_dof_body_joints:
+                        raise ValueError(
+                            f"Plane shape {model.shape_label[shape]!r} on body {model.body_label[newton_body_id]!r} "
+                            "cannot be exported because the body's chain to the world contains MuJoCo joints. "
+                            "Attach the plane to the world or a fixed body in a jointless chain. "
+                            "A kinematic root exported as a mocap body is also supported (see kinematic_root_mode)."
+                        )
+                    plane_bodies.add(newton_body_id)
                 geom_params = {
                     "type": geom_type_mapping[stype],
                     "name": name,
@@ -9531,6 +9546,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 kinematic_mocap_root_joints.append(int(j))
                 worlds = model.world_count if separate_worlds else 1
                 self._total_unmapped_joint_coords += worlds * int(joint_q_start_np[j + 1] - joint_q_start_np[j])
+                zero_dof_body_joints[child] = None
                 add_geoms(child)
                 continue
             if (
@@ -9557,6 +9573,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             joint_mjc_dof_start[j] = num_dofs
             joint_mjc_qpos_start[j] = num_qpos
+            first_mjc_joint = num_mjc_joints
 
             if j_type == JointType.FREE:
                 if parent != -1:
@@ -9981,6 +9998,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             elif j_type != JointType.FIXED:
                 raise NotImplementedError(f"Joint type {j_type} is not supported yet")
 
+            if is_fixed_root:
+                zero_dof_body_joints[child] = None
+            elif parent in zero_dof_body_joints and num_mjc_joints == first_mjc_joint:
+                zero_dof_body_joints[child] = int(j)
             add_geoms(child)
 
         def get_body_name(body_idx: int) -> str:
@@ -10606,6 +10627,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             njnt = self.mj_model.njnt
             joints_per_world = model.joint_count // model.world_count
             dofs_per_world = model.joint_dof_count // model.world_count
+
+            # Every fixed ancestor of a plane can contribute a per-world
+            # transform. Mocap roots are already updated from their joint state.
+            plane_fixed_joints: dict[int, int] = {}
+            for plane_body in sorted(plane_bodies):
+                body = plane_body
+                while (joint := zero_dof_body_joints[body]) is not None and body not in plane_fixed_joints:
+                    plane_fixed_joints[body] = joint
+                    body = int(joint_parent[joint])
+            if plane_fixed_joints:
+                body_ids = [body_mapping[body] for body in plane_fixed_joints]
+                template_joints = np.asarray(list(plane_fixed_joints.values()), dtype=np.int32)
+                if separate_worlds:
+                    template_joints %= joints_per_world
+                joint_ids = self._tile_world_mapping(template_joints, nworld, joints_per_world)
+                self._plane_fixed_body_ids = wp.array(body_ids, dtype=wp.int32, device=model.device)
+                self._plane_fixed_joints = wp.array(joint_ids, dtype=wp.int32, device=model.device)
 
             # Map each Newton DOF to the child body of its parent joint.
             # This is used to apply kinematic body flags to MuJoCo dof_armature.
@@ -11941,7 +11979,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     def _update_joint_properties(self):
-        """Update joint properties including joint positions, joint axes, and relative body transforms in the MuJoCo model."""
+        """Update MuJoCo joint positions, joint axes, and relative body transforms.
+
+        For jointless bodies along a plane's attachment path, synchronize each world's fixed joint frames.
+        """
         if self.model.joint_count == 0:
             return
 
@@ -11949,6 +11990,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self._jnt_mocap is not None:
             data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
             self._update_mjc_data(data, self.model, write_state=False)
+
+        if self._plane_fixed_joints is not None:
+            wp.launch(
+                update_jointless_body_transforms_kernel,
+                dim=self._plane_fixed_joints.shape,
+                inputs=[
+                    self._plane_fixed_body_ids,
+                    self._plane_fixed_joints,
+                    self.model.joint_X_p,
+                    self.model.joint_X_c,
+                ],
+                outputs=[self.mjw_model.body_pos, self.mjw_model.body_quat],
+                device=self.model.device,
+            )
 
         # Update joint positions, joint axes, and relative body transforms
         # Iterates over MuJoCo joints [world, jnt]
@@ -11981,6 +12036,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.use_mujoco_cpu:
                 for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
                     getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
+        elif self._plane_fixed_joints is not None and self.use_mujoco_cpu:
+            self.mj_model.body_pos[:] = self.mjw_model.body_pos.numpy()[0]
+            self.mj_model.body_quat[:] = self.mjw_model.body_quat.numpy()[0]
+
+        if self._plane_fixed_joints is not None:
+            if self.use_mujoco_cpu:
+                self._mujoco.mj_kinematics(self.mj_model, self.mj_data)
+            else:
+                with wp.ScopedDevice(self.model.device):
+                    self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
+                    self._sync_static_geom_xposes()
+                    self._sync_site_xposes()
 
         # BALL spring rest is stored in the child joint frame.
         nworld = self.mjw_model.qpos_spring.shape[0]

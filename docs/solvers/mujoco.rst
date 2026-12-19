@@ -285,11 +285,13 @@ Geometry types
      -
    * - :attr:`~newton.GeoType.PLANE`
      - ``mjGEOM_PLANE``
-     - Must be attached to a static body (``body=-1``); attaching to a
-       non-static body raises ``ValueError`` at conversion time. Planes
-       are infinite for collision in MuJoCo regardless of size; the
-       configured :attr:`~newton.Model.shape_scale` only affects rendering, defaulting to
-       ``5 × 5 × 5`` when unset.
+     - Can be attached to the world (``body=-1``) or to a body whose chain
+       to the world contains no MuJoCo joints. This includes fixed roots,
+       roots :ref:`exported as mocap bodies <mujoco-kinematic-root-mode>`,
+       and their fixed descendants. Other attachments raise ``ValueError``
+       at conversion time. Planes are infinite for collision in MuJoCo.
+       The configured :attr:`~newton.Model.shape_scale` controls rendering
+       and defaults to ``5 × 5 × 5`` when unset.
    * - :attr:`~newton.GeoType.HFIELD`
      - ``mjGEOM_HFIELD``
      - Heightfield data is stored normalized to ``[0, 1]`` on the Newton
@@ -1876,6 +1878,11 @@ for a fixed-root articulation after constructing the solver, call
 :meth:`~newton.solvers.SolverBase.notify_model_changed` with the
 :attr:`~newton.ModelFlags.JOINT_PROPERTIES` flag to
 synchronize the updated fixed-root poses into MuJoCo.
+
+MuJoCo also uses each world's joint frames for fixed descendants along a
+plane's attachment path, both at construction and after
+:attr:`~newton.ModelFlags.JOINT_PROPERTIES` updates. Other jointless
+fixed descendants use the template world's joint frames.
 
 .. _mujoco-kinematic-root-mode:
 
