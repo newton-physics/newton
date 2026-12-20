@@ -182,6 +182,26 @@ class TestExampleRunnerFailedCheck(unittest.TestCase):
         self.assertTrue(viewer._paused)
         self.assertIn(("close",), viewer.calls)
 
+    def test_render_error_during_hold_keeps_held_failure(self):
+        """Verify a render error while a failure is held still reports the held assertion and closes the viewer."""
+        viewer = _WindowedViewer(frames=8)
+        example, counts = self._example(viewer)
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+        render = example.render
+
+        def failing_render():
+            render()
+            if counts["step"] >= 3:
+                raise RuntimeError("render broke")
+
+        example.render = failing_render
+
+        with self.assertLogs("newton", level="ERROR"), self.assertRaisesRegex(AssertionError, "floor") as ctx:
+            newton.examples.run(example, args)
+
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn(("close",), viewer.calls)
+
     def test_viewer_without_window_close_signal_raises_failed_check_immediately(self):
         """Verify a windowed viewer that cannot end a held run still raises at the failing step."""
         viewer = _WindowedViewer(frames=8)

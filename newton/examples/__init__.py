@@ -718,6 +718,11 @@ def run(example, args):
                 example.render()
         except (Exception, SystemExit) as error:
             if browser is None:
+                if held_failure is not None:
+                    # The held check failure is the run's real result, so a render error must not
+                    # replace it. The render error stays attached as __cause__.
+                    viewer.close()
+                    raise held_failure from error
                 # Test/benchmark failures must still propagate to the caller.
                 raise
             module_path = browser.current_module or example_class.__module__
