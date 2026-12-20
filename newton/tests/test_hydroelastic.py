@@ -37,7 +37,6 @@ from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
-    StdOutCapture,
     add_function_test,
     capture_with_cuda_driver,
     get_selected_cuda_test_devices,
@@ -3940,23 +3939,17 @@ def test_buffer_overflow_warning_hashtable_peak(test, device):
     hydro = _build_bare_hydroelastic_sdf(device, deterministic=False, total_num_active_tiles=256)
     zero = wp.zeros(1, dtype=wp.int32, device=device)
     failures = wp.zeros_like(zero)
-    capture = StdOutCapture()
-    capture.begin()
-    try:
-        for count in (5, 2, 0):
-            failures.fill_(count)
-            wp.launch(
-                verify_collision_step,
-                dim=1,
-                inputs=[zero, 1] * 5 + [zero, zero, 1, 0, zero, 1, failures, zero, 1],
-                outputs=[hydro._stage_count_peak],
-                device=device,
-            )
-    finally:
-        # The kernel also prints an immediate diagnostic for each failed pass.
-        output = capture.end()
-    test.assertIn("reduction hashtable full: 5 insert failures", output)
-    test.assertIn("reduction hashtable full: 2 insert failures", output)
+    for count in (5, 2, 0):
+        failures.fill_(count)
+        wp.launch(
+            verify_collision_step,
+            dim=1,
+            inputs=[zero, 1] * 5 + [zero, zero, 1, 0, zero, 1, failures, zero, 1],
+            outputs=[hydro._stage_count_peak],
+            device=device,
+        )
+        # The device printf may bypass Python's stdout capture on Windows.
+        test.assertEqual(int(hydro._stage_count_peak.numpy()[-1]), 5)
     with test.assertWarnsRegex(newton.NewtonWarning, r"hashtable insert failures \(5\)"):
         hydro._warn_buffer_overflow()
     with warnings.catch_warnings(record=True) as caught:
@@ -4084,7 +4077,7 @@ add_function_test(
     "test_buffer_overflow_warning_hashtable_peak",
     test_buffer_overflow_warning_hashtable_peak,
     devices=["cpu"],
-    check_output=False,  # The test captures and checks the device diagnostics itself.
+    check_output=False,  # The kernel prints an immediate diagnostic for each failed pass.
 )
 add_function_test(
     TestHydroelastic,
