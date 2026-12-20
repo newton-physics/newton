@@ -2895,14 +2895,6 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     builder.finalize(device=self.device)
 
-        with self.subTest("not representable"):
-            # The published column must hold every world without wrapping.
-            builder = ModelBuilder()
-            world_key, _value_key = self._add_world_item_frequency(builder, dtype=wp.int8)
-            builder.add_custom_values(**{world_key: 200})
-            with self.assertRaisesRegex(ValueError, "world 200 at row 0, which its dtype int8 cannot represent"):
-                builder.finalize(device=self.device)
-
         # Ordering is only enforced for frequencies that opt in through ``world_attribute``.
         builder = ModelBuilder()
         builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="item", namespace="test"))
@@ -2965,8 +2957,9 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             builder.finalize(device=self.device)
 
         cases = {
-            "dtype": ({"dtype": wp.float32}, "signed integer dtype"),
-            "unsigned dtype": ({"dtype": wp.uint8}, "signed integer dtype"),
+            "dtype": ({"dtype": wp.float32}, "dtype wp.int32"),
+            "unsigned dtype": ({"dtype": wp.uint8}, "dtype wp.int32"),
+            "narrow dtype": ({"dtype": wp.int8}, "dtype wp.int32"),
             "references": ({"references": None}, "references='world'"),
             "assignment": ({"assignment": AttributeAssignment.STATE}, "assigned to Model"),
         }

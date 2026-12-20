@@ -611,7 +611,7 @@ class CustomFrequency:
 
     The key must be named ``<frequency>_world``.
     The attribute must use this custom frequency, be assigned to the model,
-    use a signed integer dtype, and declare ``references="world"``.
+    use dtype ``wp.int32``, and declare ``references="world"``.
 
     When provided, the rows of this frequency are treated like built-in
     per-world entities such as bodies:

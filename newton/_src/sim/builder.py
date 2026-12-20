@@ -3010,9 +3010,9 @@ class ModelBuilder:
                 raise ValueError(f"World attribute '{world_key}' must be assigned to Model")
             if Model._normalize_attribute_reference(attribute.references) != Model.AttributeFrequency.WORLD:
                 raise ValueError(f"World attribute '{world_key}' must declare references='world'")
-            if attribute.dtype not in (wp.int8, wp.int16, wp.int32, wp.int64):
-                # Unsigned columns cannot store the global world -1.
-                raise ValueError(f"World attribute '{world_key}' must use a signed integer dtype")
+            if attribute.dtype != wp.int32:
+                # Match the built-in ``*_world`` arrays, so every world, including -1, is representable.
+                raise ValueError(f"World attribute '{world_key}' must use dtype wp.int32")
             result.append((frequency_key, attribute))
         return result
 
@@ -3025,26 +3025,14 @@ class ModelBuilder:
         except (TypeError, ValueError):
             array = None
         if array is not None and array.ndim == 1 and array.dtype.kind in "iu":
-            values = array.tolist()
-        else:
-            for row, world in enumerate(worlds):
-                if not self._is_integer_scalar(world):
-                    raise ValueError(
-                        f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
-                        f"of custom frequency '{frequency_key}'"
-                    )
-            values = [int(world) for world in worlds]
-        if values:
-            # The published column must hold the validated worlds without wrapping.
-            info = np.iinfo(wp.dtype_to_numpy(attribute.dtype))
-            lowest, highest = min(values), max(values)
-            if lowest < info.min or highest > info.max:
-                bad = lowest if lowest < info.min else highest
+            return array.tolist()
+        for row, world in enumerate(worlds):
+            if not self._is_integer_scalar(world):
                 raise ValueError(
-                    f"World attribute '{attribute.key}' has world {bad} at row {values.index(bad)}, "
-                    f"which its dtype {attribute.dtype.__name__} cannot represent"
+                    f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
+                    f"of custom frequency '{frequency_key}'"
                 )
-        return values
+        return [int(world) for world in worlds]
 
     def _finalize_custom_frequency_world_starts(self, model: Model) -> None:
         """Publish ``<name>_count`` and ``<name>_world_start`` for frequencies with a world attribute."""
@@ -15281,90 +15269,37 @@ class ModelBuilder:
     def _first_invalid_reference(
         attribute: CustomAttribute, row_count: int, entity_count: int
     ) -> tuple[int, int] | None:
-        """Return ``(row, value)`` of the first reference at or above ``entity_count``.
+        """Return ``(row, value)`` of the first reference at or above ``entity_count``, skipping unresolved values.
 
-        Reads stored and deferred values without materializing them, and checks the default
-        once when a row uses it. ``WORLD`` attributes also check their global row ``-1``.
-        Values that are not integers yet, such as unresolved names, are skipped.
+        Checks the stored values, one copy of each deferred block, and the default in one
+        comparison; rows are only looked up when some value is out of range.
         """
-        stored, blocks = attribute._value_state()
-        scalar_dtype = getattr(attribute.dtype, "_wp_scalar_type_", attribute.dtype)
-        # Keep unsigned values unsigned, so large references do not wrap to negative sentinels.
-        unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
-        np_dtype = np.uint64 if unsigned else np.int64
-        if isinstance(stored, list) and not blocks and len(stored) >= row_count > 0:
-            # Fast path for dense rows: check every row with one vectorized comparison.
-            try:
-                array = np.asarray(stored[:row_count], dtype=np_dtype).reshape(row_count, -1)
-            except (TypeError, ValueError, OverflowError):
-                # Unset rows, unresolved values, or values beyond 64 bits take the general path.
-                array = None
-            if array is not None:
-                invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
-                if len(invalid) == 0:
-                    return None
-                row = int(invalid[0])
-                return row, int(array[row][array[row] >= entity_count][0])
         is_world = attribute.frequency == Model.AttributeFrequency.WORLD
-        rows: list[int] = []
-        values: list[Any] = []
-        if isinstance(stored, list):
-            for row, value in enumerate(stored[:row_count]):
-                if value is not None:
-                    rows.append(row)
-                    values.append(value)
-            explicit_rows = rows
+        stored, blocks = attribute._value_state()
+        if isinstance(stored, dict):
+            values = [value for row, value in stored.items() if row < row_count and (row >= 0 or is_world)]
         else:
-            min_row = -1 if is_world else 0
-            for row, value in (stored or {}).items():
-                if min_row <= row < row_count:
-                    rows.append(row)
-                    values.append(value)
-            explicit_rows = [row for row in rows if row >= 0]
-        block_rows: list[np.ndarray] = []
-        for starts, keys, block_values in blocks:
-            if len(starts) == 0:
-                continue
-            # Every copy stores the same values; check them once at the first copy's rows.
-            rows.extend((int(starts[0]) + np.asarray(keys)).tolist())
+            values = [value for value in (stored or [])[:row_count] if value is not None]
+        for _starts, _keys, block_values in blocks:
+            # Every copy stores the same values.
             values.extend(block_values)
-            block_rows.append((np.asarray(starts)[:, None] + np.asarray(keys)[None, :]).ravel())
-        if block_rows:
-            filled = np.unique(np.concatenate([np.asarray(explicit_rows, dtype=np.int64), *block_rows]))
-            filled = filled[(filled >= 0) & (filled < row_count)]
-        else:
-            filled = np.unique(np.asarray(explicit_rows, dtype=np.int64))
-        if len(filled) < row_count:
-            # Report the first row that uses the default.
-            missing = np.setdiff1d(np.arange(min(row_count, len(filled) + 1)), filled, assume_unique=True)
-            rows.append(int(missing[0]))
-            values.append(attribute.default)
-        if is_world and -1 not in (stored or {}):
-            # The global row of a WORLD attribute uses the default unless it is set explicitly.
-            rows.append(-1)
-            values.append(attribute.default)
-        if not values:
-            return None
+        values.append(attribute.default)
         try:
-            array = np.asarray(values, dtype=np_dtype).reshape(len(values), -1)
-        except OverflowError:
-            # Some value exceeds the integer range; compare exactly with Python integers.
-            for row, value in sorted(zip(rows, values, strict=True), key=lambda item: item[0]):
-                too_large = [
-                    int(item) for item in np.ravel(np.asarray(value, dtype=object)) if int(item) >= entity_count
-                ]
-                if too_large:
-                    return row, too_large[0]
-            return None
+            if not np.any(np.asarray(values) >= entity_count):
+                return None
         except (TypeError, ValueError):
-            # Unresolved values (e.g. not yet converted to indices) are not validated here.
-            return None
-        invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
-        if len(invalid) == 0:
-            return None
-        first = int(invalid[np.argmin(np.asarray(rows)[invalid])])
-        row_values = array[first]
-        return rows[first], int(row_values[row_values >= entity_count][0])
+            pass
+        # Some value may be out of range: find its row. The default may also be unused.
+        rows = attribute._values_with_defaults(row_count)
+        rows = sorted(rows.items()) if isinstance(rows, dict) else list(enumerate(rows))
+        if is_world:
+            rows.insert(0, (-1, (stored or {}).get(-1, attribute.default)))
+        for row, value in rows:
+            if 0 <= row < row_count or row == -1:
+                for item in np.ravel(np.asarray(value, dtype=object)):
+                    if ModelBuilder._is_integer_scalar(item) and int(item) >= entity_count:
+                        return row, int(item)
+        return None
 
     def _custom_attribute_row_label(self, attribute: CustomAttribute, row: int) -> str:
         """Return a human-readable label for ``row`` of ``attribute``'s frequency."""

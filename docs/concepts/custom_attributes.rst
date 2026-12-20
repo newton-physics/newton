@@ -783,7 +783,7 @@ Per-World Custom Frequencies
 A custom frequency can declare that each of its rows belongs to one world, like
 bodies, shapes, and joints do. Set
 :attr:`~newton.ModelBuilder.CustomFrequency.world_attribute` to the full key
-``<frequency>_world`` of a signed integer attribute that uses the same custom frequency,
+``<frequency>_world`` of a ``wp.int32`` attribute that uses the same custom frequency,
 is assigned to :class:`~newton.Model`, and declares ``references="world"``.
 
 For such a frequency, :meth:`~newton.ModelBuilder.finalize` validates the world
