@@ -10222,10 +10222,10 @@ class TestImportMjcfComposition(unittest.TestCase):
         self.assertIn("robot_link", error_msg)
 
     def test_unsupported_composition_elements_warn(self):
-        """Warn when <attach>, <replicate> or <flexcomp> are skipped instead of dropping their bodies silently."""
+        """Log a warning when <attach>, <replicate> or <flexcomp> bodies are skipped instead of dropping them silently."""
         palm = '<body name="palm"><freejoint/><geom type="box" size="0.05 0.05 0.01"/></body>'
         cases = {
-            r"<attach> \(2\)": """
+            "<attach> (2)": """
 <mujoco>
   <asset><model name="finger" file="finger.xml"/></asset>
   <worldbody>
@@ -10235,7 +10235,7 @@ class TestImportMjcfComposition(unittest.TestCase):
     </body>
   </worldbody>
 </mujoco>""",
-            r"<replicate> \(1\)": f"""
+            "<replicate> (1)": f"""
 <mujoco>
   <worldbody>
     {palm}
@@ -10244,7 +10244,7 @@ class TestImportMjcfComposition(unittest.TestCase):
     </replicate>
   </worldbody>
 </mujoco>""",
-            r"<flexcomp> \(1\)": f"""
+            "<flexcomp> (1)": f"""
 <mujoco>
   <worldbody>
     {palm}
@@ -10264,8 +10264,9 @@ class TestImportMjcfComposition(unittest.TestCase):
                     with open(path, "w") as f:
                         f.write(mjcf)
                     builder = newton.ModelBuilder()
-                    with self.assertWarnsRegex(newton.NewtonWarning, expected):
+                    with self.assertLogs("newton", level="WARNING") as logs:
                         builder.add_mjcf(path)
+                    self.assertIn(expected, "\n".join(logs.output))
                     # The supported part of the scene still imports.
                     self.assertEqual(builder.body_count, 1)
 

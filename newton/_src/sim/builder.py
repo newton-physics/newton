@@ -5814,7 +5814,7 @@ class ModelBuilder:
         :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
 
         ``<attach>``, ``<replicate>`` and ``<flexcomp>`` elements are not expanded. The bodies and joints
-        they would add are skipped with a :class:`~newton.NewtonWarning`.
+        they would add are skipped, and a warning naming the elements is logged.
 
         Args:
             source: The filename of the MuJoCo file to parse, or the MJCF XML string content.

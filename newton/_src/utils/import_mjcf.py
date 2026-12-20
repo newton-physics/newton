@@ -8,6 +8,7 @@ import os
 import re
 import warnings
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -3948,17 +3949,16 @@ def parse_mjcf(
 
     # These elements add bodies and joints that this importer does not expand, so say so instead of
     # returning a model that is silently missing them.
-    skipped_counts = {
-        tag: count
-        for tag in ("attach", "replicate", "flexcomp")
-        if (count := sum(1 for world in root.findall("worldbody") for _ in world.iter(tag)))
-    }
-    if skipped_counts:
-        skipped = ", ".join(f"<{tag}> ({count})" for tag, count in skipped_counts.items())
-        warnings.warn(
-            f"MJCF import skipped unsupported elements {skipped}; the bodies and joints they add are not imported.",
-            NewtonWarning,
-            stacklevel=3,
+    skipped = Counter(
+        elem.tag
+        for world in root.findall("worldbody")
+        for elem in world.iter()
+        if elem.tag in ("attach", "replicate", "flexcomp")
+    )
+    if skipped:
+        logger.warning(
+            "MJCF import skipped unsupported elements %s; the bodies and joints they add are not imported.",
+            ", ".join(f"<{tag}> ({count})" for tag, count in skipped.items()),
         )
 
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)

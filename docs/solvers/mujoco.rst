@@ -1735,15 +1735,16 @@ imported when loading an MJCF or USD asset into Newton, and that
 - **Keyframes** (``<keyframe>``) — MuJoCo's saved-state / reset mechanism
   is not imported.
 - **Model composition** (``<attach>`` with ``<model>`` assets, ``<replicate>``)
-  — not expanded by the MJCF importer, which warns and skips the bodies they
-  would add. Compose assets in Newton instead: pass ``parent_body`` to
-  :meth:`~newton.ModelBuilder.add_mjcf`, or use
+  — not expanded by the MJCF importer, which logs a warning and skips the
+  bodies they would add. Compose assets in Newton instead: pass
+  ``parent_body`` to :meth:`~newton.ModelBuilder.add_mjcf`, or use
   :meth:`~newton.ModelBuilder.add_builder` and
   :meth:`~newton.ModelBuilder.replicate`.
 - **Composite and flex** (``<composite>``, ``<flex>``, ``<flexcomp>``) —
-  MuJoCo's built-in deformables are not imported, and the MJCF importer warns
-  when it skips a ``<flexcomp>``. Newton particles, springs, triangles, and
-  tetrahedra can be converted to flexes instead (see `Particles and flexes`_).
+  MuJoCo's built-in deformables are not imported, and the MJCF importer logs a
+  warning when it skips a ``<flexcomp>``. Newton particles, springs,
+  triangles, and tetrahedra can be converted to flexes instead (see
+  `Particles and flexes`_).
 - **Skinned meshes** (``<skin>``) — visualization-only, not imported.
 - **User plugins** (``<plugin>``) — MuJoCo's plugin mechanism for custom
   passive forces or dynamics is not supported.
