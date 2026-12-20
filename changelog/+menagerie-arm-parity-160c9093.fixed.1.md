@@ -1,0 +1,1 @@
+Orient primitives that MJCF fits to a mesh (a `box`, `capsule`, `cylinder`, `ellipsoid` or `sphere` geom with a `mesh` attribute) in MuJoCo's principal-axis frame, so their `geom_quat` matches MuJoCo's instead of differing by a half turn about an axis.
