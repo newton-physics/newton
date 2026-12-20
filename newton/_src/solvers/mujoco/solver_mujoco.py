@@ -814,7 +814,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 integer or an :class:`OverflowBits` value.
 
         Returns:
-            The active flags in ascending bit order, empty for a zero mask.
+            The active flags in ascending bit order, empty for a zero mask. The
+                ``UNKNOWN`` flag is placed at its lowest set bit, so an unknown
+                bit below a known flag is still reported in order.
 
         Raises:
             ValueError: If ``mask`` is negative.
@@ -835,7 +837,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     description="overflow bits this Newton version does not define",
                 )
             )
-        return tuple(flags)
+        # A known flag is one bit, so its value is also its lowest set bit.
+        return tuple(sorted(flags, key=lambda flag: flag.value & -flag.value))
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
