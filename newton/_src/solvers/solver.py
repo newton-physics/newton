@@ -368,6 +368,9 @@ class SolverBase:
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
 
+        SOLVER_ITERATIONS = "solver_iterations"
+        """Per-world iteration count of the most recent step; see :ref:`solver_iterations_observable`."""
+
         TENDON_SEGMENT_TENSION = "tendon_segment_tension"
         """Total transmitted axial tension [N], including damping; zero under compression."""
 
@@ -509,6 +512,17 @@ class SolverBase:
         convergence. Each solver documents its definition and units; values are
         comparable only within one solver configuration. See
         :ref:`solver_residual_observable`.
+        """
+
+        solver_iterations: wp.array[wp.int32] | None = field(  # noqa: RUF009
+            dtype=wp.int32, frequency=Model.AttributeFrequency.WORLD
+        )
+        """Per-world iteration count of the latest step, shape ``(world_count + 1,)``.
+
+        The final entry is global world ``-1``, as in per-world reset masks.
+        Counts the iterations of the solver's main iterative loop; each solver
+        documents what one iteration is, so counts are comparable only within
+        one solver configuration. See :ref:`solver_iterations_observable`.
         """
 
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
@@ -1445,8 +1459,10 @@ class SolverBase:
         * ``ModelFlags.JOINT_DOF_PROPERTIES``: Full joint DOF update, including
           force, armature, and reference-pose properties (legacy behavior).
         * ``ModelFlags.JOINT_DOF_FORCE_PROPERTIES``: Joint friction, damping,
-          target gains/modes, effort limits, passive stiffness, or limit
-          coefficients/bounds have changed.
+          target gains/modes, effort limits, passive stiffness, limit
+          coefficients/bounds, or rod material coefficients and bindings have
+          changed. VBD preserves the input State's relaxation history.
+          See :ref:`vbd-cable-relaxation` for stress-free initialization.
         * ``ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES``: Joint armature has changed.
         * ``ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES``: Joint reference poses
           or spring references have changed, including Rod rest rotations in

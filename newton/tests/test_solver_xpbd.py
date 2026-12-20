@@ -431,6 +431,82 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
             np.testing.assert_allclose(last_q, body_q[1][0], atol=1.0e-4, err_msg="Arm moved unlike the X-axis arm")
 
 
+def test_hinge_angles_beyond_pi(test, device):
+    """Measure hinge angles within the limit range instead of within (-pi, pi]."""
+    # name: (joint type, axis, limits, initial angle, initial speed, drive target or None,
+    #        range of the final angle, or travel of a driven hinge)
+    y = (0.0, 1.0, 0.0)
+    oblique = (1.0, 1.0, 0.0)
+    unlimited = (-newton.MAXVAL, newton.MAXVAL)
+    hinges = {
+        # turning past pi into a limit beyond pi used to read as a 2 pi lower-limit violation and blow up
+        "spun into limit": ("revolute", y, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "oblique axis spun into limit": ("revolute", oblique, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "d6 spun into limit": ("d6", (0.0, 0.0, 1.0), (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "resting beyond pi": ("revolute", y, (-0.227, 3.421), 3.3, 0.0, None, (3.299, 3.301)),
+        "oblique axis at rest": ("revolute", oblique, (-0.5, 1.5), 0.0, 0.0, None, (-0.001, 0.001)),
+        "one-sided limit": ("revolute", y, (-1.0, newton.MAXVAL), -0.5, -3.0, None, (-1.02, -0.5)),
+        # an unlimited drive turns the short way through pi, not 2 pi - 0.28 rad the other way
+        "unlimited drive": ("revolute", y, unlimited, 3.0, 0.0, -3.0, 0.283),
+        # limits wider than 2 pi: the drive keeps to the range, through zero, and no allowed angle reads as a violation
+        "drive within +-185 deg": ("revolute", y, (-3.229, 3.229), -2.0, 0.0, 3.0, 5.0),
+    }
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    for joint_type, axis, (lower, upper), q0, qd0, target, _ in hinges.values():
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        drive = {"target_ke": 100.0, "target_kd": 5.0, "target_q": target} if target is not None else {}
+        if joint_type == "d6":
+            dof = newton.ModelBuilder.JointDofConfig(axis=axis, limit_lower=lower, limit_upper=upper, **drive)
+            joint = builder.add_joint_d6(-1, body, angular_axes=[dof])
+        else:
+            joint = builder.add_joint_revolute(-1, body, axis=axis, limit_lower=lower, limit_upper=upper, **drive)
+        builder.add_articulation([joint])
+        builder.joint_q[builder.joint_q_start[joint]] = q0
+        builder.joint_qd[builder.joint_qd_start[joint]] = qd0
+        joints.append(joint)
+
+    model = builder.finalize(device=device)
+    q_index = model.joint_q_start.numpy()[joints]
+    state0, state1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+
+    solver = newton.solvers.SolverXPBD(model, iterations=4, joint_linear_relaxation=0.4, joint_angular_relaxation=0.4)
+    angles = []
+    peak_speed = np.zeros(len(hinges))
+    for step in range(400):
+        solver.step(state0, state1, control, None, 1.25e-3)
+        state0, state1 = state1, state0
+        if step % 10 == 9:
+            newton.eval_ik(model, state0, joint_q, joint_qd)
+            angles.append(joint_q.numpy()[q_index])
+            peak_speed = np.maximum(peak_speed, np.linalg.norm(state0.body_qd.numpy()[:, 3:], axis=1))
+    angles = np.array(angles)
+
+    for i, (name, (_, _, _, q0, qd0, target, expected)) in enumerate(hinges.items()):
+        with test.subTest(hinge=name):
+            if target is None:
+                test.assertLessEqual(peak_speed[i], abs(qd0) * 1.01 + 1.0e-3, msg="Joint gained energy")
+                test.assertGreaterEqual(angles[-1, i], expected[0])
+                test.assertLessEqual(angles[-1, i], expected[1])
+            else:
+                travel = np.unwrap(np.concatenate(([q0], angles[:, i])))[1:] - q0
+                test.assertGreater(travel.min(), -0.05, msg="Drive turned the wrong way")
+                test.assertLess(travel.max(), expected + 0.3, msg="Drive overshot")
+                test.assertAlmostEqual(travel[-1], expected, delta=0.05)
+
+    # the same orientations on the other quaternion branch must report the same angles for limited joints
+    limited = [i for i, hinge in enumerate(hinges.values()) if hinge[2][1] - hinge[2][0] < 2.0 * np.pi]
+    body_q = state0.body_q.numpy()
+    body_q[:, 3:] *= -1.0
+    state0.body_q.assign(body_q)
+    newton.eval_ik(model, state0, joint_q, joint_qd)
+    np.testing.assert_allclose(joint_q.numpy()[q_index][limited], angles[-1, limited], atol=1.0e-4)
+
+
 def test_optional_control_and_contacts(test, device):
     """Test that XPBD accepts omitted control and contact data.
 
@@ -2960,6 +3036,13 @@ add_function_test(
     TestSolverXPBD,
     "test_revolute_joint_frame_axis_does_not_change_motion",
     test_revolute_joint_frame_axis_does_not_change_motion,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverXPBD,
+    "test_hinge_angles_beyond_pi",
+    test_hinge_angles_beyond_pi,
     devices=devices,
     check_output=False,
 )

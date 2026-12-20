@@ -1451,6 +1451,22 @@ def test_soft_contact_linear_system(test, device):
     test.assertLess(forces[0, 2], 0.0)
     np.testing.assert_array_equal(forces[1], 0.0)
 
+    # With a frozen collider pose, sliding friction and closing damping come from the current body velocity.
+    cloth_solver = newton.solvers.SolverStyle3D(model, config=config)
+    cloth_solver.collision.integrate_with_external_rigid_solver = False
+    contacts.soft_contact_body_vel.zero_()
+    state_in.body_qd.fill_(wp.spatial_vector(1.0, 0.0, 0.2, 0.0, 0.0, 0.0))
+    cloth_observables = cloth_solver.observables({cloth_solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    cloth_solver.step(state_in, state_out, None, contacts, dt, observables=cloth_observables)
+    normal = model.soft_contact_ke * (particle_radius + cfg.margin - 0.08)
+    friction = np.sqrt(model.soft_contact_mu * cfg.mu) * normal
+    force = np.array([friction, 0.0, normal + model.soft_contact_kd * 0.2])
+    # With zero linear iterations, assembly and export evaluate the same particle position.
+    with test.subTest(output="particle_force"):
+        np.testing.assert_allclose(cloth_solver._rhs.numpy()[0], force, atol=5e-5)
+    with test.subTest(output="body_reaction"):
+        np.testing.assert_allclose(cloth_observables.contact_f.numpy()[0, :3], -force, atol=5e-5)
+
     body_free_model.soft_contact_ke = model.soft_contact_ke
     body_free_model.soft_contact_kd = model.soft_contact_kd
     body_free_model.soft_contact_mu = model.soft_contact_mu
@@ -1581,6 +1597,7 @@ def test_deformable_contact_observables(test, device):
                 contacts,
                 state_in.body_q,
                 state_out.body_q,
+                state_in.body_qd,
                 solver._x,
                 solver._x_prev,
                 particle_forces,

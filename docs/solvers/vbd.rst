@@ -167,6 +167,170 @@ Rigid constraint rows use the compliant ALM formulation: the authored
 stiffness is the physical stiffness of the row and the solver picks the
 metric :math:`\rho` itself (:ref:`vbd-rigid-joints`).
 
+.. _vbd-cable-relaxation:
+
+Cable relaxation
+^^^^^^^^^^^^^^^^
+
+VBD rod joints support experimental relaxation in bending, twist and axial
+stretch; shear retains its elastic response. At a fixed deformation the
+resisting force or moment decays, and under a sustained load the cable creeps.
+The authored row stiffness :math:`k` is the long-time stiffness. Each Maxwell
+branch adds a transient stiffness :math:`k_b`, giving an instantaneous
+stiffness of :math:`k + \sum_b k_b`. One branch with positive :math:`k`,
+zero row damping and no Dahl hysteresis in that mode gives a standard linear
+solid (SLS). At fixed deformation,
+backward Euler multiplies each branch's stress by
+:math:`\tau/(\tau + \Delta t)` per substep, so use a substep short compared
+with the shortest relaxation time you want to resolve. Ordinary row damping
+and Dahl hysteresis act independently.
+
+Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+adding materials or importing USD. The experimental
+:meth:`~newton.ModelBuilder.add_rod_material` method takes four VBD custom
+attributes. Matching slots in ``vbd:rod_material_relaxation_time`` (seconds)
+and ``vbd:rod_material_{bend,twist,stretch}_relaxation_ratio`` define up to
+four branches. For each mode with positive equilibrium stiffness :math:`k`,
+set the ratio to :math:`k_b / k`. Ratios can exceed one.
+Changing :math:`k` scales the branch stiffness with it. For Prony coefficients
+:math:`g_i` given as fractions of the instantaneous stiffness with
+:math:`\sum_j g_j < 1`, use
+:math:`g_i / (1 - \sum_j g_j)`.
+
+A mode with zero equilibrium stiffness has no relaxation. A weak equilibrium
+spring with a large ratio can approximate full relaxation over a short test,
+but the spring still resists deformation after a long hold.
+
+VBD requires equal X and Y bending stiffness and damping, including after edits to
+``model.joint_target_ke`` and ``model.joint_target_kd``. The bending ratio scales
+both transverse directions equally.
+
+This material adds a bending branch with twice the equilibrium stiffness and
+a relaxation time of 0.5 s:
+
+.. code-block:: python
+
+   import warp as wp
+
+   import newton
+
+   builder = newton.ModelBuilder()
+   newton.solvers.SolverVBD.register_custom_attributes(builder)
+   material = builder.add_rod_material(
+       label="cable",
+       custom_attributes={
+           "vbd:rod_material_relaxation_time": (0.5, 0.0, 0.0, 0.0),
+           "vbd:rod_material_bend_relaxation_ratio": (2.0, 0.0, 0.0, 0.0),
+       },
+   )
+   rod = newton.Rod.create_straight(
+       start=wp.vec3(0.0, 0.0, 1.0),
+       direction=wp.vec3(1.0, 0.0, 0.0),
+       length=0.4,
+       segment_count=20,
+       radius=0.0032,
+   )
+   builder.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=1.0e5, bend_stiffness=0.6)
+   builder.color()
+   model = builder.finalize()
+   solver = newton.solvers.SolverVBD(model)
+   state_in, state_out = model.state(), model.state()
+   solver.step(state_in, state_out, None, None, 1.0 / 240.0)
+
+The VBD arrays store one row per material. For example,
+``model.vbd.rod_material_relaxation_time[material]`` holds its four time scales.
+``model.joint_rod_material`` selects a material for each joint (-1 for none).
+Joints that share a material keep independent histories.
+:meth:`~newton.ModelBuilder.add_joint_rod` also accepts ``rod_material_id``.
+
+:meth:`~newton.ModelBuilder.add_usd` reads the same settings from the material
+bound with ``rel material:binding:physics = </CableMaterial>``, at USD default
+time:
+
+.. code-block:: usda
+
+   def Material "CableMaterial" (
+       prepend apiSchemas = ["PhysicsCurvesDeformableMaterialAPI", "NewtonVbdCurvesMaterialAPI"]
+   )
+   {
+       uniform float4 newton:vbd:rod:relaxationTime = (0.5, 0, 0, 0)
+       uniform float4 newton:vbd:rod:bendRelaxationRatio = (2, 0, 0, 0)
+   }
+
+Apply both material APIs. Use ``newton:vbd:rod:twistRelaxationRatio`` or
+``newton:vbd:rod:stretchRelaxationRatio`` for twist or axial stretch.
+With a ``newton-usd-schemas`` release that does not define these properties,
+declare the relaxation properties as ``custom float4``. Author at least one
+valid property to use registered defaults for omitted fields. With zero
+defaults, all-zero coefficients stay in the cable metadata without creating a
+material row. A welded cable uses the first curve's material in
+sorted prim-path order. The importer warns if registered material attributes
+differ across welded curves.
+
+**Live edits and CUDA graphs.** After editing an enabled model, call
+``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
+outside CUDA graph capture. The flag covers shared relaxation coefficients
+and joint bindings. Existing graphs replay with the updated coefficients.
+Rebinding a joint preserves the history in the input State.
+To enable relaxation that was inactive at solver construction,
+create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
+had an active relaxation branch at model finalization, also rebuild the model to
+allocate State history. When relaxation is inactive at construction, VBD
+carries any reserved history forward unchanged. To clear transient stress
+after rebinding or rebuilding, call ``solver.reset_relaxation_history(state)``
+before stepping. The equilibrium spring and rest shape are unchanged.
+When replaying a standalone CUDA graph with an odd number
+of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
+the final substep so the next replay reads the current history.
+
+**State history and restarts.**
+A bound branch reserves the two experimental State attributes when it has a
+positive relaxation time and a positive ratio on a mode with positive equilibrium stiffness.
+``state.vbd.relaxation_history[joint][branch, component]`` (``wp.mat44d``) stores
+the viscous deformation of each branch: components 0 to 3 hold bend x and y
+[dimensionless], twist [rad] and axial extension [m].
+``state.vbd.relaxation_twist_reference`` stores the previous principal twist angle
+[rad] of each joint. Both fields default to zero. Register VBD on the builder
+that imports the file to ignore file-authored history. For active relaxation,
+seed individual joints on the corresponding ``model.vbd`` arrays after
+finalization and before creating States. Finalization
+rejects per-joint builder values, including rows from merged builders.
+With the default history and bending relaxation,
+a curved rod built with ``rest_straight=True`` starts with loaded
+transient bend springs. For a cable already relaxed in a deformed pose, set
+the pose and call ``solver.reset_relaxation_history(state, world_mask=mask)`` before
+stepping. In standalone VBD, restore history with ``state.assign(source)`` only
+when both States have the same array layout. Restore after any
+:meth:`~newton.solvers.SolverVBD.reset` and before the first step of a rebuilt solver.
+A new solver starts with fresh constraint multipliers and Dahl history, which can
+change the subsequent trajectory. To track twist across :math:`\pm\pi`, keep
+each joint's twist change safely below half a turn between sampled poses and
+within each step. Near half a turn, float32 rounding can reverse the inferred
+direction. The equilibrium twist spring uses the principal angle.
+
+**Precision.** History uses float64 to retain small changes under preload.
+The body solve uses float32. VBD rejects a relaxing mode if the reciprocal
+of its instantaneous stiffness would be subnormal in float32, because CUDA
+fast math can round it to zero. This check applies per joint. Several stiff
+joints on one body or large rotations can still cause overflow. On CUDA,
+high combined stiffness can suppress a correction even when the pose stays
+finite.
+
+Elastic and relaxing rods can lose precision at different stiffnesses. A
+stiff bend on a light body with free twist can produce non-finite poses.
+If shear stiffness greatly exceeds stretch stiffness, a rotated rod can
+lose axial accuracy or diverge. A smaller timestep can help in these two
+cases.
+
+**Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
+for shared rod materials. Partial views and views that disable bound joints are
+unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled`,
+:class:`~newton.solvers.experimental.coupled.SolverCoupledProxy` and
+:class:`~newton.solvers.experimental.coupled.SolverCoupledADMM` reject models
+that define a shared rod material, even if no joint uses it.
+
+See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
+
 Scene-authored settings
 ^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -878,9 +1042,17 @@ the signed-distance derivative for rows that start inside the plane's band;
 ``rigid_soft_dat_use_interval_arithmetic`` additionally certifies the sampled
 prefix with interval arithmetic (experimental). Without it, a crossing that
 happens and reverses between two sample points can be missed. Full-surface
-mesh contacts name the exact rigid triangle, edge or vertex through
-:attr:`~newton.Contacts.soft_contact_rigid_indices`; analytic SDF contacts and
+mesh contacts from the default ``"bvh"`` mesh back-end name the exact rigid
+triangle, edge or vertex through
+:attr:`~newton.Contacts.soft_contact_rigid_indices`; analytic SDF contacts,
+mesh contacts from the ``"sdf"`` mesh back-end
+(``CollisionPipeline(rigid_soft_full_surface_mesh_backend="sdf")``), and
 penetration-recovery contacts truncate only their stored rigid surface point.
+The penetration-free guarantee of rigid-soft DAT therefore holds only for mesh
+contacts from the ``"bvh"`` back-end. For analytic shapes and the ``"sdf"``
+mesh back-end the truncation keeps the soft feature apart from that one point
+and does not check the rest of the rigid surface, so new penetrations are not
+ruled out.
 Each body then scales its whole pose update, translation and rotation about
 the centre of mass, by the smallest factor of its contacts
 (``apply_body_truncation_ts``). The radius truncation caps the motion of every
