@@ -1000,12 +1000,8 @@ def parse_usd(
             return (body_idx, wp.vec3())
 
         body_prim = stage.GetPrimAtPath(body_path)
-        # Express the anchor in the rigid frame the importer gives the body
-        # (usd.get_transform's rotation, also correct under ancestor shear or tiny
-        # scales), but subtract the world positions in USD's double precision:
-        # casting both world poses to Warp first loses small authored site
-        # offsets, even for a pure translation. The target's world position keeps
-        # scale and reset-xform semantics.
+        # Subtract in double precision: float32 world poses lose small offsets far from the origin.
+        # usd.get_transform's rotation matches the imported body frame, also under shear and tiny scales.
         body_rot = usd.get_transform(body_prim, local=False, xform_cache=xform_cache).q
         body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
         body_pos = xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation()

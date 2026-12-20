@@ -1,1 +1,1 @@
-Preserve authored rigid-body-local equality-site offsets by resolving their coordinate conversion in USD double precision before the final float32 cast, avoiding translation-dependent world-pose round-trip loss.
+Fix precision loss in USD MuJoCo equality anchors on sites of rigid bodies far from the origin.
