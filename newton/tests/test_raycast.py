@@ -260,8 +260,7 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
             if normal is not None:
                 np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
 
-    # The quadratic coefficients scale with a high power of the cone size, so
-    # they can leave the float32 range on very small and very large cones.
+    # Very small and very large cones still pass without normalizing by cone size.
     generator = wp.normalize(wp.vec3(1.0, 0.0, 2.0))
     scaled_cases = [
         # (name, scale, origin / scale, direction, expected / scale, expected normal)
@@ -285,6 +284,26 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
             test.assertAlmostEqual(out_t.numpy()[0] / scale, expected, delta=1e-5)
             if normal is not None:
                 np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
+
+    # Slender cone: generic cone coefficients cancel axial terms and report a
+    # false hit at t=0 for this interior exit in float32.
+    with test.subTest("slender_inside_exit_body"):
+        wp.launch(
+            kernel_test_geom,
+            dim=1,
+            inputs=[
+                out_t,
+                out_n,
+                geom_to_world,
+                wp.vec3(2.0**-12, 1.0, 0.0),
+                GeoType.CONE,
+                wp.vec3(2.0**-14, 0.0, 0.0),
+                wp.vec3(1.0, 0.0, 0.0),
+                0,
+            ],
+            device=device,
+        )
+        test.assertAlmostEqual(out_t.numpy()[0], 2.0**-14, delta=1e-7)
 
 
 def test_ray_intersect_ellipsoid(test: TestRaycast, device: str):

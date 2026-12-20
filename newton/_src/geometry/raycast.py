@@ -514,61 +514,42 @@ def ray_intersect_cone(
     if radius <= 0.0:
         return t_hit, normal
 
-    # pa = tip (cone extremes), pb = base center, ra = 0 (tip radius), rb = radius (base radius)
-    # Check conventions.rst, section "Newton Collision Primitives"
-    pa = wp.vec3(0.0, 0.0, half_height)  # tip at +half_height
-    pb = wp.vec3(0.0, 0.0, -half_height)  # base center at -half_height
-    ra = 0.0  # radius at tip
-    rb = radius  # radius at base
-
-    ba = pb - pa
-    oa = ray_origin - pa
-    ob = ray_origin - pb
-    m2 = wp.dot(ray_direction, ba)
-    m9 = wp.dot(ob, ba)
-
     min_t = 1.0e10
 
-    # base cap (the tip has zero radius, so it has no cap)
-    if wp.abs(m2) > MINVAL:
-        t = -m9 / m2
-        temp_ob = ob + ray_direction * t
-        if t >= 0.0 and wp.dot(temp_ob, temp_ob) < (rb * rb):
-            min_t = t
+    # base cap at z = -half_height (the tip has zero radius, so it has no cap)
+    if wp.abs(ray_direction[2]) > MINVAL:
+        t = (-half_height - ray_origin[2]) / ray_direction[2]
+        if t >= 0.0:
+            bx = ray_origin[0] + t * ray_direction[0]
+            by = ray_origin[1] + t * ray_direction[1]
+            if bx * bx + by * by < radius * radius:
+                min_t = t
 
-    # body, in units of the cone size: the discriminant scales with its tenth
-    # power, which leaves the float32 range for very small and very large cones
-    scale = wp.max(radius, wp.abs(half_height))
-    ba /= scale
-    oa /= scale
-    m0 = wp.dot(ba, ba)
-    m1 = wp.dot(oa, ba)
-    m2 = wp.dot(ray_direction, ba)
-    m3 = wp.dot(ray_direction, oa)
-    m5 = wp.dot(oa, oa)
-    ra /= scale
-    rb /= scale
-    rr = ra - rb
-    hy = m0 + rr * rr
-    k2 = m0 * m0 - m2 * m2 * hy
-    k1 = m0 * m0 * m3 - m1 * m2 * hy + m0 * ra * (rr * m2 * 1.0)
-    k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0 - m0 * ra)
-    h = k1 * k1 - k2 * k0
+    # side: x^2 + y^2 = (k (half_height - z))^2
+    k = radius / (2.0 * half_height)
+    kk = k * k
+    w = half_height - ray_origin[2]
+    a = (
+        ray_direction[0] * ray_direction[0]
+        + ray_direction[1] * ray_direction[1]
+        - kk * ray_direction[2] * ray_direction[2]
+    )
+    b = ray_origin[0] * ray_direction[0] + ray_origin[1] * ray_direction[1] + kk * w * ray_direction[2]
+    c = ray_origin[0] * ray_origin[0] + ray_origin[1] * ray_origin[1] - kk * w * w
+    disc = b * b - a * c
 
-    # Roots of k2 t^2 + 2 k1 t + k0 = 0 in the cancellation-free form. k2 is
-    # zero for rays parallel to a generator, leaving the single root k0 / q.
-    if h >= 0.0:
-        q = -k1 - wp.sign(k1) * wp.sqrt(h)
-        if k2 != 0.0:
-            t1 = q / k2
-            y1 = m1 + t1 * m2
-            if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
-                min_t = wp.min(min_t, t1 * scale)
+    # Cancellation-free roots of a t^2 + 2 b t + c = 0; a is zero for rays
+    # parallel to a generator, leaving the single root c / q.
+    if disc >= 0.0:
+        q = -b - wp.sign(b) * wp.sqrt(disc)
+        if a != 0.0:
+            t1 = q / a
+            if t1 >= 0.0 and wp.abs(ray_origin[2] + t1 * ray_direction[2]) <= half_height:
+                min_t = wp.min(min_t, t1)
         if q != 0.0:
-            t2 = k0 / q
-            y2 = m1 + t2 * m2
-            if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:
-                min_t = wp.min(min_t, t2 * scale)
+            t2 = c / q
+            if t2 >= 0.0 and wp.abs(ray_origin[2] + t2 * ray_direction[2]) <= half_height:
+                min_t = wp.min(min_t, t2)
 
     if min_t < 1.0e9:
         t_hit = min_t
