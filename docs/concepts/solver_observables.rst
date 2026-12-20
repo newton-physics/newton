@@ -706,6 +706,21 @@ The bit layout is:
        When the solver packs eligible rows, expired thin-wall recovery
        contacts do not count toward this limit.
 
+To turn a mask into names and descriptions, use
+:meth:`~newton.solvers.SolverMuJoCo.decode_overflow`. It reads both halves of the
+bitmask without importing ``mujoco_warp`` and returns one
+:class:`~newton.solvers.SolverMuJoCo.OverflowFlag` per active bit, in ascending
+bit order:
+
+.. code-block:: python
+
+   for flag in SolverMuJoCo.decode_overflow(int(overflow[0])):
+       print(f"{flag.name}: {flag.description}")
+
+Bits that neither enum defines are returned as a single ``UNKNOWN`` flag whose
+``value`` holds the remaining bits, so a backend flag this Newton version does
+not know is reported rather than dropped.
+
 The Newton flags describe shared contact buffers and are repeated in every
 world's mask when the global count exceeds capacity. They do not identify which
 world lost contacts. MuJoCo Warp's flags retain their backend-provided world
