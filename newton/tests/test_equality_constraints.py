@@ -748,6 +748,190 @@ class TestEqualityConstraints(unittest.TestCase):
         model = builder.finalize()
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
 
+    @requires(*MUJOCO_MODULES)
+    def test_mjcf_world_equality_respects_import_xform_and_up_axis(self):
+        """World-anchored MJCF weld and connect equalities must map world-side frames through xform and up_axis."""
+        cases = (
+            (
+                "weld_body2_world",
+                """<mujoco><option timestep="0.01"/>
+                    <worldbody>
+                        <body name="b1" pos="0.2 0.1 1.0"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+                    </worldbody>
+                    <equality><weld body1="b1" anchor="0.2 0.1 0.9" relpose="0 0 0 0.9659 0 0.2588 0"/></equality>
+                </mujoco>""",
+            ),
+            (
+                "weld_body1_world",
+                """<mujoco><option timestep="0.01"/>
+                    <worldbody>
+                        <body name="b1" pos="0.2 0.1 1.0"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+                    </worldbody>
+                    <equality><weld body1="world" body2="b1" anchor="0.05 0 0" relpose="0.25 0.1 0.9 0.9659 0 0.2588 0"/></equality>
+                </mujoco>""",
+            ),
+            (
+                "weld_body2_world_inferred_relpose",
+                """<mujoco><option timestep="0.01"/>
+                    <worldbody>
+                        <body name="b1" pos="0.2 0.1 1.0"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+                    </worldbody>
+                    <equality><weld body1="b1" anchor="0.2 0.1 1.0"/></equality>
+                </mujoco>""",
+            ),
+            (
+                "weld_world_site2_with_relpose",
+                """<mujoco><option timestep="0.01"/>
+                    <worldbody>
+                        <site name="ws" pos="0.2 0.1 0.9"/>
+                        <body name="b1" pos="0.2 0.1 1.0">
+                            <freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/><site name="bs" pos="0 0 0"/>
+                        </body>
+                    </worldbody>
+                    <equality><weld site1="bs" site2="ws" relpose="0 0 0 0.9659 0 0.2588 0"/></equality>
+                </mujoco>""",
+            ),
+            (
+                "connect_body1_world",
+                """<mujoco><option timestep="0.01"/>
+                    <worldbody>
+                        <body name="b1" pos="0.2 0.1 1.0"><freejoint/><geom type="sphere" size="0.1" mass="1"/></body>
+                    </worldbody>
+                    <equality><connect body1="world" body2="b1" anchor="0.3 0.1 1.0"/></equality>
+                </mujoco>""",
+            ),
+        )
+
+        xform_rot = wp.transform(
+            wp.vec3(1.0, 2.0, 0.5),
+            wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * np.pi),
+        )
+        y_up_rot = wp.transform(
+            wp.vec3(0.0, 0.0, 0.0),
+            wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.5 * np.pi),
+        )
+
+        def simulate(mjcf: str, *, up_axis: str, xform: wp.transform | None, convert: bool, use_cpu: bool):
+            builder = newton.ModelBuilder(up_axis=up_axis)
+            builder.add_mjcf(mjcf, xform=xform, convert_mjc_equality_constraints=convert)
+            model = builder.finalize(device="cpu")
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=use_cpu)
+            for _ in range(10):
+                solver.step(state_0, state_1, control, None, 0.01)
+                state_0, state_1 = state_1, state_0
+            return model, state_0.body_q.numpy()
+
+        for name, mjcf in cases:
+            _, ref_q = simulate(mjcf, up_axis="Z", xform=None, convert=True, use_cpu=True)
+            for variant, up_axis, xform, expected_tf in (
+                ("xform", "Z", xform_rot, xform_rot),
+                ("up_axis_Y", "Y", None, y_up_rot),
+            ):
+                for convert in (True, False):
+                    use_cpu_modes = (
+                        (True, False) if (name == "weld_body2_world" and variant == "xform" and convert) else (True,)
+                    )
+                    for use_cpu in use_cpu_modes:
+                        with self.subTest(case=name, variant=variant, convert=convert, use_cpu=use_cpu):
+                            model, actual_q = simulate(
+                                mjcf, up_axis=up_axis, xform=xform, convert=convert, use_cpu=use_cpu
+                            )
+                            expected_pos = np.array(
+                                [wp.transform_point(expected_tf, wp.vec3(*p)) for p in ref_q[:, :3]]
+                            )
+                            expected_quat = np.array([list(expected_tf.q * wp.quat(*q)) for q in ref_q[:, 3:7]])
+                            np.testing.assert_allclose(actual_q[:, :3], expected_pos, atol=1.0e-4)
+                            qdot = np.abs(np.sum(actual_q[:, 3:7] * expected_quat, axis=1))
+                            np.testing.assert_allclose(qdot, np.ones_like(qdot), atol=1.0e-4)
+                            if name == "connect_body1_world" and convert:
+                                # Converted BALL loop joint must also carry the transformed world anchor.
+                                ball_idx = list(model.joint_type.numpy()).index(int(newton.JointType.BALL))
+                                expected_anchor = wp.transform_point(expected_tf, wp.vec3(0.3, 0.1, 1.0))
+                                np.testing.assert_allclose(
+                                    model.joint_X_p.numpy()[ball_idx, :3],
+                                    np.array(expected_anchor, dtype=np.float32),
+                                    atol=1.0e-5,
+                                )
+
+    @requires(*MUJOCO_MODULES)
+    def test_usd_world_equality_respects_import_xform(self):
+        """World-anchored USD MjcEqualityWeldAPI and MjcEqualityConnectAPI must map world-side frames through xform."""
+        try:
+            from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+        except ImportError:
+            self.skipTest("pxr not available")
+
+        def make_stage(kind: str):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            world = UsdGeom.Xform.Define(stage, "/World")
+            stage.SetDefaultPrim(world.GetPrim())
+
+            body = UsdGeom.Cube.Define(stage, "/World/Body")
+            body.CreateSizeAttr(0.2)
+            body.AddTranslateOp().Set(Gf.Vec3f(0.2, 0.1, 1.0))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.CollisionAPI.Apply(body.GetPrim())
+
+            if kind == "weld_body2_world":
+                joint = UsdPhysics.FixedJoint.Define(stage, "/World/Eq")
+                joint.CreateBody0Rel().SetTargets([body.GetPath()])
+                joint.CreateBody1Rel().SetTargets([world.GetPath()])
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+                joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.2, 0.1, 0.9))
+                joint.CreateLocalRot0Attr().Set(Gf.Quatf(0.9659258, 0.0, 0.25881904, 0.0))
+                joint.CreateLocalRot1Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+                joint.CreateExcludeFromArticulationAttr().Set(True)
+                joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityWeldAPI"]))
+            else:
+                joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Eq")
+                joint.CreateBody0Rel().SetTargets([world.GetPath()])
+                joint.CreateBody1Rel().SetTargets([body.GetPath()])
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.3, 0.1, 1.0))
+                joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.1, 0.0, 0.0))
+                joint.CreateExcludeFromArticulationAttr().Set(True)
+                joint.GetPrim().SetMetadata(
+                    "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"])
+                )
+            return stage
+
+        xform_rot = wp.transform(
+            wp.vec3(1.0, 2.0, 0.5),
+            wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * np.pi),
+        )
+
+        def simulate(kind: str, xform: wp.transform | None, convert: bool):
+            builder = newton.ModelBuilder()
+            newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+            builder.add_usd(
+                make_stage(kind),
+                xform=xform,
+                schema_resolvers=[newton.usd.SchemaResolverMjc()],
+                convert_mjc_equality_constraints=convert,
+            )
+            model = builder.finalize(device="cpu")
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)
+            for _ in range(10):
+                solver.step(state_0, state_1, control, None, 0.01)
+                state_0, state_1 = state_1, state_0
+            return state_0.body_q.numpy()
+
+        for kind in ("weld_body2_world", "connect_body1_world"):
+            ref_q = simulate(kind, None, True)
+            expected_pos = np.array([wp.transform_point(xform_rot, wp.vec3(*p)) for p in ref_q[:, :3]])
+            expected_quat = np.array([list(xform_rot.q * wp.quat(*q)) for q in ref_q[:, 3:7]])
+            for convert in (True, False):
+                with self.subTest(kind=kind, convert=convert):
+                    actual_q = simulate(kind, xform_rot, convert)
+                    np.testing.assert_allclose(actual_q[:, :3], expected_pos, atol=1.0e-4)
+                    qdot = np.abs(np.sum(actual_q[:, 3:7] * expected_quat, axis=1))
+                    np.testing.assert_allclose(qdot, np.ones_like(qdot), atol=1.0e-4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -38,6 +38,7 @@ from ..solvers.mujoco.enums import EqType, _ActuatorBiasType, _ActuatorDynamicsT
 from ..solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
 from ..solvers.mujoco.utils import (
     mjc_add_equality_loop_joint,
+    mjc_transform_equality_world_frames,
 )
 from ..usd import require_newton_usd_schemas
 from ..usd import utils as usd
@@ -2593,7 +2594,7 @@ def parse_usd(
             joint_desc: UsdPhysics.JointDesc,
         ) -> None:
             try:
-                # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
+                # World-side anchor and relpose frames are already mapped into builder coordinates by the caller.
                 _, joint_idx = mjc_add_equality_loop_joint(
                     builder,
                     eq_type,
@@ -2605,7 +2606,6 @@ def parse_usd(
                     joint_path,
                     enabled,
                     custom_attrs,
-                    world_xform=incoming_world_xform,
                     collision_filter_parent=body1 != -1
                     and body2 != -1
                     and _joints._joint_filters_parent(
@@ -2666,6 +2666,9 @@ def parse_usd(
                         if (_is_world_target(target0) or target0 in path_body_map)
                         else site0_local_pos
                     )
+                    anchor, _ = mjc_transform_equality_world_frames(
+                        EqType.CONNECT, body0_idx, body1_idx, anchor, None, incoming_world_xform
+                    )
                     if convert_mjc_equality_constraints:
                         add_converted_loop_joint(
                             EqType.CONNECT,
@@ -2712,6 +2715,9 @@ def parse_usd(
                         float(torquescale_attr.Get()) if torquescale_attr and torquescale_attr.HasValue() else 1.0
                     )
                     relpose = wp.transform(relpose_pos, relpose_rot)
+                    anchor, relpose = mjc_transform_equality_world_frames(
+                        EqType.WELD, body0_idx, body1_idx, anchor, relpose, incoming_world_xform
+                    )
                     if convert_mjc_equality_constraints:
                         add_converted_loop_joint(
                             EqType.WELD,

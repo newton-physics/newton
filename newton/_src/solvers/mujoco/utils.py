@@ -83,6 +83,40 @@ def mjc_parse_polycoef(polycoef: str | Sequence[float]) -> list[float]:
     return (values + [0.0, 1.0, 0.0, 0.0, 0.0][len(values) :])[:5]
 
 
+def mjc_transform_equality_world_frames(
+    eq_type: EqType,
+    body1: int,
+    body2: int,
+    anchor: wp.vec3,
+    relpose: wp.transform | None,
+    world_xform: wp.transform | None,
+    *,
+    transform_anchor: bool = True,
+) -> tuple[wp.vec3, wp.transform | None]:
+    """Map world-side MuJoCo body-equality ``anchor`` and ``relpose`` by ``world_xform``.
+
+    A CONNECT anchor lives on ``body1``; a WELD anchor lives on ``body2`` and its ``relpose`` satisfies
+    ``body1 * relpose.p == body2 * anchor`` and ``body1.q * relpose.q == body2.q``. When one side is the world
+    (``-1``), its frame stays at builder identity while non-world bodies are transformed by ``world_xform``.
+    """
+    if world_xform is None:
+        return anchor, relpose
+    if eq_type == EqType.CONNECT:
+        if body1 < 0 and transform_anchor:
+            anchor = wp.transform_point(world_xform, anchor)
+        return anchor, relpose
+    if eq_type == EqType.WELD:
+        has_relpose = relpose is not None and any(float(x) != 0.0 for x in relpose.q)
+        if body2 < 0:
+            if transform_anchor:
+                anchor = wp.transform_point(world_xform, anchor)
+            if has_relpose:
+                relpose = wp.transform(relpose.p, relpose.q * wp.quat_inverse(world_xform.q))
+        if body1 < 0 and has_relpose:
+            relpose = wp.transform_multiply(world_xform, relpose)
+    return anchor, relpose
+
+
 def mjc_loop_joint_xforms(
     builder: Any,
     body1: int,
@@ -97,7 +131,7 @@ def mjc_loop_joint_xforms(
     A CONNECT anchor is a point in ``body1``'s frame. A WELD follows MuJoCo: ``anchor`` is a point in ``body2``'s frame
     (the world when ``body2`` is -1) that is held at ``relpose``'s position in ``body1``'s frame, and ``relpose``'s
     rotation is ``body2``'s orientation relative to ``body1``. A ``relpose`` whose quaternion is all zeros (MuJoCo's
-    default) keeps the relative pose of the builder's current body poses. ``world_xform`` maps a weld's world-side
+    default) keeps the relative pose of the builder's current body poses. ``world_xform`` maps a world-side
     ``anchor`` or ``relpose``, given in asset coordinates, into the builder's world.
     """
     if body2 >= 0:
@@ -109,11 +143,19 @@ def mjc_loop_joint_xforms(
     else:
         raise ValueError("At least one body is required for converted MuJoCo equality constraints.")
 
+    anchor, relpose = mjc_transform_equality_world_frames(
+        EqType.WELD if weld else EqType.CONNECT,
+        body1,
+        body2,
+        anchor,
+        relpose,
+        world_xform,
+    )
+
     if weld:
-        world = world_xform if world_xform is not None else wp.transform_identity()
 
         def pose(body: int) -> wp.transform:
-            return builder.body_q[body] if body >= 0 else world
+            return builder.body_q[body] if body >= 0 else wp.transform_identity()
 
         def local(body: int, frame: wp.transform) -> wp.transform:
             return wp.transform_multiply(wp.transform_inverse(builder.body_q[body]), frame) if body >= 0 else frame
@@ -124,11 +166,9 @@ def mjc_loop_joint_xforms(
             world_frame = wp.transform_multiply(pose(body2), anchor_frame)
             return parent, child, local(parent, world_frame), local(child, world_frame)
         # MuJoCo's weld residual: body1 * relpose.p == body2 * anchor and body1.q * relpose.q == body2.q
-        frame1 = relpose if body1 >= 0 else wp.transform_multiply(world, relpose)
-        frame2 = anchor_frame if body2 >= 0 else wp.transform_multiply(world, anchor_frame)
         if body2 >= 0:
-            return parent, child, frame1, frame2
-        return parent, child, frame2, frame1
+            return parent, child, relpose, anchor_frame
+        return parent, child, anchor_frame, relpose
 
     body1_xform = builder.body_q[body1] if body1 >= 0 else wp.transform_identity()
     child_xform_world = builder.body_q[child]
@@ -167,14 +207,13 @@ def mjc_add_equality_loop_joint(
     MuJoCo enforces as a point constraint with rotation free) becomes a BALL loop joint on the weld's anchor. Solvers
     that enforce Newton loop joints, such as :class:`~newton.solvers.SolverSteel`, hold them as hard constraints:
     ``torquescale`` only selects BALL or FIXED, and ``solref``/``solimp`` are not used. SolverMuJoCo enforces the
-    original equality row, so it keeps all of them. ``world_xform`` places a weld's world-side frame, as in
-    :func:`mjc_loop_joint_xforms`; the equality row keeps the values as given.
+    original equality row, so it keeps all of them. ``world_xform`` places world-side ``anchor`` and ``relpose`` frames
+    into the builder's world for both the loop joint and the equality row.
     ``collision_filter_parent`` is passed to the loop joint; ``None`` retains the builder's default.
     """
     weld = eq_type == EqType.WELD
-    parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(
-        builder, body1, body2, anchor, relpose, weld=weld, world_xform=world_xform
-    )
+    anchor, relpose = mjc_transform_equality_world_frames(eq_type, body1, body2, anchor, relpose, world_xform)
+    parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(builder, body1, body2, anchor, relpose, weld=weld)
     add_joint = builder.add_joint_fixed if weld else builder.add_joint_ball
     if weld and torquescale == 0.0:
         # The weld frames put the anchor on body2 and its held position (relpose) on body1, which is the point
