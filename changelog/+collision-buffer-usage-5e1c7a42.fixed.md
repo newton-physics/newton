@@ -1,0 +1,1 @@
+Fix mesh-plane contacts without contact reduction so that a full rigid-contact buffer counts the contacts the writer accepts and drops. Before, `rigid_contact_count` stayed at `rigid_contact_max`, so the device-side overflow print and `CollisionPipeline.buffer_usage()` did not report the overflow.

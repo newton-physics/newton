@@ -552,7 +552,9 @@ def _record_hydroelastic_usage(
     _record_usage(usage, first_slot + 3, subblock_count_2[0], subblock_count_2[0] > subblock_capacity_2)
     _record_usage(usage, first_slot + 4, voxel_count[0], voxel_count[0] > voxel_capacity)
     # Like the mesh reducer, the face buffer rolls its counter back and counts the lost faces separately.
-    _record_usage(usage, first_slot + 5, face_count[0] + face_overflows[0], face_overflows[0] > 0)
+    # With pre-pruning it reserves whole batches instead, so its counter can pass the capacity.
+    faces = face_count[0] + face_overflows[0]
+    _record_usage(usage, first_slot + 5, faces, face_overflows[0] > 0 or faces > face_capacity)
     if hashtable_capacity >= 0:
         _record_usage(
             usage,
@@ -3141,8 +3143,8 @@ class CollisionPipeline:
         ``input_overflow_frames`` of :meth:`body_pair_reduction_stats`.
 
         For the buffers that are not hydroelastic, this method and :meth:`collide` (every 120 calls
-        outside graph capture) warn once per overflowing buffer. A graph replay does not advance that
-        count of calls, so call this method to get the warning. For the hydroelastic entries, read
+        outside graph capture) warn once per overflowing buffer. Calls under capture and graph replays
+        do not advance that count of calls, so call this method to get the warning. For the hydroelastic entries, read
         ``overflow_passes``: the hydroelastic stage reports most of its own overflows, but it can miss an
         overflow of the face-contact buffer.
 
@@ -3214,7 +3216,7 @@ class CollisionPipeline:
         return capacity
 
     def _record_buffer_usage(self, contacts: Contacts) -> None:
-        """Record this pass's buffer use on the device and check it on the host every few passes."""
+        """Record this pass's buffer use on the device."""
         # Reuse recorded launches: a full wp.launch() per pass costs more host time than the kernel.
         cached = self._buffer_usage_commands
         if cached is None or cached[0] is not contacts.rigid_contact_count or cached[1] != contacts.rigid_contact_max:
@@ -3222,10 +3224,17 @@ class CollisionPipeline:
             self._buffer_usage_commands = cached
         for command in cached[2]:
             command.launch()
+
+    def _poll_buffer_usage(self) -> None:
+        """Check the usage record on the host every few passes; call it last in :meth:`collide`.
+
+        A warning that the caller raises as an error then leaves a complete pass. Calls under graph
+        capture do not count, so captured calls between eager calls cannot skip the check.
+        """
+        if self.device.is_cuda and self.device.is_capturing:
+            return
         self._buffer_usage_passes += 1
-        if self._buffer_usage_passes % self._buffer_usage_poll_interval == 0 and not (
-            self.device.is_cuda and self.device.is_capturing
-        ):
+        if self._buffer_usage_passes % self._buffer_usage_poll_interval == 0:
             self._warn_buffer_overflow(self._read_buffer_usage(), stacklevel=4)
 
     def _record_usage_commands(self, contacts: Contacts) -> list[wp.Launch]:
@@ -3312,12 +3321,17 @@ class CollisionPipeline:
         return report
 
     def _warn_buffer_overflow(self, report: dict[str, dict[str, int]], stacklevel: int) -> None:
-        """Warn once per buffer that dropped collision data; ``stacklevel`` points the warning at the caller."""
+        """Warn once per buffer that dropped collision data; ``stacklevel`` points the warning at the caller.
+
+        A buffer counts as reported only when :func:`warnings.warn` returns, so a warning that the caller
+        raises as an error comes again from the next check.
+        """
+        pending = []
         details = []
         for name, usage in report.items():
             if usage["overflow_passes"] == 0 or name in self._buffer_usage_reported or name.startswith("hydroelastic_"):
                 continue
-            self._buffer_usage_reported.add(name)
+            pending.append(name)
             details.append(
                 f"{name} in {usage['overflow_passes']:,} passes (peak {usage['peak']:,}, capacity "
                 f"{usage['capacity']:,}; increase {_BUFFER_USAGE_OPTIONS[name]})"
@@ -3330,6 +3344,7 @@ class CollisionPipeline:
                 NewtonWarning,
                 stacklevel=stacklevel,
             )
+            self._buffer_usage_reported.update(pending)
 
     def refresh_body_pair_reduction_groups(self):
         """Rebuild body-pair material groups and fixed local coverage bounds.
@@ -4259,3 +4274,5 @@ class CollisionPipeline:
         # contacts.soft_self_contact_data).
         if soft_self_contact:
             self._detect_soft_self_contact(state.particle_q, contacts)
+
+        self._poll_buffer_usage()

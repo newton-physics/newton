@@ -16,6 +16,7 @@ import warp.examples
 import newton
 from newton import GeoType
 from newton._src.geometry import broad_phase_nxn, create_mesh_terrain
+from newton._src.geometry.contact_data import ContactData
 from newton._src.geometry.flags import MeshProperties, MeshSignMethod, ParticleFlags, ShapeFlags
 from newton._src.geometry.kernels import (
     create_soft_contacts,
@@ -51,6 +52,7 @@ from newton._src.sim.collide import (
     _TRIANGLE_PAIRS_MIN_CAPACITY,
     _TRIANGLE_PAIRS_PER_MESH_PAIR,
     CollisionPipeline,
+    ContactWriterData,
     _build_soft_edge_rigid_contact_pairs,
     _build_soft_face_rigid_contact_pairs,
     _build_soft_particle_rigid_contact_pairs,
@@ -4633,6 +4635,104 @@ def test_buffer_overflow_warns(test, device):
         pipeline.buffer_usage()
 
 
+def _mesh_on_plane_model(device) -> newton.Model:
+    """Build a flat mesh with 25 vertices that touch the ground plane."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.001), wp.quat_identity()))
+    builder.add_shape_mesh(body=body, mesh=_flat_mesh(4))
+    return builder.finalize(device=device)
+
+
+@wp.func
+def _write_even_vertex_contact(contact_data: ContactData, writer_data: ContactWriterData, output_index: int):
+    """Accept only the contacts of even mesh vertices, like a custom writer that filters contacts."""
+    if output_index < 0 and contact_data.sort_sub_key % 2 != 0:
+        return False
+    return write_contact(contact_data, writer_data, output_index)
+
+
+def test_buffer_usage_counts_clipped_mesh_plane_contacts(test, device):
+    """Count the mesh-plane contacts that a full rigid-contact buffer drops without contact reduction."""
+    model = _mesh_on_plane_model(device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, reduce_contacts=False, publish_capacity=False)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    needed = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertEqual(needed, 25)
+
+    pipeline = newton.CollisionPipeline(
+        model, reduce_contacts=False, rigid_contact_max=8, verify_buffers=False, publish_capacity=False
+    )
+    pipeline.collide(state, pipeline.contacts())
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 1 passes"):
+        usage = pipeline.buffer_usage()["rigid_contacts"]
+    test.assertEqual(usage, {"peak": needed, "capacity": 8, "overflow_passes": 1})
+
+
+def test_mesh_plane_overflow_follows_custom_writer(test, device):
+    """Count only the mesh-plane contacts that a filtering writer accepts, also when the buffer is full."""
+    model = _mesh_on_plane_model(device)
+    state = model.state()
+    counts = []
+    for rigid_contact_max in (64, 4):
+        narrow_phase = NarrowPhase(
+            max_candidate_pairs=8,
+            reduce_contacts=False,
+            device=device,
+            shape_aabb_lower=wp.zeros(model.shape_count, dtype=wp.vec3, device=device),
+            shape_aabb_upper=wp.zeros(model.shape_count, dtype=wp.vec3, device=device),
+            contact_writer_warp_func=_write_even_vertex_contact,
+        )
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase=BroadPhaseAllPairs(model.shape_world, model.shape_flags, device=device),
+            narrow_phase=narrow_phase,
+            rigid_contact_max=rigid_contact_max,
+            verify_buffers=False,
+            publish_capacity=False,
+        )
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+    # The writer accepts the 13 even vertices of 25; a full buffer counts the same contacts.
+    test.assertEqual(counts, [13, 13])
+
+
+def test_buffer_overflow_error_after_complete_pass(test, device):
+    """Raise an overflow warning as an error only after collide() completes the pass."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.001), wp.quat_identity()))
+    builder.add_shape_mesh(body=body, mesh=_flat_mesh(4))
+    builder.add_particle(wp.vec3(1.0, 0.0, 0.01), wp.vec3(0.0, 0.0, 0.0), mass=1.0, radius=0.05)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8, verify_buffers=False, publish_capacity=False)
+    pipeline._buffer_usage_poll_interval = 2
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0)
+    contacts.soft_contact_count.zero_()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        with test.assertRaisesRegex(newton.NewtonWarning, "rigid_contacts in 2 passes"):
+            pipeline.collide(state, contacts)
+    # The soft contacts come after the rigid contacts in the pass.
+    test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0)
+
+    # The error does not count as a reported warning: the next check warns once, with the record kept.
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_contacts in 2 passes"):
+        usage = pipeline.buffer_usage()
+    test.assertEqual(usage["rigid_contacts"]["overflow_passes"], 2)
+    test.assertEqual(usage["rigid_contacts"]["capacity"], 8)
+    test.assertGreater(usage["rigid_contacts"]["peak"], 8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        test.assertEqual(pipeline.buffer_usage(), usage)
+
+
 def test_buffer_usage_reports_hydroelastic_stages(test, device):
     """Report the hydroelastic stages of two resting cubes within their capacities."""
     builder = newton.ModelBuilder()
@@ -4683,6 +4783,33 @@ def test_buffer_usage_reports_hydroelastic_hashtable_failures(test, device):
     test.assertEqual(usage, {"peak": 1024, "capacity": 1024, "overflow_passes": 2})
 
 
+def test_buffer_usage_reports_pre_pruned_face_overflow(test, device):
+    """Count the passes in which pre-pruned hydroelastic faces overflowed the face-contact buffer."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        sdf_max_resolution=16, is_hydroelastic=True, sdf_narrow_band_range=(-0.1, 0.1), gap=0.1
+    )
+    builder.add_ground_plane()
+    for i in range(7):
+        for j in range(7):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.3 * j, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    # Pre-pruning is on by default; this fraction gives the smallest face-contact buffer of 64 entries.
+    config = newton.geometry.HydroelasticSDF.Config(contact_buffer_fraction=1.0e-6)
+    test.assertTrue(config.reduce_contacts and config.pre_prune_contacts)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="explicit", sdf_hydroelastic_config=config, publish_capacity=False
+    )
+    contacts = pipeline.contacts()
+    for _ in range(2):
+        pipeline.collide(model.state(), contacts)
+    usage = pipeline.buffer_usage()["hydroelastic_face_contacts"]
+    test.assertEqual(usage["capacity"], 64)
+    test.assertGreater(usage["peak"], usage["capacity"])
+    test.assertEqual(usage["overflow_passes"], 2)
+
+
 def test_buffer_usage_records_graph_replays(test, device):
     """Record buffer use and overflows in every replay of a captured collision pass."""
     model = _resting_mesh_worlds(device, 2)
@@ -4698,6 +4825,24 @@ def test_buffer_usage_records_graph_replays(test, device):
         usage = pipeline.buffer_usage()["rigid_contacts"]
     test.assertEqual(usage["capacity"], 8)
     test.assertGreater(usage["peak"], 8)
+
+
+def test_buffer_overflow_poll_counts_only_eager_calls(test, device):
+    """Poll every few eager collide() calls, also when captured calls come between them."""
+    model = _resting_mesh_worlds(device, 2)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=8, verify_buffers=False, publish_capacity=False)
+    pipeline._buffer_usage_poll_interval = 2
+    contacts = pipeline.contacts()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            pipeline.collide(state, contacts)
+            with wp.ScopedCapture(device):
+                pipeline.collide(state, contacts)
+    messages = [str(w.message) for w in caught if "buffers overflowed" in str(w.message)]
+    test.assertEqual(len(messages), 1, messages)
+    test.assertIn("rigid_contacts in 2 passes", messages[0])
 
 
 def test_buffer_usage_reports_replayed_contact_capacity(test, device):
@@ -5951,6 +6096,25 @@ add_function_test(
 )
 add_function_test(
     TestContactCountEstimator,
+    "test_buffer_usage_counts_clipped_mesh_plane_contacts",
+    test_buffer_usage_counts_clipped_mesh_plane_contacts,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_mesh_plane_overflow_follows_custom_writer",
+    test_mesh_plane_overflow_follows_custom_writer,
+    devices=get_test_devices(),
+    check_output=False,  # The narrow phase prints its own overflow message.
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_overflow_error_after_complete_pass",
+    test_buffer_overflow_error_after_complete_pass,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
     "test_buffer_usage_reports_hydroelastic_stages",
     test_buffer_usage_reports_hydroelastic_stages,
     devices=get_cuda_test_devices(),
@@ -5964,8 +6128,21 @@ add_function_test(
 )
 add_function_test(
     TestContactCountEstimator,
+    "test_buffer_usage_reports_pre_pruned_face_overflow",
+    test_buffer_usage_reports_pre_pruned_face_overflow,
+    devices=get_cuda_test_devices(),
+    check_output=False,  # The hydroelastic stage prints its own overflow message.
+)
+add_function_test(
+    TestContactCountEstimator,
     "test_buffer_usage_records_graph_replays",
     test_buffer_usage_records_graph_replays,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestContactCountEstimator,
+    "test_buffer_overflow_poll_counts_only_eager_calls",
+    test_buffer_overflow_poll_counts_only_eager_calls,
     devices=get_cuda_test_devices(),
 )
 add_function_test(

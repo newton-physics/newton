@@ -1132,14 +1132,15 @@ scales with the face-contact capacity and with
 A buffer that overflows drops collision data. For the buffers that are not hydroelastic,
 the pipeline warns once per buffer from :meth:`~newton.CollisionPipeline.buffer_usage`, and
 from :meth:`~newton.CollisionPipeline.collide` every 120 calls outside CUDA graph capture.
-The warning names the argument to increase. The pipeline does not warn for the hydroelastic
+The warning names the argument to increase. If you raise the warning as an error, the next
+check warns again. The pipeline does not warn for the hydroelastic
 entries; read their ``overflow_passes`` in the report. The hydroelastic stage itself prints
 a device message for most of its overflows and warns for hashtable insert failures, but it
 can miss an overflow of the face-contact buffer.
 
 A CUDA graph replay records peaks and overflows on the device, but it does not call
 :meth:`~newton.CollisionPipeline.collide`, so it does not advance the count of calls between
-the periodic checks. If you only replay a graph, call
+the periodic checks. A call under capture does not advance that count either. If you only replay a graph, call
 :meth:`~newton.CollisionPipeline.buffer_usage` outside capture to read the report and to get
 the warning.
 
