@@ -561,6 +561,34 @@ _SEPARATE_WORLDS_DEPRECATION_MSG = (
 )
 
 
+# Bit values, names, and human-readable buffer descriptions of the flags in
+# ``Observables.overflow``: MuJoCo Warp's ``mujoco_warp.OverflowType`` in bits 0-15,
+# then the Newton flags in :class:`SolverMuJoCo.OverflowBits`. The names and values
+# must stay identical to those enums; the decoder test fails when a MuJoCo Warp flag
+# is missing here.
+_OVERFLOW_FLAGS: tuple[tuple[int, str, str], ...] = (
+    (1 << 0, "NEFC", "constraint buffer (nefc exceeds njmax)"),
+    (1 << 1, "NJMAX_NNZ", "constraint Jacobian non-zero buffer (njmax_nnz)"),
+    (1 << 2, "BROADPHASE", "broadphase collision buffer"),
+    (1 << 3, "NARROWPHASE", "narrowphase collision and contact buffer"),
+    (1 << 4, "CCD", "continuous collision detection buffer"),
+    (1 << 5, "HFIELD", "height field collision buffer"),
+    (1 << 6, "CONTACT_MATCH", "contact match sensor buffer"),
+    (1 << 7, "NVMAX", "island velocity buffer (nvmax)"),
+    (1 << 8, "EPA_HORIZON", "EPA horizon buffer"),
+    (1 << 9, "ITERATIONS", "solver iteration limit"),
+    (1 << 10, "LS_ITERATIONS", "line search iteration limit"),
+    (1 << 11, "TACTILE", "tactile sensor collision pair buffer"),
+    (1 << 12, "BADQACC", "non-finite or out-of-range acceleration (qacc)"),
+    (
+        int(kernels.OVERFLOW_CONTACT_PIPELINE),
+        "CONTACT_PIPELINE",
+        "Newton rigid contact buffer (rigid_contact_max)",
+    ),
+    (int(kernels.OVERFLOW_SOLVER_NCONMAX), "SOLVER_NCONMAX", "solver contact buffer (nconmax)"),
+)
+
+
 class SolverMuJoCo(SolverBase, CouplingInterface):
     """
     This solver provides an interface to simulate physics using the `MuJoCo <https://github.com/google-deepmind/mujoco>`_ physics engine,
@@ -733,6 +761,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         (``NEFC``, ``NJMAX_NNZ``, ``BROADPHASE``, ...). The members below are the
         bits Newton adds on top.
 
+        Use :meth:`SolverMuJoCo.decode_overflow` to turn a mask into the active
+        flags with their buffer descriptions.
+
         See :ref:`mujoco_overflow_observable` for allocation, interpretation,
         backend support, and shared-buffer attribution.
         """
@@ -742,6 +773,69 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         SOLVER_NCONMAX = int(kernels.OVERFLOW_SOLVER_NCONMAX)
         """Newton contacts exceeded MuJoCo Warp's ``nconmax`` capacity."""
+
+    @dataclass(frozen=True)
+    class OverflowFlag:
+        """One flag of the per-world ``Observables.overflow`` bitmask.
+
+        :meth:`decode_overflow` returns these for a mask. The ``description`` names
+        the buffer or capacity limit whose overflow sets the flag, which is what a
+        diagnostic message usually needs.
+        """
+
+        name: str
+        """Canonical flag name, identical to the :class:`OverflowBits` or ``mujoco_warp.OverflowType`` member."""
+
+        value: int
+        """Bit value of the flag. A single bit for every defined flag, the leftover mask for ``UNKNOWN``."""
+
+        description: str
+        """Human-readable name of the buffer or capacity limit the flag reports."""
+
+    @classmethod
+    def decode_overflow(cls, mask: int) -> tuple[SolverMuJoCo.OverflowFlag, ...]:
+        """Decode one ``Observables.overflow`` entry into its active flags.
+
+        The bitmask combines MuJoCo Warp's ``mujoco_warp.OverflowType`` flags in
+        bits 0-15 with the Newton flags in :class:`OverflowBits`. This decodes both
+        halves without importing ``mujoco_warp`` and adds the human-readable buffer
+        description that neither enum carries::
+
+            overflow = observables.overflow.numpy()
+            for flag in newton.solvers.SolverMuJoCo.decode_overflow(int(overflow[0])):
+                print(f"{flag.name}: {flag.description}")
+
+        Bits that neither enum defines are returned as one flag named ``UNKNOWN``
+        whose ``value`` holds the remaining bits, so a flag this Newton version does
+        not know is reported rather than dropped.
+
+        Args:
+            mask: One entry of ``Observables.overflow``, as a Python or NumPy
+                integer or an :class:`OverflowBits` value.
+
+        Returns:
+            The active flags in ascending bit order, empty for a zero mask.
+
+        Raises:
+            ValueError: If ``mask`` is negative.
+        """
+        remaining = int(mask)
+        if remaining < 0:
+            raise ValueError(f"overflow mask must be non-negative, got {remaining}.")
+        flags = []
+        for value, name, description in _OVERFLOW_FLAGS:
+            if remaining & value:
+                flags.append(cls.OverflowFlag(name=name, value=value, description=description))
+                remaining &= ~value
+        if remaining:
+            flags.append(
+                cls.OverflowFlag(
+                    name="UNKNOWN",
+                    value=remaining,
+                    description="overflow bits this Newton version does not define",
+                )
+            )
+        return tuple(flags)
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
@@ -5725,7 +5819,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         :attr:`SolverMuJoCo.OverflowBits.SOLVER_NCONMAX`, set when runtime
         contacts exceeded ``nconmax``. The bitmask is reset at every step so
         it always reflects the current step only.  Steps that are not passed the
-        container leave it unchanged.
+        container leave it unchanged.  Use :meth:`decode_overflow` to turn an
+        entry into flag names and buffer descriptions.
 
         See :ref:`mujoco_overflow_observable` for the bit layout, public flag
         names, and shared-buffer attribution.
