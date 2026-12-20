@@ -5813,6 +5813,9 @@ class ModelBuilder:
         A body's hinge and slide joints are merged into one Newton joint. See the
         :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
 
+        ``<attach>``, ``<replicate>`` and ``<flexcomp>`` elements are not expanded. The bodies and joints
+        they would add are skipped with a :class:`~newton.NewtonWarning`.
+
         Args:
             source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
             xform: The transform to apply to the imported mechanism.

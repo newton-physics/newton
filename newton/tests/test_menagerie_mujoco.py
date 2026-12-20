@@ -2175,7 +2175,7 @@ class TestMenagerie_IitSoftfoot(TestMenagerieMJCF):
 
     robot_folder = "iit_softfoot"
 
-    skip_reason = "Not yet implemented"
+    skip_reason = "MJCF <attach> is not supported by the importer (the scene attaches softfoot.xml)"
 
 
 # -----------------------------------------------------------------------------

@@ -10221,6 +10221,54 @@ class TestImportMjcfComposition(unittest.TestCase):
         # Should mention the body name
         self.assertIn("robot_link", error_msg)
 
+    def test_unsupported_composition_elements_warn(self):
+        """Warn when <attach>, <replicate> or <flexcomp> are skipped instead of dropping their bodies silently."""
+        palm = '<body name="palm"><freejoint/><geom type="box" size="0.05 0.05 0.01"/></body>'
+        cases = {
+            r"<attach> \(2\)": """
+<mujoco>
+  <asset><model name="finger" file="finger.xml"/></asset>
+  <worldbody>
+    <body name="palm"><freejoint/><geom type="box" size="0.05 0.05 0.01"/>
+      <attach model="finger" body="finger" prefix="a_"/>
+      <attach model="finger" body="finger" prefix="b_"/>
+    </body>
+  </worldbody>
+</mujoco>""",
+            r"<replicate> \(1\)": f"""
+<mujoco>
+  <worldbody>
+    {palm}
+    <replicate count="3" offset="0.3 0 0">
+      <body name="ball"><freejoint/><geom type="sphere" size="0.1"/></body>
+    </replicate>
+  </worldbody>
+</mujoco>""",
+            r"<flexcomp> \(1\)": f"""
+<mujoco>
+  <worldbody>
+    {palm}
+    <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" radius="0.01" dim="2" mass="1"/>
+  </worldbody>
+</mujoco>""",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "finger.xml"), "w") as f:
+                f.write(
+                    '<mujoco><worldbody><body name="finger"><joint type="hinge"/>'
+                    '<geom type="capsule" size="0.01 0.05"/></body></worldbody></mujoco>'
+                )
+            for expected, mjcf in cases.items():
+                with self.subTest(element=expected):
+                    path = os.path.join(tmpdir, "scene.xml")
+                    with open(path, "w") as f:
+                        f.write(mjcf)
+                    builder = newton.ModelBuilder()
+                    with self.assertWarnsRegex(newton.NewtonWarning, expected):
+                        builder.add_mjcf(path)
+                    # The supported part of the scene still imports.
+                    self.assertEqual(builder.body_count, 1)
+
 
 class TestMjcfInclude(unittest.TestCase):
     """Tests for MJCF <include> tag support."""

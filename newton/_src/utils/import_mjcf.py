@@ -3946,6 +3946,21 @@ def parse_mjcf(
     # generated "{body}_geom_{i}" must not repeat one that comes later; parse_body adds each body's.
     used_geom_names = {root_label_path: authored_geom_names(root.findall("worldbody"))}
 
+    # These elements add bodies and joints that this importer does not expand, so say so instead of
+    # returning a model that is silently missing them.
+    skipped_counts = {
+        tag: count
+        for tag in ("attach", "replicate", "flexcomp")
+        if (count := sum(1 for world in root.findall("worldbody") for _ in world.iter(tag)))
+    }
+    if skipped_counts:
+        skipped = ", ".join(f"<{tag}> ({count})" for tag, count in skipped_counts.items())
+        warnings.warn(
+            f"MJCF import skipped unsupported elements {skipped}; the bodies and joints they add are not imported.",
+            NewtonWarning,
+            stacklevel=3,
+        )
+
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)
     for world in root.findall("worldbody"):
         world_defaults = resolve_class_defaults(world.get("class"), class_defaults["__all__"])
