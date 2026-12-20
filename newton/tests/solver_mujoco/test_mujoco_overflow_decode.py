@@ -53,6 +53,12 @@ class TestDecodeOverflow(unittest.TestCase):
         self.assertEqual([flag.name for flag in flags], ["CONTACT_PIPELINE", "UNKNOWN"])
         self.assertEqual(flags[-1].value, unknown)
 
+    def test_unknown_low_bits_keep_bit_order(self):
+        unknown = 1 << 13
+        flags = SolverMuJoCo.decode_overflow(unknown | CONTACT_PIPELINE)
+        self.assertEqual([flag.name for flag in flags], ["UNKNOWN", "CONTACT_PIPELINE"])
+        self.assertEqual(flags[0].value, unknown)
+
     def test_numpy_and_intflag_masks_decode(self):
         for mask in (np.int32(CONTACT_PIPELINE), np.uint32(CONTACT_PIPELINE), BITS.CONTACT_PIPELINE):
             with self.subTest(mask=type(mask).__name__):
