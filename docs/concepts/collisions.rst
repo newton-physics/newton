@@ -808,7 +808,9 @@ that covers the largest expected number of overlapping candidates.
 Explicit broad-phase setup warns when the configured list contains more than
 100 million pairs and the busiest world contributes at least 20,000 pairs,
 including shared global pairs. These pairs are tested on every collision update;
-consider SAP for large worlds.
+consider SAP for large worlds. Setup raises a ``ValueError`` instead when the
+list would exceed 2,147,483,647 pairs, the size limit of a Warp array. For the
+default list, both checks run before the pairs are enumerated.
 
 .. testsetup:: broad-phase
 

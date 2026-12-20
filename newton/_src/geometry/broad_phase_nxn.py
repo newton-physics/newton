@@ -36,6 +36,8 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD = 20_000
 _EXPLICIT_LARGE_PAIR_COUNT_TOTAL = 100_000_000
+# Warp array dimensions and thread indices are signed 32-bit.
+_MAX_PAIR_COUNT = 2**31 - 1
 
 
 @wp.kernel(enable_backward=False)
@@ -304,7 +306,7 @@ class BroadPhaseAllPairs:
         # Calculate cumulative sum of lower triangular elements per world
         # For each world, compute n*(n-1)/2 where n is the number of geometries in that world
         world_count = len(slice_ends_np)
-        world_cumsum_lower_tri_np = np.zeros(world_count, dtype=np.int32)
+        world_cumsum_lower_tri_np = np.zeros(world_count, dtype=np.int64)
 
         start_idx = 0
         cumsum = 0
@@ -318,6 +320,11 @@ class BroadPhaseAllPairs:
             cumsum += num_lower_tri
             world_cumsum_lower_tri_np[world_idx] = cumsum
             start_idx = end_idx
+        if cumsum > _MAX_PAIR_COUNT:
+            raise ValueError(
+                f"All-pairs broad phase would test {cumsum:,} shape pairs, more than its limit of "
+                f"{_MAX_PAIR_COUNT:,}. Consider broad_phase='sap' for large worlds."
+            )
 
         # Store as warp arrays
         self.world_index_map = wp.array(index_map_np, dtype=wp.int32, device=device)
@@ -458,20 +465,36 @@ class BroadPhaseExplicit:
 
     def _warn_large_pair_count(
         self,
-        shape_pairs: wp.array[wp.vec2i] | np.ndarray,
-        shape_world: wp.array[wp.int32] | np.ndarray,
+        shape_pairs: wp.array[wp.vec2i] | np.ndarray | None,
+        shape_world: wp.array[wp.int32] | np.ndarray | None,
         world_count: int,
+        pair_counts: np.ndarray | None = None,
     ) -> None:
-        """Warn during setup when explicit pair testing is large per world."""
-        shape_pair_count = len(shape_pairs)
+        """Warn during setup when explicit pair testing is large per world.
+
+        Args:
+            pair_counts: Pair counts with globals in slot zero and world ``w`` in slot ``w + 1``.
+                When given, ``shape_pairs`` and ``shape_world`` are not read, so a pair list can be
+                checked before it is enumerated.
+
+        Raises:
+            ValueError: If the pair count exceeds the 32-bit limit of Warp arrays.
+        """
+        shape_pair_count = len(shape_pairs) if pair_counts is None else int(pair_counts.sum())
+        if shape_pair_count > _MAX_PAIR_COUNT:
+            raise ValueError(
+                f"Explicit broad phase would test {shape_pair_count:,} shape pairs, more than its limit of "
+                f"{_MAX_PAIR_COUNT:,}. Use broad_phase='sap' with shape_pairs_max for large worlds."
+            )
         if shape_pair_count <= _EXPLICIT_LARGE_PAIR_COUNT_TOTAL:
             return
         if world_count <= 1:
             busiest_world = shape_pair_count
         else:
-            pairs = shape_pairs.numpy() if isinstance(shape_pairs, wp.array) else shape_pairs
-            worlds = shape_world.numpy() if isinstance(shape_world, wp.array) else shape_world
-            pair_counts = np.bincount(np.maximum(worlds[pairs[:, 0]], worlds[pairs[:, 1]]) + 1)
+            if pair_counts is None:
+                pairs = shape_pairs.numpy() if isinstance(shape_pairs, wp.array) else shape_pairs
+                worlds = shape_world.numpy() if isinstance(shape_world, wp.array) else shape_world
+                pair_counts = np.bincount(np.maximum(worlds[pairs[:, 0]], worlds[pairs[:, 1]]) + 1)
             busiest_world = int(pair_counts[0] + np.max(pair_counts[1:], initial=0))
         if busiest_world >= _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD:
             warnings.warn(

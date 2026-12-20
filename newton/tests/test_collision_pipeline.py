@@ -425,6 +425,38 @@ class TestCollisionPipeline(unittest.TestCase):
                     self.assertIn("4 shape pairs", str(caught[0].message))
                     self.assertIn("3 in the busiest world", str(caught[0].message))
 
+    def test_explicit_default_pairs_checked_before_enumeration(self):
+        """Warn about or reject large default pair lists before enumerating them."""
+        builder = newton.ModelBuilder()
+        for _ in range(2):
+            builder.begin_world()
+            for _ in range(3):
+                builder.add_shape_sphere(builder.add_body(), radius=0.1)
+            builder.end_world()
+        cases = (
+            ("warning", newton.NewtonWarning, r"6 shape pairs .*\(3 in the busiest world\)", {}),
+            ("limit", ValueError, "6 shape pairs, more than its limit of 5", {"_MAX_PAIR_COUNT": 5}),
+        )
+        for label, error, message, limit in cases:
+            with self.subTest(case=label):
+                model = builder.finalize(device="cpu")
+                with (
+                    mock.patch.multiple(
+                        broad_phase_nxn,
+                        _EXPLICIT_LARGE_PAIR_COUNT_TOTAL=5,
+                        _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD=3,
+                        **limit,
+                    ),
+                    warnings.catch_warnings(),
+                ):
+                    # Stop at the warning to observe whether the pairs were already enumerated.
+                    warnings.filterwarnings(
+                        "error", message="Explicit broad phase tests", category=newton.NewtonWarning
+                    )
+                    with self.assertRaisesRegex(error, message):
+                        newton.CollisionPipeline(model)
+                self.assertIsNone(model._shape_contact_pairs)
+
     def test_legacy_expert_components_ignore_unconfigured_extension_inputs(self):
         """Preserve the Newton 1.5 expert-component call contract by default."""
 

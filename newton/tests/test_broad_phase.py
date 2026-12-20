@@ -222,6 +222,9 @@ class TestBroadPhase(unittest.TestCase):
                     device=device,
                 )
                 np.testing.assert_array_equal(pairs.numpy(), expected)
+                # One more shape exceeds the int32 pair count.
+                with self.assertRaisesRegex(ValueError, "2,147,516,416 shape pairs"):
+                    BroadPhaseAllPairs(np.zeros(65537, dtype=np.int32), device=device)
 
     def test_explicit_large_pair_warning_thresholds(self):
         """Warn only when total and busiest-world pair thresholds are met."""
