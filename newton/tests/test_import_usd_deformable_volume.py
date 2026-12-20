@@ -596,7 +596,11 @@ class TestUSDDeformableVolume(unittest.TestCase):
                 _author_unit_tet(stage, "/World/SoftLegacy", sim_api=False)
 
                 builder = newton.ModelBuilder()
-                builder.add_usd(stage)
+                if meters_per_unit == 1.0:
+                    builder.add_usd(stage)
+                else:
+                    with self.assertWarnsRegex(NewtonWarning, "USD stages with non-unit linear units"):
+                        builder.add_usd(stage)
 
                 p0, p1 = group_range(builder, "soft", "/World/SoftSim", "particle")
                 self.assertEqual(p1 - p0, 4)
@@ -633,7 +637,8 @@ class TestUSDDeformableVolume(unittest.TestCase):
         UsdGeom.SetStageMetersPerUnit(stage, 0.0)
         _author_unit_tet(stage, "/World/SoftLegacy", sim_api=False)
         builder = newton.ModelBuilder()
-        builder.add_usd(stage)
+        with self.assertWarnsRegex(NewtonWarning, "USD stages with non-unit linear units"):
+            builder.add_usd(stage)
         self.assertEqual(builder.particle_count, 4)
         np.testing.assert_allclose(builder.particle_radius, builder.default_particle_radius)
 
