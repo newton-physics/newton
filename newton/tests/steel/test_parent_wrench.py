@@ -36,6 +36,7 @@ from newton.tests.unittest_utils import (
 )
 
 FLAGS = {SolverBase.ObservableKind.BODY_PARENT_F}
+RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
 DT_parent_wrench = 1.0 / 120.0
 
 
@@ -326,6 +327,15 @@ _CONTACT_CONFIGURATIONS = {
         "articulation_constraint_max": 256,
     },
 }
+# RUN_TO_RUN sums the contact wrenches per body in contact order instead of with atomics.
+_CONTACT_CONFIGURATIONS["patch_spin_sleep_run_to_run"] = {
+    **_CONTACT_CONFIGURATIONS["patch_spin_sleep"],
+    "deterministic": RUN_TO_RUN,
+}
+_CONTACT_CONFIGURATIONS["propagation_spin_run_to_run"] = {
+    **_CONTACT_CONFIGURATIONS["propagation_spin"],
+    "deterministic": RUN_TO_RUN,
+}
 
 
 def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, capture=False):
@@ -417,7 +427,12 @@ def test_parent_wrench_carries_a_pinched_load(test, device):
 def test_parent_wrench_includes_spin_rows(test, device):
     """A box riding a spinning tray transmits nothing through its free joint once spin-row torques are counted."""
     model, ids = _gripper_scene(device, flange_drive=False, load_box_x=0.0)
-    for configuration in ("patch_spin_sleep", "propagation_spin"):
+    for configuration in (
+        "patch_spin_sleep",
+        "propagation_spin",
+        "patch_spin_sleep_run_to_run",
+        "propagation_spin_run_to_run",
+    ):
         with test.subTest(configuration=configuration):
             wrench = _settled_wrench(test, model, ids, configuration, 240, joint_f={"flange": 0.3})
             np.testing.assert_allclose(wrench[ids["box"]], 0.0, atol=1.0e-3)
@@ -454,25 +469,27 @@ def test_parent_wrench_includes_loop_closure_reactions(test, device):
     """Loop-closure forces reach both closure links: an undriven joint in a four-bar transmits no axis torque."""
     builder = _build_four_bar()
     model = builder.finalize(device=device)
-    solver = SolverSteel(model, iterations=16, baumgarte=0.1)
-    solver._rigid_body_angular_damping.zero_()
-    observables = solver.observables(FLAGS)
-    state_0, state_1 = model.state(), model.state()
-    control = model.control()
-    targets = model.joint_target_q.numpy().copy()
-    targets[0] = 0.6
-    control.joint_target_q.assign(targets)
-    for step in range(120):
-        state_in = state_0
-        solver.step(state_0, state_1, control, None, 1.0 / 240.0, observables=observables)
-        state_0, state_1 = state_1, state_0
-        if step % 20 == 19:
-            wrench = observables.body_parent_f.numpy()
-            test.assertGreater(np.abs(wrench).max(), 0.5)
-            torques = _revolute_wrench_torques(model, state_in, wrench)
-            # Joint 0 is the driven crank; the coupler and rocker joints are undriven.
-            for joint in (1, 2):
-                test.assertAlmostEqual(torques[joint], 0.0, delta=2.0e-3)
+    for deterministic in (wp.DeterministicMode.NOT_GUARANTEED, RUN_TO_RUN):
+        with test.subTest(deterministic=deterministic):
+            solver = SolverSteel(model, iterations=16, baumgarte=0.1, deterministic=deterministic)
+            solver._rigid_body_angular_damping.zero_()
+            observables = solver.observables(FLAGS)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            targets = model.joint_target_q.numpy().copy()
+            targets[0] = 0.6
+            control.joint_target_q.assign(targets)
+            for step in range(120):
+                state_in = state_0
+                solver.step(state_0, state_1, control, None, 1.0 / 240.0, observables=observables)
+                state_0, state_1 = state_1, state_0
+                if step % 20 == 19:
+                    wrench = observables.body_parent_f.numpy()
+                    test.assertGreater(np.abs(wrench).max(), 0.5)
+                    torques = _revolute_wrench_torques(model, state_in, wrench)
+                    # Joint 0 is the driven crank; the coupler and rocker joints are undriven.
+                    for joint in (1, 2):
+                        test.assertAlmostEqual(torques[joint], 0.0, delta=2.0e-3)
 
 
 def test_parent_wrench_of_a_load_held_by_closures(test, device):
@@ -512,16 +529,21 @@ def test_parent_wrench_of_a_body_hung_by_a_revolute_closure(test, device):
 
     A non-finite hinge axis leaves the hinge rows inert, and the closure acts like a BALL joint.
     """
-    for axis in ((1.0, 0.0, 0.0), (np.nan, 0.0, 0.0), (np.inf, 0.0, 0.0)):
-        with test.subTest(axis=axis):
+    for axis, deterministic in (
+        ((1.0, 0.0, 0.0), wp.DeterministicMode.NOT_GUARANTEED),
+        ((1.0, 0.0, 0.0), RUN_TO_RUN),
+        ((np.nan, 0.0, 0.0), wp.DeterministicMode.NOT_GUARANTEED),
+        ((np.inf, 0.0, 0.0), wp.DeterministicMode.NOT_GUARANTEED),
+    ):
+        with test.subTest(axis=axis, deterministic=deterministic):
             builder, joint = _build_world_hinged_swing(test, "revolute")
             builder.joint_axis[builder.joint_qd_start[joint]] = axis
             model = builder.finalize(device=device)
             if np.isfinite(axis).all():
-                solver = SolverSteel(model, iterations=16)
+                solver = SolverSteel(model, iterations=16, deterministic=deterministic)
             else:
                 with test.assertWarnsRegex(NewtonWarning, "zero or non-finite axis"):
-                    solver = SolverSteel(model, iterations=16)
+                    solver = SolverSteel(model, iterations=16, deterministic=deterministic)
             observables = solver.observables(FLAGS)
             state_0, state_1 = model.state(), model.state()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -626,8 +648,9 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     row_type,
                     impulses,
                     1.0,
+                    0,  # connect_side_start
                 ],
-                outputs=[wrench],
+                outputs=[wrench, None],
                 device=device,
             )
             np.testing.assert_allclose(J.numpy()[0, 1], [0.0, -1.0], atol=1.0e-6)
@@ -733,8 +756,9 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     row_type,
                     wp.array([[1.0, 0.0, 0.0]], dtype=wp.float32, device=device),
                     1.0,
+                    0,  # connect_side_start
                 ],
-                outputs=[wrench],
+                outputs=[wrench, None],
                 device=device,
             )
             # The parent walks the root hinge unless prescribed, the child walks both hinges; rows are normalized.
@@ -841,8 +865,9 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
             row_type,
             wp.array([[0.0, 1.0, 0.0]], dtype=wp.float32, device=device),
             1.0,
+            0,  # connect_side_start
         ],
-        outputs=[wrench],
+        outputs=[wrench, None],
         device=device,
     )
     # A unit force along y at the anchors' common point, 0.15 mm along x from both hinges.

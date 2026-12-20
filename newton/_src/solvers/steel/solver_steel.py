@@ -44,6 +44,7 @@ from ..constraint_schedule import (
     launch_color_passes,
     wide_color_blocks,
 )
+from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..grid_coloring import GridColoring, IslandColors
 from ..solver import SolverBase
@@ -136,6 +137,7 @@ from .kernels import (
     build_mass_update_mask,
     build_mf_body_map,
     build_mf_contact_rows,
+    build_parent_wrench_side_keys,
     build_propagation_body_map,
     build_propagation_body_map_ordered,
     build_propagation_body_map_partitioned,
@@ -2288,7 +2290,8 @@ class SolverSteel(SolverBase, CouplingInterface):
           zero up to solver tolerance. The stabilized gyroscopic update of single-body FREE
           articulations is not the inverse dynamics' ``v x* (I v)`` term, so a spinning body with
           anisotropic inertia can report a torque residual.
-        - Contact wrenches are summed with atomics, so the last bits can differ run to run.
+        - Except under ``deterministic=RUN_TO_RUN``, contact wrenches are summed with atomics, so the
+          last bits can differ run to run.
 
         With sleeping enabled the solver keeps a computed wrench for each sleeping body, also while
         the wrench is not requested, and reports it in whichever output the caller passes. It is the
@@ -3360,7 +3363,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact set. ``GPU_TO_GPU`` is not supported: passing it raises :class:`ValueError`, and an
                 inherited one emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
                 :attr:`deterministic` reports the mode that runs, after any fallback.
-                ``BODY_PARENT_F`` sums contact wrenches with atomics, so it is outside this guarantee.
+                ``BODY_PARENT_F`` is covered too: on articulated models it sums each body's contact and
+                loop-closure wrenches in contact and closure order, which takes a per-step sort of the contact
+                and closure sides by body and 80 more bytes per contact slot. The wrenches of standalone D6
+                joints solved with ``local_d6`` still sum with atomics.
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
             nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
@@ -7962,6 +7968,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._propagation_torsion_rows
                 else None,
             )
+        # RUN_TO_RUN sums each body's contact and loop-closure wrenches from per-side slots in side order.
+        self._parent_wrench_sides = None
+        if model.articulation_count and self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
+            side_capacity = 2 * (self._max_contacts_alloc + self._connect_count)
+            self._parent_wrench_sides = (
+                wp.zeros(side_capacity, dtype=wp.spatial_vector, device=device),
+                # radix_sort_pairs uses the second half of the keys and sides as scratch.
+                wp.zeros(2 * side_capacity, dtype=wp.int32, device=device),
+                wp.zeros(2 * side_capacity, dtype=wp.int32, device=device),
+                wp.zeros(model.body_count, dtype=wp.int32, device=device),
+                wp.zeros(model.body_count, dtype=wp.int32, device=device),
+            )
         # Drive-row parameters and their per-step force-drive coefficients; (1, 1)
         # placeholders keep the kernel signatures fixed when there are no drive rows.
         drive_shape = shape if self._has_drive_rows else (1, 1)
@@ -9619,6 +9637,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_wrench, body_a_s, body_ft_s, dense_slot_contact, propagation_slot_contact = self._parent_wrench_scratch
         contact_wrench.zero_()
         inv_dt = 1.0 / dt
+        side_wrench = self._parent_wrench_sides[0] if self._parent_wrench_sides is not None else None
+        rigid_contact_max = 0
         if contacts is not None and contacts.rigid_contact_max:
             rigid_contact_max = min(contacts.rigid_contact_max, self._max_contacts_alloc)
             wp.launch(
@@ -9643,11 +9663,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._friction_patches.view,
                     inv_dt,
                 ],
-                outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact],
+                outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact, side_wrench],
                 device=model.device,
             )
             if self._free_rigid_angular_rows:
-                accumulate_free_rigid_angular_wrenches(self, contacts, rigid_contact_max, inv_dt, contact_wrench)
+                accumulate_free_rigid_angular_wrenches(
+                    self, contacts, rigid_contact_max, inv_dt, contact_wrench, side_wrench
+                )
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
@@ -9686,12 +9708,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.shape_body,
                         inv_dt,
                     ],
-                    outputs=[contact_wrench],
+                    outputs=[contact_wrench, side_wrench],
                     device=model.device,
                 )
         if self._local_joints is not None and self._propagation_active:
             self._run_propagation(lambda: self._local_joints.add_wrenches(self, state_in, inv_dt, contact_wrench))
-        if self._connect_count and not self._preelim_active:
+        connect_count = self._connect_count if not self._preelim_active else 0
+        if connect_count:
             wp.launch(
                 accumulate_connect_wrenches_from_impulses,
                 dim=self._connect_count,
@@ -9716,7 +9739,45 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._row_type,
                     self._impulses,
                     inv_dt,
+                    2 * rigid_contact_max,
                 ],
+                outputs=[contact_wrench, side_wrench],
+                device=model.device,
+            )
+        side_count = 2 * (rigid_contact_max + connect_count)
+        if side_wrench is not None and side_count:
+            _, keys, sides, body_start, body_end = self._parent_wrench_sides
+            wp.launch(
+                build_parent_wrench_side_keys,
+                dim=side_count,
+                inputs=[
+                    contacts.rigid_contact_count if rigid_contact_max else None,
+                    2 * rigid_contact_max,
+                    contacts.rigid_contact_shape0 if rigid_contact_max else None,
+                    contacts.rigid_contact_shape1 if rigid_contact_max else None,
+                    model.shape_body,
+                    self._connect_body_p if connect_count else None,
+                    self._connect_body_c if connect_count else None,
+                    model.body_count,
+                ],
+                outputs=[keys, sides],
+                device=model.device,
+            )
+            # The sort is stable, so each body's sides stay in contact order, then closure order.
+            wp.utils.radix_sort_pairs(keys, sides, side_count, end_bit=model.body_count.bit_length())
+            body_start.zero_()
+            body_end.zero_()
+            wp.launch(
+                _find_body_ranges,
+                dim=side_count,
+                inputs=[side_count, keys, model.body_count],
+                outputs=[body_start, body_end],
+                device=model.device,
+            )
+            wp.launch(
+                gather_contact_side_wrenches,
+                dim=model.body_count,
+                inputs=[body_start, body_end, sides, side_wrench],
                 outputs=[contact_wrench],
                 device=model.device,
             )
