@@ -2293,14 +2293,15 @@ class ArticulationView:
     def view_jacobian_shape(self) -> tuple[int, int, int]:
         """Return the shape of the Jacobian with ``view_layout=True``.
 
-        Rows are in world-major view order. The trailing dimensions cover complete
-        selected articulations, including fixed joints, regardless of joint or link
-        filters. Heterogeneous views are padded only to their own largest articulation.
+        Rows are in world-major view order. The trailing dimensions cover selected
+        articulation tree joints, including fixed joints, regardless of joint or link
+        filters. Loop-closing joints are excluded even when the view includes them.
+        Heterogeneous views are padded only to their own largest articulation.
         """
         return (self.count, 6 * self._eval_joint_count, self._eval_dof_count)
 
     def view_mass_matrix_shape(self) -> tuple[int, int, int]:
-        """Return the shape of the mass matrix with ``view_layout=True``."""
+        """Return the view-layout mass matrix shape, excluding loop-closing joint DOFs."""
         return (self.count, self._eval_dof_count, self._eval_dof_count)
 
     def eval_jacobian(self, state: State, J=None, joint_S_s=None, mask=None, *, view_layout: bool = False):
@@ -2317,7 +2318,8 @@ class ArticulationView:
             joint_S_s: Optional pre-allocated temp array for motion subspaces.
             mask: Optional mask of articulations in this ArticulationView (all by default).
             view_layout: If True, return only selected articulations in world-major view order.
-               Joint and link filters do not restrict the matrix channels. Masked rows are zero.
+               Joint and link filters do not restrict the matrix channels. Loop-closing joint
+               DOFs are excluded, even when included in the view. Masked rows are zero.
 
         Returns:
             The Jacobian array J, or None if the model has no articulations.
@@ -2374,7 +2376,8 @@ class ArticulationView:
                :class:`NewtonDeprecationWarning`. This argument will be removed in a
                future minor release.
             view_layout: If True, use the view layout described by :meth:`view_jacobian_shape`.
-               Joint and link filters do not restrict the matrix channels. Masked rows are zero.
+               Joint and link filters do not restrict the matrix channels. Loop-closing joint
+               DOFs are excluded, even when included in the view. Masked rows are zero.
 
         Returns:
             The mass matrix array H, or None if the model has no articulations.

@@ -974,13 +974,64 @@ def test_articulation_view_layout_excludes_unrelated_articulations(test, device)
                 newton.eval_jacobian(model, state, indices=reversed_ids)
             with test.assertRaisesRegex(ValueError, "indices requires a 3D square H"):
                 newton.eval_mass_matrix(model, state, indices=reversed_ids, J=raw_j)
-            with test.assertRaisesRegex(ValueError, "indices requires a 3D J"):
-                newton.eval_mass_matrix(model, state, H=raw_h, indices=reversed_ids)
+            newton.eval_mass_matrix(model, state, H=raw_h, indices=reversed_ids, mask=model_mask)
+            np.testing.assert_allclose(raw_h.numpy(), reversed_h, rtol=1.0e-6, atol=1.0e-6)
             for invalid_indices in (view.articulation_ids, wp.array(ids, dtype=wp.int64, device=device)):
                 with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
                     newton.eval_jacobian(model, state, raw_j, indices=invalid_indices)
                 with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
                     newton.eval_mass_matrix(model, state, raw_h, J=raw_j, indices=invalid_indices)
+
+
+def test_indexed_matrix_buffers_are_bounded(test, device):
+    """A changed device selection cannot make an undersized row access out of bounds."""
+    model = _build_view_layout_model(device)
+    state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    indices = wp.array([0], dtype=int, device=device)
+    J = wp.empty((1, 12, 2), dtype=float, device=device)
+    H = wp.empty((1, 2, 2), dtype=float, device=device)
+
+    newton.eval_jacobian(model, state, J, indices=indices)
+    test.assertGreater(np.max(np.abs(J.numpy())), 0.0)
+    newton.eval_mass_matrix(model, state, H=H, indices=indices)
+    test.assertGreater(np.max(np.abs(H.numpy())), 0.0)
+
+    indices.assign(np.array([1], dtype=np.int32))
+    newton.eval_jacobian(model, state, J, indices=indices)
+    np.testing.assert_array_equal(J.numpy(), 0.0)
+    newton.eval_mass_matrix(model, state, H=H, indices=indices)
+    np.testing.assert_array_equal(H.numpy(), 0.0)
+    large_j = wp.empty((1, 48, 8), dtype=float, device=device)
+    newton.eval_jacobian(model, state, large_j, indices=indices)
+    newton.eval_mass_matrix(model, state, H=H, J=large_j, indices=indices)
+    np.testing.assert_array_equal(H.numpy(), 0.0)
+
+
+def test_view_mass_matrix_internally_computed_jacobian_gradient(test, device):
+    """Differentiate a compact mass matrix through its internally computed Jacobian."""
+    builder = newton.ModelBuilder()
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.body_com[child] = wp.vec3(0.5, 0.0, 0.0)
+    joint0 = builder.add_joint_revolute(parent=-1, child=base, axis=newton.Axis.Z)
+    joint1 = builder.add_joint_revolute(
+        parent=base, child=child, axis=newton.Axis.Z, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
+    )
+    builder.add_articulation([joint0, joint1], label="arm")
+    model = builder.finalize(device=device, requires_grad=True)
+    state = model.state()
+    state.joint_q.assign(np.array([0.0, 0.8], dtype=np.float32))
+    view = newton.selection.ArticulationView(model, "arm")
+    H = wp.zeros(view.view_mass_matrix_shape(), dtype=float, device=device, requires_grad=True)
+    seed = np.zeros(H.shape, dtype=np.float32)
+    seed[0, 0, 0] = 1.0
+
+    with wp.Tape() as tape:
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        view.eval_mass_matrix(state, H=H, view_layout=True)
+    tape.backward(grads={H: wp.array(seed, dtype=float, device=device)})
+    np.testing.assert_allclose(state.joint_q.grad.numpy()[1], -np.sin(0.8), atol=1.0e-5, rtol=1.0e-5)
 
 
 def test_articulation_view_layout_gradients(test, device):
@@ -1395,6 +1446,18 @@ add_function_test(
     TestJacobianMassMatrix,
     "test_articulation_view_layout_excludes_unrelated_articulations",
     test_articulation_view_layout_excludes_unrelated_articulations,
+    devices=devices,
+)
+add_function_test(
+    TestJacobianMassMatrix,
+    "test_indexed_matrix_buffers_are_bounded",
+    test_indexed_matrix_buffers_are_bounded,
+    devices=devices,
+)
+add_function_test(
+    TestJacobianMassMatrix,
+    "test_view_mass_matrix_internally_computed_jacobian_gradient",
+    test_view_mass_matrix_internally_computed_jacobian_gradient,
     devices=devices,
 )
 add_function_test(

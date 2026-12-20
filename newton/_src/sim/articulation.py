@@ -1263,7 +1263,7 @@ def eval_articulation_jacobian(
     if articulation_ids:
         art_idx = articulation_ids[out_idx]
 
-    if art_idx >= articulation_count:
+    if art_idx < 0 or art_idx >= articulation_count:
         return
 
     if articulation_mask:
@@ -1275,6 +1275,9 @@ def eval_articulation_jacobian(
     joint_count = joint_end - joint_start
 
     articulation_dof_start = joint_qd_start[joint_start]
+    articulation_dof_count = joint_qd_start[joint_end] - articulation_dof_start
+    if 6 * joint_count > J.shape[1] or articulation_dof_count > J.shape[2]:
+        return
 
     # First pass: compute body transforms and motion subspaces
     for i in range(joint_count):
@@ -1357,8 +1360,9 @@ def eval_jacobian(
               on ``model.device``. If given, ``J`` is required and row ``i`` contains
               articulation ``indices[i]``. Its leading dimension must match the
               number of indices, and its other dimensions must cover every listed
-              articulation. The caller is responsible for those extents and index values;
-              they are not read back from the device. ``mask`` still uses model indices.
+              articulation. Index values and extents are not read back from the device.
+              An invalid index or an articulation that does not fit leaves its output row
+              zero. ``mask`` still uses model indices.
 
     Returns:
         The Jacobian array J, or None if the model has no articulations.
@@ -1392,6 +1396,7 @@ def eval_jacobian(
             model.joint_dof_count,
             dtype=wp.spatial_vector,
             device=model.device,
+            requires_grad=J.requires_grad,
         )
 
     wp.launch(
@@ -1484,7 +1489,7 @@ def eval_articulation_mass_matrix(
     if articulation_ids:
         art_idx = articulation_ids[out_idx]
 
-    if art_idx >= articulation_count:
+    if art_idx < 0 or art_idx >= articulation_count:
         return
 
     if articulation_mask:
@@ -1498,6 +1503,13 @@ def eval_articulation_mass_matrix(
     articulation_dof_start = joint_qd_start[joint_start]
     articulation_dof_end = joint_qd_start[joint_end]
     articulation_dof_count = articulation_dof_end - articulation_dof_start
+    if (
+        6 * joint_count > J.shape[1]
+        or articulation_dof_count > J.shape[2]
+        or articulation_dof_count > H.shape[1]
+        or articulation_dof_count > H.shape[2]
+    ):
+        return
 
     # H = J^T * M * J
     # M is block diagonal with 6x6 spatial inertia blocks
@@ -1646,6 +1658,8 @@ def eval_articulation_subtree_sum(
     art_idx = out_idx
     if articulation_ids:
         art_idx = articulation_ids[out_idx]
+    if art_idx < 0 or art_idx >= articulation_level_start.shape[0] - 1:
+        return
     if articulation_mask:
         if not articulation_mask[art_idx]:
             return
@@ -1690,6 +1704,8 @@ def eval_articulation_mass_matrix_crba(
     art_idx = out_idx
     if articulation_ids:
         art_idx = articulation_ids[out_idx]
+    if art_idx < 0 or art_idx >= articulation_start.shape[0] - 1:
+        return
     if articulation_mask:
         if not articulation_mask[art_idx]:
             return
@@ -1697,7 +1713,8 @@ def eval_articulation_mass_matrix_crba(
     joint_start = articulation_start[art_idx]
     joint_end = articulation_end[art_idx]
     articulation_dof_start = joint_qd_start[joint_start]
-    if col >= joint_qd_start[joint_end] - articulation_dof_start:
+    articulation_dof_count = joint_qd_start[joint_end] - articulation_dof_start
+    if articulation_dof_count > H.shape[1] or articulation_dof_count > H.shape[2] or col >= articulation_dof_count:
         return
 
     dof_c = articulation_dof_start + col
@@ -1996,11 +2013,12 @@ def eval_mass_matrix(
               :class:`DeprecationWarning`. This argument will be removed in a
               future minor release.
         indices: Optional one-dimensional int32 array of unique, valid model articulation indices
-              on ``model.device``. If given, both ``H`` and ``J`` are required, and row ``i``
-              of each array contains articulation ``indices[i]``. Their leading
-              dimensions must match the number of indices; the caller must ensure the other
-              dimensions cover every listed articulation. Index values and extents are not
-              read back from the device. ``mask`` still uses model indices.
+              on ``model.device``. If given, ``H`` is required and row ``i`` of each array
+              contains articulation ``indices[i]``. Their leading dimensions must match the
+              number of indices, and their other dimensions must cover every listed articulation.
+              Invalid indices and articulations that do not fit leave their output rows zero;
+              index values and extents are not read back from the device. ``mask`` still uses
+              model indices.
 
     Returns:
         The mass matrix array H, or None if the model has no articulations.
@@ -2016,7 +2034,7 @@ def eval_mass_matrix(
         count = indices.shape[0]
         if H is None or H.ndim != 3 or H.shape[0] != count or H.shape[1] != H.shape[2]:
             raise ValueError(f"indices requires a 3D square H with leading dimension {count}")
-        if J is None or J.ndim != 3 or J.shape[0] != count:
+        if J is not None and (J.ndim != 3 or J.shape[0] != count):
             raise ValueError(f"indices requires a 3D J with leading dimension {count}")
     return _eval_mass_matrix(
         model,
@@ -2067,14 +2085,6 @@ def _eval_mass_matrix(
     # Zero the output buffer
     H.zero_()
 
-    # Allocate or use provided body_I_s
-    if body_I_s is None:
-        body_I_s = wp.zeros(
-            model.body_count,
-            dtype=wp.spatial_matrix,
-            device=model.device,
-        )
-
     if requires_grad is None:
         requires_grad = model.requires_grad or any(
             a is not None and a.requires_grad
@@ -2089,6 +2099,16 @@ def _eval_mass_matrix(
                 model.joint_armature,
             )
         )
+
+    # Allocate or use provided body_I_s
+    if body_I_s is None:
+        body_I_s = wp.zeros(
+            model.body_count,
+            dtype=wp.spatial_matrix,
+            device=model.device,
+            requires_grad=requires_grad,
+        )
+
     if J is None and model._fk_articulation_level_start is not None and not requires_grad:
         if joint_S_s is None:
             joint_S_s = wp.zeros(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
@@ -2182,11 +2202,11 @@ def _eval_mass_matrix(
     if J is None:
         if jacobian_shape is None:
             jacobian_shape = (
-                model.articulation_count,
+                count,
                 model.max_joints_per_articulation * 6,
-                model.max_dofs_per_articulation,
+                model.max_dofs_per_articulation if articulation_ids is None else H.shape[1],
             )
-        J = wp.empty(jacobian_shape, dtype=float, device=model.device)
+        J = wp.empty(jacobian_shape, dtype=float, device=model.device, requires_grad=requires_grad)
         eval_jacobian(model, state, J, joint_S_s=joint_S_s, mask=mask, indices=articulation_ids)
 
     wp.launch(
