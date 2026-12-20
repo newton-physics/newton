@@ -160,7 +160,7 @@ def _box_box_depth(half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position
 @wp.func
 def _box_hull_frame(
     a: Any, b: Any, rotation: wp.quat, position: wp.vec3
-) -> tuple[wp.vec3, wp.uint64, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
+) -> tuple[wp.vec3, wp.handle, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
     """Return the hull scale and mesh, box half extents, and the box axes and offset in the hull frame."""
     mesh_scale = b.scale
     mesh_ptr = b.auxiliary
@@ -429,10 +429,12 @@ def create_solve_box_penetration(support: Any):
     ) -> tuple[bool, wp.vec3, float]:
         """Compute a box-hull minimum depth cooperatively across a thread block.
 
-        Every thread of the block must call this with the same pair. The first
-        lane tries the partner-point certificate; only pairs it cannot pin down
-        scan the hull with all lanes. Returns False for pairs other than a box
-        and a verified hull.
+        Every thread of the block must call this with the same pair. For a
+        hull cooked for accelerated support (nonzero support-LUT resolution),
+        all lanes first try the partner-point certificate, which calls the
+        support function; pairs it cannot pin down, and all other verified
+        hulls, scan the hull edges with all lanes. Returns False for pairs
+        other than a box and a verified hull.
         """
         hull = b
         if a.shape_type == int(GeoType.CONVEX_MESH):
@@ -444,22 +446,15 @@ def create_solve_box_penetration(support: Any):
             edge_block = _hull_edge_block(hull, provider)
         if edge_block < 0:
             return False, wp.vec3(0.0), 0.0
-        certified = int(0)
-        normal = wp.vec3(0.0)
-        depth = float(0.0)
-        # The certificate's few support queries are short walks on accelerated
-        # hulls. Without acceleration they scan every vertex serially, which
-        # costs more than the cooperative scan below.
+        # The certificate pays off for hulls large enough to be cooked for
+        # accelerated support; smaller hulls are cheaper to settle with the
+        # cooperative edge scan below. Every lane evaluates it, so a support
+        # function shared by the warp sees uniform control flow.
         packed = provider.shape_support_data[hull.shape_index][3]
-        if lane == 0 and (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
+        if (packed & _CONVEX_SUPPORT_RESOLUTION_MASK) > 0:
             ok, normal, depth = cheap_certificate(a, b, rotation, position, provider, hint)
             if ok or depth < 0.0:
-                certified = 1
-        certified = wp.tile_max(wp.tile(certified))[0]
-        if certified != 0:
-            normal = wp.tile(normal, preserve_type=True)[0]
-            depth = wp.tile(depth)[0]
-            return True, normal, depth
+                return True, normal, depth
         upper, lower, normal, depth = _box_hull_partial(a, b, rotation, position, provider, edge_block, lane, lanes)
         upper = wp.tile_reduce(wp.max, wp.tile(upper, preserve_type=True))[0]
         lower = wp.tile_reduce(wp.min, wp.tile(lower, preserve_type=True))[0]

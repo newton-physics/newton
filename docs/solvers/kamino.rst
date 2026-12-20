@@ -45,8 +45,8 @@ Kamino provides three forward-dynamics backends:
 * ``"padmm"`` (default): proximal ADMM, dense Jacobians/dynamics, and the Euler
   integrator. It is the slower, more robust option because it solves equality
   and inequality constraints together.
-* ``"scc"`` (opt-in): Split Constraint Coupling (SCC), formerly known as DVI,
-  with projected dual iterations, sparse Jacobians, dense dynamics, dense
+* ``"scc"`` (opt-in): Split Constraint Coupling (SCC) with projected dual
+  iterations, sparse Jacobians, dense dynamics, dense
   blocked Cholesky bilateral solves, and the Euler integrator. It is
   generally faster, but approximates the coupled problem by alternating between
   a direct solve for equality constraints and projected iterations for
@@ -65,13 +65,6 @@ initialize consistently:
 
    config = newton.solvers.SolverKamino.Config(dynamics_solver="scc")
    solver = newton.solvers.SolverKamino(model, config=config)
-
-.. deprecated:: 1.9
-
-   ``dynamics_solver="dvi"`` and ``config.dvi`` remain supported aliases for
-   ``dynamics_solver="scc"`` and ``config.scc`` for at least one full minor
-   release cycle. Using either alias emits :class:`~newton.NewtonDeprecationWarning`.
-   They are eligible for removal in Newton 1.10.
 
 SCC is best suited to performance-sensitive rigid mechanisms with relatively
 few active contacts; PADMM remains the safer and more broadly validated choice.
@@ -302,9 +295,9 @@ remaining pose update spans :math:`h/2`. For compliant rows the coefficients are
 
 The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
-position. Moreau requires ``use_collision_detector=True`` so contacts are
-evaluated at the midpoint. The existing fallback to Euler for external contacts
-also uses Euler compliance coefficients. Hard-row recovery retains its existing
+position. Moreau requires a solver-owned collision pipeline,
+``SolverKamino(model, collision_pipeline=...)``, so contacts are evaluated at the
+midpoint; without one, the solver raises a ``ValueError``. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
 
 The solver adds :math:`E` to the physical constraint operator and adds the
@@ -319,8 +312,7 @@ Contact stiffness/damping come from positive
 :attr:`~newton.Contacts.rigid_contact_stiffness` and the corresponding
 :attr:`~newton.Contacts.rigid_contact_damping` when supplied. Otherwise, they
 are the arithmetic means of :attr:`~newton.Model.shape_material_ke` and
-:attr:`~newton.Model.shape_material_kd` of the two shapes. This fallback also
-works with Kamino's internal collision pipeline. Only the contact normal
+:attr:`~newton.Model.shape_material_kd` of the two shapes. Only the contact normal
 receives compliance; tangential rows retain the Coulomb friction law.
 The normal spring impulse contributes fully to the friction load, including in
 SCC's PGS solver. Its hard-contact stabilization exclusion does not apply to
@@ -444,9 +436,8 @@ friction, which follows the shapes' friction modes.
   ``1 / (dt (k dt + d))`` to the normal contact operator and recover the fraction
   ``k dt / (k dt + d)`` of existing penetration per step. Their bounce comes from
   the spring-damper, so they ignore restitution. Contacts without a positive
-  stiffness, and contacts detected by Kamino's own collision pipelines, remain
-  hard. :class:`newton.CollisionPipeline` provides per-contact stiffness only for
-  hydroelastic contacts.
+  stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
+  stiffness only for hydroelastic contacts.
 * ``contact_implicit_restitution=True`` decides the restitution of speculative
   impacts inside each local contact update, from its current reaction-free normal
   velocity, which better preserves energy in speculative impacts. Restitution
@@ -458,9 +449,7 @@ friction, which follows the shapes' friction modes.
   rolling friction. It is enabled automatically when any shape uses such a
   mode. Sliding, torsion, and rolling share one elliptic friction budget.
   Contacts with zero angular coefficients retain the classical 3D contact
-  solve. Kamino's primitive collision pipeline provides no angular
-  coefficients. The ``contact_spatial_friction`` option, which enabled spatial
-  friction on every contact, is deprecated.
+  solve.
 
 Heterogeneous worlds
 --------------------
@@ -515,17 +504,59 @@ order about successive rotated axes. Two angular axes give universal-joint
 rotation and three give gimbal rotation.
 
 Each active axis supports position limits, direct effort, implicit drives,
-effort limits, armature, damping, and Coulomb friction. With three angular
-axes, individual Euler rates become indeterminate at gimbal lock. Kamino
-uses the minimum-norm rate split at float32 rank loss and the exact coordinate
-derivative at regular poses.
+effort limits, armature, damping, and Coulomb friction. Kamino's optional
+forward kinematics solver also supports D6 joints in closed loops.
 
-Use ``use_fk_solver=False`` (the default) for general D6 layouts. The
-optional Kamino forward-kinematics solver supports D6 layouts that map to
-its specialized joints: fixed, prismatic, revolute, same-axis cylindrical,
-universal, right-handed Cartesian, and three-axis gimbal. Newton's
-:func:`newton.eval_fk` can initialize articulated D6 body states for any
-supported D6 layout.
+The rotational motion of a gimbal joint is the same as that of a ball joint
+in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
+coordinates, while a ball joint uses a quaternion. To model a physical gimbal
+whose motion is affected by gimbal lock, use three revolute joints in series.
+
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
+When preserving body poses, it uses ``state.joint_q``. Joints without a
+supplied reference use the model's initial coordinates. General D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
+
+.. _kamino-determinism:
+
+Deterministic simulation
+------------------------
+
+Set ``SolverKamino.Config.deterministic=wp.DeterministicMode.RUN_TO_RUN``
+for run-to-run determinism as described
+in :ref:`determinism`. Supply contacts from a
+``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``:
+
+.. code-block:: python
+
+   config = newton.solvers.SolverKamino.Config.from_model(
+       model, deterministic=wp.DeterministicMode.RUN_TO_RUN
+   )
+   solver = newton.solvers.SolverKamino(model, config=config)
+   collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
+LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
+them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
+warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
+and selects ``RUN_TO_RUN`` before checking configuration support.
+
+``Config.deterministic`` defaults to ``None``, which inherits
+``wp.config.deterministic`` when the solver is constructed. Set it to
+``NOT_GUARANTEED`` to disable determinism even when the global default is
+enabled. The read-only ``solver.deterministic`` property reports the effective
+mode. Construct a new solver to change it.
+
+Contacts keep their source order within each world. A full world keeps its
+first contacts and counts the rest in ``solver.contacts_dropped``.
+Resets through the forward-kinematics solver (``use_fk_solver=True``) are
+outside the determinism guarantee.
 
 .. _kamino-rod-joints:
 
@@ -622,6 +653,33 @@ DoF. Implicit-PD target modes require a non-zero applicable gain: velocity
 mode requires derivative gain, while position-based modes require proportional
 or derivative gain. Coulomb friction supports all non-free joint types, while
 joint dynamics and implicit PD support revolute, prismatic, and D6 joints.
+
+.. _kamino-load-dependent-friction:
+
+On revolute joints, the experimental per-DoF ``joint_friction_load`` model
+attribute [m], registered by
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes`, makes the
+Coulomb friction bound grow with the pin's radial load, as for a pin of radius
+``r`` turning in a bushing with friction coefficient ``mu``
+(``joint_friction_load = mu * r``). The bound of a step adds
+``joint_friction_load`` times the joint's reaction force normal to its axis in
+the previous step, capped at ``joint_friction_radial_force_limit`` [N]. Axial
+force and bending moments do not contribute. That
+force is zero in a step from a state without joint constraint forces, such as a
+new state or one that :meth:`~newton.solvers.SolverKamino.reset` wrote, so only
+:attr:`~newton.Model.joint_friction` bounds that step. A positive value creates
+the friction constraint even without :attr:`~newton.Model.joint_friction`, and a
+negative :attr:`~newton.Model.joint_friction` then counts as zero. PADMM and SCC
+support it; LOX rejects a nonzero value. This bearing model is separate from
+SolverSteel's ``steel:joint_friction_load_coefficient``, and neither solver
+reads the other's attribute.
+
+Set both attributes through the builder's custom attributes or on the finalized
+model, and announce later edits with
+:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`. An edit that enables or
+disables friction on a DoF, i.e. changes whether either
+:attr:`~newton.Model.joint_friction` or ``joint_friction_load`` is positive,
+raises :class:`RuntimeError`; create a new solver to apply it.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a

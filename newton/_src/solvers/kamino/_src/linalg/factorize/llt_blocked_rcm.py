@@ -30,19 +30,12 @@ Layout conventions (same as llt_blocked):
                                             indexed by ``vio[i]`` with length ``dim[i]``
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
 
 from ._array_ptr import get_float32_array_offset_ptr, get_int32_array_offset_ptr
-from ._tile_builtins import (
-    HAS_NATIVE_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE,
-    HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE,
-    HAS_TILE_MATMUL_TRANSPOSE_UPDATE,
-    make_tile_matmul_left_transpose_update_func,
-)
+from ._tile_builtins import HAS_TILE_MATMUL_TRANSPOSE_UPDATE
 
 ###
 # Module interface
@@ -69,7 +62,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 @wp.func_native("""
@@ -93,7 +88,14 @@ def make_llt_blocked_rcm_permute_vector_kernel(max_dim: int):
     """
     del max_dim
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def permute_vector_kernel(
         dim: wp.array[wp.int32],
         vio: wp.array[wp.int32],
@@ -135,7 +137,14 @@ def make_llt_blocked_rcm_fused_permute_and_tp_kernel(block_size: int, max_dim: i
     """
     del max_dim
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def fused_permute_and_tp_kernel(
         dim: wp.array[wp.int32],
         ld: wp.array[wp.int32],
@@ -213,7 +222,14 @@ def make_llt_blocked_rcm_symbolic_fill_in_kernel(max_n_tiles: int):
     mask_type = wp.uint32 if mask_capacity <= 32 else wp.uint64
     mask_vector = wp.types.vector(length=mask_capacity, dtype=mask_type)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def symbolic_fill_in_kernel(
         dim: wp.array[wp.int32],
         tpo: wp.array[wp.int32],
@@ -286,7 +302,14 @@ def make_llt_blocked_rcm_factorize_kernel(block_size: int):
     is zero. Skipped output tiles are cleared for dense factor consumers.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_factorize_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -420,7 +443,14 @@ def make_llt_blocked_rcm_parallel_factorize_kernels(block_size: int):
     """
 
     def make_kernel(diagonal_only: bool, fused: bool):
-        @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+        @wp.kernel(
+            module="unique",
+            module_options={
+                "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+                "enable_backward": False,
+                "default_grid_stride": False,
+            },
+        )
         def factorize_panel_kernel(
             tile_k: int,
             dim: wp.array[wp.int32],
@@ -547,7 +577,14 @@ def make_llt_blocked_rcm_solve_kernel(
     With ``backward_substitution=False``, only ``y`` is written.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_solve_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -563,6 +600,7 @@ def make_llt_blocked_rcm_solve_kernel(
         x_hat: wp.array[wp.float32],
         x: wp.array[wp.float32],
     ):
+        """Solve active systems in RCM order and scatter the results."""
         tid, tid_block = wp.tid()
         L_world = L[tid]
         num_threads_per_block = wp.block_dim()
@@ -638,15 +676,8 @@ def make_llt_blocked_rcm_solve_kernel(
                             continue
                         L_tile = wp.tile_load(L_i, shape=(block_size, block_size), offset=(j, i))
                         x_tile = wp.tile_load(x_hat_i, shape=(block_size, 1), offset=(j, 0))
-                        if wp.static(HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                            wp.tile_matmul_left_transpose_update(rhs_tile, L_tile, x_tile, alpha=-1.0)
-                        elif wp.static(HAS_NATIVE_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                            wp.static(make_tile_matmul_left_transpose_update_func(block_size))(
-                                rhs_tile, L_tile, x_tile, -1.0
-                            )
-                        else:
-                            L_T_tile = wp.tile_transpose(L_tile)
-                            wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
+                        L_T_tile = wp.tile_transpose(L_tile)
+                        wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
 
                 wp.tile_upper_solve_inplace(wp.tile_transpose(L_diag), rhs_tile)
                 wp.tile_store(x_hat_i, rhs_tile, offset=(i, 0))
@@ -669,7 +700,14 @@ def make_llt_blocked_rcm_solve_inplace_kernel(block_size: int):
     writes ``y``, backward substitution reads ``y`` and writes ``x``.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_solve_inplace_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -682,6 +720,7 @@ def make_llt_blocked_rcm_solve_inplace_kernel(block_size: int):
         y: wp.array[wp.float32],
         x: wp.array[wp.float32],
     ):
+        """Solve active systems in place using the RCM tile pattern."""
         tid, tid_block = wp.tid()
         L_world = L[tid]
         num_threads_per_block = wp.block_dim()
@@ -746,15 +785,8 @@ def make_llt_blocked_rcm_solve_inplace_kernel(block_size: int):
                         continue
                     L_tile = wp.tile_load(L_i, shape=(block_size, block_size), offset=(j, i))
                     x_tile = wp.tile_load(x_i, shape=(block_size, 1), offset=(j, 0))
-                    if wp.static(HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                        wp.tile_matmul_left_transpose_update(rhs_tile, L_tile, x_tile, alpha=-1.0)
-                    elif wp.static(HAS_NATIVE_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE):
-                        wp.static(make_tile_matmul_left_transpose_update_func(block_size))(
-                            rhs_tile, L_tile, x_tile, -1.0
-                        )
-                    else:
-                        L_T_tile = wp.tile_transpose(L_tile)
-                        wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
+                    L_T_tile = wp.tile_transpose(L_tile)
+                    wp.tile_matmul(L_T_tile, x_tile, rhs_tile, alpha=-1.0)
 
             wp.tile_upper_solve_inplace(wp.tile_transpose(L_diag), rhs_tile)
             wp.tile_store(x_i, rhs_tile, offset=(i, 0))
