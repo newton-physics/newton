@@ -719,7 +719,8 @@ bit order:
 
 Bits that neither enum defines are returned as a single ``UNKNOWN`` flag whose
 ``value`` holds the remaining bits, so a backend flag this Newton version does
-not know is reported rather than dropped.
+not know is reported rather than dropped. That flag sits at its lowest set bit,
+which keeps the returned flags in ascending bit order.
 
 The Newton flags describe shared contact buffers and are repeated in every
 world's mask when the global count exceeds capacity. They do not identify which
