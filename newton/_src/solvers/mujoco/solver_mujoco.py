@@ -3,16 +3,13 @@
 
 from __future__ import annotations
 
-import base64
 import importlib.metadata as importlib_metadata
-import json
 import logging
 import math
 import os
 import re
 import sys
 import warnings
-import xml.etree.ElementTree as ET
 from array import array
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -61,7 +58,6 @@ from .collision_masks import (
 )
 from .condim import finalize_condim, resolve_shape_condim, shapes_rolling_without_torsion, skip_imported_condim
 from .constants import (
-    _STATIC_COLLISION_PROXY_METADATA,
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
     KINEMATIC_LOCK_INERTIA_RATIO,
@@ -69,7 +65,6 @@ from .constants import (
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
-    _canonical_mjcf_pair,
 )
 from .enums import EqType as _EqType
 from .enums import _ActuatorBiasType, _ActuatorDynamicsType, _ActuatorGainType
@@ -8344,11 +8339,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     shape_labels=model.shape_label,
                 )
         filtered_static_shapes = {shape for shape, _ in static_body_filters}
-        authored_body_names = (
-            {model.body_label[int(body)].replace("/", "_") for body in selected_bodies}
-            if filtered_static_shapes
-            else set()
-        )
 
         mesh_export_cache = {}
         mesh_assets = {}
@@ -8596,8 +8586,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 geom_body = body
                 if newton_body_id < 0 and shape in filtered_static_shapes:
                     body_name = f"__newton_static_shape_{shape}"
-                    while body_name in authored_body_names or body_name in body_name_counts:
-                        body_name += "_"
                     body_name_counts[body_name] = 1
                     geom_body = spec.worldbody.add_body(name=body_name)
                     # A proxy is a world shape, not an inertial body. Setting
@@ -8797,11 +8785,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             # ensure unique body name
             name = model.body_label[child].replace("/", "_")
-            base_name = name
-            while name in body_name_counts:
-                body_name_counts[base_name] += 1
-                name = f"{base_name}_{body_name_counts[base_name]}"
-            body_name_counts[name] = 1
+            if name not in body_name_counts:
+                body_name_counts[name] = 1
+            else:
+                while name in body_name_counts:
+                    body_name_counts[name] += 1
+                    name = f"{name}_{body_name_counts[name]}"
             body_name_mapping[child] = name  # store the final de-duplicated name
 
             inertia = body_inertia[child]
@@ -9595,22 +9584,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return weld_roots[body.name]
 
         generated_pair_entries = []
-        used_pair_names = {pair.name for pair in spec.pairs if pair.name} if target_filename else set()
-        generated_pair_index = 0
-        restored_authored_entries = []
-        omitted_restored_pairs = []
-        if target_filename and mjc_pair_entries and restored_collision_pairs:
-            restored_keys = {tuple(sorted(pair)) for pair in restored_collision_pairs}
-            for pair, index in mjc_pair_entries:
-                key = tuple(sorted((int(pair_geom1_np[index]), int(pair_geom2_np[index]))))
-                if key not in restored_keys:
-                    continue
-                name = f"newton_restored_pair_{len(restored_authored_entries)}"
-                while name in used_pair_names:
-                    name += "_"
-                used_pair_names.add(name)
-                pair.name = name
-                restored_authored_entries.append(pair)
         for shape_a, shape_b in restored_collision_pairs:
             if tuple(sorted((shape_a, shape_b))) in authored_pairs:
                 continue
@@ -9618,22 +9591,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # MuJoCo also suppresses automatic contacts between two DOF-less
             # weld roots, including a mocap body and the world.
             if weld_a[0] == weld_b[0] or not (weld_a[1] or weld_b[1]):
-                if target_filename:
-                    omitted_restored_pairs.append([shape_mapping[shape_a], shape_mapping[shape_b]])
                 continue
-            if not target_filename:
-                generated_pair_entries.append(
-                    spec.add_pair(geomname1=shape_mapping[shape_a], geomname2=shape_mapping[shape_b])
-                )
-                continue
-            name = f"newton_generated_pair_{generated_pair_index}"
-            while name in used_pair_names:
-                generated_pair_index += 1
-                name = f"newton_generated_pair_{generated_pair_index}"
-            used_pair_names.add(name)
-            generated_pair_index += 1
             generated_pair_entries.append(
-                spec.add_pair(name=name, geomname1=shape_mapping[shape_a], geomname2=shape_mapping[shape_b])
+                spec.add_pair(geomname1=shape_mapping[shape_a], geomname2=shape_mapping[shape_b])
             )
 
         particle_bodies = self._init_flexes(model, spec, shape_mapping, selected_particles)
@@ -10456,33 +10416,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 for joint in spec.joints:
                     if np.isinf(joint.actfrcrange).any():
                         joint.actfrclimited = mujoco.mjtLimited.mjLIMITED_FALSE
-                if static_shape_bodies:
-                    # Store serialized values and endpoint order: the XML
-                    # writer may round values or reorder a pair's geoms.
-                    saved_pairs = {}
-                    if generated_pair_entries:
-                        serialized = ET.fromstring(spec.to_xml())
-                        saved_pairs = {pair.get("name"): pair for pair in serialized.findall("./contact/pair")}
-                    metadata = {
-                        "bodies": [body.name for body in static_shape_bodies.values()],
-                        "pairs": [
-                            {
-                                "name": pair.name,
-                                "geoms": [saved_pairs[pair.name].get("geom1"), saved_pairs[pair.name].get("geom2")],
-                                "values": _canonical_mjcf_pair(saved_pairs[pair.name].attrib),
-                            }
-                            for pair in generated_pair_entries
-                        ],
-                        "restored": [
-                            {"name": pair.name, "geoms": [pair.geomname1, pair.geomname2]}
-                            for pair in restored_authored_entries
-                        ],
-                        "eligible": omitted_restored_pairs,
-                    }
-                    encoded = base64.b64encode(json.dumps(metadata, separators=(",", ":")).encode("utf-8")).decode(
-                        "ascii"
-                    )
-                    spec.add_text(name=_STATIC_COLLISION_PROXY_METADATA, data=encoded)
                 with open(target_filename, "w") as f:
                     f.write(spec.to_xml())
                     logger.info("Saved mujoco model to %s", os.path.abspath(target_filename))
