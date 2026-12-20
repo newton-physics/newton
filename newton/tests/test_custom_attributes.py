@@ -3094,6 +3094,13 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"row 2 \('link_2'\) references body 4"):
                 builder.finalize(device=self.device)
 
+        with self.subTest("floating-point index"):
+            # Building the array casts floats to the integer dtype, so they are range-checked too.
+            builder = make_builder()
+            builder.custom_attributes["test:link_body"].values[1] = 1.0
+            with self.assertRaisesRegex(ValueError, r"row 1 \('second'\) references body 1"):
+                builder.finalize(device=self.device)
+
         with self.subTest("negative sentinel"):
             # Merging preserves negative references, so values below -1 remain valid sentinels.
             builder = make_builder()

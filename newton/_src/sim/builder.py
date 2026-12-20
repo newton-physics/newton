@@ -15297,8 +15297,14 @@ class ModelBuilder:
         for row, value in rows:
             if 0 <= row < row_count or row == -1:
                 for item in np.ravel(np.asarray(value, dtype=object)):
-                    if ModelBuilder._is_integer_scalar(item) and int(item) >= entity_count:
-                        return row, int(item)
+                    if ModelBuilder._is_integer_scalar(item):
+                        if int(item) >= entity_count:
+                            return row, int(item)
+                    elif isinstance(item, (float, np.floating)):
+                        # Floats are cast to the integer dtype when the column is built, so check them too.
+                        if item >= entity_count:
+                            return row, int(item) if math.isfinite(item) else item
+                    # Other values, such as unresolved names, are converted later.
         return None
 
     def _custom_attribute_row_label(self, attribute: CustomAttribute, row: int) -> str:
