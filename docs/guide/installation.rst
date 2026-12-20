@@ -204,8 +204,8 @@ simultaneously on the GPU:
 
     # Replicate into parallel worlds
     builder = newton.ModelBuilder()
-    builder.replicate(template, copy_count=1024)
     builder.add_ground_plane()
+    builder.replicate(template, copy_count=1024)
     model = builder.finalize()
 
     # The solver steps all 1024 worlds in parallel

@@ -42,7 +42,7 @@ def particle_force(n: wp.vec3, v: wp.vec3, c: float, k_n: float, k_d: float, k_f
 
 @wp.kernel
 def eval_particle_contact(
-    grid: wp.uint64,
+    grid: wp.handle,
     particle_x: wp.array[wp.vec3],
     particle_v: wp.array[wp.vec3],
     particle_radius: wp.array[float],
@@ -245,18 +245,6 @@ def eval_particle_body_contact(
 
     # contact damping
     fd = n * wp.min(vn, 0.0) * kd
-
-    # viscous friction
-    # ft = vt*kf
-
-    # Coulomb friction (box)
-    # lower = mu * c * ke
-    # upper = -lower
-
-    # vx = wp.clamp(wp.dot(wp.vec3(kf, 0.0, 0.0), vt), lower, upper)
-    # vz = wp.clamp(wp.dot(wp.vec3(0.0, 0.0, kf), vt), lower, upper)
-
-    # ft = wp.vec3(vx, 0.0, vz)
 
     # Coulomb friction (smooth, but gradients are numerically unstable around |vt| = 0)
     ft = wp.normalize(vt) * wp.min(kf * wp.length(vt), abs(mu * c * ke))

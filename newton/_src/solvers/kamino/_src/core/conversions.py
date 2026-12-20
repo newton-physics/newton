@@ -15,7 +15,6 @@ import warp as wp
 from .....geometry import ShapeFlags
 from .....sim import JointTargetMode, ShapeFrictionMode
 from .....sim.model import Model
-from .....sim.shape_contact_pairs import _shape_contact_pair_override, _shape_contact_pair_topology
 from ....coupled.model_view import ModelView
 from .bodies import (
     RigidBodiesModel,
@@ -32,15 +31,13 @@ from .joints import (
     JointActuationType,
     JointDoFType,
     JointsModel,
-    _axis_rotmatn_from_vec3f,
     _has_missing_implicit_pd_gains,
+    complete_joint_axis_basis,
     has_dynamic_cts_wp,
     has_effort_cts_wp,
     has_friction_cts_wp,
     has_rod_dynamic_cts_wp,
 )
-from .materials import MaterialDescriptor, MaterialManager
-from .shapes import max_contacts_for_shape_pair
 from .size import SizeKamino
 from .types import mat63f, to_warp_int32_array
 
@@ -60,11 +57,11 @@ __all__ = [
     "convert_joints",
     "convert_model_joint_actuation",
     "convert_model_joint_transforms",
-    "convert_model_materials",
     "convert_rigid_bodies",
     "gather_joint_multipliers",
     "refresh_masked_body_inertia",
     "scatter_joint_multipliers",
+    "validate_joint_friction_load",
     "validate_model_structural_updates",
 ]
 
@@ -73,7 +70,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 class StructuralUpdateViolation(IntEnum):
@@ -180,110 +179,6 @@ def refresh_masked_body_inertia(
 
 
 @wp.kernel
-def world_max_contacts_kernel(
-    # Inputs:
-    max_contacts_per_pair: int,
-    model_shape_type: wp.array[wp.int32],
-    model_shape_world: wp.array[wp.int32],
-    model_shape_contact_pair: wp.array[wp.vec2i],
-    # Outputs:
-    world_max_contacts: wp.array[wp.int64],
-):
-    # Retrieve the shape pair index from the thread grid
-    shape_pair_id = wp.tid()
-
-    # Extract the shape types for this pair.
-    shape_pair = model_shape_contact_pair[shape_pair_id]
-    shape_type_a = model_shape_type[shape_pair[0]]
-    shape_type_b = model_shape_type[shape_pair[1]]
-
-    # Assign global-local pairs to the local world and skip global-global pairs.
-    world_id = max(model_shape_world[shape_pair[0]], model_shape_world[shape_pair[1]])
-    if world_id < 0:
-        return
-
-    # Order types for consistent contact counts.
-    if shape_type_a > shape_type_b:
-        shape_type_a, shape_type_b = shape_type_b, shape_type_a
-    num_contacts_a, num_contacts_b = max_contacts_for_shape_pair(shape_type_a, shape_type_b)
-    num_contacts = num_contacts_a + num_contacts_b
-    if max_contacts_per_pair >= 0:
-        num_contacts = min(num_contacts, max_contacts_per_pair)
-    wp.atomic_add(world_max_contacts, world_id, wp.int64(num_contacts))
-
-
-@wp.kernel
-def material_first_shape_kernel(
-    # Inputs:
-    geom_material: wp.array[wp.int32],
-    # Outputs:
-    first_shape: wp.array[wp.int32],
-):
-    """Record the first shape index associated with each material."""
-    shape = wp.tid()
-    material = geom_material[shape]
-    if material >= 0:
-        wp.atomic_min(first_shape, material, shape)
-
-
-@wp.kernel
-def validate_material_update_kernel(
-    shape_friction: wp.array[wp.float32],
-    shape_static_friction: wp.array[wp.float32],
-    shape_restitution: wp.array[wp.float32],
-    geom_material: wp.array[wp.int32],
-    first_shape: wp.array[wp.int32],
-    conflict_material: wp.array[wp.int32],
-):
-    """Find the first material whose shapes have conflicting properties."""
-    shape = wp.tid()
-    material = geom_material[shape]
-    if material < 0:
-        return
-    representative = first_shape[material]
-    if (
-        shape_friction[shape] != shape_friction[representative]
-        or shape_static_friction[shape] != shape_static_friction[representative]
-        or shape_restitution[shape] != shape_restitution[representative]
-    ):
-        wp.atomic_min(conflict_material, 0, material)
-
-
-@wp.kernel
-def update_materials_kernel(
-    # Inputs:
-    shape_friction: wp.array[wp.float32],
-    shape_static_friction: wp.array[wp.float32],
-    shape_restitution: wp.array[wp.float32],
-    first_shape: wp.array[wp.int32],
-    shape_count: int,
-    # Outputs:
-    restitution: wp.array[wp.float32],
-    static_friction: wp.array[wp.float32],
-    dynamic_friction: wp.array[wp.float32],
-    pair_restitution: wp.array[wp.float32],
-    pair_static_friction: wp.array[wp.float32],
-    pair_dynamic_friction: wp.array[wp.float32],
-):
-    """Update Kamino material properties from cached representative shapes.
-
-    The material-zero properties are also copied to the default material pair.
-    """
-    material = wp.tid()
-    shape = first_shape[material]
-    if shape < shape_count:
-        friction = shape_friction[shape]
-        friction_static = shape_static_friction[shape]
-        restitution[material] = shape_restitution[shape]
-        static_friction[material] = friction_static
-        dynamic_friction[material] = friction
-        if material == 0:
-            pair_restitution[0] = shape_restitution[shape]
-            pair_static_friction[0] = friction_static
-            pair_dynamic_friction[0] = friction
-
-
-@wp.kernel
 def validate_joint_dof_updates_kernel(
     # Inputs:
     joint_qd_start: wp.array[wp.int32],
@@ -294,7 +189,11 @@ def validate_joint_dof_updates_kernel(
     joint_target_mode: wp.array[wp.int32],
     joint_effort_limit: wp.array[wp.float32],
     joint_friction: wp.array[wp.float32],
+    joint_friction_load: wp.array[wp.float32],
     joint_dof_type: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    built_is_immovable: wp.array[wp.int32],
     dynamic_cts_offset: wp.array[wp.int32],
     dynamic_cts_axis: wp.array[wp.int32],
     friction_cts_offset: wp.array[wp.int32],
@@ -311,7 +210,15 @@ def validate_joint_dof_updates_kernel(
 ):
     """Find the first structural change to joint degree-of-freedom properties."""
     tid = wp.tid()
+    # Construction culls every row of a joint without a dynamic endpoint, so its
+    # DoF properties cannot require rows. Immovability flips are checked separately.
+    has_dynamic_body = False
     if tid < joint_count:
+        parent = joint_parent[tid]
+        has_dynamic_body = built_is_immovable[joint_child[tid]] == 0 or (
+            parent >= 0 and built_is_immovable[parent] == 0
+        )
+    if has_dynamic_body:
         dof_start = joint_qd_start[tid]
         dof_end = joint_qd_start[tid + 1]
         dynamic_row = dynamic_cts_offset[tid]
@@ -342,7 +249,7 @@ def validate_joint_dof_updates_kernel(
             if dynamic_built:
                 dynamic_row += 1
 
-            friction_required = has_friction_cts_wp(joint_dof_type[tid], joint_friction[dof])
+            friction_required = has_friction_cts_wp(joint_dof_type[tid], joint_friction[dof], joint_friction_load[dof])
             friction_built = friction_row < friction_row_end and friction_cts_axis[friction_row] == axis
             if friction_required and not friction_built:
                 wp.atomic_min(violations, StructuralUpdateViolation.FRICTION_CTS, tid)
@@ -588,6 +495,7 @@ def joint_conversion_kernel(
     model_joint_armature: wp.array[wp.float32],
     model_joint_damping: wp.array[wp.float32],
     model_joint_friction: wp.array[wp.float32],
+    model_joint_friction_load: wp.array[wp.float32],
     body_is_immovable: wp.array[wp.int32],
     # Outputs:
     joint_dof_type: wp.array[wp.int32],
@@ -661,7 +569,7 @@ def joint_conversion_kernel(
         )
         if dof_type_j == JointDoFType.ROD:
             dynamic = has_rod_dynamic_cts_wp(model_joint_target_ke[dof], model_joint_target_kd[dof])
-        friction = has_friction_cts_wp(dof_type_j, model_joint_friction[dof])
+        friction = has_friction_cts_wp(dof_type_j, model_joint_friction[dof], model_joint_friction_load[dof])
         if dynamic:
             num_dynamic_cts_j += 1
         if friction:
@@ -695,20 +603,6 @@ def joint_conversion_kernel(
         joint_num_effort_cts[joint_id] = num_effort_cts_j
         joint_num_bilateral_cts[joint_id] = num_kinematic_cts_j + num_dynamic_cts_j
         joint_num_bounded_cts[joint_id] = num_friction_cts_j + num_effort_cts_j
-
-
-@wp.func
-def _complete_d6_basis(axes: mat63f, start: int, count: int) -> wp.mat33f:
-    if count == 0:
-        return wp.identity(3, dtype=wp.float32)
-    first = axes[start]
-    if count == 1:
-        return _axis_rotmatn_from_vec3f(first)
-    second = axes[start + 1]
-    third = wp.cross(first, second)
-    if count == 3:
-        third = axes[start + 2]
-    return wp.matrix_from_cols(first, second, third)
 
 
 @wp.kernel
@@ -763,7 +657,7 @@ def joint_frame_conversion_kernel(
         axes = D6JointAxes()
         axes.linear_count = model_joint_dof_dim[joint_id, 0]
         axes.angular_count = model_joint_dof_dim[joint_id, 1]
-        axes.linear = _complete_d6_basis(dof_axes_j, 0, axes.linear_count)
+        axes.linear = complete_joint_axis_basis(dof_axes_j, 0, axes.linear_count)
         axes.third_axis_sign = 1.0
         if axes.angular_count == 2:
             # Complete the intrinsic XYZ chart with the locked angle in the middle.
@@ -778,7 +672,7 @@ def joint_frame_conversion_kernel(
                 axes.third_axis_sign = -1.0
             axes.angular = wp.matrix_from_cols(first, second, third)
         else:
-            axes.angular = _complete_d6_basis(dof_axes_j, axes.linear_count, axes.angular_count)
+            axes.angular = complete_joint_axis_basis(dof_axes_j, axes.linear_count, axes.angular_count)
         joint_d6_axes[joint_id] = axes
     X_B_j = wp.quat_to_matrix(q_p_j) @ R_axis_j
     X_F_j = wp.quat_to_matrix(q_c_j) @ R_axis_j
@@ -994,6 +888,7 @@ def pack_joint_constraint_axes_kernel(
     model_joint_armature: wp.array[wp.float32],
     model_joint_damping: wp.array[wp.float32],
     model_joint_friction: wp.array[wp.float32],
+    model_joint_friction_load: wp.array[wp.float32],
     joint_dof_type: wp.array[wp.int32],
     joint_num_dynamic_cts: wp.array[wp.int32],
     joint_num_friction_cts: wp.array[wp.int32],
@@ -1030,7 +925,7 @@ def pack_joint_constraint_axes_kernel(
         )
         if dof_type == JointDoFType.ROD:
             dynamic = has_rod_dynamic_cts_wp(model_joint_target_ke[dof], model_joint_target_kd[dof])
-        friction = has_friction_cts_wp(dof_type, model_joint_friction[dof])
+        friction = has_friction_cts_wp(dof_type, model_joint_friction[dof], model_joint_friction_load[dof])
         effort = has_effort_cts_wp(
             act_type,
             model_joint_target_ke[dof],
@@ -1055,7 +950,6 @@ def geometry_conversion_kernel(
     model_shape_world_start: wp.array[wp.int32],
     model_shape_flags: wp.array[wp.int32],
     model_shape_collision_groups: wp.array[wp.int32],
-    geom_material: wp.array[wp.int32],
     # Outputs:
     geom_gid: wp.array[wp.int32],
     model_num_collidable_geoms: wp.array[wp.int32],
@@ -1077,12 +971,9 @@ def geometry_conversion_kernel(
             geom_gid[shape_id] = shape_id - model_shape_world_start[-2]
 
     # Determine if this shape is collidable and update collidable geom count
-    # for the world. If not collidable, also ensure no material is assigned.
     shape_flags = model_shape_flags[shape_id]
     if (shape_flags & ShapeFlags.COLLIDE_SHAPES) != 0 and model_shape_collision_groups[shape_id] > 0:
         wp.atomic_add(model_num_collidable_geoms, 0, 1)
-    else:
-        geom_material[shape_id] = -1
 
 
 @wp.kernel
@@ -1188,97 +1079,6 @@ def _scatter_joint_multipliers_kernel(
 ###
 
 
-def compute_required_contact_capacity(
-    model: Model | ModelView,
-    max_contacts_per_pair: int | None = None,
-    max_contacts_per_world: int | None = None,
-    *,
-    include_shape_contact_pairs: bool = False,
-) -> tuple[int, list[int]]:
-    """
-    Computes the required contact capacity for a given Newton model.
-
-    The outputs are used to determine the minimum number of contacts
-    to be allocated, according to the shapes present in the model.
-
-    Args:
-        model: The Newton model for which to compute the required contact capacity.
-        max_contacts_per_pair: Optional maximum number of contacts to allocate per shape pair.
-            If `None`, no per-pair limit is applied.
-        max_contacts_per_world: Optional maximum number of contacts to allocate per world.
-            If `None`, no per-world limit is applied, otherwise caps the computed
-            per-world requirements at this value.
-        include_shape_contact_pairs: Whether geometry conversion also requires the pair array.
-
-    Returns:
-        (model_required_contacts, world_required_contacts):
-            A tuple containing:
-            - `model_required_contacts` (int):
-                The total number of contacts required for the entire model.
-            - `world_required_contacts` (list[int]):
-                A list of required contacts per world, where the length of the
-                list is equal to `model.world_count` and each entry corresponds
-                to the required contacts for that world.
-
-    """
-    # First check if there are any collision geometries
-    if model.shape_count == 0 or model.shape_contact_pair_count == 0:
-        return 0, [0] * model.world_count
-
-    supplied_pairs, _ = _shape_contact_pair_override(model)
-    topology = None if supplied_pairs else _shape_contact_pair_topology(model)
-    shape_world = model.shape_world
-    # Single-world conversion folds global shapes into world zero without changing pairs.
-    normalized_worlds = topology is not None and model.world_count == 1 and np.all(shape_world.numpy() == 0)
-    if (
-        include_shape_contact_pairs
-        or supplied_pairs
-        or (isinstance(model, Model) and model._shape_contact_pairs is not None)
-    ):
-        if topology is not None and not normalized_worlds:
-            shape_world = wp.array(topology.shape_world, dtype=wp.int32, device=model.device)
-        world_max_contacts_wp = wp.zeros(model.world_count, dtype=wp.int64, device=model.device)
-        wp.launch(
-            kernel=world_max_contacts_kernel,
-            dim=model.shape_contact_pair_count,
-            inputs=[
-                max_contacts_per_pair if max_contacts_per_pair is not None else -1,
-                model.shape_type,
-                shape_world,
-                model.shape_contact_pairs,
-            ],
-            outputs=[world_max_contacts_wp],
-            device=model.device,
-        )
-        world_max_contacts = world_max_contacts_wp.numpy()
-    else:
-        shape_types = model.shape_type.numpy()[: model.shape_count]
-        key = (shape_types.tobytes(), max_contacts_per_pair)
-        cache = model._shape_contact_pair_counts if isinstance(model, Model) else None
-        if cache is not None and key in cache:
-            counts = cache[key]
-        else:
-            types, categories = np.unique(shape_types, return_inverse=True)
-            weights = np.array(
-                [[sum(max_contacts_for_shape_pair(int(a), int(b))) for b in types] for a in types], dtype=np.int64
-            )
-            if max_contacts_per_pair is not None and max_contacts_per_pair >= 0:
-                np.minimum(weights, max_contacts_per_pair, out=weights)
-            counts = topology.count_pairs(categories=categories, weights=weights)
-            counts.setflags(write=False)
-            if cache is not None:
-                cache[key] = counts
-        # Global-global pairs contribute only when conversion renumbers their shapes.
-        world_max_contacts = np.array([counts.sum()], dtype=np.int64) if normalized_worlds else counts[1:]
-
-    # Cap per-world totals when a per-world maximum is specified
-    if max_contacts_per_world is not None:
-        world_max_contacts = np.minimum(world_max_contacts, max_contacts_per_world)
-
-    # Return the per-world maximum contacts list
-    return int(np.sum(world_max_contacts)), world_max_contacts.astype(int).tolist()
-
-
 def validate_model_structural_updates(
     model: Model,
     joints: JointsModel,
@@ -1347,7 +1147,11 @@ def validate_model_structural_updates(
                 model.joint_target_mode,
                 model.joint_effort_limit,
                 model.joint_friction,
+                joints.f_load_j,
                 joints.dof_type,
+                model.joint_parent,
+                model.joint_child,
+                built_is_immovable,
                 joints.dynamic_cts_offset,
                 joints.dynamic_cts_axis,
                 joints.friction_cts_offset,
@@ -1476,11 +1280,7 @@ def _validate_joint_axes(
         )
     invalid_joint = int(violations_np[StructuralUpdateViolation.D6_AXIS_FRAME])
     if invalid_joint < model.joint_count:
-        raise ValueError(
-            f"Invalid joint configuration for SolverKamino:\n"
-            f"  - joint {invalid_joint} ({model.joint_label[invalid_joint]!r}): "
-            "D6 linear and angular axes must use the same orthonormal frame."
-        )
+        raise ValueError(d6_axis_frame_error(model, invalid_joint))
     invalid_joint = int(violations_np[StructuralUpdateViolation.GIMBAL_HANDEDNESS])
     if invalid_joint < model.joint_count:
         raise ValueError(
@@ -1496,6 +1296,16 @@ def _validate_joint_axes(
             "three translational axes must form a right-handed set, unlike those of a USD D6 joint "
             "whose physics:body1 is the world"
         )
+
+
+def d6_axis_frame_error(model: Model, joint: int) -> str:
+    """Describe the rejected D6 layout and preserve its authored label."""
+    linear, angular = model.joint_dof_dim.numpy()[joint]
+    return (
+        f"Invalid joint configuration for SolverKamino:\n"
+        f"  - joint {joint} ({model.joint_label[joint]!r}, D6 with {linear} linear and {angular} angular DoFs): "
+        "D6 linear and angular axes must use the same orthonormal frame."
+    )
 
 
 def convert_model_joint_transforms(model: Model, joints: JointsModel) -> None:
@@ -1534,110 +1344,6 @@ def convert_model_joint_transforms(model: Model, joints: JointsModel) -> None:
             joints.X_Bj,
             joints.X_Fj,
             joints.d6_axes,
-        ],
-        device=model.device,
-    )
-
-
-def compute_material_first_shape(
-    geom_material: wp.array[wp.int32],
-    num_materials: int,
-) -> wp.array[wp.int32]:
-    """Compute the first shape associated with each fixed material ID.
-
-    Args:
-        geom_material: Material ID for each shape.
-        num_materials: Number of registered materials.
-
-    Returns:
-        Per-material shape indices. Materials without an associated shape use
-        the shape count as a sentinel.
-    """
-    shape_count = geom_material.shape[0]
-    first_shape = wp.full(num_materials, shape_count, dtype=wp.int32, device=geom_material.device)
-    if shape_count > 0:
-        wp.launch(
-            kernel=material_first_shape_kernel,
-            dim=shape_count,
-            inputs=[
-                # Inputs:
-                geom_material,
-                # Outputs:
-                first_shape,
-            ],
-            device=geom_material.device,
-        )
-    return first_shape
-
-
-def convert_model_materials(
-    model: Model,
-    model_kamino: ModelKamino,
-    first_shape: wp.array[wp.int32],
-    conflict: wp.array[wp.int32],
-) -> None:
-    """Update Kamino's material properties in place from Newton shape materials.
-
-    Recomputes per-material friction and restitution from
-    ``model.shape_material_mu``, ``model.shape_material_mu_static`` and
-    ``model.shape_material_restitution`` while
-    preserving the material arrays referenced by Kamino's collision detector.
-
-    Args:
-        model: Newton model containing the updated shape materials.
-        model_kamino: Kamino model whose material tables are updated.
-        first_shape: Cached first shape associated with each fixed material ID.
-        conflict: Scratch scalar for reporting conflicting material updates.
-
-    Raises:
-        RuntimeError: If shapes assigned to the same material ID have different
-            material properties and would require splitting that material.
-    """
-    materials = model_kamino.materials
-    conflict.fill_(materials.num_materials)
-
-    # Check each shape against the cached representative for its material.
-    wp.launch(
-        kernel=validate_material_update_kernel,
-        dim=model.shape_count,
-        inputs=[
-            # Inputs:
-            model.shape_material_mu,
-            model.shape_material_mu_static,
-            model.shape_material_restitution,
-            model_kamino.geoms.material,
-            first_shape,
-            # Outputs:
-            conflict,
-        ],
-        device=model.device,
-    )
-
-    conflict_material = int(conflict.numpy()[0])
-    if conflict_material < materials.num_materials:
-        raise RuntimeError(
-            f"Multiple shapes assigned to contact material {conflict_material} attempted to update it with "
-            "different friction or restitution values; recreate SolverKamino to split the material."
-        )
-
-    # Once conflicts have been ruled out, update the material properties in place.
-    wp.launch(
-        kernel=update_materials_kernel,
-        dim=materials.num_materials,
-        inputs=[
-            # Inputs:
-            model.shape_material_mu,
-            model.shape_material_mu_static,
-            model.shape_material_restitution,
-            first_shape,
-            model.shape_count,
-            # Outputs:
-            materials.restitution,
-            materials.static_friction,
-            materials.dynamic_friction,
-            model_kamino.material_pairs.restitution,
-            model_kamino.material_pairs.static_friction,
-            model_kamino.material_pairs.dynamic_friction,
         ],
         device=model.device,
     )
@@ -1792,6 +1498,51 @@ def _warn_ignored_free_joint_friction(
         logger.warning("Ignoring joint friction on FREE joint %d (%r).", jid, model.joint_label[jid])
 
 
+def validate_joint_friction_load(model: Model | ModelView, joint_dof_type: np.ndarray) -> None:
+    """Raise if a joint DoF sets load-dependent friction that Kamino cannot honor.
+
+    ``joint_friction_load`` must be finite and nonnegative, may only be positive on revolute
+    DoFs, and those DoFs need a positive ``joint_friction_radial_force_limit`` (``inf`` leaves
+    the radial force unbounded).
+
+    Args:
+        model: The Newton model holding the Kamino custom attributes.
+        joint_dof_type: Kamino's DoF type of each joint, on the host.
+
+    Raises:
+        ValueError: If a DoF sets an invalid load-dependent friction.
+    """
+    if not hasattr(model, "joint_friction_load") or model.joint_count == 0:
+        return
+    load = model.joint_friction_load.numpy()
+    loaded = np.flatnonzero(load != 0.0)
+    if loaded.size == 0:
+        return
+    joint_of_dof = np.searchsorted(model.joint_qd_start.numpy(), loaded, side="right") - 1
+    active_load = load[loaded]
+    invalid_load = np.flatnonzero(~np.isfinite(active_load) | (active_load < 0.0))
+    if invalid_load.size:
+        jid = int(joint_of_dof[invalid_load[0]])
+        raise ValueError(
+            f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load, which must be finite and non-negative."
+        )
+
+    not_revolute = np.flatnonzero(joint_dof_type[joint_of_dof] != JointDoFType.REVOLUTE)
+    if not_revolute.size:
+        jid = int(joint_of_dof[not_revolute[0]])
+        raise ValueError(
+            f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load; only revolute joints support it."
+        )
+    if hasattr(model, "joint_friction_radial_force_limit"):
+        invalid_limits = np.flatnonzero(~(model.joint_friction_radial_force_limit.numpy()[loaded] > 0.0))
+        if invalid_limits.size:
+            jid = int(joint_of_dof[invalid_limits[0]])
+            raise ValueError(
+                f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load with a "
+                "joint_friction_radial_force_limit that is not positive."
+            )
+
+
 def _validate_model_joint_pd_gains(model: Model | ModelView) -> None:
     """Raises if a Newton joint's selected implicit-PD mode has no effective gain."""
     target_mode = model.joint_target_mode.numpy()
@@ -1829,6 +1580,16 @@ def convert_joints(
         Fully converted joints model in Kamino's format.
     """
     _validate_model_joint_pd_gains(model)
+
+    # Load-dependent friction is a Kamino custom attribute; models without it have none.
+    if hasattr(model, "joint_friction_load"):
+        friction_load = model.joint_friction_load
+    else:
+        friction_load = wp.zeros_like(model.joint_friction)
+    if hasattr(model, "joint_friction_radial_force_limit"):
+        radial_force_limit = model.joint_friction_radial_force_limit
+    else:
+        radial_force_limit = wp.full_like(model.joint_friction, float("inf"))
 
     # Compute the number of joints per world
     joint_world_start_np = model.joint_world_start.numpy()
@@ -1876,6 +1637,7 @@ def convert_joints(
             model.joint_armature,
             model.joint_damping,
             model.joint_friction,
+            friction_load,
             model_bodies.is_immovable,
             # Outputs:
             joint_dof_type,
@@ -1900,6 +1662,7 @@ def convert_joints(
         joint = int(unsupported_joints[0])
         raise ValueError(f"Unsupported joint layout for SolverKamino at joint {joint} ({model.joint_label[joint]!r}).")
     _warn_ignored_free_joint_friction(model, joint_dof_type_np)
+    validate_joint_friction_load(model, joint_dof_type_np)
     d6_axis_count = model.joint_count if np.any(joint_dof_type_np == JointDoFType.D6) else 0
     joint_d6_axes = wp.empty(d6_axis_count, dtype=D6JointAxes, device=model.device)
 
@@ -2252,6 +2015,7 @@ def convert_joints(
             model.joint_armature,
             model.joint_damping,
             model.joint_friction,
+            friction_load,
             joint_dof_type,
             joint_num_dynamic_cts,
             joint_num_friction_cts,
@@ -2314,6 +2078,8 @@ def convert_joints(
         a_j=model.joint_armature,
         b_j=model.joint_damping,
         f_j=model.joint_friction,
+        f_load_j=friction_load,
+        f_load_force_max_j=radial_force_limit,
         k_p_j=model.joint_target_ke,
         k_d_j=model.joint_target_kd,
         q_j_rest=model.joint_rest_q,
@@ -2346,57 +2112,6 @@ def convert_joints(
     return model_joints
 
 
-def register_materials(model: Model, materials_manager: MaterialManager) -> np.ndarray:
-    """
-    Registers all materials from the given model in the materials manager.
-
-    Args:
-        model: Newton model.
-        materials_manager: Materials manager to register the materials to.
-
-    Returns:
-        NumPy array of material indices for each geom.
-    """
-    # Set up material parameter dictionary
-    material_param_indices: dict[tuple[float, float, float], int] = {}
-    for i, material in enumerate(materials_manager.materials):
-        # Adding already existing (default) materials from material manager, making sure the values
-        # undergo the same transformation as any material parameters in the Newton model (conversion
-        # to np.float32)
-        mu = float(np.float32(material.dynamic_friction))
-        mu_static = float(np.float32(material.static_friction))
-        restitution = float(np.float32(material.restitution))
-        material_param_indices[(mu, mu_static, restitution)] = i
-
-    # Newton material parameters
-    shape_friction = model.shape_material_mu.numpy().tolist()
-    shape_static_friction = model.shape_material_mu_static.numpy().tolist()
-    shape_restitution = model.shape_material_restitution.numpy().tolist()
-    # Mapping from geom to material index
-    geom_material = np.zeros((model.shape_count,), dtype=int)
-    # TODO: Integrate world index for shape material
-    # shape_world_np = model.shape_world.numpy()
-
-    for s in range(model.shape_count):
-        # Check if material with these parameters already exists
-        material_desc = (shape_friction[s], shape_static_friction[s], shape_restitution[s])
-        if material_desc in material_param_indices:
-            material_id = material_param_indices[material_desc]
-        else:
-            material = MaterialDescriptor(
-                name=f"{model.shape_label[s]}_material",
-                restitution=shape_restitution[s],
-                static_friction=shape_static_friction[s],
-                dynamic_friction=shape_friction[s],
-                # wid=shape_world_np[s],
-            )
-            material_id = materials_manager.register(material)
-            material_param_indices[material_desc] = material_id
-        geom_material[s] = material_id
-
-    return geom_material
-
-
 def _restricting_friction_modes(model: Model | ModelView) -> wp.array | None:
     """Copy the shape friction modes when any differs from sliding friction, else return ``None``."""
     modes = model.shape_material_friction_mode
@@ -2411,23 +2126,10 @@ def convert_geometries(
     model: Model | ModelView,
     model_size: SizeKamino,
     model_bodies: RigidBodiesModel,
-    materials_manager: MaterialManager,
-    *,
-    include_shape_contact_pairs: bool = True,
 ) -> GeometriesModel:
-    # Set up materials
-    geom_material_np = register_materials(model, materials_manager)
-
-    # Update size object
-    model_size.sum_of_num_materials = materials_manager.num_materials
-    model_size.max_of_num_materials = materials_manager.num_materials
-    model_size.sum_of_num_material_pairs = materials_manager.num_material_pairs
-    model_size.max_of_num_material_pairs = materials_manager.num_material_pairs
-
     # Convert shapes to the Kamino data structure
     with wp.ScopedDevice(model.device):
         geom_gid = wp.zeros((model.shape_count,), dtype=wp.int32)
-        geom_material = to_warp_int32_array(geom_material_np)
         model_num_collidable_geoms = wp.zeros((1,), dtype=wp.int32)
 
     wp.launch(
@@ -2438,7 +2140,6 @@ def convert_geometries(
             model.shape_world_start,
             model.shape_flags,
             model.shape_collision_group,
-            geom_material,
         ],
         outputs=[
             geom_gid,
@@ -2446,16 +2147,6 @@ def convert_geometries(
         ],
         device=model.device,
     )
-
-    # Compute total number of required contacts per world
-    if model.rigid_contact_max is not None:
-        model_min_contacts = int(model.rigid_contact_max)
-        min_contacts_per_world = model.rigid_contact_max // model.world_count
-        world_min_contacts = [min_contacts_per_world] * model.world_count
-    else:
-        model_min_contacts, world_min_contacts = compute_required_contact_capacity(
-            model, include_shape_contact_pairs=include_shape_contact_pairs
-        )
 
     # Convert shape offsets from body-frame-relative to COM-relative
     offset = wp.zeros_like(model.shape_transform)
@@ -2466,17 +2157,9 @@ def convert_geometries(
         offset,
     )
 
-    # Create additional collision detection meta-data
-    sorted_excluded_pairs = model.shape_collision_filter_pairs_array()
-    excluded_pairs = wp.array(sorted_excluded_pairs, dtype=wp.vec2i, device=model.device)
-
     return GeometriesModel(
         num_geoms=model.shape_count,
         num_collidable=model_num_collidable_geoms.numpy()[0],
-        num_collidable_pairs=model.shape_contact_pair_count,
-        num_excluded_pairs=len(sorted_excluded_pairs),
-        model_minimum_contacts=model_min_contacts,
-        world_minimum_contacts=world_min_contacts,
         label=model.shape_label,
         wid=model.shape_world,
         gid=geom_gid,
@@ -2486,27 +2169,12 @@ def convert_geometries(
         ptr=model.shape_source_ptr,
         params=model.shape_scale,
         offset=offset,
-        material=geom_material,
         stiffness=model.shape_material_ke,
         damping=model.shape_material_kd,
         torsional_friction=model.shape_material_mu_torsional,
         rolling_friction=model.shape_material_mu_rolling,
         friction_mode=_restricting_friction_modes(model),
         group=model.shape_collision_group,
-        gap=model.shape_gap,
-        margin=model.shape_margin,
-        collidable_pairs=model.shape_contact_pairs if include_shape_contact_pairs else None,
-        excluded_pairs=excluded_pairs,
-        heightfield_index=model.shape_heightfield_index,
-        heightfield_data=model.heightfield_data,
-        heightfield_elevations=model.heightfield_elevations,
-        collision_aabb_lower=model.shape_collision_aabb_lower,
-        collision_aabb_upper=model.shape_collision_aabb_upper,
-        interior_point=model._shape_interior_point,
-        mesh_boundary_flags=model._mesh_boundary_flags,
-        mesh_boundary_start=model._shape_mesh_boundary_start,
-        voxel_resolution=model._shape_voxel_resolution,
-        collision_radius=model.shape_collision_radius,
     )
 
 

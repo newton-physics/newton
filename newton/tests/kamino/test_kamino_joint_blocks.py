@@ -79,6 +79,8 @@ def _fixture(device, *, topology="chain"):
         bilateral_preconditioner=floats(scale),
         bilateral_coupling=floats(coupling),
         bilateral_response=wp.full(len(coupling), -123.0, dtype=wp.float32, device=device),
+        kinematic_cts_offset=wp.zeros(worlds, dtype=wp.int32, device=device),
+        redundant_shifts=wp.zeros((worlds, 0), dtype=wp.float32, device=device),
     )
     joints = SimpleNamespace(
         wid=ints([world for world in range(worlds) for _ in groups]),

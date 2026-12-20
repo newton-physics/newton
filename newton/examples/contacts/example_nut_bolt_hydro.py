@@ -238,7 +238,9 @@ class Example:
             rigid_contact_max=self.rigid_contact_max,
             broad_phase=self.broad_phase_mode,
             sdf_hydroelastic_config=sdf_hydroelastic_config,
-            deterministic=self.deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN
+            if self.deterministic
+            else wp.DeterministicMode.NOT_GUARANTEED,
         )
 
         # Create solver based on user choice
@@ -496,8 +498,8 @@ class Example:
             default=False,
             help=(
                 "Make contact generation and ordering reproducible across runs on the same GPU. "
-                "Costs a few percent of step time. Needs a world count small enough to keep the "
-                "hydroelastic face-contact buffer under the 2^20 deterministic contact-id limit."
+                "Costs a few percent of step time. The world count must keep generated hydroelastic face contacts "
+                "within the buffer capacity, which is capped at 2^20 - 1 in deterministic mode."
             ),
         )
         parser.add_argument(

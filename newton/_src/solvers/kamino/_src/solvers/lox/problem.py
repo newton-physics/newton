@@ -11,8 +11,6 @@ they remain suitable for graph capture. Kamino contact vectors remain normal-las
 throughout this boundary.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Sequence
 
@@ -484,11 +482,11 @@ class LOXProblem:
                     self._sparse_jacobian_data,
                     self._sparse_dof_jacobian_data,
                     data.joints.m_j,
-                    data.joints.dq_b_j,
+                    data.joints.h_j,
                     self._data.dynamic_rows.effort_index,
                     self._data.effort_rows.value_index,
-                    data.joints.inv_m_a,
-                    data.joints.dq_b_a,
+                    data.joints.m_a,
+                    data.joints.h_a,
                     self.model.joints.a_j,
                     self.model.joints.k_p_j,
                     self.model.joints.dof_act_types,
@@ -1623,6 +1621,8 @@ class LOXProblem:
                     self.contacts.model_max_contacts_host,
                     self.contacts.wid,
                     self.contacts.cid,
+                    self.contacts.gid_AB,
+                    self.model.geoms.type,
                     self.contacts.bid_AB,
                     self.contacts.position_A,
                     self.contacts.position_B,

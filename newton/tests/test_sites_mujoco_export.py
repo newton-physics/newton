@@ -4,7 +4,6 @@
 """Tests for site export to MuJoCo."""
 
 import unittest
-import warnings
 
 import numpy as np
 import warp as wp
@@ -37,7 +36,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                     parent = -1
                     if wrapping == "bracket":
                         parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-                        builder.add_joint_fixed(-1, parent)
+                        builder.add_articulation([builder.add_joint_fixed(-1, parent)])
                     sphere = builder.add_shape_sphere(
                         parent, radius=0.4, xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity())
                     )
@@ -48,10 +47,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 model = builder.finalize()
 
                 def make_solver(model=model, cpu=cpu):
-                    with warnings.catch_warnings():
-                        # The bracket is a static body, which only a joint outside articulations creates.
-                        warnings.filterwarnings("ignore", message=".*standalone world roots")
-                        return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                    return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
 
                 solver = make_solver()
                 poses = model.shape_transform.numpy().copy()
@@ -219,7 +215,13 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                         np.testing.assert_allclose(
                             solver.mjw_data.site_xpos.numpy()[:, 0], shape_transforms[:, :3], atol=1e-6
                         )
-                        np.testing.assert_allclose(solver.mjw_data.site_xmat.numpy()[:, 0], expected_xmat, atol=1e-6)
+                        site_xmat = np.stack(
+                            [
+                                np.asarray(wp.quat_to_matrix(wp.quat(q[1], q[2], q[3], q[0]))).reshape(3, 3)
+                                for q in solver.mjw_data.site_xquat.numpy()[:, 0]
+                            ]
+                        )
+                        np.testing.assert_allclose(site_xmat, expected_xmat, atol=1e-6)
 
                 assert_site_poses_match_model(model, solver)
 
@@ -372,8 +374,11 @@ class TestMuJoCoSiteExport(unittest.TestCase):
         site_pos = mjw_model.site_pos.numpy()[0, 0]  # First world, first site
         np.testing.assert_allclose(site_pos[:3], [0.5, 0.3, 0.1], atol=1e-5)
         np.testing.assert_allclose(solver.mjw_data.site_xpos.numpy()[0, 0], solver.mj_data.site_xpos[0], atol=1e-6)
+        q = solver.mjw_data.site_xquat.numpy()[0, 0]
         np.testing.assert_allclose(
-            solver.mjw_data.site_xmat.numpy()[0, 0], solver.mj_data.site_xmat[0].reshape(3, 3), atol=1e-6
+            np.asarray(wp.quat_to_matrix(wp.quat(q[1], q[2], q[3], q[0]))).reshape(3, 3),
+            solver.mj_data.site_xmat[0].reshape(3, 3),
+            atol=1e-6,
         )
 
     def test_export_site_types(self):

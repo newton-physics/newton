@@ -6,9 +6,9 @@ newton.actuators
 
 GPU-accelerated actuator models for physics simulations.
 
-This module provides a modular library of actuator components — drives,
-clamping, motors, and input processors such as delay — that compute joint effort from simulation state and
-control targets. Components are composed into an :class:`Actuator` instance
+This module provides a modular library of actuator components — controls,
+clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
+simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
 construction.
 
@@ -27,28 +27,33 @@ construction.
    :nosignatures:
 
    Actuator
+   ActuatorControlBase
+   ActuatorControlNeuralGRU
+   ActuatorControlNeuralLSTM
+   ActuatorControlNeuralMLP
+   ActuatorControlPD
+   ActuatorControlPID
    ActuatorParsed
-   BatteryBase
-   BatteryConstantResistance
+   ActuatorSensorBase
+   ActuatorSensorEncoder
    ClampingBase
    ClampingCurrentDuty
-   ClampingDCMotor
+   ClampingEffortSpeed
    ClampingMaxEffort
    ClampingPositionBased
+   CommandInterfaceBase
+   CommandInterfaceDelay
    ComponentKind
-   DriveBase
-   DriveNeuralGRU
-   DriveNeuralLSTM
-   DriveNeuralMLP
-   DriveOutputSpace
-   DrivePD
-   DrivePID
-   InputProcessorBase
-   InputProcessorDelay
-   InputProcessorEncoder
    JointSpaceResponse
    MotorDC
+   OutputSpace
+   PowerSupplyBase
+   PowerSupplyBattery
+   PowerSupplyDCSource
    SchemaNames
+   TransmissionBase
+   TransmissionDirect
+   TransmissionFixed
 
 .. rubric:: Functions
 
@@ -56,6 +61,7 @@ construction.
    :toctree: _generated
    :signatures: long
 
+   get_actuator_schemas
    parse_actuator_prim
    register_actuator_component
 
@@ -66,5 +72,19 @@ construction.
 
    * - Name
      - Guidance
+   * - ``ClampingDCMotor``
+     - Deprecated in 1.9; use ClampingEffortSpeed instead.
    * - ``Delay``
-     - Deprecated in 1.9; use InputProcessorDelay instead.
+     - Deprecated in 1.9; use CommandInterfaceDelay instead.
+   * - ``DriveBase``
+     - Deprecated in 1.9; use ActuatorControlBase instead.
+   * - ``DriveNeuralGRU``
+     - Deprecated in 1.9; use ActuatorControlNeuralGRU instead.
+   * - ``DriveNeuralLSTM``
+     - Deprecated in 1.9; use ActuatorControlNeuralLSTM instead.
+   * - ``DriveNeuralMLP``
+     - Deprecated in 1.9; use ActuatorControlNeuralMLP instead.
+   * - ``DrivePD``
+     - Deprecated in 1.9; use ActuatorControlPD instead.
+   * - ``DrivePID``
+     - Deprecated in 1.9; use ActuatorControlPID instead.

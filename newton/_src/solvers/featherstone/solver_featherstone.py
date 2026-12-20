@@ -203,6 +203,18 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     f"Follower joint {follower} belongs to articulation {articulations[follower]}; "
                     f"reference joint {reference} belongs to articulation {articulations[reference]}."
                 )
+            # Invert the fixed mimic topology, including each independent joint
+            # as its own source. Keep source order stable for deterministic sums.
+            destinations = np.where(mimic_joints >= 0, mimic_joints, np.arange(model.joint_count))
+            source_joints = np.argsort(destinations, kind="stable")
+            source_start = np.concatenate(([0], np.cumsum(np.bincount(destinations, minlength=model.joint_count))))
+            self._mimic_source_start = wp.array(source_start, dtype=int, device=model.device)
+            self._mimic_source_joint = wp.array(source_joints, dtype=int, device=model.device)
+            self._mimic_dof_joint = wp.array(
+                np.repeat(np.arange(model.joint_count), np.diff(model.joint_qd_start.numpy())),
+                dtype=int,
+                device=model.device,
+            )
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
         if model.joint_count > 0:
             self._set_module_options(
@@ -248,6 +260,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         self._particle_f_work = (
             wp.empty((model.particle_count,), dtype=wp.vec3, device=model.device) if model.particle_count else None
         )
+        self._allocate_particle_qd_force_work()
 
         if self.use_tile_gemm and model.joint_count:
             if self.fuse_cholesky and not self._has_joint_mimics:
@@ -704,26 +717,30 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
+            particle_state = state_in
             if particle_f is not None:
+                # Particle forces see the velocity that integration imposes on kinematic particles this step.
+                particle_state = self._particle_force_state(state_in, control, dt)
+
                 # damped springs
-                eval_spring_forces(model, state_in, particle_f)
+                eval_spring_forces(model, particle_state, particle_f)
 
                 # triangle elastic and lift/drag forces
-                eval_triangle_forces(model, state_in, control, particle_f)
+                eval_triangle_forces(model, particle_state, control, particle_f)
 
                 # triangle bending
-                eval_bending_forces(model, state_in, particle_f)
+                eval_bending_forces(model, particle_state, particle_f)
 
                 # tetrahedral FEM
-                eval_tetrahedra_forces(model, state_in, control, particle_f)
+                eval_tetrahedra_forces(model, particle_state, control, particle_f)
 
                 # particle-particle interactions
-                eval_particle_contact_forces(model, state_in, particle_f)
+                eval_particle_contact_forces(model, particle_state, particle_f)
 
                 # particle shape contact for non-articulated models; articulated models run this after ID
                 # so contacts see the freshly reconstructed public COM twist.
                 if not model.joint_count:
-                    eval_particle_body_contact_forces(model, state_in, contacts, particle_f, body_f)
+                    eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
 
             # muscles
             if False:
@@ -808,7 +825,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 if particle_f is not None:
                     eval_particle_body_contact_forces(
                         model,
-                        state_in,
+                        particle_state,
                         contacts,
                         particle_f,
                         body_f,
@@ -903,12 +920,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             outputs=[body_parent_f],
                             device=model.device,
                         )
-                    # print("joint_tau:")
-                    # print(state_aug.joint_tau.numpy())
-                    # print("body_q:")
-                    # print(state_in.body_q.numpy())
-                    # print("body_qd:")
-                    # print(state_in.body_qd.numpy())
 
                     if self._mass_matrix_dirty or self._step % self.update_mass_matrix_interval == 0:
                         armature = self._effective_armature(state_aug)
@@ -1018,19 +1029,19 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             solve_H = state_aug.H
                             solve_armature = armature
                             if self._has_joint_mimics:
-                                state_aug.H_mimic.zero_()
                                 wp.launch(
                                     reduce_mimic_inertia,
-                                    dim=model.articulation_count,
+                                    dim=model.joint_dof_count,
                                     inputs=[
-                                        model.articulation_start,
-                                        model.articulation_end,
+                                        model.joint_articulation,
                                         self.articulation_H_start,
                                         self.articulation_H_rows,
                                         self.articulation_dof_start,
                                         model.joint_qd_start,
-                                        model.joint_mimic_joint,
                                         model.joint_mimic_coeffs,
+                                        self._mimic_source_start,
+                                        self._mimic_source_joint,
+                                        self._mimic_dof_joint,
                                         armature,
                                         state_aug.H,
                                     ],
@@ -1054,15 +1065,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 outputs=[state_aug.L],
                                 device=model.device,
                             )
-
-                        # print("joint_target:")
-                        # print(control.joint_target.numpy())
-                        # print("joint_tau:")
-                        # print(state_aug.joint_tau.numpy())
-                        # print("H:")
-                        # print(state_aug.H.numpy())
-                        # print("L:")
-                        # print(state_aug.L.numpy())
                         self._mass_matrix_dirty = False
                         # the solve below (and any skipped-interval step) reads the
                         # matrices this chain run produced; remember where they live
@@ -1079,16 +1081,16 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     if self._has_joint_mimics:
                         solve_H = self._mass_scratch_holder.H_mimic
                         solve_armature = self.joint_armature_zero
-                        state_aug.joint_tau_mimic.zero_()
                         wp.launch(
                             reduce_mimic_forces,
-                            dim=model.articulation_count,
+                            dim=model.joint_dof_count,
                             inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
+                                model.joint_articulation,
                                 model.joint_qd_start,
-                                model.joint_mimic_joint,
                                 model.joint_mimic_coeffs,
+                                self._mimic_source_start,
+                                self._mimic_source_joint,
+                                self._mimic_dof_joint,
                                 state_aug.joint_tau,
                             ],
                             outputs=[state_aug.joint_tau_mimic],

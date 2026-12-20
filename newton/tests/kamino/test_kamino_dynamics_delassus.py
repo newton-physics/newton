@@ -902,6 +902,8 @@ class TestDelassusOperatorSparse(NewtonTestCase):
     ):
         """Checks that a sparse Delassus operator represents the correct matrix."""
         rng = np.random.default_rng(seed=self.seed)
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
 
         def run_check(use_regularization: bool, use_preconditioner: bool):
             # Extract Jacobians as numpy arrays
@@ -996,6 +998,8 @@ class TestDelassusOperatorSparse(NewtonTestCase):
     ):
         """Checks the different matrix-vector products provided by the sparse Delassus operator."""
         rng = np.random.default_rng(seed=self.seed)
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
 
         def run_check(use_regularization: bool, use_preconditioner: bool, mask_worlds: bool):
             delassus_sizes = data.info.num_total_cts.numpy()
@@ -1152,6 +1156,9 @@ class TestDelassusOperatorSparse(NewtonTestCase):
         jacobians: SparseSystemJacobians,
     ):
         """Check the diagonal extraction routine of the sparse Delassus operator."""
+        # Write the joint compliances, as the dual problem does
+        delassus.bound_joint_compliance()
+
         # Extract Jacobians as numpy arrays
         J_cts_np = jacobians._J_cts.bsm.numpy()
 

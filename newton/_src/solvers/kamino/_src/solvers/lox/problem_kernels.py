@@ -14,6 +14,7 @@ from functools import cache
 
 import warp as wp
 
+from ......geometry.heightfield_recovery import heightfield_recovery_speed
 from ...core.joints import D6JointAxes, JointActuationType, JointCorrectionMode, JointDoFType
 from ...core.math import compute_body_pose_update_with_logmap, contact_wrench_matrix_from_points
 from ...core.types import mat36f, mat66f, vec6f
@@ -65,7 +66,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -459,6 +460,8 @@ def _load_contacts(
     contacts_model_max: wp.int32,
     contacts_wid: wp.array[wp.int32],
     contacts_cid: wp.array[wp.int32],
+    contacts_gid: wp.array[wp.vec2i],
+    shape_types: wp.array[wp.int32],
     contacts_bid_AB: wp.array[wp.vec2i],
     contacts_position_A: wp.array[wp.vec3f],
     contacts_position_B: wp.array[wp.vec3f],
@@ -530,6 +533,8 @@ def _load_contacts(
     if bid_b_global >= 0:
         velocity_previous += b_jacobian @ body_velocity_begin[bid_b_global]
     gap = contacts_gapfunc[cid][3]
+    gids = contacts_gid[cid]
+    recovery_speed = heightfield_recovery_speed(shape_types, gids[0], gids[1])
     material = contacts_material[cid]
     dt = model_time_dt[wid]
     stiffness = wp.float32(0.0)
@@ -544,7 +549,7 @@ def _load_contacts(
     normal_bias = wp.float32(0.0)
     if stiffness > 0.0:
         fraction = compute_contact_recovery_fraction(stiffness, damping, dt)
-        normal_bias = compute_contact_penetration_bias(gap, dt, fraction)
+        normal_bias = wp.max(-recovery_speed, compute_contact_penetration_bias(gap, dt, fraction))
         normal_bias -= compute_contact_velocity_target(
             wp.max(gap, 0.0), velocity_previous[2], 0.0, dt, stabilization_fraction, dead_zone
         )
@@ -554,9 +559,11 @@ def _load_contacts(
     elif use_restitution:
         # The in-kernel restitution replaces the static restitution target; the
         # bias then only recovers penetration.
-        normal_bias = compute_contact_penetration_bias(gap, dt, stabilization_fraction)
+        normal_bias = wp.max(-recovery_speed, compute_contact_penetration_bias(gap, dt, stabilization_fraction))
         restitution[destination] = wp.vec4f(gap, velocity_previous[2], material[1], dt)
     else:
+        if stabilization_fraction > 0.0:
+            gap = wp.max(gap, -recovery_speed * dt / stabilization_fraction)
         normal_bias = -compute_contact_velocity_target(
             gap, velocity_previous[2], material[1], dt, stabilization_fraction, dead_zone
         )
@@ -641,11 +648,11 @@ def _load_dynamic_rows(
     sparse_jacobian_data: wp.array[vec6f],
     sparse_dof_jacobian_data: wp.array[vec6f],
     data_joints_m_j: wp.array[wp.float32],
-    data_joints_dq_b_j: wp.array[wp.float32],
+    data_joints_h_j: wp.array[wp.float32],
     dynamic_effort_index: wp.array[wp.int32],
     effort_value_index: wp.array[wp.int32],
-    data_joints_inv_m_a: wp.array[wp.float32],
-    data_joints_dq_b_a: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
+    data_joints_h_a: wp.array[wp.float32],
     model_joints_a_j: wp.array[wp.float32],
     model_joints_k_p_j: wp.array[wp.float32],
     model_joints_dof_act_types: wp.array[wp.int32],
@@ -674,21 +681,23 @@ def _load_dynamic_rows(
         jacobian_b[row] = _load_sparse_jacobian_row(sparse_b_index[row], sparse_jacobian_data)
     source = value_index[row]
     dof = dof_index[row]
+    # NOTE: Read the inertias and momenta, since the dual problem built for the solution
+    # metrics overwrites the compliances and velocity biases with bounded values
     inertia = wp.float32(0.0)
-    velocity = wp.float32(0.0)
+    momentum = wp.float32(0.0)
     if source >= 0:
         inertia = data_joints_m_j[source]
-        velocity = data_joints_dq_b_j[source]
+        momentum = data_joints_h_j[source]
     bounded = dynamic_effort_index[row]
     if bounded >= 0:
         effort_source = effort_value_index[bounded]
-        actuator_inverse_inertia = data_joints_inv_m_a[effort_source]
-        if actuator_inverse_inertia > 0.0:
-            actuator_inertia = 1.0 / actuator_inverse_inertia
-            velocity = (inertia * velocity + actuator_inertia * data_joints_dq_b_a[effort_source]) / (
-                inertia + actuator_inertia
-            )
+        actuator_inertia = data_joints_m_a[effort_source]
+        if actuator_inertia > 0.0:
+            momentum += data_joints_h_a[effort_source]
             inertia += actuator_inertia
+    velocity = wp.float32(0.0)
+    if inertia > 0.0:
+        velocity = momentum / inertia
     effective_inertia[row] = inertia
     mode = model_joints_dof_act_types[dof]
     free_velocity[row] = velocity
@@ -702,8 +711,9 @@ def _load_dynamic_rows(
             or mode == JointActuationType.POSITION_VELOCITY_FORCE
         ):
             gradient = model_joints_k_d_j[dof] + dt * model_joints_k_p_j[dof]
-        beta = inertia * velocity
-        effort_intercept[bounded] = (beta - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[dof]
+        effort_intercept[bounded] = (momentum - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[
+            dof
+        ]
         effort_slope[bounded] = gradient
         effort_impulse_bound[bounded] = dt * model_joints_tau_j_max[dof]
 
