@@ -1753,9 +1753,10 @@ imported when loading an MJCF or USD asset into Newton, and that
 - **Model composition** (``<attach>`` with ``<model>`` assets, ``<replicate>``)
   — not expanded by the MJCF importer, which logs a warning and skips the
   bodies they would add. Compose assets in Newton instead: pass
-  ``parent_body`` to :meth:`~newton.ModelBuilder.add_mjcf`, or use
-  :meth:`~newton.ModelBuilder.add_builder` and
-  :meth:`~newton.ModelBuilder.replicate`.
+  ``parent_body`` to :meth:`~newton.ModelBuilder.add_mjcf` or use
+  :meth:`~newton.ModelBuilder.add_builder` in place of ``<attach>``, and use
+  :meth:`~newton.ModelBuilder.replicate` with ``separate_worlds=False`` in
+  place of ``<replicate>``, so the copies share one world.
 - **Composite and flex** (``<composite>``, ``<flex>``, ``<flexcomp>``) —
   MuJoCo's built-in deformables are not imported, and the MJCF importer logs a
   warning when it skips a ``<flexcomp>``. Newton particles, springs,
