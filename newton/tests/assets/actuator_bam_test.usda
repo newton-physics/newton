@@ -1,0 +1,154 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Xform "Robot" (
+        prepend apiSchemas = ["PhysicsArticulationRootAPI"]
+    )
+    {
+        def Xform "Base" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            float physics:mass = 1.0
+        }
+
+        def Xform "Thigh" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            float physics:mass = 1.0
+        }
+
+        def Xform "Foot" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            float physics:mass = 1.0
+        }
+
+        def Xform "Toe" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            float physics:mass = 1.0
+        }
+
+        def PhysicsFixedJoint "root"
+        {
+            rel physics:body1 = </World/Robot/Base>
+        }
+
+        def PhysicsRevoluteJoint "knee"
+        {
+            rel physics:body0 = </World/Robot/Base>
+            rel physics:body1 = </World/Robot/Thigh>
+            uniform token physics:axis = "Z"
+        }
+
+        def PhysicsRevoluteJoint "ankle"
+        {
+            rel physics:body0 = </World/Robot/Thigh>
+            rel physics:body1 = </World/Robot/Foot>
+            uniform token physics:axis = "Z"
+        }
+
+        def PhysicsRevoluteJoint "toe"
+        {
+            rel physics:body0 = </World/Robot/Foot>
+            rel physics:body1 = </World/Robot/Toe>
+            uniform token physics:axis = "Z"
+        }
+
+        # Knee servo: duty PD + current/duty limits + DC motor + delay, on PowerSupply
+        def NewtonActuator "knee_actuator" (
+            prepend apiSchemas = [
+                "NewtonPDControlAPI",
+                "NewtonCurrentDutyClampingAPI",
+                "NewtonDCMotorAPI",
+                "NewtonActuatorDelayAPI",
+            ]
+        )
+        {
+            rel newton:targets = </World/Robot/knee>
+            rel newton:powerSupply = </World/Robot/PowerSupply>
+            uniform token newton:outputSpace = "duty"
+            float newton:kp = 0.5
+            float newton:kt = 0.6
+            float newton:resistance = 2.0
+            float newton:maxCurrent = 1.0
+            int newton:delaySteps = 2
+        }
+
+        # Ankle servo: like the knee, on PowerSupply
+        def NewtonActuator "ankle_actuator" (
+            prepend apiSchemas = [
+                "NewtonPDControlAPI",
+                "NewtonCurrentDutyClampingAPI",
+                "NewtonDCMotorAPI",
+                "NewtonActuatorDelayAPI",
+            ]
+        )
+        {
+            rel newton:targets = </World/Robot/ankle>
+            rel newton:powerSupply = </World/Robot/PowerSupply>
+            uniform token newton:outputSpace = "duty"
+            float newton:kp = 0.5
+            float newton:kt = 0.6
+            float newton:resistance = 2.0
+            float newton:maxCurrent = 1.0
+            int newton:delaySteps = 2
+        }
+
+        # Toe servo: fixed supply voltage, firmware estimates that differ from the motor
+        def NewtonActuator "toe_actuator" (
+            prepend apiSchemas = [
+                "NewtonPDControlAPI",
+                "NewtonCurrentDutyClampingAPI",
+                "NewtonDCMotorAPI",
+                "NewtonActuatorDelayAPI",
+            ]
+        )
+        {
+            rel newton:targets = </World/Robot/toe>
+            uniform token newton:outputSpace = "duty"
+            float newton:kp = 0.5
+            float newton:maxCurrent = 1.0
+            float newton:maxDuty = 0.3
+            float newton:ktEstimate = 0.8
+            float newton:resistanceEstimate = 3.0
+            uniform token newton:voltageSource = "nominal"
+            float newton:voltageEstimate = 12.0
+            float newton:minVoltageEstimate = 0.5
+            float newton:kt = 0.6
+            float newton:resistance = 2.0
+            float newton:supplyVoltage = 5.0
+            int newton:delaySteps = 2
+        }
+
+        # DC source of the knee and ankle servos, without newton:busTimeConstant, which falls back to 0
+        def NewtonDCSource "PowerSupply"
+        {
+            float newton:nominalVoltage = 6.0
+            float newton:resistance = 0.5
+        }
+
+        # Battery no actuator draws from, which is not imported
+        def NewtonBattery "SpareBattery"
+        {
+            float newton:capacity = 7200
+            float[] newton:openCircuitVoltage = [18.0, 22.2, 25.2]
+            float[] newton:stateOfChargeBreakpoints = [0.0, 0.2, 1.0]
+            float newton:resistance = 0.1
+            float[] newton:polarizationResistance = [0.02]
+            float[] newton:polarizationTimeConstant = [30.0]
+            float newton:minVoltage = 18.0
+            float newton:initialStateOfCharge = 0.8
+        }
+    }
+}

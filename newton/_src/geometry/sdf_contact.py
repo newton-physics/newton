@@ -16,8 +16,10 @@ from ..geometry.sdf_texture import (
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
-from ..geometry.types import GeoType
+from ..geometry.types import GeoType, Mesh
 from ..utils.heightfield import HeightfieldData, sample_sdf_grad_heightfield, sample_sdf_heightfield
+from .broad_phase_common import check_aabb_overlap, check_aabb_sweep
+from .collision_core import sat_box_intersection
 from .contact_reduction_global import (
     GlobalContactReducerData,
     _export_and_reduce_contact_centered_two_spatial_depths,
@@ -26,7 +28,8 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
-from .utils import WARP_DETERMINISM_OFF
+from .support_function import _MESH_COPLANAR_EDGES
+from .utils import WARP_DETERMINISM_OFF, scan_with_total
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -53,15 +56,25 @@ _MESH_QUERY_MAX_DIST = 1.0e11
 # into the no-hit sentinel branch.
 _SDF_QUERY_RADIUS_SLACK = 1.01
 
-# Launch-side block size for the mesh-SDF narrow-phase kernels. Must match
-# the ``block_dim`` used in ``wp.launch_tiled`` for
-# ``mesh_sdf_collision_kernel`` and ``mesh_sdf_collision_global_reduce_kernel``.
-# Both kernels assume ``wp.block_dim() == MESH_SDF_BLOCK_DIM`` so that the
-# tile-stack capacity below correctly sizes the cooperative push overflow
-# margin. 128 threads (four resident blocks per SM at the 128-register cap)
-# measured about 8% faster than 256 threads with two blocks: the culling loop
-# barriers wait on four warps instead of eight at the same occupancy.
+# Largest block size for the mesh-SDF narrow-phase kernels. It sets the
+# launch bounds of ``mesh_sdf_collision_global_reduce_kernel`` (four blocks
+# of 128 threads per SM at the 128-register cap) and sizes the tile stack
+# below. Launches may use a smaller ``block_dim``: the stack margin only
+# needs ``wp.block_dim() <= MESH_SDF_BLOCK_DIM``.
 MESH_SDF_BLOCK_DIM = 128
+
+# Block size of the mesh-SDF launches on CUDA. One warp per block keeps the
+# same 16 resident warps per SM as four 128-thread blocks, but each warp
+# works on its own pair chunk. Small meshes (a box mesh has 18 edges per
+# side) then fill one warp instead of one warp in four, and the culling
+# loop barriers synchronize one warp instead of four. The launches use
+# ``MESH_SDF_BLOCK_DIM // MESH_SDF_CUDA_BLOCK_DIM`` times more blocks, so
+# the thread count per launch is unchanged. Meshes of a few thousand edges
+# measured up to 24 % slower with one-warp blocks at 256 worlds, so they are
+# used only when no mesh-SDF shape has more than
+# ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges.
+MESH_SDF_CUDA_BLOCK_DIM = 32
+MESH_SDF_CUDA_BLOCK_MAX_EDGES = 1024
 
 # Capacity of the cooperative edge-selection tile stack. Sized to
 # ``2 * MESH_SDF_BLOCK_DIM`` so that the inner push loop can never
@@ -194,7 +207,7 @@ def scale_sdf_result_to_world(
 
 
 @wp.func
-def _mesh_edge_is_boundary(mesh_id: wp.uint64, a: wp.vec3, b: wp.vec3) -> bool:
+def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
     """Identify uncovered edge intervals, including split seams and duplicate indices."""
     padding = 1.0e-6 * wp.max(wp.max(wp.length(a), wp.length(b)), wp.length(b - a))
     mesh = wp.mesh_get(mesh_id)
@@ -266,7 +279,7 @@ def _mesh_edge_is_boundary(mesh_id: wp.uint64, a: wp.vec3, b: wp.vec3) -> bool:
 
 
 @wp.kernel(enable_backward=False)
-def _mesh_edge_boundary_kernel(mesh_id: wp.uint64, edges: wp.array[wp.vec2i], boundary: wp.array[wp.int32]):
+def _mesh_edge_boundary_kernel(mesh_id: wp.handle, edges: wp.array[wp.vec2i], boundary: wp.array[wp.int32]):
     i = wp.tid()
     mesh = wp.mesh_get(mesh_id)
     edge = edges[i]
@@ -288,25 +301,99 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     Returns:
         Per-face boundary bits, shape [face_count], uint8.
     """
-    faces = mesh.indices.numpy().reshape(-1, 3)
+    flags, _ = _compute_mesh_edge_flags(mesh.points.numpy(), mesh.indices.numpy(), mesh, compute_seams=False)
+    return flags
+
+
+def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
+    """Append one coplanar edge mask per triangle of each distinct mesh to the support topology."""
+    packed = {}
+    for index in mesh_indices:
+        source = sources[index]
+        if not isinstance(source, Mesh):
+            continue
+        key = hash(source)
+        if key not in packed:
+            # Collision meshes normally share the boundary sweep. An explicit
+            # pair can also route a mesh that needed no boundary data.
+            if source._coplanar_edge_masks is None:
+                _, source._coplanar_edge_masks = _compute_mesh_edge_flags(
+                    source.vertices, source.indices, None, compute_seams=True
+                )
+            masks = source._coplanar_edge_masks
+            packed[key] = (-1, -1, -1, 0)
+            if np.any(masks):
+                packed[key] = (-1, -1, offset, _MESH_COPLANAR_EDGES)
+                chunks.append(masks)
+                offset += len(masks)
+        metadata[index] = packed[key]
+
+
+def _compute_mesh_edge_flags(
+    vertices: np.ndarray, indices: np.ndarray, mesh: wp.Mesh | None, *, compute_seams: bool
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Share the exact edge grouping between boundary and coplanar seam detection.
+
+    Closed meshes omit the boundary sweep by passing no Warp mesh.
+    """
+    faces = indices.reshape(-1, 3)
+    masks = np.zeros(len(faces), dtype=np.int32) if compute_seams else None
     if len(faces) == 0:
-        return np.zeros(0, dtype=np.uint8)
+        return np.zeros(0, dtype=np.uint8), masks
     # Adding zero folds -0 into +0, matching the kernels' exact position test.
-    points = np.ascontiguousarray(mesh.points.numpy() + np.float32(0.0))
+    points = np.ascontiguousarray(vertices + np.float32(0.0))
     _, position_id = np.unique(points.view(np.dtype((np.void, points.strides[0]))).ravel(), return_inverse=True)
     position_count = int(position_id.max()) + 1
     corners = position_id.reshape(-1)[faces].astype(np.int64)
-    opposite = np.array([[1, 2], [0, 2], [0, 1]])
-    slot_edges = np.sort(corners[:, opposite], axis=2).reshape(-1, 2)
-    _, first_slot, slot_edge = np.unique(
-        slot_edges[:, 0] * position_count + slot_edges[:, 1], return_index=True, return_inverse=True
-    )
-    edges = slot_edges[first_slot]
-    # Edges shared by two faces are closed. The rest, including degenerate
-    # edges, take the coverage sweep that also resolves split seams.
-    slot_face = np.repeat(np.arange(len(faces), dtype=np.int64), 3)
-    edge_faces = np.unique(slot_edge * len(faces) + slot_face) // len(faces)
-    face_count = np.bincount(edge_faces, minlength=len(edges))
+    # Slot i is the directed edge opposite vertex i.
+    opposite = np.array([[1, 2], [2, 0], [0, 1]])
+    start = corners[:, opposite[:, 0]].ravel()
+    end = corners[:, opposite[:, 1]].ravel()
+    keys = np.minimum(start, end) * position_count + np.maximum(start, end)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+    counts = np.diff(np.r_[starts, len(order)])
+    first_slot = order[starts]
+
+    if compute_seams:
+        pairs = starts[counts == 2]
+        first, second = order[pairs], order[pairs + 1]
+        a, b = first // 3, second // 3
+        v = points.astype(np.float64)
+        origin = v[faces[:, 0]]
+        ab = v[faces[:, 1]] - origin
+        ac = v[faces[:, 2]] - origin
+        normals = np.cross(ab, ac)
+        offset = v[indices.ravel()[second]] - origin[a]
+        # Baked rotations round each vertex to float32. Bound cancellation
+        # componentwise so nonuniform scaling multiplies both sides by the
+        # same absolute determinant, even for a very shallow crease.
+        volume = np.einsum("ij,ij->i", normals[a], offset)
+        extent = np.maximum(np.abs(ab), np.abs(ac))
+        bound = np.einsum("ij,ij->i", np.abs(normals[a]), np.maximum(extent[a], np.abs(offset)))
+        flat = (
+            (start[first] == end[second])
+            & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
+            & (np.abs(volume) <= 8.0 * np.finfo(np.float32).eps * bound)
+        )
+        for slots in (first[flat], second[flat]):
+            # Seam bits index the edge starting at each vertex.
+            np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3))
+    if mesh is None:
+        return None, masks
+
+    slot_edge = np.empty_like(order)
+    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
+    edges = np.column_stack((start[first_slot], end[first_slot]))
+    # Slots of the same degenerate triangle are consecutive in a stable sort.
+    # Count each face once even when two of its edges coincide.
+    face_count = counts
+    if np.any(start == end):
+        sorted_faces = order // 3
+        unique_face = np.r_[True, sorted_faces[1:] != sorted_faces[:-1]]
+        unique_face[starts] = True
+        face_count = np.add.reduceat(unique_face, starts)
     candidates = np.flatnonzero((face_count < 2) | (edges[:, 0] == edges[:, 1]))
     open_edge = np.zeros(len(edges), dtype=bool)
     if len(candidates) > 0:
@@ -324,7 +411,7 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     open_vertex = np.zeros(position_count, dtype=bool)
     open_vertex[edges[open_edge].reshape(-1)] = True
     flags = open_edge[slot_edge].reshape(-1, 3) @ np.array([1, 2, 4]) + open_vertex[corners] @ np.array([8, 16, 32])
-    return flags.astype(np.uint8)
+    return flags.astype(np.uint8), masks
 
 
 @wp.func
@@ -347,7 +434,7 @@ def _boundary_feature_bit(u: float, v: float, w: float) -> int:
 
 @wp.func
 def _query_mesh_sdf(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -376,7 +463,7 @@ def _query_mesh_sdf(
 
 @wp.func
 def sample_sdf_using_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     world_pos: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -414,7 +501,7 @@ def sample_sdf_using_mesh(
 
 @wp.func
 def sample_mesh_sdf_for_culling(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -441,7 +528,7 @@ def sample_mesh_sdf_for_culling(
 
 @wp.func
 def sample_sdf_grad_using_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     world_pos: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -507,7 +594,7 @@ def sample_sdf_grad_using_mesh(
 
 @wp.func
 def _scaled_feature_normal(
-    mesh_id: wp.uint64, witness: wp.vec3, scale: wp.vec3, extent: wp.vec3, tolerance: float
+    mesh_id: wp.handle, witness: wp.vec3, scale: wp.vec3, extent: wp.vec3, tolerance: float
 ) -> wp.vec3:
     """Sum angle-weighted incident normals at an edge or vertex in the baked metric."""
     mesh = wp.mesh_get(mesh_id)
@@ -541,7 +628,7 @@ def _scaled_feature_normal(
 
 @wp.func
 def _scaled_texture_witness(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point_local: wp.vec3,
     scale: wp.vec3,
     inv_scale: wp.vec3,
@@ -593,7 +680,7 @@ def _scaled_texture_witness(
 
 @wp.func
 def _recover_flat_texture_contact(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     texture: TextureSDFData,
     point_unscaled: wp.vec3,
     mesh_scale: wp.vec3,
@@ -603,7 +690,7 @@ def _recover_flat_texture_contact(
     boundary_start: int,
 ) -> wp.vec3:
     """Find a surface witness when an interior texture sample has no usable normal."""
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3()
 
     # A coarse interior cell can underestimate depth by much more than a
@@ -642,7 +729,7 @@ def _recover_flat_texture_contact(
 
 @wp.func
 def get_edge_from_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_edge_indices: wp.array[wp.vec2i],
     edge_range: wp.vec2i,
     mesh_scale: wp.vec3,
@@ -710,7 +797,7 @@ def _create_mesh_edge_accessor_func(use_precomputed_edge_data: bool):
 
     @wp.func
     def get_edge_from_mesh_func(
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         mesh_edge_indices: wp.array[wp.vec2i],
         mesh_edge_centers: wp.array[wp.vec4],
         mesh_edge_halves: wp.array[wp.vec4],
@@ -831,7 +918,7 @@ def _create_get_mesh_edge_bounding_sphere_func(use_precomputed_edge_data: bool):
 
     @wp.func
     def get_mesh_edge_bounding_sphere_func(
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         mesh_edge_indices: wp.array[wp.vec2i],
         mesh_edge_centers: wp.array[wp.vec4],
         edge_range: wp.vec2i,
@@ -870,6 +957,8 @@ def _create_sdf_contact_funcs(
     use_texture_sdf_only: bool,
     sample_sdf: Any,
     sample_pair: Any,
+    *,
+    return_parameter: bool = False,
 ):
     """Generate SDF contact functions with heightfield branches eliminated at compile time.
 
@@ -880,15 +969,17 @@ def _create_sdf_contact_funcs(
 
     Args:
         enable_heightfields: When False, all heightfield code paths are compiled out.
+        return_parameter: Return the edge parameter of the minimum as a fourth value.
 
     Returns:
-        The ``do_edge_sdf_collision`` function.
+        The ``do_edge_sdf_collision`` function, returning ``(distance, point, endpoint)``,
+        or ``(distance, point, endpoint, edge_parameter)`` with ``return_parameter``.
     """
 
     @wp.func
     def _sample_sdf_at_t(
         texture_sdf: TextureSDFData,
-        sdf_mesh_id: wp.uint64,
+        sdf_mesh_id: wp.handle,
         v0: wp.vec3,
         edge_dir: wp.vec3,
         tt: float,
@@ -926,7 +1017,7 @@ def _create_sdf_contact_funcs(
     @wp.func
     def do_edge_sdf_collision_func(
         texture_sdf: TextureSDFData,
-        sdf_mesh_id: wp.uint64,
+        sdf_mesh_id: wp.handle,
         v0: wp.vec3,
         v1: wp.vec3,
         midpoint_sdf: float,
@@ -938,7 +1029,7 @@ def _create_sdf_contact_funcs(
         hfd_sdf: HeightfieldData,
         elevation_data: wp.array[wp.float32],
         precision_target: float,
-    ) -> tuple[float, wp.vec3, int]:
+    ) -> tuple[float, wp.vec3, int, float]:
         """Find the deepest point on an edge relative to an SDF volume.
 
         Minimizes the SDF value along the edge parameterized as
@@ -964,7 +1055,7 @@ def _create_sdf_contact_funcs(
         and two for ``v1`` so duplicate corner contacts can honor edge ownership.
 
         Returns:
-            Tuple of (distance, contact_point, endpoint).
+            Tuple of (distance, contact_point, endpoint, edge parameter of the point).
         """
         golden = 0.3819660112501051  # (3 - sqrt(5)) / 2
         edge_dir = v1 - v0
@@ -1165,9 +1256,45 @@ def _create_sdf_contact_funcs(
 
         p = v0 + edge_dir * best_t
 
+        return best_f, p, best_endpoint, best_t
+
+    if return_parameter:
+        return do_edge_sdf_collision_func
+
+    @wp.func
+    def do_edge_sdf_collision_point_func(
+        texture_sdf: TextureSDFData,
+        sdf_mesh_id: wp.handle,
+        v0: wp.vec3,
+        v1: wp.vec3,
+        midpoint_sdf: float,
+        use_bvh_for_sdf: bool,
+        sdf_mesh_query_type: int,
+        mesh_boundary_flags: wp.array[wp.uint8],
+        sdf_boundary_start: int,
+        sdf_is_heightfield: bool,
+        hfd_sdf: HeightfieldData,
+        elevation_data: wp.array[wp.float32],
+        precision_target: float,
+    ) -> tuple[float, wp.vec3, int]:
+        best_f, p, best_endpoint, _best_t = do_edge_sdf_collision_func(
+            texture_sdf,
+            sdf_mesh_id,
+            v0,
+            v1,
+            midpoint_sdf,
+            use_bvh_for_sdf,
+            sdf_mesh_query_type,
+            mesh_boundary_flags,
+            sdf_boundary_start,
+            sdf_is_heightfield,
+            hfd_sdf,
+            elevation_data,
+            precision_target,
+        )
         return best_f, p, best_endpoint
 
-    return do_edge_sdf_collision_func
+    return do_edge_sdf_collision_point_func
 
 
 @wp.kernel(enable_backward=False)
@@ -1177,6 +1304,10 @@ def compute_mesh_mesh_edge_counts(
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
+    min_edges_per_block: int,
+    minimum_edges_per_block: wp.array[wp.int32],
     edge_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int32],
     total_num_threads: int,
@@ -1193,6 +1324,7 @@ def compute_mesh_mesh_edge_counts(
         has_hfield = (pair_encoded[0] & SHAPE_PAIR_HFIELD_BIT) != 0
         pair = wp.vec2i(pair_encoded[0] & SHAPE_PAIR_INDEX_MASK, pair_encoded[1])
         pair_edges = int(0)
+        minimum_edges = min_edges_per_block
         for mode in range(2):
             is_hfield = has_hfield and mode == 0
             shape_idx = pair[mode]
@@ -1201,6 +1333,15 @@ def compute_mesh_mesh_edge_counts(
                 pair_edges += get_edge_count(GeoType.HFIELD, wp.vec2i(-1, 0), hfd)
             else:
                 pair_edges += shape_edge_range[shape_idx][1]
+                if not has_hfield:
+                    sdf_index = shape_sdf_index[shape_idx]
+                    if sdf_index < 0 or sdf_index >= texture_sdf_table.shape[0]:
+                        minimum_edges = wp.min(minimum_edges, 64)
+                    elif texture_sdf_table[sdf_index].coarse_texture.width == 0:
+                        minimum_edges = wp.min(minimum_edges, 64)
+        # BVH edge searches are expensive enough to benefit from finer work
+        # assignment. Texture and heightfield pairs use the launch's default budget.
+        minimum_edges_per_block[i] = minimum_edges
         edge_counts[i] = wp.int32(pair_edges)
         wp.atomic_add(total_edge_count, 0, pair_edges)
 
@@ -1209,6 +1350,7 @@ def compute_mesh_mesh_edge_counts(
 def compute_block_counts_from_weights(
     total_weight_arr: wp.array[wp.int32],
     weights: wp.array[wp.int32],
+    minimum_edges_per_block: wp.array[wp.int32],
     pair_count_arr: wp.array[int],
     max_pairs: int,
     target_blocks: int,
@@ -1219,14 +1361,14 @@ def compute_block_counts_from_weights(
 
     Reads the scalar total weight to compute the adaptive
     ``weight_per_block`` threshold, then assigns each active pair a block
-    count proportional to its weight.
+    count proportional to its weight and its per-pair minimum chunk size.
     """
     pair_count = wp.min(pair_count_arr[0], max_pairs)
     for i in range(wp.tid(), pair_count, total_num_threads):
         total_weight = total_weight_arr[0]
         weight_per_block = int(total_weight)
         if target_blocks > 0 and total_weight > 0:
-            weight_per_block = wp.max(256, total_weight // target_blocks)
+            weight_per_block = wp.max(minimum_edges_per_block[i], total_weight // target_blocks)
 
         w = int(weights[i])
         if weight_per_block > 0:
@@ -1236,25 +1378,70 @@ def compute_block_counts_from_weights(
         block_counts[i] = wp.int32(blocks)
 
 
+@wp.kernel(enable_backward=False)
+def store_block_offsets_total(
+    pair_count_arr: wp.array[int],
+    max_pairs: int,
+    total: wp.array[int],
+    block_offsets: wp.array[wp.int32],
+):
+    """Store the block total after the active pairs' offsets, where the contact kernels look it up."""
+    block_offsets[wp.max(wp.min(pair_count_arr[0], max_pairs), 0)] = wp.int32(total[0])
+
+
+def scan_block_counts(
+    pair_count_arr: wp.array[int],
+    block_counts: wp.array[wp.int32],
+    block_offsets: wp.array[wp.int32],
+    scan_scratch: wp.array[wp.int64],
+    scan_total: wp.array[int],
+    device: str | None = None,
+    record_tape: bool = True,
+) -> None:
+    """Exclusively scan the active pairs' block counts into ``block_offsets``, total included.
+
+    The scan allocates nothing, so it can run inside any CUDA graph capture, including the
+    conditional bodies of a collision schedule.
+    """
+    max_pairs = block_counts.shape[0] - 1
+    scan_with_total(
+        block_counts[:max_pairs], block_offsets[:max_pairs], pair_count_arr, scan_total, scratch=scan_scratch
+    )
+    wp.launch(
+        store_block_offsets_total,
+        dim=1,
+        inputs=[pair_count_arr, max_pairs, scan_total],
+        outputs=[block_offsets],
+        device=device,
+        record_tape=record_tape,
+    )
+
+
 def compute_mesh_mesh_block_offsets_scan(
     shape_pairs_mesh_mesh: wp.array[wp.vec2i],
     shape_pairs_mesh_mesh_count: wp.array[int],
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int32],
     total_num_threads: int,
+    scan_scratch: wp.array[wp.int64],
+    scan_total: wp.array[int],
     device: str | None = None,
     record_tape: bool = True,
+    min_edges_per_block: int = 2 * MESH_SDF_BLOCK_DIM,
 ) -> None:
-    """Compute mesh-mesh block offsets using parallel kernels and array_scan.
+    """Compute mesh-mesh block offsets using parallel kernels and an allocation-free scan.
 
     Runs a three-stage parallel pipeline: per-pair edge counts and scalar
     accumulation, adaptive block counts, then an exclusive scan into
-    ``block_offsets``.
+    ``block_offsets`` (see :func:`scan_block_counts`). The default chunk size
+    is ``min_edges_per_block``; BVH pairs can use smaller chunks.
     """
     n = block_counts.shape[0]
     launch_threads = min(n, total_num_threads)
@@ -1268,6 +1455,10 @@ def compute_mesh_mesh_block_offsets_scan(
             shape_edge_range,
             shape_heightfield_index,
             heightfield_data,
+            shape_sdf_index,
+            texture_sdf_table,
+            min_edges_per_block,
+            block_offsets,  # temporary per-pair work budgets until the final scan
             block_counts,  # reuse as temp storage for edge counts
             total_edge_count,
             launch_threads,
@@ -1282,17 +1473,181 @@ def compute_mesh_mesh_block_offsets_scan(
         inputs=[
             total_edge_count,
             block_counts,  # still holds per-pair edge counts, including heightfield edges
+            block_offsets,  # per-pair minimum edges per block from the first stage
             shape_pairs_mesh_mesh_count,
             shape_pairs_mesh_mesh.shape[0],
             target_blocks,
-            block_offsets,  # reuse as temp for block counts
+            block_counts,  # each pair's block count replaces its edge count
             launch_threads,
         ],
         device=device,
         record_tape=record_tape,
     )
     # Step 3: exclusive scan of block counts → block_offsets
-    wp.utils.array_scan(block_offsets, block_offsets, inclusive=False)
+    scan_block_counts(
+        shape_pairs_mesh_mesh_count, block_counts, block_offsets, scan_scratch, scan_total, device, record_tape
+    )
+
+
+@wp.func
+def _mesh_to_sdf_transform(mesh_pose: wp.transform, sdf_pose: wp.transform) -> wp.transform:
+    """Compose the local transform without rotating large world offsets separately."""
+    sdf_rotation = wp.transform_get_rotation(sdf_pose)
+    delta = wp.transform_get_translation(mesh_pose) - wp.transform_get_translation(sdf_pose)
+    rotation = wp.quat_inverse(sdf_rotation) * wp.transform_get_rotation(mesh_pose)
+    return wp.transform(wp.quat_rotate_inv(sdf_rotation, delta), rotation)
+
+
+@wp.func
+def _mesh_bounds_overlap(
+    pose_a: wp.transform,
+    pose_b: wp.transform,
+    lower_a: wp.vec3,
+    upper_a: wp.vec3,
+    lower_b: wp.vec3,
+    upper_b: wp.vec3,
+    clearance: float,
+) -> bool:
+    relative = _mesh_to_sdf_transform(pose_a, pose_b)
+    center_a = wp.transform_point(relative, 0.5 * (lower_a + upper_a))
+    center_b = 0.5 * (lower_b + upper_b)
+    centered_a = wp.transform(center_a - center_b, wp.transform_get_rotation(relative))
+
+    # Include local offsets in the roundoff bound before the centers cancel.
+    size_a = wp.max(wp.max(wp.abs(lower_a), wp.abs(upper_a)))
+    size_b = wp.max(wp.max(wp.abs(lower_b), wp.abs(upper_b)))
+    magnitude = wp.max(size_a + size_b, wp.max(wp.abs(wp.transform_get_translation(relative))))
+    padding = wp.max(clearance, 0.0) + 2.0e-6 * wp.max(magnitude, 1.0)
+    return sat_box_intersection(
+        centered_a,
+        0.5 * (upper_a - lower_a) + wp.vec3(padding),
+        wp.transform_identity(),
+        0.5 * (upper_b - lower_b),
+    )
+
+
+@wp.func
+def _mesh_sweep_may_contact(
+    probe_pose: wp.transform,
+    target_pose: wp.transform,
+    probe_lower: wp.vec3,
+    probe_upper: wp.vec3,
+    target_lower: wp.vec3,
+    target_upper: wp.vec3,
+    displacement: wp.vec3,
+    clearance: float,
+    target_mesh: wp.handle,
+) -> bool:
+    """Check a translating unit-scale mesh bound against a closed unit-scale target."""
+    relative = _mesh_to_sdf_transform(probe_pose, target_pose)
+    center = wp.transform_point(relative, 0.5 * (probe_lower + probe_upper))
+    half = 0.5 * (probe_upper - probe_lower)
+    extent = (
+        wp.abs(wp.transform_vector(relative, wp.vec3(half[0], 0.0, 0.0)))
+        + wp.abs(wp.transform_vector(relative, wp.vec3(0.0, half[1], 0.0)))
+        + wp.abs(wp.transform_vector(relative, wp.vec3(0.0, 0.0, half[2])))
+    )
+    local_displacement = wp.quat_rotate_inv(wp.transform_get_rotation(target_pose), displacement)
+    # Bound roundoff before a local vertex offset cancels the relative origin.
+    probe_size = wp.max(wp.max(wp.abs(probe_lower), wp.abs(probe_upper)))
+    target_size = wp.max(wp.max(wp.abs(target_lower), wp.abs(target_upper)))
+    origin = wp.transform_get_translation(relative)
+    magnitude = wp.max(target_size, wp.max(wp.abs(origin) + wp.abs(local_displacement)) + 2.0 * probe_size)
+    padding = wp.max(clearance, 0.0) + 2.0e-6 * wp.max(magnitude, 1.0)
+    lower = center - extent
+    upper = center + extent
+    if check_aabb_overlap(lower, upper, padding, target_lower, target_upper, 0.0):
+        # A box that starts inside the solid need not cross a triangle.
+        return True
+    if not check_aabb_sweep(lower, upper, target_lower, target_upper, padding, local_displacement):
+        return False
+    box_lower = wp.min(lower, lower + local_displacement) - wp.vec3(padding)
+    box_upper = wp.max(upper, upper + local_displacement) + wp.vec3(padding)
+    query = wp.mesh_query_aabb(target_mesh, box_lower, box_upper)
+    face = int(0)
+    return wp.mesh_query_aabb_next(query, face)
+
+
+@lru_cache
+def _create_contact_geometry_func(
+    enable_heightfields: bool, use_texture_sdf_only: bool, use_identity_sdf_scale: bool, flat_pass: bool | None
+):
+    @wp.func
+    def contact_geometry(
+        dist_unscaled: float,
+        point_unscaled: wp.vec3,
+        texture_sdf: TextureSDFData,
+        use_bvh_for_sdf: bool,
+        sdf_is_hfield: bool,
+        hfd_sdf: HeightfieldData,
+        heightfield_elevations: wp.array[float],
+        mesh_id_sdf: wp.handle,
+        mesh_scale_sdf: wp.vec3,
+        sdf_mesh_query_type: int,
+        mesh_boundary_flags: wp.array[wp.uint8],
+        sdf_boundary_start: int,
+        sdf_scale: wp.vec3,
+        inv_sdf_scale: wp.vec3,
+        min_sdf_scale: float,
+        X_sdf_ws: wp.transform,
+    ) -> tuple[float, wp.vec3, wp.vec3, bool]:
+        """Resolve the surface witnesses once the edge search accepts a candidate."""
+        if wp.static(enable_heightfields) and sdf_is_hfield:
+            dist_unscaled, direction_unscaled = sample_sdf_grad_heightfield(
+                hfd_sdf, heightfield_elevations, point_unscaled
+            )
+        elif wp.static(not use_texture_sdf_only) and use_bvh_for_sdf:
+            dist_unscaled, direction_unscaled = sample_sdf_grad_using_mesh(
+                mesh_id_sdf,
+                point_unscaled,
+                _MESH_QUERY_MAX_DIST,
+                sdf_mesh_query_type,
+                mesh_boundary_flags,
+                sdf_boundary_start,
+            )
+        else:
+            direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
+        if wp.static(use_identity_sdf_scale):
+            dist = dist_unscaled
+            direction = direction_unscaled
+            point = point_unscaled
+        else:
+            dist, direction = scale_sdf_result_to_world(
+                dist_unscaled, direction_unscaled, sdf_scale, inv_sdf_scale, min_sdf_scale
+            )
+            point = wp.cw_mul(point_unscaled, sdf_scale)
+        flat = not sdf_is_hfield and not use_bvh_for_sdf and dist < 0.0 and wp.length_sq(direction_unscaled) < 1.0e-6
+        if wp.static(flat_pass is not False) and flat:
+            witness = _recover_flat_texture_contact(
+                mesh_id_sdf,
+                texture_sdf,
+                point_unscaled,
+                mesh_scale_sdf,
+                dist_unscaled,
+                sdf_mesh_query_type,
+                mesh_boundary_flags,
+                sdf_boundary_start,
+            )
+            if wp.length_sq(witness) > 0.0:
+                direction = witness
+                dist = -wp.length(witness)
+        point_world = wp.transform_point(X_sdf_ws, point)
+
+        direction_world = wp.transform_vector(X_sdf_ws, direction)
+        direction_len_sq = wp.length_sq(direction_world)
+        if direction_len_sq > 0.0:
+            direction_world = direction_world * _sdf_rsqrt_rn(direction_len_sq)
+        else:
+            fallback_dir = point_world - wp.transform_get_translation(X_sdf_ws)
+            fallback_len_sq = wp.length_sq(fallback_dir)
+            if fallback_len_sq > 0.0:
+                direction_world = fallback_dir * _sdf_rsqrt_rn(fallback_len_sq)
+            else:
+                direction_world = wp.vec3(0.0, 1.0, 0.0)
+
+        return dist, point_world, direction_world, flat
+
+    return contact_geometry
 
 
 @lru_cache
@@ -1350,84 +1705,12 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         enable_heightfields, use_texture_sdf_only, texture_sample_sdf_hw, _texture_sample_sdf_hw_pair
     )
     sample_clamped = _texture_sample_sdf_hw_clamped
-    sample_grad = texture_sample_sdf_grad_only_hw
     get_mesh_edge_specialized = _create_mesh_edge_accessor_func(use_precomputed_edge_data)
     get_mesh_edge_bounding_sphere_specialized = _create_get_mesh_edge_bounding_sphere_func(use_precomputed_edge_data)
 
-    @wp.func
-    def contact_geometry(
-        dist_unscaled: float,
-        point_unscaled: wp.vec3,
-        texture_sdf: TextureSDFData,
-        use_bvh_for_sdf: bool,
-        sdf_is_hfield: bool,
-        hfd_sdf: HeightfieldData,
-        heightfield_elevations: wp.array[float],
-        mesh_id_sdf: wp.uint64,
-        mesh_scale_sdf: wp.vec3,
-        sdf_mesh_query_type: int,
-        mesh_boundary_flags: wp.array[wp.uint8],
-        sdf_boundary_start: int,
-        sdf_scale: wp.vec3,
-        inv_sdf_scale: wp.vec3,
-        min_sdf_scale: float,
-        X_sdf_ws: wp.transform,
-    ) -> tuple[float, wp.vec3, wp.vec3, bool]:
-        """Resolve the surface witnesses once the edge search accepts a candidate."""
-        if wp.static(enable_heightfields) and sdf_is_hfield:
-            dist_unscaled, direction_unscaled = sample_sdf_grad_heightfield(
-                hfd_sdf, heightfield_elevations, point_unscaled
-            )
-        elif wp.static(not use_texture_sdf_only) and use_bvh_for_sdf:
-            dist_unscaled, direction_unscaled = sample_sdf_grad_using_mesh(
-                mesh_id_sdf,
-                point_unscaled,
-                _MESH_QUERY_MAX_DIST,
-                sdf_mesh_query_type,
-                mesh_boundary_flags,
-                sdf_boundary_start,
-            )
-        else:
-            direction_unscaled = wp.static(sample_grad)(texture_sdf, point_unscaled)
-        if wp.static(use_identity_sdf_scale):
-            dist = dist_unscaled
-            direction = direction_unscaled
-            point = point_unscaled
-        else:
-            dist, direction = scale_sdf_result_to_world(
-                dist_unscaled, direction_unscaled, sdf_scale, inv_sdf_scale, min_sdf_scale
-            )
-            point = wp.cw_mul(point_unscaled, sdf_scale)
-        flat = not sdf_is_hfield and not use_bvh_for_sdf and dist < 0.0 and wp.length_sq(direction_unscaled) < 1.0e-6
-        if wp.static(flat_pass is not False) and flat:
-            witness = _recover_flat_texture_contact(
-                mesh_id_sdf,
-                texture_sdf,
-                point_unscaled,
-                mesh_scale_sdf,
-                dist_unscaled,
-                sdf_mesh_query_type,
-                mesh_boundary_flags,
-                sdf_boundary_start,
-            )
-            if wp.length_sq(witness) > 0.0:
-                direction = witness
-                dist = -wp.length(witness)
-        point_world = wp.transform_point(X_sdf_ws, point)
-
-        direction_world = wp.transform_vector(X_sdf_ws, direction)
-        direction_len_sq = wp.length_sq(direction_world)
-        if direction_len_sq > 0.0:
-            direction_world = direction_world * _sdf_rsqrt_rn(direction_len_sq)
-        else:
-            fallback_dir = point_world - wp.transform_get_translation(X_sdf_ws)
-            fallback_len_sq = wp.length_sq(fallback_dir)
-            if fallback_len_sq > 0.0:
-                direction_world = fallback_dir * _sdf_rsqrt_rn(fallback_len_sq)
-            else:
-                direction_world = wp.vec3(0.0, 1.0, 0.0)
-
-        return dist, point_world, direction_world, flat
+    contact_geometry = _create_contact_geometry_func(
+        enable_heightfields, use_texture_sdf_only, use_identity_sdf_scale, flat_pass
+    )
 
     # Derive a stable module name from the factory arguments so that
     # identical configurations share the compiled CUDA kernel.  This is
@@ -1448,7 +1731,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     def mesh_sdf_collision_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         texture_sdf_table: wp.array[TextureSDFData],
         shape_sdf_index: wp.array[wp.int32],
         shape_mesh_properties: wp.array[wp.int32],
@@ -1520,7 +1803,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 mesh_id_sdf = shape_source[sdf_shape]
 
                 # Edge carriers need a mesh source unless they are heightfields.
-                if not tri_is_hfield and mesh_id_tri == wp.uint64(0):
+                if not tri_is_hfield and not mesh_id_tri:
                     continue
 
                 hfd_tri = HeightfieldData()
@@ -1541,7 +1824,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         use_bvh_for_sdf = sdf_idx < 0 or sdf_idx >= texture_sdf_table.shape[0]
                         if not use_bvh_for_sdf:
                             use_bvh_for_sdf = texture_sdf_table[sdf_idx].coarse_texture.width == 0
-                        if use_bvh_for_sdf and mesh_id_sdf == wp.uint64(0):
+                        if use_bvh_for_sdf and not mesh_id_sdf:
                             continue
 
                 scale_data_tri = shape_data[tri_shape]
@@ -1569,7 +1852,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         if not use_bvh_for_sdf and texture_sdf.scale_baked:
                             sdf_scale = wp.vec3(1.0, 1.0, 1.0)
 
-                X_mesh_to_sdf = wp.transform_multiply(wp.transform_inverse(X_sdf_ws), X_tri_ws)
+                X_mesh_to_sdf = _mesh_to_sdf_transform(X_tri_ws, X_sdf_ws)
 
                 triangle_mesh_margin = scale_data_tri[3]
                 sdf_mesh_margin = scale_data_sdf[3]
@@ -1878,7 +2161,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         texture_sdf_table: wp.array[TextureSDFData],
         shape_sdf_index: wp.array[wp.int32],
         shape_mesh_properties: wp.array[wp.int32],
@@ -1979,7 +2262,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 mesh_id_tri = shape_source[tri_shape]
                 mesh_id_sdf = shape_source[sdf_shape]
 
-                if not tri_is_hfield and mesh_id_tri == wp.uint64(0):
+                if not tri_is_hfield and not mesh_id_tri:
                     continue
 
                 hfd_tri = HeightfieldData()
@@ -1999,7 +2282,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         use_bvh_for_sdf = sdf_idx < 0 or sdf_idx >= texture_sdf_table.shape[0]
                         if not use_bvh_for_sdf:
                             use_bvh_for_sdf = texture_sdf_table[sdf_idx].coarse_texture.width == 0
-                        if use_bvh_for_sdf and mesh_id_sdf == wp.uint64(0):
+                        if use_bvh_for_sdf and not mesh_id_sdf:
                             continue
 
                 scale_data_tri = shape_data[tri_shape]
@@ -2026,7 +2309,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         if not use_bvh_for_sdf and texture_sdf.scale_baked:
                             sdf_scale = wp.vec3(1.0, 1.0, 1.0)
 
-                X_mesh_to_sdf = wp.transform_multiply(wp.transform_inverse(X_sdf_ws_search), X_tri_ws_search)
+                X_mesh_to_sdf = _mesh_to_sdf_transform(X_tri_ws_search, X_sdf_ws_search)
 
                 triangle_mesh_margin = scale_data_tri[3]
                 sdf_mesh_margin = scale_data_sdf[3]
@@ -2307,7 +2590,9 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         aabb_upper_tri,
                                         voxel_res_tri,
                                         reducer_data,
-                                        wp.static(reducer_deterministic),
+                                        # Zero stays a compile-time constant; otherwise pass the
+                                        # reducer's contact_id width.
+                                        wp.static(reducer_deterministic) * reducer_data.deterministic,
                                     )
                                     if wp.static(speculative):
                                         if dist >= inner_spatial_depth:
@@ -2336,3 +2621,757 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     wp.tile_stack_clear(edge_stack)
 
     return mesh_sdf_collision_global_reduce_kernel
+
+
+# Mesh-SDF waves: a cull kernel lists surviving edges in a fixed-size list and a
+# search kernel takes one per thread; a device loop repeats both until done.
+# Each cull warp reserves exactly a chunk's survivors and stops at the first
+# chunk that does not fit, recording its reservation in ``fill_limit``.
+# Reservations only grow, so every slot below ``fill_limit`` is written.
+
+# Edges per lane per chunk, sampled together to hide latency.
+MESH_SDF_WAVE_LANE_EDGES = 8
+MESH_SDF_WAVE_CHUNK_EDGES = 32 * MESH_SDF_WAVE_LANE_EDGES
+_wave_lane_veci = wp.types.vector(length=MESH_SDF_WAVE_LANE_EDGES, dtype=wp.int32)
+_wave_lane_vecf = wp.types.vector(length=MESH_SDF_WAVE_LANE_EDGES, dtype=wp.float32)
+
+
+@wp.struct
+class MeshSdfWaveData:
+    chunk_offsets: wp.array[wp.int32]
+    # Next chunk of each cull warp.
+    resume: wp.array[wp.int32]
+    # (mesh-mesh pair, edge << 1 | direction)
+    edge: wp.array[wp.vec2i]
+    midpoint_sdf: wp.array[float]
+    capacity: int
+    count: wp.array[wp.int32]
+    fill_limit: wp.array[wp.int32]
+    active: wp.array[wp.int32]
+    # Slots of accepted edges; their search minimum (distance, edge parameter) is stored in place.
+    hits: wp.array[wp.int32]
+    hit_count: wp.array[wp.int32]
+    hit_t: wp.array[float]
+    # Slots of flat contacts, replayed with mesh-based recovery.
+    flat: wp.array[wp.int32]
+    flat_count: wp.array[wp.int32]
+    flat_capacity: int
+
+
+@wp.struct
+class _WavePairSetup:
+    shape_a: int
+    shape_b: int
+    tri_shape: int
+    sdf_shape: int
+    mesh_id_tri: wp.uint64
+    mesh_id_sdf: wp.uint64
+    texture_sdf: TextureSDFData
+    mesh_scale_tri: wp.vec3
+    mesh_scale_sdf: wp.vec3
+    sdf_scale: wp.vec3
+    X_mesh_to_sdf: wp.transform
+    inv_sdf_scale: wp.vec3
+    min_sdf_scale: float
+    edge_radius_scale: float
+    margin_sum: float
+    gap_sum: float
+    base_gap_sum: float
+    contact_threshold: float
+
+
+@wp.func
+def _wave_find_pair(chunk_offsets: wp.array[wp.int32], pair_count: int, chunk: int) -> int:
+    lo = int(0)
+    hi = int(pair_count)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if chunk_offsets[mid + 1] <= chunk:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@lru_cache
+def _create_wave_pair_setup(use_identity_sdf_scale: bool):
+    @wp.func
+    def wave_pair_setup(
+        pair: wp.vec2i,
+        mode: int,
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+    ) -> _WavePairSetup:
+        # Must match the fused kernel's texture-SDF setup for identical contacts.
+        s = _WavePairSetup()
+        s.shape_a = pair[0]
+        s.shape_b = pair[1]
+        s.tri_shape = s.shape_a if mode == 0 else s.shape_b
+        s.sdf_shape = s.shape_b if mode == 0 else s.shape_a
+        s.mesh_id_tri = shape_source[s.tri_shape]
+        s.mesh_id_sdf = shape_source[s.sdf_shape]
+        s.texture_sdf = texture_sdf_table[shape_sdf_index[s.sdf_shape]]
+        scale_data_tri = shape_data[s.tri_shape]
+        scale_data_sdf = shape_data[s.sdf_shape]
+        s.mesh_scale_tri = wp.vec3(scale_data_tri[0], scale_data_tri[1], scale_data_tri[2])
+        s.mesh_scale_sdf = wp.vec3(scale_data_sdf[0], scale_data_sdf[1], scale_data_sdf[2])
+        if wp.static(use_identity_sdf_scale):
+            s.sdf_scale = wp.vec3(1.0, 1.0, 1.0)
+        else:
+            s.sdf_scale = s.mesh_scale_sdf
+            if s.texture_sdf.scale_baked:
+                s.sdf_scale = wp.vec3(1.0, 1.0, 1.0)
+        s.X_mesh_to_sdf = _mesh_to_sdf_transform(shape_transform[s.tri_shape], shape_transform[s.sdf_shape])
+        if wp.static(use_identity_sdf_scale):
+            s.inv_sdf_scale = wp.vec3(1.0, 1.0, 1.0)
+            s.min_sdf_scale = 1.0
+            edge_radius_scale = float(1.0)
+        else:
+            inv_sdf_scale, min_sdf_scale = safe_sdf_scale_inverse(s.sdf_scale)
+            s.inv_sdf_scale = inv_sdf_scale
+            s.min_sdf_scale = min_sdf_scale
+            edge_radius_scale = wp.max(
+                wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2])
+            )
+        m = s.mesh_scale_tri
+        s.edge_radius_scale = edge_radius_scale * wp.max(wp.max(wp.abs(m[0]), wp.abs(m[1])), wp.abs(m[2]))
+        s.margin_sum = scale_data_tri[3] + scale_data_sdf[3]
+        s.gap_sum = shape_gap[s.shape_a] + shape_gap[s.shape_b]
+        s.base_gap_sum = shape_base_gap[s.shape_a] + shape_base_gap[s.shape_b]
+        s.contact_threshold = mesh_search_envelope(s.gap_sum, s.margin_sum)
+        return s
+
+    return wave_pair_setup
+
+
+@lru_cache
+def create_mesh_sdf_wave_cull_kernel(use_precomputed_edge_data: bool, use_identity_sdf_scale: bool):
+    pair_setup = _create_wave_pair_setup(use_identity_sdf_scale)
+    get_edge_sphere = _create_get_mesh_edge_bounding_sphere_func(use_precomputed_edge_data)
+    module = f"sdf_contact_wave_cull_{use_precomputed_edge_data}_{use_identity_sdf_scale}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
+
+    @wp.kernel(enable_backward=False, module=module)
+    def mesh_sdf_wave_cull_kernel(
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+        shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+        shape_pairs_mesh_mesh_count: wp.array[int],
+        mesh_edge_indices: wp.array[wp.vec2i],
+        mesh_edge_centers: wp.array[wp.vec4],
+        shape_edge_range: wp.array[wp.vec2i],
+        wave: MeshSdfWaveData,
+    ):
+        warp, lane = wp.tid()
+        n_warps = wave.resume.shape[0]
+        pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
+        total_chunks = wave.chunk_offsets[pair_count]
+        per_warp = (total_chunks + n_warps - 1) // n_warps
+        chunk = wave.resume[warp]
+        chunk_end = wp.min((warp + 1) * per_warp, total_chunks)
+        if chunk >= chunk_end:
+            return
+        pair_idx = _wave_find_pair(wave.chunk_offsets, pair_count, chunk)
+        base_tile = wp.tile_zeros(shape=1, dtype=int, storage="shared")
+        while chunk < chunk_end:
+            while wave.chunk_offsets[pair_idx + 1] <= chunk:
+                pair_idx += 1
+            pair = shape_pairs_mesh_mesh[pair_idx]
+            local = chunk - wave.chunk_offsets[pair_idx]
+            chunks_a = (shape_edge_range[pair[0]][1] + wp.static(MESH_SDF_WAVE_CHUNK_EDGES - 1)) // wp.static(
+                MESH_SDF_WAVE_CHUNK_EDGES
+            )
+            mode = int(0)
+            if local >= chunks_a:
+                mode = 1
+                local -= chunks_a
+            setup = pair_setup(
+                pair,
+                mode,
+                shape_data,
+                shape_transform,
+                shape_source,
+                texture_sdf_table,
+                shape_sdf_index,
+                shape_gap,
+                shape_base_gap,
+            )
+            edge_range = shape_edge_range[setup.tri_shape]
+            threshold = setup.contact_threshold / setup.min_sdf_scale
+            box_lower = setup.texture_sdf.sdf_box_lower
+            box_upper = setup.texture_sdf.sdf_box_upper
+            passed = _wave_lane_veci()
+            midpoints = _wave_lane_vecf()
+            n_lane = int(0)
+            for e in range(wp.static(MESH_SDF_WAVE_LANE_EDGES)):
+                edge_idx = local * wp.static(MESH_SDF_WAVE_CHUNK_EDGES) + lane + 32 * e
+                if setup.mesh_id_tri != wp.uint64(0) and edge_idx < edge_range[1]:
+                    center, radius = get_edge_sphere(
+                        setup.mesh_id_tri,
+                        mesh_edge_indices,
+                        mesh_edge_centers,
+                        edge_range,
+                        setup.mesh_scale_tri,
+                        setup.X_mesh_to_sdf,
+                        setup.inv_sdf_scale,
+                        setup.edge_radius_scale,
+                        edge_idx,
+                    )
+                    culling_radius = radius + threshold
+                    clamped = wp.min(wp.max(center, box_lower), box_upper)
+                    aabb_dist_sq = wp.length_sq(center - clamped)
+                    if aabb_dist_sq <= culling_radius * culling_radius:
+                        diff_mag = float(0.0)
+                        if aabb_dist_sq > 0.0:
+                            diff_mag = wp.sqrt(aabb_dist_sq)
+                        midpoint_sdf = _texture_sample_sdf_hw_clamped(setup.texture_sdf, clamped, diff_mag)
+                        if midpoint_sdf <= culling_radius:
+                            passed[e] = 1
+                            midpoints[e] = midpoint_sdf
+                            n_lane += 1
+            counts = wp.tile(n_lane)
+            offsets = wp.tile_scan_exclusive(counts)
+            n = wp.tile_sum(counts)[0]
+            base = int(0)
+            if lane == 0:
+                base = wp.atomic_add(wave.count, 0, n)
+                if base + n > wave.capacity:
+                    wp.atomic_min(wave.fill_limit, 0, base)
+            wp.tile_scatter_masked(base_tile, 0, base, lane == 0)
+            base = wp.tile_extract(base_tile, 0)
+            if base + n > wave.capacity:
+                break
+            slot = base + wp.untile(offsets)
+            for e in range(wp.static(MESH_SDF_WAVE_LANE_EDGES)):
+                if passed[e] != 0:
+                    edge_idx = local * wp.static(MESH_SDF_WAVE_CHUNK_EDGES) + lane + 32 * e
+                    wave.edge[slot] = wp.vec2i(pair_idx, (edge_idx << 1) | mode)
+                    wave.midpoint_sdf[slot] = midpoints[e]
+                    slot += 1
+            chunk += 1
+        if lane == 0:
+            wave.resume[warp] = chunk
+
+    return mesh_sdf_wave_cull_kernel
+
+
+@lru_cache
+def _create_wave_search_func(use_precomputed_edge_data: bool, use_identity_sdf_scale: bool):
+    pair_setup = _create_wave_pair_setup(use_identity_sdf_scale)
+    get_mesh_edge = _create_mesh_edge_accessor_func(use_precomputed_edge_data)
+    do_edge_sdf_collision = _create_sdf_contact_funcs(
+        False, True, texture_sample_sdf_hw, _texture_sample_sdf_hw_pair, return_parameter=True
+    )
+
+    @wp.func
+    def search_listed_edge(
+        entry: wp.vec2i,
+        midpoint_sdf: float,
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_mesh_properties: wp.array[wp.int32],
+        mesh_boundary_flags: wp.array[wp.uint8],
+        shape_mesh_boundary_start: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+        shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+        heightfield_elevations: wp.array[wp.float32],
+        mesh_edge_indices: wp.array[wp.vec2i],
+        mesh_edge_centers: wp.array[wp.vec4],
+        mesh_edge_halves: wp.array[wp.vec4],
+        shape_edge_range: wp.array[wp.vec2i],
+    ) -> tuple[bool, float, float]:
+        """Return whether the edge holds a contact, its edge parameter and its unscaled distance."""
+        s = pair_setup(
+            shape_pairs_mesh_mesh[entry[0]],
+            entry[1] & 1,
+            shape_data,
+            shape_transform,
+            shape_source,
+            texture_sdf_table,
+            shape_sdf_index,
+            shape_gap,
+            shape_base_gap,
+        )
+        v0s, v1s, corner_ownership = get_mesh_edge(
+            s.mesh_id_tri,
+            mesh_edge_indices,
+            mesh_edge_centers,
+            mesh_edge_halves,
+            shape_edge_range[s.tri_shape],
+            s.mesh_scale_tri,
+            s.X_mesh_to_sdf,
+            entry[1] >> 1,
+        )
+        v0 = wp.cw_mul(v0s, s.inv_sdf_scale)
+        v1 = wp.cw_mul(v1s, s.inv_sdf_scale)
+        dist_unscaled, _point, best_endpoint, best_t = do_edge_sdf_collision(
+            s.texture_sdf,
+            s.mesh_id_sdf,
+            v0,
+            v1,
+            midpoint_sdf,
+            False,
+            resolve_mesh_sign_method(shape_mesh_properties[s.sdf_shape]),
+            mesh_boundary_flags,
+            shape_mesh_boundary_start[s.sdf_shape],
+            False,
+            HeightfieldData(),
+            heightfield_elevations,
+            mesh_sdf_contact_search_precision(s.margin_sum, s.min_sdf_scale, s.texture_sdf.voxel_radius, True),
+        )
+        dist_approx = dist_unscaled * s.min_sdf_scale
+        inner_center, inner_radius = get_edge_bounding_sphere(v0, v1)
+        inner_cull_consistent = mesh_sdf_contact_passes_inner_cull_consistency(
+            dist_approx,
+            s.margin_sum,
+            midpoint_sdf,
+            inner_center,
+            inner_radius,
+            s.texture_sdf.sdf_box_lower,
+            s.texture_sdf.sdf_box_upper,
+            s.min_sdf_scale,
+            True,
+        )
+        owns_endpoint = best_endpoint == 0 or corner_ownership == 0 or (corner_ownership & best_endpoint) != 0
+        accepted = dist_approx <= s.contact_threshold and inner_cull_consistent and owns_endpoint
+        return accepted, best_t, dist_unscaled
+
+    return search_listed_edge
+
+
+@lru_cache
+def _create_wave_contact_func(
+    speculative: bool,
+    use_precomputed_edge_data: bool,
+    use_identity_sdf_scale: bool,
+    deterministic_reduction: bool,
+    flat_pass: bool,
+):
+    reducer_deterministic = 1 if deterministic_reduction else 0
+    pair_setup = _create_wave_pair_setup(use_identity_sdf_scale)
+    get_mesh_edge = _create_mesh_edge_accessor_func(use_precomputed_edge_data)
+    contact_geometry = _create_contact_geometry_func(False, True, use_identity_sdf_scale, flat_pass)
+
+    @wp.func
+    def reduce_listed_contact(
+        entry: wp.vec2i,
+        edge_t: float,
+        dist_unscaled: float,
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_mesh_properties: wp.array[wp.int32],
+        mesh_boundary_flags: wp.array[wp.uint8],
+        shape_mesh_boundary_start: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+        shape_linear_velocity: wp.array[wp.vec3],
+        shape_angular_velocity: wp.array[wp.vec3],
+        collision_update_dt: float,
+        max_speculative_extension: float,
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
+        shape_voxel_resolution: wp.array[wp.vec3i],
+        shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+        heightfield_elevations: wp.array[wp.float32],
+        mesh_edge_indices: wp.array[wp.vec2i],
+        mesh_edge_centers: wp.array[wp.vec4],
+        mesh_edge_halves: wp.array[wp.vec4],
+        shape_edge_range: wp.array[wp.vec2i],
+        reducer_data: GlobalContactReducerData,
+    ) -> bool:
+        """Reduce the contact of an accepted edge; True for a flat contact left to the flat pass."""
+        mode = entry[1] & 1
+        edge_idx = entry[1] >> 1
+        s = pair_setup(
+            shape_pairs_mesh_mesh[entry[0]],
+            mode,
+            shape_data,
+            shape_transform,
+            shape_source,
+            texture_sdf_table,
+            shape_sdf_index,
+            shape_gap,
+            shape_base_gap,
+        )
+        v0s, v1s, _corner_ownership = get_mesh_edge(
+            s.mesh_id_tri,
+            mesh_edge_indices,
+            mesh_edge_centers,
+            mesh_edge_halves,
+            shape_edge_range[s.tri_shape],
+            s.mesh_scale_tri,
+            s.X_mesh_to_sdf,
+            edge_idx,
+        )
+        v0 = wp.cw_mul(v0s, s.inv_sdf_scale)
+        v1 = wp.cw_mul(v1s, s.inv_sdf_scale)
+        # Same expression as the search, so the point is bit-identical.
+        edge_dir = v1 - v0
+        point_unscaled = v0 + edge_dir * edge_t
+        X_tri_ws = shape_transform[s.tri_shape]
+        X_sdf_ws = shape_transform[s.sdf_shape]
+        dist, point_world, direction_world, flat = contact_geometry(
+            dist_unscaled,
+            point_unscaled,
+            s.texture_sdf,
+            False,
+            False,
+            HeightfieldData(),
+            heightfield_elevations,
+            s.mesh_id_sdf,
+            s.mesh_scale_sdf,
+            resolve_mesh_sign_method(shape_mesh_properties[s.sdf_shape]),
+            mesh_boundary_flags,
+            shape_mesh_boundary_start[s.sdf_shape],
+            s.sdf_scale,
+            s.inv_sdf_scale,
+            s.min_sdf_scale,
+            X_sdf_ws,
+        )
+        if flat != wp.static(flat_pass):
+            return flat
+        contact_normal = -direction_world if mode == 0 else direction_world
+        contact_center = point_world - 0.5 * dist * direction_world
+        position_local_tri = wp.quat_rotate_inv(
+            wp.transform_get_rotation(X_tri_ws), point_world - wp.transform_get_translation(X_tri_ws)
+        )
+        midpoint = (wp.transform_get_translation(X_tri_ws) + wp.transform_get_translation(X_sdf_ws)) * 0.5
+        inner_spatial_depth = s.margin_sum
+        inner_spatial_depth += wp.min(s.texture_sdf.voxel_radius * s.min_sdf_scale, s.base_gap_sum)
+        regular_gap = s.gap_sum
+        if wp.static(speculative):
+            regular_gap = s.base_gap_sum
+        fingerprint = (edge_idx << 2) | (mode << 1)
+        contact_id = _export_and_reduce_contact_centered_two_spatial_depths(
+            s.shape_a,
+            s.shape_b,
+            contact_center,
+            contact_normal,
+            dist,
+            fingerprint,
+            contact_center - midpoint,
+            inner_spatial_depth,
+            dist - s.margin_sum <= regular_gap,
+            position_local_tri,
+            shape_collision_aabb_lower[s.tri_shape],
+            shape_collision_aabb_upper[s.tri_shape],
+            shape_voxel_resolution[s.tri_shape],
+            reducer_data,
+            wp.static(reducer_deterministic) * reducer_data.deterministic,
+        )
+        if wp.static(speculative):
+            if dist >= inner_spatial_depth:
+                export_and_reduce_predictive_contact(
+                    s.shape_a,
+                    s.shape_b,
+                    contact_center,
+                    contact_normal,
+                    dist,
+                    s.margin_sum,
+                    0.0,
+                    0.0,
+                    fingerprint,
+                    shape_transform,
+                    shape_linear_velocity,
+                    shape_angular_velocity,
+                    collision_update_dt,
+                    max_speculative_extension,
+                    contact_id,
+                    reducer_data,
+                )
+        return False
+
+    return reduce_listed_contact
+
+
+@wp.func
+def _wave_defer_flat(wave: MeshSdfWaveData, slot: int, entry: wp.vec2i, edge_t: float, dist_unscaled: float):
+    wave.hit_t[slot] = edge_t
+    wave.midpoint_sdf[slot] = dist_unscaled
+    # Marked in place too, so that a scan finds all of them once the list overflows.
+    wave.edge[slot] = wp.vec2i(entry[0], -entry[1] - 1)
+    f = wp.atomic_add(wave.flat_count, 0, 1)
+    if f < wave.flat_capacity:
+        wave.flat[f] = slot
+
+
+@lru_cache
+def create_mesh_sdf_wave_search_kernel(
+    speculative: bool,
+    use_precomputed_edge_data: bool,
+    use_identity_sdf_scale: bool,
+    deterministic_reduction: bool,
+    split_contacts: bool,
+):
+    """Search listed edges, and reduce their contacts unless ``split_contacts`` lists them for the contact kernel.
+
+    Splitting keeps each kernel small enough to avoid register spills and instruction-cache misses on GPUs that
+    have them; where neither occurs, one kernel overlaps the search with the reduction.
+    """
+    search = _create_wave_search_func(use_precomputed_edge_data, use_identity_sdf_scale)
+    reduce_contact = _create_wave_contact_func(
+        speculative, use_precomputed_edge_data, use_identity_sdf_scale, deterministic_reduction, False
+    )
+    module = (
+        f"sdf_contact_wave_search_{speculative}_{use_precomputed_edge_data}_{use_identity_sdf_scale}_"
+        f"{deterministic_reduction}_{split_contacts}"
+    )
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
+
+    @wp.kernel(enable_backward=False, launch_bounds=(128, 4), module=module)
+    def mesh_sdf_wave_search_kernel(
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_mesh_properties: wp.array[wp.int32],
+        mesh_boundary_flags: wp.array[wp.uint8],
+        shape_mesh_boundary_start: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+        shape_linear_velocity: wp.array[wp.vec3],
+        shape_angular_velocity: wp.array[wp.vec3],
+        collision_update_dt: float,
+        max_speculative_extension: float,
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
+        shape_voxel_resolution: wp.array[wp.vec3i],
+        shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+        heightfield_elevations: wp.array[wp.float32],
+        mesh_edge_indices: wp.array[wp.vec2i],
+        mesh_edge_centers: wp.array[wp.vec4],
+        mesh_edge_halves: wp.array[wp.vec4],
+        shape_edge_range: wp.array[wp.vec2i],
+        wave: MeshSdfWaveData,
+        reducer_data: GlobalContactReducerData,
+        total_num_threads: int,
+    ):
+        tid = wp.tid()
+        n = wp.min(wp.min(wave.count[0], wave.fill_limit[0]), wave.capacity)
+        for slot in range(tid, n, total_num_threads):
+            entry = wave.edge[slot]
+            accepted, edge_t, dist_unscaled = search(
+                entry,
+                wave.midpoint_sdf[slot],
+                shape_data,
+                shape_transform,
+                shape_source,
+                texture_sdf_table,
+                shape_sdf_index,
+                shape_mesh_properties,
+                mesh_boundary_flags,
+                shape_mesh_boundary_start,
+                shape_gap,
+                shape_base_gap,
+                shape_pairs_mesh_mesh,
+                heightfield_elevations,
+                mesh_edge_indices,
+                mesh_edge_centers,
+                mesh_edge_halves,
+                shape_edge_range,
+            )
+            if accepted:
+                if wp.static(split_contacts):
+                    wave.hit_t[slot] = edge_t
+                    wave.midpoint_sdf[slot] = dist_unscaled
+                    wave.hits[wp.atomic_add(wave.hit_count, 0, 1)] = slot
+                elif reduce_contact(
+                    entry,
+                    edge_t,
+                    dist_unscaled,
+                    shape_data,
+                    shape_transform,
+                    shape_source,
+                    texture_sdf_table,
+                    shape_sdf_index,
+                    shape_mesh_properties,
+                    mesh_boundary_flags,
+                    shape_mesh_boundary_start,
+                    shape_gap,
+                    shape_base_gap,
+                    shape_linear_velocity,
+                    shape_angular_velocity,
+                    collision_update_dt,
+                    max_speculative_extension,
+                    shape_collision_aabb_lower,
+                    shape_collision_aabb_upper,
+                    shape_voxel_resolution,
+                    shape_pairs_mesh_mesh,
+                    heightfield_elevations,
+                    mesh_edge_indices,
+                    mesh_edge_centers,
+                    mesh_edge_halves,
+                    shape_edge_range,
+                    reducer_data,
+                ):
+                    _wave_defer_flat(wave, slot, entry, edge_t, dist_unscaled)
+
+    return mesh_sdf_wave_search_kernel
+
+
+@lru_cache
+def create_mesh_sdf_wave_contact_kernel(
+    speculative: bool,
+    use_precomputed_edge_data: bool,
+    use_identity_sdf_scale: bool,
+    deterministic_reduction: bool,
+    flat_pass: bool,
+):
+    """Reduce the contacts of listed hits; the ``flat_pass`` variant replays flat ones with mesh-based recovery."""
+    reduce_contact = _create_wave_contact_func(
+        speculative, use_precomputed_edge_data, use_identity_sdf_scale, deterministic_reduction, flat_pass
+    )
+    module = (
+        f"sdf_contact_wave_contact_{speculative}_{use_precomputed_edge_data}_{use_identity_sdf_scale}_"
+        f"{deterministic_reduction}_{flat_pass}"
+    )
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
+
+    @wp.kernel(enable_backward=False, module=module)
+    def mesh_sdf_wave_contact_kernel(
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        texture_sdf_table: wp.array[TextureSDFData],
+        shape_sdf_index: wp.array[wp.int32],
+        shape_mesh_properties: wp.array[wp.int32],
+        mesh_boundary_flags: wp.array[wp.uint8],
+        shape_mesh_boundary_start: wp.array[wp.int32],
+        shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
+        shape_linear_velocity: wp.array[wp.vec3],
+        shape_angular_velocity: wp.array[wp.vec3],
+        collision_update_dt: float,
+        max_speculative_extension: float,
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
+        shape_voxel_resolution: wp.array[wp.vec3i],
+        shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+        heightfield_elevations: wp.array[wp.float32],
+        mesh_edge_indices: wp.array[wp.vec2i],
+        mesh_edge_centers: wp.array[wp.vec4],
+        mesh_edge_halves: wp.array[wp.vec4],
+        shape_edge_range: wp.array[wp.vec2i],
+        wave: MeshSdfWaveData,
+        reducer_data: GlobalContactReducerData,
+        total_num_threads: int,
+    ):
+        tid = wp.tid()
+        if wp.static(flat_pass):
+            n = wave.flat_count[0]
+            scan_marks = n > wave.flat_capacity
+            if scan_marks:
+                n = wp.min(wp.min(wave.count[0], wave.fill_limit[0]), wave.capacity)
+        else:
+            n = wave.hit_count[0]
+        for k in range(tid, n, total_num_threads):
+            if wp.static(flat_pass):
+                slot = k
+                if scan_marks:
+                    if wave.edge[k][1] >= 0:
+                        continue
+                else:
+                    slot = wave.flat[k]
+            else:
+                slot = wave.hits[k]
+            entry = wave.edge[slot]
+            if entry[1] < 0:
+                entry = wp.vec2i(entry[0], -entry[1] - 1)
+            if reduce_contact(
+                entry,
+                wave.hit_t[slot],
+                wave.midpoint_sdf[slot],
+                shape_data,
+                shape_transform,
+                shape_source,
+                texture_sdf_table,
+                shape_sdf_index,
+                shape_mesh_properties,
+                mesh_boundary_flags,
+                shape_mesh_boundary_start,
+                shape_gap,
+                shape_base_gap,
+                shape_linear_velocity,
+                shape_angular_velocity,
+                collision_update_dt,
+                max_speculative_extension,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
+                shape_voxel_resolution,
+                shape_pairs_mesh_mesh,
+                heightfield_elevations,
+                mesh_edge_indices,
+                mesh_edge_centers,
+                mesh_edge_halves,
+                shape_edge_range,
+                reducer_data,
+            ):
+                _wave_defer_flat(wave, slot, entry, wave.hit_t[slot], wave.midpoint_sdf[slot])
+
+    return mesh_sdf_wave_contact_kernel
+
+
+@wp.kernel(enable_backward=False)
+def mesh_sdf_wave_chunk_counts(
+    shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+    shape_pairs_mesh_mesh_count: wp.array[int],
+    shape_edge_range: wp.array[wp.vec2i],
+    recovery: MeshRecoveryData,
+    counts: wp.array[wp.int32],
+):
+    i = wp.tid()
+    pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
+    n = int(0)
+    if i < pair_count:
+        pair = shape_pairs_mesh_mesh[i]
+        if not pair_was_recovered(recovery, pair):
+            c = MESH_SDF_WAVE_CHUNK_EDGES
+            n = (shape_edge_range[pair[0]][1] + c - 1) // c + (shape_edge_range[pair[1]][1] + c - 1) // c
+    counts[i] = n
+
+
+@wp.kernel(enable_backward=False)
+def mesh_sdf_wave_start(
+    shape_pairs_mesh_mesh: wp.array[wp.vec2i],
+    shape_pairs_mesh_mesh_count: wp.array[int],
+    wave: MeshSdfWaveData,
+):
+    w = wp.tid()
+    n_warps = wave.resume.shape[0]
+    pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
+    total_chunks = wave.chunk_offsets[pair_count]
+    per_warp = (total_chunks + n_warps - 1) // n_warps
+    wave.resume[w] = wp.min(w * per_warp, total_chunks)
+    if w == 0:
+        wave.count[0] = 0
+        wave.hit_count[0] = 0
+        wave.flat_count[0] = 0
+        wave.fill_limit[0] = wave.capacity + 1
+        wave.active[0] = wp.where(total_chunks > 0, 1, 0)
+
+
+@wp.kernel(enable_backward=False)
+def mesh_sdf_wave_advance(wave: MeshSdfWaveData):
+    wave.active[0] = wp.where(wave.fill_limit[0] <= wave.capacity, 1, 0)
+    wave.count[0] = 0
+    wave.hit_count[0] = 0
+    wave.flat_count[0] = 0
+    wave.fill_limit[0] = wave.capacity + 1

@@ -3,8 +3,6 @@
 
 """Torch-free scalar input processing helpers for RL examples."""
 
-from __future__ import annotations
-
 # Python
 import math
 

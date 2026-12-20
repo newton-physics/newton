@@ -119,7 +119,7 @@ can inherit ``model.vbd`` settings.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
-       start. Always pass it together with the gap.
+       start.
      - Visible gaps between layers are too small; see
        :ref:`vbd-margin-gap-guide`.
      - Rest neighbours beyond the topological filter push each other when it
@@ -201,19 +201,9 @@ can inherit ``model.vbd`` settings.
      - Excessive damping can slow settling after a disturbance. Rebuild the
        solver after changes.
 
-Deprecated aliases remain for one release cycle: ``particle_self_contact_radius``
-(legacy radius and margin pair) and ``particle_collision_detection_interval``
-(now the self-contact slot of the collision schedule). New code should not use them. Passing a
-margin without a gap also triggers the legacy meaning of the margin and a
-deprecation warning, so always pass both.
-
 .. _vbd-rigid-compliance:
 
-Rigid constraints use compliant ALM. The ``rigid_avbd_alpha``,
-``rigid_avbd_joint_alpha``, ``rigid_avbd_contact_alpha``, and
-``rigid_avbd_gamma`` arguments are deprecated; omit them. Scenes tuned for the
-removed legacy AVBD path need revalidation; the same settings can produce
-different behavior.
+Rigid constraints use compliant ALM.
 
 Finite stiffness permits some stretch, joint displacement, or contact
 penetration even after convergence. If deformation is larger than expected,
@@ -430,6 +420,10 @@ positive stiffness. Tune the Dahl parameters under cyclic loading and
 unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 ``dahl_tau`` sets the deformation scale over which it evolves. See the
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
+
+**Viscoelastic relaxation (experimental).** Use for cables whose force decays
+under a held deformation or that creep under a held load. Relaxing rods are
+stiffer during fast motion and can need more iterations. See :ref:`vbd-cable-relaxation`.
 
 Time step, substeps and iterations
 ``````````````````````````````````
@@ -885,19 +879,9 @@ Work through these steps in order and stop at the first one that fixes it.
    :attr:`k_mu <newton.Model.tet_materials>` for soft bodies. This is the stiffness ratio
    (:ref:`vbd-stiffness-ratio`).
 2. If not fixed, tune the self-contact damping, :attr:`~newton.Model.soft_contact_kd`,
-   and keep ``soft_contact_damping_bidirectional`` at its default ``True``.
-   This damper acts on the rate at which the distance of a contact pair
-   changes. With ``True`` it acts while the pair closes and while it opens, so the rebound
-   is damped too. With ``False`` it acts only while the pair closes and
-   leaves the rebound undamped. With that
-   closing-only damper a stack of thin layers, such as the cards in
-   ``example_cloth_poker_cards``, kept bouncing, and raising
-   :attr:`~newton.Model.soft_contact_kd` made it worse instead of better.
-   Potential artifact of ``True``: the damper also resists separation, so
-   contacts can look viscous. It can delay release, and a large damping
-   coefficient can hold a separating pair for a moment. The effect grows with
-   :attr:`~newton.Model.soft_contact_kd` relative to
-   :attr:`~newton.Model.soft_contact_ke`.
+   which acts on the rate at which the contact distance decreases. If thin layers
+   keep bouncing, as in ``example_cloth_poker_cards``, increasing the damping
+   coefficient can make the bouncing worse.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
@@ -1344,6 +1328,9 @@ before the next step:
 
 - :attr:`ModelFlags.JOINT_DOF_PROPERTIES` for rod gains in
   ``model.joint_target_ke`` or ``model.joint_target_kd``.
+- :attr:`ModelFlags.JOINT_DOF_FORCE_PROPERTIES` for rod material coefficients in
+  ``model.vbd.rod_material_*`` or joint material indices in
+  ``model.joint_rod_material``.
 - :attr:`ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES` for rod rest
   rotations in ``model.joint_rest_q``.
 - :attr:`ModelFlags.JOINT_PROPERTIES` after toggling ``model.joint_enabled``.
@@ -1469,6 +1456,10 @@ These examples demonstrate cable setup and behavior:
      - :github:`cable_bundle_hysteresis <newton/examples/cable/example_cable_bundle_hysteresis.py>`
      - Cyclic bending leaves residual curvature; compare with ``--no-dahl``
        for the elastic response.
+   * - Viscoelastic release
+     - :github:`cable_viscoelastic_release <newton/examples/vbd/example_cable_viscoelastic_release.py>`
+     - Compare the relaxing cable's tip drop with elastic controls at its equilibrium
+       and instantaneous stiffnesses. With ``--no-visco`` all three follow the same motion.
    * - Cable-driven table
      - :github:`cable_cross_slide_table <newton/examples/cable/example_cable_cross_slide_table.py>`
      - Driven pulleys move two carriages through a cable loop with wrapping

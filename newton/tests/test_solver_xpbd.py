@@ -431,6 +431,82 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
             np.testing.assert_allclose(last_q, body_q[1][0], atol=1.0e-4, err_msg="Arm moved unlike the X-axis arm")
 
 
+def test_hinge_angles_beyond_pi(test, device):
+    """Measure hinge angles within the limit range instead of within (-pi, pi]."""
+    # name: (joint type, axis, limits, initial angle, initial speed, drive target or None,
+    #        range of the final angle, or travel of a driven hinge)
+    y = (0.0, 1.0, 0.0)
+    oblique = (1.0, 1.0, 0.0)
+    unlimited = (-newton.MAXVAL, newton.MAXVAL)
+    hinges = {
+        # turning past pi into a limit beyond pi used to read as a 2 pi lower-limit violation and blow up
+        "spun into limit": ("revolute", y, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "oblique axis spun into limit": ("revolute", oblique, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "d6 spun into limit": ("d6", (0.0, 0.0, 1.0), (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "resting beyond pi": ("revolute", y, (-0.227, 3.421), 3.3, 0.0, None, (3.299, 3.301)),
+        "oblique axis at rest": ("revolute", oblique, (-0.5, 1.5), 0.0, 0.0, None, (-0.001, 0.001)),
+        "one-sided limit": ("revolute", y, (-1.0, newton.MAXVAL), -0.5, -3.0, None, (-1.02, -0.5)),
+        # an unlimited drive turns the short way through pi, not 2 pi - 0.28 rad the other way
+        "unlimited drive": ("revolute", y, unlimited, 3.0, 0.0, -3.0, 0.283),
+        # limits wider than 2 pi: the drive keeps to the range, through zero, and no allowed angle reads as a violation
+        "drive within +-185 deg": ("revolute", y, (-3.229, 3.229), -2.0, 0.0, 3.0, 5.0),
+    }
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    for joint_type, axis, (lower, upper), q0, qd0, target, _ in hinges.values():
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        drive = {"target_ke": 100.0, "target_kd": 5.0, "target_q": target} if target is not None else {}
+        if joint_type == "d6":
+            dof = newton.ModelBuilder.JointDofConfig(axis=axis, limit_lower=lower, limit_upper=upper, **drive)
+            joint = builder.add_joint_d6(-1, body, angular_axes=[dof])
+        else:
+            joint = builder.add_joint_revolute(-1, body, axis=axis, limit_lower=lower, limit_upper=upper, **drive)
+        builder.add_articulation([joint])
+        builder.joint_q[builder.joint_q_start[joint]] = q0
+        builder.joint_qd[builder.joint_qd_start[joint]] = qd0
+        joints.append(joint)
+
+    model = builder.finalize(device=device)
+    q_index = model.joint_q_start.numpy()[joints]
+    state0, state1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+
+    solver = newton.solvers.SolverXPBD(model, iterations=4, joint_linear_relaxation=0.4, joint_angular_relaxation=0.4)
+    angles = []
+    peak_speed = np.zeros(len(hinges))
+    for step in range(400):
+        solver.step(state0, state1, control, None, 1.25e-3)
+        state0, state1 = state1, state0
+        if step % 10 == 9:
+            newton.eval_ik(model, state0, joint_q, joint_qd)
+            angles.append(joint_q.numpy()[q_index])
+            peak_speed = np.maximum(peak_speed, np.linalg.norm(state0.body_qd.numpy()[:, 3:], axis=1))
+    angles = np.array(angles)
+
+    for i, (name, (_, _, _, q0, qd0, target, expected)) in enumerate(hinges.items()):
+        with test.subTest(hinge=name):
+            if target is None:
+                test.assertLessEqual(peak_speed[i], abs(qd0) * 1.01 + 1.0e-3, msg="Joint gained energy")
+                test.assertGreaterEqual(angles[-1, i], expected[0])
+                test.assertLessEqual(angles[-1, i], expected[1])
+            else:
+                travel = np.unwrap(np.concatenate(([q0], angles[:, i])))[1:] - q0
+                test.assertGreater(travel.min(), -0.05, msg="Drive turned the wrong way")
+                test.assertLess(travel.max(), expected + 0.3, msg="Drive overshot")
+                test.assertAlmostEqual(travel[-1], expected, delta=0.05)
+
+    # the same orientations on the other quaternion branch must report the same angles for limited joints
+    limited = [i for i, hinge in enumerate(hinges.values()) if hinge[2][1] - hinge[2][0] < 2.0 * np.pi]
+    body_q = state0.body_q.numpy()
+    body_q[:, 3:] *= -1.0
+    state0.body_q.assign(body_q)
+    newton.eval_ik(model, state0, joint_q, joint_qd)
+    np.testing.assert_allclose(joint_q.numpy()[q_index][limited], angles[-1, limited], atol=1.0e-4)
+
+
 def test_optional_control_and_contacts(test, device):
     """Test that XPBD accepts omitted control and contact data.
 
@@ -2757,6 +2833,135 @@ def test_xpbd_body_pair_reduction_on_curved_support(test, device):
     test.assertLess(outcomes[1][1], max(2 * outcomes[0][1], 0.01))
 
 
+def test_xpbd_material_pair_friction(test, device):
+    """Match explicit pair friction to the equivalent per-shape friction in a sliding contact."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    floor = builder.add_material("floor")
+    surface = builder.add_material("surface")
+    frictionless = builder.add_material("frictionless")
+    missing = builder.add_material("missing")
+    builder.set_material_pair(surface, floor, mu=0.25)
+    builder.set_material_pair(floor, frictionless, mu=0.0)
+    floor_shape = builder.add_ground_plane(cfg=builder.ShapeConfig(material_id=floor, mu=0.5))
+
+    cases = ((surface, 0.5), (None, 0.0), (frictionless, 0.5), (missing, 0.5), (None, 0.5), (missing, 0.25))
+    for i, (material, mu) in enumerate(cases):
+        body = builder.add_body(xform=wp.transform((2.0 * i, 0.0, 0.24), wp.quat_identity()))
+        shape = builder.add_shape_sphere(body, radius=0.25, cfg=builder.ShapeConfig(material_id=material, mu=mu))
+
+    model = builder.finalize(device=device)
+    state_in, state_out = model.state(), model.state()
+    initial_velocity = np.zeros((model.body_count, 6), dtype=np.float32)
+    initial_velocity[:, 0] = 2.0
+    state_in.body_qd.assign(initial_velocity)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    # An external contact can use -1 for a world endpoint without a shape.
+    shape0 = contacts.rigid_contact_shape0.numpy()
+    shape1 = contacts.rigid_contact_shape1.numpy()
+    shape0[(shape0 == floor_shape) & (shape1 == shape)] = -1
+    shape1[(shape1 == floor_shape) & (shape0 == shape)] = -1
+    contacts.rigid_contact_shape0.assign(shape0)
+    contacts.rigid_contact_shape1.assign(shape1)
+    for mode in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
+        with test.subTest(deterministic=mode):
+            solver = newton.solvers.SolverXPBD(model, iterations=2, deterministic=mode)
+            solver.step(state_in, state_out, None, contacts, 0.01)
+
+            velocity = state_out.body_qd.numpy()
+            test.assertLess(float(velocity[3, 0]), float(velocity[0, 0]))
+            test.assertLess(float(velocity[0, 0]), float(velocity[2, 0]))
+            test.assertAlmostEqual(float(velocity[2, 0]), 2.0, delta=1.0e-4)
+            np.testing.assert_allclose(velocity[0], velocity[1], atol=2.0e-4, rtol=0.0)
+            np.testing.assert_allclose(velocity[3], velocity[4], atol=2.0e-4, rtol=0.0)
+            np.testing.assert_allclose(velocity[1], velocity[5], atol=2.0e-4, rtol=0.0)
+
+
+def test_xpbd_material_pairs_per_world(test, device):
+    """Apply independently assigned per-world restitution to a shared floor."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    floor = builder.add_material("floor")
+    sphere = builder.add_material("sphere")
+    with test.assertRaisesRegex(ValueError, "mu_static must be at least mu"):
+        builder.set_material_pair(floor, sphere, mu=1.0, mu_static=0.0)
+    builder.set_material_pair(floor, sphere, mu=0.0, restitution=0.0)
+    builder.set_material_pair(floor, floor, restitution=0.25)
+    builder.add_ground_plane(cfg=builder.ShapeConfig(material_id=floor))
+    radius = 0.05
+    for _ in range(2):
+        builder.begin_world()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, radius), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=radius, cfg=builder.ShapeConfig(material_id=sphere))
+        builder.end_world()
+
+    model = builder.finalize(device=device, material_pairs_per_world=True)
+    test.assertEqual(model.material_pair_values.shape, (2, 2))
+    test.assertEqual(model.get_material_pair_index(sphere, sphere + (1 << 32)), -1)
+    test.assertEqual(model.get_material_pair_index(sphere, floor + 0.25), -1)
+    column = model.get_material_pair_index(sphere, floor)
+    floor_column = model.get_material_pair_index(floor, floor)
+    solver = newton.solvers.SolverXPBD(model, enable_restitution=True)
+    values = model.material_pair_values.numpy()
+    sampled_restitution = np.array([0.3, 0.7], dtype=np.float32)
+    values["restitution"][:, column] = sampled_restitution
+    model.material_pair_values.assign(values)
+    np.testing.assert_array_equal(model.material_pair_values.numpy()["restitution"][:, floor_column], 0.25)
+    np.testing.assert_array_equal(model.material_pair_values.numpy()["mu"][:, column], 0.0)
+
+    state_in, state_out = model.state(), model.state()
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[:, 2] = -10.0 * model.body_mass.numpy()
+    state_in.body_f.assign(forces)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, None, contacts, 1.0 / 60.0)
+
+    vz = state_out.body_qd.numpy()[:, 2]
+    np.testing.assert_allclose(vz, sampled_restitution / 6.0, atol=5.0e-4)
+
+
+def test_xpbd_material_pair_angular_and_static_friction(test, device):
+    """Apply each angular override to its own axis and let static friction hold a slowly sliding sphere."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    floor = builder.add_material("floor")
+    cfg = builder.ShapeConfig(
+        material_id=floor,
+        mu=0.0,
+        mu_torsional=0.0,
+        mu_rolling=0.0,
+        friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+    )
+    builder.add_ground_plane(cfg=cfg)
+    cases = ({}, {"mu_torsional": 0.5}, {"mu_rolling": 0.5}, {"mu_static": 10.0})
+    for i, overrides in enumerate(cases):
+        surface = builder.add_material(f"sphere_{i}")
+        builder.set_material_pair(floor, surface, mu=0.0, **overrides)
+        cfg.material_id = surface
+        body = builder.add_body(xform=wp.transform((2.0 * i, 0.0, 0.24), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.25, cfg=cfg)
+
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model, iterations=2)
+    state_in, state_out = model.state(), model.state()
+    velocity = np.tile([0.2, 0.0, 0.0, 0.0, 2.0, 2.0], (len(cases), 1)).astype(np.float32)
+    velocity[3, 4:] = 0.0
+    state_in.body_qd.assign(velocity)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, None, contacts, 0.01)
+
+    result = state_out.body_qd.numpy()
+    np.testing.assert_allclose(result[0, 4:], [2.0, 2.0], atol=1.0e-5)
+    test.assertAlmostEqual(float(result[1, 4]), 2.0, delta=1.0e-5)
+    test.assertLess(abs(float(result[1, 5])), 0.2)
+    test.assertLess(abs(float(result[2, 4])), 0.2)
+    test.assertAlmostEqual(float(result[2, 5]), 2.0, delta=1.0e-5)
+    test.assertLess(float(result[3, 0]), float(result[0, 0]) - 0.05)
+
+
 class TestSolverXPBD(unittest.TestCase):
     def test_restitution_is_disabled_by_default(self):
         """Keep restitution disabled by default without a deprecation warning."""
@@ -2775,6 +2980,17 @@ class TestSolverXPBD(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "JointType.ROD"):
             newton.solvers.SolverXPBD(builder.finalize(device="cpu"))
 
+
+add_function_test(TestSolverXPBD, "test_xpbd_material_pair_friction", test_xpbd_material_pair_friction, devices=devices)
+add_function_test(
+    TestSolverXPBD, "test_xpbd_material_pairs_per_world", test_xpbd_material_pairs_per_world, devices=devices
+)
+add_function_test(
+    TestSolverXPBD,
+    "test_xpbd_material_pair_angular_and_static_friction",
+    test_xpbd_material_pair_angular_and_static_friction,
+    devices=devices,
+)
 
 add_function_test(
     TestSolverXPBD,
@@ -2820,6 +3036,13 @@ add_function_test(
     TestSolverXPBD,
     "test_revolute_joint_frame_axis_does_not_change_motion",
     test_revolute_joint_frame_axis_does_not_change_motion,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverXPBD,
+    "test_hinge_angles_beyond_pi",
+    test_hinge_angles_beyond_pi,
     devices=devices,
     check_output=False,
 )

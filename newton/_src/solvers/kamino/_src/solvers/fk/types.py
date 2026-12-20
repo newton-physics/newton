@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from newton._src.solvers.kamino._src.linalg.sparse_matrix import BlockSparseMatrices
     from newton._src.solvers.kamino._src.linalg.sparse_operator import BlockSparseLinearOperators
 
+    from ...core.joints import D6JointAxes
+
 ###
 # Module interface
 ###
@@ -51,8 +53,7 @@ wp.set_module_options({"enable_backward": False})
 class FKJointDoFType(IntEnum):
     """
     Joint dof types for the FK solver, which currently differs from Kamino's main joint types
-    by the addition of the axis joint, used to regularize tie rods between two spherical joints
-    (taking out the rotation dof about their own axis).
+    by the addition of the axis joint, which removes rotation about a tie rod's own axis.
 
     Importantly, the integer value is the same for all joints not specific to FK, allowing seamless
     conversions.
@@ -69,6 +70,7 @@ class FKJointDoFType(IntEnum):
     GIMBAL = 8
     GIMBAL_LEFT_HANDED = 9
     AXIS = 10
+    D6 = 11
 
 
 class ForwardKinematicsPreconditionerType(IntEnum):
@@ -360,6 +362,9 @@ class FKJointsModel:
     Joint local frame on follower body.
     Shape of ``(num_joints_tot,)``.
     """
+
+    d6_axes: wp.array[D6JointAxes] | None = None
+    """D6 bases indexed by FK joint when the model contains a general D6 joint."""
 
     source_id: wp.array[wp.int32] | None = None
     """

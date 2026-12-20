@@ -22,6 +22,11 @@ from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisualSkinBatches
 from ..geometry.flags import ShapeFlags
 from ..geometry.inertia import _inverse_inertia_wp
+from ..geometry.materials import (
+    MaterialPairProperties,
+    MaterialPairTable,
+    material_pair_key,
+)
 from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .control import Control
@@ -70,6 +75,7 @@ _SHAPE_VARIANT_ATTRIBUTES = (
     "shape_material_kd",
     "shape_material_kf",
     "shape_material_ka",
+    "shape_material_id",
     "shape_material_mu",
     "shape_material_mu_static",
     "shape_material_restitution",
@@ -181,6 +187,28 @@ def _copy_variant_shape_kernel(
     variant_shape = shape_variant_shape[shape]
     if variant_shape >= 0:
         values[shape] = variant_values[variant_shape]
+
+
+@wp.kernel(enable_backward=False)
+def _copy_variant_material_kernel(
+    variants: wp.array[wp.int32],
+    bodies: wp.array[wp.int32],
+    body_variant_count: wp.array[wp.int32],
+    body_variant_rows: wp.array[wp.vec2i],
+    shape_variant_shape: wp.array[wp.int32],
+    variant_values: wp.array[wp.int32],
+    material_start: wp.array[wp.int32],
+    material_ids: wp.array[wp.int32],
+    values: wp.array[wp.int32],
+):
+    i, row = wp.tid()
+    body, _variant, shape = _variant_row(i, row, variants, bodies, body_variant_count, body_variant_rows)
+    if body < 0 or shape < 0:
+        return
+    variant_shape = shape_variant_shape[shape]
+    if variant_shape >= 0:
+        material = variant_values[variant_shape]
+        values[shape] = material_ids[material_start[body] + material] if material >= 0 else -1
 
 
 @wp.kernel(enable_backward=False)
@@ -416,6 +444,9 @@ class Model:
         POINT_SET = 28
         """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
+        ROD_MATERIAL = 29
+        """Experimental frequency for rod material rows (see :attr:`~newton.Model.rod_material_count`)."""
+
     @dataclass(frozen=True)
     class AttributeSpec:
         """Semantic metadata for an indexed model attribute.
@@ -501,6 +532,8 @@ class Model:
         "camera_clipping_range": AttributeSpec(AttributeFrequency.CAMERA),
         "camera_pixel_aspect_ratio": AttributeSpec(AttributeFrequency.CAMERA),
         "tendon_label": AttributeSpec(AttributeFrequency.TENDON),
+        "tendon_compliance": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
+        "tendon_damping": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_world": AttributeSpec(AttributeFrequency.TENDON, references=AttributeFrequency.WORLD),
         "tendon_start": AttributeSpec(
             AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_GUIDE, compaction_policy="start"
@@ -512,23 +545,20 @@ class Model:
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_orientation": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_initial_turns": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_axis": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
-        "tendon_segment_compliance": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_damping": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_rest_length": AttributeSpec(
+        "tendon_segment_material_length": AttributeSpec(
             AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_attachment_l_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_segment_attachment_r_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_guide_active": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_wrap_angle": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "_tendon_initialized": AttributeSpec(AttributeFrequency.TENDON),
+        "_tendon_material_failure": AttributeSpec(AttributeFrequency.TENDON),
         # particles
         "particle_q": AttributeSpec(AttributeFrequency.PARTICLE),
         "particle_qd": AttributeSpec(AttributeFrequency.PARTICLE),
@@ -593,6 +623,8 @@ class Model:
         "_body_variant_first": AttributeSpec(AttributeFrequency.BODY),
         "_body_variant_rows": AttributeSpec(AttributeFrequency.BODY),
         "_body_variant_inertia_start": AttributeSpec(AttributeFrequency.BODY),
+        "_body_variant_material_start": AttributeSpec(AttributeFrequency.BODY),
+        "_variant_material_ids": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "_shape_variant_row": AttributeSpec(AttributeFrequency.SHAPE),
         "_shape_variant_shape": AttributeSpec(AttributeFrequency.SHAPE),
         # shapes
@@ -607,6 +639,7 @@ class Model:
         "shape_material_kd": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_kf": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_ka": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_id": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_material_mu": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_mu_static": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_restitution": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
@@ -749,6 +782,12 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_rod_material": AttributeSpec(
+            AttributeFrequency.JOINT,
+            references=AttributeFrequency.ROD_MATERIAL,
+            default=-1,
+            notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -826,6 +865,8 @@ class Model:
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
+        # rod materials
+        "rod_material_label": AttributeSpec(AttributeFrequency.ROD_MATERIAL),
         # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
@@ -918,6 +959,7 @@ class Model:
         AttributeFrequency.TRIANGLE: "tri_count",
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
+        AttributeFrequency.ROD_MATERIAL: "rod_material_count",
         AttributeFrequency.TENDON: "tendon_count",
         AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
@@ -1086,6 +1128,16 @@ class Model:
         """Shape contact friction gain [N·s/m], shape [shape_count], float."""
         self.shape_material_ka: wp.array[wp.float32] | None = None
         """Shape contact adhesion distance [m], shape [shape_count], float."""
+        self.shape_material_id: wp.array[wp.int32] | None = None
+        """Indices into :attr:`material_names`, or -1 for unassigned shapes, shape [shape_count].
+
+        None when no material pair is configured, no shape or variant is assigned a material, and the
+        builder has no material ID data.
+        """
+        self.material_names: tuple[str, ...] = ()
+        """Builder-assigned contact material names, indexed by material ID."""
+        self._material_pair_table = MaterialPairTable()
+        self._material_pair_columns: dict[int, int] = {}
         self.shape_material_mu: wp.array[wp.float32] | None = None
         """Shape coefficient of friction [dimensionless], shape [shape_count], float. The dynamic (kinetic)
         coefficient for solvers that model stick-slip friction (see :attr:`shape_material_mu_static`)."""
@@ -1097,9 +1149,8 @@ class Model:
         :attr:`shape_material_mu` at finalize. The two arrays are independent afterwards: code that edits
         ``shape_material_mu`` at runtime and wants a single coefficient updates this array as well. Set via
         :attr:`ModelBuilder.ShapeConfig.mu_static` or a USD ``physics:staticFriction`` above
-        ``physics:dynamicFriction``. No built-in solver models stick-slip friction yet:
-        :class:`~newton.solvers.SolverKamino` carries the value into its material tables but its contact model
-        uses the dynamic coefficient, and the other solvers read only ``shape_material_mu``."""
+        ``physics:dynamicFriction``. Built-in solvers use :attr:`shape_material_mu` for per-shape friction.
+        XPBD supports a separate static coefficient through :ref:`Material pair friction`."""
         self.shape_material_restitution: wp.array[wp.float32] | None = None
         """Shape coefficient of restitution [dimensionless], shape [shape_count], float."""
         self.shape_material_mu_torsional: wp.array[wp.float32] | None = None
@@ -1131,14 +1182,21 @@ class Model:
 
         Body variant rows keep the source they were finalized with; :meth:`select_body_variants`
         updates :attr:`shape_type` and :attr:`shape_source_ptr` on the device only."""
-        self.shape_source_ptr: wp.array[wp.uint64] | None = None
-        """Geometry source pointers to be used inside the Warp kernels which are generated by finalizing the geometry objects, see for example :meth:`newton.Mesh.finalize`, shape [shape_count], uint64."""
+        self.shape_source_ptr: wp.array[wp.handle] | None = None
+        """Geometry source IDs in a ``wp.handle`` array of shape ``[shape_count]``.
+
+        Mesh-backed shapes store Warp mesh IDs. See :meth:`newton.Mesh.finalize`.
+        Gaussian shapes store indices into :attr:`gaussians_data`.
+        Shapes without a geometry source store zero.
+        """
 
         self._shape_support_data: wp.array[wp.vec4i] | None = None
         """Per-shape LUT, vertex-offset, and neighbor-block starts, and resolution.
 
         The final entry packs the LUT resolution in its low 16 bits and the
         strict hull-validity flag in bit 16. Zero resolution disables acceleration.
+        For triangle meshes, bit 17 marks a block of per-triangle coplanar-edge
+        masks at the neighbor-block start (AB, BC, and CA in bits 0, 1, and 2).
         """
         self._convex_support_lut: wp.array[wp.int32] | None = None
         """Packed octahedral directional seed tables shared by convex geometries."""
@@ -1153,6 +1211,7 @@ class Model:
         A verified hull's block starts with its edge count and one ``(a, b, c1, c2)``
         record per edge (vertex indices of the edge and of its two outward faces),
         followed by the CSR vertex neighbors of accelerated hulls.
+        Triangle meshes share this storage for their coplanar-edge mask blocks.
         """
         self.shape_scale: wp.array[wp.vec3] | None = None
         """Shape 3D scale, shape [shape_count], vec3."""
@@ -1362,6 +1421,10 @@ class Model:
         """Tendon names, shape (tendon_count,)."""
         self.tendon_world: wp.array[int] | None = None
         """Owning world for each tendon; -1 denotes the global world."""
+        self.tendon_compliance: wp.array[wp.float32] | None = None
+        """Axial strain per unit tension [1/N], shape (tendon_count,). Zero requests an inextensible tendon."""
+        self.tendon_damping: wp.array[wp.float32] | None = None
+        """Axial force per unit strain rate [N·s], shape (tendon_count,). Must be zero where tendon compliance is zero."""
         self.tendon_guide_count: int = 0
         """Total number of tendon guides (waypoints) across all tendons."""
         self.tendon_segment_count: int = 0
@@ -1378,6 +1441,8 @@ class Model:
         """Contact radius [m] for each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_orientation: wp.array[wp.int32] | None = None
         """Winding direction (+1 or -1) for each tendon guide, shape [tendon_guide_count], int."""
+        self.tendon_guide_initial_turns: wp.array[wp.int32] | None = None
+        """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
         """Friction coefficient [dimensionless] at each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_flags: wp.array[wp.int32] | None = None
@@ -1386,12 +1451,11 @@ class Model:
         """Local-frame offset of the cable plane center on each body [m], shape [tendon_guide_count], vec3."""
         self.tendon_guide_axis: wp.array[wp.vec3] | None = None
         """Local-frame normal of the cable plane on each body [dimensionless], shape [tendon_guide_count], vec3."""
-        self.tendon_segment_compliance: wp.array[wp.float32] | None = None
-        """Compliance [m/N] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_damping: wp.array[wp.float32] | None = None
-        """Damping [N·s/m] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_rest_length: wp.array[wp.float32] | None = None
-        """Initial rest length [m] for each tendon segment, shape [tendon_segment_count], float."""
+        self.tendon_segment_material_length: wp.array[wp.float32] | None = None
+        """Authored unstretched length [m] of each incoming tendon segment, shape [tendon_segment_count], float.
+
+        A negative value requests automatic measurement from the initial pose.
+        """
 
         self.attachment_particle_body_body: wp.array[wp.int32] | None = None
         """Rigid body indices, shape [attachment_particle_body_count], int."""
@@ -1416,8 +1480,10 @@ class Model:
         """Triangle element activations, shape [tri_count], float."""
         self.tri_materials: wp.array2d[wp.float32] | None = None
         """Triangle element materials, shape [tri_count, 5], float.
-        Components: [0] k_mu [Pa], [1] k_lambda [Pa], [2] k_damp [Pa·s], [3] k_drag [Pa·s], [4] k_lift [Pa].
-        Stored per-element; kernels multiply by rest area internally."""
+        Components: [0] k_mu [N/m], [1] k_lambda [N/m], [2] k_damp [N·s/m], [3] k_drag [kg/m³], [4] k_lift [kg/m³].
+        Stored per-element; kernels multiply by rest area internally, so ``k_mu`` and ``k_lambda`` are
+        a modulus [Pa] times the shell thickness [m]. Contrast :attr:`tet_materials`, which is
+        integrated over volume and stays in [Pa]."""
         self.tri_areas: wp.array[wp.float32] | None = None
         """Triangle element rest areas [m²], shape [tri_count], float."""
         self.tri_color: wp.array[wp.vec3] | None = None
@@ -1548,6 +1614,10 @@ class Model:
         """First variant row and row count of each body, shape [body_count, 2], int."""
         self._body_variant_inertia_start: wp.array[wp.int32] | None = None
         """Start of each body's validated mass properties in ``_variant_mass/com/inertia``, shape [body_count], int."""
+        self._body_variant_material_start: wp.array[wp.int32] | None = None
+        """Start of each body's material remapping in ``_variant_material_ids``, shape [body_count], int."""
+        self._variant_material_ids: wp.array[wp.int32] | None = None
+        """Deduplicated mappings from shared variant materials to this model's material IDs."""
         self._variant_set_labels: list[list[str]] = []
         """Variant labels of each variant set."""
         self._variant_row_shape_start: wp.array[wp.int32] | None = None
@@ -1616,6 +1686,9 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
+        self.joint_rod_material: wp.array[wp.int32] | None = None
+        """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
+        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1761,6 +1834,16 @@ class Model:
 
             num_global_joint_constraints = joint_constraint_world_start[-1] - joint_constraint_world_start[-2] + joint_constraint_world_start[0]
         """
+
+        # rod materials
+        self.rod_material_count: int = 0
+        """Number of experimental rod material rows.
+
+        :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
+        Rows carry no world index.
+        """
+        self.rod_material_label: list[str] = []
+        """Experimental material labels, shape [rod_material_count], str."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.
@@ -1983,6 +2066,54 @@ class Model:
         """Total number of actuators added with :meth:`ModelBuilder.add_actuator() <newton.ModelBuilder.add_actuator>`."""
         self.power_supplies: list[PowerSupplyBase] = []
         """List of power supply instances for this model."""
+
+    @property
+    def material_pair_values(self) -> wp.array2d[MaterialPairProperties] | None:
+        """Experimental device array of mutable rigid contact material pair values.
+
+        The array has shape [row_count, pair_count], or is None if no pair
+        was configured. By default all worlds share row zero. Finalize with
+        ``material_pairs_per_world=True`` to allocate one row per world.
+        Contacts between two global shapes use row zero. Use
+        :meth:`get_material_pair_index` to find the column for a pair, then
+        update that column in place across any set of worlds. Each negative
+        field selects the solver's usual contact behavior. Supply finite
+        float32 coefficients when updating values in place.
+        """
+        if not self._material_pair_columns:
+            return None
+        return self._material_pair_table.values
+
+    def get_material_pair_index(self, material_a: int | str, material_b: int | str) -> int:
+        """Return the column of an unordered pair in :attr:`material_pair_values`.
+
+        Accept material names or model-local IDs. This experimental method returns
+        -1 for an invalid material or unregistered pair.
+        """
+        try:
+            material_a = self.material_names.index(material_a) if isinstance(material_a, str) else material_a
+            material_b = self.material_names.index(material_b) if isinstance(material_b, str) else material_b
+        except ValueError:
+            return -1
+        if not all(
+            isinstance(value, (int, np.integer)) or wp.types.type_is_int(type(value))
+            for value in (material_a, material_b)
+        ):
+            return -1
+        material_a = int(material_a)
+        material_b = int(material_b)
+        material_count = len(self.material_names)
+        if not (0 <= material_a < material_count and 0 <= material_b < material_count):
+            return -1
+        return self._material_pair_columns.get(material_pair_key(material_a, material_b), -1)
+
+    def _set_material_pair_table(self, keys: list[int] | np.ndarray, values: np.ndarray | None) -> None:
+        table = MaterialPairTable()
+        if values is not None:
+            table.keys = wp.array(keys, dtype=wp.uint64, device=self.device)
+            table.values = wp.array(values, dtype=MaterialPairProperties, device=self.device)
+        self._material_pair_columns = {int(key): column for column, key in enumerate(keys)}
+        self._material_pair_table = table
 
     @property
     def shape_contact_pairs(self) -> wp.array[wp.vec2i] | None:
@@ -2272,9 +2403,9 @@ class Model:
         With ``backend="optix"``, builds :attr:`optix_shapes` instead, which ``backend="optix"``
         cameras and raycasts trace. It is independent of the shape BVH and is not built by
         :meth:`ModelBuilder.finalize`. Each world's shapes must stay within the cube of half-width
-        ``optix_extent`` about the origin, measured by the bounding sphere of each shape's
-        build-time bounds; a refit hides shapes that leave it and sets ``optix_shapes.out_of_cell``
-        on the device. Changing shape scales requires a rebuild. Building is several times slower than the
+        ``optix_extent`` about the centre of the world's build-time bounds, measured by the bounding
+        sphere of each shape's build-time bounds; a refit hides shapes that leave it and sets
+        ``optix_shapes.out_of_cell`` on the device. Changing shape scales requires a rebuild. Building is several times slower than the
         Warp BVH build and refitting is somewhat slower, so build once and refit each frame.
 
         Args:
@@ -2288,8 +2419,9 @@ class Model:
                 :attr:`optix_shapes` (experimental).
             optix_extent: Half-width [m] of the region each world's shapes may occupy with
                 ``backend="optix"``. Defaults to twice the farthest reach of any non-plane shape
-                from the origin at build time, and at least 1 m. Larger values leave room for
+                from its world's centre at build time, and at least 1 m. Larger values leave room for
                 motion but lower precision, since worlds are packed further apart in float32.
+                Global shapes are not limited.
 
         Raises:
             ValueError: If ``backend`` is unknown, ``bvh_constructor`` is given with ``backend="optix"``,
@@ -2520,7 +2652,8 @@ class Model:
             device=device,
         )
         enabled = enabled[: int(num_enabled.numpy()[0])]
-        transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
+        # Each world's centre follows the shape transforms.
+        transforms = wp.empty(shape_count + self.world_count, dtype=wp.transformf, device=device)
         if shape_count:
             wp.launch(
                 kernel=compute_shape_world_transforms,
@@ -2570,11 +2703,23 @@ class Model:
         radii[enabled] = np.linalg.norm(
             np.maximum(np.abs(lowers.numpy() - origins), np.abs(uppers.numpy() - origins)), axis=1
         )
-        # Planes are intersected analytically, outside the cells.
-        bounded = types[enabled] != GeoType.PLANE
-        reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
-        enabled = np.sort(enabled)
         shape_world = self.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
+        # Each world is packed about the centre of its bounds. Planes are intersected analytically,
+        # outside the cells, and global shapes keep their own coordinates.
+        packed = (types[enabled] != GeoType.PLANE) & (shape_world[enabled] >= 0)
+        packed_worlds = shape_world[enabled[packed]]
+        world_lowers = np.full((self.world_count, 3), np.inf, dtype=np.float32)
+        world_uppers = np.full((self.world_count, 3), -np.inf, dtype=np.float32)
+        np.minimum.at(world_lowers, packed_worlds, lowers.numpy()[packed])
+        np.maximum.at(world_uppers, packed_worlds, uppers.numpy()[packed])
+        occupied = world_lowers[:, 0] <= world_uppers[:, 0]
+        world_centers = np.zeros((self.world_count, 3), dtype=np.float32)
+        world_centers[occupied] = 0.5 * (world_lowers[occupied] + world_uppers[occupied])
+        transforms[shape_count:].assign(
+            np.concatenate([world_centers, np.tile([0.0, 0.0, 0.0, 1.0], (self.world_count, 1))], axis=1)
+        )
+        reach = np.abs(origins[packed] - world_centers[packed_worlds]).max(axis=1, initial=0.0) + radii[enabled[packed]]
+        enabled = np.sort(enabled)
         plane = types[enabled] == GeoType.PLANE
         instance_shapes = enabled[~plane]
         world_plane_shapes = enabled[plane & (shape_world[enabled] >= 0)]
@@ -2584,8 +2729,8 @@ class Model:
         world_planes[plane_worlds, np.arange(len(plane_worlds)) - np.searchsorted(plane_worlds, plane_worlds)] = (
             world_plane_shapes
         )
-        grid = int(np.ceil((self.world_count + 1) ** (1.0 / 3.0)))
-        while grid**3 < self.world_count + 1:
+        grid = int(np.ceil(self.world_count ** (1.0 / 3.0)))
+        while grid**3 < self.world_count:
             grid += 1
         geometry, traversables = optix.build_shape_geometry(self, enabled, types)
         shapes = optix.OptixShapes(
@@ -2601,7 +2746,7 @@ class Model:
             planes=tuple(int(si) for si in enabled[plane & (shape_world[enabled] < 0)]),
             world_planes=wp.array(world_planes, dtype=wp.int32, device=device),
             # Room for shapes to move.
-            extent=extent or max(2.0 * float(reach[bounded].max(initial=0.0)), 1.0),
+            extent=extent or max(2.0 * float(reach.max(initial=0.0)), 1.0),
             out_of_cell=wp.zeros(1, dtype=wp.int32, device=device),
             grid=grid,
             world_count=self.world_count,
@@ -2640,28 +2785,28 @@ class Model:
         if shapes.accel is not None:
             shapes.accel.refit()
 
-    def _variant_row_options(self) -> tuple[np.ndarray, np.ndarray]:
-        """Each variant row with each variant shape it can hold, on the host."""
+    def _variant_set_options(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Per variant set: its bodies' first rows, and each option's row offset and variant shape, on the host.
+
+        Every body of a set can hold each option at its first row plus the option's offset.
+        """
         table = self._variant_row_shape.numpy()
         table_start = self._variant_row_shape_start.numpy()
         body_set = self._body_variant_set
         rows = self._body_variant_rows.numpy()
         first = self._body_variant_first.numpy()
         counts = self._body_variant_count.numpy()
-        row_shapes, variant_shapes = [], []
-        for k in np.unique(body_set[body_set >= 0]).tolist():
-            bodies = np.flatnonzero(body_set == k)
-            body = bodies[0]
-            # Row offset and variant shape of every option of the set, shared by its bodies.
+        bodies = np.flatnonzero(body_set >= 0)
+        bodies = bodies[np.argsort(body_set[bodies], kind="stable")]
+        set_starts = np.flatnonzero(np.diff(body_set[bodies]))
+        set_options = []
+        for set_bodies in np.split(bodies, set_starts + 1) if len(bodies) else ():
+            body = set_bodies[0]
             entries = table[table_start[first[body]] : table_start[first[body] + counts[body]]]
             held = entries >= 0
-            options = entries[held]
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
-            row_shapes.append((rows[bodies, 0][:, None] + offsets[None]).ravel())
-            variant_shapes.append(np.tile(options, len(bodies)))
-        if not row_shapes:
-            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        return np.concatenate(row_shapes), np.concatenate(variant_shapes)
+            set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
+        return set_options
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
@@ -2811,12 +2956,14 @@ class Model:
             s.joint_qd = wp.clone(self.joint_qd, requires_grad=requires_grad)
 
         if self.tendon_count:
-            s.tendon_segment_rest_length = wp.clone(self.tendon_segment_rest_length)
+            s.tendon_segment_material_length = wp.clone(self.tendon_segment_material_length)
             s.tendon_segment_attachment_l_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)
+            s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=float, device=self.device)
             s._tendon_initialized = wp.zeros(self.tendon_count, dtype=wp.bool, device=self.device)
             s._tendon_rebaseline = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
+            s._tendon_material_failure = wp.full(self.tendon_count, wp.vec2i(0, -1), dtype=wp.vec2i, device=self.device)
 
         # attach custom attributes with assignment==STATE
         self._add_custom_attributes(s, Model.AttributeAssignment.STATE, requires_grad=requires_grad)
@@ -3076,15 +3223,23 @@ class Model:
     def _variant_copy_launches(self) -> list[wp.Launch]:
         """Recorded copies of every variant shape attribute into the variant rows, rebuilt when an
         array is replaced; :meth:`select_body_variants` sets the selection and dimension."""
-        copies = [(self._variant_shape_geometry[name], getattr(self, name)) for name in _SHAPE_VARIANT_ATTRIBUTES]
+        copies = [
+            (self._variant_shape_geometry[name], getattr(self, name))
+            for name in _SHAPE_VARIANT_ATTRIBUTES
+            if name != "shape_material_id" or self.shape_material_id is not None
+        ]
         copies.extend(self._variant_shape_custom.values())
-        key = tuple(id(array) for pair in copies for array in pair)
+        key = (
+            id(self._body_variant_material_start),
+            id(self._variant_material_ids),
+            *(id(array) for pair in copies for array in pair),
+        )
         if self._variant_copy_cache is not None and self._variant_copy_cache[0] == key:
             return self._variant_copy_cache[1]
         empty = wp.empty(0, dtype=wp.int32, device=self.device)
         launches = [
             wp.launch(
-                _copy_variant_shape_kernel,
+                _copy_variant_material_kernel if values is self.shape_material_id else _copy_variant_shape_kernel,
                 dim=(1, 1),
                 inputs=[
                     empty,
@@ -3093,6 +3248,11 @@ class Model:
                     self._body_variant_rows,
                     self._shape_variant_shape,
                     variant_values,
+                    *(
+                        [self._body_variant_material_start, self._variant_material_ids]
+                        if values is self.shape_material_id
+                        else []
+                    ),
                 ],
                 outputs=[values],
                 device=self.device,
