@@ -34,7 +34,7 @@ from newton._src.geometry.sdf_hydroelastic import (
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
-from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE
+from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
@@ -1280,7 +1280,7 @@ def _build_margin_gap_boxes(device, gaps=(0.03, 0.05), *, force_space=False):
 
     model = builder.finalize(device=device)
     if force_space:
-        model.mujoco.solref_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_MJCF_DEFAULT)
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
     return model, state, body_b
@@ -1727,6 +1727,9 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device, force_spa
     pipeline.collide(state_0, contacts)
     test.assertTrue(np.all(_get_contact_distances(contacts, model, state_0) >= 0.0))
     if force_space:
+        # Opt in after construction, before converting the first contact set.
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         # The first conversion skips both kinematic bodies. Reuse those same
         # rows after re-enabling motion, including when they later close the gap.
         model.body_flags.fill_(newton.BodyFlags.KINEMATIC)
@@ -1808,6 +1811,14 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device, force_spa
     test.assertGreater(tau, 0.0)
     test.assertTrue(np.all(refreshed[:, 0] < 0.0))
     np.testing.assert_allclose(refreshed[:, 1] / refreshed[:, 0], dt + tau, rtol=1.0e-5)
+
+    # Either shape can opt out while the same contacts are held.
+    modes = model.mujoco.solref_mode.numpy()
+    modes[0] = SOLREF_MODE_MJCF_DEFAULT
+    model.mujoco.solref_mode.assign(modes)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    solver.step(state_0, state_1, control, contacts, dt)
+    test.assertTrue(np.all(solver.mjw_data.contact.solref.numpy()[:nacon, 0] > 0.0))
 
 
 def test_reduced_vs_unreduced_contact_forces(test, device, anchor_contact=False, deterministic=False):

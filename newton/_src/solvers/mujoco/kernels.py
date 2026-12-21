@@ -10,6 +10,7 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
+from ...geometry import ShapeFlags
 from ...geometry.heightfield_recovery import heightfield_recovery_speed
 from ...geometry.inertia import _eig_inertia
 from ...geometry.sdf_planar_recovery import (
@@ -707,7 +708,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     unlimited_solref: wp.array[wp.vec2],
     contact_buffer_id: wp.int64,
     converted_set: wp.array[ConvertedContactSet],
-    hydroelastic_shape_enabled: wp.array[bool],
+    shape_flags: wp.array[wp.int32],
     is_discrete: bool,
     recovery: MeshRecoveryData,
     world_timestep: wp.array[float],
@@ -975,8 +976,15 @@ def convert_newton_contacts_to_mjwarp_kernel(
             contact_ke = rigid_contact_stiffness[tid]
             invweight = body_invweight0[worldid, mj_body_a][0] + body_invweight0[worldid, mj_body_b][0]
             use_patch_response = False
-            if hydroelastic_shape_enabled:
-                use_patch_response = hydroelastic_shape_enabled[shape_a] and hydroelastic_shape_enabled[shape_b]
+            if converted_set:
+                # Shape notifications invalidate the fast path. Read the current
+                # modes on full conversion, including during CUDA graph replay.
+                required = wp.static(ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES)
+                use_patch_response = (
+                    (shape_flags[shape_a] & shape_flags[shape_b] & required) == required
+                    and shape_mjc_solref_mode[shape_a] == SOLREF_MODE_FORCE_SPACE
+                    and shape_mjc_solref_mode[shape_b] == SOLREF_MODE_FORCE_SPACE
+                )
             if use_patch_response and contact_ke > 0.0 and invweight > 0.0:
                 h = world_timestep[worldid % world_timestep.shape[0]]
                 solref, solimp = _hydroelastic_solref(contact_ke, rigid_contact_damping[tid], invweight, h, is_discrete)

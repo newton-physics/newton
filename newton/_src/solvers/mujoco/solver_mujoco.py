@@ -5419,7 +5419,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Contact solref before the heightfield push-out limit, per source contact.
         self._contact_unlimited_solref: wp.array[wp.vec2] | None = None
         # Hydroelastic patch response; see _init_hydroelastic_patch_response.
-        self._hydroelastic_shape_enabled: wp.array[bool] | None = None
         self._converted_contact_set: wp.array[ConvertedContactSet] | None = None
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
         self._mjw_residual_m_qacc: wp.array2d[wp.float32] | None = None
@@ -6219,15 +6218,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     def _init_hydroelastic_patch_response(self):
-        """Record which shapes select the hydroelastic patch response."""
+        """Reserve timestep tracking for hydroelastic pairs that can opt in at runtime."""
         solref_mode = getattr(getattr(self.model, "mujoco", None), "solref_mode", None)
         if solref_mode is None:
             return
         required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
-        enabled = ((self.model.shape_flags.numpy() & required_flags) == required_flags) & (
-            solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
-        )
-        if np.count_nonzero(enabled) < 2:
+        hydroelastic = (self.model.shape_flags.numpy() & required_flags) == required_flags
+        if np.count_nonzero(hydroelastic) < 2:
             return
         opt = self.mjw_model.opt
         integrator = self._mujoco.mjtIntegrator
@@ -6238,6 +6235,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             integrator.mjINT_DISCRETE,
         )
         if opt.cone != self._mujoco.mjtCone.mjCONE_ELLIPTIC or opt.integrator not in supported:
+            if np.count_nonzero(hydroelastic & (solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE)) < 2:
+                return
             warnings.warn(
                 "Hydroelastic shapes select force-space mode, but the hydroelastic patch response requires "
                 "cone='elliptic' and Euler, implicit, implicitfast, or discrete integration. "
@@ -6246,7 +6245,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 stacklevel=3,
             )
             return
-        self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
         self._converted_contact_set = wp.zeros(1, dtype=ConvertedContactSet, device=self.device)
 
     def _invalidate_contact_fast_path(self):
@@ -6547,7 +6545,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._contact_unlimited_solref,
                 contacts_id,
                 self._converted_contact_set,
-                self._hydroelastic_shape_enabled,
+                model.shape_flags,
                 is_discrete,
                 recovery,
                 self.mjw_model.opt.timestep,
