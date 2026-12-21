@@ -1066,8 +1066,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             momentum correction and scales the inverse mass by 1/k.
 
             Both methods use colored strain updates followed by parallel subgrid
-            contacts with optional rigid feedback. They support P0 and P1d strain
-            and the same optional linear and Jacobi warm starts as GS. Their
+            contacts with optional rigid feedback. They support P0, P1d and
+            particle-based strain. For CUDA graph capture with particle strain,
+            specify a per-cell limit such as ``"pic8"``. Both methods accept
+            the same optional linear and Jacobi warm starts as GS. Their
             sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
             They run in a fixed host loop when CUDA conditional graphs
             are unavailable.
@@ -2013,8 +2015,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
         if any(name in _FIXED_SWEEP_SOLVERS for name in self.solver):
             _validate_fixed_sweeps(self.solver, self.max_iterations)
-            if self.strain_basis not in ("P0", "P1d"):
-                raise ValueError("TGS and IGS require P0 or P1d strain.")
+            if self.strain_basis not in ("P0", "P1d") and not re.fullmatch(r"pic(?:[1-9][0-9]*)?", self.strain_basis):
+                raise ValueError("TGS and IGS require P0, P1d or particle-based strain (pic or picN).")
             if self.collider_basis == self.velocity_basis:
                 raise ValueError("TGS and IGS require subgrid contacts, for example S2 or pic8 with Q1 velocities.")
 

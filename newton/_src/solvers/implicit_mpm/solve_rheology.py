@@ -639,7 +639,8 @@ class RheologyData:
             single shared solve.
         include_unconverged_strain: Whether the elastic strain increment
             includes the flow-rule residual of an unconverged solve.
-        interval_damping: Projected interval history weights, diagonal for P0 and block sparse for P1d.
+        interval_damping: Projected interval history weights. Diagonal for P0 and particle strain,
+            block sparse for P1d.
         plastic_volume_only: Only the trace of the plastic increment is consumed.
         mean_velocity: Mean grid velocity for advection over the step.
         has_compliance: Whether ``compliance_mat`` holds active entries, as a
