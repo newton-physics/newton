@@ -31,20 +31,21 @@ _SOLE_CENTER = wp.vec3(0.035, 0.0, -0.035)
 _HEEL = wp.vec3(-0.05, 0.0, -0.035)
 _DEFAULT_PERIOD = 38
 
-# Keep the trained coefficients grouped in _jump input order.
+# Training varied the initial pose and velocity, joint gains, mat stiffness and friction.
+# The coefficients are grouped by input in _jump.
 # fmt: off
 _DEFAULT_WEIGHTS = (
     0.04509112, 0.3462869, 0.46091932, 0.042186007, -0.09225372, 0.028963229,  # knee waveform and vertical velocity
-    0.031234814, -0.015329339, 0.023843244, -0.017038388, -0.03843018, 0.00016837873,  # hip and toe waveforms
-    3.7155666, 0.39982957, 0.31464323, -0.08455154,  # ankle pitch
-    -0.027856503, 0.008998855, -0.1531105, -0.11559381,  # hip pitch
-    1.0690655, 0.012323814, 0.8933759, -0.042461224,  # ankle roll
-    -0.82355535, -0.061224405, -0.34538314, -0.04199648,  # hip roll
-    0.15359198, -0.015351565, 0.026265845, -0.086248025,  # differential knee flexion
-    -0.15835989, -0.017272685, -0.16945112, 0.082372114,  # heading and arm swing
-    0.16412291, -0.14188136, -0.15079473, -0.024876088, -0.041246857,  # center of mass velocity
-    -0.048731226, -0.043851398, -0.009027389, -0.039501425, 0.04677885,  # heading and lateral balance
-    0.15299486, 0.012072526,  # fore-aft foot placement
+    0.027438078, -0.018638045, 0.022854047, -0.005605084, -0.040025055, -0.004247592,  # hip and toe waveforms
+    4.334005, 0.32048482, 0.21408305, -0.094804935,  # ankle pitch
+    0.03732807, -0.03277568, -0.110200875, -0.13303378,  # hip pitch
+    0.7890311, 0.009442634, 0.89210767, -0.03379502,  # ankle roll
+    -0.861864, -0.07144953, -0.16960016, -0.10024131,  # hip roll
+    0.017159488, -0.004602768, -0.01658582, -0.10558568,  # differential knee flexion
+    -0.18735093, -0.0035680055, -0.1448479, 0.08092064,  # heading and arm swing
+    0.34176, -0.10110419, -0.22719224, -0.018764334, -0.08676416,  # center of mass velocity
+    -0.022387786, -0.083891146, -0.016880792, -0.057155382, -0.08445312,  # heading and lateral balance
+    0.18078318, 0.017596032,  # fore-aft foot placement
 )
 # fmt: on
 
@@ -342,12 +343,10 @@ class Example:
         mass = model.body_mass[: scene.body_count].numpy()
         self.mass_fraction = wp.array(mass / mass.sum(), dtype=wp.float32, device=model.device)
 
-        # RUN_TO_RUN sorts rigid contacts. Foot-mat contacts use the unsorted soft-contact path.
         self.pipeline = newton.CollisionPipeline(
             model,
             soft_contact_gap=0.035,
             soft_contact_max=192 * self.world_count,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
         self.contacts = self.pipeline.contacts()
         self.solver = SolverStyle3D(
