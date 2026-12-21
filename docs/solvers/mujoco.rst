@@ -175,6 +175,14 @@ hinges is anchored at its first slide's position. None of this applies to a
 root body whose joints are replaced through ``floating``, ``base_joint`` or
 ``parent_body``.
 
+A ball joint can only be combined with other joints as a floating base: slides
+along the X, Y and Z axes of a root body, in that order, followed by a ball
+joint at the body's origin. They become one :attr:`~newton.JointType.FREE`
+joint that keeps the damping, armature and friction loss of each axis. Its
+coordinates are the world pose of the body, not the slide offsets. Limits,
+springs and actuators of these joints are skipped with a warning. Any other
+combination with a ball joint raises a :class:`ValueError`.
+
 Joint reference values (``ref``)
 --------------------------------
 

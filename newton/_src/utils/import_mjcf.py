@@ -728,6 +728,18 @@ No meeting point is computed for parallel hinge axes: it is sensitive to small c
 """
 
 
+_LIMIT_AND_SPRING_DOF_ATTRIBUTES = (
+    "mujoco:limit_margin",
+    "mujoco:solimplimit",
+    "mujoco:solreflimit",
+    "mujoco:dof_springdamper",
+    "mujoco:dof_passive_stiffness",
+    "mujoco:dof_springref",
+    "mujoco:dof_ref",
+)
+"""Custom attributes of slide and ball joints that have no meaning for a free joint."""
+
+
 def _unit_vector(vector: Any) -> np.ndarray:
     vector = np.array(vector, dtype=np.float64)
     norm = np.linalg.norm(vector)
@@ -1825,6 +1837,18 @@ def parse_mjcf(
                 f'while compiler autolimits is false; set {limited_key}="true" or "false" explicitly.'
             )
         return has_range
+
+    def is_slides_and_ball_base(joint_attribs: Sequence[dict[str, str]]) -> bool:
+        """Whether a body's joints are slides along its X, Y and Z axes, followed by a ball joint at its origin.
+
+        They can reach every pose, and their velocities are those of the body's origin, like those of a free joint.
+        """
+        if [attrib.get("type", "hinge") for attrib in joint_attribs] != ["slide", "slide", "slide", "ball"]:
+            return False
+        axes = [_unit_vector(parse_vec(attrib, "axis", (0.0, 0.0, 1.0))) for attrib in joint_attribs[:3]]
+        if not np.allclose(axes, np.eye(3), rtol=0.0, atol=_AXIS_PARALLEL_TOLERANCE):
+            return False
+        return np.linalg.norm(parse_vec(joint_attribs[3], "pos", (0.0, 0.0, 0.0))) <= _HINGE_ANCHOR_TOLERANCE
 
     def warn_invalid_joint_solreflimit(joint_attrib: dict[str, Any]) -> None:
         if "solreflimit" not in joint_attrib:
@@ -3198,8 +3222,8 @@ def parse_mjcf(
         # (slide name, hinge name) of the first slide that is not parallel to a hinge listed before it.
         rotated_slide: tuple[str, str] | None = None
         joint_type = None
-        # Builder DOF array -> value for an MJCF free joint.
-        free_dof_values: dict[str, float] = {}
+        # Builder DOF array -> the six values for an MJCF free joint.
+        free_dof_values: dict[str, list[float]] = {}
 
         freejoint_entry = next(((e, x, d) for e, x, d in body_frame_children if e.tag == "freejoint"), None)
         if freejoint_entry is not None:
@@ -3236,7 +3260,71 @@ def parse_mjcf(
         ball_friction = 0.0
         ball_damping = default_joint_damping
         ball_stiffness = builder.default_joint_cfg.stiffness
-        for i, (joint_attrib, authored_joint_name) in enumerate(joint_attribs):
+
+        def authored_free_dof_values(dof_attribs: Sequence[dict[str, str]]) -> dict[str, list[float]]:
+            # Free joints don't take the builder's joint defaults, so unauthored values stay 0.
+            return {
+                "joint_armature": [parse_float(attrib, "armature", 0.0) * armature_scale for attrib in dof_attribs],
+                "joint_damping": [parse_float(attrib, "damping", 0.0) for attrib in dof_attribs],
+                "joint_friction": [parse_float(attrib, "frictionloss", 0.0) for attrib in dof_attribs],
+                "joint_stiffness": [parse_float(attrib, "stiffness", 0.0) for attrib in dof_attribs],
+            }
+
+        # Newton has no joint that combines a ball joint with others, except for a free joint.
+        combines_ball_joint = len(joint_attribs) > 1 and any(
+            attrib.get("type") == "ball" for attrib, _ in joint_attribs
+        )
+        is_free_base = (
+            combines_ball_joint and parent == -1 and is_slides_and_ball_base([attrib for attrib, _ in joint_attribs])
+        )
+        if is_free_base:
+            joint_type = JointType.FREE
+            unsupported_names = []
+            for i, (joint_attrib, authored_joint_name) in enumerate(joint_attribs):
+                raw_joint_name = authored_joint_name or f"{body_name}_joint_{i}"
+                if authored_joint_name:
+                    raw_joint_names.append(authored_joint_name)
+                joint_name.append(sanitize_name(raw_joint_name))
+                free_base_joint_names.add(joint_name[-1])
+                if (
+                    is_limited(joint_attrib, "limited", "range")
+                    or parse_float(joint_attrib, "stiffness", 0.0) != 0.0
+                    or any(parse_vec(joint_attrib, "springdamper", (0.0, 0.0)))
+                ):
+                    unsupported_names.append(raw_joint_name)
+                dof_attr = parse_custom_attributes(
+                    joint_attrib,
+                    builder_custom_attr_dof,
+                    parsing_mode="mjcf",
+                    context={"use_degrees": use_degrees, "joint_type": joint_attrib["type"]},
+                )
+                for key in _LIMIT_AND_SPRING_DOF_ATTRIBUTES:
+                    dof_attr.pop(key, None)
+                is_ball = joint_attrib["type"] == "ball"
+                dof_label = f"{body_label_path}/{raw_joint_name}" if body_label_path else raw_joint_name
+                for suffix in (":rotX", ":rotY", ":rotZ") if is_ball else ("",):
+                    label_attr = {joint_dof_label_key: f"{dof_label}{suffix}"} if has_joint_dof_label else {}
+                    (angular_dof_attrs if is_ball else linear_dof_attrs).append(dof_attr | label_attr)
+            dof_attribs = [attrib for attrib, _ in joint_attribs]
+            free_dof_values = authored_free_dof_values(dof_attribs + dof_attribs[-1:] * 2)
+            free_dof_values["joint_stiffness"] = [0.0] * 6
+            if unsupported_names:
+                logger.warning(
+                    "MJCF body '%s': joints %s are imported as one free joint. Ignoring the limits and springs of %s.",
+                    body_label_path,
+                    joint_name,
+                    unsupported_names,
+                )
+            is_rotated = np.linalg.norm(np.array(world_xform.q)[:3]) > _AXIS_PARALLEL_TOLERANCE
+            if is_rotated and any(len(set(values[:3])) > 1 for values in free_dof_values.values()):
+                logger.warning(
+                    "MJCF body '%s': slide joints %s are imported as part of a free joint, so their different "
+                    "armature, damping or frictionloss values apply along the world axes instead of the body's axes.",
+                    body_label_path,
+                    joint_name[:3],
+                )
+
+        for i, (joint_attrib, authored_joint_name) in enumerate([] if is_free_base else joint_attribs):
             # default to hinge if not specified
             joint_type_str = joint_attrib.get("type", "hinge")
 
@@ -3253,13 +3341,7 @@ def parse_mjcf(
                 joint_custom_attributes = parse_custom_attributes(
                     joint_attrib, builder_custom_attr_joint, parsing_mode="mjcf"
                 )
-                # Free joints don't take the builder's joint defaults, so unauthored values stay 0.
-                free_dof_values = {
-                    "joint_armature": parse_float(joint_attrib, "armature", 0.0) * armature_scale,
-                    "joint_damping": parse_float(joint_attrib, "damping", 0.0),
-                    "joint_friction": parse_float(joint_attrib, "frictionloss", 0.0),
-                    "joint_stiffness": parse_float(joint_attrib, "stiffness", 0.0),
-                }
+                free_dof_values = authored_free_dof_values([joint_attrib] * 6)
                 dof_attr = parse_custom_attributes(
                     joint_attrib,
                     builder_custom_attr_dof,
@@ -3505,8 +3587,8 @@ def parse_mjcf(
                 link, label=label, custom_attributes=joint_custom_attributes | dof_custom_attributes
             )
             qd_start = builder.joint_qd_start[joint_idx]
-            for array_name, value in free_dof_values.items():
-                getattr(builder, array_name)[qd_start : qd_start + 6] = [value] * 6
+            for array_name, values in free_dof_values.items():
+                getattr(builder, array_name)[qd_start : qd_start + 6] = values
             return joint_idx
 
         # Handle base joint overrides for root bodies or FREE joints with explicit parameters
@@ -3582,6 +3664,13 @@ def parse_mjcf(
                 )
 
         else:
+            if combines_ball_joint and not is_free_base:
+                names = [name or f"{body_name}_joint_{i}" for i, (_, name) in enumerate(joint_attribs)]
+                raise ValueError(
+                    f"MJCF body '{body_label_path}' combines a ball joint with other joints ({', '.join(names)}), which "
+                    "Newton cannot represent as one joint. The only supported combination is a free base: slide joints "
+                    "along the X, Y and Z axes of a root body, in that order, followed by a ball joint at its origin."
+                )
             # The body's MJCF joints become one Newton joint, which applies slides in the parent frame before hinges
             # about a single anchor. Warn about joints that this cannot represent. Hinges rotate about the anchor, so
             # it must lie on every hinge axis line; a slide's position does not affect its motion.
@@ -4169,6 +4258,8 @@ def parse_mjcf(
     # Keyed by DOF so inheritrange reads the same joint that actuator DOF resolution picked.
     disabled_joint_ranges: dict[int, tuple[float, float]] = {}
     mjcf_slide_joint_names: set[str] = set()
+    # Slide and ball joints that are imported together as one free joint
+    free_base_joint_names: set[str] = set()
     # Maps tendon names to their index in the tendon custom attributes.
     # Used to resolve actuators targeting tendons.
     tendon_name_to_idx: dict[str, int] = {}
@@ -4755,6 +4846,15 @@ def parse_mjcf(
                     target_name_for_log = target_joint_name
                     trntype = 1 if joint_in_parent_name else 0
                 elif target_joint_name in joint_name_to_idx:
+                    if target_joint_name in free_base_joint_names:
+                        logger.warning(
+                            "Skipping %s actuator '%s': its joint '%s' is imported as part of a free joint. "
+                            "Apply the wrench through Control.joint_f instead.",
+                            actuator_type,
+                            merged_attrib.get("name", "unnamed"),
+                            target_joint_name,
+                        )
+                        continue
                     # Fallback: combined Newton joint (applies to all DOFs)
                     joint_idx = joint_name_to_idx[target_joint_name]
                     qd_start = builder.joint_qd_start[joint_idx]
