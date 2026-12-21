@@ -505,10 +505,14 @@ def parse_usd(
             (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
             A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
             the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-        legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-            where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-            Use for USD files authored against MuJoCo <= 3.8. Defaults to
-            False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+            ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+            Defaults to False.
+
+            .. deprecated:: 1.10
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                unauthored margins are unaffected.
         legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
             articulation is handled as in earlier releases: a joint to a body ignored by
             a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -623,7 +627,7 @@ def parse_usd(
             * - ``"path_deformable_visual_map"``
               - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
             * - ``"path_cable_attrs"``
-              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. Registered rod material properties use their USD names, dropping ``newton:`` when unambiguous. Structural keys take precedence. Wildcard attributes use their registered keys. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
             * - ``"path_cloth_attrs"``
               - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
             * - ``"path_soft_attrs"``
@@ -666,6 +670,13 @@ def parse_usd(
         warn_deprecation(
             "legacy_ignore_paths=True is deprecated. Add the bodies that should be dropped to ignore_paths, and "
             "use floating=False or base_joint to attach the remaining bodies to the world."
+        )
+
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In USD files authored against MuJoCo 3.8 or earlier, subtract "
+            "mjc:gap from each mjc:margin that sets the shape margin instead; newton:contactMargin and unauthored "
+            "margins are unaffected."
         )
 
     # Early validation of base joint parameters
@@ -1506,6 +1517,15 @@ def parse_usd(
     # PhysicsScene ``mjc:flag:filterparent``; resolved below once the scene prim is known.
     scene_filter_parent = True
 
+    articulation_paths, articulation_descs = ret_dict.get(UsdPhysics.ObjectType.Articulation, ((), ()))
+    articulation_entries = list(zip(articulation_paths, articulation_descs, strict=False))
+    articulation_root_prims = {
+        root
+        for path, desc in articulation_entries
+        if desc.isValid and not any(re.match(pattern, str(path)) for pattern in ignore_paths)
+        for root in desc.rootPrims
+    }
+
     def parse_joint(
         joint_desc: UsdPhysics.JointDesc,
         incoming_xform: wp.transform | None = None,
@@ -1540,6 +1560,7 @@ def parse_usd(
             _should_write_solreflimit_gain_baseline=_should_write_solreflimit_gain_baseline,
             resolve_joint_parent_child=resolve_joint_parent_child,
             scene_filter_parent=scene_filter_parent,
+            articulation_root=joint_desc.primPath in articulation_root_prims,
         )
 
     def parse_merged_joints(
@@ -2032,11 +2053,7 @@ def parse_usd(
     ]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
-    if UsdPhysics.ObjectType.Articulation in ret_dict:
-        paths, articulation_descs = ret_dict[UsdPhysics.ObjectType.Articulation]
-
-        articulation_entries = list(zip(paths, articulation_descs, strict=False))
-
+    if articulation_entries:
         _parse_articulations(
             builder,
             stage,
@@ -2133,6 +2150,7 @@ def parse_usd(
             # Normalize non-mergeable joints to singleton groups for the parsing pass below.
             orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
 
+    orphan_joint_ids: list[int] = []
     for joint_group in orphan_joint_groups:
         # All members of a merged group share these endpoints, so the first is representative.
         joint_path = joint_group[0]
@@ -2168,12 +2186,49 @@ def parse_usd(
                     world_body_xform_o = child_world_xform_o * child_tf_o * wp.transform_inverse(parent_tf_o)
                     orphan_incoming_xform = incoming_world_xform * world_body_xform_o
             if len(joint_group) > 1:
-                parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
+                joint_id = parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
             else:
-                parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+                joint_id = parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+            if joint_id is not None:
+                orphan_joint_ids.append(joint_id)
         except ValueError as exc:
             if verbose:
                 logger.info("Skipping joint group %s: %s", joint_group, exc)
+
+    # Joints to the world that no authored articulation claims must not stay loose:
+    # model validation rejects them. Wrap the first one of each child in a single-joint
+    # articulation, which makes further world joints on that child loop closures. Chains
+    # of loose joints (e.g. world->A->B) stay unwrapped so validation rejects them
+    # instead of silently splitting the chain.
+    articulated_bodies = set()
+    for j, a in enumerate(builder.joint_articulation):
+        if a != -1:
+            articulated_bodies.add(int(builder.joint_child[j]))
+            articulated_bodies.add(int(builder.joint_parent[j]))
+    world_children = {int(builder.joint_child[j]) for j in orphan_joint_ids if int(builder.joint_parent[j]) == -1}
+    chain_bodies = set()
+    for joint_id in orphan_joint_ids:
+        parent, child = int(builder.joint_parent[joint_id]), int(builder.joint_child[joint_id])
+        if parent == -1:
+            continue
+        # A loose joint leads into a chain when its far body has no other way to be articulated.
+        for body, other in ((parent, child), (child, parent)):
+            if other not in articulated_bodies and other not in world_children:
+                chain_bodies.add(body)
+    for joint_id in orphan_joint_ids:
+        if int(builder.joint_parent[joint_id]) != -1:
+            continue
+        child = int(builder.joint_child[joint_id])
+        if child in articulated_bodies:
+            # Loop joint to the world on an articulated body; stays a loop closure.
+            # Match _validate_joints, which counts both parents and children of
+            # articulated joints: a floating articulation's root body only shows
+            # up as a parent here because its free joint is added later.
+            continue
+        if child in chain_bodies:
+            continue
+        builder.add_articulation([joint_id], label=builder.body_label[child])
+        articulated_bodies.add(child)
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native

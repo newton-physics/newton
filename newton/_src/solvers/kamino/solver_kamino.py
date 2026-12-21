@@ -39,7 +39,7 @@ from ...sim.collide import (
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pair_override
-from ...utils.deprecation import warn_deprecation
+from ...utils.deprecation import external_stacklevel, warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
 from ..solver import SolverBase, warn_unsupported_friction_modes
@@ -495,6 +495,14 @@ class SolverKamino(SolverBase, CouplingInterface):
         Defaults to `False`.
         """
 
+        deterministic: wp.DeterministicMode | None = field(default=None, kw_only=True)
+        """
+        ``RUN_TO_RUN`` makes repeated runs on one device bitwise identical, given contacts in the same
+        order each run. ``NOT_GUARANTEED`` disables it. ``None`` (default) inherits
+        ``wp.config.deterministic``. Supported only with PADMM and dense dynamics; see
+        :ref:`kamino-determinism`.
+        """
+
         @staticmethod
         def register_custom_attributes(builder: ModelBuilder) -> None:
             """
@@ -698,6 +706,47 @@ class SolverKamino(SolverBase, CouplingInterface):
                     f"Invalid angular velocity damping rate: {self.angular_velocity_damping}. "
                     "Must be finite and non-negative."
                 )
+
+            # Only an explicit request fails here; the solver resolves an inherited one.
+            if (
+                self.deterministic is not None
+                and self._requested_deterministic_mode() != wp.DeterministicMode.NOT_GUARANTEED
+            ):
+                unsupported = self._deterministic_unsupported()
+                if unsupported is not None:
+                    raise ValueError(unsupported)
+
+        def _requested_deterministic_mode(self) -> wp.DeterministicMode:
+            """Return the configured mode, or the global default when unset, limited to the modes Kamino offers."""
+            inherited = self.deterministic is None
+            deterministic = wp.config.deterministic if inherited else self.deterministic
+            if not isinstance(deterministic, wp.DeterministicMode):
+                raise TypeError(f"deterministic must be a warp.DeterministicMode or None, got {deterministic!r}")
+            if deterministic == wp.DeterministicMode.GPU_TO_GPU:
+                if not inherited:
+                    raise ValueError("SolverKamino supports RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
+                warnings.warn(
+                    "wp.config.deterministic is GPU_TO_GPU; SolverKamino runs RUN_TO_RUN instead.",
+                    NewtonWarning,
+                    stacklevel=3,
+                )
+                deterministic = wp.DeterministicMode.RUN_TO_RUN
+            return deterministic
+
+        def _deterministic_unsupported(self) -> str | None:
+            """Return why these settings cannot run ``RUN_TO_RUN``, or ``None`` if they can."""
+            unsupported = None
+            if self.dynamics_solver != "padmm":
+                unsupported = f'the "{self.dynamics_solver}" backend'
+            elif self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
+                unsupported = "PADMM with sparse dynamics"
+                if self.dynamics.linear_solver_type == "CRF":
+                    unsupported += ', which the "CRF" linear solver enables'
+            elif self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None:
+                unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            if unsupported is None:
+                return None
+            return f"SolverKamino does not support deterministic=RUN_TO_RUN with {unsupported}"
 
         @override
         def __post_init__(self):
@@ -1032,6 +1081,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             config.validate()
         config, legacy_spatial_friction = self._resolve_spatial_friction(model, config)
         self._config = config
+        self._deterministic = self._supported_deterministic_mode(
+            config, config._requested_deterministic_mode(), config.deterministic is None
+        )
+        self._configure_determinism()
         if config.integrator == "moreau" and collision_pipeline is None:
             raise ValueError(
                 "The 'moreau' integrator detects contacts at the mid-point of every step and requires a "
@@ -1113,8 +1166,36 @@ class SolverKamino(SolverBase, CouplingInterface):
             midpoint_detection=midpoint_detection,
         )
 
+        if self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
+            from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
+
+            # Allocations in a captured first step would exist only once its graph runs.
+            prepare_deterministic_contact_slots(model, self._contacts_converted, rigid_contact_max)
+
         # Initialize the internal Kamino control wrapper
         self._control_kamino = self._kamino.ControlKamino()
+
+    @property
+    def deterministic(self) -> wp.DeterministicMode:
+        """The effective determinism mode, fixed at construction."""
+        return self._deterministic
+
+    @staticmethod
+    def _supported_deterministic_mode(
+        config: Config, mode: wp.DeterministicMode, inherited: bool
+    ) -> wp.DeterministicMode:
+        """Return ``mode`` if ``config`` supports it. An explicit request raises; an inherited one falls back."""
+        if mode == wp.DeterministicMode.NOT_GUARANTEED:
+            return mode
+        unsupported = config._deterministic_unsupported()
+        if unsupported is None:
+            return mode
+        if not inherited:
+            raise ValueError(unsupported)
+        warnings.warn(
+            f"{unsupported}; the solver runs NOT_GUARANTEED.", NewtonWarning, stacklevel=external_stacklevel()
+        )
+        return wp.DeterministicMode.NOT_GUARANTEED
 
     @property
     def supported_observables(self) -> frozenset[str]:
@@ -1289,6 +1370,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         if state is None:
             raise ValueError("'state' argument is required.")
+        self._apply_module_options()
         world_mask = self._normalize_reset_world_mask(world_mask)
         local_world_mask = None if world_mask is None else world_mask[: self.model.world_count]
 
@@ -1375,6 +1457,18 @@ class SolverKamino(SolverBase, CouplingInterface):
                     self._contact_observable_state = state
             return observables
 
+    def _configure_determinism(self) -> None:
+        """Set Warp's deterministic mode on the kernel modules whose atomics depend on thread order."""
+        from ._src.dynamics import delassus, dual, wrenches  # noqa: PLC0415
+        from ._src.kinematics import jacobians, limits  # noqa: PLC0415
+
+        mode = self._deterministic
+        options = {"deterministic": mode, "deterministic_max_records": 0}
+        for module in (jacobians, wrenches, dual, delassus):
+            self._set_module_options(options, module=module)
+        # The limit kernel claims one slot per DoF of a joint, in a loop; Warp reserves one per call site.
+        self._set_module_options({**options, "deterministic_max_records": 6}, module=limits)
+
     @override
     def step(
         self,
@@ -1411,6 +1505,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 values about the input centers of mass. Consumers reconstructing
                 world-space contact points must retain these input poses.
         """
+        self._apply_module_options()
         contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
@@ -1543,6 +1638,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             geom_friction_mode=self._model_kamino.geoms.friction_mode,
             cull_unreachable_contacts=self._solver_kamino.cull_unreachable_contacts,
             dt=dt,
+            deterministic=self._deterministic == wp.DeterministicMode.RUN_TO_RUN,
         )
 
     @override
@@ -1553,6 +1649,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which properties changed.
         """
         self._validate_rod_joint_properties(flags)
+        self._validate_joint_friction_load(flags)
         self._validate_structural_invariants(flags)
         self._solver_kamino.validate_model_changed(flags)
 
@@ -1706,6 +1803,29 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
         - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
 
+        Two per-DoF :class:`~newton.Model` attributes configure
+        :ref:`load-dependent Coulomb friction <kamino-load-dependent-friction>` on revolute
+        joints, which the PADMM and SCC backends support:
+
+        - ``joint_friction_load`` [m], default ``0``: friction torque per unit radial force on
+          the joint. It must be finite and nonnegative.
+        - ``joint_friction_radial_force_limit`` [N], default ``inf``: largest radial force that
+          ``joint_friction_load`` multiplies. It must be positive.
+
+        A step's friction bound is
+        ``max(joint_friction, 0) + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
+        where ``F_r`` is the joint's reaction force normal to its axis in the previous step.
+        After editing either attribute on a model that a solver already uses, call
+        :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`.
+        The call raises :class:`RuntimeError` if an edit enables or disables friction on a DoF,
+        i.e. changes whether either ``joint_friction`` or ``joint_friction_load`` is positive;
+        create a new solver to apply such an edit.
+
+        .. experimental::
+
+            ``joint_friction_load``, ``joint_friction_radial_force_limit`` and their load law may
+            change without the normal deprecation period.
+
         Args:
             builder: The model builder to register the custom attributes to.
             fk_actuation_flags: Optional dictionary of {joint_index: fk_actuation_flag} integer flags,
@@ -1756,6 +1876,27 @@ class SolverKamino(SolverBase, CouplingInterface):
                     default=0.0,
                 )
             )
+        # Load-dependent joint friction
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_load",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=0.0,
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_radial_force_limit",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=float("inf"),
+            )
+        )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1803,6 +1944,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         - muscles
         - distance joints, and rod joints with the FK solver, or with
           armature, joint damping, joint friction, finite limits, or target modes
+        - nonzero load-dependent joint friction with the LOX backend
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:
@@ -1845,6 +1987,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             if len(unsupported_joint_types) > 0:
                 joint_desc = [f"{name} ({count} instances)" for name, count in unsupported_joint_types.items()]
                 unsupported_features.append("joint types: " + ", ".join(joint_desc))
+            unsupported_features.extend(SolverKamino._find_unsupported_joint_friction_load(model, use_lox))
 
         if not use_lox:
             singular_bodies = SolverKamino._find_unsupported_singular_inertia_bodies(model)
@@ -1879,6 +2022,32 @@ class SolverKamino(SolverBase, CouplingInterface):
         unsupported = SolverKamino._find_unsupported_rod_joint_properties(self.model, self._rod_joints)
         if len(unsupported) > 0:
             raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+
+    def _validate_joint_friction_load(self, flags: ModelFlags | int) -> None:
+        """Raise if a runtime edit sets load-dependent joint friction that Kamino cannot honor.
+
+        Raises:
+            ValueError: If ``joint_friction_load`` is invalid or unsupported by the backend.
+        """
+        if not flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            return
+        if not hasattr(self.model, "joint_friction_load"):
+            return
+        unsupported = SolverKamino._find_unsupported_joint_friction_load(
+            self.model, self._config.dynamics_solver == "lox"
+        )
+        if len(unsupported) > 0:
+            raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+        self._kamino.validate_joint_friction_load(self.model, self._model_kamino.joints.dof_type.numpy())
+
+    @staticmethod
+    def _find_unsupported_joint_friction_load(model: Model, use_lox: bool) -> list[str]:
+        """Finds load-dependent joint friction that the selected backend does not model."""
+        if not use_lox or not hasattr(model, "joint_friction_load") or model.joint_dof_count == 0:
+            return []
+        if np.any(model.joint_friction_load.numpy() != 0.0):
+            return ["LOX with nonzero joint_friction_load (supported by PADMM and SCC)"]
+        return []
 
     @staticmethod
     def _find_unsupported_rod_joint_properties(model: Model, rod_joints: np.ndarray) -> list[str]:

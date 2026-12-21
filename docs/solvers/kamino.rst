@@ -522,6 +522,42 @@ use the angle reference when ``rotation_correction`` is ``"twopi"`` or
 needed to represent the body angular velocity and uses the minimum-norm split
 for the indeterminate Euler rates.
 
+.. _kamino-determinism:
+
+Deterministic simulation
+------------------------
+
+Set ``SolverKamino.Config.deterministic=wp.DeterministicMode.RUN_TO_RUN``
+for run-to-run determinism as described
+in :ref:`determinism`. Supply contacts from a
+``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``:
+
+.. code-block:: python
+
+   config = newton.solvers.SolverKamino.Config.from_model(
+       model, deterministic=wp.DeterministicMode.RUN_TO_RUN
+   )
+   solver = newton.solvers.SolverKamino(model, config=config)
+   collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
+LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
+them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
+warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
+and selects ``RUN_TO_RUN`` before checking configuration support.
+
+``Config.deterministic`` defaults to ``None``, which inherits
+``wp.config.deterministic`` when the solver is constructed. Set it to
+``NOT_GUARANTEED`` to disable determinism even when the global default is
+enabled. The read-only ``solver.deterministic`` property reports the effective
+mode. Construct a new solver to change it.
+
+Contacts keep their source order within each world. A full world keeps its
+first contacts and counts the rest in ``solver.contacts_dropped``.
+Resets through the forward-kinematics solver (``use_fk_solver=True``) are
+outside the determinism guarantee.
+
 .. _kamino-rod-joints:
 
 Rod joints
@@ -617,6 +653,33 @@ DoF. Implicit-PD target modes require a non-zero applicable gain: velocity
 mode requires derivative gain, while position-based modes require proportional
 or derivative gain. Coulomb friction supports all non-free joint types, while
 joint dynamics and implicit PD support revolute, prismatic, and D6 joints.
+
+.. _kamino-load-dependent-friction:
+
+On revolute joints, the experimental per-DoF ``joint_friction_load`` model
+attribute [m], registered by
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes`, makes the
+Coulomb friction bound grow with the pin's radial load, as for a pin of radius
+``r`` turning in a bushing with friction coefficient ``mu``
+(``joint_friction_load = mu * r``). The bound of a step adds
+``joint_friction_load`` times the joint's reaction force normal to its axis in
+the previous step, capped at ``joint_friction_radial_force_limit`` [N]. Axial
+force and bending moments do not contribute. That
+force is zero in a step from a state without joint constraint forces, such as a
+new state or one that :meth:`~newton.solvers.SolverKamino.reset` wrote, so only
+:attr:`~newton.Model.joint_friction` bounds that step. A positive value creates
+the friction constraint even without :attr:`~newton.Model.joint_friction`, and a
+negative :attr:`~newton.Model.joint_friction` then counts as zero. PADMM and SCC
+support it; LOX rejects a nonzero value. This bearing model is separate from
+SolverSteel's ``steel:joint_friction_load_coefficient``, and neither solver
+reads the other's attribute.
+
+Set both attributes through the builder's custom attributes or on the finalized
+model, and announce later edits with
+:attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`. An edit that enables or
+disables friction on a DoF, i.e. changes whether either
+:attr:`~newton.Model.joint_friction` or ``joint_friction_load`` is positive,
+raises :class:`RuntimeError`; create a new solver to apply it.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a
