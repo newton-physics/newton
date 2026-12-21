@@ -1679,8 +1679,8 @@ def parse_usd(
             gravity_direction /= direction_length
         else:
             gravity_direction = -stage_up_axis.to_vec3()
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        gravity_direction = wp.transform_vector(gravity_xform, gravity_direction)
+        # Gravity is world-scoped, so the placement xform must not tilt it.
+        gravity_direction = wp.transform_vector(axis_xform, gravity_direction)
         gravity_vector = gravity_direction * scene_gravity_magnitude if gravity_enabled else wp.vec3()
         if builder.current_world >= 0:
             builder.world_gravity[builder.current_world] = gravity_vector
@@ -1732,8 +1732,7 @@ def parse_usd(
         mpm_gravity_enabled = R.get_value(
             scene_prim, prim_type=PrimType.SCENE, key="gravity_enabled", default=True, verbose=verbose
         )
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        direction = wp.transform_vector(gravity_xform, wp.vec3(*direction_array))
+        direction = wp.transform_vector(axis_xform, wp.vec3(*direction_array))
         gravity = direction * magnitude_si if mpm_gravity_enabled else wp.vec3()
         if not np.isfinite(np.asarray(gravity, dtype=float)).all():
             raise ValueError(f"{scene_path}: transformed gravity must contain only finite SI values.")

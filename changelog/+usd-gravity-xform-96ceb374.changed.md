@@ -1,0 +1,1 @@
+Stop rotating USD `PhysicsScene` gravity by the `xform` passed to `ModelBuilder.add_usd`, so placing an asset no longer tilts world gravity; the stage up-axis conversion still applies. Set `ModelBuilder.gravity` after the import to keep a rotated vector.

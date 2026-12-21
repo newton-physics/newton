@@ -10673,7 +10673,7 @@ def Xform "Articulation" (
             stage,
             xform=wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * wp.pi)),
         )
-        np.testing.assert_allclose(builder.world_gravity[0], (-8.0, 6.0, 0.0), atol=1.0e-5)
+        np.testing.assert_allclose(builder.world_gravity[0], (6.0, 8.0, 0.0), atol=1.0e-5)
 
         builder = newton.ModelBuilder()
         builder.add_usd(
