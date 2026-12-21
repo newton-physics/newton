@@ -866,6 +866,34 @@ class TestCollisionPrimitives(unittest.TestCase):
                 ((*scaled_dir_b, *scaled_dir_a, -0.01), [-0.25, 0.25], 1.0),
             ]
         )
+        # With float32 input coordinates, the first tilted pair has disjoint
+        # shafts and the second intersects over a resolved interval.
+        tilt = 0.041605
+        direction = np.array([0.0, np.sin(tilt), np.cos(tilt)], dtype=np.float32)
+        tilted_end = ([0.0, 0.0, 0.0], direction, 0.05, 0.01)
+        for axial, endpoints in ((0.51, [0.01]), (0.50999964, [0.00999964, 0.01])):
+            center = np.float32(axial) * direction
+            center[0] = 0.12
+            tilted_other = (center, direction, 0.08, 0.5)
+            expected_z = [z * direction[2] for z in endpoints]
+            parallel_manifolds.extend(
+                [
+                    ((*tilted_end, *tilted_other, -0.01), expected_z, 1.0),
+                    ((*tilted_other, *tilted_end, -0.01), expected_z, 1.0),
+                ]
+            )
+
+        # A zero-axis capsule is a point even with a positive half-length.
+        point = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.05, 0.01)
+        for lateral, distance, scale in ((0.12, -0.01, 1.0), (5.0, 4.87, 5.0)):
+            segment = ([lateral, 0.0, 0.25], [0.0, 0.0, 1.0], 0.08, 0.5)
+            parallel_manifolds.extend(
+                [
+                    ((*point, *segment, distance), [0.0], scale),
+                    ((*segment, *point, distance), [0.0], scale),
+                ]
+            )
+
         manifold_start = len(test_cases)
         test_cases.extend(case for case, _, _ in parallel_manifolds)
 

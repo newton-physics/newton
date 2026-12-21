@@ -227,6 +227,19 @@ def collide_capsule_capsule(
     mc = wp.dot(axis2, axis2)
     u = -wp.dot(axis1, dif)
     v = wp.dot(axis2, dif)
+
+    # An axis or shaft of zero length is a point. Project it onto the
+    # other finite shaft before solving the two-segment problem.
+    if ma == 0.0 or mc == 0.0:
+        x1 = wp.clamp(u / ma, -1.0, 1.0) if ma > 0.0 else 0.0
+        x2 = wp.clamp(v / mc, -1.0, 1.0) if mc > 0.0 else 0.0
+        dist, pos, normal = collide_sphere_sphere(
+            cap1_pos + axis1 * x1, cap1_radius, cap2_pos + axis2 * x2, cap2_radius
+        )
+        contact_dist[0] = dist
+        contact_pos[0] = pos
+        return contact_dist, contact_pos, normal
+
     det = ma * mc - mb * mb
     float32_epsilon = 1.1920928955078125e-7
     # Test the directions directly. The Gram determinant can lose precision
@@ -285,9 +298,11 @@ def collide_capsule_capsule(
         offset = cap2_pos - cap1_pos
         alignment = wp.dot(cap1_axis, cap2_axis)
         center = wp.dot(cap1_axis, offset)
-        extent = wp.abs(alignment) * cap2_half_length
-        lower = center - extent
-        upper = center + extent
+        long_segment = (axis1 if swapped else axis2) * wp.sign(alignment)
+        # Form each relative shaft endpoint before projecting. This avoids
+        # subtracting separately rounded projections near the short shaft.
+        lower = wp.dot(cap1_axis, offset - long_segment)
+        upper = wp.dot(cap1_axis, offset + long_segment)
         start = wp.clamp(lower, -cap1_half_length, cap1_half_length)
         end = wp.clamp(upper, -cap1_half_length, cap1_half_length)
 
