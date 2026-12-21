@@ -14733,7 +14733,7 @@ class TestImportMjcfHeightfieldOrientation(unittest.TestCase):
                 self.assertEqual((heightfield.nrow, heightfield.ncol), (2, 3))
                 np.testing.assert_allclose(heightfield.data, elevation / 5.0)
 
-    @unittest.skipUnless(has_module("PIL"), "Requires Pillow")
+    @requires("PIL")
     def test_hfield_16_bit_png(self):
         """Keep the relief of a 16-bit PNG, using the high byte like MuJoCo."""
         from PIL import Image
