@@ -1753,10 +1753,69 @@ def connect_row_source(
 
 
 @wp.func
-def body_pose_or_identity(body_q: wp.array[wp.transform], body: int) -> wp.transform:
+def body_tree_parent(body: int, body_tree_joint: wp.array[wp.int32], joint_parent: wp.array[wp.int32]) -> int:
+    """Return the parent body of ``body`` in its articulation tree, ``-1`` for a root or the world."""
     if body < 0:
-        return wp.transform_identity()
-    return body_q[body]
+        return -1
+    joint = body_tree_joint[body]
+    if joint < 0:
+        return -1
+    return joint_parent[joint]
+
+
+@wp.func
+def is_tree_ancestor_or_self(
+    ancestor: int, body: int, body_tree_joint: wp.array[wp.int32], joint_parent: wp.array[wp.int32]
+) -> bool:
+    """Return whether ``ancestor`` is ``body`` or one of its articulation tree ancestors."""
+    b = int(body)
+    while b >= 0:
+        if b == ancestor:
+            return True
+        b = body_tree_parent(b, body_tree_joint, joint_parent)
+    return False
+
+
+@wp.func
+def body_pose_in_ancestor_at_qref(
+    body: int,
+    ancestor: int,
+    body_tree_joint: wp.array[wp.int32],
+    joint_type: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_axis: wp.array[wp.vec3],
+    ref_q: wp.array[float],
+    ref_qd: wp.array[float],
+) -> wp.transform:
+    """Return the pose of ``body`` in the frame of its tree ancestor ``ancestor`` at the reference pose.
+
+    Composes only the joints between the two bodies, so the result keeps the precision of their
+    local offsets rather than that of world-space poses. Roots and the world (``-1``) are at identity.
+    """
+    X = wp.transform_identity()
+    b = int(body)
+    while b >= 0 and b != ancestor:
+        joint = body_tree_joint[b]
+        if joint < 0:
+            break
+        X_j, _v_j = eval_joint_motion(
+            joint_type[joint],
+            joint_q_start[joint],
+            joint_qd_start[joint],
+            joint_dof_dim[joint, 0],
+            joint_dof_dim[joint, 1],
+            ref_q,
+            ref_qd,
+            joint_axis,
+        )
+        X = joint_X_p[joint] * X_j * wp.transform_inverse(joint_X_c[joint]) * X
+        b = joint_parent[joint]
+    return X
 
 
 @wp.kernel
@@ -1766,12 +1825,18 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     eq_constraint_type: wp.array[wp.int32],
     eq_constraint_body1: wp.array[wp.int32],
     eq_constraint_body2: wp.array[wp.int32],
+    body_tree_joint: wp.array[wp.int32],
     joint_type: wp.array[wp.int32],
     joint_parent: wp.array[wp.int32],
     joint_child: wp.array[wp.int32],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
-    ref_body_q: wp.array[wp.transform],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_axis: wp.array[wp.vec3],
+    ref_q: wp.array[float],
+    ref_qd: wp.array[float],
     update_joint_anchors: bool,
     # output
     X_rel_out: wp.array2d[wp.transform],
@@ -1782,7 +1847,15 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     (parent as body 1, child as body 2). Caching the relative pose lets anchor
     updates skip forward kinematics.
 
+    Both poses are taken relative to the bodies' lowest common tree ancestor, so
+    nearby bodies deep in a chain keep the precision MuJoCo's double-precision
+    ``mj_setConst`` gives their anchors; stiff constraints amplify any anchor error.
+
     Args:
+        body_tree_joint: Incoming articulation joint of each body, ``-1`` for
+            none, shape ``[body_count]``.
+        ref_q: Reference joint coordinates [m or rad], shape ``[joint_coord_count]``.
+        ref_qd: Zero joint velocities, shape ``[joint_dof_count]``.
         X_rel_out: *(output)* Relative body pose per ``[world, eq]``,
             shape ``[world_count, neq]``.
     """
@@ -1807,8 +1880,41 @@ def update_connect_constraint_rel_xform_at_qref_kernel(
     else:
         return
 
-    X1 = body_pose_or_identity(ref_body_q, body1)
-    X2 = body_pose_or_identity(ref_body_q, body2)
+    # Lowest common ancestor: the first of body1 and its ancestors that is body2 or one of its ancestors.
+    ancestor = int(body1)
+    while ancestor >= 0 and not is_tree_ancestor_or_self(ancestor, body2, body_tree_joint, joint_parent):
+        ancestor = body_tree_parent(ancestor, body_tree_joint, joint_parent)
+
+    X1 = body_pose_in_ancestor_at_qref(
+        body1,
+        ancestor,
+        body_tree_joint,
+        joint_type,
+        joint_parent,
+        joint_X_p,
+        joint_X_c,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_axis,
+        ref_q,
+        ref_qd,
+    )
+    X2 = body_pose_in_ancestor_at_qref(
+        body2,
+        ancestor,
+        body_tree_joint,
+        joint_type,
+        joint_parent,
+        joint_X_p,
+        joint_X_c,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_axis,
+        ref_q,
+        ref_qd,
+    )
     # Rotate the position difference rather than each position, to keep precision far from the origin.
     q2_inv = wp.quat_inverse(wp.transform_get_rotation(X2))
     p_rel = wp.quat_rotate(q2_inv, wp.transform_get_translation(X1) - wp.transform_get_translation(X2))
@@ -4587,6 +4693,37 @@ def convert_warp_particles_to_mj_func(
     for k in range(3):
         qpos[world, qa + k] = x[k]
         qvel[world, va + k] = v[k]
+
+
+@wp.kernel(enable_backward=False)
+def solver_residual_kernel(
+    nv: int,
+    M_rowadr: wp.array[wp.int32],  # [nv]
+    M_rownnz: wp.array[wp.int32],  # [nv]
+    M: wp.array2d[wp.float32],  # [nworld, nC], MuJoCo Warp sparse mass matrix
+    M_qacc: wp.array2d[wp.float32],  # [nworld, nv], M qacc
+    qfrc_smooth: wp.array2d[wp.float32],  # [nworld, nv]
+    qfrc_constraint: wp.array2d[wp.float32],  # [nworld, nv]
+    # Output
+    residual_out: wp.array[wp.float32],  # [nworld]
+):
+    """Write ``|M qacc - qfrc_smooth - qfrc_constraint| / trace(M)`` per world.
+
+    This is the gradient norm of MuJoCo's constraint-solver cost at the returned ``qacc``, scaled as MuJoCo's own
+    termination test does. ``qfrc_smooth`` is used instead of ``M qacc_smooth`` because MuJoCo Warp does not compute
+    ``qacc_smooth`` when it solves with a warm start. Non-finite values report infinity.
+    """
+    worldid = wp.tid()
+    sum_sq = float(0.0)
+    trace = float(0.0)
+    for i in range(nv):
+        r = M_qacc[worldid, i] - qfrc_smooth[worldid, i] - qfrc_constraint[worldid, i]
+        sum_sq += r * r
+        trace += M[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    value = wp.sqrt(sum_sq) / wp.max(1.0e-15, trace)
+    if not wp.isfinite(value):
+        value = wp.inf
+    residual_out[worldid] = value
 
 
 @wp.kernel(enable_backward=False)
