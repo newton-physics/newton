@@ -17,6 +17,7 @@ import numpy as np
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
 from ..utils.color import ColorSpace, color_linear_to_srgb
+from ..utils.deprecation import warn_deprecation
 from ..utils.texture import _read_texture_file, _TextureLoadError, linear_texture_to_srgb
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
     if prim is not None:
         if source is not None:
             raise TypeError("Mesh.create_from_usd() received both 'source' and legacy 'prim'; pass only one.")
+        warn_deprecation("Mesh.create_from_usd(prim=...) is deprecated; pass the prim as source instead.")
         source = prim
 
     result = get_mesh(source, **kwargs)
@@ -454,7 +456,10 @@ def get_mesh(
 
     Args:
         source: USD mesh prim, stage, file path, or URL to load the mesh from.
-        prim: Legacy keyword alias for ``source`` when loading a USD prim.
+        prim: Deprecated alias of ``source``.
+
+            .. deprecated:: 1.10
+                Pass the prim as ``source`` instead.
         load_normals: Whether to load authored normals or generate missing
             normals and convert them to the per-vertex representation used by
             :class:`Mesh`. This may split vertices to represent sharp shading.
@@ -556,6 +561,7 @@ def get_mesh(
     if prim is not None:
         if source is not None:
             raise TypeError("get_mesh() received both 'source' and legacy 'prim'; pass only one.")
+        warn_deprecation("newton.usd.get_mesh(prim=...) is deprecated; pass the prim as source instead.")
         source = prim
     elif source is None:
         raise TypeError("get_mesh() missing required argument: 'source'.")
