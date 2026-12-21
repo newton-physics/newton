@@ -3019,7 +3019,9 @@ def test_collision_sdf_coplanar_subdivision(test, device):
         config = _make_mpm_config()
         config.collider_winding_number = winding
         solver = SolverImplicitMPM(model, config)
-        for fraction, shift_y, duplicate in product((0.0, 0.0005, 1.0 / 2048.0), (0.0, 512.0, 1024.0), (False, True)):
+        for fraction, shift_y, duplicate in product(
+            (0.0, 1e-5, 0.0005, 1.0 / 2048.0), (0.0, 512.0, 1024.0), (False, True)
+        ):
             with test.subTest(winding=winding, fraction=fraction, shift_y=shift_y, duplicate=duplicate):
                 vertices = [(0.0, -0.5, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, -1.0), (-0.5, 0.0, -1.0)]
                 faces = [(0, 2, 1), (1, 2, 3)]
