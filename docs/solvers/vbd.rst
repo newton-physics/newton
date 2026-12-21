@@ -400,18 +400,28 @@ remains elastic.
    Bending plasticity is currently configured only in Python. The USD
    importer does not read per-edge yield angles.
 
-Register the VBD attributes on :class:`~newton.ModelBuilder` before finalizing
-the model. Set a finite yield angle in radians on each interior edge that
-should retain a crease:
+Register the VBD attributes on :class:`~newton.ModelBuilder` before adding
+the mesh. This grid has two triangles whose shared edge yields at 0.2 radians.
+Boundary edges have no dihedral angle and ignore the threshold.
 
 .. code-block:: python
 
+    import newton
+
     builder = newton.ModelBuilder()
     newton.solvers.SolverVBD.register_custom_attributes(builder)
-    # Add cloth/shell geometry, then supply a yield angle for each bending edge.
-    builder.custom_attributes["vbd:edge_bending_yield_angle"].values = {
-        edge: yield_angle for edge, yield_angle in enumerate(yield_angles)
-    }
+    builder.add_cloth_grid(
+        pos=(0.0, 0.0, 0.0),
+        rot=(0.0, 0.0, 0.0, 1.0),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.01,
+        edge_ke=0.1,
+        custom_attributes_edges={"vbd:edge_bending_yield_angle": 0.2},
+    )
     builder.color(include_bending=True)
     model = builder.finalize()
     solver = newton.solvers.SolverVBD(model)
@@ -485,11 +495,10 @@ least one vertex and all other vertices are either its own or unassigned.
 For example, a clamped sheet can leave fixed rim vertices unassigned.
 Elements with no assigned vertices retain their parent history.
 
-When an enabled plasticity mode has a finite yield threshold, construction
-fails if the VBD entry shares a triangle (membrane) or interior hinge
-(bending) with another particle owner. Assign those vertices to one entry
-or set the corresponding threshold to ``+inf``. Proxy copies do not confer
-ownership.
+Construction fails if multiple solver entries own vertices of the same
+VBD triangle with finite yield strain or interior hinge with finite yield
+angle. Assign those vertices to one entry or set the corresponding threshold
+to ``+inf``. Proxy copies do not confer ownership.
 
 Ownership follows the entry particle lists. Changing masses or activity
 flags and calling ``notify_model_changed()`` does not transfer history or
@@ -937,18 +946,27 @@ energy per unit rest area is the stable Neo-Hookean membrane energy
 with :math:`\mu = \mathtt{tri\_ke}` and :math:`\lambda_{\text{NH}} =
 \mathtt{tri\_ka} + \mathtt{tri\_ke}`; the triangle energy is :math:`A_0\,\psi_{\text{m}}`.
 :attr:`tri_kd <newton.Model.tri_materials>` damps the rate of the metric :math:`\mathbf{F}^{\mathsf T}\mathbf{F}`,
-so rigid rotations are not damped. The bending term resists a change of the
+so rigid rotations are not damped. With :ref:`vbd-membrane-plasticity`,
+:math:`\mathbf{F}` is measured relative to the current plastic reference
+and :math:`A_0` remains the original area.
+
+The bending term resists a change of the
 dihedral angle :math:`\theta` across an interior edge of rest length
 :math:`L_0`:
 
 .. math::
 
-   E_{\text{b}} = \tfrac{1}{2}\,\mathtt{edge\_ke}\;L_0\,(\theta - \theta_0)^2,
+   E_{\text{b}} = \tfrac{1}{2}\,\mathtt{edge\_ke}\;L_0\,(\Delta\theta)^2.
 
-and :attr:`edge_kd <newton.Model.edge_bending_properties>` damps the angle rate with the force
+An elastic hinge uses :math:`\Delta\theta = \theta - \theta_0` directly.
+With :ref:`vbd-bending-plasticity`, a finite yield angle selects
+:math:`\Delta\theta = \operatorname{wrap}(\theta - \theta_0 - \theta_p)`,
+where :math:`\theta_p` is the stored plastic angle and the result lies in
+:math:`[-\pi, \pi]`. In both cases,
+:attr:`edge_kd <newton.Model.edge_bending_properties>` damps the angle rate with the force
 :math:`\mathbf{f}_d = -\mathtt{edge\_kd}\,L_0\,\dot\theta\,\partial\theta/\partial\mathbf{x}`,
-where :math:`\dot\theta` is the change of :math:`\theta` over the step divided
-by :math:`h`. The volumetric term is the stable
+where :math:`\dot\theta` is the wrapped change of :math:`\theta` over the step
+divided by :math:`h`. The volumetric term is the stable
 Neo-Hookean energy of a tetrahedron of rest volume :math:`V_0`,
 
 .. math::
