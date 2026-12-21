@@ -306,6 +306,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 )
                 articulation_start = model.articulation_start.numpy()
                 articulation_end = model.articulation_end.numpy()
+                joint_order = np.arange(model.joint_count)
+                if model._fk_joint_order is not None:
+                    joint_order = model._fk_joint_order.numpy()
+                # The refresh starts at the first of these joints in the parent-first traversal
+                descendant_free_distance_mask = descendant_free_distance_mask[joint_order]
                 articulation_indices = []
                 refresh_joint_starts = []
                 for articulation in range(model.articulation_count):
@@ -667,6 +672,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     inputs=[
                         model.articulation_start,
                         model.articulation_end,
+                        model._fk_joint_order,
                         model.joint_type,
                         model.joint_parent,
                         model.joint_child,
@@ -794,6 +800,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         None,  # articulation_mask: solver runs on all articulations
                         model.articulation_start,
                         model.articulation_end,
+                        model._fk_joint_order,
                         model.joint_type,
                         model.joint_parent,
                         model.joint_child,
@@ -870,6 +877,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             None,  # articulation_mask: solver runs on all articulations
                             model.articulation_start,
                             model.articulation_end,
+                            model._fk_joint_order,
                             model.joint_type,
                             model.joint_parent,
                             model.joint_child,
