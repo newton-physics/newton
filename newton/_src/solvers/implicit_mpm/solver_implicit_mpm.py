@@ -2284,7 +2284,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 "Construct a new solver for a model with a different particle count."
             )
 
-    def _validate_reset_inputs(self, state: newton.State) -> None:
+    def _validate_reset_inputs(self, state: newton.State, masked: bool) -> None:
         if state is None:
             raise ValueError("'state' argument is required.")
 
@@ -2331,7 +2331,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         collider_body_world = self._mpm_model.collider_body_world
         collider_body_count = 0 if collider_body_world is None else collider_body_world.shape[0]
-        if collider_body_count > 0 or state.body_q is not None:
+        # Without poses, reset drops all collider history, which only a full reset may do.
+        requires_body_q = self.model.body_count > 0 or (masked and collider_body_count > 0)
+        if requires_body_q or state.body_q is not None:
             self._validate_reset_array(
                 state.body_q,
                 name="body_q",
@@ -2518,7 +2520,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             flags: Optional state bitmask. If ``None``, reset all particle
                 history.
         """
-        self._validate_reset_inputs(state)
+        self._validate_reset_inputs(state, masked=world_mask is not None)
         world_mask = self._normalize_reset_world_mask(world_mask)
 
         reset_partitions = self._validate_reset_warmstart_fields(world_mask)

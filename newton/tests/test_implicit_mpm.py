@@ -2651,6 +2651,11 @@ def test_multiworld_masked_reset_uses_external_collider_body_world(test, device)
                 with test.assertRaisesRegex(ValueError, r"state.body_q has shape .* expected \(2,\)"):
                     solver.reset(state, world_mask=mask)
                 np.testing.assert_array_equal(solver._last_step_data.body_q_prev.numpy(), previous)
+        if particle_body_count == 0:
+            test.assertIsNone(state.body_q)
+            solver.reset(state)
+            with test.assertRaisesRegex(ValueError, r"state.body_q must be a Warp array"):
+                solver.reset(state, world_mask=wp.array((True, True, True), dtype=wp.bool, device=device))
         state.body_q = wp.clone(external_model.body_q)
         solver.reset(state)
 
