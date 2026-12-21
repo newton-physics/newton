@@ -2172,8 +2172,11 @@ def parse_usd(
             # chain FK reproduces the imported child world pose:
             #   world_body = child_world * child_tf * inv(parent_tf)
             # The world-side localPose cancels, so the joint anchors at the
-            # USD-authored child body pose however that pose was authored.
+            # USD-authored child body pose however that pose was authored. That
+            # anchor holds the joint coordinate the child is authored at, which
+            # unwind_world_joint_coordinate takes back out after parsing.
             orphan_incoming_xform = incoming_world_xform
+            authored_world_anchor = None
             if is_body_to_world:
                 _, _, parent_tf_o, child_tf_o = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
                     joint_desc, path_body_map, get_transforms=True
@@ -2189,10 +2192,18 @@ def parse_usd(
                     child_world_xform_o = usd.get_transform(child_prim_o, local=False, xform_cache=xform_cache)
                     world_body_xform_o = child_world_xform_o * child_tf_o * wp.transform_inverse(parent_tf_o)
                     orphan_incoming_xform = incoming_world_xform * world_body_xform_o
+                    authored_world_anchor = incoming_world_xform * parent_tf_o
             if len(joint_group) > 1:
                 joint_id = parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
             else:
                 joint_id = parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+                if joint_id is not None and authored_world_anchor is not None:
+                    _joints.unwind_world_joint_coordinate(
+                        builder,
+                        joint_id,
+                        authored_world_anchor,
+                        has_initial_position=_joints.has_initial_joint_position(R, stage.GetPrimAtPath(joint_path)),
+                    )
             if joint_id is not None:
                 orphan_joint_ids.append(joint_id)
         except ValueError as exc:
