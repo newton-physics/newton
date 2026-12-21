@@ -2525,6 +2525,7 @@ class GroupContactWriterData:
     shape_linear_velocity: wp.array[wp.vec3]
     shape_angular_velocity: wp.array[wp.vec3]
     collision_update_dt: float
+    speculative: bool
     max_speculative_extension: float
 
 
@@ -2555,7 +2556,9 @@ def stage_contact_in_reducer(
         contact_data.gap_sum = writer.shape_gap[contact_data.shape_a] + writer.shape_gap[contact_data.shape_b]
         if contact_passes_gap_check(contact_data):
             return True
-        if writer.max_speculative_extension <= 0.0:
+        # A zero prediction cap still admits touching surfaces when
+        # the authored gap is negative. Only None disables speculation.
+        if not writer.speculative:
             return False
         # Registration predicts motion along the staged (octahedral) normal.
         contact_data.contact_normal_a_to_b = decode_oct(reducer_data.normal[contact_id])

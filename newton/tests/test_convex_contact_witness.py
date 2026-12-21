@@ -853,6 +853,29 @@ def test_box_incident_face(test, device):
             points = reduced.rigid_contact_point1.numpy()[:count]
             test.assertFalse(np.triu(np.linalg.norm(points[:, None] - points, axis=2) < 1.0e-6, 1).any())
 
+    # A zero cap still enables speculative admission. With a negative
+    # authored gap, reprojection can move just one of two coincident
+    # witnesses over the gap threshold. Neither may be counted twice.
+    model.shape_gap.fill_(-0.0005)
+    zero_cap = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
+        speculative_contact_gap_max=0.0,
+    )
+    reduced = zero_cap.contacts()
+    tilt = wp.quat(0.04, 0.15, 0.0, math.sqrt(1.0 - 0.04**2 - 0.15**2))
+    lowest = wp.quat_rotate(tilt, wp.vec3(half, -half, -half))[2]
+    threshold = np.float32(2.0 * (0.001 - 0.0005) - lowest)
+    # Sweep float32 neighbors because projection roundoff depends on the device.
+    for offset in (*range(17), 1024):
+        height = threshold - offset * np.spacing(threshold)
+        poses[1] = (0.0, 0.0, height, *tilt)
+        state.body_q.assign(poses)
+        zero_cap.collide(state, reduced, dt=0.1)
+        test.assertLessEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
+    test.assertEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
+
     # A short but nonzero edge gap has a diagonal closest-point direction.
     # The most separating coordinate axis only bounds the distance.
     for swap in (False, True):

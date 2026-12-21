@@ -4706,7 +4706,8 @@ class NarrowPhase:
             contact_writer_data.shape_linear_velocity = shape_linear_velocity
             contact_writer_data.shape_angular_velocity = shape_angular_velocity
             contact_writer_data.collision_update_dt = collision_update_dt
-            contact_writer_data.max_speculative_extension = max_speculative_extension if self.speculative else 0.0
+            contact_writer_data.speculative = self.speculative
+            contact_writer_data.max_speculative_extension = max_speculative_extension
 
         # Stage 1: Launch primitive kernel for fast analytical collisions
         # This handles sphere-sphere, sphere-capsule, capsule-capsule, plane-sphere, plane-capsule
