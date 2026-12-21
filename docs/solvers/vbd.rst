@@ -398,11 +398,11 @@ remains elastic.
 
 .. note::
    Bending plasticity is currently configured only in Python. The USD
-   importer does not read the per-edge yield angles or the activation flag.
+   importer does not read per-edge yield angles.
 
 Register the VBD attributes on :class:`~newton.ModelBuilder` before finalizing
-the model, set per-edge yield angles in radians, and enable bending plasticity
-in the solver constructor:
+the model. Set a finite yield angle in radians on each interior edge that
+should retain a crease:
 
 .. code-block:: python
 
@@ -414,40 +414,37 @@ in the solver constructor:
     }
     builder.color(include_bending=True)
     model = builder.finalize()
-    solver = newton.solvers.SolverVBD(
-        model, particle_enable_bending_plasticity=True
-    )
+    solver = newton.solvers.SolverVBD(model)
     state_in, state_out = model.state(), model.state()
 
 An edge's yield angle limits its elastic angular deviation. Zero gives no
 elastic springback. Scale angles with the rest mesh's dual widths to model
 a fixed yield curvature.
 
-The solver fixes ``particle_enable_bending_plasticity`` at construction.
-When enabled, it copies ``model.vbd.edge_bending_yield_angle`` and rejects
-negative or NaN values. Editing the model array with ``assign()`` or ``fill_()``
-leaves existing solvers unchanged, even after ``notify_model_changed()``.
+The solver reads ``model.vbd.edge_bending_yield_angle`` at construction and
+rejects negative or NaN values. Editing the model array with ``assign()`` or
+``fill_()`` leaves existing solvers unchanged, even after ``notify_model_changed()``.
 To apply edits, rebuild the solver (the outer solver for coupled simulations)
 and recapture any CUDA graph that runs its step.
 
-With bending plasticity enabled, angular differences wrap across the branch
-cut even when all yield angles are ``+inf`` (the default). An infinite angle
-freezes the edge's plastic offset. An existing crease still affects the
-elastic response. Reuse the simulation state across solver reconstruction
-to retain creases when changing yield angles.
+A finite threshold enables bending plasticity on that hinge. The solver
+wraps its elastic angle difference into the range [−π, π]. To retain the
+effect of a crease without further yielding, reuse the state with a finite
+threshold of at least π radians.
 
-With bending plasticity disabled, a step carries registered plastic angles
-from the input state to the output state unchanged. Bending forces then use
-the original rest angles and ignore any stored creases.
+The default ``+inf`` keeps the hinge elastic, even next to a plastic hinge.
+It uses the original, unwrapped difference from the model rest angle and
+ignores any stored crease. Steps and resets preserve that inactive offset.
+Bending damping continues to wrap the change in angle between steps.
 
-After each timestep, excess bending is retained in
+After each timestep, excess bending on active hinges is retained in
 ``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original
 ``edge_rest_angle`` plus this state-local offset. The model is never deformed
 in place, so different states can share it without sharing creases.
 
 ``solver.reset(state, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)``
 restores selected worlds' original particle positions and clears their plastic
-angles when bending plasticity is enabled. Velocity-only resets preserve creases.
+angles on finite-threshold hinges. Velocity-only resets preserve creases.
 CPU, CUDA, in-place steps, and
 CUDA graph replay are supported. Bending plasticity can be enabled independently
 of :ref:`vbd-membrane-plasticity`. When both are enabled, the two contributions use their
@@ -480,9 +477,7 @@ when some vertices are global anchors. An entirely global element follows
 the last mask entry. Vertex order does not affect this choice.
 
 Construction fails if a triangle with finite yield strain or an interior
-hinge with bending plasticity enabled spans multiple local worlds. This
-includes hinges with a yield angle of ``+inf`` because a frozen crease still
-affects the bending reference angle.
+hinge with finite yield angle spans multiple local worlds.
 
 **Plastic history in coupled solvers.** A VBD entry updates and resets a
 triangle's membrane history or a hinge's bending history when it owns at

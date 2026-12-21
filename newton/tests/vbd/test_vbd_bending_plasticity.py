@@ -48,7 +48,7 @@ def _make_plastic_hinge(device):
     builder = _plastic_hinge_builder()
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    solver = SolverVBD(model, iterations=1, particle_enable_tile_solve=False, particle_enable_bending_plasticity=True)
+    solver = SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
     return model, solver, model.state(), model.state()
 
 
@@ -75,7 +75,7 @@ def _bending_plasticity_loading(test, device):
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
     model.particle_flags.zero_()
-    solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True, particle_enable_tile_solve=False)
+    solver = SolverVBD(model, iterations=1, particle_enable_tile_solve=False)
     a, b = model.state(), model.state()
     a.vbd.edge_plastic_angle.assign(np.array([0.0, 0.0, 0.0, 0.3, 0.5], dtype=np.float32))
     for angle, expected in ((0.1, 0.0), (1.0, 0.8), (1.0, 0.8), (0.8, 0.8), (-1.0, -0.8), (-1.0, -0.8)):
@@ -101,7 +101,7 @@ def _bending_plasticity_parameter_lifetime(test, device):
     builder = _plastic_hinge_builder(yield_angle=0.2)
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    solver = SolverVBD(model, iterations=1)
     state = model.state()
     dt = 1.0 / 240.0
     solver.step(state, state, None, None, dt)
@@ -117,13 +117,14 @@ def _bending_plasticity_parameter_lifetime(test, device):
         solver.step(state, state, None, None, dt)
     np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
 
-    frozen = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    model.vbd.edge_bending_yield_angle.fill_(math.pi)
+    frozen = SolverVBD(model, iterations=1)
     model.vbd.edge_bending_yield_angle.assign(np.array([0.3], dtype=np.float32))
     state.particle_q.assign(_plastic_hinge_points(0.0))
     frozen.step(state, state, None, None, dt)
     np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
 
-    rebuilt = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    rebuilt = SolverVBD(model, iterations=1)
     rebuilt.step(state, state, None, None, dt)
     np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [0.3], atol=1.0e-6)
 
@@ -139,10 +140,15 @@ def _bending_plasticity_with_membrane(test, device):
         (1.0, 0.005, True, True),
     ):
         with test.subTest(scale=scale, aspect=aspect, membrane=membrane, bending=bending):
-            builder = _plastic_hinge_builder(yield_strain=0.02 if membrane else math.inf, scale=scale, aspect=aspect)
+            builder = _plastic_hinge_builder(
+                yield_angle=0.2 if bending else math.inf,
+                yield_strain=0.02 if membrane else math.inf,
+                scale=scale,
+                aspect=aspect,
+            )
             builder.color(include_bending=True)
             model = builder.finalize(device=device)
-            solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=bending)
+            solver = SolverVBD(model, iterations=1)
             state, other = model.state(), model.state()
             if not membrane:
                 state.vbd.tri_membrane_plastic_metric.fill_(wp.vec3(1.25, 0.125, 1.0))
@@ -178,14 +184,13 @@ def _bending_plasticity_springback(test, device):
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
     model.particle_flags.assign(np.zeros(4, dtype=np.int32))
-    solver = SolverVBD(
-        model, iterations=4, particle_enable_bending_plasticity=True, particle_enable_tile_solve=device.is_cuda
-    )
+    solver = SolverVBD(model, iterations=4, particle_enable_tile_solve=device.is_cuda)
     a, b = model.state(), model.state()
     _step_plastic_hinge(solver, a, b, 1.0)
     a, b = b, a
     np.testing.assert_allclose(a.vbd.edge_plastic_angle.numpy(), [0.8], atol=1.0e-6)
     model.particle_flags.assign(np.full(4, int(newton.ParticleFlags.ACTIVE), dtype=np.int32))
+    model.vbd.edge_bending_yield_angle.fill_(math.inf)
     elastic_solver = SolverVBD(model, iterations=4, particle_enable_tile_solve=device.is_cuda)
     elastic_a, elastic_b = model.state(), model.state()
     elastic_a.particle_q.assign(_plastic_hinge_points(1.0))
@@ -216,9 +221,7 @@ def _bending_plasticity_angle_branch(test, device):
     builder.particle_mass[1] = 1.0
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    solver = SolverVBD(
-        model, iterations=8, particle_enable_bending_plasticity=True, particle_enable_tile_solve=device.is_cuda
-    )
+    solver = SolverVBD(model, iterations=8, particle_enable_tile_solve=device.is_cuda)
     model.particle_flags.zero_()
     a, b = model.state(), model.state()
     a.vbd.edge_plastic_angle.fill_(math.pi - 0.1)
@@ -239,6 +242,35 @@ def _bending_plasticity_angle_branch(test, device):
     test.assertGreater(float(np.linalg.norm(outputs[0] - _plastic_hinge_points(-math.pi + 0.01))), 1.0e-7)
 
 
+def _bending_plasticity_mixed_angles(test, device):
+    """Wrap only finite-yield hinges and preserve inactive creases across position resets."""
+    template = _plastic_hinge_builder()
+    template.particle_mass[1] = 1.0
+    template.edge_rest_angle[0] = math.pi - 0.01
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(template, copy_count=3, spacing=(2.0, 0.0, 0.0))
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    model.vbd.edge_bending_yield_angle.assign(np.array([0.2, math.inf, math.pi], dtype=np.float32))
+    positions = model.particle_q.numpy().copy()
+    positions[1::4, 1:] = _plastic_hinge_points(-math.pi + 0.01)[1, 1:]
+    history = np.array([0.0, -2.0 * math.pi, 0.04], dtype=np.float32)
+    for tiled in (False, True) if device.is_cuda else (False,):
+        solver = SolverVBD(model, iterations=1, particle_enable_tile_solve=tiled)
+        a, b = model.state(), model.state()
+        a.particle_q.assign(positions)
+        a.vbd.edge_plastic_angle.assign(history)
+        solver.step(a, b, None, None, 0.05)
+        dz = b.particle_q.numpy()[1::4, 2] - positions[1::4, 2]
+        # Residuals are +0.02, -2*pi + 0.02 (ignore history), and -0.02 (retain crease).
+        test.assertLess(dz[0], -1.0e-5)
+        test.assertGreater(dz[1], 1.0e-3)
+        test.assertAlmostEqual(dz[2], -dz[0], delta=1.0e-6)
+        np.testing.assert_array_equal(b.vbd.edge_plastic_angle.numpy(), history)
+        solver.reset(b, flags=newton.StateFlags.PARTICLE_Q)
+        np.testing.assert_array_equal(b.vbd.edge_plastic_angle.numpy(), [0.0, history[1], 0.0])
+
+
 def _bending_plasticity_validation(test, device):
     """Reject unsupported material and state inputs before mutating particle positions."""
     for threshold in (-0.1, math.nan):
@@ -247,7 +279,7 @@ def _bending_plasticity_validation(test, device):
             builder.color(include_bending=True)
             model = builder.finalize(device=device)
             with test.assertRaisesRegex(ValueError, "edge_bending_yield_angle"):
-                SolverVBD(model, particle_enable_bending_plasticity=True)
+                SolverVBD(model)
     _, solver, a, b = _make_plastic_hinge(device)
     a.particle_q.assign(_plastic_hinge_points(1.0))
     a.vbd.edge_plastic_angle = wp.zeros(0, dtype=float, device=device)
@@ -259,12 +291,12 @@ def _bending_plasticity_validation(test, device):
     builder = _plastic_hinge_builder()
     builder.color(include_bending=True)
     with test.assertRaisesRegex(ValueError, "automatic differentiation"):
-        SolverVBD(builder.finalize(device=device, requires_grad=True), particle_enable_bending_plasticity=True)
+        SolverVBD(builder.finalize(device=device, requires_grad=True))
     model, solver, a, _ = _make_plastic_hinge(device)
     with test.assertRaisesRegex(ValueError, "automatic differentiation"):
         solver.step(a, model.state(requires_grad=True), None, None, 0.01)
     model = newton.ModelBuilder().finalize(device=device)
-    solver = SolverVBD(model, particle_enable_bending_plasticity=True)
+    solver = SolverVBD(model)
     solver.step(model.state(), model.state(), None, None, 0.01)
     solver.reset(model.state())
 
@@ -290,9 +322,7 @@ def _bending_plasticity_coupled_reset(test, device):
             SolverCoupledProxy.Entry(
                 name="shell",
                 particles=particles,
-                solver=lambda view: SolverVBD(
-                    view, particle_enable_bending_plasticity=True, particle_enable_tile_solve=False
-                ),
+                solver=lambda view: SolverVBD(view, particle_enable_tile_solve=False),
             ),
             SolverCoupledProxy.Entry(name="proxy", solver=lambda view: SolverXPBD(view, iterations=0)),
         ],
@@ -383,27 +413,26 @@ def _bending_plasticity_split_ownership(test, device):
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
 
-    def coupled(bending):
+    def coupled():
         return SolverCoupled(
             model,
             entries=[
                 SolverCoupled.Entry(
                     name="shell",
                     particles=[0, 2, 3],
-                    solver=lambda view: SolverVBD(view, iterations=1, particle_enable_bending_plasticity=bending),
+                    solver=lambda view: SolverVBD(view, iterations=1),
                 ),
                 SolverCoupled.Entry(name="other", particles=[1], solver=lambda view: SolverXPBD(view, iterations=0)),
             ],
         )
 
     with test.subTest(element="triangle"), test.assertRaisesRegex(ValueError, "triangle 1.*multiple"):
-        coupled(False)
+        coupled()
     model.vbd.tri_membrane_yield_strain[1:2].fill_(math.inf)
     with test.subTest(element="hinge"), test.assertRaisesRegex(ValueError, "hinge 0.*multiple"):
-        coupled(True)
-    coupled(False)
+        coupled()
     model.vbd.edge_bending_yield_angle.fill_(math.inf)
-    solver = coupled(True)
+    solver = coupled()
     state, other = model.state(), model.state()
     state.particle_q.assign(_plastic_hinge_points(1.0) * np.array([1.2, 1.0, 1.0]))
     state.vbd.edge_plastic_angle.fill_(0.4)
@@ -421,7 +450,7 @@ def _bending_plasticity_coupled_missing_history(test, device):
     model = builder.finalize(device=device)
     entry = SolverCoupled.Entry(
         name="shell",
-        solver=lambda view: SolverVBD(view, iterations=1, particle_enable_bending_plasticity=True),
+        solver=lambda view: SolverVBD(view, iterations=1),
         particles=list(range(model.particle_count)),
     )
     solver = SolverCoupled(model, entries=[entry])
@@ -465,11 +494,10 @@ def _bending_plasticity_coupled_gradients(test, device):
     model = builder.finalize(device=device)
     for membrane, bending in ((False, False), (True, False), (False, True), (True, True)):
         model.vbd.tri_membrane_yield_strain.fill_(0.02 if membrane else math.inf)
+        model.vbd.edge_bending_yield_angle.fill_(0.2 if bending else math.inf)
         entry = SolverCoupled.Entry(
             name="shell",
-            solver=lambda view, bending=bending: SolverVBD(
-                view, iterations=1, particle_enable_bending_plasticity=bending
-            ),
+            solver=lambda view: SolverVBD(view, iterations=1),
             particles=list(range(model.particle_count)),
         )
         solver = SolverCoupled(model, entries=[entry])
@@ -528,7 +556,7 @@ def _bending_plasticity_admm_restart(test, device):
     def advance(iterations, in_place, particles):
         entry = SolverCoupledADMM.Entry(
             name="shell",
-            solver=lambda view: SolverVBD(view, iterations=4, particle_enable_bending_plasticity=True),
+            solver=lambda view: SolverVBD(view, iterations=4),
             particles=particles,
             in_place=in_place,
         )
@@ -577,13 +605,11 @@ def _bending_plasticity_mixed_worlds(test, device):
         builder.color(include_bending=True)
         model = builder.finalize(device=device)
 
-        def make_solver(view, bending=True):
-            return SolverVBD(view, iterations=1, particle_enable_bending_plasticity=bending)
+        def make_solver(view):
+            return SolverVBD(view, iterations=1)
 
-        def coupled(parent, bending=True):
-            entry = SolverCoupled.Entry(
-                name="shell", particles=[1, 2, 3], solver=lambda view: make_solver(view, bending)
-            )
+        def coupled(parent):
+            entry = SolverCoupled.Entry(name="shell", particles=[1, 2, 3], solver=make_solver)
             return SolverCoupled(parent, entries=[entry])
 
         for factory in (make_solver, coupled):
@@ -594,8 +620,9 @@ def _bending_plasticity_mixed_worlds(test, device):
                     with test.assertRaisesRegex(ValueError, "triangle 0.*multiple local worlds"):
                         factory(model)
                 model.vbd.tri_membrane_yield_strain.fill_(math.inf)
-                factory(model, bending=False)
-                for threshold in (0.2, math.inf):
+                model.vbd.edge_bending_yield_angle.fill_(math.inf)
+                factory(model)
+                for threshold in (0.2, math.pi):
                     model.vbd.edge_bending_yield_angle.fill_(threshold)
                     with test.subTest(solver=factory.__name__, element="hinge", threshold=threshold):
                         with test.assertRaisesRegex(ValueError, "hinge 0.*multiple local worlds"):
@@ -629,7 +656,7 @@ def _bending_plasticity_reset_worlds(test, device):
     builder.add_builder(_plastic_hinge_builder(), xform=wp.transform((4.0, 0.0, 0.0), wp.quat_identity()))
     builder.color(include_bending=True)
     model = builder.finalize(device=device)
-    solver = SolverVBD(model, particle_enable_bending_plasticity=True, particle_enable_tile_solve=device.is_cuda)
+    solver = SolverVBD(model, particle_enable_tile_solve=device.is_cuda)
     state = model.state()
     state.vbd.edge_plastic_angle.fill_(0.8)
     mask = wp.array([True, False, False], dtype=wp.bool, device=device)
@@ -667,6 +694,7 @@ for _plasticity_test in (
     _bending_plasticity_with_membrane,
     _bending_plasticity_springback,
     _bending_plasticity_angle_branch,
+    _bending_plasticity_mixed_angles,
     _bending_plasticity_coupled_reset,
     _bending_plasticity_split_ownership,
     _bending_plasticity_coupled_missing_history,

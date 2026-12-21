@@ -552,10 +552,14 @@ def _wrap_bending_angle(angle: float) -> float:
 def prepare_bending_rest_angles(
     rest_angle: wp.array[float],
     plastic_angle: wp.array[float],
+    yield_angle: wp.array[float],
     effective_rest_angle: wp.array[float],
 ):
     edge = wp.tid()
-    effective_rest_angle[edge] = rest_angle[edge] + plastic_angle[edge]
+    angle = rest_angle[edge]
+    if wp.isfinite(yield_angle[edge]):
+        angle += plastic_angle[edge]
+    effective_rest_angle[edge] = angle
 
 
 @wp.kernel(enable_backward=False)
@@ -565,7 +569,6 @@ def update_bending_plasticity(
     bending_properties: wp.array2d[float],
     yield_angle: wp.array[float],
     effective_rest_angle: wp.array[float],
-    owned: wp.array[bool],
     plastic_angle_in: wp.array[float],
     plastic_angle_out: wp.array[float],
 ):
@@ -573,7 +576,7 @@ def update_bending_plasticity(
     plastic_angle = plastic_angle_in[edge]
     plastic_angle_out[edge] = plastic_angle
     i, j = edges[edge, 0], edges[edge, 1]
-    if (owned and not owned[edge]) or i < 0 or j < 0 or bending_properties[edge, 0] <= 0.0:
+    if i < 0 or j < 0 or bending_properties[edge, 0] <= 0.0:
         return
     threshold = yield_angle[edge]
     if not wp.isfinite(threshold) or threshold < 0.0:
@@ -602,10 +605,11 @@ def reset_bending_plasticity(
     reset_all: bool,
     world_count: int,
     edge_world: wp.array[int],
+    yield_angle: wp.array[float],
     plastic_angle: wp.array[float],
 ):
     edge = wp.tid()
-    if _reset_world_selected(edge_world[edge], world_mask, reset_all, world_count):
+    if wp.isfinite(yield_angle[edge]) and _reset_world_selected(edge_world[edge], world_mask, reset_all, world_count):
         plastic_angle[edge] = 0.0
 
 
@@ -1572,12 +1576,12 @@ def _accumulate_bending(
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     edge_rest_angles: wp.array[float],
+    edge_yield_angles: wp.array[float],
     edge_rest_length: wp.array[float],
     edge_bending_properties: wp.array2d[float],
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
-    wrap_bending_angles: bool,
 ) -> tuple[wp.vec3, wp.mat33]:
     if edge_indices.shape[0] > 0:
         for i_adj_edge in range(get_vertex_num_adjacent_edges(particle_adjacency, particle_index)):
@@ -1585,6 +1589,9 @@ def _accumulate_bending(
                 particle_adjacency, particle_index, i_adj_edge
             )
             if edge_bending_properties[nei_edge_index, 0] > 0.0:
+                wrap_angle = False
+                if edge_yield_angles:
+                    wrap_angle = wp.isfinite(edge_yield_angles[nei_edge_index])
                 f_edge, h_edge = evaluate_dihedral_angle_based_bending_force_hessian(
                     nei_edge_index,
                     vertex_order_on_edge,
@@ -1596,7 +1603,7 @@ def _accumulate_bending(
                     edge_bending_properties[nei_edge_index, 0],
                     edge_bending_properties[nei_edge_index, 1],
                     dt,
-                    wrap_angle=wrap_bending_angles,
+                    wrap_angle=wrap_angle,
                 )
 
                 f = f + f_edge
@@ -1616,6 +1623,7 @@ def accumulate_elasticity_force_and_hessian(
     tri_areas: wp.array[float],
     edge_indices: wp.array2d[wp.int32],
     edge_rest_angles: wp.array[float],
+    edge_yield_angles: wp.array[float],
     edge_rest_length: wp.array[float],
     edge_bending_properties: wp.array2d[float],
     tet_indices: wp.array2d[wp.int32],
@@ -1624,7 +1632,6 @@ def accumulate_elasticity_force_and_hessian(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
-    wrap_bending_angles: bool = False,
 ):
     """Add the membrane, bending, and tet elasticity force and Hessian incident to a particle."""
     f, h = _accumulate_membrane(
@@ -1648,12 +1655,12 @@ def accumulate_elasticity_force_and_hessian(
         pos,
         edge_indices,
         edge_rest_angles,
+        edge_yield_angles,
         edge_rest_length,
         edge_bending_properties,
         particle_adjacency,
         f,
         h,
-        wrap_bending_angles,
     )
 
     if tet_indices.shape[0] > 0:
@@ -1687,7 +1694,6 @@ def accumulate_elasticity_force_and_hessian(
 def step_particle_body_attachment_lambda_rho(
     dt: float,
     lambda_retention: float,
-    wrap_bending_angles: bool,
     attachment_body: wp.array[int],
     attachment_particle: wp.array[int],
     attachment_stiffness: wp.array[float],
@@ -1704,6 +1710,7 @@ def step_particle_body_attachment_lambda_rho(
     tri_materials: wp.array2d[float],
     edge_indices: wp.array2d[int],
     edge_rest_angles: wp.array[float],
+    edge_yield_angles: wp.array[float],
     edge_rest_lengths: wp.array[float],
     edge_materials: wp.array2d[float],
     tet_indices: wp.array2d[int],
@@ -1748,6 +1755,7 @@ def step_particle_body_attachment_lambda_rho(
             tri_areas,
             edge_indices,
             edge_rest_angles,
+            edge_yield_angles,
             edge_rest_lengths,
             edge_materials,
             tet_indices,
@@ -1756,7 +1764,6 @@ def step_particle_body_attachment_lambda_rho(
             adjacency,
             wp.vec3(0.0),
             material_h,
-            wrap_bending_angles,
         )
         spring_count = int(0)
         if spring_indices.shape[0] > 0:
@@ -2382,7 +2389,7 @@ def make_solve_elasticity_tile(
     include_tets: bool,
     two_particles_per_warp: bool,
     *,
-    wrap_bending_angles: bool = False,
+    bending_plasticity: bool = False,
 ):
     """Build the tiled per-particle elasticity kernel, specialized at code generation.
 
@@ -2420,6 +2427,7 @@ def make_solve_elasticity_tile(
         tri_areas: wp.array[float],
         edge_indices: wp.array2d[wp.int32],
         edge_rest_angles: wp.array[float],
+        edge_yield_angles: wp.array[float],
         edge_rest_length: wp.array[float],
         edge_bending_properties: wp.array2d[float],
         tet_indices: wp.array2d[wp.int32],
@@ -2545,6 +2553,9 @@ def make_solve_elasticity_tile(
 
                 while edge_offset < edge_end:
                     if stiffness > 0.0:
+                        wrap_angle = False
+                        if wp.static(bending_plasticity):
+                            wrap_angle = wp.isfinite(edge_yield_angles[edge_index])
                         edge_force, edge_stiffness = evaluate_dihedral_angle_based_bending_force_hessian(
                             edge_index,
                             edge_order,
@@ -2557,7 +2568,7 @@ def make_solve_elasticity_tile(
                             edge_bending_properties[edge_index, 1],
                             dt,
                             True,
-                            wp.static(wrap_bending_angles),
+                            wrap_angle,
                         )
                         f += edge_force
                         h += edge_stiffness
@@ -2623,6 +2634,9 @@ def make_solve_elasticity_tile(
                             particle_adjacency, particle_index, adj_edge_counter
                         )
                         if edge_bending_properties[nei_edge_index, 0] > 0.0:
+                            wrap_angle = False
+                            if wp.static(bending_plasticity):
+                                wrap_angle = wp.isfinite(edge_yield_angles[nei_edge_index])
                             f_edge, h_edge = evaluate_dihedral_angle_based_bending_force_hessian(
                                 nei_edge_index,
                                 vertex_order_on_edge,
@@ -2634,7 +2648,7 @@ def make_solve_elasticity_tile(
                                 edge_bending_properties[nei_edge_index, 0],
                                 edge_bending_properties[nei_edge_index, 1],
                                 dt,
-                                wrap_angle=wp.static(wrap_bending_angles),
+                                wrap_angle=wrap_angle,
                             )
 
                             f += f_edge
@@ -3051,6 +3065,7 @@ def _scalar_native_accumulate_elasticity(
     tri_areas: wp.array[float],
     edge_indices: wp.array2d[wp.int32],
     edge_rest_angles: wp.array[float],
+    edge_yield_angles: wp.array[float],
     edge_rest_length: wp.array[float],
     edge_bending_properties: wp.array2d[float],
     tet_indices: wp.array2d[wp.int32],
@@ -3059,7 +3074,6 @@ def _scalar_native_accumulate_elasticity(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
-    wrap_bending_angles: bool = False,
 ):
     """Add the membrane, bending, and tet elasticity force and Hessian incident to a particle."""
     adjacency = particle_adjacency.v_adj_tets
@@ -3104,12 +3118,12 @@ def _scalar_native_accumulate_elasticity(
         pos,
         edge_indices,
         edge_rest_angles,
+        edge_yield_angles,
         edge_rest_length,
         edge_bending_properties,
         particle_adjacency,
         f,
         h,
-        wrap_bending_angles,
     )
 
     for slot in range(num_adj_tets):
@@ -3147,7 +3161,6 @@ def _scalar_native_accumulate_elasticity(
 @wp.kernel(launch_bounds=(256, 1))
 def solve_elasticity(
     dt: float,
-    wrap_bending_angles: bool,
     particle_ids_in_color: wp.array[wp.int32],
     pos_prev: wp.array[wp.vec3],
     pos: wp.array[wp.vec3],
@@ -3160,6 +3173,7 @@ def solve_elasticity(
     tri_areas: wp.array[float],
     edge_indices: wp.array2d[wp.int32],
     edge_rest_angles: wp.array[float],
+    edge_yield_angles: wp.array[float],
     edge_rest_length: wp.array[float],
     edge_bending_properties: wp.array2d[float],
     tet_indices: wp.array2d[wp.int32],
@@ -3206,6 +3220,7 @@ def solve_elasticity(
         tri_areas,
         edge_indices,
         edge_rest_angles,
+        edge_yield_angles,
         edge_rest_length,
         edge_bending_properties,
         tet_indices,
@@ -3214,7 +3229,6 @@ def solve_elasticity(
         particle_adjacency,
         f,
         h,
-        wrap_bending_angles,
     )
 
     # fmt: off

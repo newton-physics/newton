@@ -1,1 +1,1 @@
-Add optional, state-local, perfectly plastic shell bending to `SolverVBD`, disabled by default, with per-edge yield angles fixed at solver construction, elastic springback, world-masked resets, and CUDA graph support.
+Add optional, state-local, perfectly plastic shell bending to `SolverVBD`, enabled per hinge by a finite yield angle at solver construction, with elastic springback, world-masked resets, and CUDA graph support.

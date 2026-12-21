@@ -6839,6 +6839,7 @@ def _two_particle_tile_solve_matches_scalar(test, device):
         model.tri_areas,
         model.edge_indices,
         model.edge_rest_angle,
+        None,  # edge_yield_angles
         model.edge_rest_length,
         model.edge_bending_properties,
         model.tet_indices,
@@ -6858,7 +6859,7 @@ def _two_particle_tile_solve_matches_scalar(test, device):
     wp.launch(
         scalar_kernel,
         dim=model.particle_count,
-        inputs=[inputs[0], False, *inputs[1:]],
+        inputs=inputs,
         outputs=[scalar_displacements, None],
         device=device,
     )
@@ -7000,6 +7001,7 @@ def _make_tet_accumulation_kernel(accumulate):
             empty_scalars,
             empty_indices,
             empty_scalars,
+            empty_scalars,  # edge_yield_angles
             empty_scalars,
             empty_materials,
             tet_indices,
@@ -7106,6 +7108,7 @@ def _tet_only_tile_solve_matches_scalar(test, device):
         model.tri_areas,
         model.edge_indices,
         model.edge_rest_angle,
+        None,  # edge_yield_angles
         model.edge_rest_length,
         model.edge_bending_properties,
         model.tet_indices,
@@ -7125,7 +7128,7 @@ def _tet_only_tile_solve_matches_scalar(test, device):
     wp.launch(
         scalar_kernel,
         dim=model.particle_count,
-        inputs=[inputs[0], False, *inputs[1:]],
+        inputs=inputs,
         outputs=[scalar_displacements, None],
         device=device,
     )
