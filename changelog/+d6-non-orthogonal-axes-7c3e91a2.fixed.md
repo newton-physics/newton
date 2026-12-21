@@ -1,0 +1,1 @@
+Fix forward kinematics and angular Jacobians for D6 joints with two non-orthogonal angular axes to use the configured axes without orthonormalizing them. Featherstone now rejects dynamic D6 joints with two parallel angular axes that remain singular after accounting for armature and mimic reduction to prevent singular solves.

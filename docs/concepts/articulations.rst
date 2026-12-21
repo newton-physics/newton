@@ -607,9 +607,24 @@ D6 joint conventions
 
 :meth:`~newton.ModelBuilder.add_joint_d6` takes ordered lists of enabled
 translation and rotation axes in the parent joint anchor frame at zero joint
-position. Use up to three orthonormal axes in each list for consistent forward
-and inverse kinematics. A solver may impose additional restrictions, such as
-Kamino's :ref:`shared orthonormal frame <kamino-d6-joints>`.
+position. Each list accepts up to three nonzero axes. Forward kinematics
+supports skew axes in both lists. Inverse kinematics requires orthogonal
+angular axes. Solvers may impose additional restrictions, such as Kamino's
+:ref:`shared orthonormal frame <kamino-d6-joints>`. In Featherstone, two
+parallel or antiparallel angular axes need positive armature on at least
+one of the two degrees of freedom to avoid a singular joint inertia,
+unless mimic reduction removes the dependency. A follower contributes
+to the inertia of its reference instead of being solved independently.
+
+For skew linear axes, :func:`newton.eval_ik` recovers coordinates and rates
+by least squares. For dependent axes, only the represented motion is
+recoverable. The solve keeps the first axis, then prioritizes the remaining
+axis most separated from it. Redundant coordinates and rates are zero, so
+they can differ from the inputs to forward kinematics. Nearly dependent
+axes amplify roundoff. The solve compares each residual component with
+twice float32 machine epsilon times the sum of the magnitudes of the
+corresponding normalized axis and orthonormal basis components. It treats an axis as
+redundant when all three components fall within this roundoff bound.
 
 Relative translation is the sum of the linear axes scaled by their coordinates.
 Relative rotation is an intrinsic rotation sequence. Each earlier rotation

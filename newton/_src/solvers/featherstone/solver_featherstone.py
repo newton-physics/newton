@@ -167,7 +167,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         Args:
             model: The model to be simulated.
             angular_damping: Angular damping factor. Defaults to 0.05.
-            update_mass_matrix_interval: How often to update the mass matrix (every n-th time the :meth:`step` function gets called). The update is also forced on the next step after :meth:`notify_model_changed` reports body, joint DOF or inertial changes. Both decisions are made on the host when :meth:`step` runs, so a captured CUDA graph replays the choice made at capture time; use an interval of 1 or recapture after such a notification. Defaults to 1.
+            update_mass_matrix_interval: How often to update the mass matrix (every n-th time the :meth:`step` function gets called). The update is also forced on the next step after :meth:`notify_model_changed` reports body, joint, inertial or mimic coefficient changes. Both decisions are made on the host when :meth:`step` runs, so a captured CUDA graph replays the choice made at capture time; use an interval of 1 or recapture after such a notification. Defaults to 1.
             use_tile_gemm: Whether to use operators from Warp's Tile API to solve for joint accelerations. A kernel is compiled per distinct articulation size. Defaults to False.
             fuse_cholesky: Whether to fuse the Cholesky decomposition into the inertia matrix evaluation kernel when using the Tile API. Only used if `use_tile_gemm` is true. Defaults to True.
             deterministic: Opt-in determinism for this solver's atomic-emitting
@@ -177,8 +177,10 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
         Raises:
             ValueError: If ``model`` contains a :attr:`~newton.JointType.ROD`
-                joint, or active mimic reduction contains a pair outside the
-                same assigned articulation.
+                joint, a dynamic two-axis D6 rotation remains singular
+                after mimic reduction due to parallel axes without armature,
+                or active mimic reduction contains a pair outside the same
+                assigned articulation.
         """
         if model._has_rod_joints and JointType.ROD in model.joint_type.numpy():  # pyright: ignore[reportPrivateUsage]
             raise ValueError("SolverFeatherstone does not support JointType.ROD joints.")
@@ -291,6 +293,36 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             joint_type = model.joint_type.numpy()
             joint_parent = model.joint_parent.numpy()
             joint_child = model.joint_child.numpy()
+            # Parallel angular columns can make the joint inertia singular without armature.
+            d6 = np.flatnonzero(joint_type == int(JointType.D6))
+            if d6.size:
+                dims = model.joint_dof_dim.numpy()[d6]
+                dynamic_pair = (dims[:, 1] == 2) & ~kinematic_mask[joint_child[d6]]
+                pairs = d6[dynamic_pair]
+                if pairs.size:
+                    first = model.joint_qd_start.numpy()[pairs] + dims[dynamic_pair, 0]
+                    armature = model.joint_armature.numpy()
+                    axes = model.joint_axis.numpy()
+                    parallel = np.all(np.cross(axes[first], axes[first + 1]) == 0.0, axis=1)
+                    singular = parallel & (armature[first] == 0.0) & (armature[first + 1] == 0.0)
+                    if self._has_joint_mimics and np.any(singular):
+                        # Follower rows become identity. A reference loses a direction only
+                        # if every active follower also loses that same combination of DOFs.
+                        references = model.joint_mimic_joint.numpy()
+                        multipliers = model.joint_mimic_coeffs.numpy()[:, 1]
+                        followers = np.flatnonzero((references >= 0) & (multipliers != 0.0))
+                        direction = np.zeros(model.joint_count, dtype=np.int8)
+                        dot = np.sum(axes[first] * axes[first + 1], axis=1)
+                        direction[pairs[singular]] = np.sign(dot[singular])
+                        refs = references[followers]
+                        direction[refs[direction[followers] != direction[refs]]] = 0
+                        singular = (references[pairs] < 0) & (direction[pairs] != 0)
+                    if np.any(singular):
+                        raise ValueError(
+                            f"D6 joint {pairs[singular][0]} has parallel angular axes. "
+                            "SolverFeatherstone requires positive armature on at least one of them."
+                        )
+
             descendant_free_distance_mask = (
                 (joint_type == int(JointType.FREE)) | (joint_type == int(JointType.DISTANCE))
             ) & (joint_parent >= 0)
@@ -375,9 +407,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         self._apply_module_options()
-        if flags & (
-            ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
-        ):
+        if flags & self._non_graphable_model_flags():
             self._update_kinematic_state()
             self._mass_matrix_dirty = True
         if flags & ModelFlags.BODY_INERTIAL_PROPERTIES and self.model.body_count:
@@ -390,7 +420,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # The kinematic-state refresh reads joint and body data on the host and reallocates buffers.
         return int(
-            ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+            ModelFlags.BODY_PROPERTIES
+            | ModelFlags.JOINT_PROPERTIES
+            | ModelFlags.JOINT_DOF_PROPERTIES
+            | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+            | (ModelFlags.CONSTRAINT_PROPERTIES if self._has_joint_mimics else 0)
         )
 
     def _compute_articulation_indices(self, model):

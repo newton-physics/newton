@@ -1,0 +1,1 @@
+Fix recovery of D6 linear joint coordinates and velocities for skew and nearly parallel axes, including gradients with respect to joint axes. Recover motion using independent axes and set redundant coordinates to zero for linearly dependent axes.

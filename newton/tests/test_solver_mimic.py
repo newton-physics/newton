@@ -685,6 +685,31 @@ def test_eval_mimic_selection(test, device):
 
 
 class TestSolverMimic(unittest.TestCase):
+    def test_featherstone_parallel_mimic_axes(self):
+        """Allow dependent follower axes when the reduced inertia is nonsingular."""
+        builder = newton.ModelBuilder()
+        cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+        parent = -1
+        joints = []
+        for axis in ((0, 1, 0), (-1, 0, 0)):
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            joints.append(builder.add_joint_d6(parent, child, angular_axes=[cfg(newton.Axis.X), cfg(axis)]))
+            parent = child
+        builder.add_articulation(joints)
+        builder.set_joint_mimic(joints[1], joints[0], coeffs=(0.0, 1.0))
+        model = builder.finalize(device="cpu")
+        solver = newton.solvers.SolverFeatherstone(model)
+        state = model.state()
+        solver.step(state, model.state(), model.control(), None, 1.0e-3)
+        np.testing.assert_allclose(solver.H_mimic.numpy().reshape(4, 4)[:2, :2], [[5, -2], [-2, 3]])
+
+        # The follower supplies the missing direction until its multiplier becomes zero.
+        model.joint_axis.assign([[1, 0, 0], [1, 0, 0], [1, 0, 0], [-1, 0, 0]])
+        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        model.joint_mimic_coeffs.zero_()
+        with self.assertRaisesRegex(ValueError, "parallel angular axes"):
+            solver.notify_model_changed(newton.ModelFlags.CONSTRAINT_PROPERTIES)
+
     def test_featherstone_mimic_requires_shared_articulation(self):
         """Reject unsafe mimic ownership before Featherstone allocates articulation matrices."""
         builder = newton.ModelBuilder()
@@ -741,24 +766,6 @@ class TestSolverMimic(unittest.TestCase):
             model = builder.finalize(device="cpu", skip_validation_joints=True)
             with self.assertWarnsRegex(UserWarning, "unsupported follower joint indices"):
                 newton.solvers.SolverFeatherstone(model)
-
-    def test_mimic_rejects_d6_with_four_angular_axes(self):
-        """Reject D6 mimic joints whose fourth angular axis has no angular coordinate."""
-        dof = newton.ModelBuilder.JointDofConfig
-        angular_axes = [dof(axis=a) for a in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0.6, 0.8, 0)]]
-        for linear_count in (3, 0):
-            with self.subTest(linear_count=linear_count):
-                builder = newton.ModelBuilder()
-                linear_axes = [dof(axis=a) for a in [(1, 0, 0), (0, 1, 0), (0, 0, 1)][:linear_count]]
-                reference, follower = (
-                    builder.add_joint_d6(-1, builder.add_link(), linear_axes=linear_axes, angular_axes=angular_axes)
-                    for _ in range(2)
-                )
-                with self.assertRaisesRegex(
-                    ValueError, f"follower joint {follower} has 4, reference joint {reference} has 4"
-                ):
-                    builder.set_joint_mimic(follower, reference)
-                self.assertEqual(builder.joint_mimic_joint[follower], -1)
 
 
 devices = get_test_devices()

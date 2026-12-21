@@ -2157,6 +2157,14 @@ def parse_usd(
         joint_desc = joint_descriptions[joint_path]
         body0_path = str(joint_desc.body0)
         body1_path = str(joint_desc.body1)
+        if len(joint_group) > 3 and (body0_path in path_body_map or body1_path in path_body_map):
+            linear_count = sum(
+                joint_descriptions[path].type == UsdPhysics.ObjectType.PrismaticJoint for path in joint_group
+            )
+            angular_count = len(joint_group) - linear_count
+            if linear_count > 3 or angular_count > 3:
+                raise ValueError(f"USD joint group {joint_group} exceeds the D6 limit of 3 linear and 3 angular axes.")
+
         # World-connected joints need a reconstructed parent frame before they can be parsed.
         is_body_to_world = body0_path in ("", "/") or body1_path in ("", "/")
         try:

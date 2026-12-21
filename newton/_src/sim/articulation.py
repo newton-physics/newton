@@ -45,20 +45,10 @@ def transform_2d_rotational_axes(
     """Returns the two world-space angular axes of a 2D rotational joint at coordinate ``q0``.
 
     These are the per-DOF angular Jacobian columns: ``axis_0`` and ``axis_1`` transported through the
-    rotation about ``axis_0``. The basis is first orthonormalized via ``q_off`` so the result matches
-    :func:`compute_2d_rotational_dofs` exactly.
+    rotation about ``axis_0``. The axes need not be orthogonal.
     """
-    q_off = wp.quat_from_matrix(wp.matrix_from_cols(axis_0, axis_1, wp.cross(axis_0, axis_1)))
-
-    # body local axes
-    local_0 = wp.quat_rotate(q_off, wp.vec3(1.0, 0.0, 0.0))
-    local_1 = wp.quat_rotate(q_off, wp.vec3(0.0, 1.0, 0.0))
-
-    a0 = local_0
-    q_0 = wp.quat_from_axis_angle(a0, q0)
-    a1 = wp.quat_rotate(q_0, local_1)
-
-    return a0, a1
+    a1 = wp.quat_rotate(wp.quat_from_axis_angle(axis_0, q0), axis_1)
+    return axis_0, a1
 
 
 @wp.func
@@ -72,6 +62,8 @@ def compute_2d_rotational_dofs(
 ):
     """
     Computes the rotation quaternion and 3D angular velocity given the joint axes, coordinates and velocities.
+
+    The axes need not be orthogonal.
     """
     a0, a1 = transform_2d_rotational_axes(axis_0, axis_1, q0)
 
@@ -142,8 +134,7 @@ def compute_3d_rotational_dofs(
     """
     Computes the rotation quaternion and 3D angular velocity given the joint axes, coordinates and velocities.
 
-    Correct for any orthogonal axis triple, including left-handed bases such as the (X, Z, Y) hip
-    convention in ``nv_humanoid.xml``.
+    The axes need not be orthogonal or right-handed.
     """
     axis_0_w, axis_1_w, axis_2_w = transform_3d_rotational_axes(axis_0, axis_1, axis_2, q0, q1)
 
@@ -755,6 +746,105 @@ def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, 
 
 
 @wp.func
+def _joint_axis_residual_length(v: wp.vec3) -> float:
+    """Keep small, representable residuals from underflowing when squared."""
+    scale = wp.max(wp.abs(v[0]), wp.max(wp.abs(v[1]), wp.abs(v[2])))
+    if scale > 0.0 and scale < wp.static(2.0**-63):
+        return scale * wp.length(v / scale)
+    return wp.length(v)
+
+
+@wp.func
+def _has_independent_component(residual: wp.vec3, scale: wp.vec3) -> bool:
+    # Allow two float32 epsilons of roundoff per component. A small component
+    # with no cancellation (e.g. Y in X + 1e-8 Y) still carries information.
+    bound = wp.static(2.0**-22) * scale
+    return wp.abs(residual[0]) > bound[0] or wp.abs(residual[1]) > bound[1] or wp.abs(residual[2]) > bound[2]
+
+
+@wp.func
+def _joint_axis_qr(axis_0: wp.vec3, axis_1: wp.vec3, axis_2: wp.vec3, axis_count: int):
+    """Factor joint axes with pivoting and reorthogonalization; zero Q columns mark dependent axes."""
+    # Keep intermediate values separate for Warp's reverse mode.
+    r00 = wp.length(axis_0)
+    q0 = axis_0 / r00
+
+    original_1 = axis_1
+    original_2 = axis_2
+    swap_axes = bool(False)
+    if axis_count == 3:
+        # Use the better separated axis to avoid amplifying roundoff before the rank test.
+        separation_1 = axis_1 - wp.dot(q0, axis_1) * q0
+        separation_2 = axis_2 - wp.dot(q0, axis_2) * q0
+        if _joint_axis_residual_length(separation_2) > _joint_axis_residual_length(separation_1):
+            swap_axes = True
+            axis_1 = original_2
+            axis_2 = original_1
+    p01 = wp.dot(q0, axis_1)
+    residual_1 = axis_1 - p01 * q0
+    # A second pass removes roundoff along earlier axes when the residual is small.
+    c01 = wp.dot(q0, residual_1)
+    corrected_1 = residual_1 - c01 * q0
+    r01 = p01 + c01
+    r11 = float(0.0)
+    q1 = wp.vec3(0.0)
+    length_1 = _joint_axis_residual_length(corrected_1)
+    scale_1 = wp.abs(axis_1) + wp.abs(q0)
+    if length_1 > 0.0 and _has_independent_component(corrected_1, scale_1):
+        r11 = length_1
+        q1 = corrected_1 / length_1
+
+    r02 = float(0.0)
+    r12 = float(0.0)
+    r22 = float(0.0)
+    q2 = wp.vec3(0.0)
+    if axis_count == 3:
+        p02 = wp.dot(q0, axis_2)
+        residual_20 = axis_2 - p02 * q0
+        p12 = wp.dot(q1, residual_20)
+        residual_21 = residual_20 - p12 * q1
+        c02 = wp.dot(q0, residual_21)
+        residual_22 = residual_21 - c02 * q0
+        c12 = wp.dot(q1, residual_22)
+        corrected_2 = residual_22 - c12 * q1
+        r02 = p02 + c02
+        r12 = p12 + c12
+        length_2 = _joint_axis_residual_length(corrected_2)
+        # A small projection coefficient can itself be cancellation noise.
+        # Bound its contribution with the full normalized basis component.
+        scale_2 = wp.abs(axis_2) + wp.abs(q0) + wp.abs(q1)
+        if length_2 > 0.0 and _has_independent_component(corrected_2, scale_2):
+            r22 = length_2
+            q2 = corrected_2 / length_2
+
+    return wp.matrix_from_cols(q0, q1, q2), wp.mat33(r00, r01, r02, 0.0, r11, r12, 0.0, 0.0, r22), swap_axes
+
+
+@wp.func
+def _d6_linear_qr(joint_axis: wp.array[wp.vec3], axis_start: int, axis_count: int):
+    """Factor normalized slide axes, allowing two float32 epsilons for projection roundoff."""
+    axis_2 = wp.vec3(0.0)
+    if axis_count == 3:
+        axis_2 = joint_axis[axis_start + 2]
+    return _joint_axis_qr(joint_axis[axis_start], joint_axis[axis_start + 1], axis_2, axis_count)
+
+
+@wp.func
+def _solve_joint_axis_qr(R: wp.mat33, rhs: wp.vec3, axis_count: int, swap_axes: bool) -> wp.vec3:
+    """Back-substitute independent coordinates and leave redundant coordinates zero."""
+    q2 = float(0.0)
+    if axis_count == 3 and R[2, 2] > 0.0:
+        q2 = rhs[2] / R[2, 2]
+    q1 = float(0.0)
+    if R[1, 1] > 0.0:
+        q1 = (rhs[1] - R[1, 2] * q2) / R[1, 1]
+    q0 = (rhs[0] - R[0, 1] * q1 - R[0, 2] * q2) / R[0, 0]
+    if swap_axes:
+        return wp.vec3(q0, q2, q1)
+    return wp.vec3(q0, q1, q2)
+
+
+@wp.func
 def wrap_hinge_angle(angle: float, limit_lower: float, limit_upper: float) -> float:
     """Return ``angle + 2*pi*k`` within pi of the middle of a limit range narrower than ``2*pi``.
 
@@ -784,6 +874,7 @@ def eval_articulation_ik(
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     joint_axis: wp.array[wp.vec3],
+    joint_axis_requires_grad: bool,
     joint_dof_dim: wp.array2d[int],
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -948,20 +1039,35 @@ def eval_articulation_ik(
     if type == JointType.D6:
         x_err_c = wp.quat_rotate_inv(q_p, x_err)
         v_err_c = wp.quat_rotate_inv(q_p, v_err - wp.cross(w_p, x_err))
-        if lin_axis_count > 0:
-            axis = joint_axis[qd_start + 0]
-            joint_q[q_start + 0] = wp.dot(x_err_c, axis)
-            joint_qd[qd_start + 0] = wp.dot(v_err_c, axis)
-
-        if lin_axis_count > 1:
-            axis = joint_axis[qd_start + 1]
-            joint_q[q_start + 1] = wp.dot(x_err_c, axis)
-            joint_qd[qd_start + 1] = wp.dot(v_err_c, axis)
-
-        if lin_axis_count > 2:
-            axis = joint_axis[qd_start + 2]
-            joint_q[q_start + 2] = wp.dot(x_err_c, axis)
-            joint_qd[qd_start + 2] = wp.dot(v_err_c, axis)
+        if lin_axis_count == 1:
+            axis = joint_axis[qd_start]
+            joint_q[q_start] = wp.dot(x_err_c, axis)
+            joint_qd[qd_start] = wp.dot(v_err_c, axis)
+        elif lin_axis_count > 1:
+            axis_0 = joint_axis[qd_start]
+            axis_1 = joint_axis[qd_start + 1]
+            axis_2 = wp.vec3(0.0)
+            # Projections are sufficient for orthogonal axes, but their axis derivatives differ from a solve.
+            orthogonal = not joint_axis_requires_grad and wp.dot(axis_0, axis_1) == 0.0
+            if lin_axis_count == 3:
+                axis_2 = joint_axis[qd_start + 2]
+                orthogonal = orthogonal and wp.dot(axis_0, axis_2) == 0.0 and wp.dot(axis_1, axis_2) == 0.0
+            coords = wp.vec3(0.0)
+            rates = wp.vec3(0.0)
+            if orthogonal:
+                coords = wp.vec3(wp.dot(axis_0, x_err_c), wp.dot(axis_1, x_err_c), wp.dot(axis_2, x_err_c))
+                rates = wp.vec3(wp.dot(axis_0, v_err_c), wp.dot(axis_1, v_err_c), wp.dot(axis_2, v_err_c))
+            else:
+                Q, R, swap_axes = _d6_linear_qr(joint_axis, qd_start, lin_axis_count)
+                coords = _solve_joint_axis_qr(R, wp.transpose(Q) * x_err_c, lin_axis_count, swap_axes)
+                rates = _solve_joint_axis_qr(R, wp.transpose(Q) * v_err_c, lin_axis_count, swap_axes)
+            joint_q[q_start] = coords[0]
+            joint_qd[qd_start] = rates[0]
+            joint_q[q_start + 1] = coords[1]
+            joint_qd[qd_start + 1] = rates[1]
+            if lin_axis_count == 3:
+                joint_q[q_start + 2] = coords[2]
+                joint_qd[qd_start + 2] = rates[2]
 
         if ang_axis_count == 1:
             ang_idx = qd_start + lin_axis_count
@@ -1015,6 +1121,11 @@ def eval_ik(
     of a D6 joint with one angular axis, whose limit range is narrower than
     ``2*pi`` is reported within pi of the middle of that range.
 
+    D6 linear coordinates and rates use a least-squares projection for skew
+    axes. For dependent axes, pivoting selects independent axes and sets
+    redundant entries to zero. D6 angular recovery requires orthogonal axes.
+    See :ref:`d6-joint-conventions` for the numerical rank convention.
+
     Args:
         model: The model to evaluate.
         state: The state-like object with the body's maximal coordinates (positions :attr:`State.body_q` and velocities :attr:`State.body_qd`) to use.
@@ -1058,6 +1169,7 @@ def eval_ik(
             model.joint_X_p,
             model.joint_X_c,
             model.joint_axis,
+            model.joint_axis.requires_grad,
             model.joint_dof_dim,
             model.joint_q_start,
             model.joint_qd_start,

@@ -497,6 +497,14 @@ def Xform "Root" (
         self.assertEqual(model.articulation_count, 1)
         self.assertEqual(model.joint_dof_count, 2)
 
+        # The orphan-joint fallback must propagate axis errors instead of inserting a free base.
+        for i in range(3):
+            extra = UsdPhysics.PrismaticJoint.Define(stage, f"/World/Body/extra{i}")
+            extra.CreateBody1Rel().SetTargets([body.GetPath()])
+            extra.CreateAxisAttr().Set("X")
+        with self.assertRaisesRegex(ValueError, "USD joint group.*3 linear and 3 angular axes"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
     @requires("pxr.Usd")
     def test_import_disabled_joints_create_free_joints(self):
         """Create free joints for floating bodies when all authored joints are disabled."""
