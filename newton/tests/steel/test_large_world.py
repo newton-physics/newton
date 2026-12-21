@@ -2241,7 +2241,12 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertTrue(np.all(delta[1::2, 1:, 2] > 0.0))
         self.assertTrue(np.all(delta[1::2, 1:, 0] < 0.0))
         impulse = m.body_mass.numpy().reshape(32, 36, 1) * delta[:, :, :3]
-        np.testing.assert_allclose(impulse.sum(axis=1), 0.0, atol=1.0e-5)
+        # Each island conserves momentum up to float32 rounding, which grows
+        # with the 36 bodies summed and with the island's total impulse.
+        total = np.abs(impulse).sum(axis=(1, 2))[:, None]
+        bound = np.broadcast_to(36 * np.finfo(np.float32).eps * total, (32, 3))
+        imbalance = np.abs(impulse.sum(axis=1))
+        np.testing.assert_array_less(imbalance, bound)
 
         reference = m.state()
         SolverSteel(m, **options).step(a, reference, ctrl, contacts, 1.0 / 240)
