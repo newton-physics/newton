@@ -99,6 +99,8 @@ def _model_camera_pinhole_kernel(
 
 
 class TestImportMjcfBasic(unittest.TestCase):
+    importer = "legacy"
+
     @requires(*MUJOCO_MODULES)
     def test_cameras_match_native_mujoco(self):
         """Match native MuJoCo camera intrinsics and mounts through frames and moving bodies."""
@@ -130,7 +132,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         native = mujoco.MjModel.from_xml_string(mjcf)
         data = mujoco.MjData(native)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        builder.add_mjcf(mjcf, importer=self.importer)
         self.assertEqual(builder.camera_count, native.ncam)
         cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
 
@@ -186,7 +188,7 @@ class TestImportMjcfBasic(unittest.TestCase):
                     )
 
         disabled = newton.ModelBuilder()
-        disabled.add_mjcf(mjcf, parse_cameras=False)
+        disabled.add_mjcf(mjcf, parse_cameras=False, importer=self.importer)
         self.assertEqual(disabled.camera_count, 0)
 
     @requires(*MUJOCO_MODULES)
@@ -217,7 +219,8 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        builder.add_mjcf(mjcf, importer=self.importer)
+        self.assertEqual(builder.camera_count, native.ncam)
         for index, label in enumerate(builder.camera_label):
             camera_id = native.camera(label.rsplit("/", 1)[-1]).id
             with self.subTest(camera=label):
@@ -248,7 +251,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        builder.add_mjcf(mjcf, importer=self.importer)
         focal = builder.camera_focal_length[0]
         center, extent = _native_view_frustum(native, data, 0)
         np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[0]) / focal, center, atol=1e-6)
@@ -279,7 +282,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        builder.add_mjcf(mjcf, importer=self.importer)
         cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
 
         def projection(name):
@@ -328,7 +331,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertEqual(native.cam_projection[0], mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
         builder = newton.ModelBuilder()
         with self.assertLogs("newton", level="WARNING") as logs:
-            builder.add_mjcf(mjcf)
+            builder.add_mjcf(mjcf, importer=self.importer)
         self.assertEqual(builder.camera_count, 0)
         self.assertTrue(any("'ortho' is orthographic" in line for line in logs.output))
 
@@ -353,7 +356,7 @@ class TestImportMjcfBasic(unittest.TestCase):
 """
         builder = newton.ModelBuilder()
         with self.assertLogs("newton", level="DEBUG") as logs:
-            builder.add_mjcf(mjcf)
+            builder.add_mjcf(mjcf, importer=self.importer)
         tracking = [line for line in logs.output if "tracking modes" in line]
         self.assertTrue(all(line.startswith("DEBUG:") for line in tracking))
         self.assertEqual(len(tracking), 1)
@@ -2682,6 +2685,7 @@ class TestMjcfSlideCoordinateScale(unittest.TestCase):
         np.testing.assert_allclose(model.mujoco.actuator_actrange.numpy(), [[-0.6, 1.0]])
         np.testing.assert_array_equal(model.mujoco.actuator_actlimited.numpy(), [1])
         solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
+        np.testing.assert_array_equal(solver.mj_model.actuator_actlimited, [True])
         np.testing.assert_allclose(solver.mj_model.actuator_actrange, [[-0.6, 1.0]])
         np.testing.assert_array_equal(solver.mj_model.actuator_dyntype, [1])
 
@@ -11352,6 +11356,18 @@ class TestMjcfJointLimited(unittest.TestCase):
             with self.subTest(joint_type=joint_type):
                 self._compare(f'type="{joint_type}" limited="false" range="-1 2"')
 
+    def test_disabled_joint_limits_use_builder_defaults(self):
+        """Treat disabled ranges like omitted limits without retaining export metadata."""
+        for attrs in ('limited="false" range="-1 2"', 'limited="false"', 'range="0 0"'):
+            with self.subTest(attrs=attrs):
+                builder = newton.ModelBuilder()
+                builder.default_joint_cfg.limit_lower = -0.25
+                builder.default_joint_cfg.limit_upper = 0.75
+                builder.add_mjcf(self._xml(f'type="hinge" {attrs}'))
+                self.assertEqual(builder.joint_limit_lower, [-0.25])
+                self.assertEqual(builder.joint_limit_upper, [0.75])
+                self.assertNotIn("mujoco:dof_limit_range", builder.custom_attributes)
+
     def test_auto_zero_ranges_are_unlimited(self):
         """Treat all-zero auto ranges as unlimited, for joint and actuator force ranges."""
         self._compare('type="hinge" range="0 0"')
@@ -12010,7 +12026,6 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
         </worldbody>
         <actuator>
             <position name="pos_dampratio" joint="j1" kp="100" dampratio="0.7"/>
-            <position name="pos_kv_wins" joint="j1" kp="50" kv="3.0" dampratio="0.9"/>
         </actuator>
     </mujoco>
     """
@@ -12026,7 +12041,11 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
         for velocity, expected_kd in (("", 3.0), ('<velocity joint="j1" kv="7"/>', 7.0)):
             with self.subTest(velocity=velocity):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(self.MJCF.replace("<actuator>", f"<actuator>{velocity}"))
+                builder.add_mjcf(
+                    self.MJCF.replace("<actuator>", f"<actuator>{velocity}").replace(
+                        "</actuator>", '<position joint="j1" kp="50" kv="3" dampratio=".9"/></actuator>'
+                    )
+                )
                 self.assertEqual(builder.joint_target_ke[-1], 50.0)
                 self.assertEqual(builder.joint_target_kd[-1], expected_kd)
 
@@ -12037,7 +12056,12 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
 
     def test_kv_wins_over_dampratio(self):
         """kv should override dampratio and set biasprm[2] negative."""
-        biasprm = self.model.mujoco.actuator_biasprm.numpy()
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(
+            self.MJCF.replace("</actuator>", '<position joint="j1" kp="50" kv="3" dampratio=".9"/></actuator>'),
+            ctrl_direct=True,
+        )
+        biasprm = builder.finalize().mujoco.actuator_biasprm.numpy()
         self.assertAlmostEqual(float(biasprm[1, 2]), -3.0, places=6)
 
 
