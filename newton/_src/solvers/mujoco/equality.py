@@ -41,8 +41,7 @@ def equality_loop_joint_mask(target_kind: Any, target: Any, joint_count: int) ->
 
     These are the loop joints that converted CONNECT and WELD equalities created
     (:attr:`MjcEqualityTargetKind.JOINT`); they never place a body, so
-    :class:`~newton.ModelBuilder` keeps them out of its weld groups and
-    :class:`~newton.solvers.SolverMuJoCo` out of its standalone world roots, both through
+    :class:`~newton.ModelBuilder` keeps them out of its weld groups through
     :func:`~newton._src.utils.topology.tree_joint_mask`.
 
     Args:
@@ -81,8 +80,20 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
     eq_freq = "mujoco:equality_constraint"
     model_assignment = Model.AttributeAssignment.MODEL
 
-    # Register the custom frequency before any custom attributes that use it.
-    builder.add_custom_frequency(type(builder).CustomFrequency(name="equality_constraint", namespace="mujoco"))
+    # Register the custom frequency before any custom attributes that use it. The label and world
+    # attributes it names are registered below; they are only resolved when the builder is merged
+    # or finalized.
+    builder.add_custom_frequency(
+        type(builder).CustomFrequency(
+            name="equality_constraint",
+            namespace="mujoco",
+            label_attribute="mujoco:equality_constraint_label",
+            world_attribute="mujoco:equality_constraint_world",
+            # Keep the equality arrays shape-stable at zero rows, so consumers need not branch on
+            # whether a model has equality constraints.
+            publish_empty=True,
+        )
+    )
 
     builder.add_custom_attribute(
         ca(

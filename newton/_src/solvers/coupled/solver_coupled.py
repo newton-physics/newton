@@ -595,6 +595,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
         if model.tendon_count:
             raise ValueError("SolverCoupled does not yet support partitioning tendon routes; use XPBD or VBD directly")
+        if model.rod_material_count:
+            raise ValueError(f"{type(self).__name__} does not yet support shared rod materials; use SolverVBD directly")
 
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
@@ -1916,7 +1918,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
             for frequency, count in model.custom_frequency_counts.items():
                 rows = selected[frequency]
                 world = None
-                for attribute in projections_by_frequency.get(frequency, ()):
+                # Order by the declared world attribute ``<frequency>_world`` before other world references.
+                owner_name = f"{frequency}_world"
+                for attribute in sorted(
+                    projections_by_frequency.get(frequency, ()), key=lambda attribute: attribute.name != owner_name
+                ):
                     if attribute.references != model.AttributeFrequency.WORLD:
                         continue
                     value = self._model_attribute_value(attribute.name)
@@ -2789,8 +2795,16 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     def _sync_custom_frequency_namespace_metadata(self, view: ModelView) -> None:
         overrides = object.__getattribute__(view, "_overrides")
+        builtin_counts = set(self.model._ATTRIBUTE_FREQUENCY_COUNT_ATTRS.values())
         for frequency, count in view.custom_frequency_counts.items():
             if ":" not in frequency:
+                # World frequencies without a namespace publish an integer count on the model
+                # itself. Built-in counts such as ``curve_count`` are compacted separately, and
+                # custom arrays that happen to share the name are projected like other attributes.
+                name = f"{frequency}_count"
+                parent_count = getattr(self.model, name, None)
+                if name not in builtin_counts and isinstance(parent_count, int) and not isinstance(parent_count, bool):
+                    setattr(view, name, int(count))
                 continue
             namespace_name, frequency_name = frequency.split(":", 1)
             namespace = overrides.get(namespace_name)
