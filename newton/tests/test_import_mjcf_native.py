@@ -183,13 +183,24 @@ class TestImportMjcfNative(unittest.TestCase):
         self.assertTrue(np.isnan(reference.actuator_cranklength[0]))
         self.assertTrue(np.isnan(model.mujoco.actuator_cranklength.numpy()[0]))
 
-    def test_native_legacy_margin_gap_is_deprecated(self):
-        xml = """<mujoco><worldbody><body><freejoint/>
-            <geom type="box" size=".1 .1 .1" margin=".5" gap=".2"/></body></worldbody></mujoco>"""
-        builder = newton.ModelBuilder()
-        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
-            builder.add_mjcf(xml, importer="native", legacy_margin_gap=True)
-        self.assertAlmostEqual(builder.shape_margin[0], 0.3, places=6)
+    def test_native_legacy_margin_gap(self):
+        """Subtract only an authored gap, and only from an authored margin."""
+        cases = (
+            ('margin=".5" gap=".2"', 0.3),
+            ('class="c" gap=".2"', 0.3),
+            ('margin=".5"', 0.5),
+            ('gap=".2"', 0.0),
+            ("", 0.0),
+        )
+        for attrs, margin in cases:
+            with self.subTest(attrs=attrs):
+                xml = f"""<mujoco><default><default class="c"><geom margin=".5"/></default></default>
+                    <worldbody><body><freejoint/><geom type="box" size=".1 .1 .1" {attrs}/></body></worldbody></mujoco>"""
+                builder = newton.ModelBuilder()
+                builder.default_shape_cfg.gap = 0.01
+                with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
+                    builder.add_mjcf(xml, importer="native", legacy_margin_gap=True)
+                self.assertAlmostEqual(builder.shape_margin[0], margin, places=6)
 
     def test_native_inertia_and_primitives(self):
         """Preserve compiled inertia tensors and primitive dimensions and poses."""

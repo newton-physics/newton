@@ -1063,7 +1063,12 @@ def _perturbed_options() -> tuple[dict[str, str], dict[str, str]]:
 def _parse_spec(
     builder: ModelBuilder, source: str, scale: float
 ) -> tuple[
-    mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom], tuple[set[str], dict[str, int]]
+    mujoco.MjSpec,
+    set[mujoco.MjsJoint],
+    set[mujoco.MjsGeom],
+    set[mujoco.MjsGeom],
+    set[mujoco.MjsGeom],
+    tuple[set[str], dict[str, int]],
 ]:
     import mujoco
 
@@ -1112,6 +1117,8 @@ def _parse_spec(
     joint_defaults.set("springref", "1")
     geom_defaults.set("friction", "2")
     geom_defaults.set("condim", "1")
+    geom_defaults.set("margin", "1")
+    geom_defaults.set("gap", str(gap / scale + 1))
     perturbed_options, perturbed_lengthrange = _perturbed_options()
     for name, value in perturbed_options.items():
         options.set(name, value)
@@ -1153,6 +1160,12 @@ def _parse_spec(
     default_friction_modes = {
         geom for geom, other in zip(spec.geoms, probe.geoms, strict=True) if geom.condim != other.condim
     }
+    # legacy_margin_gap subtracts only an authored gap from an authored margin.
+    legacy_gap_geoms = {
+        geom
+        for geom, other in zip(spec.geoms, probe.geoms, strict=True)
+        if geom.margin == other.margin and geom.gap == other.gap
+    }
     for geom in default_friction:
         cfg = builder.default_shape_cfg
         geom.friction[:] = (cfg.mu, cfg.mu_torsional, cfg.mu_rolling)
@@ -1170,7 +1183,7 @@ def _parse_spec(
                     if spec.compiler.degree
                     else builder.default_joint_cfg.rest_q
                 )
-    return spec, default_limits, default_friction, default_friction_modes, (authored, authored_bits)
+    return spec, default_limits, default_friction, default_friction_modes, legacy_gap_geoms, (authored, authored_bits)
 
 
 def parse_mjcf(
@@ -1237,7 +1250,9 @@ def parse_mjcf(
         root, _ = _load_and_expand_mjcf(source, path_resolver)
         source = ET.tostring(root, encoding="unicode")
     try:
-        spec, default_limits, default_friction, default_friction_modes, authored = _parse_spec(builder, source, scale)
+        spec, default_limits, default_friction, default_friction_modes, legacy_gap_geoms, authored = _parse_spec(
+            builder, source, scale
+        )
     except (ValueError, ET.ParseError) as exc:
         raise ValueError(f"Native MJCF parsing failed: {exc}") from exc
     if skip_equality_constraints:
@@ -1452,7 +1467,7 @@ def parse_mjcf(
         if spec.geoms[i] not in default_friction:
             cfg.mu_static = None
         cfg.margin, cfg.gap = float(model.geom_margin[i]), float(model.geom_gap[i])
-        if legacy_margin_gap:
+        if legacy_margin_gap and spec.geoms[i] in legacy_gap_geoms:
             cfg.margin -= cfg.gap
         cfg.has_shape_collision = collider
         cfg.has_particle_collision = cfg.has_shape_collision
