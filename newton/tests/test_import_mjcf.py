@@ -11784,6 +11784,123 @@ class TestMjcfPartialVectorDefaults(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
 
 
+@requires(*MUJOCO_MODULES)
+class TestMjcfSharedActuatorDefaults(unittest.TestCase):
+    """Compare shared actuator defaults against native MuJoCo."""
+
+    def test_shared_actuator_defaults_match_native(self):
+        """Inherit mechanical defaults across tags, classes and explicit overrides."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <general gear="7 0 0 0 0 2" ctrlrange="-0.5 0.5" forcerange="-3 3" armature="0.2"/>
+                <default class="child">
+                    <position gear="4" ctrllimited="false" armature="0.3"/>
+                    <motor gear="5" forcerange="-6 6" armature=""/>
+                    <default class="leaf">
+                        <velocity gear="6" ctrlrange="-1 1"/>
+                    </default>
+                </default>
+                <default class="damped">
+                    <general ctrllimited="false"/>
+                    <damper ctrlrange="0 2"/>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <motor joint="j"/>
+                <velocity joint="j"/>
+                <general joint="j" class="child" armature="  "/>
+                <position joint="j" class="leaf" gear="8" ctrllimited="true" ctrlrange="-2 2"/>
+                <motor joint="j" class="damped"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("gear", "ctrllimited", "ctrlrange", "forcelimited", "forcerange", "armature"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
+    def test_shortcut_limit_resets_match_native(self):
+        """Clear inherited limits where native shortcut defaults overwrite them."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <general ctrlrange="-2 2" forcerange="-2 2" forcelimited="true"/>
+                <default class="sat0">
+                    <dcmotor saturation="0" motorconst="1" resistance="1"/>
+                </default>
+                <default class="sat3">
+                    <dcmotor saturation="0x1.8p+1" motorconst="1" resistance="1"/>
+                </default>
+                <default class="negative">
+                    <dcmotor saturation="-2" motorconst="1" resistance="1"/>
+                </default>
+                <default class="current">
+                    <dcmotor saturation="0 3" motorconst="2" resistance="1"/>
+                    <default class="inherited">
+                        <dcmotor saturation="0 4"/>
+                    </default>
+                    <default class="overridden">
+                        <dcmotor saturation="0 3" motorconst="2 4"/>
+                    </default>
+                </default>
+                <default class="position_range">
+                    <position inheritrange="0x1p+0"/>
+                </default>
+                <default class="pid_range">
+                    <pid inheritrange="1"/>
+                </default>
+                <default class="override">
+                    <position inheritrange="1"/>
+                    <motor ctrlrange="-3 3"/>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j" range="-1 1"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <motor joint="j" class="sat0"/>
+                <motor joint="j" class="sat3"/>
+                <motor joint="j" class="negative"/>
+                <motor joint="j" class="current"/>
+                <motor joint="j" class="inherited"/>
+                <motor joint="j" class="overridden"/>
+                <motor joint="j" class="position_range"/>
+                <position joint="j" class="position_range"/>
+                <motor joint="j" class="pid_range"/>
+                <motor joint="j" class="override"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("ctrllimited", "ctrlrange", "forcelimited", "forcerange"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
+
 class TestActuatorShortcutTypeDefaults(unittest.TestCase):
     """Verify actuator shortcut types set implicit biastype/gaintype correctly.
 
