@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import contextlib
+import io
+import math
 import os
+import re
 import warnings
 from collections import defaultdict
 from typing import Any, Literal
@@ -55,7 +58,8 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
             vertices = np.asarray(src.vertices, dtype=np.float64)
             aabb_lo, aabb_hi = vertices.min(axis=0), vertices.max(axis=0)
         extent = (aabb_hi - aabb_lo) * np.abs(np.asarray(scale, dtype=np.float64))
-        return float(0.5 * np.linalg.norm(extent))
+        # np.linalg.norm of a float64 vector, without its dispatch overhead.
+        return 0.5 * math.sqrt(extent.dot(extent))
     elif geo_type == GeoType.PLANE:
         # Use magnitudes for the finite-vs-infinite check so that legacy callers that
         # pass negative components still classify correctly. The infinite-plane sentinel
@@ -218,8 +222,165 @@ def _reads_with_meshio(filename: str) -> bool:
     return extension in meshio.extension_to_filetypes
 
 
-def _load_trimesh(filename: str, **kwargs):
-    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default."""
+# An OBJ face line with more than three vertices.
+_OBJ_POLYGON_FACE = re.compile(rb"^[ \t]*+f(?:[ \t]++[^# \t\r\n][^ \t\r\n]*+){4}", re.MULTILINE)
+
+
+def _point_in_triangle_2d(xs: list, ys: list, x, y) -> bool:
+    """Return whether a point is inside a triangle by the crossing test tinyobjloader's ``pnpoly`` uses."""
+    inside = False
+    j = 2
+    for i in range(3):
+        if ((ys[i] > y) != (ys[j] > y)) and (x < (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i]) + xs[i]):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _ear_clip_like_tinyobjloader(points: np.ndarray) -> list[tuple[int, int, int]]:
+    """Return the triangles that tinyobjloader splits an OBJ face with five or more vertices into.
+
+    MuJoCo reads OBJ files with tinyobjloader, which splits such a polygon by ear clipping in the
+    coordinate plane that a corner of the polygon faces most. A polygon that is not planar has a
+    different volume, and so different mass properties, for each triangulation, so Newton follows the
+    same one. This ports ``exportGroupsToShape`` (in single precision, like the loader) at the revision
+    MuJoCo uses.
+
+    Args:
+        points: Polygon vertices in face order, shape (N, 3), N >= 5.
+
+    Returns:
+        Triangles as indices into ``points``. Like tinyobjloader, ear clipping that finds no ear stops
+        and drops the rest of the polygon.
+    """
+    p = np.asarray(points, dtype=np.float32)
+    n = len(p)
+
+    # Project onto the coordinate plane facing the first corner with a nonzero cross product.
+    axes = [1, 2]
+    epsilon = np.finfo(np.float32).eps
+    for k in range(n):
+        e0 = p[(k + 1) % n] - p[k]
+        e1 = p[(k + 2) % n] - p[(k + 1) % n]
+        cx = abs(e0[1] * e1[2] - e0[2] * e1[1])
+        cy = abs(e0[2] * e1[0] - e0[0] * e1[2])
+        cz = abs(e0[0] * e1[1] - e0[1] * e1[0])
+        if cx > epsilon or cy > epsilon or cz > epsilon:
+            if not (cx > cy and cx > cz):
+                axes[0] = 0
+                if cz > cx and cz > cy:
+                    axes[1] = 1
+            break
+
+    remaining = list(range(n))
+    triangles = []
+    guess = 0
+    iterations = n
+    previous_count = n
+    while len(remaining) > 3 and iterations > 0:
+        count = len(remaining)
+        if guess >= count:
+            guess -= count
+        if previous_count != count:
+            previous_count = count
+            iterations = count
+        else:
+            iterations -= 1
+
+        corner = [remaining[(guess + k) % count] for k in range(3)]
+        xs = [p[i, axes[0]] for i in corner]
+        ys = [p[i, axes[1]] for i in corner]
+        cross = (xs[1] - xs[0]) * (ys[2] - ys[1]) - (ys[1] - ys[0]) * (xs[2] - xs[1])
+        # tinyobjloader's orientation test, which compares with the signed area of the origin and the first edge.
+        area = (xs[0] * ys[1] - ys[0] * xs[1]) * np.float32(0.5)
+        if cross * area < 0.0:
+            guess += 1
+            continue
+        if any(
+            _point_in_triangle_2d(xs, ys, p[i, axes[0]], p[i, axes[1]])
+            for i in (remaining[(guess + other) % count] for other in range(3, count))
+        ):
+            guess += 1
+            continue
+        triangles.append(tuple(corner))
+        del remaining[(guess + 1) % count]
+    if len(remaining) == 3:
+        triangles.append(tuple(remaining))
+    return triangles
+
+
+def _triangulate_obj_polygons(data: bytes) -> bytes | None:
+    """Return OBJ data whose polygon faces are split into triangles like MuJoCo's OBJ loader does.
+
+    trimesh splits every polygon into a fan from its first vertex. tinyobjloader, which MuJoCo uses,
+    splits a quad along its shorter diagonal and larger polygons by ear clipping (see
+    :func:`_ear_clip_like_tinyobjloader`), which gives a polygon that is not planar a different
+    volume. Other lines, including materials and groups, are kept.
+
+    Args:
+        data: Contents of an OBJ file.
+
+    Returns:
+        The OBJ data with only triangle faces, or ``None`` if it has no polygon faces or faces this
+        function cannot read, which trimesh then loads as before.
+    """
+    if _OBJ_POLYGON_FACE.search(data) is None:
+        return None
+    lines = data.splitlines()
+    try:
+        positions = []
+        polygons = []  # (line number, corner tokens, vertex indices)
+        for number, line in enumerate(lines):
+            tokens = line.split(b"#", 1)[0].split()
+            if not tokens:
+                continue
+            if tokens[0] == b"v":
+                positions.append([float(x) for x in tokens[1:4]])
+            elif tokens[0] == b"f" and len(tokens) > 4:
+                corners = tokens[1:]
+                # OBJ indices are 1-based, and negative ones count back from the last vertex read.
+                indices = [int(corner.split(b"/", 1)[0]) for corner in corners]
+                indices = [len(positions) + i if i < 0 else i - 1 for i in indices]
+                if min(indices) < 0:
+                    return None
+                polygons.append((number, corners, indices))
+        positions = np.array(positions, dtype=np.float32).reshape(-1, 3)
+        if not polygons or max(max(indices) for _, _, indices in polygons) >= len(positions):
+            return None
+    except ValueError:
+        return None
+
+    # tinyobjloader splits a quad [0, 1, 2, 3] along 0-2 if that diagonal is shorter in single precision.
+    quads = [polygon for polygon in polygons if len(polygon[2]) == 4]
+    if quads:
+        corners = positions[np.array([indices for _, _, indices in quads])]
+        d02 = corners[:, 2] - corners[:, 0]
+        d13 = corners[:, 3] - corners[:, 1]
+        sqr02 = d02[:, 0] * d02[:, 0] + d02[:, 1] * d02[:, 1] + d02[:, 2] * d02[:, 2]
+        sqr13 = d13[:, 0] * d13[:, 0] + d13[:, 1] * d13[:, 1] + d13[:, 2] * d13[:, 2]
+        split_02 = (sqr02 < sqr13).tolist()
+
+    replacements = {}
+    quad = 0
+    for number, corners, indices in polygons:
+        if len(indices) == 4:
+            triangles = ((0, 1, 2), (0, 2, 3)) if split_02[quad] else ((0, 1, 3), (1, 2, 3))
+            quad += 1
+        else:
+            triangles = _ear_clip_like_tinyobjloader(positions[indices])
+        replacements[number] = b"\n".join(b"f " + b" ".join(corners[k] for k in triangle) for triangle in triangles)
+    return b"\n".join(replacements.get(number, line) for number, line in enumerate(lines)) + b"\n"
+
+
+def _load_trimesh(filename: str, *, triangulate_obj_like_mujoco: bool = False, **kwargs):
+    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default.
+
+    Args:
+        filename: Path to the mesh file.
+        triangulate_obj_like_mujoco: Split OBJ polygon faces like MuJoCo does instead of into fans;
+            see :func:`_triangulate_obj_polygons`.
+        **kwargs: Passed to ``trimesh.load``.
+    """
     import trimesh
 
     if _reads_with_meshio(filename):
@@ -230,6 +391,14 @@ def _load_trimesh(filename: str, **kwargs):
         resolver = trimesh.resolvers.FilePathResolver(filename, allow_anywhere=True)
     except TypeError:  # trimesh 4 has no such restriction
         resolver = None
+    if triangulate_obj_like_mujoco and os.path.splitext(filename)[1].lower() == ".obj":
+        with open(filename, "rb") as file:
+            triangulated = _triangulate_obj_polygons(file.read())
+        if triangulated is not None:
+            # Loading from memory, trimesh finds materials and textures only through a resolver.
+            if resolver is None:
+                resolver = trimesh.resolvers.FilePathResolver(filename)
+            return trimesh.load(io.BytesIO(triangulated), file_type="obj", resolver=resolver, **kwargs)
     return trimesh.load(filename, resolver=resolver, **kwargs)
 
 
@@ -868,10 +1037,7 @@ def remesh_mesh(
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
     if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
-        if recompute_inertia:
-            mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
+        mesh._replace_geometry(vertices, indices, recompute_inertia=recompute_inertia)
     else:
         return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
     return mesh

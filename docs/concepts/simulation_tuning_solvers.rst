@@ -154,7 +154,7 @@ repository examples spend tuning effort, not a shared solver API.
      - ``iterations``, ``ls_iterations``, ``solver``, ``integrator``, ``cone``,
        ``jacobian``, ``impratio``, ``tolerance``, ``ls_tolerance``,
        ``ccd_iterations``, ``ccd_tolerance``, ``sdf_iterations``,
-       ``sdf_initpoints``, ``noslip_iterations``, ``noslip_tolerance``,
+       ``noslip_iterations``, ``noslip_tolerance``,
        ``nconmax``, ``njmax``, ``use_mujoco_contacts``,
        ``enable_multiccd``, ``disable_contacts``, ``use_mujoco_cpu``.
      - Uses MuJoCo or MuJoCo Warp semantics. Newton's constructor supports the
@@ -180,6 +180,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
+       ``particle_contact_initialization``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
        ``particle_self_contact_gap``,
        ``particle_vertex_contact_buffer_size``,
