@@ -1116,7 +1116,7 @@ class SolverStyle3D(SolverBase):
         )
 
     def _precompute(self, model: Model):
-        with wp.ScopedTimer("SolverStyle3D::precompute()"):
+        with wp.ScopedTimer("SolverStyle3D::precompute()", active=wp.config.log_level <= wp.LOG_INFO):
             if self._particle_count == 0:
                 # Affine couplings are matrix-free. PCG only needs zero counts for these rows.
                 self._pd_diag = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
