@@ -278,7 +278,11 @@ def collide_capsule_capsule(
         contact_pos[0] = pos
         contact_normal = normal
 
-        if x1_min < x1_max:
+        # Roundoff in the projected endpoints can give a shared point a small width.
+        # Compare squared lengths using a float32 tolerance scaled by the longer half-shaft.
+        interval_width = x1_max - x1_min
+        projection_roundoff = 4.0 * 1.1920928955078125e-7
+        if interval_width * interval_width * ma > projection_roundoff * projection_roundoff * wp.max(ma, mc):
             x2 = wp.clamp((v - mb * x1_min) / denominator, -1.0, 1.0)
             vec1 = cap1_pos + axis1 * x1_min
             vec2 = cap2_pos + axis2 * x2

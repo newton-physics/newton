@@ -821,6 +821,18 @@ class TestCollisionPrimitives(unittest.TestCase):
             ((*long_capsule, *point_capsule, -0.01), [0.0]),
             ((*point_capsule, *long_capsule, -0.01), [0.0]),
         ]
+        # Exercise both shape orders near an axial endpoint, also at a smaller scale.
+        for scale in (1.0, 1.0e-4):
+            short_end = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.05 * scale, 0.01 * scale)
+            for axial, endpoints in ((0.50, [0.0, 0.01]), (0.509999, [0.009999, 0.01]), (0.51, [0.01])):
+                long_end = ([0.12 * scale, 0.0, axial * scale], [0.0, 0.0, 1.0], 0.08 * scale, 0.5 * scale)
+                expected_z = [z * scale for z in endpoints]
+                parallel_manifolds.extend(
+                    [
+                        ((*short_end, *long_end, -0.01 * scale), expected_z),
+                        ((*long_end, *short_end, -0.01 * scale), expected_z),
+                    ]
+                )
         manifold_start = len(test_cases)
         test_cases.extend(case for case, _ in parallel_manifolds)
 
