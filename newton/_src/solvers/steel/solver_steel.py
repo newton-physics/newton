@@ -13363,9 +13363,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # the separate kernels when their combined warp scratch is large.
             scalar, floating = (self._propagation_max_joints.get(batches.get(k), 0) for k in (False, True))
             multi = self._generic_max_joints
-            # Scalar trees stage 32 words per joint, multi-axis trees 144.
+            # Scalar trees stage the impulse kernel's words per joint, multi-axis trees 144.
             # Include the fixed root and multi-axis scratch in the budget.
-            words = 32 * (scalar + floating) + 144 * multi + 120 + 13
+            words = _PROPAGATION_TREE_WORDS_PER_JOINT * (scalar + floating) + 144 * multi + 120 + 13
             kinds = {}
             if model.device.is_cuda and len(trees) > 1 and multi <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
                 self._mixed_tree_caps = (scalar, floating, multi)
@@ -19888,8 +19888,9 @@ _STATIC_SHARED_MEMORY_BYTES = 48 * 1024
 # propagation tree kernels [B].
 _PROPAGATION_TREE_SHARED_BYTES = 40 * 1024
 # 32-bit words of per-joint staging in the impulse propagation kernel (the larger of
-# the two staged kernels).
-_PROPAGATION_TREE_WORDS_PER_JOINT = 31
+# the two staged kernels): pA, prop, bd, U, S (6 each), e (3), u, dinv, child, pslot,
+# gdof (1 each) and the walk entry (4).
+_PROPAGATION_TREE_WORDS_PER_JOINT = 42
 
 
 # 32-bit words of per-joint staging in the articulated-inertia factorization.

@@ -25,6 +25,8 @@ from newton._src.solvers.steel.kernels import (
     PROPAGATION_UNIT_RING,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _PROPAGATION_TREE_SHARED_BYTES,
+    _PROPAGATION_TREE_WORDS_PER_JOINT,
     _colored_staging_supported,
     _SteelTreePlan,
 )
@@ -332,6 +334,37 @@ def test_captured_steps_match_eager(test, device):
             np.testing.assert_allclose(captured_qd, eager_qd, atol=1.0e-5)
 
 
+def test_largest_native_tree_builds(test, device):
+    """The native tree kernels build and step at the most joints their shared-memory gate admits."""
+    largest = _PROPAGATION_TREE_SHARED_BYTES // (4 * _PROPAGATION_TREE_WORDS_PER_JOINT)
+    for links in (largest, largest + 1):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        # One hinged hub carrying hinged leaves: a long serial chain would be too ill-conditioned to step.
+        hub = builder.add_link()
+        builder.add_shape_sphere(hub, radius=0.1)
+        joints = [builder.add_joint_revolute(-1, hub, parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.1)))]
+        quiet = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, collision_group=0)
+        for i in range(links - 1):
+            leaf = builder.add_link()
+            builder.add_shape_box(leaf, hx=0.05, hy=0.01, hz=0.01, cfg=quiet)
+            xform = wp.transform(wp.vec3(0.0, 0.0, 0.2 + 0.03 * i), wp.quat_identity())
+            joints.append(builder.add_joint_revolute(hub, leaf, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=xform))
+        builder.add_articulation(joints)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        solver = SolverSteel(model, articulated_contact_response="propagation")
+        test.assertEqual(any(solver._propagation_native_tree.values()), links == largest)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        wp.capture_launch(capture.graph)
+        test.assertTrue(np.all(np.isfinite(state_1.joint_qd.numpy())))
+
+
 def _chains_on_global_floor(device, floor):
     """Two worlds with one chain each over a floor box whose top is at z = 0; ``floor`` is static or kinematic."""
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
@@ -591,6 +624,7 @@ for _name in (
     "test_global_kinematic_floor_moves_articulated_bodies",
     "test_phased_sweeps_touch_only_their_row_family",
     "test_propagation_matches_immediate_when_converged",
+    "test_largest_native_tree_builds",
 ):
     add_function_test(TestSteelPropagation, _name, globals()[_name], devices=devices)
 
