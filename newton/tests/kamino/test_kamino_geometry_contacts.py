@@ -18,7 +18,6 @@ import warp as wp
 import newton
 from newton._src.sim import Model, ModelBuilder, State
 from newton._src.sim.contacts import Contacts
-from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.geometry.contacts import (
     ContactMode,
     ContactsKamino,
@@ -611,39 +610,25 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(len(contacts.mode), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.remap), contacts.default_max_world_contacts)
 
-    def test_multiple_default_allocations(self):
-        num_worlds = 10
-        capacities = [0] * num_worlds
-        contacts = ContactsKamino(capacity=capacities, device=self.default_device, remappable=True)
+    def test_zero_world_allocations(self):
+        # Keep the zero capacities of a list
+        contacts = ContactsKamino(capacity=[0, 3, 0], device=self.default_device, remappable=True)
+        self.assertEqual(contacts.world_max_contacts_host, [0, 3, 0])
+        self.assertEqual(contacts.model_max_contacts_host, 3)
+        self.assertEqual(contacts.world_max_contacts.numpy().tolist(), [0, 3, 0])
+        self.assertEqual(contacts.world_contacts_dropped.numpy().tolist(), [0, 0, 0])
+        self.assertEqual(len(contacts.wid), 3)
 
-        model_max_contacts = contacts.model_max_contacts.numpy()
-        model_active_contacts = contacts.model_active_contacts.numpy()
-        self.assertEqual(len(contacts.model_max_contacts), 1)
-        self.assertEqual(len(contacts.model_active_contacts), 1)
-        self.assertEqual(model_max_contacts[0], num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(model_active_contacts[0], 0)
+        # Allocate only the counters when every world has a zero capacity
+        contacts = ContactsKamino(capacity=[0] * 10, device=self.default_device, remappable=True)
+        self.assertEqual(contacts.model_max_contacts_host, 0)
+        self.assertEqual(contacts.world_contacts_dropped.numpy().tolist(), [0] * 10)
+        self.assertIsNone(contacts.wid)
+        self.assertIsNone(contacts.remap)
 
-        world_max_contacts = contacts.world_max_contacts.numpy()
-        world_active_contacts = contacts.world_active_contacts.numpy()
-        self.assertEqual(len(contacts.world_max_contacts), num_worlds)
-        self.assertEqual(len(contacts.world_active_contacts), num_worlds)
-        for i in range(num_worlds):
-            self.assertEqual(world_max_contacts[i], contacts.default_max_world_contacts)
-            self.assertEqual(world_active_contacts[i], 0)
-        self.assertEqual(len(contacts.wid), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.cid), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.gid_AB), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.bid_AB), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.position_A), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.position_B), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.gapfunc), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.frame), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.material), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.key), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.reaction), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.velocity), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.mode), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.remap), num_worlds * contacts.default_max_world_contacts)
+        # Reject access before allocation
+        with self.assertRaises(RuntimeError):
+            _ = ContactsKamino().data
 
     def test_multiple_custom_allocations(self):
         capacities = [10, 20, 30, 40, 50, 60]
@@ -1200,7 +1185,14 @@ class TestGeometryContactConversions(NewtonTestCase):
         )
 
         # K->N without wrenches is a no-op and does not raise.
+        shapes = [
+            contacts_no_force.rigid_contact_shape0.numpy().copy(),
+            contacts_no_force.rigid_contact_shape1.numpy().copy(),
+        ]
         convert_contacts_kamino_to_newton(model, state, kamino, contacts_no_force)
+        self.assertEqual(int(contacts_no_force.rigid_contact_count.numpy()[0]), nc)
+        np.testing.assert_array_equal(contacts_no_force.rigid_contact_shape0.numpy(), shapes[0])
+        np.testing.assert_array_equal(contacts_no_force.rigid_contact_shape1.numpy(), shapes[1])
 
     ###
     # Edge cases
@@ -1239,12 +1231,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         small_capacity = max(1, nc // 3)
         self.assertLess(small_capacity, nc)
         kamino_small = ContactsKamino(capacity=small_capacity, device=self.default_device)
-        with self.assertLogs(level="WARNING") as logs:
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
-        self.assertTrue(
-            any("active contacts may be truncated" in message for message in logs.output),
-            "An undersized Kamino contact buffer must warn about possible truncation",
-        )
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
         nc_small = int(kamino_small.model_active_contacts.numpy()[0])
         self.assertLessEqual(
             nc_small,
@@ -1252,14 +1239,14 @@ class TestGeometryContactConversions(NewtonTestCase):
             f"Active count {nc_small} must not exceed Kamino capacity {small_capacity}",
         )
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 1)
+        self.assertEqual(int(kamino_small.world_contacts_dropped.numpy()[0]), nc - nc_small)
 
-        with self.assertLogs(level="WARNING"):
-            convert_contacts_newton_to_kamino(model_nc, state_nc, contacts_nc, kamino_small)
+        # The warning re-arms on every conversion, while the dropped count accumulates
+        convert_contacts_newton_to_kamino(model_nc, state_nc, contacts_nc, kamino_small)
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 0)
-
-        with self.assertLogs(level="WARNING"):
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 1)
+        self.assertEqual(int(kamino_small.world_contacts_dropped.numpy()[0]), 2 * (nc - nc_small))
         # Geometry must be sound for whatever was kept.
         bid_AB = kamino_small.bid_AB.numpy()[:nc_small]
         for i in range(nc_small):
@@ -1344,14 +1331,10 @@ class TestGeometryContactConversions(NewtonTestCase):
         self.assertGreater(input_count, 2)
 
         kamino = ContactsKamino(capacity=[1, 1], device=self.default_device)
-        with self.assertLogs(level="WARNING") as logs:
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino)
-        self.assertTrue(
-            any("active contacts may be truncated" in message for message in logs.output),
-            "An undersized per-world contact buffer must warn about possible truncation",
-        )
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino)
 
         np.testing.assert_array_equal(kamino.world_active_contacts.numpy(), [1, 1])
+        self.assertEqual(int(kamino.world_contacts_dropped.numpy().sum()), input_count - 2)
         self.assertEqual(int(kamino.model_active_contacts.numpy()[0]), 2)
         bid_AB = kamino.bid_AB.numpy()[:2]
         self.assertTrue(np.all(bid_AB[:, 1] >= 0))
@@ -1578,8 +1561,7 @@ class TestGeometryContactConversions(NewtonTestCase):
                 cfg=builder.ShapeConfig(mu=0.5, mu_torsional=0.06, mu_rolling=0.08),
             )
             model = builder.finalize(device=self.default_device)
-            kamino = ModelKamino.from_newton(model)
-            contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
+            contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()
@@ -1611,8 +1593,7 @@ class TestGeometryContactConversions(NewtonTestCase):
             builder.add_shape_sphere(body, radius=0.5)
             builder.add_shape_sphere(-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.5), wp.quat_identity()), radius=0.5)
             model = builder.finalize(device=self.default_device)
-            kamino = ModelKamino.from_newton(model)
-            contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
+            contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()
@@ -1634,6 +1615,205 @@ class TestGeometryContactConversions(NewtonTestCase):
                     self.assertGreater(count, 0)
                     np.testing.assert_array_equal(contacts.stiffness.numpy()[:count], expected)
                     np.testing.assert_array_equal(contacts.damping.numpy()[:count], 0.5 * expected)
+
+    def test_16_deterministic_slots(self):
+        """Deterministic conversion orders slots by world and source index, independent of thread order."""
+        box_pair = ModelBuilder()
+        no_gap = ModelBuilder.ShapeConfig(gap=0.0)
+        for k in range(2):
+            body = box_pair.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25 + 0.5 * k), q=wp.quat_identity()))
+            box_pair.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=no_gap)
+            box_pair.add_articulation([box_pair.add_joint_free(parent=-1, child=body)])
+        num_worlds = 5
+        scene = ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(num_worlds):
+            scene.add_world(box_pair, xform=wp.transform(p=wp.vec3(3.0 * w, 0.0, 0.0)))
+        model = scene.finalize(self.default_device)
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        pipeline = newton.CollisionPipeline(
+            model, rigid_contact_max=16 * num_worlds, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+
+        fields = ("wid", "cid", "gid_AB", "bid_AB", "position_A", "position_B", "gapfunc", "remap")
+
+        def convert(capacity: list[int], deterministic: bool) -> dict[str, np.ndarray]:
+            out = ContactsKamino(capacity=capacity, device=self.default_device, remappable=True)
+            convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=deterministic)
+            count = int(out.model_active_contacts.numpy()[0])
+            data = {name: getattr(out, name).numpy()[:count].copy() for name in fields}
+            data["world_active"] = out.world_active_contacts.numpy().copy()
+            data["world_dropped"] = out.world_contacts_dropped.numpy().copy()
+            return data
+
+        atomic = convert([16] * num_worlds, deterministic=False)
+        ordered = convert([16] * num_worlds, deterministic=True)
+
+        with self.subTest("same contacts as the atomic path"):
+            np.testing.assert_array_equal(ordered["world_active"], atomic["world_active"])
+            self.assertEqual(len(ordered["remap"]), int(contacts.rigid_contact_count.numpy()[0]))
+            by_source_atomic, by_source_ordered = np.argsort(atomic["remap"]), np.argsort(ordered["remap"])
+            for name in ("gid_AB", "bid_AB", "position_A", "position_B", "gapfunc", "remap"):
+                np.testing.assert_array_equal(ordered[name][by_source_ordered], atomic[name][by_source_atomic], name)
+
+        with self.subTest("slots grouped by world and ordered by source index"):
+            self.assertTrue(np.all(np.diff(ordered["wid"]) >= 0))
+            for w in range(num_worlds):
+                rows = np.flatnonzero(ordered["wid"] == w)
+                np.testing.assert_array_equal(ordered["cid"][rows], np.arange(len(rows)))
+                self.assertTrue(np.all(np.diff(ordered["remap"][rows]) > 0))
+
+        with self.subTest("repeated conversion is identical"):
+            again = convert([16] * num_worlds, deterministic=True)
+            for name, values in ordered.items():
+                np.testing.assert_array_equal(again[name], values, name)
+
+        with self.subTest("a full world keeps its first contacts"):
+            expect_contact_capacity_warning(self)
+            capacities = [0, 1, 2, 3, 16]
+            clipped = convert(capacities, deterministic=True)
+            kept = np.minimum(capacities, ordered["world_active"])
+            np.testing.assert_array_equal(clipped["world_active"], kept)
+            np.testing.assert_array_equal(clipped["world_dropped"], ordered["world_active"] - kept)
+            for w, count in enumerate(kept):
+                np.testing.assert_array_equal(
+                    clipped["remap"][clipped["wid"] == w], ordered["remap"][ordered["wid"] == w][:count]
+                )
+
+    def test_17_deterministic_slots_single_world(self):
+        """Without explicit worlds, deterministic conversion keeps the source order."""
+        scene = ModelBuilder()
+        no_gap = ModelBuilder.ShapeConfig(gap=0.0)
+        # The ground plane sits between the boxes in shape order, so it pairs with a lower and a higher shape.
+        for k in range(2):
+            if k == 1:
+                scene.add_ground_plane()
+            body = scene.add_link(xform=wp.transform(p=wp.vec3(2.0 * k, 0.0, 0.25), q=wp.quat_identity()))
+            scene.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=no_gap)
+            scene.add_articulation([scene.add_joint_free(parent=-1, child=body)])
+        model = scene.finalize(self.default_device)
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+        self.assertEqual(set(shape1.tolist()), {0, 2}, "the ground plane must pair with both boxes")
+
+        out = ContactsKamino(capacity=[32], device=self.default_device, remappable=True)
+        convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=True)
+        np.testing.assert_array_equal(out.remap.numpy()[:count], np.arange(count))
+
+        # No input slot is left empty, so no rejected contact sorts after the world's range.
+        full = newton.CollisionPipeline(model, rigid_contact_max=count, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        full_contacts = full.contacts()
+        full.collide(state, full_contacts)
+        self.assertEqual(int(full_contacts.rigid_contact_count.numpy()[0]), count)
+        convert_contacts_newton_to_kamino(model, state, full_contacts, out, deterministic=True)
+        self.assertEqual(int(out.model_active_contacts.numpy()[0]), count)
+
+        expect_contact_capacity_warning(self)
+        clipped = ContactsKamino(capacity=[1], device=self.default_device, remappable=True)
+        convert_contacts_newton_to_kamino(model, state, contacts, clipped, deterministic=True)
+        np.testing.assert_array_equal(clipped.remap.numpy()[:1], [0])
+
+        expect_contact_capacity_warning(self)
+        empty = ContactsKamino(capacity=[0], device=self.default_device, remappable=True)
+        for step in range(1, 3):
+            convert_contacts_newton_to_kamino(model, state, contacts, empty, deterministic=True)
+            np.testing.assert_array_equal(empty.model_active_contacts.numpy(), [0])
+            np.testing.assert_array_equal(empty.world_contacts_dropped.numpy(), [step * count])
+
+    def test_18_deterministic_slots_ignore_visual_shapes(self):
+        """Global shapes without collision leave the deterministic slots in source order."""
+        box = ModelBuilder()
+        body = box.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25), q=wp.quat_identity()))
+        box.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=ModelBuilder.ShapeConfig(gap=0.0))
+        box.add_articulation([box.add_joint_free(parent=-1, child=body)])
+        num_worlds = 3
+        scene = ModelBuilder()
+        visual = ModelBuilder.ShapeConfig(has_shape_collision=False)
+        scene.add_shape_sphere(-1, radius=0.1, cfg=visual)
+        scene.add_ground_plane()
+        scene.add_shape_sphere(-1, radius=0.1, cfg=visual)
+        for w in range(num_worlds):
+            scene.add_world(box, xform=wp.transform(p=wp.vec3(3.0 * w, 0.0, 0.0)))
+        scene.add_shape_sphere(-1, radius=0.1, cfg=visual)
+        model = scene.finalize(self.default_device)
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        pipeline = newton.CollisionPipeline(
+            model, rigid_contact_max=16 * num_worlds, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+
+        out = ContactsKamino(capacity=[16] * num_worlds, device=self.default_device, remappable=True)
+        convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=True)
+        count = int(out.model_active_contacts.numpy()[0])
+        self.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
+        np.testing.assert_array_equal(out.remap.numpy()[:count], np.arange(count))
+
+    def test_19_deterministic_slots_grow_inside_graph_capture(self):
+        """A conversion captured with more source contacts than the scratch holds leaves the scratch usable."""
+        device = self.default_device
+        if not (device.is_cuda and device.is_mempool_enabled):
+            self.skipTest("Allocating during CUDA graph capture requires a CUDA device with its memory pool")
+        box = ModelBuilder()
+        body = box.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25), q=wp.quat_identity()))
+        box.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=ModelBuilder.ShapeConfig(gap=0.0))
+        box.add_articulation([box.add_joint_free(parent=-1, child=body)])
+        num_worlds = 3
+        scene = ModelBuilder()
+        scene.add_ground_plane()
+        for w in range(num_worlds):
+            scene.add_world(box, xform=wp.transform(p=wp.vec3(3.0 * w, 0.0, 0.0)))
+        model = scene.finalize(device)
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+        def collide(rigid_contact_max):
+            pipeline = newton.CollisionPipeline(
+                model, rigid_contact_max=rigid_contact_max, deterministic=wp.DeterministicMode.RUN_TO_RUN
+            )
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            return contacts
+
+        small, large = collide(16 * num_worlds), collide(32 * num_worlds)
+        out = ContactsKamino(capacity=[64] * num_worlds, device=device, remappable=True)
+
+        def convert(contacts):
+            convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=True)
+
+        def converted():
+            count = int(out.model_active_contacts.numpy()[0])
+            return out.remap.numpy()[:count].copy()
+
+        convert(small)
+        expected = converted()
+        self.assertGreater(len(expected), 0)
+        scratch = out._rank_scratch
+        self.assertEqual(scratch.capacity, small.rigid_contact_max)
+
+        with wp.ScopedCapture(device=device) as capture:
+            convert(large)
+        # Storage allocated during the capture exists only once the graph runs, so it must not replace the scratch.
+        self.assertIs(out._rank_scratch, scratch)
+        self.assertEqual(scratch.capacity, small.rigid_contact_max)
+
+        convert(small)
+        np.testing.assert_array_equal(converted(), expected)
+        out.clear()
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(converted(), expected)
+        convert(large)
+        np.testing.assert_array_equal(converted(), expected)
+        self.assertEqual(scratch.capacity, large.rigid_contact_max)
 
 
 ###

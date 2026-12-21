@@ -4,8 +4,10 @@
 import warp as wp
 
 from ...geometry import ParticleFlags
+from ...geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_SPEED
 from ...geometry.materials import MaterialPairProperties, material_pair_value
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
+from ...geometry.types import GeoType
 from ...math import (
     vec_abs,
     vec_max,
@@ -445,8 +447,9 @@ def bending_constraint(
     n2_length = wp.length(n2)
     e_length = wp.length(e)
 
-    # Check for degenerate cases
-    if n1_length < eps or n2_length < eps or e_length < eps:
+    # Compare triangle heights to the shared edge, independently of mesh scale.
+    area_eps = eps * e_length * e_length
+    if n1_length < area_eps or n2_length < area_eps or e_length < eps:
         return
 
     n1_hat = n1 / n1_length
@@ -459,10 +462,13 @@ def bending_constraint(
 
     c = theta - rest_angle
 
-    grad_x1 = -n1_hat * e_length
-    grad_x2 = -n2_hat * e_length
-    grad_x3 = -n1_hat * wp.dot(x1 - x4, e_hat) - n2_hat * wp.dot(x2 - x4, e_hat)
-    grad_x4 = -n1_hat * wp.dot(x3 - x1, e_hat) - n2_hat * wp.dot(x3 - x2, e_hat)
+    # Angle derivatives use inverse-area normals.
+    n1_grad = n1_hat / n1_length
+    n2_grad = n2_hat / n2_length
+    grad_x1 = -n1_grad * e_length
+    grad_x2 = -n2_grad * e_length
+    grad_x3 = -n1_grad * wp.dot(x1 - x4, e_hat) - n2_grad * wp.dot(x2 - x4, e_hat)
+    grad_x4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
     denominator = (
         w1 * wp.length_sq(grad_x1)
@@ -1350,6 +1356,24 @@ def solve_body_joints(
     elif type == JointType.FIXED or type == JointType.PRISMATIC or type == JointType.REVOLUTE or type == JointType.D6:
         # handle angular constraints
 
+        # The relative rotation fixes a hinge angle only modulo 2 pi, so measure it within pi of a reference instead
+        # of within pi of zero; turning the child frame about the twist axis shifts only the twist error.
+        angle_ref = 0.0
+        if ang_axis_count == 1:
+            ref_idx = axis_start + lin_axis_count
+            lower = joint_limit_lower[ref_idx]
+            upper = joint_limit_upper[ref_idx]
+            if upper - lower < 2.0 * wp.pi:
+                # every angle in the range reads correctly
+                angle_ref = 0.5 * (lower + upper)
+            elif lower <= -wp.pi and upper >= wp.pi:
+                # follow the drive target, keeping the limits out of reach as they are from zero
+                if joint_target_ke[ref_idx] > 0.0:
+                    angle_ref = joint_target_q[target_axis_start + lin_axis_count]
+                angle_ref = wp.clamp(angle_ref, lower + wp.pi, upper - wp.pi)
+            # otherwise a limit within pi of zero stays enforceable near zero
+            q_c = q_c * wp.quat_from_axis_angle(twist_axis, -angle_ref)
+
         # make quats lie in same hemisphere
         if wp.dot(q_p, q_c) < 0.0:
             q_c *= -1.0
@@ -1402,7 +1426,7 @@ def solve_body_joints(
             grad_1 *= scale
             grad_2 *= scale
 
-        errs = wp.vec3(err_0, err_1, err_2)
+        errs = wp.vec3(err_0 + twist_axis[0] * angle_ref, err_1, err_2)
         grad_x = wp.vec3(grad_0[0], grad_1[0], grad_2[0])
         grad_y = wp.vec3(grad_0[1], grad_1[1], grad_2[1])
         grad_z = wp.vec3(grad_0[2], grad_1[2], grad_2[2])
@@ -1843,6 +1867,7 @@ def _solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -1986,14 +2011,19 @@ def _solve_body_contact_positions(
     angular_b = wp.cross(r_b, n)
 
     correction = d
-    if recovery_slot >= 0:
+    heightfield = (shape_a >= 0 and shape_type[shape_a] == GeoType.HFIELD) or (
+        shape_b >= 0 and shape_type[shape_b] == GeoType.HFIELD
+    )
+    if recovery_slot >= 0 or heightfield:
         va = wp.vec3(0.0)
         vb = wp.vec3(0.0)
         if body_a >= 0:
             va = velocity_at_point(body_qd[body_a], r_a)
         if body_b >= 0:
             vb = velocity_at_point(body_qd[body_b], r_b)
-        target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
+        target = wp.min(-d, HEIGHTFIELD_RECOVERY_SPEED * dt)
+        if recovery_slot >= 0:
+            target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
         correction = wp.max(d, wp.min(0.0, wp.dot(n, vb - va) * dt - target))
         if correction == 0.0:
             return wp.spatial_vector(), wp.spatial_vector(), 0
@@ -2112,6 +2142,7 @@ def solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2149,6 +2180,7 @@ def solve_body_contact_positions(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,
@@ -2199,6 +2231,7 @@ def solve_body_contact_positions_per_contact(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2241,6 +2274,7 @@ def solve_body_contact_positions_per_contact(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,

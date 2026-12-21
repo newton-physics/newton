@@ -73,6 +73,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         computed using the harmonic mean of the two bodies' contact counts,
         which is symmetric but not exact.
 
+        **Heightfield push-out speed** -- Heightfield contacts separate a
+        penetrating body at a target speed of at most 1 m/s instead of
+        removing the full penetration in one step, so a deeply buried body
+        rises gradually rather than being launched. The limit applies per
+        contact; with ``rigid_contact_con_weighting`` disabled, several
+        contacts on one body add up and can exceed it.
+
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
         approximate.  XPBD applies relaxation factors
@@ -97,6 +104,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a joint with one angular axis is measured within pi of the middle of a limit range narrower
+          than ``2*pi``, so such ranges may extend beyond +-pi. If both limits are at least pi from zero, or absent,
+          it is measured within pi of the position target, kept at least pi inside the limits, so an unlimited
+          drive turns toward its target the shorter way; other wider ranges are measured within pi of zero. Limits
+          are not enforced outside the measured window.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -902,6 +914,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.body_inv_mass_effective,
                             self.body_inv_inertia_effective,
                             model.shape_body,
+                            model.shape_type,
                             contacts.rigid_contact_count,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,
