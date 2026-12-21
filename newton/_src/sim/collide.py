@@ -39,6 +39,7 @@ from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
+from ..geometry.sdf_contact import _pack_mesh_seams
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -53,7 +54,12 @@ from ..geometry.soft_contacts_mesh import (
     allocate_soft_mesh_contact_buffers,
     launch_soft_mesh_contacts,
 )
-from ..geometry.soft_contacts_sdf import _SDF_COMPACTION_MIN_PAIRS, _SDF_SPECIALIZED_GEO_TYPES, launch_soft_ef_contacts
+from ..geometry.soft_contacts_sdf import (
+    _SDF_COMPACTION_MIN_PAIRS,
+    _SDF_SPECIALIZED_GEO_TYPES,
+    launch_soft_ef_contacts,
+    launch_soft_vertex_sdf_contacts,
+)
 from ..geometry.support_function import (
     GenericShapeData,
     SupportMapDataProvider,
@@ -82,6 +88,30 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..solvers.coupled.model_view import ModelView
+
+
+def _explicit_mesh_support(
+    model: Model | ModelView, shape_types: np.ndarray, routed: np.ndarray, colliding: np.ndarray
+):
+    """Extend the pipeline's support tables for meshes normally excluded by their flags."""
+    # Variant models pack all mesh rows at finalize so a selection can
+    # update the model's live tables without invalidating a pipeline copy.
+    if model._has_variant_rows:
+        return None
+    mesh_indices = np.flatnonzero(routed & ~colliding & (shape_types == GeoType.MESH))
+    if not mesh_indices.size:
+        return None
+    neighbors = model._convex_support_neighbors
+    metadata = model._shape_support_data.numpy().copy()
+    chunks = []
+    _pack_mesh_seams(model.shape_source, mesh_indices.tolist(), metadata, chunks, len(neighbors))
+    if not chunks:
+        return None
+    extra = np.concatenate(chunks)
+    topology = wp.empty(len(neighbors) + len(extra), dtype=wp.int32, device=model.device)
+    wp.copy(topology, neighbors, count=len(neighbors))
+    topology[len(neighbors) :].assign(extra)
+    return wp.array(metadata, dtype=wp.vec4i, device=model.device), topology
 
 
 def _shape_collide_mask(model: Model, shape_count: int | None = None) -> np.ndarray:
@@ -383,14 +413,13 @@ def write_contact_speculative(
 def _mesh_surface_velocity(
     shape: int,
     point_world: wp.vec3,
-    shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
     shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
-    if shape_type[shape] != GeoType.MESH or not (shape_mesh_properties[shape] & int(MeshProperties.SURFACE_VELOCITY)):
+    if not (shape_mesh_properties[shape] & int(MeshProperties.SURFACE_VELOCITY)):
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
@@ -417,7 +446,6 @@ def eval_rigid_contact_surface_velocities(
     contact_point1: wp.array[wp.vec3],
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
-    shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
     shape_source_ptr: wp.array[wp.handle],
@@ -438,10 +466,10 @@ def eval_rigid_contact_surface_velocities(
     point0_world = wp.transform_point(X_wb0, contact_point0[tid])
     point1_world = wp.transform_point(X_wb1, contact_point1[tid])
     velocity0_world = _mesh_surface_velocity(
-        shape0, point0_world, shape_type, shape_scale, shape_transform, shape_source_ptr, shape_mesh_properties
+        shape0, point0_world, shape_scale, shape_transform, shape_source_ptr, shape_mesh_properties
     )
     velocity1_world = _mesh_surface_velocity(
-        shape1, point1_world, shape_type, shape_scale, shape_transform, shape_source_ptr, shape_mesh_properties
+        shape1, point1_world, shape_scale, shape_transform, shape_source_ptr, shape_mesh_properties
     )
     contact_surface_velocity[tid] = velocity1_world - velocity0_world
 
@@ -1546,6 +1574,9 @@ BROAD_PHASE_MODES = ("nxn", "sap", "tree", "explicit")
 # launches amortize: from about 4k lean or 8k full-support pairs.
 _SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD = 4_096
 _SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD = 8_192
+# An exhaustive scan this long benefits from sharing the portal and manifold
+# scans as well as refinement (see the penetrating_large_hulls benchmarks).
+_WARP_EXHAUSTIVE_HULL_MIN_VERTICES = 512
 
 
 def _compute_generic_convex_pair_stats(
@@ -1852,6 +1883,46 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
+def _volume_sdf_mask(sdf_index: np.ndarray, coarse_textures: list | None) -> np.ndarray:
+    """Boolean mask over SDF indices: ``True`` where the index names a sampleable volume SDF.
+
+    A nonnegative index can still point at an empty descriptor whose coarse texture is ``None``,
+    so the texture itself is checked.
+    """
+    sdf_index = np.asarray(sdf_index)
+    mask = np.zeros(len(sdf_index), dtype=bool)
+    if coarse_textures is None or len(coarse_textures) == 0:
+        return mask
+    has_texture = np.fromiter((texture is not None for texture in coarse_textures), dtype=bool)
+    valid = (sdf_index >= 0) & (sdf_index < len(has_texture))
+    mask[valid] = has_texture[sdf_index[valid]]
+    return mask
+
+
+def _shape_volume_sdf_mask(model: Model) -> np.ndarray:
+    """Boolean mask over shapes: ``True`` where the shape carries a sampleable volume SDF."""
+    sdf_index = getattr(model, "_shape_sdf_index", None)
+    if sdf_index is None:
+        return np.zeros(model.shape_count, dtype=bool)
+    return _volume_sdf_mask(sdf_index.numpy(), getattr(model, "_texture_sdf_coarse_textures", None))
+
+
+def _warn_mesh_sdf_backend_fallbacks(model: Model, fallback: np.ndarray) -> None:
+    """Warn about participating meshes that stay on BVH contacts because they have no volume SDF."""
+    shapes = np.flatnonzero(fallback)
+    if shapes.size == 0:
+        return
+    labels = model.shape_label
+    names = [labels[i] if i < len(labels) and labels[i] else f"shape {int(i)}" for i in shapes]
+    warnings.warn(
+        "rigid_soft_full_surface_mesh_backend='sdf': these participating mesh shapes have no volume SDF "
+        f"and keep BVH feature contacts -- {names}. Volume SDFs require a CUDA device; provision one "
+        "with ShapeConfig.configure_sdf(force_sdf=True) or Mesh.build_sdf() before ModelBuilder.finalize().",
+        NewtonWarning,
+        stacklevel=3,
+    )
+
+
 def _immovable_shapes(model: Model) -> np.ndarray | None:
     """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
     shape_body = model.shape_body.numpy()
@@ -2070,6 +2141,7 @@ class CollisionPipeline:
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
+        rigid_soft_full_surface_mesh_backend: Literal["bvh", "sdf"] = "bvh",
         requires_grad: bool | None = None,
         broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
@@ -2089,6 +2161,8 @@ class CollisionPipeline:
         speculative_contact_gap_max: float | None = None,
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
+        mesh_sdf_waves: bool = False,
+        mesh_sdf_wave_capacity: int | None = None,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -2168,6 +2242,36 @@ class CollisionPipeline:
                 collision/solver time. Set ``soft_contact_max`` to size storage explicitly;
                 this does not reduce the number of feature pairs queried.
                 See :ref:`full-surface-mesh-contact-costs`.
+            rigid_soft_full_surface_mesh_backend: Contact query used for rigid mesh and convex-mesh
+                shapes when ``enable_rigid_soft_full_surface_contact`` is ``True``; ignored otherwise.
+                ``"bvh"`` (default) generates the exact feature contacts described above.
+                ``"sdf"`` samples the shape's volume SDF at soft vertices and minimizes it over
+                soft edges and faces, as analytic shapes do. Depth and direction then come from
+                the signed distance field, which stays defined deep inside the shape, so this
+                back-end is more robust when the solver does not keep the soft body free of
+                penetration. The contact surface is as accurate as the SDF voxel size. On
+                nonconvex meshes, the bounded edge and face searches can miss a narrow
+                penetration when the distance field has multiple local minima. A mesh
+                needs a volume SDF, provisioned with
+                :meth:`ModelBuilder.ShapeConfig.configure_sdf` (``force_sdf=True``) or
+                :meth:`Mesh.build_sdf`, which requires a CUDA device. Every mesh with a volume
+                SDF is selected, and :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` is honored at
+                each collision, so such a mesh adds candidate pairs and default contact capacity
+                even while that flag is clear. A mesh without one that collides with particles at
+                construction keeps ``"bvh"`` contacts, and a warning lists such meshes. With a
+                nonuniform shape scale, bake that same scale into the SDF
+                (``Mesh.build_sdf(scale=...)``) for correct depth and direction deep inside the
+                mesh; an SDF baked with another scale does not match the shape. The
+                complete feature-pair coverage used by rigid-soft Divide-and-Truncate holds only
+                for meshes on ``"bvh"`` contacts. ``"sdf"`` contacts ignore per-vertex mesh
+                surface velocities (``Mesh.mesh.velocities``), which ``"bvh"`` and per-particle
+                mesh contacts apply to friction and normal contact damping; the motion of the
+                shape's body is applied by all of them. For a mesh that is not watertight,
+                ``"bvh"`` signs distances with pseudo-normals, while an SDF built with
+                ``Mesh.build_sdf(sign_method="auto")`` or through ``force_sdf`` uses winding
+                numbers, so the two back-ends can classify inside and outside differently near
+                an opening. Gradients through ``"sdf"`` mesh contacts are not validated. Fixed
+                at construction.
             requires_grad: Whether pipeline-generated soft contacts require gradients.
                 If None, uses ``model.requires_grad``. Rigid-contact gradients come from
                 :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
@@ -2251,6 +2355,7 @@ class CollisionPipeline:
                 body's world-oriented witness offset and in the world-space
                 witness separation stay within this threshold. A matched contact
                 keeps fresh geometry if either transported witness exceeds the
+                position threshold or its fresh margin-aware gap opens wider than the
                 threshold; its identity is retained.
                 Defaults to ``0.0005``.
             contact_matching_normal_dot_threshold: Minimum dot product between
@@ -2293,13 +2398,31 @@ class CollisionPipeline:
                 default :attr:`~newton.Model.rigid_contact_max` and
                 :attr:`~newton.Model.soft_contact_max`. Pass ``False`` for a private
                 pipeline, such as a solver's internal one. Defaults to ``True``.
+            mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list
+                instead of one fused kernel. This can improve throughput when many mesh edges are
+                near other shapes, but the extra launches and memory traffic can slow some workloads.
+                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs and there
+                are no heightfields. Ignored, with a warning, when ``narrow_phase`` is provided. Graph capture needs
+                :func:`warp.is_conditional_graph_supported`; outside a graph, each wave synchronizes
+                with the host. Contacts equal the fused kernel's only with ``deterministic``.
+                Warns with :class:`~newton.NewtonWarning` when it has no effect. Defaults to ``False``.
+            mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
+                flat-contact lists together use about 20.25 bytes per edge. ``None`` (default)
+                sizes the lists to the device and mesh pair capacity. Only active waves allocate these lists.
 
         .. experimental::
 
             Rigid-contact autodiff via
             :func:`newton.eval_rigid_contact_kinematics` may change
-            without prior notice; see :meth:`collide`.
+            without prior notice; see :meth:`collide`. ``mesh_sdf_waves`` and
+            ``mesh_sdf_wave_capacity`` may change or be removed without prior notice.
         """
+        if rigid_soft_full_surface_mesh_backend not in ("bvh", "sdf"):
+            raise ValueError(
+                "rigid_soft_full_surface_mesh_backend must be 'bvh' or 'sdf', "
+                f"got {rigid_soft_full_surface_mesh_backend!r}"
+            )
+        self.rigid_soft_full_surface_mesh_backend = rigid_soft_full_surface_mesh_backend
         if contact_matching not in ("disabled", "latest", "sticky"):
             raise ValueError(
                 f"contact_matching must be one of 'disabled', 'latest', 'sticky', got {contact_matching!r}"
@@ -2346,15 +2469,6 @@ class CollisionPipeline:
                 broad_phase_instance = broad_phase
 
         shape_count = model.shape_count
-        # A variant row can take a surface-velocity mesh after construction.
-        mesh_properties = (
-            getattr(model, "_shape_mesh_properties", None),
-            getattr(model, "_variant_shape_geometry", {}).get("_shape_mesh_properties"),
-        )
-        self._rigid_contact_surface_velocity = any(
-            properties is not None and np.any(properties.numpy() & int(MeshProperties.SURFACE_VELOCITY))
-            for properties in mesh_properties
-        )
         device = model.device
         using_expert_components = broad_phase_instance is not None or narrow_phase is not None
 
@@ -2396,6 +2510,7 @@ class CollisionPipeline:
         self._compute_shape_aabbs = compute_shape_aabbs
         # Shapes whose AABB and narrow-phase data collide() updates; None updates every shape.
         self._updated_shapes: wp.array[wp.int32] | None = None
+        self._explicit_mesh_support = None
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
@@ -2422,37 +2537,84 @@ class CollisionPipeline:
                     "contact_reduction_hashtable_size_factor cannot be used when narrow_phase is provided; "
                     "construct the NarrowPhase with that value instead"
                 )
-            inferred_mode = _infer_broad_phase_mode_from_instance(broad_phase_instance)
-            self.broad_phase_mode = inferred_mode
+            self.broad_phase_mode = _infer_broad_phase_mode_from_instance(broad_phase_instance)
             self.broad_phase = broad_phase_instance
-
+        else:
+            self.broad_phase_mode = mode_from_broad_phase or "explicit"
             if self.broad_phase_mode == "explicit":
-                if shape_pairs_filtered is None:
-                    shape_pairs_filtered = getattr(model, "shape_contact_pairs", None)
-                if shape_pairs_filtered is None:
-                    raise ValueError(
-                        "shape_pairs_filtered must be provided for explicit broad phase "
-                        "(or set model.shape_contact_pairs)"
+                self.broad_phase = BroadPhaseExplicit()
+            elif self.broad_phase_mode in ("nxn", "sap", "tree"):
+                if shape_world is None:
+                    raise ValueError(f"model.shape_world is required for broad_phase={self.broad_phase_mode!r}")
+                if self.broad_phase_mode == "nxn":
+                    self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
+                elif self.broad_phase_mode == "sap":
+                    self.broad_phase = BroadPhaseSAP(
+                        shape_world, shape_flags=shape_flags, sort_type="auto", device=device
                     )
-                self.shape_pairs_filtered = shape_pairs_filtered
-                self.shape_pairs_max = len(shape_pairs_filtered)
-                self.shape_pairs_excluded = None
-                self.shape_pairs_excluded_count = 0
-                if immovable_shapes is not None:
-                    explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
-                self.broad_phase._warn_large_pair_count(
-                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
-                    shape_world,
-                    model.world_count,
-                )
+                else:
+                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
             else:
-                self.shape_pairs_filtered = None
-                self.shape_pairs_max = _compute_per_world_shape_pairs_max(model)
-                self.shape_pairs_excluded = self._build_excluded_pairs(model)
-                self.shape_pairs_excluded_count = (
-                    self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
-                )
+                raise ValueError(f"Unsupported broad phase mode: {self.broad_phase_mode}")
 
+        needs_routing = narrow_phase is None or (self.broad_phase_mode == "explicit" and narrow_phase.has_meshes)
+        if self.broad_phase_mode == "explicit":
+            if shape_pairs_filtered is None:
+                shape_pairs_filtered = getattr(model, "shape_contact_pairs", None)
+            if shape_pairs_filtered is None:
+                raise ValueError(
+                    "shape_pairs_filtered must be provided for explicit broad phase (or set model.shape_contact_pairs)"
+                )
+            self.shape_pairs_filtered = shape_pairs_filtered
+            self.shape_pairs_max = len(shape_pairs_filtered)
+            self.shape_pairs_excluded = None
+            self.shape_pairs_excluded_count = 0
+            if needs_routing or immovable_shapes is not None:
+                explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+            self.broad_phase._warn_large_pair_count(
+                shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                shape_world,
+                model.world_count,
+            )
+        else:
+            self.shape_pairs_filtered = None
+            self.shape_pairs_max = _resolve_shape_pairs_max(model, None if using_expert_components else shape_pairs_max)
+            self.shape_pairs_excluded = self._build_excluded_pairs(model)
+            self.shape_pairs_excluded_count = (
+                self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
+            )
+
+        shape_types = None
+        route_mask = None
+        if needs_routing and getattr(model, "shape_type", None) is not None:
+            shape_types = model.shape_type.numpy()
+            route_mask = _shape_collide_mask(model, len(shape_types))
+            if explicit_pairs_host is not None:
+                # Explicit pairs override collision flags, including for disabled meshes.
+                shapes = explicit_pairs_host.ravel()
+                listed = np.zeros(shape_count, dtype=bool)
+                listed[shapes[(shapes >= 0) & (shapes < shape_count)]] = True
+                self._explicit_mesh_support = _explicit_mesh_support(model, shape_types, listed, route_mask)
+                route_mask = listed
+                # Particle contacts read every shape. An empty list still needs a thread to reset counters.
+                if narrow_phase is None and model.particle_count == 0 and 0 < np.count_nonzero(listed) < shape_count:
+                    self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
+
+        # A variant row can take a surface-velocity mesh after construction.
+        mesh_properties = (
+            getattr(model, "_shape_mesh_properties", None),
+            getattr(model, "_variant_shape_geometry", {}).get("_shape_mesh_properties"),
+        )
+        self._rigid_contact_surface_velocity = any(
+            properties is not None
+            and np.any(
+                properties.numpy() & int(MeshProperties.SURFACE_VELOCITY),
+                where=True if route_mask is None or variant_options is not None else route_mask,
+            )
+            for properties in mesh_properties
+        )
+
+        if narrow_phase is not None:
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
                     "CollisionPipeline(deterministic=RUN_TO_RUN) requires a deterministic "
@@ -2469,54 +2631,16 @@ class CollisionPipeline:
                     "Provided narrow_phase.max_candidate_pairs is too small for this model and broad phase mode "
                     f"(required at least {self.shape_pairs_max}, got {narrow_phase.max_candidate_pairs})"
                 )
+            if mesh_sdf_waves or mesh_sdf_wave_capacity is not None:
+                warnings.warn(
+                    "mesh_sdf_waves and mesh_sdf_wave_capacity are ignored when narrow_phase is provided; "
+                    "pass them to NarrowPhase instead.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
             self.narrow_phase = narrow_phase
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
-            self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
-
-            if self.broad_phase_mode == "explicit":
-                if shape_pairs_filtered is None:
-                    shape_pairs_filtered = getattr(model, "shape_contact_pairs", None)
-                if shape_pairs_filtered is None:
-                    raise ValueError(
-                        "shape_pairs_filtered must be provided for broad_phase=EXPLICIT "
-                        "(or set model.shape_contact_pairs)"
-                    )
-                self.broad_phase = BroadPhaseExplicit()
-                self.shape_pairs_filtered = shape_pairs_filtered
-                self.shape_pairs_max = len(shape_pairs_filtered)
-                self.shape_pairs_excluded = None
-                self.shape_pairs_excluded_count = 0
-                explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
-                self.broad_phase._warn_large_pair_count(explicit_pairs_host, shape_world, model.world_count)
-                # Rigid collision reads only listed shapes; particle contacts can read any shape.
-                if model.particle_count == 0:
-                    pair_shapes = explicit_pairs_host.ravel()
-                    listed = np.zeros(shape_count, dtype=bool)
-                    listed[pair_shapes[(pair_shapes >= 0) & (pair_shapes < shape_count)]] = True
-                    # The kernel's first thread resets the counters, so an empty list keeps the full launch.
-                    if 0 < np.count_nonzero(listed) < shape_count:
-                        self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
-            elif self.broad_phase_mode in ("nxn", "sap", "tree"):
-                if shape_world is None:
-                    raise ValueError(f"model.shape_world is required for broad_phase={self.broad_phase_mode!r}")
-                if self.broad_phase_mode == "nxn":
-                    self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
-                elif self.broad_phase_mode == "sap":
-                    self.broad_phase = BroadPhaseSAP(
-                        shape_world, shape_flags=shape_flags, sort_type="auto", device=device
-                    )
-                else:
-                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
-                self.shape_pairs_filtered = None
-                self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
-                self.shape_pairs_excluded = self._build_excluded_pairs(model)
-                self.shape_pairs_excluded_count = (
-                    self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
-                )
-            else:
-                raise ValueError(f"Unsupported broad phase mode: {self.broad_phase_mode}")
-
             if self._speculative_enabled:
                 shape_flags_np = model.shape_flags.numpy()
                 is_hydroelastic = (shape_flags_np & int(ShapeFlags.HYDROELASTIC)) != 0
@@ -2546,28 +2670,20 @@ class CollisionPipeline:
             # Keep mesh and heightfield flags independent: heightfield-only scenes
             # should not trigger mesh-only kernel setup/launches.
             has_meshes = False
+            mesh_only = False
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
+            exhaustive_hulls_only = False
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
             mesh_sdf_max_edges = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
-            if hasattr(model, "shape_type") and model.shape_type is not None:
-                shape_types = model.shape_type.numpy()
+            if shape_types is not None:
                 shape_count_routed = len(shape_types)
-                route_mask = _shape_collide_mask(model, shape_count_routed)
-                # Shapes that can reach the narrow phase decide which stages it builds.
-                # NXN/SAP pair only shapes that collide with shapes. The explicit list is
-                # authoritative: every listed shape reaches the narrow phase, including
-                # one with shape collision disabled, and an unlisted shape never does.
-                if self.broad_phase_mode == "explicit" and self.shape_pairs_filtered is not None:
-                    route_mask = np.zeros(len(shape_types), dtype=bool)
-                    pair_shapes = explicit_pairs_host.ravel()
-                    route_mask[pair_shapes[(pair_shapes >= 0) & (pair_shapes < len(shape_types))]] = True
                 # Variant rows may change their source geometry at runtime.
                 # Keep their existing kernel, as well as CPU and tiny scenes.
                 if wp.get_device(device).is_cuda and variant_options is None:
@@ -2638,13 +2754,7 @@ class CollisionPipeline:
                     mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
-                        has_texture_sdf = np.array(
-                            [
-                                sdf_idx >= 0 and sdf_idx < len(coarse_textures) and coarse_textures[sdf_idx] is not None
-                                for sdf_idx in shape_sdf_index
-                            ],
-                            dtype=bool,
-                        )
+                        has_texture_sdf = _volume_sdf_mask(shape_sdf_index, coarse_textures)
                         mesh_sdf_texture_only = bool(
                             np.any(mesh_sdf_shapes) and np.all(has_texture_sdf[mesh_sdf_shapes])
                         )
@@ -2749,6 +2859,9 @@ class CollisionPipeline:
                     int(GeoType.CONE),
                 }
                 route_type_set = set(route_shape_types.tolist())
+                # Include all reachable variants. Mesh-mesh pairs bypass triangle
+                # generation and register contacts directly in the reducer.
+                mesh_only = route_type_set == {int(GeoType.MESH)}
                 use_lean_gjk_mpr = not bool(lean_unsupported & route_type_set)
                 warp_shared_pairs = device.is_cuda and int(GeoType.CONVEX_MESH) in route_type_set
                 if warp_shared_pairs:
@@ -2763,6 +2876,13 @@ class CollisionPipeline:
                         route_rows & (route_types == int(GeoType.CONVEX_MESH)) & ~np.isin(sources, small_sources)
                     )
                     warp_shared_pairs = bool(np.any(large_hulls))
+                    if route_type_set == {int(GeoType.CONVEX_MESH)} and model._convex_support_lut.shape[0] == 1:
+                        long_scans = [
+                            mesh.id
+                            for mesh in model._mesh_keep_alive
+                            if len(mesh.points) >= _WARP_EXHAUSTIVE_HULL_MIN_VERTICES
+                        ]
+                        exhaustive_hulls_only = bool(np.all(np.isin(sources[route_rows], long_scans)))
                     if warp_shared_pairs and explicit_pairs_host is not None:
                         # Split refinement can use a box proxy for a plane. The unsplit
                         # warp kernel only accepts non-plane pairs.
@@ -2822,6 +2942,15 @@ class CollisionPipeline:
                 if use_lean_gjk_mpr
                 else _SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD
             )
+            # The all-pairs bound can overstate the workload in sparse worlds.
+            # Fuse moderate batches of long scans, but keep the split path for
+            # large populations and for explicit lists with known pair counts.
+            if (
+                exhaustive_hulls_only
+                and self.broad_phase_mode != "explicit"
+                and shape_count_routed <= split_pair_count_threshold
+            ):
+                split_pair_count_threshold *= _WARP_EXHAUSTIVE_HULL_MIN_VERTICES // _WARP_PAIR_BLOCK_DIM
             split_gjk_mpr = (
                 device.is_cuda
                 and has_generic_convex_pairs
@@ -2866,10 +2995,12 @@ class CollisionPipeline:
                 shape_voxel_resolution=model._shape_voxel_resolution,
                 hydroelastic_sdf=hydroelastic_sdf,
                 has_meshes=has_meshes,
+                mesh_only=mesh_only,
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
+                exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
                 split_gjk_mpr=split_gjk_mpr,
@@ -2885,6 +3016,8 @@ class CollisionPipeline:
                 speculative=self._speculative_enabled,
                 contact_writer_supports_speculative=self._speculative_enabled,
                 _group_reduction=group_reduction,
+                mesh_sdf_waves=mesh_sdf_waves,
+                mesh_sdf_wave_capacity=mesh_sdf_wave_capacity,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
 
@@ -2990,14 +3123,28 @@ class CollisionPipeline:
         # Built here (not in finalize) so models/tasks that never collide don't pay for it.
         # Host-side, so not graph-capture-safe -- construct the pipeline before any capture.
         is_mesh = np.zeros(model.shape_count, dtype=bool)
+        # Meshes whose vertex, edge, and face contacts use the mesh BVH.
         mesh_mask = is_mesh
+        # Meshes whose vertex, edge, and face contacts sample their volume SDF.
+        sdf_mesh_mask = is_mesh
         if enable_rigid_soft_full_surface_contact and model.shape_count:
             is_mesh = np.isin(model.shape_type.numpy(), (int(GeoType.MESH), int(GeoType.CONVEX_MESH)))
             # Mesh feature precompute is costly, so only meshes that collide with particles at
             # construction use it. The rest keep the per-particle path, which still honors
             # COLLIDE_PARTICLES being enabled later.
             mesh_mask = is_mesh & ((model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)) != 0)
-        self.soft_rigid_contact_pairs = _build_soft_particle_rigid_contact_pairs(model, shape_ok=~mesh_mask)
+            if rigid_soft_full_surface_mesh_backend == "sdf":
+                # SDF contacts need no BVH topology precompute, so every mesh with a volume SDF
+                # uses them and the kernels honor COLLIDE_PARTICLES at each collide, as for
+                # analytic shapes. Meshes that never collide with particles still cost candidate
+                # pairs, replay slots, and default contact capacity.
+                sdf_mesh_mask = is_mesh & _shape_volume_sdf_mask(model)
+                mesh_mask = mesh_mask & ~sdf_mesh_mask
+                _warn_mesh_sdf_backend_fallbacks(model, mesh_mask)
+        self._soft_sdf_mesh_shapes = np.flatnonzero(sdf_mesh_mask)
+        self.soft_rigid_contact_pairs = _build_soft_particle_rigid_contact_pairs(
+            model, shape_ok=~(mesh_mask | sdf_mesh_mask)
+        )
         self._soft_contact_pair_count = len(self.soft_rigid_contact_pairs)
         self.enable_rigid_soft_full_surface_contact = enable_rigid_soft_full_surface_contact
         self._soft_mesh_contact_data = None
@@ -3005,7 +3152,7 @@ class CollisionPipeline:
 
         if enable_rigid_soft_full_surface_contact and model.shape_count:
             shape_types = model.shape_type.numpy()
-            common_capable = _full_surface_capable_shape_mask(model) & ~is_mesh
+            common_capable = (_full_surface_capable_shape_mask(model) & ~is_mesh) | sdf_mesh_mask
             heightfield_capable = shape_types == int(GeoType.HFIELD)
             _warn_full_surface_fallbacks(model, common_capable | mesh_mask | heightfield_capable)
             self._soft_face_sdf_geo_types = tuple(
@@ -3022,10 +3169,16 @@ class CollisionPipeline:
                     mesh_mask,
                     mesh_vertex_pairs,
                 )
+            self._soft_sdf_vertex_pairs = (
+                _build_soft_particle_rigid_contact_pairs(model, shape_ok=sdf_mesh_mask)
+                if len(self._soft_sdf_mesh_shapes)
+                else empty_pairs
+            )
         else:
             self.soft_edge_rigid_pairs = empty_pairs
             self.soft_face_rigid_pairs = empty_pairs
             self._soft_heightfield_face_pairs = empty_pairs
+            self._soft_sdf_vertex_pairs = empty_pairs
             self._soft_face_sdf_geo_types = ()
             self._soft_edge_sdf_geo_types = ()
 
@@ -3035,6 +3188,7 @@ class CollisionPipeline:
                 self.soft_edge_rigid_pairs,
                 self.soft_face_rigid_pairs,
                 self._soft_heightfield_face_pairs,
+                self._soft_sdf_vertex_pairs,
             )
         )
         if self._soft_contact_tids_size > np.iinfo(np.int32).max:
@@ -3244,7 +3398,8 @@ class CollisionPipeline:
         This is the base of the default ``soft_contact_max``, which additionally reserves
         edge/face headroom when ``enable_rigid_soft_full_surface_contact`` is set. With that
         flag, mesh and convex-mesh shapes are excluded here: their particle contacts come from
-        the full-surface mesh pass.
+        the full-surface mesh pass, or from the volume-SDF vertex pass for meshes selected by
+        ``rigid_soft_full_surface_mesh_backend="sdf"``.
         """
         return self._soft_contact_pair_count
 
@@ -3580,6 +3735,10 @@ class CollisionPipeline:
         hardcoded ``record_tape=False`` internally.  The differentiable
         soft-contact generation kernels are recorded on the tape so that
         gradients flow through ``state.body_q`` and ``state.particle_q``.
+        With ``enable_rigid_soft_full_surface_contact``, the SDF edge and
+        face kernels are differentiable and recorded only when
+        ``requires_grad`` is true; otherwise forward-only variants run with
+        ``record_tape=False``.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
 
@@ -3824,13 +3983,17 @@ class CollisionPipeline:
                     shape_body=model.shape_body,
                     body_q=state.body_q,
                 )
+            metadata, neighbors = self._explicit_mesh_support or (
+                model._shape_support_data,
+                model._convex_support_neighbors,
+            )
             narrow_phase_extension_kwargs.update(
                 mesh_edge_centers=model._mesh_edge_centers,
                 mesh_edge_halves=model._mesh_edge_halves,
-                shape_support_data=model._shape_support_data,
+                shape_support_data=metadata,
                 support_lut=model._convex_support_lut,
                 support_vertex_offsets=model._convex_support_vertex_offsets,
-                support_neighbors=model._convex_support_neighbors,
+                support_neighbors=neighbors,
                 hydroelastic_shape_sdf_data_prepared=self._hydro_shape_sdf_data_prepared,
             )
         if self._speculative_enabled:
@@ -3987,7 +4150,6 @@ class CollisionPipeline:
                     contacts.rigid_contact_point1,
                     state.body_q,
                     model.shape_body,
-                    model.shape_type,
                     model.shape_scale,
                     self.geom_transform,
                     model.shape_source_ptr,
@@ -4101,6 +4263,22 @@ class CollisionPipeline:
         # edge/face records append after the active particle-contact prefix.
         # The flag is fixed at construction because soft_contact_max headroom is sized there.
         if self.enable_rigid_soft_full_surface_contact and state.particle_q:
+            # Meshes on the SDF path get their vertex contacts from the same volume SDF as their
+            # edge and face contacts. Their replay slots follow every other fixed-size pass.
+            launch_soft_vertex_sdf_contacts(
+                model=model,
+                state=state,
+                contacts=soft_contacts,
+                margin=soft_contact_gap,
+                device=self.device,
+                vertex_pairs=self._soft_sdf_vertex_pairs,
+                tid_base=self.soft_contact_pair_count
+                + len(self.soft_edge_rigid_pairs)
+                + len(self.soft_face_rigid_pairs)
+                + len(self._soft_heightfield_face_pairs),
+                shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
+                shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+            )
             launch_soft_ef_contacts(
                 model=model,
                 state=state,
@@ -4120,6 +4298,7 @@ class CollisionPipeline:
                 # so differentiable pipelines skip it (empty arrays disable the test in-kernel).
                 shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
                 shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+                has_volume_sdf_shapes=len(self._soft_sdf_mesh_shapes) > 0,
             )
             launch_soft_heightfield_contacts(
                 model=model,
