@@ -831,6 +831,28 @@ def test_box_incident_face(test, device):
     points = contacts.rigid_contact_point1.numpy()[:4]
     test.assertFalse(np.triu(np.linalg.norm(points[:, None] - points, axis=2) < 1.0e-6, 1).any())
 
+    # Group reduction must stage the same separated witness only once,
+    # including when only the two lowest corners are closing fast enough.
+    velocities = np.zeros((2, 6), dtype=np.float32)
+    velocities[1, 2] = -1.1
+    state.body_qd.assign(velocities)
+    for extension, height, count in ((None, 0.033, 4), (0.15, 0.133, 2)):
+        with test.subTest(speculative_contact_gap_max=extension):
+            poses[1, 2] = height
+            state.body_q.assign(poses)
+            grouped = newton.CollisionPipeline(
+                model,
+                broad_phase="explicit",
+                body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
+                speculative_contact_gap_max=extension,
+            )
+            reduced = grouped.contacts()
+            grouped.collide(state, reduced, dt=0.1)
+            test.assertEqual(int(reduced.rigid_contact_count.numpy()[0]), count)
+            test.assertEqual(grouped.body_pair_reduction_stats()["max_contacts_in"], count)
+            points = reduced.rigid_contact_point1.numpy()[:count]
+            test.assertFalse(np.triu(np.linalg.norm(points[:, None] - points, axis=2) < 1.0e-6, 1).any())
+
     # A short but nonzero edge gap has a diagonal closest-point direction.
     # The most separating coordinate axis only bounds the distance.
     for swap in (False, True):
