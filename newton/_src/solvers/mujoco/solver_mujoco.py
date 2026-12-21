@@ -10232,7 +10232,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             if j_type == JointType.FIXED:
                 # Fixed loop joint → weld constraint (constrains all 6 DOFs).
-                # Set the anchor on body1; leave data[3:10] (relpose) at zero
+                # MuJoCo reads a WELD's anchor in body2's frame (unlike a
+                # CONNECT's, which is on body1), so take the joint frame from
+                # the child side. Leave data[3:10] (relpose) at zero
                 # so that spec.compile() auto-computes it from the body positions
                 # at compile time.  Manual relpose computation is fragile because
                 # the joint xforms define anchor offsets in body-local frames
@@ -10246,7 +10248,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 eq.active = True
                 eq.name1 = parent_name
                 eq.name2 = child_name
-                eq.data[0:3] = joint_parent_xform[j][:3]
+                eq.data[0:3] = joint_child_xform[j][:3]
             elif lin_count == 0 and ang_count == 1:
                 # Single-hinge loop joint (revolute): 2x CONNECT at non-coincident
                 # points along the hinge axis constrains 5 DOFs (3 trans + 2 rot),

@@ -10259,11 +10259,12 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         self.assertEqual(int(solver.mj_model.eq_type[0]), int(solver._mujoco.mjtEq.mjEQ_WELD))
         # Verify weld constraint data: anchor is set explicitly; relpose (data[3:10])
         # is auto-computed by MuJoCo's spec.compile() from body positions.
+        # MuJoCo reads a WELD's anchor in body2 (the child) frame.
         eq_data = solver.mj_model.eq_data[0]
-        assert np.allclose(eq_data[0:3], [0.0, 0.0, -0.45], atol=1e-6)
+        assert np.allclose(eq_data[0:3], [0.0, 0.1, -0.3], atol=1e-6)
         # Auto-computed relpose: both bodies are at origin (default xforms), so
         # relpose translation equals the anchor offset, quaternion is identity.
-        assert np.allclose(eq_data[3:6], [0.0, 0.0, -0.45], atol=1e-6)
+        assert np.allclose(eq_data[3:6], [0.0, 0.1, -0.3], atol=1e-6)
         quat = np.array(eq_data[6:10], dtype=np.float64)
         expected = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         assert np.allclose(quat, expected, atol=1e-6) or np.allclose(quat, -expected, atol=1e-6)
@@ -10272,6 +10273,56 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         # WELD entries from FIXED loop joints are excluded from mjc_eq_to_newton_jnt
         # (only CONNECT entries are tracked) so the mapping should be all -1
         assert np.allclose(solver.mjc_eq_to_newton_jnt.numpy(), np.full_like(solver.mjc_eq_to_newton_jnt.numpy(), -1))
+
+    @requires(*MUJOCO_MODULES)
+    def test_fixed_loop_joint_weld_anchor_is_on_child(self):
+        """A FIXED loop joint's WELD anchor is the joint frame in the child body.
+
+        MuJoCo reads a WELD's anchor relative to body2. Taken from the parent
+        side, it lands at the parent-frame offset applied in the child frame,
+        far from the joint; a light child then drifts away from its holder.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        heavy = builder.add_link(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=10.0)
+        heavy_root = builder.add_joint_fixed(-1, heavy, parent_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_articulation([heavy_root])
+        light = builder.add_link(
+            xform=wp.transform((0.45, 0.0, 0.25), wp.quat_identity()),
+            mass=0.01,
+            inertia=wp.mat33(np.eye(3) * 1e-6),
+        )
+        light_root = builder.add_joint_free(light)
+        builder.add_articulation([light_root])
+        # The joint frame sits at the light body's origin.
+        builder.add_joint_fixed(
+            heavy,
+            light,
+            parent_xform=wp.transform((0.45, 0.0, 0.15), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+        )
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
+
+        def light_in_heavy(state):
+            body_q = state.body_q.numpy()
+            rel = wp.transform_multiply(
+                wp.transform_inverse(wp.transform(*body_q[heavy])), wp.transform(*body_q[light])
+            )
+            return np.array(rel.p), np.array(rel.q)
+
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        p0, q0 = light_in_heavy(state_0)
+        for _ in range(250):
+            solver.step(state_0, state_1, control, None, 0.002)
+            state_0, state_1 = state_1, state_0
+        p1, q1 = light_in_heavy(state_0)
+
+        self.assertLess(np.linalg.norm(p1 - p0), 2e-3)
+        turned = 2.0 * np.arccos(min(1.0, abs(float(np.dot(q0, q1)))))
+        self.assertLess(turned, np.radians(0.1))
+
+        weld = int(np.flatnonzero(solver.mj_model.eq_type == int(solver._mujoco.mjtEq.mjEQ_WELD))[0])
+        np.testing.assert_allclose(solver.mj_model.eq_data[weld][0:3], [0.0, 0.0, 0.0], atol=1e-6)
 
     @requires(*MUJOCO_MODULES)
     def test_mixed_loop_joints_and_equality_constraints(self):
