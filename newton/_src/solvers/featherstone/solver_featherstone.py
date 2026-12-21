@@ -949,6 +949,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 model.articulation_start,
                                 model.articulation_end,
                                 self.articulation_M_start,
+                                model.joint_child,
                                 state_aug.body_I_s,
                             ],
                             outputs=[state_aug.M],
