@@ -2663,6 +2663,9 @@ class ModelBuilder:
 
         The filter also covers shapes added to either body later, and it follows the bodies through
         :meth:`add_builder`, :meth:`add_world`, :meth:`replicate`, and :meth:`collapse_fixed_joints`.
+        The exception is a body that :meth:`collapse_fixed_joints` merges into the world: the shape pairs
+        filtered by then stay filtered, but shapes added to the other body afterward collide with the
+        merged body's now-static shapes.
         Shapes whose :attr:`ShapeConfig.collision_filter_parent` is ``False`` keep colliding, and the
         bodies' weld groups are not filtered.
 
