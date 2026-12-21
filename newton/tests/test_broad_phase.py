@@ -279,6 +279,7 @@ class TestBroadPhase(unittest.TestCase):
                 broad_phase = BroadPhaseSAP(shape_world, sort_type="auto", device="cpu")
                 self.assertEqual(broad_phase.sort_type, expected_sort)
                 self.assertEqual(broad_phase.max_shapes_per_world, expected_stride)
+                self.assertEqual(broad_phase.sweep_thread_count_multiplier, 5)
 
     def test_sap_single_segment_uses_radix_sort(self):
         """Use ordinary radix sorting when SAP has exactly one segment."""
@@ -295,6 +296,7 @@ class TestBroadPhase(unittest.TestCase):
         broad_phase = BroadPhaseSAP(shape_world, sort_type="segmented", device=device)
         self.assertEqual(broad_phase.world_count, 1)
         self.assertTrue(broad_phase._single_segment_identity_map)
+        self.assertEqual(broad_phase.sweep_thread_count_multiplier, 32 if device.is_cuda else 5)
 
         filtered_flags = np.full(shape_count, ShapeFlags.COLLIDE_SHAPES, dtype=np.int32)
         filtered_flags[1] = 0
@@ -552,7 +554,7 @@ class TestBroadPhase(unittest.TestCase):
     def test_sap_adaptive_chunk_enumerates_dense_pairs(self):
         """Verify adaptive SAP chunks enumerate every overlapping pair exactly once."""
         device = wp.get_device()
-        shape_count = 32
+        shape_count = 67
         expected_count = shape_count * (shape_count - 1) // 2
         shape_lower = wp.full(shape_count, wp.vec3(-1.0), dtype=wp.vec3, device=device)
         shape_upper = wp.full(shape_count, wp.vec3(1.0), dtype=wp.vec3, device=device)
@@ -561,23 +563,29 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.zeros(expected_count, dtype=wp.vec2i, device=device)
         candidate_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
 
-        BroadPhaseSAP(shape_world, device=device).launch(
-            shape_lower,
-            shape_upper,
-            None,
-            shape_group,
-            shape_world,
-            shape_count,
-            candidate_pair,
-            candidate_pair_count,
-            device=device,
-        )
-
-        count = int(candidate_pair_count.numpy()[0])
-        self.assertEqual(count, expected_count)
-        actual_pairs = {tuple(pair) for pair in candidate_pair.numpy()[:count]}
         expected_pairs = {(i, j) for i in range(shape_count) for j in range(i + 1, shape_count)}
-        self.assertEqual(actual_pairs, expected_pairs)
+        # Exercise both four-pair chunks and interleaved warps. The latter has
+        # a partial final warp in the grid and a partial final span of pairs.
+        for multiplier in (5, 1):
+            with self.subTest(multiplier=multiplier):
+                phase = BroadPhaseSAP(shape_world, sweep_thread_count_multiplier=multiplier, device=device)
+                self.assertEqual(phase.sweep_thread_count_multiplier, multiplier)
+                phase.launch(
+                    shape_lower,
+                    shape_upper,
+                    None,
+                    shape_group,
+                    shape_world,
+                    shape_count,
+                    candidate_pair,
+                    candidate_pair_count,
+                    device=device,
+                )
+
+                count = int(candidate_pair_count.numpy()[0])
+                self.assertEqual(count, expected_count)
+                actual_pairs = {tuple(pair) for pair in candidate_pair.numpy()[:count]}
+                self.assertEqual(actual_pairs, expected_pairs)
 
     def test_swept_aabb_requires_simultaneous_overlap(self):
         """Reject swept-union overlap unless both AABBs overlap at one time."""
@@ -1780,6 +1788,24 @@ class TestBroadPhase(unittest.TestCase):
             assert (flag_b & ShapeFlags.COLLIDE_SHAPES) != 0, (
                 f"Pair contains filtered geometry {body_b} with flag {flag_b}"
             )
+
+        # Switch to pre-expanded boxes on the same filtered world map.
+        # Exclusions must use global shape IDs even when the bounds are in sweep order.
+        excluded = sorted(pairs_np_set)[::2]
+        sap_broadphase.launch(
+            geom_lower,
+            geom_upper,
+            None,
+            collision_group,
+            *((shape_world,) if sort_type != "tree" else ()),
+            ngeom,
+            candidate_pair,
+            candidate_pair_count,
+            filter_pairs=wp.array(excluded, dtype=wp.vec2i),
+        )
+        count = int(candidate_pair_count.numpy()[0])
+        actual = sorted(tuple(pair) for pair in candidate_pair.numpy()[:count])
+        self.assertEqual(actual, sorted(pairs_np_set.difference(excluded)))
 
     def test_sap_broadphase_with_shape_flags_segmented(self):
         """Test SAP broad phase with ShapeFlags using segmented sort."""

@@ -3,8 +3,9 @@
 
 """Sweep and Prune (SAP) broad phase collision detection.
 
-Provides O(N log N) broad phase by projecting AABBs onto an axis and using
-sorted interval overlap tests. More efficient than NxN for larger scenes.
+The range searches take O(N log N) work. The sweep also visits every pair
+of overlapping projections, which can be quadratic even when few boxes
+intersect in 3D.
 
 See Also:
     :class:`BroadPhaseAllPairs` in ``broad_phase_nxn.py`` for simpler O(N²) approach.
@@ -20,6 +21,7 @@ import warp as wp
 from ..core.types import Devicelike
 from .broad_phase_common import (
     binary_search,
+    check_aabb_overlap,
     check_aabb_overlap_moving,
     is_pair_excluded,
     is_shape_pair_immovable_filtered,
@@ -224,12 +226,18 @@ def _sap_project_kernel(
 
 @wp.kernel(enable_backward=False)
 def _sap_range_kernel(
+    world_index_map: wp.array[int],
     world_slice_ends: wp.array[int],
+    single_segment_identity_map: bool,
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
     max_shapes_per_world: int,
     sap_projection_lower_in: wp.array[float],
     sap_projection_upper_in: wp.array[float],
-    sap_sort_index_in: wp.array[int],
+    sap_sort_index: wp.array[int],
     sap_range_out: wp.array[int],
+    sorted_lower: wp.array[wp.vec3],
+    sorted_upper: wp.array[wp.vec3],
 ):
     world_id, local_shape_id = wp.tid()
 
@@ -247,21 +255,23 @@ def _sap_range_kernel(
         sap_range_out[idx] = 0
         return
 
-    # Current bounding shape (after sort, this is the original local geometry index)
-    # Note: sap_sort_index_in[idx] contains the original local geometry index of the
-    # geometry that's now at position local_shape_id in the sorted array
-    sort_idx = sap_sort_index_in[idx]
-
-    # Invalid shape (padding)
-    if sort_idx < 0:
+    # The sort produced local indices. Resolve them once per interval so
+    # the sweep can use global shape IDs without a per-pair world lookup.
+    local_index = sap_sort_index[idx]
+    if local_index < 0:
         sap_range_out[idx] = 0
         return
 
-    # Get upper bound for this shape
-    # sort_idx is the original local geometry index, so we use it to index into
-    # sap_projection_upper_in (which is NOT sorted, only sap_projection_lower_in is sorted)
-    upper_idx = world_id * max_shapes_per_world + sort_idx
-    upper = sap_projection_upper_in[upper_idx]
+    upper = sap_projection_upper_in[world_id * max_shapes_per_world + local_index]
+    shape = local_index
+    if not single_segment_identity_map:
+        shape = world_index_map[world_slice_start + local_index]
+        sap_sort_index[idx] = shape
+
+    # Gather once so the sweep can read boxes directly by sorted position.
+    if sorted_lower.shape[0] > 0:
+        sorted_lower[idx] = shape_lower[shape]
+        sorted_upper[idx] = shape_upper[shape]
 
     # Binary search for the limit in this world's segment
     # We need to search in the range [local_shape_id + 1, num_shapes_in_world)
@@ -290,6 +300,7 @@ def _process_single_sap_pair(
     shape_body: wp.array[int],
     body_flags: wp.array[int],
     include_static_kinematic_pairs: bool,
+    overlap_checked: bool = False,
 ):
     shape1 = pair[0]
     shape2 = pair[1]
@@ -304,22 +315,18 @@ def _process_single_sap_pair(
     if num_filter_pairs > 0 and is_pair_excluded(pair, filter_pairs, num_filter_pairs):
         return
 
-    # Check if margins are provided (empty array means AABBs are pre-expanded)
-    gap1 = 0.0
-    gap2 = 0.0
-    if shape_gap.shape[0] > 0:
-        gap1 = shape_gap[shape1]
-        gap2 = shape_gap[shape2]
+    if not overlap_checked:
+        gap1 = 0.0
+        gap2 = 0.0
+        if shape_gap.shape[0] > 0:
+            gap1 = shape_gap[shape1]
+            gap2 = shape_gap[shape2]
+        if not check_aabb_overlap_moving(
+            shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
+        ):
+            return
 
-    if check_aabb_overlap_moving(
-        shape1, shape2, shape_bounding_box_lower, shape_bounding_box_upper, gap1, gap2, shape_displacement
-    ):
-        write_pair(
-            pair,
-            candidate_pair,
-            candidate_pair_count,
-            max_candidate_pair,
-        )
+    write_pair(pair, candidate_pair, candidate_pair_count, max_candidate_pair)
 
 
 @wp.func
@@ -332,13 +339,11 @@ def _process_sap_work_package(
     shape_displacement: wp.array[wp.vec3],
     collision_group: wp.array[int],
     shape_world: wp.array[int],
-    world_index_map: wp.array[int],
-    world_slice_ends: wp.array[int],
     sap_sort_index_in: wp.array[int],
     sap_cumulative_sum_in: wp.array[int],
     max_shapes_per_world: int,
     num_regular_worlds: int,
-    single_segment_identity_map: bool,
+    use_sorted_bounds: bool,
     filter_pairs: wp.array[wp.vec2i],
     num_filter_pairs: int,
     shape_body: wp.array[int],
@@ -349,78 +354,62 @@ def _process_sap_work_package(
     max_candidate_pair: int,
 ):
     """Process one mapped SAP work package."""
-    j = flat_id + workid + 1
+    # A range ends within its own world segment, even in a padded sort.
+    offset = workid
     if flat_id > 0:
-        j -= sap_cumulative_sum_in[flat_id - 1]
-
-    # With no regular worlds, the map contains only the dedicated global
-    # segment. Avoid per-pair segment arithmetic and redundant world reads.
-    single_segment = num_regular_worlds == 0
-    world_id = int(0)
-    i = flat_id
-    world_slice_start = int(0)
-    if not single_segment:
-        world_id = flat_id // max_shapes_per_world
-        i = flat_id % max_shapes_per_world
-        j = j % max_shapes_per_world
-        if world_id > 0:
-            world_slice_start = world_slice_ends[world_id - 1]
-    world_slice_end = world_slice_ends[world_id]
-    num_shapes_in_world = world_slice_end - world_slice_start
-
-    if i >= num_shapes_in_world or j >= num_shapes_in_world:
-        return
-    if i >= j:
+        offset -= sap_cumulative_sum_in[flat_id - 1]
+    j = flat_id + 1 + offset
+    shape_i = sap_sort_index_in[flat_id]
+    shape_j = sap_sort_index_in[j]
+    if shape_i < 0 or shape_j < 0 or shape_i == shape_j:
         return
 
-    idx_i = world_id * max_shapes_per_world + i
-    idx_j = world_id * max_shapes_per_world + j
-    local_shape1 = sap_sort_index_in[idx_i]
-    local_shape2 = sap_sort_index_in[idx_j]
-    if local_shape1 < 0 or local_shape2 < 0:
+    # With pre-expanded boxes, prune in 3D before gathering per-shape
+    # metadata. Keep the cheaper filters first for swept or gapped boxes.
+    if use_sorted_bounds and not check_aabb_overlap(
+        shape_bounding_box_lower[flat_id],
+        shape_bounding_box_upper[flat_id],
+        0.0,
+        shape_bounding_box_lower[j],
+        shape_bounding_box_upper[j],
+        0.0,
+    ):
         return
 
-    shape1_tmp = local_shape1
-    shape2_tmp = local_shape2
-    if not single_segment_identity_map:
-        shape1_tmp = world_index_map[world_slice_start + local_shape1]
-        shape2_tmp = world_index_map[world_slice_start + local_shape2]
-    if shape1_tmp == shape2_tmp:
-        return
-
-    shape1 = wp.min(shape1_tmp, shape2_tmp)
-    shape2 = wp.max(shape1_tmp, shape2_tmp)
+    shape1 = wp.min(shape_i, shape_j)
+    shape2 = wp.max(shape_i, shape_j)
 
     col_group1 = collision_group[shape1]
     col_group2 = collision_group[shape2]
-    process_pair = False
-    if single_segment:
-        process_pair = test_group_pair(col_group1, col_group2)
+    if num_regular_worlds == 0:
+        if not test_group_pair(col_group1, col_group2):
+            return
     else:
         world1 = shape_world[shape1]
         world2 = shape_world[shape2]
-        is_dedicated_minus_one_segment = world_id >= num_regular_worlds
-        if world1 == -1 and world2 == -1 and not is_dedicated_minus_one_segment:
-            process_pair = False
-        else:
-            process_pair = test_world_and_group_pair(world1, world2, col_group1, col_group2)
+        # Shared shapes occur in every world. Emit their mutual pairs only
+        # from the dedicated global segment at the end of the sort.
+        if world1 == -1 and world2 == -1 and flat_id < num_regular_worlds * max_shapes_per_world:
+            return
+        if not test_world_and_group_pair(world1, world2, col_group1, col_group2):
+            return
 
-    if process_pair:
-        _process_single_sap_pair(
-            wp.vec2i(shape1, shape2),
-            shape_bounding_box_lower,
-            shape_bounding_box_upper,
-            shape_gap,
-            shape_displacement,
-            candidate_pair,
-            candidate_pair_count,
-            max_candidate_pair,
-            filter_pairs,
-            num_filter_pairs,
-            shape_body,
-            body_flags,
-            include_static_kinematic_pairs,
-        )
+    _process_single_sap_pair(
+        wp.vec2i(shape1, shape2),
+        shape_bounding_box_lower,
+        shape_bounding_box_upper,
+        shape_gap,
+        shape_displacement,
+        candidate_pair,
+        candidate_pair_count,
+        max_candidate_pair,
+        filter_pairs,
+        num_filter_pairs,
+        shape_body,
+        body_flags,
+        include_static_kinematic_pairs,
+        use_sorted_bounds,
+    )
 
 
 @wp.func
@@ -440,15 +429,13 @@ def _sap_broadphase_kernel(
     shape_displacement: wp.array[wp.vec3],  # Optional displacement over the collision-update interval [m]
     collision_group: wp.array[int],
     shape_world: wp.array[int],  # World indices
-    world_index_map: wp.array[int],
-    world_slice_ends: wp.array[int],
     sap_sort_index_in: wp.array[int],  # 1D array with manual indexing
     sap_cumulative_sum_in: wp.array[int],  # Flattened [world_count * max_shapes]
     world_count: int,
     max_shapes_per_world: int,
     nsweep_in: int,
     num_regular_worlds: int,  # Number of regular world segments (excluding dedicated -1 segment)
-    single_segment_identity_map: bool,
+    use_sorted_bounds: bool,
     filter_pairs: wp.array[wp.vec2i],  # Sorted excluded pairs (empty if none)
     num_filter_pairs: int,
     shape_body: wp.array[int],
@@ -479,13 +466,11 @@ def _sap_broadphase_kernel(
                 shape_displacement,
                 collision_group,
                 shape_world,
-                world_index_map,
-                world_slice_ends,
                 sap_sort_index_in,
                 sap_cumulative_sum_in,
                 max_shapes_per_world,
                 num_regular_worlds,
-                single_segment_identity_map,
+                use_sorted_bounds,
                 filter_pairs,
                 num_filter_pairs,
                 shape_body,
@@ -495,21 +480,33 @@ def _sap_broadphase_kernel(
                 candidate_pair_count,
                 max_candidate_pair,
             )
-            workid += nsweep_in
+            workid = _advance_sap_chunk_base(workid, nsweep_in, total_work_packages)
         return
 
-    # Reuse interval lookups only when the original threads would loop.
-    chunk_size = 4
-    chunk_base = tid * chunk_size
-    chunk_stride = nsweep_in * chunk_size
+    # On long sweeps, interleave 16 visits per lane across each warp.
+    # Keep short sweeps contiguous to avoid crossing many interval ends.
+    if nsweep_in >= 32 and total_work_packages // 16 >= nsweep_in:
+        active_threads = (nsweep_in // 32) * 32
+        if tid >= active_threads:
+            return
+        chunk_base = (tid // 32) * 512 + tid % 32
+        chunk_stride = active_threads * 16
+        chunk_span = int(512)
+        step = int(32)
+    else:
+        chunk_base = tid * 4
+        chunk_stride = nsweep_in * 4
+        chunk_span = int(4)
+        step = int(1)
+
     while chunk_base < total_work_packages:
         flat_id = binary_search(sap_cumulative_sum_in, chunk_base, 0, total_intervals)
-        chunk_offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        while chunk_offset < chunk_size:
-            workid = chunk_base + chunk_offset
-            chunk_offset += 1
-            if workid >= total_work_packages:
-                continue
+        # Bound the offset before adding it to a possibly near-int32-max base.
+        limit = wp.min(chunk_span, total_work_packages - chunk_base)
+        offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
+        while offset < limit:
+            workid = chunk_base + offset
+            offset += step
             if sap_cumulative_sum_in[flat_id] <= workid:
                 flat_id = binary_search(sap_cumulative_sum_in, workid, flat_id + 1, total_intervals)
             _process_sap_work_package(
@@ -521,13 +518,11 @@ def _sap_broadphase_kernel(
                 shape_displacement,
                 collision_group,
                 shape_world,
-                world_index_map,
-                world_slice_ends,
                 sap_sort_index_in,
                 sap_cumulative_sum_in,
                 max_shapes_per_world,
                 num_regular_worlds,
-                single_segment_identity_map,
+                use_sorted_bounds,
                 filter_pairs,
                 num_filter_pairs,
                 shape_body,
@@ -544,15 +539,16 @@ class BroadPhaseSAP:
     """Sweep and Prune (SAP) broad phase collision detection.
 
     This class implements the sweep and prune algorithm for broad phase collision detection.
-    It efficiently finds potentially colliding pairs of objects by sorting their bounding box
-    projections along a fixed axis and checking for overlaps.
+    It sorts bounding box projections along a fixed axis and visits every pair of
+    overlapping projections. The number of such pairs can grow quadratically in a
+    dense scene, even when the number of 3D overlaps grows linearly.
     """
 
     def __init__(
         self,
         shape_world: wp.array[wp.int32] | np.ndarray,
         shape_flags: wp.array[wp.int32] | np.ndarray | None = None,
-        sweep_thread_count_multiplier: int = 5,
+        sweep_thread_count_multiplier: int | None = None,
         sort_type: SAPSortMode = "segmented",
         tile_block_dim: int | None = None,
         device: Devicelike | None = None,
@@ -565,7 +561,8 @@ class BroadPhaseSAP:
             shape_flags: Optional array of shape flags (numpy or warp array). If provided,
                 only shapes with the COLLIDE_SHAPES flag will be included in collision checks.
                 This efficiently filters out visual-only shapes.
-            sweep_thread_count_multiplier: Multiplier for number of threads used in sweep phase
+            sweep_thread_count_multiplier: Sweep threads per padded shape slot. By default,
+                use five on CPU and up to 32 on CUDA depending on grid size and device capacity.
             sort_type: SAP sort mode. Use ``"segmented"`` (default) for general
                 segmented sorting; a single segment uses equivalent ordinary radix sorting.
                 Use ``"tile"`` for tile-based
@@ -577,7 +574,6 @@ class BroadPhaseSAP:
             device: Device to store the precomputed arrays on. If None, uses CPU for numpy
                 arrays or the device of the input warp array.
         """
-        self.sweep_thread_count_multiplier = sweep_thread_count_multiplier
         self.sort_type = _normalize_sort_mode(sort_type)
         self.tile_block_dim_override = tile_block_dim  # Store user override if provided
 
@@ -662,12 +658,25 @@ class BroadPhaseSAP:
 
             self.tile_sort_kernel = _create_tile_sort_kernel(self.tile_size)
 
-        # Allocate 1D arrays for per-world SAP data
-        # Note: projection_lower and sort_index need 2x space for radix-sort scratch memory
         total_elements = int(self.world_count * self.max_shapes_per_world)
+        if sweep_thread_count_multiplier is None:
+            sweep_thread_count_multiplier = 5
+            sweep_device = wp.get_device(device)
+            if sweep_device.is_cuda and total_elements > 0:
+                # A small grid can still have many projected pairs per lane.
+                # Allow up to one warp per slot, tapering back to the original
+                # multiplier once the grid spans several waves of blocks.
+                target_threads = 16 * 256 * sweep_device.sm_count
+                sweep_thread_count_multiplier = max(5, min(32, target_threads // total_elements))
+        self.sweep_thread_count_multiplier = sweep_thread_count_multiplier
+
+        # Projection keys and sort indices need twice the space for radix-sort scratch.
         self.sap_projection_lower = wp.zeros(2 * total_elements, dtype=wp.float32, device=device)
         self.sap_projection_upper = wp.zeros(total_elements, dtype=wp.float32, device=device)
         self.sap_sort_index = wp.zeros(2 * total_elements, dtype=wp.int32, device=device)
+        # Reserve scratch before graph capture, including padding and shared shapes.
+        self._sorted_lower = wp.empty(total_elements, dtype=wp.vec3, device=device)
+        self._sorted_upper = wp.empty(total_elements, dtype=wp.vec3, device=device)
         self.sap_range = wp.zeros(total_elements, dtype=wp.int32, device=device)
         self.sap_cumulative_sum = wp.zeros(total_elements, dtype=wp.int32, device=device)
         # Older Warp versions allocate internally and cannot capture SAP
@@ -847,17 +856,25 @@ class BroadPhaseSAP:
                 segment_start_indices=self.segment_indices,
             )
 
-        # Compute range of overlapping geometries for each geometry in each world
+        # CollisionPipeline pre-expands its AABBs. Keep the original shape
+        # indexing for explicit gaps and speculative contacts.
+        use_sorted_bounds = (shape_gap is None or shape_gap.shape[0] == 0) and shape_displacement is None
         wp.launch(
             kernel=_sap_range_kernel,
             dim=(self.world_count, self.max_shapes_per_world),
             inputs=[
+                self.world_index_map,
                 self.world_slice_ends,
+                self._single_segment_identity_map,
+                shape_lower,
+                shape_upper,
                 self.max_shapes_per_world,
                 self.sap_projection_lower,
                 self.sap_projection_upper,
                 self.sap_sort_index,
                 self.sap_range,
+                self._sorted_lower if use_sorted_bounds else None,
+                self._sorted_upper if use_sorted_bounds else None,
             ],
             device=device,
             record_tape=False,
@@ -875,21 +892,19 @@ class BroadPhaseSAP:
             kernel=_sap_broadphase_kernel,
             dim=nsweep_in,
             inputs=[
-                shape_lower,
-                shape_upper,
+                self._sorted_lower if use_sorted_bounds else shape_lower,
+                self._sorted_upper if use_sorted_bounds else shape_upper,
                 shape_gap,
                 shape_displacement,
                 shape_collision_group,
                 shape_world,
-                self.world_index_map,
-                self.world_slice_ends,
                 self.sap_sort_index,
                 self.sap_cumulative_sum,
                 self.world_count,
                 self.max_shapes_per_world,
                 nsweep_in,
                 self.num_regular_worlds,
-                self._single_segment_identity_map,
+                use_sorted_bounds,
                 filter_pairs_arr,
                 n_filter,
                 shape_body,
