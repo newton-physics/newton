@@ -2545,6 +2545,42 @@ class TestMimicConstraints(unittest.TestCase):
         self.assertAlmostEqual(coeffs[0], 0.0, places=5)
         self.assertAlmostEqual(coeffs[1], 1.0, places=5)
 
+    def test_mimic_on_uncoupled_joint_types_is_skipped(self):
+        """Import robots that keep ``<mimic>`` on fixed joints, as MuJoCo does, and keep the valid mimics."""
+        urdf = """
+        <robot name="gripper">
+            <link name="base"/><link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/>
+            <joint name="leader" type="revolute">
+                <parent link="base"/><child link="l1"/><limit lower="-1" upper="1"/>
+            </joint>
+            <joint name="j2" type="{j2_type}">
+                <parent link="base"/><child link="l2"/><limit lower="-1" upper="1"/>
+                <mimic joint="leader" multiplier="2"/>
+            </joint>
+            <joint name="j3" type="revolute">
+                <parent link="base"/><child link="l3"/><limit lower="-1" upper="1"/>
+                <mimic joint="j2" multiplier="3"/>
+            </joint>
+            <joint name="j4" type="revolute">
+                <parent link="base"/><child link="l4"/><limit lower="-1" upper="1"/>
+                <mimic joint="leader" multiplier="-1"/>
+            </joint>
+        </robot>
+        """
+        cases = {"revolute": ([-1, 0, 0, 0], 0), "fixed": ([-1, -1, -1, 0], 2), "floating": ([-1, -1, -1, 0], 2)}
+        for j2_type, (references, warning_count) in cases.items():
+            with self.subTest(j2_type=j2_type):
+                builder = newton.ModelBuilder()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    builder.add_urdf(urdf.format(j2_type=j2_type))
+                messages = [str(w.message) for w in caught if "skipping mimic constraint" in str(w.message)]
+                self.assertEqual(len(messages), warning_count, messages)
+                leader = builder.joint_label.index("gripper/leader")
+                expected = [-1 if reference < 0 else leader for reference in references]
+                joints = [builder.joint_label.index(f"gripper/{name}") for name in ("leader", "j2", "j3", "j4")]
+                self.assertEqual([builder.joint_mimic_joint[joint] for joint in joints], expected)
+
     def test_mimic_joint_skipped_child_does_not_mismatch(self):
         """Regression test: skipped joints must not be included in name->index mapping."""
 
