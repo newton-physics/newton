@@ -94,15 +94,40 @@ def _resolve_scalar_spring(
 def has_initial_joint_position(R: SchemaResolverManager, joint_prim: Usd.Prim) -> bool:
     """Whether a revolute or prismatic joint prim authors an initial position.
 
-    Unauthored keys resolve to schema defaults, so this checks which resolver supplied the value.
+    Only the key that matches the joint kind counts, as in :func:`parse_joint`. Unauthored
+    keys resolve to schema defaults, so this checks which resolver supplied the value.
     """
+    from pxr import UsdPhysics
+
+    if joint_prim.IsA(UsdPhysics.RevoluteJoint):
+        key = "angular_position"
+    elif joint_prim.IsA(UsdPhysics.PrismaticJoint):
+        key = "linear_position"
+    else:
+        return False
     with warnings.catch_warnings():
         # parse_joint already warned about any non-schema attribute read here.
         warnings.simplefilter("ignore", NewtonWarning)
-        return any(
-            R.get_value_with_resolver(joint_prim, PrimType.JOINT, key, default=None, verbose=False)[1] is not None
-            for key in ("angular_position", "linear_position")
-        )
+        return R.get_value_with_resolver(joint_prim, PrimType.JOINT, key, default=None, verbose=False)[1] is not None
+
+
+def _equivalent_angle_within_limits(angle: float, lower: float, upper: float) -> float:
+    """Return ``angle`` shifted by a multiple of 2*pi into ``[lower, upper]``, or ``angle`` if none fits.
+
+    Of the equivalent angles inside the limits, the one closest to ``angle`` is returned.
+    """
+    two_pi = 2.0 * math.pi
+    if lower <= angle <= upper:
+        return angle
+    candidates = []
+    if math.isfinite(lower):
+        candidates.append(angle + two_pi * math.ceil((lower - angle) / two_pi))
+    if math.isfinite(upper):
+        candidates.append(angle + two_pi * math.floor((upper - angle) / two_pi))
+    inside = [c for c in candidates if lower <= c <= upper]
+    if not inside:
+        return angle
+    return min(inside, key=lambda c: abs(c - angle))
 
 
 def unwind_world_joint_coordinate(
@@ -160,8 +185,12 @@ def unwind_world_joint_coordinate(
             if np.linalg.norm(offset) > tolerance or np.linalg.norm(off_axis) > tolerance:
                 return
             coordinate = float(np.dot(rotation, axis_np))
-            # quat_to_axis_angle can return angles above pi: report the equivalent angle in (-pi, pi]
+            # quat_to_axis_angle can return angles above pi: start from the equivalent angle in (-pi, pi]
             coordinate = math.atan2(math.sin(coordinate), math.cos(coordinate))
+            dof = builder.joint_qd_start[joint]
+            coordinate = _equivalent_angle_within_limits(
+                coordinate, builder.joint_limit_lower[dof], builder.joint_limit_upper[dof]
+            )
         else:
             off_axis = offset - np.dot(offset, axis_np) * axis_np
             if np.linalg.norm(rotation) > tolerance or np.linalg.norm(off_axis) > tolerance:
