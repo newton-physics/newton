@@ -4813,6 +4813,37 @@ def convert_warp_particles_to_mj_func(
 
 
 @wp.kernel(enable_backward=False)
+def solver_residual_kernel(
+    nv: int,
+    M_rowadr: wp.array[wp.int32],  # [nv]
+    M_rownnz: wp.array[wp.int32],  # [nv]
+    M: wp.array2d[wp.float32],  # [nworld, nC], MuJoCo Warp sparse mass matrix
+    M_qacc: wp.array2d[wp.float32],  # [nworld, nv], M qacc
+    qfrc_smooth: wp.array2d[wp.float32],  # [nworld, nv]
+    qfrc_constraint: wp.array2d[wp.float32],  # [nworld, nv]
+    # Output
+    residual_out: wp.array[wp.float32],  # [nworld]
+):
+    """Write ``|M qacc - qfrc_smooth - qfrc_constraint| / trace(M)`` per world.
+
+    This is the gradient norm of MuJoCo's constraint-solver cost at the returned ``qacc``, scaled as MuJoCo's own
+    termination test does. ``qfrc_smooth`` is used instead of ``M qacc_smooth`` because MuJoCo Warp does not compute
+    ``qacc_smooth`` when it solves with a warm start. Non-finite values report infinity.
+    """
+    worldid = wp.tid()
+    sum_sq = float(0.0)
+    trace = float(0.0)
+    for i in range(nv):
+        r = M_qacc[worldid, i] - qfrc_smooth[worldid, i] - qfrc_constraint[worldid, i]
+        sum_sq += r * r
+        trace += M[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    value = wp.sqrt(sum_sq) / wp.max(1.0e-15, trace)
+    if not wp.isfinite(value):
+        value = wp.inf
+    residual_out[worldid] = value
+
+
+@wp.kernel(enable_backward=False)
 def convert_warp_particles_to_mj_kernel(
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
