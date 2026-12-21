@@ -707,7 +707,14 @@ def run(example, args):
             continue
 
         try:
-            if held_failure is None:
+            if held_failure is not None:
+                # The play and step buttons still work, but the loop no longer steps.
+                # Re-assert the pause each frame so the play/pause label matches the frozen state.
+                if hasattr(viewer, "_paused"):
+                    viewer._paused = True
+                if hasattr(viewer, "_step_requested"):
+                    viewer._step_requested = False
+            else:
                 if viewer.should_step():
                     with wp.ScopedTimer("step", active=False):
                         example.step()

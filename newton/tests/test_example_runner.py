@@ -131,6 +131,7 @@ class _WindowedViewer(_RecordingViewer):
         super().__init__()
         self._frames = frames
         self._paused = False
+        self._step_requested = False
 
     def register_ui_callback(self, *args, **kwargs):
         pass
@@ -181,6 +182,30 @@ class TestExampleRunnerFailedCheck(unittest.TestCase):
         self.assertEqual(counts["final"], 0)
         self.assertTrue(viewer._paused)
         self.assertIn(("close",), viewer.calls)
+
+    def test_held_failure_ignores_play_and_step_clicks(self):
+        """Verify play and step clicks during a hold do not leave the viewer looking unpaused."""
+        viewer = _WindowedViewer(frames=8)
+        example, counts = self._example(viewer)
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+        render = example.render
+        seen = []
+
+        def clicking_render():
+            render()
+            if counts["step"] >= 3:
+                seen.append((viewer._paused, viewer._step_requested))
+                # Simulate the user pressing play and next-frame after the frame is drawn.
+                viewer._paused = False
+                viewer._step_requested = True
+
+        example.render = clicking_render
+
+        with self.assertLogs("newton", level="ERROR"), self.assertRaisesRegex(AssertionError, "floor"):
+            newton.examples.run(example, args)
+
+        self.assertEqual(counts["step"], 3)
+        self.assertEqual(seen, [(True, False)] * 6)
 
     def test_render_error_during_hold_keeps_held_failure(self):
         """Verify a render error while a failure is held still reports the held assertion and closes the viewer."""
