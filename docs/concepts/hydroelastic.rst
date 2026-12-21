@@ -109,9 +109,18 @@ negative where the margin-adjusted surfaces overlap:
      - No contact.
 
 Contacts in the gap region are speculative. Their separation is nonnegative,
-so they do not produce force in the current state. Newton assigns them a contact
-stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
+so they do not produce force in the current state. Newton multiplies the two
+materials' series-combined hydroelastic stiffness by an activation area.
+Unreduced contacts use the area and separation of each triangle. Reduction
+assigns up to 96 speculative contacts per shape pair. It groups triangles by
+their signed dominant normal axis and separation,
+then subdivides each group's footprint more finely near its edges. This keeps
+opposing walls separate and lets an edge engage before the center during rotation.
+Each occupied region exports its total triangle area, area-weighted centroid and
+mean separation, and the normal of its closest triangle. A row approximates the
+force while only part of its region is in contact. Pre-pruning keeps all
+speculative triangles until this grouping step. Scenes with many separated
+faces may therefore need a larger face buffer (see :ref:`hydroelastic-memory`).
 
 Enabling Hydroelastic Contacts
 ------------------------------
@@ -389,8 +398,8 @@ same pressure law on the hydroelastic faces; no separate linear stiffness law is
 applied to reduced penetrating contacts. The evaluated pressure is stored once
 per buffered face because the pair separation does not contain either shape's
 individual SDF depth. Speculative contacts do not use this stored pressure;
-their activation stiffness uses the declared ``kh`` values and a fixed
-activation area of 0.01 m\ :sup:`2`.
+their activation stiffness uses the declared ``kh`` values and the
+:ref:`activation area described above <hydroelastic-how-it-works>`.
 
 .. _hydroelastic-memory:
 

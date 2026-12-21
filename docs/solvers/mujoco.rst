@@ -560,14 +560,27 @@ Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
         ),
     )
 
-Recreate the solver and CUDA graphs after changing which shapes select this
-mode, the cone, or the integrator. Default, raw, and mixed pairs keep the existing
-solver mapping. If at least two collision-enabled hydroelastic shapes select
-force-space mode, an unsupported cone or integrator emits a :class:`NewtonWarning`
-and keeps the existing mapping. Existing force-space hydroelastic scenes may need retuning.
+To switch modes at runtime, update ``model.mujoco.solref_mode`` in place and call
+``solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)``. The next
+step applies the new selection even to held contacts. You can reuse the solver
+and captured CUDA graphs. This requires the mode attribute and at least two
+collision-enabled hydroelastic shapes at solver construction. Neither shape
+needs to select force-space mode initially.
 
-Speculative rows keep their activation mapping until collision detection replaces them.
-Classification is retained for the currently bound contact buffer and generation.
+Recreate the solver and CUDA graphs to change the cone or integrator.
+Default, raw, and mixed pairs keep the existing solver mapping. An unsupported
+cone or integrator also keeps that mapping and emits a :class:`NewtonWarning`
+if at least two collision-enabled hydroelastic shapes select force-space mode
+at construction. Existing force-space hydroelastic scenes may need retuning.
+
+When a held speculative contact enters penetration, the patch response uses its
+:ref:`exported activation stiffness <hydroelastic-how-it-works>`. The collision
+pipeline exports zero material damping for speculative contacts even with
+``generate_damping=True``. The held contact therefore responds as a spring until
+collision detection runs again.
+At refresh, a penetrating contact receives the pressure-based stiffness and,
+when enabled, the material damping computed from the shapes' ``kd / ke`` ratios.
+
 Refresh collision detection when switching back to an older buffer after body
 motion or after buffers grow. Run an eager solver step before recapturing CUDA graphs.
 

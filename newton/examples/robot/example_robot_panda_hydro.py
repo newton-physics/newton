@@ -335,7 +335,7 @@ class Example:
             integrator="implicitfast",
             cone="elliptic",
             njmax=500,
-            nconmax=500,
+            nconmax=1024,  # Include speculative rows from simultaneous finger and table contacts.
             iterations=15,
             ls_iterations=100,
             impratio=1000.0,

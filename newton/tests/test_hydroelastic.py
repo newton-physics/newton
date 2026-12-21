@@ -14,6 +14,7 @@ import warp as wp
 from warp.geometry import IsoSurfaceMarchingCubes
 
 import newton
+from newton._src.core.host_transform import quat_rotate_rows
 from newton._src.geometry.contact_reduction_hydroelastic import (
     FIXED_EXP_NONE,
     SPECULATIVE_BIN_OFFSET,
@@ -34,6 +35,7 @@ from newton._src.geometry.sdf_hydroelastic import (
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
+from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
@@ -644,7 +646,7 @@ def build_stacked_cubes_scene(
         )
 
     # Hydroelastic without contact reduction can generate many contacts
-    rigid_contact_max = 6000 if not reduce_contacts else 100
+    rigid_contact_max = None if reduce_contacts else 6000
 
     collision_pipeline = newton.CollisionPipeline(
         model,
@@ -1123,11 +1125,14 @@ def _extract_contact_forces(contacts, model, state, shape_pair=None):
 
     b0 = shape_body[shape0]
     b1 = shape_body[shape1]
-    # Translate contact points to world frame (body == -1 means world already)
-    off0 = np.where((b0 != -1)[:, None], body_q[np.maximum(b0, 0), :3], 0.0)
-    off1 = np.where((b1 != -1)[:, None], body_q[np.maximum(b1, 0), :3], 0.0)
-    p0w = p0 + off0
-    p1w = p1 + off1
+
+    def world_points(points, bodies):
+        poses = body_q[np.maximum(bodies, 0)]
+        transformed = quat_rotate_rows(poses[:, 3:], points) + poses[:, :3]
+        return np.where((bodies >= 0)[:, None], transformed, points)
+
+    p0w = world_points(p0, b0)
+    p1w = world_points(p1, b1)
     depth = np.einsum("ij,ij->i", p0w - p1w, -normals)
     mask = (stiffness > 0) & (depth < 0)
     if shape_pair is not None:
@@ -1253,9 +1258,11 @@ def _make_pipelines(model, configs, rigid_contact_maxes=None, deterministic=Fals
     return result
 
 
-def _build_margin_gap_boxes(device, gaps=(0.03, 0.05)):
+def _build_margin_gap_boxes(device, gaps=(0.03, 0.05), *, force_space=False):
     """Build two hydroelastic boxes with asymmetric margins and gaps."""
     builder = newton.ModelBuilder()
+    if force_space:
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     common = {
         "is_hydroelastic": True,
         "kh": 1.0e8,
@@ -1273,6 +1280,8 @@ def _build_margin_gap_boxes(device, gaps=(0.03, 0.05)):
     builder.add_shape_box(body=body_b, hx=0.5, hy=0.5, hz=0.5, cfg=cfg_b)
 
     model = builder.finalize(device=device)
+    if force_space:
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_MJCF_DEFAULT)
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
     return model, state, body_b
@@ -1505,9 +1514,18 @@ def test_hydroelastic_zero_gap_omits_speculative_contacts(test, device, reduce_c
     np.testing.assert_array_equal(contacts.rigid_contact_damping.numpy()[: len(distances)], 0.0)
 
 
+def _contact_triangle_areas(surface):
+    """Compute geometric areas from the exported contact surface."""
+    count = int(surface.face_contact_count.numpy()[0])
+    triangles = surface.contact_surface_point.numpy()[: 3 * count].reshape(-1, 3, 3)
+    edge0 = triangles[:, 1] - triangles[:, 0]
+    edge1 = triangles[:, 2] - triangles[:, 0]
+    return 0.5 * np.linalg.norm(np.cross(edge0, edge1), axis=1)
+
+
 def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contacts):
-    """Give speculative contacts the pair's series stiffness times the fixed activation area."""
-    model, state, _ = _build_margin_gap_boxes(device)
+    """Check the activation area used by each contact export path."""
+    model, state, body_b = _build_margin_gap_boxes(device)
     pipeline = newton.CollisionPipeline(
         model,
         broad_phase="explicit",
@@ -1516,6 +1534,7 @@ def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contact
             reduce_contacts=reduce_contacts,
             pre_prune_contacts=reduce_contacts,
             buffer_fraction=1.0,
+            output_contact_surface=True,
         ),
     )
     contacts = pipeline.contacts()
@@ -1523,17 +1542,162 @@ def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contact
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     k_eff = 1.0e8 * 2.0e8 / (1.0e8 + 2.0e8)
-    np.testing.assert_allclose(
-        contacts.rigid_contact_stiffness.numpy()[:count],
-        1.0e-2 * k_eff,
-        rtol=1.0e-5,
+    stiffness = contacts.rigid_contact_stiffness.numpy()[:count]
+    areas = _contact_triangle_areas(pipeline.hydroelastic_sdf.get_contact_surface())
+    if reduce_contacts:
+        test.assertLess(count, len(areas))
+        np.testing.assert_allclose(stiffness.sum(), k_eff * areas.sum(), rtol=1.0e-4)
+    else:
+        test.assertEqual(count, len(areas))
+        np.testing.assert_allclose(np.sort(stiffness), k_eff * np.sort(areas), rtol=1.0e-4)
+
+    # Move 1 mm inside the combined margin and compare whole-patch force at the same pose.
+    wp.launch(_set_body_z_kernel, dim=1, inputs=[state.body_q, body_b, 1.119], device=device)
+    held_force = _compute_net_force(contacts, model, state)[2]
+    pipeline.collide(state, contacts)
+    fresh_force = _compute_net_force(contacts, model, state)[2]
+    test.assertGreater(fresh_force, 0.0)
+    np.testing.assert_allclose(held_force, fresh_force, rtol=0.05)
+
+
+def test_reduced_speculative_partial_closure(test, device, deterministic):
+    """A tilted patch engages only the part of its area whose gap has closed."""
+    model, state, body = _build_margin_gap_boxes(device, gaps=(0.001, 0.001))
+    (raw, raw_contacts), (reduced, held) = _make_pipelines(
+        model,
+        [HydroelasticSDF.Config(reduce_contacts=False), HydroelasticSDF.Config(reduce_contacts=True)],
+        rigid_contact_maxes=[20000, 256],
+        deterministic=deterministic,
     )
+    pose = state.body_q.numpy()
+    pose[body, 3:] = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), float(np.deg2rad(1.0)))
+    initial_height = 1.1289
+    pose[body, 2] = initial_height
+    state.body_q.assign(pose)
+    raw.collide(state, raw_contacts)
+    reduced.collide(state, held)
+    rows = int(held.rigid_contact_count.numpy()[0])
+    test.assertGreater(rows, 0)
+    test.assertLess(rows, 256)
+    test.assertLess(rows, int(raw_contacts.rigid_contact_count.numpy()[0]))
+    test.assertEqual(_compute_net_force(held, model, state)[2], 0.0)
+
+    fresh = reduced.contacts()
+    for motion in (0.001, 0.0015, 0.002):
+        with test.subTest(motion=motion):
+            pose[body, 2] = initial_height - motion
+            state.body_q.assign(pose)
+            reduced.collide(state, fresh)
+            raw_force = _compute_net_force(raw_contacts, model, state)[2]
+            reduced_force = _compute_net_force(held, model, state)[2]
+            fresh_force = _compute_net_force(fresh, model, state)[2]
+            test.assertGreater(raw_force, 0.0)
+            np.testing.assert_allclose(reduced_force, raw_force, rtol=0.02)
+            # A fresh collision can also see triangles outside the original pair gap.
+            np.testing.assert_allclose(reduced_force, fresh_force, rtol=0.08)
+
+
+def test_reduced_speculative_rotation(test, device, deterministic):
+    """Preserve the elastic response when rotation closes one edge of a held patch."""
+    model, state, body = _build_margin_gap_boxes(device, gaps=(0.001, 0.001))
+    (raw, raw_contacts), (reduced, held) = _make_pipelines(
+        model,
+        [HydroelasticSDF.Config(reduce_contacts=False), HydroelasticSDF.Config()],
+        rigid_contact_maxes=[20000, 256],
+        deterministic=deterministic,
+    )
+    pose = state.body_q.numpy()
+    fresh = reduced.contacts()
+    for x, y, angles in ((0.0, 0.0, (-0.08, -0.065, 0.065, 0.08)), (0.19, 0.057, (-0.08, 0.08))):
+        pose[body, :3] = (x, y, 1.1205)
+        pose[body, 3:] = wp.quat_identity()
+        state.body_q.assign(pose)
+        raw.collide(state, raw_contacts)
+        reduced.collide(state, held)
+        rows = int(held.rigid_contact_count.numpy()[0])
+        test.assertGreater(rows, 0)
+        test.assertLessEqual(rows, 96)
+        for axis in (wp.vec3(1, 0, 0), wp.vec3(0, 1, 0)):
+            for angle in angles:
+                with test.subTest(offset=(x, y), axis=tuple(axis), angle=angle):
+                    pose[body, 3:] = wp.quat_from_axis_angle(axis, float(np.deg2rad(angle)))
+                    state.body_q.assign(pose)
+                    reduced.collide(state, fresh)
+                    reference = _compute_net_force(raw_contacts, model, state)[2]
+                    measured = _compute_net_force(held, model, state)[2]
+                    refreshed = _compute_net_force(fresh, model, state)[2]
+                    if x > 0 and axis[1] > 0 and angle > 0:
+                        # This tilt lowers the overhanging edge, outside the lower box.
+                        test.assertEqual(reference, 0.0)
+                    else:
+                        test.assertGreater(reference, 0.0)
+                    # The largest error, about 15%, occurs where a thin edge strip
+                    # carries under 0.3% of the closed-patch force.
+                    np.testing.assert_allclose(measured, reference, rtol=0.2)
+                    np.testing.assert_allclose(measured, refreshed, rtol=0.2)
+
+
+def test_reduced_speculative_channel(test, device, deterministic):
+    """Keep a box free to slide along opposing walls while resisting motion into either wall."""
+    # Extrude a U-shaped profile into one closed mesh so both walls belong to the same shape pair.
+    profile = [
+        (-0.60, -0.22),
+        (0.182, -0.22),
+        (0.182, 0.11),
+        (0.122, 0.11),
+        (0.122, -0.16),
+        (0.0, -0.16),
+        (0.0, 0.11),
+        (-0.60, 0.11),
+    ]
+    vertices = [(x, y, z) for y in (-0.11, 0.11) for x, z in profile]
+    caps = [(0, 1, 4), (0, 4, 5), (1, 2, 3), (1, 3, 4), (0, 5, 6), (0, 6, 7)]
+    triangles = caps + [(c + 8, b + 8, a + 8) for a, b, c in caps]
+    for i in range(8):
+        j = (i + 1) % 8
+        triangles.extend(((i, i + 8, j + 8), (i, j + 8, j)))
+    channel = newton.Mesh(np.array(vertices, dtype=np.float32), np.array(triangles, dtype=np.int32).ravel())
+    channel.build_sdf(max_resolution=160, narrow_band_range=(-0.04, 0.04), margin=0.025, device=device)
+    builder = newton.ModelBuilder()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.061, 0, 0), wp.quat_identity()))
+    walls = builder.add_body()
+    material = {"margin": 0.02, "gap": 0.001, "kh": 1.0e7, "is_hydroelastic": True}
+    box_config = builder.ShapeConfig(**material, sdf_max_resolution=24, sdf_narrow_band_range=(-0.05, 0.05))
+    builder.add_shape_box(body=body, hx=0.02, hy=0.08, hz=0.08, cfg=box_config)
+    builder.add_shape_mesh(body=walls, mesh=channel, cfg=builder.ShapeConfig(**material))
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    (raw, raw_contacts), (reduced, held) = _make_pipelines(
+        model,
+        [HydroelasticSDF.Config(reduce_contacts=False), HydroelasticSDF.Config()],
+        rigid_contact_maxes=[10000, 256],
+        deterministic=deterministic,
+    )
+    raw.collide(state, raw_contacts)
+    reduced.collide(state, held)
+    rows = int(held.rigid_contact_count.numpy()[0])
+    test.assertGreater(rows, 0)
+    test.assertLessEqual(rows, 96)
+    pose = state.body_q.numpy()
+    for dx, dy in ((0.0, 0.002), (0.0, -0.002), (0.0015, 0.0), (-0.0015, 0.0)):
+        with test.subTest(dx=dx, dy=dy):
+            pose[body, :3] = (0.061 + dx, dy, 0.0)
+            state.body_q.assign(pose)
+            reference = _compute_net_force(raw_contacts, model, state)
+            measured = _compute_net_force(held, model, state)
+            if dx == 0.0:
+                np.testing.assert_allclose(reference, 0.0, atol=1e-5)
+                np.testing.assert_allclose(measured, 0.0, atol=1e-5)
+            else:
+                test.assertGreater(abs(reference[0]), 1.0)
+                np.testing.assert_allclose(measured[0], reference[0], rtol=0.1)
 
 
 @requires(*MUJOCO_MODULES)
-def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
-    """Keep speculative contacts inactive until they enter the margin band."""
-    model, state_0, body_b = _build_margin_gap_boxes(device)
+def test_mujoco_warp_hydroelastic_speculative_activation(test, device, force_space=False):
+    """Activate held contacts inside the margin and generate material damping on refresh."""
+    model, state_0, body_b = _build_margin_gap_boxes(device, force_space=force_space)
     state_1 = model.state()
     control = model.control()
     pipeline = newton.CollisionPipeline(
@@ -1543,6 +1707,7 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
         sdf_hydroelastic_config=HydroelasticSDF.Config(
             reduce_contacts=True,
             buffer_fraction=1.0,
+            generate_damping=True,
         ),
     )
     contacts = pipeline.contacts()
@@ -1550,9 +1715,11 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
         model,
         use_mujoco_contacts=False,
         solver="newton",
+        cone="elliptic" if force_space else None,
         nconmax=20000,
         njmax=20000,
     )
+    dt = 1.0 / 600.0
 
     wp.launch(
         kernel=_set_body_z_kernel,
@@ -1562,7 +1729,19 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
     )
     pipeline.collide(state_0, contacts)
     test.assertTrue(np.all(_get_contact_distances(contacts, model, state_0) >= 0.0))
-    solver.step(state_0, state_1, control, contacts, 1.0 / 600.0)
+    if force_space:
+        # Opt in after construction, before converting the first contact set.
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        # The first conversion skips both kinematic bodies. Reuse those same
+        # rows after re-enabling motion, including when they later close the gap.
+        model.body_flags.fill_(newton.BodyFlags.KINEMATIC)
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+        solver.step(state_0, state_1, control, contacts, dt)
+        test.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), 0)
+        model.body_flags.fill_(newton.BodyFlags.DYNAMIC)
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    solver.step(state_0, state_1, control, contacts, dt)
 
     nacon = int(solver.mjw_data.nacon.numpy()[0])
     test.assertGreater(nacon, 0)
@@ -1572,28 +1751,17 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
     test.assertTrue(np.all(speculative_efc == -1))
 
     contact_count = int(contacts.rigid_contact_count.numpy()[0])
-    stiffness = contacts.rigid_contact_stiffness.numpy()[:contact_count]
-    damping = contacts.rigid_contact_damping.numpy()[:contact_count]
-    tid_to_cid = solver._contact_tid_to_cid.numpy()[:contact_count]
-    solref = solver.mjw_data.contact.solref.numpy().reshape(-1, 2)
-    solimp = solver.mjw_data.contact.solimp.numpy().reshape(-1, 5)
-    inverse_mass = float(np.sum(model.body_inv_mass.numpy()))  # Both fixture bodies have free joints.
-    for tid, cid in enumerate(tid_to_cid):
-        if cid < 0:
-            continue
-        factor = inverse_mass * (1.0 - solimp[cid, 1])
-        contact_ke = stiffness[tid] * factor
-        if damping[tid] > 0.0:
-            expected_timeconst = 2.0 / (damping[tid] * factor)
-            expected_dampratio = np.sqrt(1.0 / (expected_timeconst**2 * contact_ke))
-        else:
-            expected_timeconst = np.sqrt(1.0 / contact_ke)
-            expected_dampratio = 1.0
-        np.testing.assert_allclose(
-            solref[cid],
-            (expected_timeconst, expected_dampratio),
-            rtol=1.0e-5,
-        )
+    np.testing.assert_array_equal(contacts.rigid_contact_damping.numpy()[:contact_count], 0.0)
+    if not force_space:
+        stiffness = contacts.rigid_contact_stiffness.numpy()[:contact_count]
+        tid_to_cid = solver._contact_tid_to_cid.numpy()[:contact_count]
+        test.assertTrue(np.all(tid_to_cid >= 0))
+        solref = solver.mjw_data.contact.solref.numpy()[tid_to_cid]
+        solimp = solver.mjw_data.contact.solimp.numpy()[tid_to_cid]
+        inverse_mass = np.sum(model.body_inv_mass.numpy())  # Both fixture bodies have free joints.
+        contact_ke = stiffness * inverse_mass * (1.0 - solimp[:, 1])
+        np.testing.assert_allclose(solref[:, 0], np.sqrt(1.0 / contact_ke), rtol=1.0e-5)
+        np.testing.assert_allclose(solref[:, 1], 1.0, rtol=1.0e-5)
 
     # Move the bodies while retaining the generated speculative contacts. The
     # MuJoCo Warp fast path must update their separation without regenerating
@@ -1609,7 +1777,7 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
     cached_distances = _get_contact_distances(contacts, model, state_0)
     test.assertTrue(np.all(cached_distances >= 0.0))
     test.assertTrue(np.any(cached_distances <= 2.0 * boundary_tolerance))
-    solver.step(state_0, state_1, control, contacts, 1.0 / 600.0)
+    solver.step(state_0, state_1, control, contacts, dt)
     test.assertTrue(np.all(solver.mjw_data.contact.efc_address.numpy()[:nacon] == -1))
 
     wp.launch(
@@ -1619,14 +1787,41 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
         device=device,
     )
     test.assertTrue(np.any(_get_contact_distances(contacts, model, state_0) < 0.0))
-    solver.step(state_0, state_1, control, contacts, 1.0 / 600.0)
+    solver.step(state_0, state_1, control, contacts, dt)
 
     nacon = int(solver.mjw_data.nacon.numpy()[0])
     active_efc = solver.mjw_data.contact.efc_address.numpy()[:nacon]
     active_solref = solver.mjw_data.contact.solref.numpy().reshape(-1, 2)[:nacon]
     test.assertTrue(np.any(active_efc >= 0))
     test.assertTrue(np.all(np.isfinite(active_solref)))
-    test.assertTrue(np.all(active_solref[:, 0] > 0.0))
+    if not force_space:
+        test.assertTrue(np.all(active_solref[:, 0] > 0.0))
+        return
+
+    # In direct-format solref the damping/stiffness ratio is dt + material damping/stiffness.
+    # Held speculative contacts carry only the implicit spring contribution.
+    held = active_solref[active_efc[:, 0] >= 0]
+    test.assertTrue(np.all(held[:, 0] < 0.0))
+    np.testing.assert_allclose(held[:, 1] / held[:, 0], dt, rtol=1.0e-5)
+
+    pipeline.collide(state_0, contacts)
+    solver.step(state_0, state_1, control, contacts, dt)
+    nacon = int(solver.mjw_data.nacon.numpy()[0])
+    active = solver.mjw_data.contact.efc_address.numpy()[:nacon, 0] >= 0
+    test.assertTrue(np.any(active))
+    refreshed = solver.mjw_data.contact.solref.numpy()[:nacon][active]
+    tau = np.sum(model.shape_material_kd.numpy() / model.shape_material_ke.numpy())
+    test.assertGreater(tau, 0.0)
+    test.assertTrue(np.all(refreshed[:, 0] < 0.0))
+    np.testing.assert_allclose(refreshed[:, 1] / refreshed[:, 0], dt + tau, rtol=1.0e-5)
+
+    # Either shape can opt out while the same contacts are held.
+    modes = model.mujoco.solref_mode.numpy()
+    modes[0] = SOLREF_MODE_MJCF_DEFAULT
+    model.mujoco.solref_mode.assign(modes)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    solver.step(state_0, state_1, control, contacts, dt)
+    test.assertTrue(np.all(solver.mjw_data.contact.solref.numpy()[:nacon, 0] > 0.0))
 
 
 def test_reduced_vs_unreduced_contact_forces(test, device, anchor_contact=False, deterministic=False):
@@ -2315,6 +2510,7 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     config = HydroelasticSDF.Config(
         reduce_contacts=True,
         pre_prune_contacts=False,
+        output_contact_surface=True,
         anchor_contact=False,
         buffer_fraction=1.0,
         buffer_mult_contact=2,
@@ -2343,30 +2539,19 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     pair_mask = ((shape0 == lower_shape) & (shape1 == top_shape)) | ((shape0 == top_shape) & (shape1 == lower_shape))
     test.assertTrue(np.any(pair_mask), "Expected contacts for the touching top-cube pair")
 
-    point0 = contacts.rigid_contact_point0.numpy()[:count]
-    point1 = contacts.rigid_contact_point1.numpy()[:count]
-    normal = contacts.rigid_contact_normal.numpy()[:count]
-    body_q = state_0.body_q.numpy()
-    body0 = shape_body[shape0]
-    body1 = shape_body[shape1]
-    point0_world = point0 + np.where((body0 != -1)[:, None], body_q[np.maximum(body0, 0), :3], 0.0)
-    point1_world = point1 + np.where((body1 != -1)[:, None], body_q[np.maximum(body1, 0), :3], 0.0)
-    contact_distance = np.einsum("ij,ij->i", point1_world - point0_world, normal)
-    margin_mask = pair_mask & (contact_distance >= 0.0)
+    margin_mask = pair_mask & (_get_contact_distances(contacts, model, state_0) >= 0.0)
     test.assertTrue(np.any(margin_mask), "Expected nonpenetrating margin contacts for the touching pair")
-
     stiffness = contacts.rigid_contact_stiffness.numpy()[:count]
     shape_kh = model.shape_material_kh.numpy()
-    k_a = shape_kh[shape0[margin_mask]]
-    k_b = shape_kh[shape1[margin_mask]]
-    expected_stiffness = 1.0e-2 * (k_a * k_b) / (k_a + k_b)
-    np.testing.assert_allclose(
-        stiffness[margin_mask],
-        expected_stiffness,
-        rtol=1.0e-5,
-        atol=1.0e-3,
-        err_msg="Exported margin stiffness must use the pairwise series combination",
-    )
+    k_a, k_b = shape_kh[[lower_shape, top_shape]]
+
+    surface = pipeline.hydroelastic_sdf.get_contact_surface()
+    areas = _contact_triangle_areas(surface)
+    face_pairs = np.sort(surface.contact_surface_shape_pair.numpy()[: len(areas)], axis=1)
+    speculative = surface.contact_surface_depth.numpy()[: len(areas)] >= 0.0
+    pair_faces = np.all(face_pairs == [lower_shape, top_shape], axis=1)
+    expected_stiffness = areas[pair_faces & speculative].sum() * (k_a * k_b) / (k_a + k_b)
+    np.testing.assert_allclose(stiffness[margin_mask].sum(), expected_stiffness, rtol=1.0e-5)
 
 
 @requires(*MUJOCO_MODULES)
@@ -2962,11 +3147,34 @@ add_function_test(
     reduce_contacts=False,
 )
 
+for deterministic in (False, True):
+    for regression in (
+        test_reduced_speculative_partial_closure,
+        test_reduced_speculative_rotation,
+        test_reduced_speculative_channel,
+    ):
+        add_function_test(
+            TestHydroelastic,
+            f"{regression.__name__}_{'deterministic' if deterministic else 'fast'}",
+            regression,
+            devices=cuda_devices,
+            deterministic=deterministic,
+        )
+
+
 add_function_test(
     TestHydroelastic,
     "test_mujoco_warp_hydroelastic_speculative_activation",
     test_mujoco_warp_hydroelastic_speculative_activation,
     devices=cuda_devices,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_mujoco_warp_hydroelastic_speculative_activation_force_space",
+    test_mujoco_warp_hydroelastic_speculative_activation,
+    devices=cuda_devices,
+    force_space=True,
 )
 
 add_function_test(

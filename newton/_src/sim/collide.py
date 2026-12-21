@@ -27,7 +27,12 @@ from ..geometry.contact_data import (
     make_contact_sort_key_with_bits,
 )
 from ..geometry.contact_match import ContactMatcher
-from ..geometry.contact_reduction import MAX_CONTACTS_PER_PAIR, NUM_NORMAL_BINS
+from ..geometry.contact_reduction import (
+    MAX_CONTACTS_PER_PAIR,
+    NUM_NORMAL_BINS,
+    NUM_VOXEL_DEPTH_SLOTS,
+    compute_num_reduction_slots,
+)
 from ..geometry.contact_reduction_body_pairs import (
     BodyPairReduction,
     build_group_reduction_config,
@@ -833,10 +838,10 @@ _RIGID_CONTACT_BASE_BYTES_PER_SLOT = 96
 _RIGID_CONTACT_LARGE_BUFFER_BYTES = 256 * 1024 * 1024
 # Per-pair worst cases of the narrow phase. Convex pairs write at most 4 manifold points plus the deepest
 # contact. Mesh, heightfield and SDF pairs keep at most MAX_CONTACTS_PER_PAIR after contact reduction.
-# Hydroelastic pairs can add one anchor contact per normal bin to their reduced contacts.
+# Hydroelastic pairs also retain speculative rows per shape pair and at most one anchor per normal bin.
 _CONVEX_PAIR_MAX_CONTACTS = 5
 _MESH_PAIR_MAX_CONTACTS = MAX_CONTACTS_PER_PAIR
-_HYDRO_PAIR_MAX_CONTACTS = MAX_CONTACTS_PER_PAIR + NUM_NORMAL_BINS
+_HYDRO_PAIR_MAX_CONTACTS = compute_num_reduction_slots() + NUM_VOXEL_DEPTH_SLOTS + NUM_NORMAL_BINS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -857,8 +862,8 @@ def _estimate_rigid_contact_details(model: Model) -> _RigidContactCountEstimate:
     """Estimate rigid-contact capacity and retain its diagnostic inputs.
 
     With contact pairs, the estimate sums the narrow phase's per-pair contact cap over the pairs: 5 for
-    convex pairs, ``MAX_CONTACTS_PER_PAIR`` for mesh, heightfield and SDF pairs, plus one anchor contact
-    per normal bin for hydroelastic pairs. Every broad phase mode only produces pairs from this set, so
+    convex pairs, ``MAX_CONTACTS_PER_PAIR`` for mesh, heightfield and SDF pairs, plus a separate speculative row budget
+    and one anchor per normal bin for hydroelastic pairs. Every broad phase mode only produces pairs from this set, so
     the sum bounds the contact count when contact reduction is enabled. The non-plane pairs are capped
     by a spatial-locality budget of ``_RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE`` neighbors per shape at the
     shape's own cap; where that cap binds, the capacity is an estimate rather than a bound.

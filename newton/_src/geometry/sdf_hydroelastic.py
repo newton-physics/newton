@@ -56,7 +56,6 @@ from .contact_reduction_global import (
 )
 from .contact_reduction_hydroelastic import (
     EPS_SMALL,
-    SPECULATIVE_CONTACT_AREA,
     HydroelasticContactReduction,
     HydroelasticReductionConfig,
     _hydroelastic_damping,
@@ -440,9 +439,8 @@ class HydroelasticSDF:
         """Whether to reduce contacts to a smaller representative set per shape pair.
         When False, all generated contacts are passed through without reduction."""
         pre_prune_contacts: bool = True
-        """Whether to perform local-first face compaction during generation.
-        This mode avoids global hashtable traffic in the hot generation loop and
-        writes a smaller contact set to the buffer before the normal reduce pass.
+        """Whether to keep only the strongest penetrating faces in each marching-cubes cell.
+        Speculative faces pass through to reduction with their individual gaps.
         Only active when ``reduce_contacts`` is True."""
         buffer_fraction: float = 1.0
         """Fraction applied to default hydroelastic buffer estimates. Range: (0, 1].
@@ -691,7 +689,7 @@ class HydroelasticSDF:
             self._stage_count_peak = wp.zeros((len(_OVERFLOW_STAGES) + 3,), dtype=wp.int32)
 
             # Face contacts written directly to GlobalContactReducer (no intermediate buffers)
-            # When pre-pruning is active, far fewer contacts reach the buffer so we
+            # When penetrating faces are pre-pruned, fewer contacts reach the buffer so we
             # scale down by contact_buffer_fraction to save memory.
             face_contact_budget = config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels
             if config.reduce_contacts and config.pre_prune_contacts:
@@ -1384,6 +1382,7 @@ class HydroelasticSDF:
         winning contacts via the writer function.
         """
         self.contact_reduction.reduce(
+            shape_gap=shape_gap,
             shape_material_k_hydro=self.shape_material_kh,
             shape_transform=shape_transform,
             shape_collision_aabb_lower=shape_collision_aabb_lower,
@@ -2028,7 +2027,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
             else:
                 k_a = shape_material_kh[shape_a]
                 k_b = shape_material_kh[shape_b]
-                c_stiffness = SPECULATIVE_CONTACT_AREA * get_effective_stiffness(k_a, k_b)
+                c_stiffness = area * get_effective_stiffness(k_a, k_b)
 
             # Create ContactData for the writer function
             contact_data = ContactData()
@@ -2082,8 +2081,8 @@ def get_generate_contacts_kernel(
 
     When ``pre_prune`` is enabled, this kernel applies a local-first compaction
     rule before writing contacts:
-    - keep top-K penetrating faces by area*|depth| (K=2)
-    - keep at most one non-penetrating fallback face (closest to penetration)
+    - keep the top two penetrating faces by force
+    - keep every speculative face so its area is assigned at its own gap
 
     All penetrating faces always contribute to aggregate force terms (via
     hashtable entries) regardless of whether they are later pruned from
@@ -2238,15 +2237,6 @@ def get_generate_contacts_kernel(
             best_pen1_v1 = wp.vec3(0.0, 0.0, 0.0)
             best_pen1_v2 = wp.vec3(0.0, 0.0, 0.0)
 
-            best_nonpen_valid = int(0)
-            best_nonpen_depth = float(MAXVAL)
-            best_nonpen_area = float(0.0)
-            best_nonpen_fingerprint = int(0)
-            best_nonpen_normal = wp.vec2(0.0, 0.0)
-            best_nonpen_center = wp.vec3(0.0, 0.0, 0.0)
-            best_nonpen_v0 = wp.vec3(0.0, 0.0, 0.0)
-            best_nonpen_v1 = wp.vec3(0.0, 0.0, 0.0)
-            best_nonpen_v2 = wp.vec3(0.0, 0.0, 0.0)
             for fi in range(num_faces):
                 face_fingerprint = voxel_in_pair * MAX_MC_FACES_PER_VOXEL + fi
                 force_area, geometric_area, normal, face_center, adjusted_sdf_shape_b, pair_separation, face_verts = (
@@ -2298,7 +2288,7 @@ def get_generate_contacts_kernel(
                     else:
                         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
 
-                if wp.static(not pre_prune):
+                if wp.static(not pre_prune) or pair_separation >= 0.0:
                     stored_area = geometric_area
                     if pair_separation < 0.0:
                         stored_area = force_area
@@ -2325,58 +2315,45 @@ def get_generate_contacts_kernel(
                 # magnitude (area * pressure). Under a non-linear pressure law
                 # this is no longer the same as area * |depth|, and ranking by
                 # force keeps the contacts that contribute most to agg_force.
-                if pair_separation < 0.0:
-                    score = force_area * face_pressure
-                    if best_pen0_valid == 0 or score > best_pen0_score:
-                        # Shift slot0 -> slot1
-                        best_pen1_valid = best_pen0_valid
-                        best_pen1_score = best_pen0_score
-                        best_pen1_depth = best_pen0_depth
-                        best_pen1_area = best_pen0_area
-                        best_pen1_pressure = best_pen0_pressure
-                        best_pen1_fingerprint = best_pen0_fingerprint
-                        best_pen1_normal = best_pen0_normal
-                        best_pen1_center = best_pen0_center
-                        best_pen1_v0 = best_pen0_v0
-                        best_pen1_v1 = best_pen0_v1
-                        best_pen1_v2 = best_pen0_v2
+                score = force_area * face_pressure
+                if best_pen0_valid == 0 or score > best_pen0_score:
+                    # Shift slot0 -> slot1
+                    best_pen1_valid = best_pen0_valid
+                    best_pen1_score = best_pen0_score
+                    best_pen1_depth = best_pen0_depth
+                    best_pen1_area = best_pen0_area
+                    best_pen1_pressure = best_pen0_pressure
+                    best_pen1_fingerprint = best_pen0_fingerprint
+                    best_pen1_normal = best_pen0_normal
+                    best_pen1_center = best_pen0_center
+                    best_pen1_v0 = best_pen0_v0
+                    best_pen1_v1 = best_pen0_v1
+                    best_pen1_v2 = best_pen0_v2
 
-                        best_pen0_valid = int(1)
-                        best_pen0_score = score
-                        best_pen0_depth = pair_separation
-                        best_pen0_area = force_area
-                        best_pen0_pressure = face_pressure
-                        best_pen0_fingerprint = face_fingerprint
-                        best_pen0_normal = encode_oct(normal)
-                        best_pen0_center = face_center
-                        best_pen0_v0 = face_verts[0]
-                        best_pen0_v1 = face_verts[1]
-                        best_pen0_v2 = face_verts[2]
-                    elif wp.static(PRE_PRUNE_MAX_PENETRATING > 1):
-                        if best_pen1_valid == 0 or score > best_pen1_score:
-                            best_pen1_valid = int(1)
-                            best_pen1_score = score
-                            best_pen1_depth = pair_separation
-                            best_pen1_area = force_area
-                            best_pen1_pressure = face_pressure
-                            best_pen1_fingerprint = face_fingerprint
-                            best_pen1_normal = encode_oct(normal)
-                            best_pen1_center = face_center
-                            best_pen1_v0 = face_verts[0]
-                            best_pen1_v1 = face_verts[1]
-                            best_pen1_v2 = face_verts[2]
-                else:
-                    # Defer non-penetrating contact and keep only the closest one.
-                    if pair_separation < best_nonpen_depth:
-                        best_nonpen_valid = int(1)
-                        best_nonpen_depth = pair_separation
-                        best_nonpen_area = geometric_area
-                        best_nonpen_fingerprint = face_fingerprint
-                        best_nonpen_normal = encode_oct(normal)
-                        best_nonpen_center = face_center
-                        best_nonpen_v0 = face_verts[0]
-                        best_nonpen_v1 = face_verts[1]
-                        best_nonpen_v2 = face_verts[2]
+                    best_pen0_valid = int(1)
+                    best_pen0_score = score
+                    best_pen0_depth = pair_separation
+                    best_pen0_area = force_area
+                    best_pen0_pressure = face_pressure
+                    best_pen0_fingerprint = face_fingerprint
+                    best_pen0_normal = encode_oct(normal)
+                    best_pen0_center = face_center
+                    best_pen0_v0 = face_verts[0]
+                    best_pen0_v1 = face_verts[1]
+                    best_pen0_v2 = face_verts[2]
+                elif wp.static(PRE_PRUNE_MAX_PENETRATING > 1):
+                    if best_pen1_valid == 0 or score > best_pen1_score:
+                        best_pen1_valid = int(1)
+                        best_pen1_score = score
+                        best_pen1_depth = pair_separation
+                        best_pen1_area = force_area
+                        best_pen1_pressure = face_pressure
+                        best_pen1_fingerprint = face_fingerprint
+                        best_pen1_normal = encode_oct(normal)
+                        best_pen1_center = face_center
+                        best_pen1_v0 = face_verts[0]
+                        best_pen1_v1 = face_verts[1]
+                        best_pen1_v2 = face_verts[2]
 
             if wp.static(pre_prune):
                 # Batched reservation: one atomic for all kept contacts.
@@ -2386,8 +2363,6 @@ def get_generate_contacts_kernel(
                 if wp.static(PRE_PRUNE_MAX_PENETRATING > 1):
                     if best_pen1_valid == 1:
                         keep_count = keep_count + 1
-                if best_nonpen_valid == 1:
-                    keep_count = keep_count + 1
 
                 if keep_count > 0:
                     base = wp.atomic_add(reducer_data.contact_count, 0, keep_count)
@@ -2429,24 +2404,6 @@ def get_generate_contacts_kernel(
                                     iso_vertex_point[3 * out_idx + 2] = wp.transform_point(X_ws_b, best_pen1_v2)
                                     iso_vertex_depth[out_idx] = best_pen1_depth
                                     iso_vertex_shape_pair[out_idx] = pair
-                                out_idx = out_idx + 1
-
-                        if best_nonpen_valid == 1 and out_idx < reducer_data.capacity:
-                            contact_id = out_idx + 1
-                            reducer_data.position_depth[contact_id] = wp.vec4(
-                                best_nonpen_center[0], best_nonpen_center[1], best_nonpen_center[2], best_nonpen_depth
-                            )
-                            reducer_data.normal[contact_id] = best_nonpen_normal
-                            reducer_data.shape_pairs[contact_id] = wp.vec2i(shape_a, shape_b)
-                            reducer_data.contact_area[contact_id] = best_nonpen_area
-                            reducer_data.contact_pressure[contact_id] = 0.0
-                            reducer_data.contact_fingerprints[contact_id] = best_nonpen_fingerprint
-                            if wp.static(output_vertices):
-                                iso_vertex_point[3 * out_idx + 0] = wp.transform_point(X_ws_b, best_nonpen_v0)
-                                iso_vertex_point[3 * out_idx + 1] = wp.transform_point(X_ws_b, best_nonpen_v1)
-                                iso_vertex_point[3 * out_idx + 2] = wp.transform_point(X_ws_b, best_nonpen_v2)
-                                iso_vertex_depth[out_idx] = best_nonpen_depth
-                                iso_vertex_shape_pair[out_idx] = pair
 
     return generate_contacts_kernel
 

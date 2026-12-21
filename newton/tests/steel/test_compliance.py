@@ -128,9 +128,11 @@ def run_native_hydro_fixture(*, device, articulated=True, response="immediate"):
                 impulses, row_types = solver._impulses, solver._row_type
             else:
                 impulses, row_types = solver._mf_impulses, solver._mf_row_type
+            position = output.body_q.numpy()[body, :3]
             results["compliant" if enabled else "stock_law"] = {
-                "body_z_m": float(output.body_q.numpy()[body, 2]),
-                "joint_velocity_m_s": float(output.joint_qd.numpy()[0]),
+                "body_z_m": float(position[2]),
+                "lateral_drift_m": float(np.linalg.norm(position[:2])),
+                "body_vz_m_s": float(output.body_qd.numpy()[body, 2]),
                 "normal_impulse_N_s": float(impulses.numpy()[0, row_types.numpy()[0] == 0].sum()),
                 "consumed_compliant_contacts": solver.compliance_contact_count,
             }
@@ -1115,8 +1117,12 @@ def test_colored_native_hydro_matches_immediate(test, device):
                 colored["compliant"]["consumed_compliant_contacts"],
                 colored["native_material"]["positive_stiffness_contacts"],
             )
-            for key in ("body_z_m", "joint_velocity_m_s", "normal_impulse_N_s"):
+            for key in ("body_z_m", "body_vz_m_s", "normal_impulse_N_s"):
                 test.assertAlmostEqual(colored["compliant"][key], immediate["compliant"][key], delta=1e-5)
+            # The free sphere can drift laterally as the two solvers visit rows
+            # in different orders. Bound that drift to 0.1 micrometers per step.
+            for result in (colored, immediate):
+                test.assertLess(result["compliant"]["lateral_drift_m"], 1.0e-7)
             test.assertGreater(
                 abs(colored["compliant"]["normal_impulse_N_s"] - colored["stock_law"]["normal_impulse_N_s"]), 1e-5
             )
