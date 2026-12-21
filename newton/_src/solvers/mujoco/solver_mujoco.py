@@ -56,6 +56,7 @@ from .collision_masks import (
     compile_newton_collision_graph,
     compile_newton_collision_groups,
     mujoco_mask_to_signed,
+    renumber_merged_collision_groups,
 )
 from .condim import finalize_condim, resolve_shape_condim, shapes_rolling_without_torsion, skip_imported_condim
 from .constants import (
@@ -1845,8 +1846,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         )
         # Record the collision group add_mjcf() compiled for each shape, or 0 if
-        # none. Builder merges renumber a negative group only while its shapes
-        # still have this value, so groups assigned later are kept.
+        # none. The merge handler renumbers a negative group only while its
+        # shapes still have this value, so groups assigned later are kept.
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="compiled_collision_group",
@@ -1855,6 +1856,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dtype=wp.int32,
                 default=0,
                 namespace="mujoco",
+                merge_handler=renumber_merged_collision_groups,
             )
         )
         # Record which add_mjcf() call supplied each shape's masks. This is not
