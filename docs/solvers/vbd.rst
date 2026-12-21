@@ -387,24 +387,22 @@ VBD runs exactly this many iterations per step, so assets authored for
 convergence-checked solvers (for example ``newton:maxSolverIterations = 100``)
 cost proportionally more. Pass ``iterations=`` to override.
 
-.. _vbd-bending-plasticity:
+.. _vbd-shell-plasticity:
 
-Shell bending plasticity
-~~~~~~~~~~~~~~~~~~~~~~~~
+Shell Plasticity
+~~~~~~~~~~~~~~~~
 
-:class:`~newton.solvers.SolverVBD` supports an optional, rate-independent,
-perfectly plastic bending law for triangle-mesh shells. The default solver
-remains elastic.
+:class:`~newton.solvers.SolverVBD` can retain permanent stretch through
+:ref:`vbd-membrane-plasticity` and creases through :ref:`vbd-bending-plasticity`.
+Shells are elastic by default. Call
+:meth:`~newton.solvers.SolverVBD.register_custom_attributes` on the builder
+before adding the mesh.
 
-.. note::
-   Bending plasticity is currently configured only in Python. The USD
-   importer does not read per-edge yield angles.
+This grid has two triangles with a membrane yield strain of 0.02 and one
+interior edge with a bending yield angle of 0.2 radians. Boundary edges
+have no dihedral angle and ignore the threshold.
 
-Register the VBD attributes on :class:`~newton.ModelBuilder` before adding
-the mesh. This grid has two triangles whose shared edge yields at 0.2 radians.
-Boundary edges have no dihedral angle and ignore the threshold.
-
-.. code-block:: python
+.. testcode:: vbd-shell-plasticity
 
     import newton
 
@@ -419,13 +417,34 @@ Boundary edges have no dihedral angle and ignore the threshold.
         cell_x=0.1,
         cell_y=0.1,
         mass=0.01,
+        tri_ke=300.0,
+        tri_ka=300.0,
         edge_ke=0.1,
+        custom_attributes_triangles={"vbd:tri_membrane_yield_strain": 0.02},
         custom_attributes_edges={"vbd:edge_bending_yield_angle": 0.2},
     )
     builder.color(include_bending=True)
     model = builder.finalize()
     solver = newton.solvers.SolverVBD(model)
-    state_in, state_out = model.state(), model.state()
+
+Each finite, nonnegative threshold enables its mode independently. Omit
+``custom_attributes_edges`` for membrane plasticity alone or
+``custom_attributes_triangles`` for bending plasticity alone. Both thresholds
+default to ``+inf``. When both modes are active, they use separate reference
+geometries and update their histories from the same solved vertex positions.
+
+.. _vbd-bending-plasticity:
+
+Shell bending plasticity
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+VBD uses a rate-independent, perfectly plastic bending law. The
+:ref:`shell plasticity example <vbd-shell-plasticity>` sets
+``vbd:edge_bending_yield_angle`` on the grid's edges.
+
+.. note::
+   Bending plasticity is currently configured only in Python. The USD
+   importer does not read per-edge yield angles.
 
 An edge's yield angle limits its elastic angular deviation. Zero gives no
 elastic springback. Scale angles with the rest mesh's dual widths to model
@@ -455,12 +474,8 @@ in place, so different states can share it without sharing creases.
 ``solver.reset(state, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)``
 restores selected worlds' original particle positions and clears their plastic
 angles on finite-threshold hinges. Velocity-only resets preserve creases.
-CPU, CUDA, in-place steps, and
-CUDA graph replay are supported. Bending plasticity can be enabled independently
-of :ref:`vbd-membrane-plasticity`. When both are enabled, the two contributions use their
-own reference geometry and read the same solved vertex positions before updating
-their histories. Bending plasticity does not support hardening, fracture, or
-automatic differentiation.
+CPU, CUDA, in-place steps, and CUDA graph replay are supported. Bending
+plasticity does not support hardening, fracture, or automatic differentiation.
 
 Coupling Modes
 ~~~~~~~~~~~~~~
@@ -609,11 +624,12 @@ Membrane plasticity
    does not read these parameters.
 
 VBD can retain in-plane deformation by evolving a triangle's plastic reference
-metric. Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
-building the model. Pass ``vbd:tri_membrane_yield_strain`` in the triangle's
-``custom_attributes`` to enable plasticity on that triangle. The dimensionless
-threshold is the Euclidean norm of the two principal elastic log strains at
-yield. The default of positive infinity keeps the triangle elastic.
+metric. The :ref:`shell plasticity example <vbd-shell-plasticity>` sets
+``vbd:tri_membrane_yield_strain`` for the whole grid. For individual triangles,
+pass it in ``custom_attributes`` to :meth:`~newton.ModelBuilder.add_triangle`.
+The dimensionless threshold is the Euclidean norm of the two principal
+elastic log strains at yield. The default of positive infinity keeps the
+triangle elastic.
 ``vbd:tri_membrane_plastic_stretch_bounds`` optionally limits the cumulative
 principal plastic stretches. The dimensionless pair must contain unit stretch
 and defaults to ``(0, +inf)``.
