@@ -1209,6 +1209,12 @@ def parse_mjcf(
     legacy_margin_gap: bool = False,
 ) -> None:
     """Import compiled data, retaining authored inputs that depend on composition."""
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In MJCF files authored against MuJoCo 3.8 or earlier, subtract "
+            "the geom gap from each geom margin set directly or through a default class instead; geoms without a "
+            "margin and contact pair margins are unaffected."
+        )
     mujoco = import_mujoco_module()
 
     builder._validate_base_joint_params(floating, base_joint, parent_body)
