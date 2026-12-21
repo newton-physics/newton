@@ -3306,6 +3306,25 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             warnings.simplefilter("error", NewtonDeprecationWarning)
             SolverMuJoCo(massless, kinematic_root_mode="weld")
             SolverMuJoCo(massless, disable_contacts=True)
+
+        # Without a colliding shape on it or on a body fixed to it, a massless root has no contacts, so the mode
+        # changes nothing and omitting it doesn't warn.
+        def massless_root(shape):
+            builder = newton.ModelBuilder()
+            root = builder.add_link(is_kinematic=True)
+            fixed = builder.add_link()
+            builder.add_articulation([builder.add_joint_free(root), builder.add_joint_fixed(root, fixed)])
+            if shape is not None:
+                cfg = newton.ModelBuilder.ShapeConfig(density=0.0, has_shape_collision=shape == "collider")
+                builder.add_shape_sphere(fixed, radius=0.1, cfg=cfg)
+            return builder.finalize()
+
+        for shape in (None, "visual"):
+            with self.subTest(massless_root_shape=shape), warnings.catch_warnings():
+                warnings.simplefilter("error", NewtonDeprecationWarning)
+                SolverMuJoCo(massless_root(shape))
+        with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\)"):
+            SolverMuJoCo(massless_root("collider"))
         with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
             SolverMuJoCo(model, kinematic_root_mode="armature")
 

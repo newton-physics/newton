@@ -5103,11 +5103,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.10
                     Omitting the argument is deprecated for a model with kinematic roots that
-                    ``"mocap"`` changes: roots with mass, which it exports without a weld, so they cannot
-                    be switched to dynamic at runtime and lose joint targets and joint actuators on their
-                    joint, and, unless contacts are disabled, massless roots, whose contacts it gives the
-                    root's velocity. The default will change to ``"mocap"``; pass ``"weld"`` to keep the
-                    current behavior. See :ref:`mujoco-kinematic-root-mode`.
+                    ``"mocap"`` changes: roots with mass, which it exports without a weld, so they push
+                    or lift bodies only by penetrating them, cannot be switched to dynamic at runtime,
+                    and lose joint targets and joint actuators on their joint, and, unless contacts are
+                    disabled, massless roots with colliding shapes, whose contacts it gives the root's
+                    velocity. The default will change to ``"mocap"``; pass ``"weld"`` to keep the
+                    current behavior, which roots that push or lift, such as moving platforms, need.
+                    See :ref:`mujoco-kinematic-root-mode`.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -5578,10 +5580,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"SolverMuJoCo was created without kinematic_root_mode, which is deprecated in Newton 1.10: the "
                     f"default will change from 'weld' to 'mocap', which changes {changed} kinematic root(s) per world in "
                     "this model. 'mocap' exports kinematic roots with mass as MuJoCo mocap bodies without welds: "
-                    "switching such a root to dynamic at runtime raises ValueError, and joint targets and joint "
-                    "actuators on its joint are not created. It also gives the contacts of mocap roots their velocity. "
-                    "Pass kinematic_root_mode='weld' to keep the current behavior, or 'mocap' to adopt the new default; "
-                    "see 'Kinematic root mode' in the SolverMuJoCo documentation."
+                    "such a root pushes or lifts bodies only by penetrating them, switching it to dynamic at runtime "
+                    "raises ValueError, and joint targets and joint actuators on its joint are not created. It also "
+                    "gives the contacts of mocap roots their velocity. Pass kinematic_root_mode='weld' to keep the "
+                    "current behavior, which roots that push or lift, such as moving platforms, need, or 'mocap' to "
+                    "adopt the new default; see 'Kinematic root mode' in the SolverMuJoCo documentation."
                 )
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
@@ -9671,15 +9674,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mocap_mode_root &= ~coupled
         if self._kinematic_root_mode == "weld":
             # Movable kinematic roots: "mocap" exports those with mass without a weld, and gives the contacts of the
-            # massless ones, mocap bodies in either mode, the root's velocity.
+            # massless ones, mocap bodies in either mode, the root's velocity. A massless root changes only if it, or
+            # a body fixed to it, has a colliding shape.
             movable_roots = {
                 int(joint_child[j]) % template_bodies
                 for j in joints_with_bodies
                 if int(joint_parent[j]) == -1 and joint_dof_dim[j][0] + joint_dof_dim[j][1] > 0
             }
             massless = {b for b in movable_roots if body_kinematic[b] and body_massless[b]}
+            colliding_body = model.shape_body.numpy()[(shape_flags & int(ShapeFlags.COLLIDE_SHAPES)) != 0]
+            colliding_body = colliding_body[
+                (colliding_body >= 0) & (colliding_body < template_bodies * model.world_count)
+            ]
+            group_collides = np.zeros(template_bodies, dtype=bool)
+            group_collides[weld_group[colliding_body % template_bodies]] = True
             self._mocap_default_welded_roots = sum(bool(mocap_mode_root[b]) for b in movable_roots - massless)
-            self._mocap_default_mocap_roots = len(massless)
+            self._mocap_default_mocap_roots = sum(bool(group_collides[weld_group[b]]) for b in massless)
             mocap_mode_root[:] = False
         kinematic_mocap_root_joints = []
         for j in joints_with_bodies:
