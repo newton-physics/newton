@@ -411,10 +411,10 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     )
     normal_lengths = np.linalg.norm(face_normals, axis=1)
     nondegenerate = normal_lengths > geometry_scale * geometry_scale * 1.0e-12
-    face_normals = face_normals[nondegenerate]
-    if len(face_normals) == 0:
+    raw_normals = face_normals[nondegenerate]
+    if len(raw_normals) == 0:
         return None
-    face_normals /= normal_lengths[nondegenerate, None]
+    face_normals = raw_normals / normal_lengths[nondegenerate, None]
     face_offsets = np.einsum("ij,ij->i", face_normals, triangle_points[nondegenerate, 0])
 
     # The input indices are not automatically rebuilt as a convex hull. Only
@@ -455,7 +455,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     faces = set()
     # Face windings vary; orient each face away from the interior vertex mean.
     center = vertices64.mean(axis=0)
-    for triangle in triangles[nondegenerate]:
+    for triangle, normal in zip(triangles[nondegenerate], raw_normals, strict=True):
         welded = tuple(int(welded_vertex[int(vertex)]) for vertex in triangle)
         if len(set(welded)) < 3:
             continue
@@ -464,7 +464,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
             return None
         faces.add(face)
         a, b, c = (int(vertex) for vertex in triangle)
-        if np.dot(np.cross(vertices64[b] - vertices64[a], vertices64[c] - vertices64[a]), vertices64[a] - center) < 0.0:
+        if np.dot(normal, vertices64[a] - center) < 0.0:
             b, c = c, b
         for first, second, third in ((a, b, c), (b, c, a), (c, a, b)):
             key = (int(welded_vertex[first]), int(welded_vertex[second]))
@@ -5587,10 +5587,14 @@ class ModelBuilder:
                 (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
                 A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
                 the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-                Use for USD files authored against MuJoCo <= 3.8. Defaults to
-                False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                    ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                    unauthored margins are unaffected.
             legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
                 articulation is handled as in earlier releases: a joint to a body ignored by
                 a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -5981,10 +5985,14 @@ class ModelBuilder:
                 This does not apply to ``CTRL_DIRECT`` actuators: their gains stay in the MuJoCo actuator (in actuator
                 units), and ``joint_target_kd`` is neither written nor read for them.
             path_resolver: Callback to resolve file paths. Takes (base_dir, file_path) and returns a resolved path. For <include> elements, can return either a file path or XML content directly. For asset elements (mesh, texture, etc.), must return an absolute file path. By default, assets are searched relative to the main model with the compiler asset directory, then relative to the included file without that directory prefix, and finally relative to the included file with it. Custom resolvers receive the authoring file's directory and the file path with that file's compiler asset directory prefix.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
-                Use for MJCF files authored against MuJoCo <= 3.8. Defaults
-                to False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for MJCF files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mj_margin - mj_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                    the geom gap from each geom margin set directly or through a default class; geoms without a
+                    margin and contact pair margins are unaffected.
         """
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 

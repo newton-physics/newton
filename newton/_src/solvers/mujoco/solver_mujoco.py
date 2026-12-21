@@ -116,6 +116,7 @@ from .kernels import (
     resolve_actuator_dampratio_invweight_kernel,
     resolve_actuator_dampratio_kernel,
     restore_sleeping_state_kernel,
+    solver_residual_kernel,
     sync_ball_qpos_spring_kernel,
     sync_qpos0_kernel,
     sync_site_xposes_kernel,
@@ -748,6 +749,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
             SolverBase.ObservableKind.SOLVER_ITERATIONS,
+            SolverBase.ObservableKind.SOLVER_RESIDUAL,
             ObservableKind.QFRC_ACTUATOR,
             ObservableKind.QFRC_BIAS,
             ObservableKind.QFRC_CONSTRAINT,
@@ -789,6 +791,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # evaluates it at an intermediate stage whose state is not retained,
             # and sleeping trees get zero instead of their acceleration.
             kinds = kinds.difference({self.ObservableKind.QACC_SMOOTH})
+        if not self._supports_solver_residual():
+            kinds = kinds.difference({SolverBase.ObservableKind.SOLVER_RESIDUAL})
         if self.use_mujoco_cpu:
             kinds = kinds.difference({self.ObservableKind.OVERFLOW, self.ObservableKind.QACC_SMOOTH})
             if self.mj_model.opt.integrator not in (
@@ -806,6 +810,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     }
                 )
         return kinds
+
+    def _supports_solver_residual(self) -> bool:
+        """Whether ``SOLVER_RESIDUAL`` can be computed for this configuration.
+
+        Limited to the integrators verified to leave ``qacc`` as the constraint solve returned it
+        (Euler and implicitfast). Sleeping is excluded: the step in which a tree falls asleep zeroes its
+        ``qacc`` after the constraint solve while its force arrays stay, so the residual of that step would
+        be spurious. Noslip is excluded too: it rebuilds ``qacc`` from the updated constraint forces, so the expression measures force
+        balance and not convergence of the solve.
+        """
+        if self.enable_sleeping:
+            return False
+        options = self.mj_model.opt if self.use_mujoco_cpu else self.mjw_model.opt
+        if int(options.noslip_iterations) > 0:
+            return False
+        integrator = options.integrator
+        return int(integrator) in (
+            int(self._mujoco.mjtIntegrator.mjINT_EULER),
+            int(self._mujoco.mjtIntegrator.mjINT_IMPLICITFAST),
+        )
 
     def observables(
         self, kinds: Iterable[str], *, contacts: Contacts | None = None, requires_grad: bool | None = None
@@ -831,6 +855,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 and self._mjw_qfrc_frictionloss is None
             ):
                 self._mjw_qfrc_frictionloss = wp.zeros_like(self.mjw_data.qfrc_constraint)
+            if observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL) and not self.use_mujoco_cpu:
+                self._allocate_solver_residual_scratch()
             return observables
 
     def _update_solver_iterations_cpu(self, observables: SolverBase.Observables) -> None:
@@ -851,6 +877,75 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             world_count = self.model.world_count
             out = out[world_count : world_count + 1]
         wp.copy(out, self.mjw_data.solver_niter, count=self.mjw_data.nworld)
+
+    def _require_solver_residual_support(self) -> None:
+        """Raise if the options changed after allocation so that the residual is no longer supported.
+
+        Called from :meth:`step` before the backend advances its data.
+        """
+        if not self._supports_solver_residual():
+            raise ValueError(
+                "SOLVER_RESIDUAL is unsupported for the current solver options (integrator other than Euler or "
+                "implicitfast, noslip_iterations > 0, or sleeping); the options "
+                "changed after the observables were allocated."
+            )
+
+    def _allocate_solver_residual_scratch(self) -> None:
+        """Allocate the persistent scratch arrays of the residual evaluation (outside graph capture)."""
+        if self._mjw_residual_m_qacc is None:
+            self._mjw_residual_m_qacc = wp.zeros_like(self.mjw_data.qacc)
+
+    def _update_solver_residual_cpu(self, observables: SolverBase.Observables) -> None:
+        """Write the residual of :meth:`_update_solver_residual` for MuJoCo's C backend (host evaluation)."""
+        m, d = self.mj_model, self.mj_data
+        value = 0.0
+        if m.nv > 0:
+            m_qacc = np.zeros(m.nv)
+            self._mujoco.mj_mulM(m, d, m_qacc, d.qacc)
+            # Scale by the current trace of M, as MuJoCo Warp does (MuJoCo's C solver uses the constant
+            # ``stat.meaninertia * nv`` instead, which differs for configuration-dependent mass matrices).
+            trace = float(np.sum(d.M[m.M_rowadr + m.M_rownnz - 1]))
+            value = float(np.linalg.norm(m_qacc - d.qfrc_smooth - d.qfrc_constraint)) / max(1.0e-15, trace)
+            if not math.isfinite(value):
+                value = math.inf
+        out = np.zeros(self.model.world_count + 1, dtype=np.float32)
+        out[self.model.world_count if self._option_world < 0 else 0] = value
+        observables.solver_residual.assign(out)
+
+    def _update_solver_residual(self, observables: SolverBase.Observables) -> None:
+        """Write MuJoCo's constraint-solver residual of the latest step into ``observables.solver_residual``.
+
+        Evaluated on the ``qacc`` returned by the constraint solve. MuJoCo Warp's implicit integrators advance
+        with a separate array, so integration does not alter it.
+        """
+        data, model = self.mjw_data, self.mjw_model
+        self._allocate_solver_residual_scratch()
+        # Report each MuJoCo world in the entry of the Newton world it simulates; a single
+        # world that simulates global entities reports in the global entry (as for overflow).
+        residual_out = observables.solver_residual
+        residual_out.zero_()
+        if self._option_world < 0:
+            world_count = self.model.world_count
+            residual_out = residual_out[world_count : world_count + 1]
+        nv = data.qacc.shape[1]
+        if nv == 0:
+            return
+        self._mujoco_warp.mul_m(model, data, self._mjw_residual_m_qacc, data.qacc)
+        wp.launch(
+            solver_residual_kernel,
+            dim=data.nworld,
+            inputs=[
+                nv,
+                model.M_rowadr,
+                model.M_rownnz,
+                data.M,
+                self._mjw_residual_m_qacc,
+                data.qfrc_smooth,
+                data.qfrc_constraint,
+            ],
+            outputs=[residual_out],
+            device=self.model.device,
+        )
 
     @override
     def _validate_native_contact_export(self, observables: SolverBase.Observables, contacts: Contacts) -> None:
@@ -5328,6 +5423,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._hydroelastic_pressure: wp.array[bool] | None = None
         self._converted_contact_set: wp.array[ConvertedContactSet] | None = None
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
+        self._mjw_residual_m_qacc: wp.array2d[wp.float32] | None = None
         self._last_contact_generation = wp.full(1, _GENERATION_SENTINEL, dtype=wp.int32, device=self.device)
         self._last_nacon_count = wp.zeros(1, dtype=wp.int32, device=self.device)
         # Reset by the conversion finalizer, avoiding a memset before each pass.
@@ -5672,8 +5768,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 the body state also writes the joint state. Native MuJoCo
                 (``use_mujoco_cpu=True``) reads and writes the joint and particle
                 state on every step.
+
+        Raises:
+            ValueError: If ``SOLVER_RESIDUAL`` is requested but the solver options changed after allocation
+                so that it is no longer supported. The step does not advance the simulation in that case.
         """
         self.validate_observables(observables, contacts)
+        if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
+            # Check before the backend advances its data, so a rejected step leaves the solver untouched.
+            self._require_solver_residual_support()
         in_flags, out_flags = int(state_in_flags), int(state_out_flags)
         read_joints = bool(in_flags & _JOINT_STATE_FLAGS)
         read_particles = bool(in_flags & _PARTICLE_STATE_FLAGS)
@@ -5738,6 +5841,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
                 self._update_solver_iterations_cpu(observables)
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
+                self._update_solver_residual_cpu(observables)
             self._update_newton_state(
                 self.model,
                 state_out,
@@ -5772,6 +5877,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
                     self._update_solver_iterations(observables)
+                if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
+                    self._update_solver_residual(observables)
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
                     newton_contacts = int(not self.mjw_model.opt.run_collision_detection and contacts is not None)
