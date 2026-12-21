@@ -407,6 +407,39 @@ def _bending_plasticity_coupled_reset(test, device):
             )
 
 
+def _bending_plasticity_proxy_crease(test, device):
+    """Use the owner's crease for proxy forces while only the owner accumulates new plastic rotation."""
+    builder = _plastic_hinge_builder()
+    builder.particle_mass[1] = 1.0
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    particles = [0, 1, 2, 3]
+    solver = SolverCoupledProxy(
+        model,
+        coupling=SolverCoupledProxy.Config(
+            proxies=[SolverCoupledProxy.Proxy(source="owner", destination="proxy", particles=particles)],
+            iterations=1,
+        ),
+        entries=[
+            SolverCoupledProxy.Entry(name="owner", particles=particles, solver=SolverVBD),
+            SolverCoupledProxy.Entry(name="proxy", solver=SolverVBD),
+        ],
+    )
+    state, other = model.state(), model.state()
+    state.vbd.edge_plastic_angle.fill_(0.8)
+    # Both views are in equilibrium at the creased angle. Ignoring the crease moves the tip by ~0.002.
+    rest = _plastic_hinge_points(0.8)
+    state.particle_q.assign(rest)
+    solver.step(state, other, None, None, 0.05)
+    np.testing.assert_allclose(other.particle_q.numpy(), rest, atol=1.0e-6, rtol=0)
+    np.testing.assert_allclose(solver.entry_state("proxy").particle_q.numpy(), rest, atol=1.0e-6, rtol=0)
+
+    state.particle_q.assign(_plastic_hinge_points(1.2))
+    solver.step(state, other, None, None, 0.05)
+    test.assertGreater(float(other.vbd.edge_plastic_angle.numpy()[0]), 0.9)
+    np.testing.assert_array_equal(solver.entry_state("proxy").vbd.edge_plastic_angle.numpy(), [np.float32(0.8)])
+
+
 def _bending_plasticity_split_ownership(test, device):
     """Reject only yielding elements shared by distinct particle owners."""
     builder = _plastic_hinge_builder(yield_strain=0.02)
@@ -696,6 +729,7 @@ for _plasticity_test in (
     _bending_plasticity_angle_branch,
     _bending_plasticity_mixed_angles,
     _bending_plasticity_coupled_reset,
+    _bending_plasticity_proxy_crease,
     _bending_plasticity_split_ownership,
     _bending_plasticity_coupled_missing_history,
     _bending_plasticity_coupled_gradients,

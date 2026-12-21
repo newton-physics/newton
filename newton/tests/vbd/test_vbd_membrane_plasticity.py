@@ -345,6 +345,8 @@ def test_vbd_membrane_plasticity_coupled_history(test, device):
     builder.replicate(template, 3)
     builder.color()
     model = builder.finalize(device=device)
+    # Only the VBD-owned triangle needs positive bulk stiffness for plastic updates.
+    model.tri_materials[1:3].zero_()
     coupled = SolverCoupled(
         model,
         entries=[

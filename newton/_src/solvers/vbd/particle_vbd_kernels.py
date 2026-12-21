@@ -569,6 +569,7 @@ def update_bending_plasticity(
     bending_properties: wp.array2d[float],
     yield_angle: wp.array[float],
     effective_rest_angle: wp.array[float],
+    owned: wp.array[bool],
     plastic_angle_in: wp.array[float],
     plastic_angle_out: wp.array[float],
 ):
@@ -576,7 +577,7 @@ def update_bending_plasticity(
     plastic_angle = plastic_angle_in[edge]
     plastic_angle_out[edge] = plastic_angle
     i, j = edges[edge, 0], edges[edge, 1]
-    if i < 0 or j < 0 or bending_properties[edge, 0] <= 0.0:
+    if (owned and not owned[edge]) or i < 0 or j < 0 or bending_properties[edge, 0] <= 0.0:
         return
     threshold = yield_angle[edge]
     if not wp.isfinite(threshold) or threshold < 0.0:
@@ -606,9 +607,12 @@ def reset_bending_plasticity(
     world_count: int,
     edge_world: wp.array[int],
     yield_angle: wp.array[float],
+    owned: wp.array[bool],
     plastic_angle: wp.array[float],
 ):
     edge = wp.tid()
+    if owned and not owned[edge]:
+        return
     if wp.isfinite(yield_angle[edge]) and _reset_world_selected(edge_world[edge], world_mask, reset_all, world_count):
         plastic_angle[edge] = 0.0
 

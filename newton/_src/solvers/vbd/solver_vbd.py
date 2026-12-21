@@ -2885,7 +2885,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     f"VBD membrane plasticity: triangle {yielding[0]} spans multiple solver entries. "
                     "Assign its particles to one entry or set the yield strain to infinity."
                 )
-        material = model.tri_materials.numpy()[active, :2]
+        # Proxies read the plastic reference, but only the owner runs the energy check on updates.
+        self._membrane_owned = getattr(model, "_triangle_state_owned", None)
+        updating = active if self._membrane_owned is None else active & self._membrane_owned.numpy()
+        material = model.tri_materials.numpy()[updating, :2]
         bulk = material[:, 0] + material[:, 1]
         if not np.all(np.isfinite(material) & (material >= 0.0)) or not np.all(np.isfinite(bulk) & (bulk > 0.0)):
             raise ValueError(
@@ -2905,7 +2908,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._membrane_plasticity_enabled = True
         self._membrane_thresholds = wp.clone(thresholds)
         self._membrane_bounds = wp.clone(bounds)
-        self._membrane_owned = getattr(model, "_triangle_state_owned", None)
         self._effective_tri_poses = wp.empty_like(model.tri_poses)
         self._membrane_plasticity_status = wp.empty(model.tri_count, dtype=int, device=self.device)
 
@@ -2925,7 +2927,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if not np.any(active):
             return
         # Boundary edges have no dihedral angle, even with a uniform mesh threshold.
-        active &= (model.edge_indices.numpy()[:, :2] >= 0).all(axis=1)
+        edges = model.edge_indices.numpy()
+        active &= (edges[:, :2] >= 0).all(axis=1)
         split = getattr(model, "_edge_state_split", None)
         if split is not None and split.size:
             yielding = split[active[split]]
@@ -2934,9 +2937,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     f"VBD bending plasticity: hinge {yielding[0]} spans multiple solver entries. "
                     "Assign its particles to one entry or set the yield angle to infinity."
                 )
-        owned = getattr(model, "_edge_state_owned", None)
-        if owned is not None:
-            active &= owned.numpy()
+        self._bending_owned = getattr(model, "_edge_state_owned", None)
+        if self._bending_owned is not None:
+            # A proxy vertex feels the owner's creased rest angle without owning the history.
+            unowned = active & ~self._bending_owned.numpy()
+            if np.any(unowned):
+                proxy = (model.particle_flags.numpy() & int(ParticleFlags.PROXY)) != 0
+                active[unowned] = proxy[edges[unowned]].any(axis=1)
         if not np.any(active):
             return
         if model.requires_grad:
@@ -2949,7 +2956,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if yielding.size:
             raise ValueError(f"VBD bending plasticity: hinge {yielding[0]} spans multiple local worlds.")
 
-        # Use the same per-edge activation for forces, history updates and resets.
         self._bending_plasticity_enabled = True
         self._bending_yield_angles = wp.array(np.where(active, values, np.inf), dtype=wp.float32, device=self.device)
         self._effective_edge_rest_angles = wp.empty_like(model.edge_rest_angle)
@@ -2959,7 +2965,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     @property
     def _coupling_mesh_state_attributes(self) -> tuple[str, ...]:
-        """Identify the element history this solver reads and updates."""
+        """Identify the element histories this solver reads, including read-only proxy rows."""
         names = []
         if self._membrane_plasticity_enabled:
             names.append("vbd:tri_membrane_plastic_metric")
@@ -3464,6 +3470,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.edge_bending_properties,
                         self._bending_yield_angles,
                         self._edge_rest_angles,
+                        self._bending_owned,
                         angle_in,
                     ],
                     outputs=[angle_out],
@@ -3657,6 +3664,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     model.world_count,
                     self._bending_world,
                     self._bending_yield_angles,
+                    self._bending_owned,
                 ],
                 outputs=[bending_reset],
                 device=self.device,

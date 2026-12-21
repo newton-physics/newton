@@ -498,7 +498,12 @@ Elements with no assigned vertices retain their parent history.
 Construction fails if multiple solver entries own vertices of the same
 VBD triangle with finite yield strain or interior hinge with finite yield
 angle. Assign those vertices to one entry or set the corresponding threshold
-to ``+inf``. Proxy copies do not confer ownership.
+to ``+inf``.
+
+VBD uses the incoming plastic metric and crease angle when evaluating forces
+on proxy particles. Only the owner updates or resets the corresponding
+history. The positive bulk stiffness requirement for membrane plasticity
+applies only to finite-yield triangles whose history the VBD entry owns.
 
 Ownership follows the entry particle lists. Changing masses or activity
 flags and calling ``notify_model_changed()`` does not transfer history or
