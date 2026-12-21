@@ -484,7 +484,9 @@ def parse_usd(
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
             welds" in the articulation docs). If False, they are preserved only in the
             ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+            ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
+            bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+            always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -2742,6 +2744,14 @@ def parse_usd(
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
                         )
+                if (
+                    not convert_mjc_equality_constraints
+                    and -1 not in (body0_idx, body1_idx)
+                    and body0_idx != body1_idx
+                    and _joints._collision_enabled_authored(joint_prim)
+                    and not joint_desc.collisionEnabled
+                ):
+                    builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                 continue
 
             if is_eq_joint:
