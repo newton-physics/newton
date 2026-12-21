@@ -2702,11 +2702,12 @@ def PhysicsRevoluteJoint "Joint2"
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.add_usd(
-            stage,
-            schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()],
-            legacy_margin_gap=True,
-        )
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
+            builder.add_usd(
+                stage,
+                schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()],
+                legacy_margin_gap=True,
+            )
         model = builder.finalize()
 
         shape_margin = model.shape_margin.numpy()
@@ -2729,11 +2730,12 @@ def PhysicsRevoluteJoint "Joint2"
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.add_usd(
-            stage,
-            schema_resolvers=[SchemaResolverNewton(), SchemaResolverMjc()],
-            legacy_margin_gap=True,
-        )
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
+            builder.add_usd(
+                stage,
+                schema_resolvers=[SchemaResolverNewton(), SchemaResolverMjc()],
+                legacy_margin_gap=True,
+            )
         shape_idx = builder.shape_label.index("/Body1/Collision1")
         self.assertAlmostEqual(builder.shape_margin[shape_idx], 0.7)
 
