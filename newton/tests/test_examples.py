@@ -1464,6 +1464,10 @@ add_example_batch(
                 "num-frames": 100,
                 "solver": "style3d",
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [(_GRAPH_CAPTURE_OUTPUT_RE, "stdout")],
             "test_suffix": "G1_29dof_style3d",
         },
         {
