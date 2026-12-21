@@ -190,9 +190,8 @@ joint targets. Other actuators use ``control.mujoco.ctrl``. Set
   instead shares their damping.
 * **Groups and history:** ``group``, ``inheritrange``, ``delay``, ``nsample``,
   and ``interp`` preserve joint-target control. Control limits apply to either
-  source. MuJoCo-Warp warns instead of honoring ``actuatorgroupdisable``;
-  use ``use_mujoco_cpu=True`` for group disabling. Imported timestep initializes
-  history timestamps; ``step(..., dt=...)`` sets the simulation timestep.
+  source. Imported timestep initializes history timestamps;
+  ``step(..., dt=...)`` sets the simulation timestep.
 * **DC motors:** single-input ``voltage``, ``pos``, and ``vel`` motors use
   direct controls and the solver's existing construction and replication
   restrictions. Linear position/velocity control ranges scale with import;

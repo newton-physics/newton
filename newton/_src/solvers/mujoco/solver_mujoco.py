@@ -10652,13 +10652,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ignore", message=r".*is not rigid and has no equality constraints or passive forces"
             )
             self.mj_model = spec.compile()
-        if not self.use_mujoco_cpu and self.mj_model.opt.disableactuator:
-            warnings.warn(
-                "SolverMuJoCo's MuJoCo-Warp backend does not support actuator group disabling. "
-                "Actuators remain enabled; use use_mujoco_cpu=True to honor actuatorgroupdisable.",
-                NewtonWarning,
-                stacklevel=3,
-            )
         if mjc_actuator_ctrl_source_list:
             # A force range has no effect on an actuator MuJoCo compiled without a force limit.
             actuator_effort_limited &= self.mj_model.actuator_forcelimited[None, :]

@@ -1553,8 +1553,7 @@ class TestImportMjcfNative(unittest.TestCase):
             builder.add_mjcf(source, importer="native")
             builder.end_world()
         model = builder.finalize()
-        with self.assertWarnsRegex(newton.NewtonWarning, "does not support actuator group disabling"):
-            solver = SolverMuJoCo(model)
+        solver = SolverMuJoCo(model)
         self.assertEqual(solver.mj_model.opt.enableflags, reference.opt.enableflags)
         # Disabled gravity stays local to its world instead of disabling it model-wide.
         gravity_bit = int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
@@ -1671,11 +1670,10 @@ class TestImportMjcfNative(unittest.TestCase):
         """Preserve valid flags while exposing the solver's Warp dependency in both modes."""
         import mujoco
 
-        for name in ("override", "fwdinv", "diagexact", "midphase", "autoreset", "ipc"):
+        for name in ("override", "fwdinv", "diagexact", "midphase", "autoreset"):
             with self.subTest(flag=name):
                 value = "disable" if name in ("midphase", "autoreset") else "enable"
-                options = 'integrator="discrete" solver="CG"' if name == "ipc" else ""
-                xml = f"""<mujoco><option {options}><flag {name}="{value}" multiccd="disable"/></option>
+                xml = f"""<mujoco><option><flag {name}="{value}" multiccd="disable"/></option>
                     <worldbody><body><freejoint/><geom size=".1"/></body></worldbody></mujoco>"""
                 reference = mujoco.MjModel.from_xml_string(xml)
                 builder = newton.ModelBuilder()

@@ -1070,13 +1070,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 builder.add_mjcf(xml.format(disabled=disabled), importer="native")
                 model = builder.finalize()
                 np.testing.assert_array_equal(model.mujoco.ctrl_source.numpy(), [1, 0, 0, 0])
-                expected_warning = (
-                    self.assertWarnsRegex(NewtonWarning, "does not support actuator group disabling")
-                    if disabled and not cpu
-                    else nullcontext()
-                )
-                with expected_warning:
-                    solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
                 np.testing.assert_array_equal(
                     solver.mjc_actuator_to_newton_actuator_idx.numpy(), [-1, 2, 1, 3, 3, 3, 0]
                 )
@@ -1089,7 +1083,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                 newton.eval_fk(model, state.joint_q, state.joint_qd, state)
                 observables = solver.observables(kinds={solver.ObservableKind.QFRC_ACTUATOR})
                 solver.step(state, model.state(), control, None, dt=0.001, observables=observables)
-                expected = [5, 6, 0, 0, 0] if disabled and cpu else [5, 7.5, *([1.2 / np.sqrt(3)] * 3)]
+                expected = [5, 6, 0, 0, 0] if disabled else [5, 7.5, *([1.2 / np.sqrt(3)] * 3)]
                 np.testing.assert_allclose(observables.qfrc_actuator.numpy().reshape(-1), expected, atol=1e-6)
 
     def test_inherited_ranges_finalize_per_world(self):
