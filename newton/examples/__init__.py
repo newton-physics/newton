@@ -564,6 +564,14 @@ def _positive_float(value: str) -> float:
     return result
 
 
+def _close_viewer_after_held_failure(viewer) -> None:
+    """Close ``viewer``, logging any error so it cannot mask the held check failure, which is the run's real result."""
+    try:
+        viewer.close()
+    except Exception:
+        logger.exception("Viewer cleanup failed after a held test check failure")
+
+
 def _throttle_render_fps(
     frame_start_time: float,
     render_fps: float | None,
@@ -721,7 +729,7 @@ def run(example, args):
                 if held_failure is not None:
                     # The held check failure is the run's real result, so a render error must not
                     # replace it. The render error stays attached as __cause__.
-                    viewer.close()
+                    _close_viewer_after_held_failure(viewer)
                     raise held_failure from error
                 # Test/benchmark failures must still propagate to the caller.
                 raise
@@ -732,7 +740,7 @@ def run(example, args):
         _throttle_render_fps(frame_start_time, render_fps)
 
     if held_failure is not None:
-        viewer.close()
+        _close_viewer_after_held_failure(viewer)
         raise held_failure
 
     if perform_test:

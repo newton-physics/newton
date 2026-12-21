@@ -202,6 +202,22 @@ class TestExampleRunnerFailedCheck(unittest.TestCase):
         self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
         self.assertIn(("close",), viewer.calls)
 
+    def test_viewer_close_error_keeps_held_failure(self):
+        """Verify a viewer cleanup error does not replace the held assertion."""
+        viewer = _WindowedViewer(frames=8)
+
+        def failing_close():
+            raise RuntimeError("cleanup broke")
+
+        viewer.close = failing_close
+        example, _ = self._example(viewer)
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+
+        with self.assertLogs("newton", level="ERROR") as logs, self.assertRaisesRegex(AssertionError, "floor"):
+            newton.examples.run(example, args)
+
+        self.assertIn("Viewer cleanup failed", logs.output[-1])
+
     def test_viewer_without_window_close_signal_raises_failed_check_immediately(self):
         """Verify a windowed viewer that cannot end a held run still raises at the failing step."""
         viewer = _WindowedViewer(frames=8)
