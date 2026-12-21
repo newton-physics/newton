@@ -483,7 +483,7 @@ def test_large_heightfield_task_contacts(test, device):
         pipeline.collide(state, contacts)
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
 
-    # As with SDF compaction, differentiable collision retains the serial replay path.
+    # Differentiable pipelines still use the serial heightfield scan.
     grad_model = builder.finalize(device=device, requires_grad=True)
     grad_pipeline = newton.CollisionPipeline(
         grad_model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.05
