@@ -138,6 +138,7 @@ class TestSteelSubsteps(unittest.TestCase):
             propagation_color_order="compact",
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             propagation_constraint_max=131072,
+            propagation_grouped_pairs=True,
             articulation_constraint_max=32,
             propagation_cached_response=False,
             substeps=2,
@@ -1739,6 +1740,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         model = b.finalize(device="cpu")
         options = {"articulated_contact_response": "propagation", "solve_mode": "colored"}
         for extra in (
+            {"propagation_grouped_pairs": True},
             {"propagation_color_order": "split"},
             {"propagation_color_order": "compact"},
             {"parallel_contact_rows": True, "contact_hertz": 60.0, "friction_anchor_beta": 0.2},
@@ -1774,6 +1776,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 articulated_contact_response="propagation",
                 solve_mode="colored",
                 propagation_constraint_max=rows,
+                propagation_grouped_pairs=rows == 131072,
                 propagation_color_order=order,
                 friction_anchor_beta=anchor_beta,
                 articulation_constraint_max=32,
@@ -1797,6 +1800,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 articulated_contact_response="propagation",
                 solve_mode="colored",
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
                 propagation_color_order="split",
                 articulation_constraint_max=32,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
@@ -1824,6 +1828,13 @@ class TestSteelLargeWorld(unittest.TestCase):
         with patch.object(deterministic, "_grid_coloring", None):
             np.testing.assert_array_equal(seed(), parallel)
         del deterministic
+
+        # Grouping is opt-in: the same budgets keep the ordinary schedule by default.
+        default = SolverSteel(
+            m, articulated_contact_response="propagation", solve_mode="colored", propagation_constraint_max=131072
+        )
+        self.assertFalse(default._grid_coloring.group_pairs)
+        del default
 
         reference = run(32768)
         self.assertLess(reference[:, 0].max(), 1.0)
@@ -1884,6 +1895,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 propagation_color_order=order,
                 deterministic=wp.DeterministicMode.NOT_GUARANTEED,
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
                 articulation_constraint_max=32,
             )
             with patch.object(solver, "_factor_mass", wraps=solver._factor_mass) as factor:
@@ -1909,6 +1921,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             propagation_color_order="split",
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             propagation_constraint_max=131072,
+            propagation_grouped_pairs=True,
             articulation_constraint_max=32,
             substeps=4,
             iterations=10,
@@ -1959,6 +1972,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 propagation_color_order="split",
                 deterministic=wp.DeterministicMode.NOT_GUARANTEED,
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
                 articulation_constraint_max=32,
                 iterations=16,
                 velocity_iterations=0,
@@ -2030,6 +2044,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 iterations=4,
                 articulation_constraint_max=32,
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
             )
             a, z, ctrl = m.state(), m.state(), m.control()
             pipe.collide(a, contacts)
@@ -2073,6 +2088,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 propagation_color_order="compact",
                 iterations=4,
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
             )
             self.assertIsNotNone(solver._island_pass)
             if island_limit is not None:
@@ -2157,6 +2173,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 velocity_iterations=1,
                 contact_warmstart=True,
                 propagation_constraint_max=131072,
+                propagation_grouped_pairs=True,
                 deterministic=wp.DeterministicMode.RUN_TO_RUN,
             )
             if lanes is not None:
@@ -2203,6 +2220,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             "articulated_contact_response": "propagation",
             "contact_hertz": 80.0,
             "propagation_constraint_max": 131072,
+            "propagation_grouped_pairs": True,
             "articulation_constraint_max": 32,
             "iterations": 3,
         }
@@ -2290,6 +2308,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             articulated_contact_response="propagation",
             solve_mode="colored",
             propagation_constraint_max=131072,
+            propagation_grouped_pairs=True,
             articulation_constraint_max=32,
             iterations=2,
             contact_hertz=20.0,

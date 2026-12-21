@@ -471,7 +471,8 @@ repository examples spend tuning effort, not a shared solver API.
        different row counts. The saving shrinks as the world count grows, and the changed
        order can converge more slowly on stacks at a fixed iteration count, so measure the
        full step at the target world count before switching.
-       In large single CUDA worlds that group body pairs, experimental
+       In large single CUDA worlds that group body pairs with
+       ``propagation_grouped_pairs=True``, experimental
        ``propagation_color_order="compact"`` fills earlier colors with independent
        pairs to shorten the sweep. Check stack drift at the intended iteration
        count because this can reorder dependent contacts. Other schedules

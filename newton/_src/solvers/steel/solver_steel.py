@@ -2441,6 +2441,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_cached_response = _ConstructionOption()
     propagation_cached_response_body_max = _ConstructionOption()
     propagation_color_order = _ConstructionOption()
+    propagation_grouped_pairs = _ConstructionOption()
     parallel_contact_rows = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
@@ -2667,6 +2668,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
         propagation_color_order: Literal["contact", "longest_first", "compact", "split"] = "contact",
+        propagation_grouped_pairs: bool = False,
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         parallel_contact_rows: bool = False,
@@ -3325,6 +3327,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Outside grouped CUDA scheduling both behave like ``"contact"``. A construction
                 warning reports fallback to compact or ordinary scheduling.
                 ``solve_mode="serial"`` ignores it.
+            propagation_grouped_pairs: Experimental CUDA schedule for large single worlds that
+                solves all contact rows of a body pair as one work item. It applies with
+                ``solve_mode="colored"`` and fixed-normal propagation without torsion in one
+                world with at least 1024 bodies, ``propagation_constraint_max`` of at least
+                131072 and between max(32768, 4 * body_count) contact slots and that row
+                budget. Dense packed scenes sweep faster, but tall stacks can need more
+                iterations to stay upright. ``"compact"`` and ``"split"`` ordering and
+                ``parallel_contact_rows`` run only on this schedule. Where it does not apply,
+                Steel uses the ordinary schedule and warns.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
                 ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` the solver reserves its constraint rows in a fixed
@@ -3667,6 +3678,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._propagation_color_order = propagation_color_order
         self._parallel_contact_rows = bool(parallel_contact_rows)
+        self._propagation_grouped_pairs = bool(propagation_grouped_pairs)
         if self._parallel_contact_rows and (
             solve_mode != "colored"
             or self._contact_hertz is None
@@ -4044,11 +4056,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._update_effective_armature()
         self._init_tiled_kernels(model)
-        if self._parallel_contact_rows or self._propagation_color_order in ("compact", "split"):
+        if (
+            self._propagation_grouped_pairs
+            or self._parallel_contact_rows
+            or self._propagation_color_order in ("compact", "split")
+        ):
             if self._grid_coloring is None or not self._grid_coloring.group_pairs:
                 warnings.warn(
                     "Steel cannot group contact pairs. Compact and split ordering and parallel_contact_rows "
-                    "require colored fixed-normal propagation without torsion in one CUDA world with at least "
+                    "require propagation_grouped_pairs=True and "
+                    "colored fixed-normal propagation without torsion in one CUDA world with at least "
                     f"1024 bodies, {PROPAGATION_GRID_MIN_ROWS} rows and max(32768, 4 * body_count) contact slots. "
                     "Contact capacity must not exceed the row budget. Using the ordinary schedule.",
                     NewtonWarning,
@@ -13793,7 +13810,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     # Dense manifolds can share one work item and one register load per
                     # ordered body pair. Coupled friction and torsion retain their own units.
                     grouped = (
-                        self._friction_mode == "fixed_normal"
+                        self._propagation_grouped_pairs
+                        and self._friction_mode == "fixed_normal"
                         and not self._propagation_torsion_rows
                         and bodies * 4 <= self._max_contacts_alloc <= rows
                     )

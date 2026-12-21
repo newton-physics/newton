@@ -211,7 +211,7 @@ class SteelLargeWorld:
 class SteelContactPlatforms:
     """Solve one fixed impact sample with 16 box pairs per platform, seven beyond the split prefix."""
 
-    params = [["compact", "split"]]
+    params = [["contact", "compact", "split"]]
     param_names = ["order"]
     timeout = 600
 
@@ -230,6 +230,7 @@ class SteelContactPlatforms:
             solve_mode="colored",
             articulated_contact_response="propagation",
             propagation_constraint_max=131072,
+            propagation_grouped_pairs=True,
             articulation_constraint_max=32,
             propagation_color_order=order,
             deterministic=wp.DeterministicMode.NOT_GUARANTEED,
@@ -243,7 +244,14 @@ class SteelContactPlatforms:
         wp.capture_launch(self.graph)
         self.solver.check_constraint_capacity()
         tail = self.solver._split_tail
-        if self.solver._compact_color_limit is None or (tail is not None) != (order == "split"):
+        grid = self.solver._grid_coloring
+        compact = self.solver._compact_color_limit is not None
+        if (
+            grid is None
+            or not grid.group_pairs
+            or compact == (order == "contact")
+            or (tail is not None) != (order == "split")
+        ):
             raise RuntimeError("Expected grouped contact schedule was not selected")
         if tail is not None and not np.all(tail.degree.numpy()[::17] == 7):
             raise RuntimeError("Expected seven split pairs per platform")

@@ -54,14 +54,18 @@ use no slots in ``free_body_constraint_max`` on this path. Wide colors
 use multiple CUDA blocks in large worlds. By default a single block
 processes the remaining colors in sequence.
 For very large single worlds, deterministic parallel matching distributes
-coloring across the GPU. In dense scenes with fixed-normal friction and
-no torsion, a thread can solve all contacts of an ordered body pair in
-contact index order. The scheduler prioritizes longer groups. All rows
-are retained. Changing the order of updates can change the trajectory.
+coloring across the GPU. With the experimental
+``propagation_grouped_pairs=True``, in dense scenes with fixed-normal
+friction and no torsion, a thread can solve all contacts of an ordered
+body pair in contact index order. The scheduler prioritizes longer
+groups. All rows are retained. Changing the order of updates can change
+the trajectory: dense piles sweep faster, but tall stacks can need more
+iterations to stay upright.
 When grouped pairs use friction anchors and standalone joints, the first
 two colors run across the grid. The remaining pairs form independent
 contact islands. Each island visits its colors in order within one block.
-The islands apply only during a contact sweep. Tree propagation and joint
+If an island holds more than 1,024 grouped pairs, every island uses the
+global colors for that step instead. The islands apply only during a contact sweep. Tree propagation and joint
 updates can couple them again before the next sweep.
 
 For dense stacks, try the experimental ``propagation_color_order="compact"``
@@ -77,8 +81,8 @@ runs. Check stack drift and settling at your target iteration count.
 Deterministic solves, articulated response, standalone joints, island
 scheduling, compliance and temporal iterations retain compact ordering.
 Steel warns at construction if a requested split, compact or parallel-row
-schedule is unavailable. Pair grouping requires colored CUDA propagation
-in one world with at least 1,024 bodies, 131,072 propagation rows, and
+schedule is unavailable. Pair grouping requires
+``propagation_grouped_pairs=True`` and colored CUDA propagation in one world with at least 1,024 bodies, 131,072 propagation rows, and
 at least 32,768 contact slots and four slots per body. Contact capacity
 cannot exceed the row budget. Use fixed-normal friction without torsion.
 Outside this path, compact and split use the ordinary contact order.
