@@ -2774,7 +2774,7 @@ class TestModelMesh(unittest.TestCase):
                             self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
 
     def test_body_collision_filter_pair(self):
-        """A body filter pair filters both bodies' shapes, including later ones, across copies and collapse."""
+        """Verify a body filter pair filters both bodies' shapes, including later ones, across copies and collapse."""
 
         def robot():
             b = ModelBuilder()

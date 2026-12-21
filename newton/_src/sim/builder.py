@@ -9936,10 +9936,13 @@ class ModelBuilder:
             else:
                 self.joint_children[p].append((c, i))
 
-        # Body filter pairs follow merged bodies; pairs that end up on one body or the world go away.
+        # Body filter pairs follow merged bodies; pairs that end up on one body or the world, or lose a
+        # body the traversal dropped, go away.
         body_filter_pairs = set()
         for body, partners in self._body_filter_partners.items():
             for partner in partners:
+                if not all(b in body_remap or b in body_merged_parent for b in (body, partner)):
+                    continue
                 new_a, new_b = (remap_body_frame(b)[0] for b in (body, partner))
                 if new_a >= 0 and new_b >= 0 and new_a != new_b:
                     body_filter_pairs.add((min(new_a, new_b), max(new_a, new_b)))
