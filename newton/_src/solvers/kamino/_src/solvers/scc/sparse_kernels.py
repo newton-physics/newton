@@ -206,16 +206,14 @@ def _build_sparse_bilateral_rhs(
 
 
 @wp.kernel
-def _sparse_bilateral_gemv(
-    # Matrix data:
-    num_nzb: wp.array[int32],
-    nzb_start: wp.array[int32],
+def _gather_sparse_bilateral_gemv(
+    world_row_offsets: wp.array[int32],
+    row_starts: wp.array[int32],
+    row_nzb_indices: wp.array[int32],
     nzb_coords: wp.array2d[int32],
     nzb_values: wp.array[vec6f],
     row_start: wp.array[int32],
     col_start: wp.array[int32],
-    # Row ranges:
-    problem_dim: wp.array[int32],
     problem_njc: wp.array[int32],
     # Regularization:
     eta: wp.array[float32],
@@ -223,54 +221,70 @@ def _sparse_bilateral_gemv(
     body_space: wp.array[float32],
     y: wp.array[float32],
     lambdas: wp.array[float32],
-    # Mask:
-    world_mask: wp.array[bool],
     # Joint-space couplings of decoupled joint rows:
     has_coupled_rows: wp.bool,
     coupled_row: wp.array2d[int32],
     coupled_coef: wp.array2d[float32],
     jacobian_row_scale: wp.array[float32],
 ):
+    wid, row = wp.tid()
+    if row >= problem_njc[wid]:
+        return
+
+    cached_row = world_row_offsets[wid] + row
+    vec_idx = row_start[wid] + row
+    value = eta[vec_idx] * lambdas[vec_idx]
+    if has_coupled_rows:
+        value += coupled_rows_product(vec_idx, row_start[wid], coupled_row, coupled_coef, jacobian_row_scale, lambdas)
+    for entry in range(row_starts[cached_row], row_starts[cached_row + 1]):
+        index = row_nzb_indices[entry]
+        col = col_start[wid] + nzb_coords[index, 1]
+        block = nzb_values[index]
+        contribution = float32(0.0)
+        for j in range(6):
+            contribution += block[j] * body_space[col + j]
+        value += contribution
+    y[vec_idx] = value
+
+
+@wp.kernel
+def _sparse_bilateral_gemv(
+    num_nzb: wp.array[int32],
+    nzb_start: wp.array[int32],
+    nzb_coords: wp.array2d[int32],
+    nzb_values: wp.array[vec6f],
+    row_start: wp.array[int32],
+    col_start: wp.array[int32],
+    problem_njc: wp.array[int32],
+    eta: wp.array[float32],
+    body_space: wp.array[float32],
+    y: wp.array[float32],
+    lambdas: wp.array[float32],
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
+):
     wid, block_idx = wp.tid()
-
-    if not world_mask[wid]:
-        return
-
-    dim = problem_dim[wid]
     njc = problem_njc[wid]
-
-    if block_idx < dim:
-        row = block_idx
-        if row < njc:
-            vec_idx = row_start[wid] + row
-            value = eta[vec_idx] * lambdas[vec_idx]
-            if has_coupled_rows:
-                value += coupled_rows_product(
-                    vec_idx, row_start[wid], coupled_row, coupled_coef, jacobian_row_scale, lambdas
-                )
-            wp.atomic_add(y, vec_idx, value)
-
-    if block_idx >= num_nzb[wid]:
-        return
-
-    global_block_idx = nzb_start[wid] + block_idx
-    block_coord = nzb_coords[global_block_idx]
-    row = block_coord[0]
-    if row < 0 or row >= dim:
-        return
-
-    if row >= njc:
-        return
-
-    # Weighted blocks contain J * M^-1; body_space contains J^T * lambda.
-    # Accumulate their bilateral rows and the regularization term above.
-    block = nzb_values[global_block_idx]
-    x_idx_base = col_start[wid] + block_coord[1]
-    acc = float32(0.0)
-    for j in range(6):
-        acc += block[j] * body_space[x_idx_base + j]
-
-    wp.atomic_add(y, row_start[wid] + row, acc)
+    if block_idx < njc:
+        vec_idx = row_start[wid] + block_idx
+        value = eta[vec_idx] * lambdas[vec_idx]
+        if has_coupled_rows:
+            value += coupled_rows_product(
+                vec_idx, row_start[wid], coupled_row, coupled_coef, jacobian_row_scale, lambdas
+            )
+        wp.atomic_add(y, vec_idx, value)
+    if block_idx < num_nzb[wid]:
+        index = nzb_start[wid] + block_idx
+        row = nzb_coords[index, 0]
+        if row >= 0 and row < njc:
+            col = col_start[wid] + nzb_coords[index, 1]
+            block = nzb_values[index]
+            value = float32(0.0)
+            for j in range(6):
+                value += block[j] * body_space[col + j]
+            wp.atomic_add(y, row_start[wid] + row, value)
 
 
 @wp.kernel
@@ -1361,8 +1375,16 @@ def _solve_scc_sparse_inequalities_pgs(
     coupled_row: wp.array2d[int32],
     coupled_coef: wp.array2d[float32],
     jacobian_row_scale: wp.array[float32],
+    deterministic: wp.bool,
 ):
-    """Apply one conflict-free sparse PGS schedule to every inequality."""
+    """Apply one conflict-free sparse PGS schedule to every inequality.
+
+    A group reads ``bilateral_delta`` on the support of its coupling columns and writes it on the support of its
+    response columns. The bilateral solve spreads a column only within its joint-connected component, so component
+    coloring gives each touched row to one lane per color. Zero couplings and responses are skipped: even an atomic
+    subtraction of zero races with another lane's load. The owning lane updates immediately so later contacts in its
+    group see the response.
+    """
     tid = wp.tid()
     threads_per_world = int32(wp.block_dim())
     lane = tid % threads_per_world
@@ -1379,26 +1401,28 @@ def _solve_scc_sparse_inequalities_pgs(
     # Reconstruct the current body vector before the sweeps. The same block
     # owns this world's vector throughout, so local barriers replace the
     # separate masked reset and transpose-product launches.
-    body_offset = transpose_col_start[wid]
-    for column in range(lane, transpose_max_cols[wid], threads_per_world):
-        body_space[body_offset + column] = float32(0.0)
-    _sync_threads()
-    for block_index in range(lane, transpose_num_nzb[wid], threads_per_world):
-        index = transpose_nzb_start[wid] + block_index
-        coordinates = transpose_nzb_coords[index]
-        block = transpose_nzb_values[index]
-        row = transpose_row_start[wid] + coordinates[0]
-        column = body_offset + coordinates[1]
-        if transpose_column_major:
-            value = float32(0.0)
-            for component in range(6):
-                value += block[component] * solution_lambdas[row + component]
-            wp.atomic_add(body_space, column, value)
-        else:
-            value = solution_lambdas[row]
-            for component in range(6):
-                wp.atomic_add(body_space, column + component, block[component] * value)
-    _sync_threads()
+    # In deterministic mode, the caller precomputes body_space.
+    if not deterministic:
+        body_offset = transpose_col_start[wid]
+        for column in range(lane, transpose_max_cols[wid], threads_per_world):
+            body_space[body_offset + column] = float32(0.0)
+        _sync_threads()
+        for block_index in range(lane, transpose_num_nzb[wid], threads_per_world):
+            index = transpose_nzb_start[wid] + block_index
+            coordinates = transpose_nzb_coords[index]
+            block = transpose_nzb_values[index]
+            row = transpose_row_start[wid] + coordinates[0]
+            column = body_offset + coordinates[1]
+            if transpose_column_major:
+                value = float32(0.0)
+                for component in range(6):
+                    value += block[component] * solution_lambdas[row + component]
+                wp.atomic_add(body_space, column, value)
+            else:
+                value = solution_lambdas[row]
+                for component in range(6):
+                    wp.atomic_add(body_space, column + component, block[component] * value)
+        _sync_threads()
     bcio = problem_bcio[wid]
     lio = problem_lio[wid]
     cio = problem_cio[wid]
@@ -1516,9 +1540,9 @@ def _solve_scc_sparse_inequalities_pgs(
                                     coupling_index = (
                                         bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                     )
-                                    bound_value += (
-                                        bilateral_coupling[coupling_index] * bilateral_delta[bvio + bilateral_row]
-                                    )
+                                    coupling = bilateral_coupling[coupling_index]
+                                    if coupling != 0.0:
+                                        bound_value += coupling * bilateral_delta[bvio + bilateral_row]
                                 bound_value += problem_v_f[vec_idx]
                                 if has_coupled_rows:
                                     bound_value += coupled_rows_product(
@@ -1544,11 +1568,11 @@ def _solve_scc_sparse_inequalities_pgs(
                                     response_index = (
                                         bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                     )
-                                    wp.atomic_sub(
-                                        bilateral_delta,
-                                        bvio + bilateral_row,
-                                        bilateral_response[response_index] * lambda_bound_delta,
-                                    )
+                                    response = bilateral_response[response_index]
+                                    if response != 0.0:
+                                        wp.atomic_sub(
+                                            bilateral_delta, bvio + bilateral_row, response * lambda_bound_delta
+                                        )
                                 if nzb_idx_f >= int32(0):
                                     x_idx_base = col_start + bsm_nzb_coords[nzb_idx_f, 1]
                                     jacobian_row = jacobian_nzb_values[nzb_idx_f]
@@ -1588,9 +1612,9 @@ def _solve_scc_sparse_inequalities_pgs(
                                         coupling_index = (
                                             bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                         )
-                                        limit_value += (
-                                            bilateral_coupling[coupling_index] * bilateral_delta[bvio + bilateral_row]
-                                        )
+                                        coupling = bilateral_coupling[coupling_index]
+                                        if coupling != 0.0:
+                                            limit_value += coupling * bilateral_delta[bvio + bilateral_row]
                                     limit_value += problem_v_f[vec_idx]
                                     P_i = problem_P[vec_idx]
                                     diagonal_raw = projected_diag[vec_idx]
@@ -1611,11 +1635,11 @@ def _solve_scc_sparse_inequalities_pgs(
                                         response_index = (
                                             bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                         )
-                                        wp.atomic_sub(
-                                            bilateral_delta,
-                                            bvio + bilateral_row,
-                                            bilateral_response[response_index] * lambda_limit_delta,
-                                        )
+                                        response = bilateral_response[response_index]
+                                        if response != 0.0:
+                                            wp.atomic_sub(
+                                                bilateral_delta, bvio + bilateral_row, response * lambda_limit_delta
+                                            )
                                     for k in range(2):
                                         nzb_idx = nzb_offset + k
                                         if nzb_idx < matrix_end and bsm_nzb_coords[nzb_idx, 0] == row:
@@ -1679,9 +1703,9 @@ def _solve_scc_sparse_inequalities_pgs(
                                             + unilateral_row
                                             + int32(2)
                                         )
-                                        contact_value.z += (
-                                            bilateral_coupling[coupling_index] * bilateral_delta[bvio + bilateral_row]
-                                        )
+                                        coupling = bilateral_coupling[coupling_index]
+                                        if coupling != 0.0:
+                                            contact_value.z += coupling * bilateral_delta[bvio + bilateral_row]
                                     contact_value.z += problem_v_f[vec_idx + int32(2)]
                                     lambda_n_old = solution_lambdas[vec_idx + int32(2)]
                                     P_n = problem_P[vec_idx + int32(2)]
@@ -1703,20 +1727,23 @@ def _solve_scc_sparse_inequalities_pgs(
                                             + unilateral_row
                                             + int32(2)
                                         )
-                                        wp.atomic_sub(
-                                            bilateral_delta,
-                                            bvio + bilateral_row,
-                                            bilateral_response[response_index] * lambda_n_delta,
-                                        )
+                                        response = bilateral_response[response_index]
+                                        if response != 0.0:
+                                            wp.atomic_sub(
+                                                bilateral_delta, bvio + bilateral_row, response * lambda_n_delta
+                                            )
                                 else:
                                     for bilateral_row in range(response_njc):
                                         coupling_index_t0 = (
                                             bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                         )
                                         coupling_index_t1 = coupling_index_t0 + int32(1)
-                                        bilateral_value = bilateral_delta[bvio + bilateral_row]
-                                        contact_value.x += bilateral_coupling[coupling_index_t0] * bilateral_value
-                                        contact_value.y += bilateral_coupling[coupling_index_t1] * bilateral_value
+                                        coupling_t0 = bilateral_coupling[coupling_index_t0]
+                                        coupling_t1 = bilateral_coupling[coupling_index_t1]
+                                        if coupling_t0 != 0.0 or coupling_t1 != 0.0:
+                                            bilateral_value = bilateral_delta[bvio + bilateral_row]
+                                            contact_value.x += coupling_t0 * bilateral_value
+                                            contact_value.y += coupling_t1 * bilateral_value
                                     contact_value.x += problem_v_f[vec_idx]
                                     contact_value.y += problem_v_f[vec_idx + int32(1)]
                                     lambda_t0_old = solution_lambdas[vec_idx]
@@ -1778,12 +1805,14 @@ def _solve_scc_sparse_inequalities_pgs(
                                             bilateral_offset + bilateral_row * max_unilateral_rows + unilateral_row
                                         )
                                         response_index_t1 = response_index_t0 + int32(1)
-                                        wp.atomic_sub(
-                                            bilateral_delta,
-                                            bvio + bilateral_row,
-                                            bilateral_response[response_index_t0] * lambda_t0_delta
-                                            + bilateral_response[response_index_t1] * lambda_t1_delta,
-                                        )
+                                        response_t0 = bilateral_response[response_index_t0]
+                                        response_t1 = bilateral_response[response_index_t1]
+                                        if response_t0 != 0.0 or response_t1 != 0.0:
+                                            wp.atomic_sub(
+                                                bilateral_delta,
+                                                bvio + bilateral_row,
+                                                response_t0 * lambda_t0_delta + response_t1 * lambda_t1_delta,
+                                            )
 
                                 body_group = int32(0)
                                 while body_group < block_count:

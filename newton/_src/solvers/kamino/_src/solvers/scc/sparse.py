@@ -62,6 +62,7 @@ from .sparse_kernels import (
     _compare_compact_contact_topology,
     _compute_scc_sparse_solution_vectors,
     _expand_colored_contact_groups,
+    _gather_sparse_bilateral_gemv,
     _group_mapped_scc_inequalities,
     _invert_small_bilateral_block,
     _map_active_contacts,
@@ -138,6 +139,7 @@ class SparseSCCPath:
         all_worlds_mask: wp.array[wp.bool],
         should_solve_bilateral_after_block,
         set_bilateral_active_dim,
+        deterministic: bool = False,
     ):
         """Initialize the sparse-path workspace references."""
         self.device = device
@@ -165,6 +167,7 @@ class SparseSCCPath:
         self.all_worlds_mask = all_worlds_mask
         self.should_solve_bilateral_after_block = should_solve_bilateral_after_block
         self.set_bilateral_active_dim = set_bilateral_active_dim
+        self.deterministic = bool(deterministic)
         # Since the cooperative kernel sweeps groups serially, coloring only
         # sets the sweep order there. Body coloring is kept for this case, since
         # coloring taking into account the articulation seems to lead to slower
@@ -641,6 +644,8 @@ def _launch_sparse_inequality_pgs(
                 threads_per_world = max(128, threads_per_world)
             elif path.size.num_worlds >= 2048 and threads_per_world == 64:
                 threads_per_world = 32
+        if path.deterministic:
+            delassus.apply_jacobian_transpose(path.data.solution.lambdas, path.body_space, path.all_worlds_mask)
         if delassus._needs_update:
             delassus.update()
         transpose = delassus._transpose_op_matrix
@@ -915,6 +920,8 @@ def _launch_sparse_inequality_pgs(
     if kernel in (_solve_scc_sparse_inequalities_pgs, _solve_scc_sparse_inequalities_pgs_cooperative):
         # The row scale also scales the body impulse of bounded rows, with the body share of decoupled joint rows
         kernel_inputs.extend(path.decoupled_rows.inputs(problem))
+    if kernel == _solve_scc_sparse_inequalities_pgs:
+        kernel_inputs.append(wp.bool(path.deterministic))
     wp.launch(
         kernel=kernel,
         dim=world_count * threads_per_world,
@@ -983,23 +990,31 @@ def _sparse_bilateral_matvec(path: SparseSCCPath, problem: DualProblem) -> None:
     # without materializing the Delassus matrix.
     delassus.apply_jacobian_transpose(path.data.solution.lambdas, body_space, path.all_worlds_mask)
     state.v_aug.zero_()
+    if path.deterministic:
+        # A standalone matvec can precede the first solve (and its lazy prepare).
+        if path.bilateral_row_nzb_topology is None:
+            _build_sparse_bilateral_row_nzb_topology(path, problem)
+        kernel = _gather_sparse_bilateral_gemv
+        width = path.size.max_of_num_bilateral_joint_cts
+        topology = path.bilateral_row_nzb_topology
+    else:
+        kernel = _sparse_bilateral_gemv
+        width = bsm.max_of_num_nzb
+        topology = (bsm.num_nzb, bsm.nzb_start)
     wp.launch(
-        kernel=_sparse_bilateral_gemv,
-        dim=(bsm.num_matrices, bsm.max_of_num_nzb),
+        kernel=kernel,
+        dim=(bsm.num_matrices, width),
         inputs=[
-            bsm.num_nzb,
-            bsm.nzb_start,
+            *topology,
             bsm.nzb_coords,
             bsm.nzb_values,
             bsm.row_start,
             bsm.col_start,
-            problem.data.dim,
             problem.data.njc,
             regularization,
             body_space,
             state.v_aug,
             path.data.solution.lambdas,
-            path.all_worlds_mask,
             *path.decoupled_rows.inputs(problem),
         ],
         device=path.device,
@@ -1190,7 +1205,8 @@ def _build_sparse_bilateral_row_nzb_topology(path: SparseSCCPath, problem: DualP
 def _can_use_fused_bilateral_inverse(path: SparseSCCPath) -> bool:
     """Return whether the matrix-free inverse solve owns each world's complete RHS."""
     return (
-        path.bilateral_inverse is not None
+        not getattr(path, "deterministic", False)
+        and path.bilateral_inverse is not None
         and not path.data.state._sparse_coupling_allocated
         and path.device.is_cuda
         and path.size.max_of_num_body_dofs <= 1024

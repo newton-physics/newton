@@ -1858,7 +1858,10 @@ class Mesh:
         Args:
             source: USD mesh prim, stage, file path, or URL to load the mesh
                 from.
-            prim: Legacy keyword alias for ``source`` when loading a USD prim.
+            prim: Deprecated alias of ``source``.
+
+                .. deprecated:: 1.10
+                    Pass the prim as ``source`` instead.
             **kwargs: Additional arguments passed to :func:`newton.usd.get_mesh`
                 (e.g. ``root_path``, ``load_normals``, ``load_uvs``).
 

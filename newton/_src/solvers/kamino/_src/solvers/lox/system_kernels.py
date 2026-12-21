@@ -324,6 +324,22 @@ def _matrix_index(
 
 
 @wp.func
+def _atomic_add_block_matrix(
+    matrix: wp.array2d[wp.float32],
+    single_body_matrix: wp.array2d[wp.float32],
+    block: wp.int32,
+    entry: wp.int32,
+    value: wp.float32,
+):
+    """Atomically add ``value`` into ``entry`` of factor block ``block``."""
+    multi_body_count = matrix.shape[0]
+    if block < multi_body_count:
+        wp.atomic_add(matrix, block, entry, value)
+    else:
+        wp.atomic_add(single_body_matrix, block - multi_body_count, entry, value)
+
+
+@wp.func
 def block_matrix(
     matrix: wp.array2d[wp.float32],
     single_body_matrix: wp.array2d[wp.float32],
@@ -635,13 +651,16 @@ def _assemble_joint_rows(
     wp.atomic_add(right_hand_side, vector_offset + 6 * bid_local + axis, right_hand_side_entry)
     col = _body_matrix_row(vector_offset, inverse_permutation, bid_local, axis, dimension)
     rows = _body_matrix_rows(vector_offset, inverse_permutation, bid_local, dimension)
-    entries = block_matrix(matrix, single_body_matrix, block)
     for row in range(6):
-        wp.atomic_add(entries, _matrix_index(dimension, rows[row], col), body_row[row])
+        _atomic_add_block_matrix(
+            matrix, single_body_matrix, block, _matrix_index(dimension, rows[row], col), body_row[row]
+        )
     if other_local >= 0:
         other_rows = _body_matrix_rows(vector_offset, inverse_permutation, other_local, dimension)
         for row in range(6):
-            wp.atomic_add(entries, _matrix_index(dimension, other_rows[row], col), cross_row[row])
+            _atomic_add_block_matrix(
+                matrix, single_body_matrix, block, _matrix_index(dimension, other_rows[row], col), cross_row[row]
+            )
 
 
 @wp.func
@@ -752,10 +771,15 @@ def _assemble_rod_geometric_stiffness(
 
     dimension = dimensions[block]
     rows = _body_matrix_rows(vector_offsets[block], inverse_permutation, bid_local, dimension)
-    entries = block_matrix(matrix, single_body_matrix, block)
     for row in range(3):
         for col in range(3):
-            wp.atomic_add(entries, _matrix_index(dimension, rows[3 + row], rows[3 + col]), stiffness[row, col])
+            _atomic_add_block_matrix(
+                matrix,
+                single_body_matrix,
+                block,
+                _matrix_index(dimension, rows[3 + row], rows[3 + col]),
+                stiffness[row, col],
+            )
 
 
 @wp.func
