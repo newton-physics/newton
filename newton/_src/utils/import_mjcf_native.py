@@ -415,6 +415,9 @@ def _shape_geometry(model, spec, i, meshes, mesh_maxhullvert) -> tuple[np.ndarra
         size[:] = size[0]
     elif kind == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
         size[2] = size[0]
+    elif kind == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+        # MuJoCo ignores the third component; Newton reads it as a barrel radius.
+        size[2] = 0
     elif kind == int(mujoco.mjtGeom.mjGEOM_PLANE):
         size[:] = 0
     elif kind == int(mujoco.mjtGeom.mjGEOM_MESH):

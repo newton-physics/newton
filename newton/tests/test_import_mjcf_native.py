@@ -201,7 +201,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 solref=".01 1" solimp=".8 .9 .002 .4 3"/>
             <geom type="sphere" size=".1" pos=".4 0 0"/>
             <geom type="capsule" size=".02" fromto="0 0 0 .4 .2 .3"/>
-            <geom type="cylinder" size=".1 .2"/><geom type="ellipsoid" size=".1 .2 .3"/>
+            <geom type="cylinder" size=".1 .2 .01"/><geom type="ellipsoid" size=".1 .2 .3"/>
             </body></worldbody></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
