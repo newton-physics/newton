@@ -2356,7 +2356,8 @@ def test_affine_augmented_lagrangian_multipliers(test, device):
     """Apply SO(3) and point-pair AL multipliers on the next inner solve."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-    builder.add_joint_ball(-1, body)
+    joint = builder.add_joint_ball(-1, body)
+    builder.add_articulation([joint])
     model = builder.finalize(device=device)
     affine = AffineBody(model)
     state = model.state()
