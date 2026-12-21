@@ -193,7 +193,12 @@ class TestMuJoCoSolver(unittest.TestCase):
     ):
         """Step frames whose inner substeps read ``in_flags`` and write ``out_flags``, and return the final state."""
         solver = SolverMuJoCo(
-            model, use_mujoco_cpu=use_mujoco_cpu, use_mujoco_contacts=not newton_contacts, njmax=100, nconmax=20
+            model,
+            use_mujoco_cpu=use_mujoco_cpu,
+            use_mujoco_contacts=not newton_contacts,
+            njmax=100,
+            nconmax=20,
+            kinematic_root_mode="weld",
         )
         pipeline = newton.CollisionPipeline(model) if newton_contacts else None
         contacts = pipeline.contacts() if newton_contacts else None
@@ -285,7 +290,9 @@ class TestMuJoCoSolver(unittest.TestCase):
         for use_mujoco_cpu in backends:
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu, forces="kept"):
                 model = build(with_ball=True).finalize(device="cpu" if use_mujoco_cpu else None)
-                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                solver = SolverMuJoCo(
+                    model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True, kinematic_root_mode="weld"
+                )
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, 5.0, 0.0, 0.0, 0.0))
                 solver.step(state_0, state_1, control, None, 0.005)
@@ -301,7 +308,7 @@ class TestMuJoCoSolver(unittest.TestCase):
             return
         # The skipped work is skipped: a step without outputs leaves state_out as it was.
         model = build(with_ball=False).finalize()
-        solver = SolverMuJoCo(model, disable_contacts=True)
+        solver = SolverMuJoCo(model, disable_contacts=True, kinematic_root_mode="weld")
         state_0, state_1, control = model.state(), model.state(), model.control()
         for array in (state_1.joint_q, state_1.joint_qd, state_1.body_q, state_1.body_qd, state_1.particle_q):
             array.fill_(9.0)
@@ -328,7 +335,7 @@ class TestMuJoCoSolver(unittest.TestCase):
         wp.capture_launch(capture.graph)
         self.assertAlmostEqual(float(solver.mjw_model.opt.timestep.numpy()[0]), 0.005, places=6)
         # QACC_SMOOTH converts with the input joint state.
-        solver = SolverMuJoCo(model, disable_contacts=True, run_qacc_smooth=True)
+        solver = SolverMuJoCo(model, disable_contacts=True, run_qacc_smooth=True, kinematic_root_mode="weld")
         observables = solver.observables({SolverMuJoCo.ObservableKind.QACC_SMOOTH})
         with self.assertRaisesRegex(ValueError, "QACC_SMOOTH"):
             solver.step(
