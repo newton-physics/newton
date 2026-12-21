@@ -72,7 +72,6 @@ def _parse_articulations(
     from pxr import Sdf, UsdPhysics
 
     parent_prim = None
-    body_data = {}
     for path, desc in articulation_entries:
         if warn_invalid_desc(path, desc):
             continue
@@ -113,6 +112,8 @@ def _parse_articulations(
         if verbose and articulation_custom_attrs:
             logger.info("Extracted articulation custom attributes: %s", articulation_custom_attrs)
         body_ids = {}
+        body_data = {}
+        previously_owned_body_paths: set[str] = set()
         body_labels = []
         current_body_id = 0
         art_bodies = []
@@ -135,6 +136,12 @@ def _parse_articulations(
                 continue
             key = str(p)
             if key in ignored_body_paths:
+                continue
+
+            if key not in body_specs and key in path_body_map:
+                # USD can list a boundary body in both articulations. Keep
+                # the earlier owner and resolve excluded joints globally.
+                previously_owned_body_paths.add(key)
                 continue
 
             usd_prim = stage.GetPrimAtPath(p)
@@ -179,7 +186,7 @@ def _parse_articulations(
             body_labels.append(key)
             current_body_id += 1
 
-        if len(body_ids) == 0:
+        if not body_ids and not previously_owned_body_paths:
             # no bodies under the articulation or we ignored all of them
             continue
 
@@ -198,6 +205,16 @@ def _parse_articulations(
             if str(joint_desc.body0) in ignored_body_paths:
                 continue
             if str(joint_desc.body1) in ignored_body_paths:
+                continue
+            if previously_owned_body_paths.intersection((str(joint_desc.body0), str(joint_desc.body1))):
+                if joint_path in processed_joints:
+                    continue
+                if not joint_desc.excludeFromArticulation:
+                    raise ValueError(
+                        f"Joint {joint_path} connects to a body owned by another articulation. "
+                        "Mark it excludeFromArticulation to keep it outside the articulation tree."
+                    )
+                joint_plan.joint_excluded.add(joint_path)
                 continue
             parent_id, child_id = resolve_joint_parent_child(joint_desc, body_ids, get_transforms=False)  # pyright: ignore[reportAssignmentType]
             joint_plan.add_joint(joint_path, parent_id, child_id, excluded=joint_desc.excludeFromArticulation)

@@ -21,6 +21,55 @@ from newton.tests.unittest_utils import MUJOCO_MODULES, assert_np_equal, require
 
 class TestImportUsdArticulation(unittest.TestCase):
     @requires("pxr.Usd")
+    def test_cross_articulation_excluded_joint_does_not_duplicate_body(self):
+        """Keep a shared boundary body in its original articulation."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
+
+        def box(path: str, position: tuple, size: tuple) -> Usd.Prim:
+            """A rigid body with one box collider at `position`."""
+            body = UsdGeom.Xform.Define(stage, path)
+            body.AddTranslateOp().Set(Gf.Vec3d(*position))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr(1.0)
+            cube = UsdGeom.Cube.Define(stage, path + "/collider")
+            cube.AddScaleOp().Set(Gf.Vec3f(*size))
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            return body.GetPrim()
+
+        door = box("/World/door", (0.0, 0.0, 1.0), (0.02, 0.4, 1.0))
+        UsdPhysics.ArticulationRootAPI.Apply(door)
+        hinge = UsdPhysics.RevoluteJoint.Define(stage, "/World/door/hinge")
+        hinge.CreateBody1Rel().SetTargets([door.GetPath()])
+        hinge.CreateAxisAttr("Z")
+        hinge.CreateLocalPos0Attr(Gf.Vec3f(0.0, 0.4, 1.0))
+        hinge.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.4, 0.0))
+        poster = box("/World/poster", (0.03, 0.0, 1.2), (0.005, 0.2, 0.3))
+        UsdPhysics.ArticulationRootAPI.Apply(poster)
+        mount = UsdPhysics.FixedJoint.Define(stage, "/World/poster/mount")
+        mount.CreateBody0Rel().SetTargets([door.GetPath()])
+        mount.CreateBody1Rel().SetTargets([poster.GetPath()])
+        mount.CreateLocalPos0Attr(Gf.Vec3f(0.03, 0.0, 0.2))
+        mount.CreateExcludeFromArticulationAttr(True)
+
+        for joint_ordering in (True, False):
+            with self.subTest(bodies_follow_joint_ordering=joint_ordering):
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(stage, bodies_follow_joint_ordering=joint_ordering)
+                self.assertCountEqual(builder.body_label, ["/World/door", "/World/poster"])
+                door_id = result["path_body_map"]["/World/door"]
+                poster_id = result["path_body_map"]["/World/poster"]
+                hinge_id = builder.joint_label.index("/World/door/hinge")
+                mount_id = builder.joint_label.index("/World/poster/mount")
+                self.assertEqual(builder.joint_count, 3)
+                self.assertEqual((builder.joint_parent[hinge_id], builder.joint_child[hinge_id]), (-1, door_id))
+                self.assertEqual((builder.joint_parent[mount_id], builder.joint_child[mount_id]), (door_id, poster_id))
+                self.assertEqual(builder.joint_articulation[mount_id], -1)
+
+    @requires("pxr.Usd")
     def test_import_usd_raises_on_stage_errors(self):
         """Reject a USD stage with composition errors."""
         from pxr import Usd
