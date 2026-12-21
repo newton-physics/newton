@@ -166,7 +166,7 @@ class CustomAttribute:
       entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
       ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
       ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-      ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
+      ``"rod_material"``, ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
       ``"attachment_particle_body"``.
     - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
       before this copy's custom attributes are merged, keyed by full frequency name
@@ -606,6 +606,43 @@ class CustomFrequency:
     these values like other entity labels.
     """
 
+    world_attribute: str | None = field(default=None, kw_only=True)
+    """Optional full key of the attribute that assigns each row to a world.
+
+    The key must be named ``<frequency>_world``.
+    The attribute must use this custom frequency, be assigned to the model,
+    use dtype ``wp.int32``, and declare ``references="world"``.
+
+    When provided, the rows of this frequency are treated like built-in
+    per-world entities such as bodies:
+
+    - :meth:`ModelBuilder.finalize` validates that the world indices are
+      in ``[-1, world_count - 1]``, are grouped by world in ascending
+      order, and that global rows (world ``-1``) only appear at the
+      beginning or end.
+    - The finalized model exposes ``<name>_count`` (an ``int``) and
+      ``<name>_world_start`` (a ``wp.array[wp.int32]`` with
+      ``world_count + 2`` entries, laid out like
+      :attr:`Model.body_world_start <newton.Model.body_world_start>`) in
+      the frequency's namespace, or directly on the model if the
+      frequency has no namespace. Both are published even when the
+      frequency has no rows.
+
+    For example, a frequency named ``"constraint"`` in namespace
+    ``"my_solver"`` with ``world_attribute="my_solver:constraint_world"``
+    produces ``model.my_solver.constraint_count`` and
+    ``model.my_solver.constraint_world_start``.
+    """
+
+    publish_empty: bool = field(default=False, kw_only=True)
+    """Whether the finalized model exposes this frequency's attributes when it has no rows.
+
+    By default, :meth:`ModelBuilder.finalize` omits the arrays of a custom
+    frequency without rows. When ``True``, every model-assigned attribute of
+    this frequency is published as a zero-length array with its per-row shape,
+    so consumers can read it without checking the row count first.
+    """
+
     def __post_init__(self):
         """Validate frequency naming and callback relationships."""
         if not self.name or ":" in self.name:
@@ -623,6 +660,7 @@ class CustomFrequency:
                 f"{self.key}_articulation",
             ),
             ("label_attribute", self.label_attribute, f"{self.key}_label"),
+            ("world_attribute", self.world_attribute, f"{self.key}_world"),
         ):
             if attribute_key is not None and attribute_key != expected_key:
                 raise ValueError(
