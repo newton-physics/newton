@@ -1512,14 +1512,16 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
                 dynamic = int(BodyFlags.DYNAMIC)
                 # Roots start kinematic so they can switch later, then start out dynamic.
                 model.body_flags.fill_(kinematic)
-                solver = SolverMuJoCo(
-                    model,
-                    use_mujoco_cpu=False,
-                    disable_contacts=True,
-                    enable_sleeping=enable_sleeping,
-                    iterations=1,
-                    kinematic_switchable_roots=False,
-                )
+                # The tendon couples two trees, whose inertial coupling MuJoCo doesn't model.
+                with self.assertWarnsRegex(UserWarning, "inertial coupling between branches"):
+                    solver = SolverMuJoCo(
+                        model,
+                        use_mujoco_cpu=False,
+                        disable_contacts=True,
+                        enable_sleeping=enable_sleeping,
+                        iterations=1,
+                        kinematic_switchable_roots=False,
+                    )
                 model.body_flags.fill_(dynamic)
                 solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
 
@@ -9492,7 +9494,8 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.noslip_iterations.assign(np.array([5], dtype=np.int32))
         model.mujoco.noslip_tolerance.assign(np.array([1e-10], dtype=np.float32))
 
-        solver = SolverMuJoCo(model, disable_contacts=True)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "sdf_initpoints"):
+            solver = SolverMuJoCo(model, disable_contacts=True)
         mujoco = SolverMuJoCo._mujoco
         self.assertEqual(
             solver.mj_model.opt.solver, mujoco.mjtSolver.mjSOL_CG, "Should use custom attribute CG, not Newton default"
@@ -9516,12 +9519,13 @@ class TestMuJoCoOptions(unittest.TestCase):
         self.assertEqual(solver.mj_model.opt.ls_iterations, 75, "Should use custom attribute 75, not default 50")
         self.assertEqual(solver.mj_model.opt.ccd_iterations, 25)
         self.assertEqual(solver.mj_model.opt.sdf_iterations, 20)
-        self.assertEqual(solver.mj_model.opt.sdf_initpoints, 50)
+        self.assertEqual(solver.mj_model.opt.sdf_initpoints, mujoco.MjSpec().option.sdf_initpoints)
         self.assertEqual(solver.mj_model.opt.noslip_iterations, 5)
         np.testing.assert_allclose(solver.mj_model.opt.noslip_tolerance, 1e-10, rtol=1e-6)
         self.assertEqual(solver.mjw_model.opt.noslip_iterations, 5)
         np.testing.assert_allclose(solver.mjw_model.opt.noslip_tolerance.numpy(), 1e-10, rtol=1e-6)
 
+        model.mujoco.sdf_initpoints.fill_(40)
         model.mujoco.integrator.fill_(mujoco.mjtIntegrator.mjINT_RK4)
         with self.assertWarnsRegex(newton.NewtonWarning, "RK4.*intermediate"):
             SolverMuJoCo(model, use_mujoco_contacts=False)
@@ -9550,7 +9554,6 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.viscosity.assign(np.array([0.0, 0.0], dtype=np.float32))
         model.mujoco.ccd_iterations.assign(np.array([25], dtype=np.int32))
         model.mujoco.sdf_iterations.assign(np.array([20], dtype=np.int32))
-        model.mujoco.sdf_initpoints.assign(np.array([50], dtype=np.int32))
         model.mujoco.jacobian.assign(np.array([1], dtype=np.int32))
         model.mujoco.iterations.assign(np.array([150], dtype=np.int32))
         model.mujoco.ls_iterations.assign(np.array([75], dtype=np.int32))
@@ -9558,24 +9561,25 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.noslip_tolerance.assign(np.array([1e-10], dtype=np.float32))
 
         # Nonzero density/viscosity require fluid dynamics, which MuJoCo Warp does not support.
-        solver = SolverMuJoCo(
-            model,
-            impratio=3.0,
-            tolerance=1e-5,
-            ls_tolerance=0.001,
-            ccd_tolerance=1e-4,
-            density=0.0,
-            viscosity=0.0,
-            ccd_iterations=100,
-            sdf_iterations=30,
-            sdf_initpoints=80,
-            jacobian="dense",
-            iterations=5,
-            ls_iterations=3,
-            noslip_iterations=12,
-            noslip_tolerance=1e-8,
-            disable_contacts=True,
-        )
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "sdf_initpoints"):
+            solver = SolverMuJoCo(
+                model,
+                impratio=3.0,
+                tolerance=1e-5,
+                ls_tolerance=0.001,
+                ccd_tolerance=1e-4,
+                density=0.0,
+                viscosity=0.0,
+                ccd_iterations=100,
+                sdf_iterations=30,
+                sdf_initpoints=80,
+                jacobian="dense",
+                iterations=5,
+                ls_iterations=3,
+                noslip_iterations=12,
+                noslip_tolerance=1e-8,
+                disable_contacts=True,
+            )
         mjw_impratio_invsqrt = solver.mjw_model.opt.impratio_invsqrt.numpy()
         mjw_tolerance = solver.mjw_model.opt.tolerance.numpy()
         mjw_ls_tolerance = solver.mjw_model.opt.ls_tolerance.numpy()
@@ -9611,7 +9615,6 @@ class TestMuJoCoOptions(unittest.TestCase):
             )
         self.assertEqual(solver.mj_model.opt.ccd_iterations, 100, "Constructor should override custom attribute")
         self.assertEqual(solver.mj_model.opt.sdf_iterations, 30, "Constructor should override custom attribute")
-        self.assertEqual(solver.mj_model.opt.sdf_initpoints, 80, "Constructor should override custom attribute")
         self.assertEqual(solver.mj_model.opt.jacobian, SolverMuJoCo._mujoco.mjtJacobian.mjJAC_DENSE)
         self.assertEqual(solver.mj_model.opt.iterations, 5, "Constructor value should override custom attribute")
         self.assertEqual(solver.mj_model.opt.ls_iterations, 3, "Constructor value should override custom attribute")

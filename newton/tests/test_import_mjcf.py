@@ -4233,7 +4233,9 @@ f 4 5 8
         for _i in range(0, nbBuilders):
             builder.add_world(individual_builder)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+        # The tendons couple sibling links, whose inertial coupling MuJoCo doesn't model.
+        with self.assertWarnsRegex(UserWarning, "inertial coupling between branches"):
+            solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
         mujoco = SolverMuJoCo._mujoco
 
         tendon_names = [
