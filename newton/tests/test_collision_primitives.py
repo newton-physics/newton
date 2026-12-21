@@ -814,27 +814,60 @@ class TestCollisionPrimitives(unittest.TestCase):
         offset_capsule = ([0.12, 0.0, 0.4], [0.0, 0.0, -1.0], 0.08, 0.25)
         point_capsule = ([0.12, 0.0, 0.0], [0.0, 0.0, 1.0], 0.08, 0.0)
         parallel_manifolds = [
-            ((*long_capsule, *short_capsule, -0.01), [-0.25, 0.25]),
-            ((*short_capsule, *long_capsule, -0.01), [-0.25, 0.25]),
-            ((*long_capsule, *offset_capsule, -0.01), [0.15, 0.5]),
-            ((*offset_capsule, *long_capsule, -0.01), [0.15, 0.5]),
-            ((*long_capsule, *point_capsule, -0.01), [0.0]),
-            ((*point_capsule, *long_capsule, -0.01), [0.0]),
+            ((*long_capsule, *short_capsule, -0.01), [-0.25, 0.25], 1.0),
+            ((*short_capsule, *long_capsule, -0.01), [-0.25, 0.25], 1.0),
+            ((*long_capsule, *offset_capsule, -0.01), [0.15, 0.5], 1.0),
+            ((*offset_capsule, *long_capsule, -0.01), [0.15, 0.5], 1.0),
+            ((*long_capsule, *point_capsule, -0.01), [0.0], 1.0),
+            ((*point_capsule, *long_capsule, -0.01), [0.0], 1.0),
         ]
         # Exercise both shape orders near an axial endpoint, also at a smaller scale.
         for scale in (1.0, 1.0e-4):
             short_end = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.05 * scale, 0.01 * scale)
-            for axial, endpoints in ((0.50, [0.0, 0.01]), (0.509999, [0.009999, 0.01]), (0.51, [0.01])):
+            for axial, endpoints in (
+                (0.50, [0.0, 0.01]),
+                (0.509999, [0.009999, 0.01]),
+                (0.50999975, [0.00999975, 0.01]),
+                (0.51, [0.01]),
+            ):
                 long_end = ([0.12 * scale, 0.0, axial * scale], [0.0, 0.0, 1.0], 0.08 * scale, 0.5 * scale)
                 expected_z = [z * scale for z in endpoints]
                 parallel_manifolds.extend(
                     [
-                        ((*short_end, *long_end, -0.01 * scale), expected_z),
-                        ((*long_end, *short_end, -0.01 * scale), expected_z),
+                        ((*short_end, *long_end, -0.01 * scale), expected_z, scale),
+                        ((*long_end, *short_end, -0.01 * scale), expected_z, scale),
                     ]
                 )
+
+        # The short shaft is completely inside the projected long shaft.
+        wide_ratio_a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.05, 1.0)
+        wide_ratio_b = ([0.12, 0.0, 0.0], [0.0, 0.0, 1.0], 0.08, 1.0e7)
+        wide_ratio_tip = ([0.12, 0.0, 1.0e7], [0.0, 0.0, -1.0], 0.08, 1.0e7)
+        # The short shaft actually overlaps when the long endpoint rounds to its center plus one.
+        partial_a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.05, 1.2)
+        partial_b = ([0.12, 0.0, 1.0e7 + 1.0], [0.0, 0.0, 1.0], 0.08, 1.0e7)
+        # Rotating both axes should not change the overlap.
+        sine, cosine = np.sin(0.2), np.cos(0.2)
+        tilted_a = ([0.0, 0.0, 0.0], [0.0, sine, cosine], 0.05, 0.01)
+        tilted_b = ([0.12, 0.5 * sine, 0.5 * cosine], [0.0, sine, cosine], 0.08, 0.5)
+        scaled_dir_a = ([0.0, 0.0, 0.0], [0.0, 0.0, 2.0], 0.05, 0.125)
+        scaled_dir_b = ([0.12, 0.0, 0.0], [0.0, 0.0, -0.5], 0.08, 1.0)
+        parallel_manifolds.extend(
+            [
+                ((*wide_ratio_a, *wide_ratio_b, -0.01), [-1.0, 1.0], 1.0),
+                ((*wide_ratio_b, *wide_ratio_a, -0.01), [-1.0, 1.0], 1.0),
+                ((*wide_ratio_a, *wide_ratio_tip, -0.01), [0.0, 1.0], 1.0),
+                ((*wide_ratio_tip, *wide_ratio_a, -0.01), [0.0, 1.0], 1.0),
+                ((*partial_a, *partial_b, -0.01), [1.0, 1.2], 1.0),
+                ((*partial_b, *partial_a, -0.01), [1.0, 1.2], 1.0),
+                ((*tilted_a, *tilted_b, -0.01), [0.0, 0.01 * cosine], 1.0),
+                ((*tilted_b, *tilted_a, -0.01), [0.0, 0.01 * cosine], 1.0),
+                ((*scaled_dir_a, *scaled_dir_b, -0.01), [-0.25, 0.25], 1.0),
+                ((*scaled_dir_b, *scaled_dir_a, -0.01), [-0.25, 0.25], 1.0),
+            ]
+        )
         manifold_start = len(test_cases)
-        test_cases.extend(case for case, _ in parallel_manifolds)
+        test_cases.extend(case for case, _, _ in parallel_manifolds)
 
         cap1_positions = wp.array([wp.vec3(tc[0][0], tc[0][1], tc[0][2]) for tc in test_cases], dtype=wp.vec3)
         cap1_axes = wp.array([wp.vec3(tc[1][0], tc[1][1], tc[1][2]) for tc in test_cases], dtype=wp.vec3)
@@ -882,11 +915,15 @@ class TestCollisionPrimitives(unittest.TestCase):
                 msg=f"Test case {i}: Expected distance {expected_dist:.4f}, got {distances_np[i][0]:.4f}",
             )
 
-        for i, (_, expected_z) in enumerate(parallel_manifolds, start=manifold_start):
+        for i, (_, expected_z, scale) in enumerate(parallel_manifolds, start=manifold_start):
             with self.subTest(case=i):
                 count = len(expected_z)
-                np.testing.assert_allclose(distances_np[i, :count], expected_distances[i], atol=1e-6, rtol=0.0)
-                np.testing.assert_allclose(np.sort(positions_np[i, :count, 2]), expected_z, atol=1e-6, rtol=0.0)
+                distance_atol = 5e-8 * scale
+                position_atol = 1e-7 * scale
+                np.testing.assert_allclose(distances_np[i, :count], expected_distances[i], atol=distance_atol, rtol=0.0)
+                np.testing.assert_allclose(
+                    np.sort(positions_np[i, :count, 2]), expected_z, atol=position_atol, rtol=0.0
+                )
                 if count == 1:
                     self.assertGreater(distances_np[i, 1], 1.0)
 
