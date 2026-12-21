@@ -20,9 +20,9 @@ from ._src.sensors.sensor_imu import (
     SensorIMU,
 )
 
-# Tiled camera sensors
-from ._src.sensors.sensor_tiled_camera import (
-    SensorTiledCamera,
+# Tactile sensors
+from ._src.sensors.sensor_tactile import (
+    SensorTactile,
 )
 
 __all__ = [
@@ -30,5 +30,5 @@ __all__ = [
     "SensorContact",
     "SensorFrameTransform",
     "SensorIMU",
-    "SensorTiledCamera",
+    "SensorTactile",
 ]

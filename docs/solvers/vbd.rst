@@ -99,7 +99,9 @@ Between steps, ``rigid_contact_history=True`` snapshots the solved state of
 every contact at the end of the step (multiplier and normal)
 and restores it onto the matched contacts at the next step's contact refresh:
 the normal multiplier along the new normal and, with ``"latest"`` matching,
-the tangential multiplier projected onto the friction disk. Unmatched contacts
+the tangential multiplier projected onto the friction disk. Both matching modes
+restore torsional and rolling multipliers, projected to the current contact
+frame and torque limits. Unmatched contacts
 start cold, and so does every contact when two detection passes run between
 two steps. Between iterations, a ``RIGID`` slot on the ``ITERATIONS`` schedule
 re-detects inside the iteration loop and replaces the contact set in the
@@ -163,11 +165,171 @@ with the shape values (:ref:`vbd-energy-terms`). The Model Parameters table of
 
 Rigid constraint rows use the compliant ALM formulation: the authored
 stiffness is the physical stiffness of the row and the solver picks the
-metric :math:`\rho` itself (:ref:`vbd-rigid-joints`). The legacy AVBD path,
-deprecated in 1.6, has been removed together with its penalty-ramp controls,
-the hard-contact switch ``rigid_contact_hard``, and the hard/soft joint API
-(``vbd:joint_is_hard``, ``SolverVBD.set_joint_constraint_mode()``, and
-``SolverVBD.JointSlot``).
+metric :math:`\rho` itself (:ref:`vbd-rigid-joints`).
+
+.. _vbd-cable-relaxation:
+
+Cable relaxation
+^^^^^^^^^^^^^^^^
+
+VBD rod joints support experimental relaxation in bending, twist and axial
+stretch; shear retains its elastic response. At a fixed deformation the
+resisting force or moment decays, and under a sustained load the cable creeps.
+The authored row stiffness :math:`k` is the long-time stiffness. Each Maxwell
+branch adds a transient stiffness :math:`k_b`, giving an instantaneous
+stiffness of :math:`k + \sum_b k_b`. One branch with positive :math:`k`,
+zero row damping and no Dahl hysteresis in that mode gives a standard linear
+solid (SLS). At fixed deformation,
+backward Euler multiplies each branch's stress by
+:math:`\tau/(\tau + \Delta t)` per substep, so use a substep short compared
+with the shortest relaxation time you want to resolve. Ordinary row damping
+and Dahl hysteresis act independently.
+
+Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+adding materials or importing USD. The experimental
+:meth:`~newton.ModelBuilder.add_rod_material` method takes four VBD custom
+attributes. Matching slots in ``vbd:rod_material_relaxation_time`` (seconds)
+and ``vbd:rod_material_{bend,twist,stretch}_relaxation_ratio`` define up to
+four branches. For each mode with positive equilibrium stiffness :math:`k`,
+set the ratio to :math:`k_b / k`. Ratios can exceed one.
+Changing :math:`k` scales the branch stiffness with it. For Prony coefficients
+:math:`g_i` given as fractions of the instantaneous stiffness with
+:math:`\sum_j g_j < 1`, use
+:math:`g_i / (1 - \sum_j g_j)`.
+
+A mode with zero equilibrium stiffness has no relaxation. A weak equilibrium
+spring with a large ratio can approximate full relaxation over a short test,
+but the spring still resists deformation after a long hold.
+
+VBD requires equal X and Y bending stiffness and damping, including after edits to
+``model.joint_target_ke`` and ``model.joint_target_kd``. The bending ratio scales
+both transverse directions equally.
+
+This material adds a bending branch with twice the equilibrium stiffness and
+a relaxation time of 0.5 s:
+
+.. code-block:: python
+
+   import warp as wp
+
+   import newton
+
+   builder = newton.ModelBuilder()
+   newton.solvers.SolverVBD.register_custom_attributes(builder)
+   material = builder.add_rod_material(
+       label="cable",
+       custom_attributes={
+           "vbd:rod_material_relaxation_time": (0.5, 0.0, 0.0, 0.0),
+           "vbd:rod_material_bend_relaxation_ratio": (2.0, 0.0, 0.0, 0.0),
+       },
+   )
+   rod = newton.Rod.create_straight(
+       start=wp.vec3(0.0, 0.0, 1.0),
+       direction=wp.vec3(1.0, 0.0, 0.0),
+       length=0.4,
+       segment_count=20,
+       radius=0.0032,
+   )
+   builder.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=1.0e5, bend_stiffness=0.6)
+   builder.color()
+   model = builder.finalize()
+   solver = newton.solvers.SolverVBD(model)
+   state_in, state_out = model.state(), model.state()
+   solver.step(state_in, state_out, None, None, 1.0 / 240.0)
+
+The VBD arrays store one row per material. For example,
+``model.vbd.rod_material_relaxation_time[material]`` holds its four time scales.
+``model.joint_rod_material`` selects a material for each joint (-1 for none).
+Joints that share a material keep independent histories.
+:meth:`~newton.ModelBuilder.add_joint_rod` also accepts ``rod_material_id``.
+
+:meth:`~newton.ModelBuilder.add_usd` reads the same settings from the material
+bound with ``rel material:binding:physics = </CableMaterial>``, at USD default
+time:
+
+.. code-block:: usda
+
+   def Material "CableMaterial" (
+       prepend apiSchemas = ["PhysicsCurvesDeformableMaterialAPI", "NewtonVbdCurvesMaterialAPI"]
+   )
+   {
+       uniform float4 newton:vbd:rod:relaxationTime = (0.5, 0, 0, 0)
+       uniform float4 newton:vbd:rod:bendRelaxationRatio = (2, 0, 0, 0)
+   }
+
+Apply both material APIs. Use ``newton:vbd:rod:twistRelaxationRatio`` or
+``newton:vbd:rod:stretchRelaxationRatio`` for twist or axial stretch.
+With a ``newton-usd-schemas`` release that does not define these properties,
+declare the relaxation properties as ``custom float4``. Author at least one
+valid property to use registered defaults for omitted fields. With zero
+defaults, all-zero coefficients stay in the cable metadata without creating a
+material row. A welded cable uses the first curve's material in
+sorted prim-path order. The importer warns if registered material attributes
+differ across welded curves.
+
+**Live edits and CUDA graphs.** After editing an enabled model, call
+``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
+outside CUDA graph capture. The flag covers shared relaxation coefficients
+and joint bindings. Existing graphs replay with the updated coefficients.
+Rebinding a joint preserves the history in the input State.
+To enable relaxation that was inactive at solver construction,
+create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
+had an active relaxation branch at model finalization, also rebuild the model to
+allocate State history. When relaxation is inactive at construction, VBD
+carries any reserved history forward unchanged. To clear transient stress
+after rebinding or rebuilding, call ``solver.reset_relaxation_history(state)``
+before stepping. The equilibrium spring and rest shape are unchanged.
+When replaying a standalone CUDA graph with an odd number
+of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
+the final substep so the next replay reads the current history.
+
+**State history and restarts.**
+A bound branch reserves the two experimental State attributes when it has a
+positive relaxation time and a positive ratio on a mode with positive equilibrium stiffness.
+``state.vbd.relaxation_history[joint][branch, component]`` (``wp.mat44d``) stores
+the viscous deformation of each branch: components 0 to 3 hold bend x and y
+[dimensionless], twist [rad] and axial extension [m].
+``state.vbd.relaxation_twist_reference`` stores the previous principal twist angle
+[rad] of each joint. Both fields default to zero. Register VBD on the builder
+that imports the file to ignore file-authored history. For active relaxation,
+seed individual joints on the corresponding ``model.vbd`` arrays after
+finalization and before creating States. Finalization
+rejects per-joint builder values, including rows from merged builders.
+With the default history and bending relaxation,
+a curved rod built with ``rest_straight=True`` starts with loaded
+transient bend springs. For a cable already relaxed in a deformed pose, set
+the pose and call ``solver.reset_relaxation_history(state, world_mask=mask)`` before
+stepping. In standalone VBD, restore history with ``state.assign(source)`` only
+when both States have the same array layout. Restore after any
+:meth:`~newton.solvers.SolverVBD.reset` and before the first step of a rebuilt solver.
+A new solver starts with fresh constraint multipliers and Dahl history, which can
+change the subsequent trajectory. To track twist across :math:`\pm\pi`, keep
+each joint's twist change safely below half a turn between sampled poses and
+within each step. Near half a turn, float32 rounding can reverse the inferred
+direction. The equilibrium twist spring uses the principal angle.
+
+**Precision.** History uses float64 to retain small changes under preload.
+The body solve uses float32. VBD rejects a relaxing mode if the reciprocal
+of its instantaneous stiffness would be subnormal in float32, because CUDA
+fast math can round it to zero. This check applies per joint. Several stiff
+joints on one body or large rotations can still cause overflow. On CUDA,
+high combined stiffness can suppress a correction even when the pose stays
+finite.
+
+Elastic and relaxing rods can lose precision at different stiffnesses. A
+stiff bend on a light body with free twist can produce non-finite poses.
+If shear stiffness greatly exceeds stretch stiffness, a rotated rod can
+lose axial accuracy or diverge. A smaller timestep can help in these two
+cases.
+
+**Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
+for shared rod materials. Partial views and views that disable bound joints are
+unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled`,
+:class:`~newton.solvers.experimental.coupled.SolverCoupledProxy` and
+:class:`~newton.solvers.experimental.coupled.SolverCoupledADMM` reject models
+that define a shared rod material, even if no joint uses it.
+
+See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
 
 Scene-authored settings
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -293,13 +455,12 @@ Key Constructor Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The constructor has three groups. Common: ``iterations``, ``friction_epsilon``,
-``soft_contact_damping_bidirectional``, ``dat_conservative_bound_relaxation``,
+``dat_conservative_bound_relaxation``,
 ``integrate_with_external_rigid_solver``, and ``collision_pipeline`` with
 ``collision_frequency_type`` and ``collision_frequency``. ``particle_*``:
 self-contact on or off, margin and gap, the candidate buffer sizes, the
-topological and rest-shape filters, and the tile solve. ``rigid_*``: the
-ALM stabilization and retention factors, body-body
-contact history and two-sided damping (``rigid_contact_damping_bidirectional``),
+topological and rest-shape filters, and the tile solve. ``rigid_*``: body-body
+contact history,
 the per-body contact list capacities, the rigid-soft barrier law and DAT, and
 the structural joint stiffness and damping. Defaults and exact
 semantics are in :class:`~newton.solvers.SolverVBD`; recommended values for
@@ -388,16 +549,76 @@ of one colour can be in contact; they then update in Jacobi fashion. The
 update is Gauss-Seidel across colours and Jacobi inside a colour. Rigid blocks
 are solved before particle blocks in every iteration.
 
+The particle iteration normally starts at the inertial target
+:math:`\mathbf{y} = \mathbf{x} + h\,\mathbf{v} + h^2\,\mathbf{a}`, where
+:math:`\mathbf{a}` is gravity plus the external force divided by the mass.
+For a particle resting on an incline this guess penetrates the surface.
+At low iteration counts, correcting the penetration against friction can
+distort the steady sliding speed.
+
+With ``particle_contact_initialization=True``, the solver predicts an
+initial displacement from current self-contact pairs and contacts with
+static and kinematic shapes. With ``integrate_with_external_rigid_solver=True``,
+the predictor also uses the motion of dynamic bodies prescribed by the
+input and output poses. Each row uses its signed gap, contact normal,
+inverse masses, local stiffness and the regularized Coulomb friction law.
+For kinematic particles, the gap already accounts for the target positions.
+The predictor uses their tangential travel during the step to compute slip
+and keeps their inverse masses at zero.
+For example, a single particle of mass :math:`m` with predicted normal
+displacement :math:`u` toward a stationary plane (negative for approach)
+and signed gap :math:`g` has an implicit normal correction of
+:math:`\max(0, -(g+u)/(1 + m/(k h^2)))` for quadratic stiffness :math:`k`,
+capped at :math:`\max(0, -u)` as described below.
+For a barrier, the predictor uses the local gradient and curvature.
+Self-contact rows distribute opposite impulses to the two features.
+
+At a rigid support, tension in a draped sheet can balance an existing
+compression. The predictor cannot see that tension. To avoid unloading
+the contact prematurely, it limits the normal correction to
+:math:`\max(0, -u)` in the surface frame. This can stop approach while
+preserving separating motion. The friction limit uses the normal load
+at the resulting gap. The full VBD solve determines how much compression
+is released. With few iterations, load transmitted through the cloth can
+still cause excess slip, especially at an edge. Cloth can also stay on
+an opening gripper for longer than in a converged solve. In the Franka
+cloth example with five iterations, one release took about 3 s instead of
+about 0.6 s. Compare the slip and the release with a higher iteration count
+when tuning a drape or grasp.
+
+The predictor performs four relaxed Jacobi sweeps, or 32 with self-contact
+to propagate support between layers. It stores 80 bytes for each
+self-contact candidate slot and each soft-contact slot. With self-contact
+this is about ten times the detector's candidate storage, for example
+about 75 MB for a 65×65 grid with the default buffer sizes. The full VBD iterations handle elasticity,
+springs, attachments, damping and two-way rigid dynamics. The inertial
+target and objective are unchanged. No support estimate carries over
+between steps. Without a contact or with zero iterations, particles start
+at the inertial target. The usual DAT limits still apply.
+
+For CUDA graphs, enable the option in the constructor or run an uncaptured
+step after enabling it. If the contact buffers grow, run an uncaptured step
+with the new capacity before capture. The solver raises ``RuntimeError`` if
+it would need to allocate predictor storage during capture.
+
+The extra sweeps can be costly for small scenes. In five-iteration cloth
+benchmarks on an NVIDIA L40 with CUDA graphs, enabling the predictor
+added about 12–15% to the step time of a sheet on the ground and about
+22–29% with self-contact. Without graph capture, a 32×32 grid with
+self-contact took about 29% longer. Measure with your own contact
+workload before enabling the option.
+
 The real call tree, with the control flow written out:
 
 .. code-block:: text
 
    SolverVBD.step(state_in, state_out, control, contacts, dt)
      _initialize_rigid_bodies   -> forward_step_rigid_bodies   (predicted poses)
-     _initialize_particles      -> forward_step                (predicted positions y)
+     _initialize_particles      -> forward_step                (inertial target y)
+                                -> optional contact prediction, then DAT
      _initialize_particle_body_attachments -> step_particle_body_attachment_lambda_rho
                                 (attachment rho from the endpoints' support; retained
-                                 multipliers scaled by rigid_avbd_gamma)
+                                 multipliers scaled by 0.999 by default)
      collision detection (default: self-contact before and after this initialization;
                           rigid contacts before it only, or before and after it with rigid-soft DAT)
      for iteration in range(iterations):
@@ -475,10 +696,7 @@ as compliant augmented-Lagrangian (ALM) rows. A row has a residual :math:`C`,
 a material stiffness :math:`k`, an internal metric :math:`\rho` that the solver
 sets when it initialises the row (once per step for joints, at every rigid
 contact detection for body-body contacts), and a multiplier :math:`\lambda`.
-With ``rigid_avbd_alpha`` above zero the residual is stabilised to
-:math:`C - \alpha C_0`; the default under compliant ALM is zero, and the
-formulas below use that default. Its force along the row and the dual update
-after every iteration are
+The force along the row and the dual update after every iteration are
 
 .. math::
 
@@ -494,7 +712,7 @@ and :math:`k_{\text{eff}}` enters the Hessian blocks through the row's
 Jacobian. A bilateral row keeps the full force. A unilateral row keeps only
 the admissible sign: for contact :math:`f_n = \max(f, 0)` and
 :math:`\lambda_n \leftarrow \max(\,\cdot\,, 0)`. Joint multipliers persist
-across steps, scaled by ``rigid_avbd_gamma`` (0.999); body-body contacts
+across steps, scaled by 0.999 per step by default; body-body contacts
 restart theirs at zero unless ``rigid_contact_history=True``.
 
 *Joints* (``evaluate_joint_force_hessian``). The structural rows of a joint
@@ -590,9 +808,10 @@ Each energy term depends on a few blocks and on model parameters:
      - ``compute_projected_isotropic_friction``
    * - Body-body contact, with friction and damping
      - two shapes, on two rigid bodies or on a rigid body and a static shape
-     - shape :attr:`~newton.ModelBuilder.ShapeConfig.ke`, :attr:`~newton.ModelBuilder.ShapeConfig.kd`, :attr:`~newton.ModelBuilder.ShapeConfig.mu` averaged over the pair; shape radius and
+     - shape :attr:`~newton.ModelBuilder.ShapeConfig.ke`, :attr:`~newton.ModelBuilder.ShapeConfig.kd`, :attr:`~newton.ModelBuilder.ShapeConfig.mu`,
+       :attr:`~newton.ModelBuilder.ShapeConfig.mu_torsional` and :attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling`, combined over the pair; shape radius and
        :attr:`~newton.ModelBuilder.ShapeConfig.margin`
-     - ``evaluate_rigid_contact_from_collision``, ``update_duals_body_body_contacts``
+     - ``accumulate_body_body_contacts_per_body``, ``update_duals_body_body_contacts``
    * - Particle-body attachments
      - a particle and a point fixed on a body
      - attachment stiffness (finite: compliant; infinite: hard limit, damping
@@ -649,10 +868,11 @@ like :attr:`tri_kd <newton.Model.tri_materials>`. In both Neo-Hookean terms the 
 Lamé parameters; the kernels convert them to the Neo-Hookean parameters, which
 is why :math:`\lambda_{\text{NH}}` carries the extra :math:`\mu`.
 
-**Contact** is three different terms, one per contact kind. They share the
-friction smoothing length :math:`\epsilon_u = \mathtt{friction\_epsilon}\, h`
-and nothing else: each kind has its own distance, its own stiffness and its
-own law.
+**Contact** is three different terms, one per contact kind: each kind has its
+own distance, its own stiffness and its own law. For self-contact and
+rigid-soft contact, the friction smoothing length is
+:math:`\epsilon_u = \mathtt{friction\_epsilon}\, h`; compliant-ALM body-body
+friction is a Coulomb projection and does not use it.
 
 *Self-contact* acts between a vertex and a triangle, or between two edges, of
 one particle system (``accumulate_self_contact_force_and_hessian``). The
@@ -697,10 +917,8 @@ stability. Damping (``damp_collision``) acts on the gap rate :math:`\dot d =
 :math:`d_{\text{prev}}` is the distance at the substep-start positions from its own
 closest point, so a rigid motion of the pair gives :math:`\dot d = 0`. The force is
 :math:`\mathbf{f}_d = -\mathtt{soft\_contact\_kd}\;\dot d\,\mathbf{n}` with the
-Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By default
-(``soft_contact_damping_bidirectional=True``) it acts while the gap closes and
-while it opens. ``soft_contact_damping_bidirectional=False`` keeps
-closing-only damping, which leaves a separating pair undamped.
+Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. Damping
+acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
@@ -718,13 +936,22 @@ and :math:`\mu = \sqrt{\mathtt{soft\_contact\_mu}\;\mathtt{mu}_{\text{shape}}}`.
 The normal law is the plain
 quadratic penalty :math:`E = \tfrac{k}{2}(r - d)^2` for :math:`d < r`;
 ``rigid_soft_contact_use_log_barrier=True`` switches it to the self-contact
-barrier law. Damping and friction have the same form as for self-contact,
-written in world space (``compute_projected_isotropic_friction``): the damping force
-:math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
-\mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts in both directions by default, or only while the
-point approaches the shape with
-``soft_contact_damping_bidirectional=False``, and the friction force is :math:`-\mu\, f_n\,
+barrier law. The normal damper acts on the compression gained after touch.
+With current penetration :math:`C = r - d` and signed substep-start
+penetration :math:`C_{\text{start}} = C + \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}`,
+where :math:`\Delta\mathbf{x}_{\text{rel}}` is the point's displacement relative
+to the shape over the substep, the damping stroke is
+
+.. math::
+
+   \Delta C_d = \max\!\big(C - \max(C_{\text{start}}, 0),\, 0\big).
+
+The damping force is :math:`k_d\,(\Delta C_d/h)\,\mathbf{n}`. If the contact
+starts separated, the stroke excludes the motion that closes the initial gap.
+If the contact is already touching, the damper still uses the full closing
+displacement. Self-contact damping continues to use the gap rate described above.
+
+The friction force (``compute_projected_isotropic_friction``) is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
@@ -763,7 +990,10 @@ internal metric that the solver sets every step from the pair's inverse
 Delassus support over :math:`h^2` plus structural stiffness; the user does not set :math:`\rho_n`. The
 force acts along :math:`\mathbf{n}` at the support points with the matching
 torques, and the row adds :math:`k_{\text{eff}}\,\mathbf{n}\mathbf{n}^{\mathsf T}`
-to the body Hessians (``evaluate_rigid_contact_from_collision``). After every
+to the body Hessians (``accumulate_body_body_contacts_per_body``). For a
+contact between two dynamic bodies of the same color, the body solve doubles
+every Hessian block of the contact (normal, damping and friction) and leaves
+its forces unchanged, which bounds the two simultaneous corrections. After every
 iteration the multiplier is advanced by the relaxed ascent
 :math:`\lambda_n \leftarrow \max\big(s\,(\lambda_n + \rho_n C),\ 0\big)`
 (``update_duals_body_body_contacts``). At
@@ -771,16 +1001,42 @@ the fixed point :math:`\lambda_n = k\,C` and :math:`f_n = k\,C`: a converged
 resting contact carries its load like a penalty of the material stiffness
 :math:`k`, with the penetration :math:`f_n/k`, while each single iteration
 uses the smaller :math:`k_{\text{eff}}`, which keeps the 6x6 systems well
-conditioned. Friction is a Coulomb bound, not a smooth law: the tangential
+conditioned.
+
+For a verified thin-wall mesh recovery contact, VBD temporarily treats positive
+normal stiffness as infinite. The hard constraint carries the load while
+limiting outward correction per step. Its normal force comes from the hard
+constraint solve, so the finite-stiffness relation :math:`f_n = k\,C` does
+not apply during recovery. The pair-averaged material stiffness applies again
+when collision detection returns the ordinary SDF manifold.
+
+Friction is a Coulomb bound, not a smooth law: the tangential
 force :math:`\rho_t\,\mathbf{u}_t + \boldsymbol{\lambda}_t`, with
 :math:`\mathbf{u}_t` the tangential offset between the two anchored surface
-points and :math:`\rho_t` the tangent metric, is projected onto the disk
-:math:`\lVert\mathbf{f}_t\rVert \le \mu f_n`,
+points and :math:`\rho_t` the tangent metric, a 2D response matrix in the
+contact plane, is projected onto the disk
+:math:`\lVert\mathbf{f}_t\rVert \le \mu f_n` in the inverse response metric,
 and :math:`\boldsymbol{\lambda}_t` is advanced and projected onto the disk of
-radius :math:`\mu\lambda_n` in the same dual step. Damping is
-:math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` while the row
-carries load, only while the bodies approach by default and in both directions
-of the normal relative velocity with ``rigid_contact_damping_bidirectional=True``.
+radius :math:`\mu\lambda_n` in the same dual step. Torsional and rolling
+friction are two further Coulomb bounds on the relative rotation of the two
+bodies: the torque about the normal is clamped to
+:math:`\mu_{\text{tor}} f_n` and the torque in the contact plane is projected
+onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
+:attr:`~newton.ModelBuilder.ShapeConfig.mu_torsional` and
+:attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling` [m], each the geometric
+mean of the two shapes' values, so a zero on either shape removes that
+resistance for the pair. Each bound only acts on contacts whose
+:class:`~newton.ShapeFrictionMode` enables it.
+
+While the row carries load, the normal damping force is
+:math:`k_d\,(\Delta C_d/h)\,\mathbf{n}`, using the same clipped stroke
+:math:`\Delta C_d = \max(C - \max(C_{\text{start}}, 0), 0)` as for rigid-soft
+contact. Both :math:`C` and :math:`C_{\text{start}}` are geometric penetrations
+computed from the support points with the same contact normal and thicknesses.
+Any stabilization offset affects the elastic row and leaves the damping stroke
+unchanged. Contacts already touching at substep start still use the full closing
+displacement, and contacts that start separated are damped only after touch.
+
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step.
@@ -794,7 +1050,7 @@ particle and the opposite force, with its torque, to the body;
 :math:`k` and the metric :math:`\rho` as above. The solver sets :math:`\rho`
 once per step to the row's support, the endpoints' reduced inverse mass over
 :math:`h^2` plus the particle's incident material Hessian, and at the same time
-scales the retained multiplier by ``rigid_avbd_gamma``
+scales the retained multiplier by 0.999 by default
 (``step_particle_body_attachment_lambda_rho``). The multiplier advances once
 per iteration after both primal blocks, :math:`\lambda \leftarrow s\,(\lambda +
 \rho\,C)` (``update_duals_particle_body_attachments``). Infinite stiffness is
@@ -846,9 +1102,17 @@ the signed-distance derivative for rows that start inside the plane's band;
 ``rigid_soft_dat_use_interval_arithmetic`` additionally certifies the sampled
 prefix with interval arithmetic (experimental). Without it, a crossing that
 happens and reverses between two sample points can be missed. Full-surface
-mesh contacts name the exact rigid triangle, edge or vertex through
-:attr:`~newton.Contacts.soft_contact_rigid_indices`; analytic SDF contacts and
+mesh contacts from the default ``"bvh"`` mesh back-end name the exact rigid
+triangle, edge or vertex through
+:attr:`~newton.Contacts.soft_contact_rigid_indices`; analytic SDF contacts,
+mesh contacts from the ``"sdf"`` mesh back-end
+(``CollisionPipeline(rigid_soft_full_surface_mesh_backend="sdf")``), and
 penetration-recovery contacts truncate only their stored rigid surface point.
+The penetration-free guarantee of rigid-soft DAT therefore holds only for mesh
+contacts from the ``"bvh"`` back-end. For analytic shapes and the ``"sdf"``
+mesh back-end the truncation keeps the soft feature apart from that one point
+and does not check the rest of the rigid surface, so new penetrations are not
+ruled out.
 Each body then scales its whole pose update, translation and rotation about
 the centre of mass, by the smallest factor of its contacts
 (``apply_body_truncation_ts``). The radius truncation caps the motion of every
@@ -884,4 +1148,4 @@ Runnable examples using :class:`~newton.solvers.SolverVBD` on GitHub:
 - `VBD-specific examples <https://github.com/newton-physics/newton/tree/main/newton/examples/vbd>`_
   (rigid and soft contacts, grippers, stiff materials)
 - `Multiphysics examples <https://github.com/newton-physics/newton/tree/main/newton/examples/multiphysics>`_
-  (coupling with MuJoCo, XPBD, and MPM)
+  (coupling with MuJoCo, Kamino, XPBD, and MPM)

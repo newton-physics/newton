@@ -221,7 +221,7 @@ To generate a coverage report:
 
         .. code-block:: console
 
-            # append the coverage flags and make sure `coverage[toml]` is installed (it comes in `[dev]`)
+            # append the coverage flags and make sure `coverage` is installed (it comes in `[dev]`)
             python -m newton.tests --coverage --coverage-html htmlcov
 
 The file ``htmlcov/index.html`` can be opened with a web browser to view the coverage report.
@@ -231,9 +231,8 @@ Optional dependencies in tests
 
 The test suite must pass when optional dependencies are not installed, for
 example on platforms without wheels for them; tests that need one skip
-instead. CI runs the suite with only the required dependencies installed, and
-with the ``dev`` extra on Windows ARM64, where several optional dependencies
-have no wheels. To run it without optional dependencies locally:
+instead. CI runs the suite with only the required dependencies installed. To
+run it without optional dependencies locally:
 
 .. code-block:: console
 
@@ -870,6 +869,8 @@ The benchmarks discovered by airspeed velocity are in the ``asv/benchmarks`` dir
 benchmark code from the ``asv/benchmarks`` directory against the code state of the ``main`` branch. Note that
 the benchmark definitions themselves are not checked out from different branches—only the code being
 benchmarked is.
+
+.. _simulation-benchmark-metrics:
 
 Simulation benchmark metrics
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

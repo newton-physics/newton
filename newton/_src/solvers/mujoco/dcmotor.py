@@ -14,6 +14,8 @@ import numpy as np
 
 from ...sim import ModelBuilder
 from .actuators import ActuatorTarget, _add_actuator
+from .constants import _MJCF_ACTUATOR_DEFAULT_TAGS
+from .utils import import_mujoco_module
 
 if TYPE_CHECKING:
     from mujoco import MjsActuator
@@ -52,7 +54,7 @@ def parse_input(value: str | int) -> int:
 def _import_mujoco():
     """Load the native shortcut resolver only when a DC motor is authored/imported."""
     try:
-        import mujoco
+        mujoco = import_mujoco_module()
     except ImportError as exc:
         raise ImportError(
             "Authoring or importing <dcmotor> actuators requires MuJoCo. Install it with `uv pip install 'newton[sim]'`."
@@ -85,7 +87,7 @@ def add_actuator_dcmotor(
 ) -> int:
     """Add a native DC motor controlled through ``control.mujoco.ctrl``.
 
-    Requires the optional ``mujoco`` package (included in ``newton[sim]``),
+    Requires the optional ``mujoco-core`` package (included in ``newton[sim]``),
     but not MuJoCo-Warp. Native MuJoCo resolves the electrical and controller
     parameters; these are construction-time properties, not runtime-editable
     general-actuator gains. No model is compiled by this helper. Parameter
@@ -118,13 +120,12 @@ def add_actuator_dcmotor(
             Other signatures raise :class:`NotImplementedError`.
         gear: Native transmission gear, padded to six values. Ball/free joints
             require explicit native gear as described in :class:`ActuatorTarget`.
-            With nonzero damping on the Warp backend, gear must match across
-            replicated worlds and cannot change after solver construction.
-        damping: Coefficients of ``-d0*v - d1*abs(v)*v - d2*v**3`` in actuator
-            velocity ``v``. Coefficient ``dn`` has units [N·m·(s/rad)^(n+1)]
+        damping: Coefficients of the passive force
+            ``-gear**2 * (d0*v + d1*abs(v)*v + d2*v**3)`` on the driven joint
+            or tendon, with ``v`` its velocity and a scalar ``gear``.
+            Coefficient ``dn`` has units [N·m·(s/rad)^(n+1)]
             for angular transmissions or [N·(s/m)^(n+1)] for linear ones.
         armature: Passive rotor inertia [kg·m² or kg for linear transmissions].
-            Currently supported only by native MuJoCo.
         ctrlrange: Optional two-value control range: voltage [V], position
             [m or rad], or velocity [m/s or rad/s], in actuator coordinates.
         ctrllimited: Control-limit tri-state (false, true, or auto).
@@ -185,57 +186,57 @@ def add_actuator_dcmotor(
     )
 
 
-def resolve_mjcf_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
+def resolve_native_mjcf_parameters(
+    root: ET.Element, current_limit_defaults: dict[ET.Element, str | None]
+) -> dict[ET.Element, dict[str, str]]:
     """Resolve shortcuts and inherited defaults into attributes for the MJCF importer."""
     motors = root.findall("actuator/dcmotor")
-    if not motors:
+    if not motors and not current_limit_defaults:
         return {}
     mujoco = _import_mujoco()
 
     # Resolve native shortcuts without compiling a model or loading geometry/assets.
     spec = mujoco.MjSpec.from_string(_actuator_only_xml(root, motors))
-    return {motor: _parameter_attributes(actuator) for motor, actuator in zip(motors, spec.actuators, strict=True)}
+    parameters = {
+        motor: _parameter_attributes(actuator) for motor, actuator in zip(motors, spec.actuators, strict=True)
+    }
+    for motor, name in current_limit_defaults.items():
+        default = spec.default if name is None else spec.find_default(name)
+        parameters[motor] = _force_limits(default.actuator)
+    return parameters
 
 
 def _actuator_only_xml(root: ET.Element, motors: list[ET.Element]) -> str:
     """Preserve default hierarchy and shortcut order while excluding unrelated content."""
     native_root = ET.Element("mujoco")
-    actuator_tags = {
-        "general",
-        "motor",
-        "position",
-        "velocity",
-        "intvelocity",
-        "damper",
-        "cylinder",
-        "muscle",
-        "adhesion",
-        "dcmotor",
-        "orientation",
-        "pid",
-    }
     # Defaults inherit compiled values, not the original XML vectors.
     for default in root.findall("default"):
         copied = deepcopy(default)
         for node in copied.iter("default"):
             for child in list(node):
-                if child.tag != "default" and child.tag not in actuator_tags:
+                if child.tag != "default" and child.tag not in _MJCF_ACTUATOR_DEFAULT_TAGS:
                     node.remove(child)
         native_root.append(copied)
     ET.SubElement(native_root, "actuator").extend(deepcopy(motor) for motor in motors)
     return ET.tostring(native_root, encoding="unicode")
 
 
+def _force_limits(actuator: MjsActuator) -> dict[str, str]:
+    return {
+        "forcerange": " ".join(str(value) for value in actuator.forcerange),
+        "forcelimited": {0: "false", 1: "true", 2: "auto"}[int(actuator.forcelimited)],
+    }
+
+
 def _parameter_attributes(actuator: MjsActuator) -> dict[str, str]:
     """Reuse the importer's normal attribute converters for resolved native parameters."""
-    values = {}
+    values = _force_limits(actuator)
     for name in (
         "gainprm",
         "biasprm",
         "dynprm",
         "gear",
         "ctrlrange",
-        "forcerange",
         "actrange",
         "lengthrange",
         "damping",
@@ -243,7 +244,7 @@ def _parameter_attributes(actuator: MjsActuator) -> dict[str, str]:
         values[name] = " ".join(str(value) for value in getattr(actuator, name))
     for name in ("dyntype", "gaintype", "biastype", "actdim"):
         values[name] = str(int(getattr(actuator, name)))
-    for name in ("ctrllimited", "forcelimited", "actlimited"):
+    for name in ("ctrllimited", "actlimited"):
         values[name] = {0: "false", 1: "true", 2: "auto"}[int(getattr(actuator, name))]
     for name in ("cranklength", "armature"):
         values[name] = str(getattr(actuator, name))
@@ -280,8 +281,7 @@ def _require_matching_worlds(values: np.ndarray, description: str) -> None:
     mismatches = np.flatnonzero(np.any(differences, axis=1))
     if mismatches.size:
         raise ValueError(
-            f"SolverMuJoCo with separate_worlds=True requires {description}; "
-            f"world {mismatches[0] + 1} differs from world 0."
+            f"SolverMuJoCo requires {description} across worlds; world {mismatches[0] + 1} differs from world 0."
         )
 
 

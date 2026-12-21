@@ -732,47 +732,6 @@ def eval_fk(
     )
 
 
-@wp.kernel
-def compute_shape_world_transforms(
-    shape_transform: wp.array[wp.transform],
-    shape_body: wp.array[int],
-    body_q: wp.array[wp.transform],
-    # outputs
-    shape_world_transform: wp.array[wp.transform],
-):
-    """Compute world-space transforms for shapes by concatenating local shape
-    transforms with body transforms.
-
-    Args:
-        shape_transform: Local shape transforms in body frame,
-            shape [shape_count, 7]
-        shape_body: Body index for each shape, shape [shape_count]
-        body_q: Body transforms in world frame, shape [body_count, 7]
-        shape_world_transform: Output world transforms for shapes,
-            shape [shape_count, 7]
-    """
-    shape_idx = wp.tid()
-
-    # Get the local shape transform
-    X_bs = shape_transform[shape_idx]
-
-    # Get the body index for this shape
-    body_idx = shape_body[shape_idx]
-
-    # If shape is attached to a body (body_idx >= 0), concatenate transforms
-    if body_idx >= 0:
-        # Get the body transform in world space
-        X_wb = body_q[body_idx]
-
-        # Concatenate: world_transform = body_transform * shape_transform
-        X_ws = wp.transform_multiply(X_wb, X_bs)
-        shape_world_transform[shape_idx] = X_ws
-    else:
-        # Shape is not attached to a body (static shape), use local
-        # transform as world transform
-        shape_world_transform[shape_idx] = X_bs
-
-
 @wp.func
 def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, axis: wp.vec3):
     """
@@ -795,6 +754,20 @@ def reconstruct_angular_q_qd(q_pc: wp.quat, w_err: wp.vec3, X_wp: wp.transform, 
     return q, qd
 
 
+@wp.func
+def wrap_hinge_angle(angle: float, limit_lower: float, limit_upper: float) -> float:
+    """Return ``angle + 2*pi*k`` within pi of the middle of a limit range narrower than ``2*pi``.
+
+    A relative rotation fixes a hinge angle only modulo ``2*pi``. Angles of joints with wider or no limits are
+    returned unchanged.
+    """
+    if limit_upper - limit_lower >= 2.0 * wp.pi:
+        return angle
+    two_pi = 2.0 * wp.pi
+    middle = 0.5 * (limit_lower + limit_upper)
+    return angle + two_pi * wp.floor((middle - angle + wp.pi) / two_pi)
+
+
 @wp.kernel
 def eval_articulation_ik(
     articulation_start: wp.array[int],
@@ -814,6 +787,8 @@ def eval_articulation_ik(
     joint_dof_dim: wp.array2d[int],
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
     body_flags: wp.array[wp.int32],
     body_flag_filter: int,
     joint_q: wp.array[float],
@@ -915,6 +890,7 @@ def eval_articulation_ik(
         q_pc = wp.quat_inverse(q_p) * q_c
 
         q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, axis)
+        q = wrap_hinge_angle(q, joint_limit_lower[qd_start], joint_limit_upper[qd_start])
 
         joint_q[q_start] = q
         joint_qd[qd_start] = qd
@@ -971,7 +947,7 @@ def eval_articulation_ik(
 
     if type == JointType.D6:
         x_err_c = wp.quat_rotate_inv(q_p, x_err)
-        v_err_c = wp.quat_rotate_inv(q_p, v_err)
+        v_err_c = wp.quat_rotate_inv(q_p, v_err - wp.cross(w_p, x_err))
         if lin_axis_count > 0:
             axis = joint_axis[qd_start + 0]
             joint_q[q_start + 0] = wp.dot(x_err_c, axis)
@@ -988,9 +964,10 @@ def eval_articulation_ik(
             joint_qd[qd_start + 2] = wp.dot(v_err_c, axis)
 
         if ang_axis_count == 1:
-            axis = joint_axis[qd_start]
+            ang_idx = qd_start + lin_axis_count
             q_pc = wp.quat_inverse(q_p) * q_c
-            q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, joint_axis[qd_start + lin_axis_count])
+            q, qd = reconstruct_angular_q_qd(q_pc, w_err, X_wpj, joint_axis[ang_idx])
+            q = wrap_hinge_angle(q, joint_limit_lower[ang_idx], joint_limit_upper[ang_idx])
             joint_q[q_start + lin_axis_count] = q
             joint_qd[qd_start + lin_axis_count] = qd
 
@@ -1034,7 +1011,9 @@ def eval_ik(
     The input :attr:`State.body_qd` is interpreted using Newton's public body-twist
     convention ``(v_com_world, omega_world)``. For FREE, DISTANCE, and ROD joints,
     the recovered ``joint_qd`` linear entries are referenced at the child COM
-    and expressed in the joint parent frame.
+    and expressed in the joint parent frame. The angle of a revolute joint, or
+    of a D6 joint with one angular axis, whose limit range is narrower than
+    ``2*pi`` is reported within pi of the middle of that range.
 
     Args:
         model: The model to evaluate.
@@ -1082,6 +1061,8 @@ def eval_ik(
             model.joint_dof_dim,
             model.joint_q_start,
             model.joint_qd_start,
+            model.joint_limit_lower,
+            model.joint_limit_upper,
             model.body_flags,
             body_flag_filter,
         ],
@@ -1436,38 +1417,6 @@ def eval_jacobian(
     return J
 
 
-@wp.func
-def transform_spatial_inertia(t: wp.transform, I: wp.spatial_matrix):
-    """Transform a spatial inertia tensor to a new coordinate frame.
-
-    Note: This is duplicated from featherstone/kernels.py to avoid circular imports.
-    """
-    t_inv = wp.transform_inverse(t)
-
-    q = wp.transform_get_rotation(t_inv)
-    p = wp.transform_get_translation(t_inv)
-
-    r1 = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-    r2 = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
-    r3 = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
-
-    R = wp.matrix_from_cols(r1, r2, r3)
-    S = wp.skew(p) @ R
-
-    # fmt: off
-    T = wp.spatial_matrix(
-        R[0, 0], R[0, 1], R[0, 2], S[0, 0], S[0, 1], S[0, 2],
-        R[1, 0], R[1, 1], R[1, 2], S[1, 0], S[1, 1], S[1, 2],
-        R[2, 0], R[2, 1], R[2, 2], S[2, 0], S[2, 1], S[2, 2],
-        0.0, 0.0, 0.0, R[0, 0], R[0, 1], R[0, 2],
-        0.0, 0.0, 0.0, R[1, 0], R[1, 1], R[1, 2],
-        0.0, 0.0, 0.0, R[2, 0], R[2, 1], R[2, 2],
-    )
-    # fmt: on
-
-    return wp.mul(wp.mul(wp.transpose(T), I), T)
-
-
 @wp.kernel
 def compute_body_spatial_inertia(
     body_inertia: wp.array[wp.mat33],
@@ -1553,15 +1502,21 @@ def eval_articulation_mass_matrix(
 
         # Compute contribution from this link: H += J_i^T * I_i * J_i
         for dof_i in range(articulation_dof_count):
+            J_col = wp.spatial_vector(
+                J[art_idx, row_start + 0, dof_i],
+                J[art_idx, row_start + 1, dof_i],
+                J[art_idx, row_start + 2, dof_i],
+                J[art_idx, row_start + 3, dof_i],
+                J[art_idx, row_start + 4, dof_i],
+                J[art_idx, row_start + 5, dof_i],
+            )
+            # Row dof_i of J_i^T * I_i, shared by every dof_j
+            JI_row = wp.transpose(I_s) * J_col
+
             for dof_j in range(articulation_dof_count):
                 sum_val = float(0.0)
-
-                # J_i^T * I_i * J_j (for the 6 rows of this link)
-                for k in range(6):
-                    for l in range(6):
-                        J_ik = J[art_idx, row_start + k, dof_i]
-                        J_jl = J[art_idx, row_start + l, dof_j]
-                        sum_val += J_ik * I_s[k, l] * J_jl
+                for l in range(6):
+                    sum_val += JI_row[l] * J[art_idx, row_start + l, dof_j]
 
                 H[art_idx, dof_i, dof_j] = H[art_idx, dof_i, dof_j] + sum_val
 
