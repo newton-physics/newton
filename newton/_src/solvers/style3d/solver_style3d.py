@@ -624,9 +624,12 @@ class SolverStyle3D(SolverBase):
         world_mask: wp.array[wp.bool] | None = None,
         flags: StateFlags | int | None = None,
     ) -> None:
-        """Discard affine history for selected bodies without modifying the supplied state."""
+        """Discard affine history for the selected worlds, regardless of ``flags``.
+
+        The supplied ``state`` is left unchanged.
+        """
         world_mask = self._normalize_reset_world_mask(world_mask)
-        if self._affine_body is None or (flags is not None and not (flags & StateFlags.BODY)):
+        if self._affine_body is None:
             return
         if world_mask is None:
             self._affine_body._last_body_q.zero_()

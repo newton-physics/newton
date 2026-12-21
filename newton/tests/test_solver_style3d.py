@@ -3025,12 +3025,17 @@ def test_affine_body_state_conversion(test, device):
     # A new force changes the inertial target even on a cache hit.
     state_out.body_f.assign(forces)
     expected_center = solved[0] + dt * (velocities[0, :3] + dt * forces[0, :3] / model.body_mass.numpy()[0])
-    for change in ("body_q", "body_qd", "reset", "inertia"):
+    world_mask = wp.array([True, False], dtype=bool, device=device)
+    for change in ("body_q", "body_qd", "reset", "reset_flags_zero", "inertia"):
         with test.subTest(change=change):
             x.assign(solved)
             affine_body.from_internal_state(state_in, state_out, x, v, dt)
-            if change == "reset":
-                solver.reset(state_out, world_mask=wp.array([True, False], dtype=bool, device=device))
+            if change in ("reset", "reset_flags_zero"):
+                pose_before = state_out.body_q.numpy().copy()
+                velocity_before = state_out.body_qd.numpy().copy()
+                solver.reset(state_out, world_mask=world_mask, flags=0 if change == "reset_flags_zero" else None)
+                np.testing.assert_array_equal(state_out.body_q.numpy(), pose_before)
+                np.testing.assert_array_equal(state_out.body_qd.numpy(), velocity_before)
             elif change == "inertia":
                 solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
             else:
