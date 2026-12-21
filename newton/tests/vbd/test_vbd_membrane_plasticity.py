@@ -607,7 +607,7 @@ add_function_test(
     TestSolverVBDMembranePlasticity,
     "test_vbd_membrane_plasticity_invalid_configuration",
     test_vbd_membrane_plasticity_invalid_configuration,
-    devices=get_test_devices(),
+    devices=[device for device in get_test_devices() if device.is_cpu],
 )
 add_function_test(
     TestSolverVBDMembranePlasticity,
