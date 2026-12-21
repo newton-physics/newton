@@ -5075,8 +5075,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Active welds per world that njmax has rows for, or None if unbounded.
         self._kinematic_weld_capacity: int | None = None
         self._jnt_mocap: wp.array[wp.int32] | None = None
-        self._plane_fixed_body_ids: wp.array[wp.int32] | None = None
-        self._plane_fixed_joints: wp.array2d[wp.int32] | None = None
+        self._jointless_body_ids: wp.array[wp.int32] | None = None
+        self._jointless_body_joints: wp.array2d[wp.int32] | None = None
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
         # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
         self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
@@ -10333,15 +10333,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             # Every body attached by a fixed joint can have per-world joint frames.
             # Mocap roots are already updated from their joint state.
-            plane_fixed_joints = jointless_bodies
-            if plane_fixed_joints:
-                body_ids = [body_mapping[body] for body in plane_fixed_joints]
-                template_joints = np.asarray(list(plane_fixed_joints.values()), dtype=np.int32)
+            if jointless_bodies:
+                body_ids = [body_mapping[body] for body in jointless_bodies]
+                template_joints = np.asarray(list(jointless_bodies.values()), dtype=np.int32)
                 if separate_worlds:
                     template_joints %= joints_per_world
                 joint_ids = self._tile_world_mapping(template_joints, nworld, joints_per_world)
-                self._plane_fixed_body_ids = wp.array(body_ids, dtype=wp.int32, device=model.device)
-                self._plane_fixed_joints = wp.array(joint_ids, dtype=wp.int32, device=model.device)
+                self._jointless_body_ids = wp.array(body_ids, dtype=wp.int32, device=model.device)
+                self._jointless_body_joints = wp.array(joint_ids, dtype=wp.int32, device=model.device)
 
             # Map each Newton DOF to the child body of its parent joint.
             # This is used to apply kinematic body flags to MuJoCo dof_armature.
@@ -11679,13 +11678,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
             self._update_mjc_data(data, self.model, write_state=False)
 
-        if self._plane_fixed_joints is not None:
+        if self._jointless_body_joints is not None:
             wp.launch(
                 update_jointless_body_transforms_kernel,
-                dim=self._plane_fixed_joints.shape,
+                dim=self._jointless_body_joints.shape,
                 inputs=[
-                    self._plane_fixed_body_ids,
-                    self._plane_fixed_joints,
+                    self._jointless_body_ids,
+                    self._jointless_body_joints,
                     self.model.joint_X_p,
                     self.model.joint_X_c,
                 ],
@@ -11724,7 +11723,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.use_mujoco_cpu:
                 for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
                     getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
-        elif self._plane_fixed_joints is not None and self.use_mujoco_cpu:
+        elif self._jointless_body_joints is not None and self.use_mujoco_cpu:
             self.mj_model.body_pos[:] = self.mjw_model.body_pos.numpy()[0]
             self.mj_model.body_quat[:] = self.mjw_model.body_quat.numpy()[0]
 
