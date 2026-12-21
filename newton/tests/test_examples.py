@@ -42,6 +42,7 @@ from newton.tests.test_viewer_get_frame import _make_headless_viewer_gl_or_skip
 from newton.tests.unittest_utils import (
     ASSET_CACHE_REFRESH_OUTPUT_RE,
     INFO_LOG_PREFIX_RE,
+    MODULE_LOAD_OUTPUT_RE,
     MUJOCO_MODULES,
     NEWTON_ASSET_DOWNLOAD_OUTPUT_RE,
     PXR_WORK_THREAD_LIMIT_OUTPUT_RE,
@@ -131,16 +132,12 @@ _MUJOCO_SOLVER_LIMIT_OUTPUT_RE = (
     r"To disable the print warning: m\.opt\.warn_overflow &= ~mjw\.OverflowType\.ITERATIONS "
     r"\(or = 0 for all\)\n?"
 )
-_ANYMAL_MATERIAL_BINDING_WARNING_RE = (
-    r"(?m)(?:^.*Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp "
-    r"-- Found material bindings on prim at path \([^\n]*\) but "
-    r"MaterialBindingAPI is not applied on the prim\n)+"
-)
 _EXAMPLE_ALLOW_OUTPUT_REGEXES = [
     (PXR_WORK_THREAD_LIMIT_OUTPUT_RE, "stderr"),
     (NEWTON_ASSET_DOWNLOAD_OUTPUT_RE, "stdout"),
 ]
 _OutputRegexSpec = str | tuple[str, str]
+_GRAPH_CAPTURE_OUTPUT_RE = INFO_LOG_PREFIX_RE + r"Using graph capture\n?"
 _registered_examples: set[str] = set()
 
 
@@ -149,6 +146,22 @@ def _material_binding_warning_re(prim_root: str) -> str:
     return (
         r"Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp -- Found material bindings on "
         rf"prim at path \({re.escape(prim_root)}/[^\n]+\) but MaterialBindingAPI is not applied on the prim\n?"
+    )
+
+
+def _robot_policy_info_output_re(
+    robot: str,
+    asset_dir: str,
+    num_dofs: int,
+    policy_file: str,
+) -> str:
+    """Match the deterministic startup summary for one robot policy."""
+    return (
+        rf"{INFO_LOG_PREFIX_RE}Selected robot: {re.escape(robot)}\n"
+        rf"(?:{NEWTON_ASSET_DOWNLOAD_OUTPUT_RE})?"
+        rf"{INFO_LOG_PREFIX_RE}Asset directory: [^\n]*[/\\]{re.escape(asset_dir)}\n"
+        rf"{INFO_LOG_PREFIX_RE}Loaded config with {num_dofs} DOFs\n"
+        rf"{INFO_LOG_PREFIX_RE}Loading policy from: [^\n]*[/\\]{re.escape(policy_file)}\n?"
     )
 
 
@@ -388,6 +401,24 @@ def add_example_batch(cls: type, name: str, variants: list[dict[str, Any]]):
 
 
 class TestExampleOutputRegexes(unittest.TestCase):
+    def test_robot_policy_info_output_allows_asset_download(self):
+        """Allow a cold-cache asset download inside the startup summary."""
+        output = (
+            "Selected robot: g1_29dof\n"
+            f"Cloning https://github.com/newton-physics/newton-assets.git (ref: {'0' * 40})...\n"
+            "Successfully downloaded folder to: /tmp/newton-assets/unitree_g1\n"
+            "Asset directory: /tmp/newton-assets/unitree_g1\n"
+            "Loaded config with 43 DOFs\n"
+            "Loading policy from: /tmp/newton-assets/unitree_g1/mjw_g1_29DOF.onnx\n"
+        )
+
+        self.assertIsNotNone(
+            re.fullmatch(
+                _robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"),
+                output,
+            )
+        )
+
     def _run_example_with_stderr(self, stderr: str, allowed_prefix: str) -> unittest.TestResult:
         process_result = subprocess.CompletedProcess(
             args=[sys.executable, "-m", "newton.examples.basic.example_basic_pendulum"],
@@ -862,6 +893,31 @@ add_example_batch(
 )
 add_example_test(
     TestCableExamples,
+    name="vbd.example_cable_viscoelastic_release",
+    devices=test_devices,
+    use_viewer=True,
+    variants=[
+        {
+            "test_suffix": name,
+            # 0.07 s lies on the substep grid and leaves exactly 0.2 s to measure.
+            "test_options": {"num-frames": 54, "release-time": 0.07, **options},
+            "expect_output_regexes": [
+                (
+                    INFO_LOG_PREFIX_RE
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\. "
+                    + rf"{criterion}:[^\n]*\n?",
+                    "stdout",
+                )
+            ],
+        }
+        for name, criterion, options in (
+            ("reference", "Reference motion", {}),
+            ("fast_limit", "Fast relaxation", {"visco-tau": [1e-8, 1e-8]}),
+        )
+    ],
+)
+add_example_test(
+    TestCableExamples,
     name="cable.example_cable_cross_slide_table",
     devices=test_devices,
     use_viewer=True,
@@ -1325,7 +1381,7 @@ add_example_test(
 )
 
 
-class TestRobotPolicyExamples(unittest.TestCase):
+class TestRobotPolicyExamples(NewtonTestCase):
     pass
 
 
@@ -1341,6 +1397,10 @@ add_example_batch(
                 "robot": "g1_29dof",
             },
             "test_options_cpu": {"num-frames": 10},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_29dof", "unitree_g1", 43, "mjw_g1_29DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [(_GRAPH_CAPTURE_OUTPUT_RE, "stdout")],
             "test_suffix": "G1_29dof",
         },
         {
@@ -1350,6 +1410,13 @@ add_example_batch(
                 "num-frames": 500,
                 "robot": "g1_23dof",
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_23dof", "unitree_g1", 37, "mjw_g1_23DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/g1"), "stderr"),
+            ],
             "test_suffix": "G1_23dof",
         },
         {
@@ -1360,6 +1427,13 @@ add_example_batch(
                 "robot": "g1_23dof",
                 "physx": True,
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("g1_23dof", "unitree_g1", 37, "physx_g1_23DOF.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/g1"), "stderr"),
+            ],
             "test_suffix": "G1_23dof_Physx",
         },
         {
@@ -1369,6 +1443,13 @@ add_example_batch(
                 "num-frames": 500,
                 "robot": "anymal",
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("anymal", "anybotics_anymal_c", 12, "mjw_anymal.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/anymal"), "stderr"),
+            ],
             "test_suffix": "Anymal",
         },
         {
@@ -1379,18 +1460,39 @@ add_example_batch(
                 "robot": "anymal",
                 "physx": True,
             },
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("anymal", "anybotics_anymal_c", 12, "physx_anymal.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/anymal"), "stderr"),
+            ],
             "test_suffix": "Anymal_Physx",
         },
         {
             "devices": cuda_test_devices,
             "test_options": {"requires": ("onnx", "warp_nn", "pxr.Usd", *MUJOCO_MODULES)},
             "test_options_cuda": {"num-frames": 500, "robot": "go2"},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("go2", "unitree_go2", 12, "mjw_go2.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/go2_description"), "stderr"),
+            ],
             "test_suffix": "Go2",
         },
         {
             "devices": cuda_test_devices,
             "test_options": {"requires": ("onnx", "warp_nn", "pxr.Usd", *MUJOCO_MODULES)},
             "test_options_cuda": {"num-frames": 500, "robot": "go2", "physx": True},
+            "expect_output_regexes": [
+                (_robot_policy_info_output_re("go2", "unitree_go2", 12, "physx_go2.onnx"), "stdout")
+            ],
+            "allow_output_regexes": [
+                (_GRAPH_CAPTURE_OUTPUT_RE, "stdout"),
+                (_material_binding_warning_re("/go2_description"), "stderr"),
+            ],
             "test_suffix": "Go2_Physx",
         },
     ],
@@ -1468,6 +1570,38 @@ add_example_test(
 
 class TestSteelExamples(NewtonTestCase):
     pass
+
+
+def test_steel_determinism_contact_capacity(test, device):
+    """Check that every arm copy uses the example's contact budget and the default uses automatic sizing."""
+    from newton._src.sim.collide import _estimate_rigid_contact_max  # noqa: PLC0415
+    from newton.examples.steel import example_steel_determinism_arms as arms  # noqa: PLC0415
+    from newton.examples.steel._determinism import DeterminismExample  # noqa: PLC0415
+
+    # Allocation happens before graph capture. A single box avoids downloading the arm meshes.
+    test.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+    with wp.ScopedDevice(device), patch.object(DeterminismExample, "capture"):
+        scene = newton.ModelBuilder()
+        scene.add_shape_box(scene.add_body(), hx=0.1, hy=0.1, hz=0.1)
+        with patch.object(arms, "build_scene", return_value=scene):
+            arms_example = arms.Example(ViewerNull(), args=None)
+        automatic = DeterminismExample(ViewerNull(), scene, {}, (0.0, 0.0, 0.0), {"pos": wp.vec3(0.0)})
+
+        for example in (arms_example, automatic):
+            for copies in example.copies.values():
+                for copy in copies:
+                    expected = 512 if example is arms_example else _estimate_rigid_contact_max(copy.model)
+                    with test.subTest(example=type(example).__name__, layer=copy.layer_id):
+                        test.assertEqual(copy.contacts.rigid_contact_max, expected)
+                        test.assertEqual(copy.solver._friction_patches.capacity, expected)
+
+
+add_function_test(
+    TestSteelExamples,
+    "test_steel_determinism_contact_capacity",
+    test_steel_determinism_contact_capacity,
+    devices=cuda_test_devices,
+)
 
 
 add_example_test(
@@ -1598,7 +1732,7 @@ add_diffsim_example_test(
     test_options_cpu={"num-frames": 1},
     use_viewer=True,
     expect_output_regexes=[(_DIFFSIM_BACKFLIP_GRADIENT_OUTPUT_RE, "stdout")],
-    allow_output_regexes=[(_ANYMAL_MATERIAL_BINDING_WARNING_RE, "stderr")],
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
 )
 
 add_diffsim_example_test(
