@@ -298,9 +298,9 @@ The default contact-reduction layout uses twelve dodecahedral normal bins with
 six footprint slots and one depth slot each, plus 100 spatial depth slots:
 ``12 * 7 + 100 = 184``. Mesh, heightfield, and SDF routes can retain seven
 additional predictive contacts when speculative contacts are enabled.
-Hydroelastic reduction keeps speculative faces in a separate spatial depth
-budget. Disabling reduction exposes the geometry-dependent candidate bounds
-shown above.
+Hydroelastic reduction reserves a separate capacity of 100 rows per pair for speculative
+faces and uses up to 96 of those rows to sample surface direction, separation, and
+position. Disabling reduction exposes the geometry-dependent candidate bounds shown above.
 
 **Common pair guidance**
 

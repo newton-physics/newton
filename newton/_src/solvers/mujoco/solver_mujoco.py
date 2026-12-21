@@ -5420,7 +5420,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._contact_unlimited_solref: wp.array[wp.vec2] | None = None
         # Hydroelastic patch response; see _init_hydroelastic_patch_response.
         self._hydroelastic_shape_enabled: wp.array[bool] | None = None
-        self._hydroelastic_pressure: wp.array[bool] | None = None
         self._converted_contact_set: wp.array[ConvertedContactSet] | None = None
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
         self._mjw_residual_m_qacc: wp.array2d[wp.float32] | None = None
@@ -5530,7 +5529,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
             self._contact_unlimited_solref = wp.zeros(map_size, dtype=wp.vec2, device=self.device)
             if not use_mujoco_cpu:
-                self._init_hydroelastic_patch_response(map_size)
+                self._init_hydroelastic_patch_response()
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
             self._mocap_twist = wp.zeros(
@@ -6219,12 +6218,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
         )
 
-    def _init_hydroelastic_patch_response(self, map_size: int):
-        """Allocate the contact row state of the hydroelastic patch response if the model selects it.
-
-        Args:
-            map_size: Capacity of the contact map, in input contact rows.
-        """
+    def _init_hydroelastic_patch_response(self):
+        """Record which shapes select the hydroelastic patch response."""
         solref_mode = getattr(getattr(self.model, "mujoco", None), "solref_mode", None)
         if solref_mode is None:
             return
@@ -6252,8 +6247,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
             return
         self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
-        # Whether each input row of the converted contact set uses the patch response.
-        self._hydroelastic_pressure = wp.zeros(map_size, dtype=bool, device=self.device)
         self._converted_contact_set = wp.zeros(1, dtype=ConvertedContactSet, device=self.device)
 
     def _invalidate_contact_fast_path(self):
@@ -6434,15 +6427,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         compact_stale = self._compact_stale_contacts or recovery_contacts is not None
         # A stale row can precede an eligible row beyond the solver's capacity.
         launch_dim = contacts.rigid_contact_max if compact_stale else min(contacts.rigid_contact_max, naconmax)
-        if launch_dim > self._contact_tid_to_cid.shape[0]:
+        map_grew = launch_dim > self._contact_tid_to_cid.shape[0]
+        if map_grew:
             if model.device.is_capturing:
                 raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
             self._contact_unlimited_solref = wp.zeros(launch_dim, dtype=wp.vec2, device=model.device)
-            if self._hydroelastic_pressure is not None:
-                # Convert the contact set as a new one, which classifies its rows again.
-                self._hydroelastic_pressure = wp.zeros(launch_dim, dtype=bool, device=model.device)
-                self._converted_contact_set.zero_()
         # Small blocks distribute short contact lists across more SMs. For
         # large capacities, retain the default block size to avoid excessive
         # scheduling work when most reserved contact slots are empty. Limit
@@ -6458,7 +6448,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         #    (root cause unclear; the inner array's id is what works).
         #  - rigid_contact_max: changes the meaning of tid indices.
         contacts_id = id(contacts.contact_generation)
-        if self._last_contacts_id != contacts_id or self._last_rigid_contact_max != contacts.rigid_contact_max:
+        if (
+            map_grew
+            or self._last_contacts_id != contacts_id
+            or self._last_rigid_contact_max != contacts.rigid_contact_max
+        ):
             self._invalidate_contact_fast_path()
             self._last_contacts_id = contacts_id
             self._last_rigid_contact_max = contacts.rigid_contact_max
@@ -6554,7 +6548,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts_id,
                 self._converted_contact_set,
                 self._hydroelastic_shape_enabled,
-                self._hydroelastic_pressure,
                 is_discrete,
                 recovery,
                 self.mjw_model.opt.timestep,

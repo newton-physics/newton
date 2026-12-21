@@ -12,6 +12,8 @@ building on the core ``GlobalContactReducer`` from ``contact_reduction_global.py
   ``agg_force = sum(area * pressure * normal)`` is in physical force units
 - Normal matching: rotates reduced normals to align with aggregate force direction
 - Anchor contact: synthetic contact at center of pressure for moment balance
+- Speculative contacts: preserve triangle area and its first moments in position
+  and separation, so a held patch can engage gradually as the gap closes
 
 **Usage:**
 
@@ -30,7 +32,7 @@ from typing import Any
 
 import warp as wp
 
-from newton._src.geometry.hashtable import hashtable_find_or_insert
+from newton._src.geometry.hashtable import hashtable_find, hashtable_find_or_insert
 
 from .contact_data import ContactData
 from .contact_reduction import (
@@ -38,6 +40,8 @@ from .contact_reduction import (
     NUM_SPATIAL_DIRECTIONS,
     NUM_VOXEL_DEPTH_SLOTS,
     compute_voxel_index,
+    float_flip,
+    float_unflip,
     get_slot,
     get_spatial_direction_2d,
     project_point_to_plane,
@@ -70,9 +74,20 @@ EPS_LARGE = 1e-8
 EPS_SMALL = 1e-20
 MIN_FRICTION_SCALE = 1e-2
 SPECULATIVE_BIN_OFFSET = 128
+# The upper half of the 8-bit bin ID holds one entry per output row followed
+# by scratch entries for the footprint of each (signed axis, gap layer) group.
+# Reuse the existing table so scratch entries share its sparse reset lifecycle.
+_SPECULATIVE_ROWS = 96
+_GAP_LAYERS = 4
+# Spend the full budget on the footprint when the spread is within about 4% of the nearest gap.
+_FLAT_GAP_TOLERANCE = 1.0 / 24.0
+# Each bounds entry describes a gap interval and one signed projection axis.
+_BOUNDS_BIN = SPECULATIVE_BIN_OFFSET + _SPECULATIVE_ROWS
+_BOUNDS_COUNT = 6 * _GAP_LAYERS
 _NUM_VOXEL_GROUPS = (NUM_VOXEL_DEPTH_SLOTS + NUM_SPATIAL_DIRECTIONS) // (NUM_SPATIAL_DIRECTIONS + 1)
 assert NUM_NORMAL_BINS + _NUM_VOXEL_GROUPS <= SPECULATIVE_BIN_OFFSET
-assert SPECULATIVE_BIN_OFFSET + _NUM_VOXEL_GROUPS <= 256
+assert _SPECULATIVE_ROWS <= NUM_VOXEL_DEPTH_SLOTS
+assert _BOUNDS_BIN + _BOUNDS_COUNT <= 256 and VALUES_PER_KEY >= 7
 
 # =============================================================================
 # Deterministic fixed-point accumulation
@@ -392,25 +407,134 @@ def export_hydroelastic_contact_to_buffer(
 
 
 @wp.kernel(enable_backward=False)
-def _register_hydroelastic_normal_bins_kernel(
-    reducer_data: GlobalContactReducerData,
-    total_num_threads: int,
-):
-    """Register normal-bin keys before deterministic aggregate accumulation."""
-    tid = wp.tid()
-    num_contacts = wp.min(reducer_data.contact_count[0], reducer_data.capacity)
-    for buffer_idx in range(tid, num_contacts, total_num_threads):
-        contact_id = buffer_idx + 1
-        if reducer_data.position_depth[contact_id][3] >= 0.0:
-            reducer_data.contact_nbin_entry[contact_id] = -1
+def _register_hydroelastic_bins_kernel(data: GlobalContactReducerData, shape_gap: wp.array[float], grid_size: int):
+    """Register deterministic pressure bins and measure speculative group bounds."""
+    count = wp.min(data.contact_count[0], data.capacity)
+    for i in range(wp.tid(), count, grid_size):
+        contact = i + 1
+        pair = data.shape_pairs[contact]
+        pd = data.position_depth[contact]
+        axis = int(0)
+        if pd[3] >= 0.0:
+            normal = decode_oct(data.normal[contact])
+            axis = int(wp.argmax(wp.abs(normal)))
+            side = 2 * axis + int(normal[axis] < 0.0)
+            limit = shape_gap[pair[0]] + shape_gap[pair[1]]
+            layer = int(0)
+            if limit > 0.0:
+                layer = wp.min(int(pd[3] / limit * float(_GAP_LAYERS)), wp.static(_GAP_LAYERS - 1))
+            bin_id = wp.static(_BOUNDS_BIN) + side * wp.static(_GAP_LAYERS) + layer
+        elif data.deterministic != 0:
+            bin_id = get_slot(decode_oct(data.normal[contact]))
+        else:
             continue
-        pair = reducer_data.shape_pairs[contact_id]
-        normal = decode_oct(reducer_data.normal[contact_id])
-        key = make_contact_key(pair[0], pair[1], get_slot(normal))
-        entry_idx = hashtable_find_or_insert(key, reducer_data.ht_keys, reducer_data.ht_active_slots)
-        reducer_data.contact_nbin_entry[contact_id] = entry_idx
-        if entry_idx < 0:
-            wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+        entry = hashtable_find_or_insert(make_contact_key(pair[0], pair[1], bin_id), data.ht_keys, data.ht_active_slots)
+        data.contact_nbin_entry[contact] = entry
+        if entry < 0:
+            wp.atomic_add(data.ht_insert_failures, 0, 1)
+        elif pd[3] >= 0.0:
+            # Slot 0 counts faces. The other six slots bound gap and the two
+            # projected coordinates using atomic maxima of (-value, value).
+            wp.atomic_add(data.ht_values, entry, wp.uint64(1))
+            for dim in range(wp.static(3)):
+                value = pd[3]
+                if wp.static(dim > 0):
+                    value = pd[(axis + dim) % 3]
+                reduction_update_slot(
+                    entry, 1 + 2 * dim, wp.uint64(float_flip(-value)), data.ht_values, data.ht_capacity
+                )
+                reduction_update_slot(
+                    entry, 2 + 2 * dim, wp.uint64(float_flip(value)), data.ht_values, data.ht_capacity
+                )
+
+
+@wp.func
+def _bounds(data: GlobalContactReducerData, entry: int, dim: int) -> wp.vec2:
+    return wp.vec2(
+        -float_unflip(wp.uint32(data.ht_values[(1 + 2 * dim) * data.ht_capacity + entry])),
+        float_unflip(wp.uint32(data.ht_values[(2 + 2 * dim) * data.ht_capacity + entry])),
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _plan_speculative_grids(data: GlobalContactReducerData, grid_size: int):
+    """Share a fixed row budget across occupied groups in proportion to their number of input faces."""
+    for i in range(wp.tid(), data.ht_active_slots[data.ht_capacity], grid_size):
+        entry = data.ht_active_slots[i]
+        key = data.ht_keys[entry]
+        bin_id = int((key >> wp.uint64(55)) & BIN_MASK)
+        if bin_id < wp.static(_BOUNDS_BIN):
+            continue
+        base = key - (wp.uint64(bin_id - wp.static(_BOUNDS_BIN)) << wp.uint64(55))
+        total = wp.int64(0)
+        before = wp.int64(0)
+        groups = int(0)
+        prior_groups = int(0)
+        for group in range(wp.static(_BOUNDS_COUNT)):
+            other = hashtable_find(base + (wp.uint64(group) << wp.uint64(55)), data.ht_keys)
+            if other >= 0:
+                faces = wp.int64(data.ht_values[other])
+                total += faces
+                groups += 1
+                if group < bin_id - wp.static(_BOUNDS_BIN):
+                    before += faces
+                    prior_groups += 1
+        faces = wp.int64(data.ht_values[entry])
+        # Reserve one row per occupied group, then partition the rest by cumulative face count.
+        remaining = wp.int64(wp.static(_SPECULATIVE_ROWS) - groups)
+        first = prior_groups + int(remaining * before // total)
+        slots = 1 + int(remaining * (before + faces) // total) - int(remaining * before // total)
+        depth = _bounds(data, entry, 0)
+        u = _bounds(data, entry, 1)
+        v = _bounds(data, entry, 2)
+        depth_bins = int(1)
+        if depth[1] - depth[0] > wp.static(_FLAT_GAP_TOLERANCE) * depth[0]:
+            depth_bins = wp.min(slots, wp.static(_GAP_LAYERS))
+        cells = slots // depth_bins
+        u_bins = cells
+        if v[1] > v[0]:
+            target = wp.sqrt(float(cells) * (u[1] - u[0]) / (v[1] - v[0]))
+            u_bins = int(1)
+            while u_bins * 2 <= cells and float(u_bins * 2) <= target:
+                u_bins *= 2
+        v_bins = cells // u_bins
+        # Each bound uses only the low word. Keep the grid layout with the first bound.
+        plan = first | (u_bins << 8) | (v_bins << 16) | (depth_bins << 24)
+        data.ht_values[data.ht_capacity + entry] |= wp.uint64(wp.uint32(plan)) << wp.uint64(32)
+
+
+@wp.func
+def _patch_spatial_bin(value: float, bounds: wp.vec2, count: int) -> int:
+    if count > 1 and bounds[1] > bounds[0]:
+        # Cosine-spaced boundaries resolve the small area that engages at either edge first.
+        x = wp.clamp(1.0 - 2.0 * (value - bounds[0]) / (bounds[1] - bounds[0]), -1.0, 1.0)
+        return wp.min(int(wp.acos(x) * (float(count) / wp.pi)), count - 1)
+    return 0
+
+
+@wp.func
+def _speculative_band_entry(data: GlobalContactReducerData, entry: int, contact: int) -> int:
+    plan = wp.uint32(data.ht_values[data.ht_capacity + entry] >> wp.uint64(32))
+    first = int(plan & wp.uint32(255))
+    u_bins = int((plan >> wp.uint32(8)) & wp.uint32(255))
+    v_bins = int((plan >> wp.uint32(16)) & wp.uint32(255))
+    depth_bins = int(plan >> wp.uint32(24))
+    pair = data.shape_pairs[contact]
+    pd = data.position_depth[contact]
+    axis = int(wp.argmax(wp.abs(decode_oct(data.normal[contact]))))
+    u_bin = _patch_spatial_bin(pd[(axis + 1) % 3], _bounds(data, entry, 1), u_bins)
+    v_bin = _patch_spatial_bin(pd[(axis + 2) % 3], _bounds(data, entry, 2), v_bins)
+    depth_bin = int(0)
+    if depth_bins > 1:
+        depth = _bounds(data, entry, 0)
+        fraction = wp.clamp((pd[3] - depth[0]) / (depth[1] - depth[0]), 0.0, 1.0)
+        # Concentrate resolution near the first triangles to engage.
+        depth_bin = wp.min(int(wp.cbrt(fraction) * float(depth_bins)), depth_bins - 1)
+    bin_id = wp.static(SPECULATIVE_BIN_OFFSET) + first + (u_bin * v_bins + v_bin) * depth_bins + depth_bin
+    result = hashtable_find_or_insert(make_contact_key(pair[0], pair[1], bin_id), data.ht_keys, data.ht_active_slots)
+    if result < 0:
+        wp.atomic_add(data.ht_insert_failures, 0, 1)
+    return result
 
 
 def _create_unreduced_aggregate_kernel(mantissa_bits: int):
@@ -442,14 +566,19 @@ def _create_unreduced_aggregate_kernel(mantissa_bits: int):
                 continue
             pd = reducer_data.position_depth[contact_id]
             depth = pd[3]
-            if depth >= 0.0:
-                continue
-
             normal = decode_oct(reducer_data.normal[contact_id])
             position = wp.vec3(pd[0], pd[1], pd[2])
             area = reducer_data.contact_area[contact_id]
             force_weight = area * reducer_data.contact_pressure[contact_id]
             depth_volume = (area * (-depth)) * normal
+            if depth >= 0.0:
+                if phase == wp.static(PHASE_SCALE):
+                    entry_idx = _speculative_band_entry(reducer_data, entry_idx, contact_id)
+                    reducer_data.contact_nbin_entry[contact_id] = entry_idx
+                    if entry_idx < 0:
+                        continue
+                force_weight = area
+                depth_volume = wp.vec3(area * depth, 0.0, 0.0)
 
             if phase == wp.static(PHASE_SCALE):
                 # |normal| == 1, so force_weight already bounds force_weight * normal.
@@ -469,7 +598,8 @@ def _create_unreduced_aggregate_kernel(mantissa_bits: int):
             shift_force = _fixed_shift(fixed_scale[wp.static(SCALE_FORCE) * ht_capacity + entry_idx], mb)
             shift_pos = _fixed_shift(fixed_scale[wp.static(SCALE_WEIGHTED_POS) * ht_capacity + entry_idx], mb)
             shift_vol = _fixed_shift(fixed_scale[wp.static(SCALE_DEPTH_VOLUME) * ht_capacity + entry_idx], mb)
-            _add_fixed_vec(fixed_accum, FIXED_AGG_FORCE, entry_idx, ht_capacity, force_weight * normal, shift_force)
+            if depth < 0.0:
+                _add_fixed_vec(fixed_accum, FIXED_AGG_FORCE, entry_idx, ht_capacity, force_weight * normal, shift_force)
             _add_fixed(fixed_accum, FIXED_WEIGHT_SUM, entry_idx, ht_capacity, force_weight, shift_force)
             _add_fixed_vec(fixed_accum, FIXED_WEIGHTED_POS, entry_idx, ht_capacity, force_weight * position, shift_pos)
             _add_fixed_vec(fixed_accum, FIXED_DEPTH_VOLUME, entry_idx, ht_capacity, depth_volume, shift_vol)
@@ -648,30 +778,23 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False, contact
             shape_b = pair[1]
 
             if depth >= 0.0:
-                # Keep speculative selection in a disjoint key namespace so it
-                # cannot replace penetrating winners. These entries carry no
-                # aggregate force and therefore export the selected raw faces.
-                aabb_lower = shape_collision_aabb_lower[shape_b]
-                aabb_upper = shape_collision_aabb_upper[shape_b]
-                voxel_idx = compute_voxel_index(
-                    position,
-                    aabb_lower,
-                    aabb_upper,
-                    shape_voxel_resolution[shape_b],
-                )
-                _register_voxel_contact(
-                    shape_a,
-                    shape_b,
-                    wp.static(SPECULATIVE_BIN_OFFSET),
-                    voxel_idx,
-                    make_contact_value(
+                entry = reducer_data.contact_nbin_entry[contact_id]
+                if not wp.static(deterministic) and entry >= 0:
+                    entry = _speculative_band_entry(reducer_data, entry, contact_id)
+                    if entry >= 0:
+                        # Speculative keys use the same accumulators, weighted by area.
+                        area = reducer_data.contact_area[contact_id]
+                        wp.atomic_add(reducer_data.weight_sum, entry, area)
+                        wp.atomic_add(reducer_data.weighted_pos_sum, entry, area * position)
+                        wp.atomic_add(reducer_data.agg_depth_volume, entry, wp.vec3(area * depth, 0.0, 0.0))
+                if entry >= 0:
+                    value = make_contact_value(
                         -depth,
                         reducer_data.contact_fingerprints[contact_id],
                         contact_id,
                         wp.static(packing),
-                    ),
-                    reducer_data,
-                )
+                    )
+                    reduction_update_slot(entry, 0, value, reducer_data.ht_values, reducer_data.ht_capacity)
                 continue
 
             aabb_lower = shape_collision_aabb_lower[shape_b]
@@ -819,6 +942,8 @@ def _create_accumulate_reduced_depth_kernel(
             # Extract bin_id from the stored key to distinguish normal vs voxel bins.
             stored_key = ht_keys[entry_idx]
             entry_bin_id = int((stored_key >> wp.uint64(55)) & BIN_MASK)
+            if entry_bin_id >= wp.static(SPECULATIVE_BIN_OFFSET):
+                continue
 
             p1_ids = exported_ids_vec()
             p1_count = int(0)
@@ -921,6 +1046,8 @@ def _create_accumulate_moments_kernel(
 
             stored_key = ht_keys[entry_idx]
             entry_bin_id = int((stored_key >> wp.uint64(55)) & BIN_MASK)
+            if entry_bin_id >= wp.static(SPECULATIVE_BIN_OFFSET):
+                continue
 
             p2_ids = exported_ids_vec()
             p2_count = int(0)
@@ -1020,7 +1147,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
     This ensures the total contact force from the K reduced contacts equals the
     aggregate force from all original contacts under any user-supplied
     ``pressure_func``. Speculative contact activation stiffness uses
-    the selected triangle's area and the pair's series-combined material slope.
+    each gap band's summed area and the pair's series-combined material slope.
 
     .. important::
 
@@ -1105,10 +1232,11 @@ def create_export_hydroelastic_reduced_contacts_kernel(
         for i in range(tid, num_active, total_num_threads):
             # Get the hashtable entry index
             entry_idx = ht_active_slots[i]
-            is_voxel_entry = False
-            if wp.static(deterministic_sort_keys):
-                bin_id = int((ht_keys[entry_idx] >> wp.uint64(55)) & wp.uint64(0xFF))
-                is_voxel_entry = bin_id >= wp.static(NUM_NORMAL_BINS)
+            bin_id = int((ht_keys[entry_idx] >> wp.uint64(55)) & BIN_MASK)
+            if bin_id >= wp.static(_BOUNDS_BIN):
+                continue
+            is_voxel_entry = bin_id >= wp.static(NUM_NORMAL_BINS)
+            is_speculative = bin_id >= wp.static(SPECULATIVE_BIN_OFFSET)
 
             # === First pass: collect unique contacts and compute aggregates ===
             exported_ids = exported_ids_vec()
@@ -1125,6 +1253,8 @@ def create_export_hydroelastic_reduced_contacts_kernel(
 
             # Read all value slots for this entry (slot-major layout)
             for slot in range(wp.static(VALUES_PER_KEY)):
+                if is_speculative and slot > 0:
+                    break
                 value = ht_values[slot * ht_capacity + entry_idx]
 
                 # Skip empty slots (value = 0)
@@ -1171,7 +1301,8 @@ def create_export_hydroelastic_reduced_contacts_kernel(
 
             # === Compute stiffness and optional features based on entry type ===
             # Normal bin entries (bin_id < NUM_NORMAL_BINS): have aggregate force, use aggregate stiffness
-            # Voxel bin entries (bin_id >= NUM_NORMAL_BINS): no aggregate force, use per-contact stiffness
+            # Voxel entries use per-contact stiffness. Speculative entries use
+            # area in weight_sum and the area-weighted gap in agg_depth_volume.x.
             agg_force_vec = agg_force[entry_idx]
             agg_force_mag = wp.length(agg_force_vec)
 
@@ -1180,8 +1311,8 @@ def create_export_hydroelastic_reduced_contacts_kernel(
             # linear law); the EPS_SMALL term keeps agg_force_vec safe to normalize
             # for the direction even under a degenerate custom pressure law.
             agg_direction_mag = wp.length(agg_depth_volume[entry_idx])
-            has_reliable_agg_direction = agg_direction_mag > wp.static(EPS_LARGE) and agg_force_mag > wp.static(
-                EPS_SMALL
+            has_reliable_agg_direction = (
+                not is_speculative and agg_direction_mag > wp.static(EPS_LARGE) and agg_force_mag > wp.static(EPS_SMALL)
             )
 
             # Compute anchor position (center of pressure) for normal bin entries
@@ -1295,23 +1426,22 @@ def create_export_hydroelastic_reduced_contacts_kernel(
 
                 c_friction_scale = float(1.0)
 
-                if has_reliable_agg_direction:
+                if is_speculative:
+                    if entry_weight_sum <= 0.0:
+                        continue
+                    position = weighted_pos_sum[entry_idx] / entry_weight_sum
+                    depth = wp.clamp(agg_depth_volume[entry_idx][0] / entry_weight_sum, 0.0, gap_sum)
+                    c_stiffness = entry_weight_sum * k_eff_first
+                elif has_reliable_agg_direction:
                     # --- Normal-bin entry ---
-                    if wp.static(normal_matching) and depth < 0.0:
+                    if wp.static(normal_matching):
                         final_normal = wp.normalize(wp.quat_rotate(rotation_q, contact_normal))
                     c_stiffness = shared_stiffness
                     if shared_stiffness == 0.0:
-                        # Normal-bin entry but aggregate stiffness unavailable.
-                        # Penetrating: pick c_stiffness so F = c_stiffness*(-d)
-                        # equals area * pressure. Speculative activation uses
-                        # geometric area and the pair material slope.
-                        if depth < 0.0:
-                            c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
-                        else:
-                            c_stiffness = area_i * k_eff_first
+                        c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
 
                     # Moment matching friction adjustment
-                    if wp.static(moment_matching) and depth < 0.0:
+                    if wp.static(moment_matching):
                         if moment_L_avg > wp.static(EPS_SMALL):
                             # Undershoot: per-contact scaling
                             lever_i = wp.length(wp.cross(position - anchor_pos, final_normal))
@@ -1326,7 +1456,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     # --- Voxel-bin entry: use cached normal-bin index ---
                     nbin_entry_idx = contact_nbin_entry[contact_id]
 
-                    if nbin_entry_idx >= 0 and depth < 0.0:
+                    if nbin_entry_idx >= 0:
                         nbin_agg_force = agg_force[nbin_entry_idx]
                         nbin_agg_mag = wp.length(nbin_agg_force)
                         # Same reliability gate as the aggregate path above.
@@ -1404,16 +1534,8 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                                             wp.static(MIN_FRICTION_SCALE),
                                             1.0 + voxel_alpha * (voxel_lever - voxel_L_avg) / voxel_L_avg,
                                         )
-                    elif depth < 0.0:
-                        c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
                     else:
-                        c_stiffness = area_i * k_eff_first
-
-                if depth >= 0.0:
-                    # Speculative contacts never inherit penetrating
-                    # force/wrench-matching stiffness from a mixed bin.
-                    c_stiffness = area_i * k_eff_first
-                    c_friction_scale = 1.0
+                        c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
 
                 # Transform contact to world space
                 normal_world = wp.transform_vector(transform_b, final_normal)
@@ -1548,7 +1670,9 @@ class HydroelasticContactReduction:
             # Launch your contact generation kernel that uses:
             # export_hydroelastic_contact_to_buffer(..., reduction.get_data_struct())
 
-            reduction.reduce(shape_material_k_hydro, shape_transform, aabb_lower, aabb_upper, voxel_res, grid_size)
+            reduction.reduce(
+                shape_material_k_hydro, shape_gap, shape_transform, aabb_lower, aabb_upper, voxel_res, grid_size
+            )
             reduction.export(
                 shape_material_k_hydro,
                 shape_gap,
@@ -1719,6 +1843,7 @@ class HydroelasticContactReduction:
     def reduce(
         self,
         shape_material_k_hydro: wp.array,
+        shape_gap: wp.array,
         shape_transform: wp.array,
         shape_collision_aabb_lower: wp.array,
         shape_collision_aabb_upper: wp.array,
@@ -1727,11 +1852,11 @@ class HydroelasticContactReduction:
     ):
         """Register buffered contacts in the hashtable for reduction.
 
-        This launches the reduction kernel that processes all contacts in the
-        buffer and registers them in the hashtable based on spatial extremes,
-        max-depth per normal bin, and voxel-based slots.
+        Speculative contacts share rows by surface direction, gap and position.
+        Penetrating contacts use spatial extremes, max-depth per normal bin,
+        and voxel-based slots.
 
-        Aggregate accumulation (``agg_force``, ``weighted_pos_sum``,
+        For penetrating contacts, aggregate accumulation (``agg_force``, ``weighted_pos_sum``,
         ``weight_sum``, ``agg_depth_volume``) normally happens in the generate
         kernel, leaving this method to do only hashtable slot registration.  In
         deterministic mode the generate kernel skips it and this method
@@ -1740,6 +1865,7 @@ class HydroelasticContactReduction:
 
         Args:
             shape_material_k_hydro: Per-shape hydroelastic material stiffness (dtype: float).
+            shape_gap: Per-shape speculative gap.
             shape_transform: Per-shape world transforms (dtype: wp.transform).
             shape_collision_aabb_lower: Per-shape local AABB lower bounds (dtype: wp.vec3).
             shape_collision_aabb_upper: Per-shape local AABB upper bounds (dtype: wp.vec3).
@@ -1747,16 +1873,21 @@ class HydroelasticContactReduction:
             grid_size: Number of threads for the kernel launch.
         """
         reducer_data = self.reducer.get_data_struct()
+        wp.launch(
+            kernel=_register_hydroelastic_bins_kernel,
+            dim=[grid_size],
+            inputs=[reducer_data, shape_gap, grid_size],
+            device=self.device,
+            record_tape=False,
+        )
+        wp.launch(
+            _plan_speculative_grids,
+            dim=grid_size,
+            inputs=[reducer_data, grid_size],
+            device=self.device,
+            record_tape=False,
+        )
         if self.deterministic:
-            # Bin registration must precede aggregate accumulation because the
-            # accumulators index by the cached ``contact_nbin_entry``.
-            wp.launch(
-                kernel=_register_hydroelastic_normal_bins_kernel,
-                dim=[grid_size],
-                inputs=[reducer_data, grid_size],
-                device=self.device,
-                record_tape=False,
-            )
             # Size the fixed-point grid, accumulate onto it, then convert back.
             for phase in (PHASE_SCALE, PHASE_ACCUMULATE):
                 wp.launch(

@@ -3062,8 +3062,8 @@ class TestContactCountEstimator(unittest.TestCase):
         flags = model.shape_flags.numpy()
         flags |= int(ShapeFlags.HYDROELASTIC)
         model.shape_flags = wp.array(flags, dtype=wp.int32, device=model.device)
-        # All 150 pairs become hydro-hydro: budgeted at MAX_CONTACTS_PER_PAIR
-        # plus one anchor contact per normal bin; the locality cap (which also
+        # All 150 hydro-hydro pairs include penetrating, speculative, and anchor
+        # contacts in their budget. The locality cap (which also
         # uses the hydro budget per shape) stays larger, so the sum binds.
         self.assertEqual(_estimate_rigid_contact_max(model), 150 * _HYDRO_PAIR_MAX_CONTACTS)
 

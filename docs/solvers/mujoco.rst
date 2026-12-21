@@ -564,9 +564,14 @@ solver mapping. If at least two collision-enabled hydroelastic shapes select
 force-space mode, an unsupported cone or integrator emits a :class:`NewtonWarning`
 and keeps the existing mapping. Existing force-space hydroelastic scenes may need retuning.
 
-Speculative contacts use the same mapping with their triangle-based activation
-stiffness when they enter penetration. Held contacts keep their stiffness and
-damping until collision detection runs again.
+When a held speculative contact enters penetration, the patch response uses its
+:ref:`exported activation stiffness <hydroelastic-how-it-works>`. The collision
+pipeline exports zero material damping for speculative contacts even with
+``generate_damping=True``. The held contact therefore responds as a spring until
+collision detection runs again.
+At refresh, a penetrating contact receives the pressure-based stiffness and,
+when enabled, the material damping computed from the shapes' ``kd / ke`` ratios.
+
 Refresh collision detection when switching back to an older buffer after body
 motion or after buffers grow. Run an eager solver step before recapturing CUDA graphs.
 
