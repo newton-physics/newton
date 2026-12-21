@@ -2259,6 +2259,20 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertLess(delta[0, 1, 0], 0.0)
         self.assertGreater(np.max(np.abs(actual[1::2] - expected[1::2])), 1.0e-5)
 
+        # Islands above the job limit fall back to the global colors for every island.
+        solver = SolverSteel(m, parallel_contact_rows=True, **options)
+        solver._grid_coloring.island_limit = 1
+        fallback = m.state()
+        solver.step(a, fallback, ctrl, contacts, 1.0 / 240)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.step(a, fallback, ctrl, contacts, 1.0 / 240)
+        wp.capture_launch(capture.graph)
+        self.assertEqual(solver._grid_coloring.large_island.numpy()[0], 1)
+        # The global passes still split the long pair of island 0, which shares its block with island 1.
+        actual = fallback.body_qd.numpy().reshape(32, 36, 6)
+        np.testing.assert_allclose(actual[2:], expected[2:], atol=1.0e-6)
+        self.assertTrue(np.all(np.isfinite(actual)))
+
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_sparse_grid_replay(self):
         """Replay a fixed grid as the active contact set changes."""

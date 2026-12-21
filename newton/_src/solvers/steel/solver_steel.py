@@ -301,6 +301,9 @@ _NOTIFY_TORSIONAL_INVALID = wp.constant(4)
 _NOTIFY_ROLLING_ENABLED = wp.constant(8)
 _NOTIFY_ROLLING_INVALID = wp.constant(16)
 _WIDE_PAIR_COLORS = 24
+# Largest island, in grouped jobs, that the per-island tail of parallel contact rows and
+# local D6 joints solves in one block.
+_ISLAND_TAIL_JOB_LIMIT = 1024
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -13822,7 +13825,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                         longest_first=self._propagation_color_order == "longest_first",
                         group_pairs=grouped,
                         island_start=2 if adaptive else island_start,
-                        island_limit=64 if adaptive else None,
+                        # One block per island serializes a packed bed of thousands of touching
+                        # bodies. Above the limit, the global colors solve every island instead.
+                        island_limit=64 if adaptive else _ISLAND_TAIL_JOB_LIMIT if island_start is not None else None,
                     )
                     head = min(entries - 2, _WIDE_PAIR_COLORS if grouped else max(8, 4 * rows // bodies))
                 # Compaction can place long runs throughout the prefix, including
@@ -13860,17 +13865,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._split_spring = wp.empty(rows, dtype=float, device=model.device)
                         self._split_rebuild = wp.zeros(1, dtype=int, device=model.device)
                 variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
+                fallback = island_start is not None and self._grid_coloring.large_island is not None
                 passes = wide_color_blocks(
                     bodies,
                     block_size=32,
-                    parallel_colors=island_start or head,
+                    parallel_colors=head if island_start is None or fallback else island_start,
                     variable_colors=head if compact else variable_colors,
                     # A 32-thread sweep block of up to 128 registers a thread keeps 16 blocks resident
                     # on each multiprocessor's 64K registers.
                     resident_blocks=16 * model.device.sm_count if model.device.is_cuda else None,
                 )
 
-                def make_pass(width):
+                def make_pass(width, island=False):
                     split = self._split_tail if width == 1 else None
                     free_pairs = self._split_tail is not None
                     threads = 32
@@ -13883,7 +13889,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         # from more independent blocks, particularly in the tail.
                         threads = 64 if self._friction_anchors_enabled or bodies > 16384 else 32
                         width = warps // (threads // 32)
-                    islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
+                    per_island = island_start is not None and (island or not fallback)
+                    islands = self._grid_coloring.islands if width == 1 and per_island else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
                     if islands is not None:
@@ -13904,7 +13911,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     return kernel, tiles, threads, islands if split is None else split
 
                 self._wide_color_passes = tuple(make_pass(width) for width in passes)
-                if self._grid_coloring is not None and self._grid_coloring.large_island is not None:
+                if fallback:
+                    self._island_pass = make_pass(1, island=True)
+                elif self._grid_coloring is not None and self._grid_coloring.large_island is not None:
                     kernel = make_block(32, island_tail=True, grouped=True, friction_patches=True, compact_pairs=True)
                     islands = self._grid_coloring.islands
                     jobs = _IslandJobs()
@@ -14196,7 +14205,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_constraint_count],
             device=model.device,
         )
-        if self._island_pass is not None:
+        # The adaptive island pass reads packed jobs; the fixed one reads the island plan directly.
+        if self._island_pass is not None and self._island_pass[3] is not self._grid_coloring.islands:
             wp.launch(
                 _pack_island_jobs,
                 dim=self._grid_coloring.capacity,
