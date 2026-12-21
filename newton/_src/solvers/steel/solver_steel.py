@@ -258,9 +258,6 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
-# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
-# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block-size range of the serial kernels, whose threads each walk one articulation (or one row of it).
@@ -1508,7 +1505,7 @@ def _mfgs_block_shared_bytes(
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
-    total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
+    total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
     if pair_cache:
@@ -1548,6 +1545,14 @@ def _estimate_cholesky_shared_memory(n_dofs: int) -> int:
     matrix_bytes = _align_shared_memory(4 * n_dofs * n_dofs)
     vector_bytes = _align_shared_memory(4 * n_dofs)
     return 3 * matrix_bytes + vector_bytes
+
+
+def _estimate_trisolve_shared_memory(n_dofs: int, *, tile_threads: int) -> int:
+    """Estimate the complete tiled triangular-solve shared-memory footprint [B].
+
+    The factor and three vectors, plus the kernel's static reservation of four bytes per thread.
+    """
+    return _align_shared_memory(4 * n_dofs * n_dofs) + 3 * _align_shared_memory(4 * n_dofs) + 4 * tile_threads
 
 
 def _estimate_hinv_jt_shared_memory(
@@ -1598,6 +1603,7 @@ class _SteelExecutionPlan:
     hinv_jt_tiled_sizes: frozenset[int]
     hinv_jt_chunk_sizes: tuple[tuple[int, int], ...]
     diagonal_mass_sizes: frozenset[int] = frozenset()
+    trisolve_tiled_sizes: frozenset[int] = frozenset()
 
     @classmethod
     def build(
@@ -1607,18 +1613,20 @@ class _SteelExecutionPlan:
         max_constraints: int,
         max_shared_memory: int,
         cholesky_kernel: str,
+        trisolve_kernel: str,
         hinv_jt_kernel: str,
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
         compute_diag: bool = False,
     ) -> "_SteelExecutionPlan":
-        """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
+        """Resolve the factorization, solve and H^-1 J^T implementations from solver shape and device limits.
 
         Groups in ``diagonal_mass_sizes`` have a structurally diagonal mass matrix and use
         the per-DOF diagonal kernels instead of a factorization, solve or response kernel.
         """
         cholesky_tiled_sizes: set[int] = set()
+        trisolve_tiled_sizes: set[int] = set()
         tiled_sizes: set[int] = set()
         chunk_sizes: list[tuple[int, int]] = []
         diagonal_sizes = frozenset(size for size in size_groups if size in diagonal_mass_sizes)
@@ -1636,6 +1644,19 @@ class _SteelExecutionPlan:
                     raise ValueError(
                         f"cholesky_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
                         f"but the device exposes {max_shared_memory} bytes; use cholesky_kernel='auto' or 'loop'."
+                    )
+
+            trisolve_requested = trisolve_kernel == "tiled" or (
+                trisolve_kernel == "auto" and size > small_dof_threshold
+            )
+            if trisolve_requested:
+                required = _estimate_trisolve_shared_memory(size, tile_threads=tile_threads)
+                if required <= max_shared_memory:
+                    trisolve_tiled_sizes.add(size)
+                elif trisolve_kernel == "tiled":
+                    raise ValueError(
+                        f"trisolve_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
+                        f"but the device exposes {max_shared_memory} bytes; use trisolve_kernel='auto' or 'loop'."
                     )
 
             if max_constraints <= 0:
@@ -1665,11 +1686,16 @@ class _SteelExecutionPlan:
             frozenset(tiled_sizes),
             tuple(chunk_sizes),
             diagonal_sizes,
+            frozenset(trisolve_tiled_sizes),
         )
 
     def use_tiled_cholesky(self, size: int) -> bool:
         """Return whether an articulation group uses tiled Cholesky."""
         return size in self.cholesky_tiled_sizes
+
+    def use_tiled_trisolve(self, size: int) -> bool:
+        """Return whether an articulation group uses the tiled triangular solve."""
+        return size in self.trisolve_tiled_sizes
 
     def hinv_jt_chunk_size(self, size: int) -> int | None:
         """Return the tiled H-inverse chunk size for a response group."""
@@ -3496,6 +3522,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_constraints=self._articulation_constraint_max,
             max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
             cholesky_kernel=self._cholesky_kernel,
+            trisolve_kernel=self._trisolve_kernel,
             hinv_jt_kernel=self._hinv_jt_kernel,
             small_dof_threshold=self._small_dof_threshold,
             tile_threads=self._tile_threads,
@@ -8433,10 +8460,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._execution_plan.use_diagonal_mass(size):
                 self._stage3_solve_diagonal(size, state_aug)
                 continue
-            use_tiled = self._trisolve_kernel == "tiled" or (
-                self._trisolve_kernel == "auto" and size > self._small_dof_threshold
-            )
-            if use_tiled:
+            if self._execution_plan.use_tiled_trisolve(size):
                 self._stage3_trisolve_tiled(size, state_aug)
             else:
                 self._stage3_trisolve_loop(size, state_aug)

@@ -169,6 +169,28 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                     )
                     self.assertEqual(_convex_hull_adjacency(source) is not None, valid)
 
+    def test_hull_adjacency_orients_mixed_windings_outward(self):
+        """Orient both faces of each edge outward even with mixed input winding."""
+        mesh = newton.Mesh.create_box(1.0, 1.0, 1.0, duplicate_vertices=False, compute_inertia=False)
+        triangles = np.asarray(mesh.indices).reshape(-1, 3).copy()
+        triangles[::2] = triangles[::2, ::-1]
+        # Degenerate faces must not misalign the face normals and triangles.
+        triangles = np.vstack((triangles[:5], [0, 0, 0], triangles[5:]))
+        for scale in (1.0e-3, 1.0, 1.0e3):
+            with self.subTest(scale=scale):
+                vertices = np.asarray(mesh.vertices, dtype=np.float64) * scale
+                source = newton.Mesh(compute_inertia=False, vertices=vertices, indices=triangles)
+                result = _convex_hull_adjacency(source)
+                self.assertIsNotNone(result)
+                adjacency, edges = result
+                center = vertices.mean(axis=0)
+                a, b, c1, c2 = (vertices[edges[:, i]] for i in range(4))
+                outward = a - center
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(b - a, c1 - a), outward))
+                np.testing.assert_array_less(0.0, np.einsum("ij,ij->i", np.cross(c2 - a, b - a), outward))
+                for a, b, _, _ in edges:
+                    self.assertIn(b, adjacency[a])
+
     @requires("scipy")
     def test_hull_validation_does_not_weld_away_a_missing_small_face(self):
         """Keep a narrow opening visible when validating a nearly closed source mesh."""
@@ -394,6 +416,32 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                 self.assertFalse(all(np.array_equal(a, b) for a, b in zip(cold, edited, strict=True)))
                 for actual, expected in zip(edited, finalize(mesh.copy()), strict=True):
                     np.testing.assert_array_equal(actual, expected)
+
+    def test_finalize_rebuilds_support_data_for_surface_velocity_layout(self):
+        """Rebuild cached support tables when surface velocities keep duplicate vertices."""
+        source = newton.Mesh.create_sphere(
+            0.5, num_latitudes=16, num_longitudes=24, compute_normals=False, compute_uvs=False, compute_inertia=False
+        )
+        # Give each face its own vertices so deduplication changes the collision layout.
+        mesh = newton.Mesh(source.vertices[source.indices], np.arange(len(source.indices)), compute_inertia=False)
+
+        def finalize(mesh):
+            builder = newton.ModelBuilder()
+            builder.add_shape_convex_hull(body=-1, mesh=mesh)
+            model = builder.finalize(device="cpu")
+            return (
+                model._shape_support_data.numpy(),
+                model._convex_support_lut.numpy(),
+                model._convex_support_vertex_offsets.numpy(),
+                model._convex_support_neighbors.numpy(),
+            )
+
+        deduplicated = finalize(mesh)
+        mesh.enable_surface_velocity = True
+        layout_kept = finalize(mesh)
+        self.assertFalse(all(np.array_equal(a, b) for a, b in zip(deduplicated, layout_kept, strict=True)))
+        for actual, expected in zip(layout_kept, finalize(mesh.copy()), strict=True):
+            np.testing.assert_array_equal(actual, expected)
 
     def test_finalize_accepts_mesh_pickled_without_support_cache(self):
         """Build support tables for a mesh whose serialized state predates the cache."""
