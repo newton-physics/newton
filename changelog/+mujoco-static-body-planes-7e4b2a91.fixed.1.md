@@ -1,0 +1,1 @@
+Fix `SolverMuJoCo` ignoring per-world joint frames of bodies attached by fixed joints. MuJoCo now uses each world's frames at construction and after `notify_model_changed(ModelFlags.JOINT_PROPERTIES)`.

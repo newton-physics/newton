@@ -3315,6 +3315,24 @@ def update_joint_transforms_kernel(
 
 
 @wp.kernel
+def update_jointless_body_transforms_kernel(
+    mjc_body_ids: wp.array[wp.int32],
+    body_to_newton_jnt: wp.array2d[wp.int32],
+    newton_joint_X_p: wp.array[wp.transform],
+    newton_joint_X_c: wp.array[wp.transform],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+):
+    """Update relative poses of bodies that have no MuJoCo joint."""
+    world, idx = wp.tid()
+    joint = body_to_newton_jnt[world, idx]
+    tf = newton_joint_X_p[joint] * wp.transform_inverse(newton_joint_X_c[joint])
+    mjc_body = mjc_body_ids[idx]
+    body_pos[world, mjc_body] = tf.p
+    body_quat[world, mjc_body] = quat_xyzw_to_wxyz(tf.q)
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],
