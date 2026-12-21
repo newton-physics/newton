@@ -9873,7 +9873,7 @@ def Xform "Articulation" (
                     mujoco.mj_forward(solver.mj_model, solver.mj_data)
                     self.assertEqual(solver.mj_data.ncon, 0 if filtered else 1)
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_mjc_equality_connect_site_parsing(self):
         """Test that MjcEqualityConnectAPI on a spherical joint is parsed as a connect equality constraint."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
@@ -9888,6 +9888,7 @@ def Xform "Articulation" (
 
         body0 = UsdGeom.Cube.Define(stage, "/World/Body0")
         body0.CreateSizeAttr(0.2)
+        body0.AddTranslateOp().Set(Gf.Vec3d(100.123456789, 50.0, 3.123456789))
         body0_prim = body0.GetPrim()
         UsdPhysics.RigidBodyAPI.Apply(body0_prim)
         UsdPhysics.CollisionAPI.Apply(body0_prim)
@@ -9970,7 +9971,10 @@ def Xform "Articulation" (
         body1_idx = result["path_body_map"]["/World/Body1"]
         self.assertEqual(model.mujoco.equality_constraint_body1.numpy()[site_eq], body0_idx)
         self.assertEqual(model.mujoco.equality_constraint_body2.numpy()[site_eq], body1_idx)
-        np.testing.assert_allclose(model.mujoco.equality_constraint_anchor.numpy()[site_eq], np.array([0.1, 0.0, 0.0]))
+        np.testing.assert_array_equal(
+            model.mujoco.equality_constraint_anchor.numpy()[site_eq],
+            np.array([0.1, 0.0, 0.0], dtype=np.float32),
+        )
         self.assertEqual(model.mujoco.equality_constraint_body1.numpy()[world_eq], body0_idx)
         self.assertEqual(model.mujoco.equality_constraint_body2.numpy()[world_eq], -1)
         np.testing.assert_allclose(
