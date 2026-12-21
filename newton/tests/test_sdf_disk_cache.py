@@ -532,6 +532,7 @@ class TestSDFDiskCachePure(unittest.TestCase):
         self.assertIsNone(_sdf_cache.try_load_sparse_data(tmp, h))
 
     def test_cooks_before_fixed_order_signed_volume_are_miss(self) -> None:
+        """Verify that version 2 cache keys no longer match."""
         # Box-mesh keys of cache format version 2, whose winding cooks could hold either threshold sign.
         old_keys = {"parity": "9a4f632161e4b2c4ce7ce81c53a42465", "winding": "370c23b2c73891bf6011700c28343dab"}
         new_keys = {}
@@ -602,7 +603,7 @@ def test_disk_cache_param_change_invalidates(test, device) -> None:
 
 
 def test_disk_cache_old_winding_cook_is_recooked(test, device) -> None:
-    """A winding cook written by cache format version 2 is not reused: the mesh is cooked again."""
+    """Verify that a version 2 winding cache entry triggers a fresh cook."""
 
     cache_path = _make_cache_dir("old_winding_cook")
     try:

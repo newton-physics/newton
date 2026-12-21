@@ -907,29 +907,29 @@ def create_empty_sdf_data() -> SDFData:
 
 
 _SIGNED_VOLUME_CHUNK = 256
-"""Triangles (or points, for the bounds) per partial result of :func:`compute_mesh_signed_volume`, in array order."""
+"""Triangles per partial result of :func:`compute_mesh_signed_volume`, in array order."""
 
 
 @wp.kernel(enable_backward=False)
 def compute_mesh_bounds_partials_kernel(
     points: wp.array[wp.vec3],
-    num_points: int,
+    indices: wp.array[wp.int32],
+    num_tris: int,
     chunk: int,
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
+    bounds: wp.array2d[wp.vec3],
 ):
-    """Compute the bounds of one fixed chunk of points."""
+    """Bound only referenced vertices so unused points cannot change the winding threshold."""
     c = wp.tid()
-    start = c * chunk
-    end = wp.min(start + chunk, num_points)
-    lo = points[start]
+    start = c * chunk * 3
+    end = wp.min((c + 1) * chunk, num_tris) * 3
+    lo = points[indices[start]]
     hi = lo
     for i in range(start + 1, end):
-        p = points[i]
+        p = points[indices[i]]
         lo = wp.min(lo, p)
         hi = wp.max(hi, p)
-    lower[c] = lo
-    upper[c] = hi
+    bounds[0, c] = lo
+    bounds[1, c] = hi
 
 
 @wp.kernel(enable_backward=False)
@@ -963,22 +963,21 @@ def _compute_mesh_signed_volume_and_diagonal(points: wp.array, indices: wp.array
     device = points.device
     chunk = _SIGNED_VOLUME_CHUNK
 
-    bound_chunks = (num_points + chunk - 1) // chunk
-    lower = wp.empty(bound_chunks, dtype=wp.vec3, device=device)
-    upper = wp.empty(bound_chunks, dtype=wp.vec3, device=device)
+    volume_chunks = (num_tris + chunk - 1) // chunk
+    bounds = wp.empty((2, volume_chunks), dtype=wp.vec3, device=device)
     wp.launch(
         compute_mesh_bounds_partials_kernel,
-        dim=bound_chunks,
-        inputs=[points, num_points, chunk],
-        outputs=[lower, upper],
+        dim=volume_chunks,
+        inputs=[points, indices, num_tris, chunk],
+        outputs=[bounds],
         device=device,
     )
     # Minimum and maximum are exact, so the bounds do not depend on the order.
-    lo = lower.numpy().min(axis=0).astype(np.float64)
-    hi = upper.numpy().max(axis=0).astype(np.float64)
+    lower, upper = bounds.numpy()
+    lo = lower.min(axis=0).astype(np.float64)
+    hi = upper.max(axis=0).astype(np.float64)
     center = 0.5 * (lo + hi)
 
-    volume_chunks = (num_tris + chunk - 1) // chunk
     partials = wp.empty(volume_chunks, dtype=wp.float64, device=device)
     wp.launch(
         compute_mesh_signed_volume_partials_kernel,
@@ -993,14 +992,14 @@ def _compute_mesh_signed_volume_and_diagonal(points: wp.array, indices: wp.array
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
     """Compute the signed volume of a mesh about the center of its AABB. Positive = correct winding, negative = inverted.
 
-    The volume is taken about the center of the axis-aligned bounds of ``points``. For a closed mesh this is the
+    The reference is the center of the axis-aligned bounds of the referenced vertices. For a closed mesh this is the
     enclosed volume. For an open mesh the volume depends on the reference point, so a fixed point in the mesh's
     own bounds makes the sign independent of where the mesh origin is.
 
     Each thread sums a fixed chunk of triangles in triangle order in float64, and the host sums the chunk totals
     in a fixed order, so the result is the same in every run on a device. For meshes whose signed volume is near
     zero, an unordered float32 sum could give either sign. The extra memory is one float64 per chunk of triangles
-    and two vectors per chunk of points.
+    and two bounds vectors per chunk of triangles.
 
     Args:
         points: Mesh vertex positions [m].

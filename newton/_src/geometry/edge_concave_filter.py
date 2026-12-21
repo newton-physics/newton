@@ -55,7 +55,11 @@ def filter_fully_concave_edges(
     # Winding-number SDF construction uses this volume sign, about the same
     # AABB center and with the same rule, to correct a globally inverted mesh.
     # Apply the same correction to the feature tests.
-    volume_origin = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
+    used = np.zeros(len(vertices), dtype=bool)
+    used[triangles] = True
+    referenced = vertices if used.all() else vertices[used]
+    lo, hi = referenced.min(axis=0), referenced.max(axis=0)
+    volume_origin = 0.5 * (lo + hi)
     centered_vertices = vertices - volume_origin
     v0 = centered_vertices[triangles[:, 0]]
     v1 = centered_vertices[triangles[:, 1]]
@@ -63,7 +67,7 @@ def filter_fully_concave_edges(
     signed_volume = float(np.einsum("ij,ij->i", v0, np.cross(v1, v2)).sum() / 6.0)
     # The diagonal floor of 1 m widens the band for small meshes: this filter
     # only removes edges, so it stays conservative there.
-    diagonal = max(mesh._aabb_diagonal(), 1.0)
+    diagonal = max(float(np.linalg.norm(hi - lo)), 1.0)
     orientation = mesh_volume_orientation(signed_volume, diagonal, len(triangles))
     if orientation == 0.0:
         return np.ascontiguousarray(edge_indices, dtype=np.int32)

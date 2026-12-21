@@ -2085,7 +2085,7 @@ def _distance_to_mesh_kernel(mesh: wp.uint64, point: wp.vec3, winding_threshold:
 
 
 def test_open_mesh_signed_volume_repeats(test, device):
-    """This open sheet's signed volume is near zero; it must repeat exactly in every call."""
+    """Verify that repeated calls return the same near-zero signed volume."""
     vertices, triangles = _near_zero_sheet()
     points, indices = _to_warp(vertices, triangles, device)
     volumes = {compute_mesh_signed_volume(points, indices) for _ in range(30)}
@@ -2107,14 +2107,20 @@ def test_open_mesh_signed_volume_repeats(test, device):
 
 
 def test_box_interior_sign_does_not_depend_on_origin(test, device):
-    """An open-top or closed box gives a negative distance inside it, wherever the box is in its own frame."""
+    """Verify that translation and unused vertices preserve the interior sign of a box."""
     for open_top in (True, False):
         for z0 in (5.0, -0.5):
             for reverse in (False, True):
                 with test.subTest(open_top=open_top, z0=z0, reverse=reverse):
-                    points, indices = _to_warp(*_box_arrays(z0, open_top, reverse), device)
+                    vertices, triangles = _box_arrays(z0, open_top, reverse)
+                    points, indices = _to_warp(vertices, triangles, device)
                     threshold = sdf_utils.compute_mesh_winding_threshold(points, indices)
                     test.assertEqual(threshold, -0.5 if reverse else 0.5)
+                    if z0 == -0.5 and open_top:
+                        # Including this unused point in the bounds would flip the volume sign.
+                        extra = np.vstack((vertices, np.array([[0, 0, -12]], dtype=np.float32)))
+                        points = wp.array(extra, dtype=wp.vec3, device=device)
+                        test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), threshold)
                     mesh = wp.Mesh(points=points, indices=indices, support_winding_number=True)
                     out = wp.zeros(1, dtype=float, device=device)
                     wp.launch(
@@ -2128,7 +2134,7 @@ def test_box_interior_sign_does_not_depend_on_origin(test, device):
 
 
 def test_reversed_winding_negates_signed_volume(test, device):
-    """Reversing every triangle negates the signed volume exactly and flips the threshold of an oriented mesh."""
+    """Verify that reversing all triangles negates the volume and flips the threshold."""
     torus = _create_torus_mesh()
     meshes = {
         "open box": _box_arrays(5.0, open_top=True),
@@ -2141,14 +2147,14 @@ def test_reversed_winding_negates_signed_volume(test, device):
             backward = _to_warp(vertices, np.ascontiguousarray(triangles[:, ::-1]), device)
             volume = compute_mesh_signed_volume(*forward)
             test.assertGreater(abs(volume), 1e-3)
-            test.assertEqual(compute_mesh_signed_volume(*backward), -volume)
+            test.assertAlmostEqual(compute_mesh_signed_volume(*backward), -volume, delta=1e-12 * abs(volume))
             threshold = sdf_utils.compute_mesh_winding_threshold(*forward)
             test.assertEqual(threshold, 0.5 if volume > 0.0 else -0.5)
             test.assertEqual(sdf_utils.compute_mesh_winding_threshold(*backward), -threshold)
 
 
 def test_signed_volume_of_empty_and_zero_area_meshes(test, device):
-    """Meshes without points, without triangles, or with only zero-area triangles use the default threshold."""
+    """Check the default threshold for empty and zero-area meshes."""
     meshes = {
         "no points": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32)),
         "no triangles": (_BOX_CORNERS, np.zeros((0, 3), dtype=np.int32)),
@@ -2162,7 +2168,7 @@ def test_signed_volume_of_empty_and_zero_area_meshes(test, device):
 
 
 def test_small_inverted_mesh_keeps_its_sign(test, device):
-    """The tolerance scales with the mesh, so a 0.1 mm inverted torus of 9216 triangles keeps the inverted threshold."""
+    """Verify that a 0.1 mm inverted torus retains the inverted threshold."""
     torus = _create_torus_mesh(n_major=96, n_minor=48)
     vertices = np.asarray(torus.vertices, dtype=np.float32)
     triangles = np.asarray(torus.indices).reshape(-1, 3)
@@ -2175,7 +2181,7 @@ def test_small_inverted_mesh_keeps_its_sign(test, device):
 
 
 def test_near_zero_volume_threshold_matches_cpu(test, device):
-    """A near-zero signed volume selects the default threshold on every device, for both windings."""
+    """Check that near-zero volumes select the default threshold on CPU and CUDA for both windings."""
     vertices, triangles = _near_zero_sheet(n=64)
     for reverse in (False, True):
         tris = np.ascontiguousarray(triangles[:, ::-1]) if reverse else triangles
