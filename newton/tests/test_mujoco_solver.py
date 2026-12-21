@@ -10257,13 +10257,14 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         # Fixed loop joint → 1 weld constraint
         self.assertEqual(solver.mj_model.neq, 1)
         self.assertEqual(int(solver.mj_model.eq_type[0]), int(solver._mujoco.mjtEq.mjEQ_WELD))
-        # Verify weld constraint data: anchor is set explicitly; relpose (data[3:10])
-        # is auto-computed by MuJoCo's spec.compile() from body positions.
+        # Verify weld constraint data: MuJoCo reads WELD anchor (data[0:3]) in
+        # body2's (child's) local frame; relpose (data[3:10]) is auto-computed by
+        # spec.compile() from body positions.
         eq_data = solver.mj_model.eq_data[0]
-        assert np.allclose(eq_data[0:3], [0.0, 0.0, -0.45], atol=1e-6)
+        assert np.allclose(eq_data[0:3], [0.0, 0.1, -0.3], atol=1e-6)
         # Auto-computed relpose: both bodies are at origin (default xforms), so
         # relpose translation equals the anchor offset, quaternion is identity.
-        assert np.allclose(eq_data[3:6], [0.0, 0.0, -0.45], atol=1e-6)
+        assert np.allclose(eq_data[3:6], [0.0, 0.1, -0.3], atol=1e-6)
         quat = np.array(eq_data[6:10], dtype=np.float64)
         expected = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
         assert np.allclose(quat, expected, atol=1e-6) or np.allclose(quat, -expected, atol=1e-6)
@@ -10272,6 +10273,56 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         # WELD entries from FIXED loop joints are excluded from mjc_eq_to_newton_jnt
         # (only CONNECT entries are tracked) so the mapping should be all -1
         assert np.allclose(solver.mjc_eq_to_newton_jnt.numpy(), np.full_like(solver.mjc_eq_to_newton_jnt.numpy(), -1))
+
+    @requires(*MUJOCO_MODULES)
+    def test_fixed_loop_joint_weld_anchor_in_child_frame(self):
+        """FIXED loop joint places the MuJoCo WELD anchor in body2 (child) frame."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        heavy = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), label="heavy")
+        builder.add_shape_box(heavy, hx=0.5, hy=0.3, hz=0.1)
+        light = builder.add_body(xform=wp.transform((0.45, 0.0, 0.25), wp.quat_identity()), label="light")
+        builder.add_shape_box(
+            light,
+            hx=0.01,
+            hy=0.01,
+            hz=0.05,
+            cfg=newton.ModelBuilder.ShapeConfig(density=100.0),
+        )
+        # Weld frame sits at the light body's origin: (0.45, 0, 0.15) in heavy's frame,
+        # identity in light's frame.
+        builder.add_joint_fixed(
+            heavy,
+            light,
+            parent_xform=wp.transform((0.45, 0.0, 0.15), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+        )
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        mujoco = solver._mujoco
+        mj_model, mj_data = solver.mj_model, solver.mj_data
+
+        weld = next(i for i in range(mj_model.neq) if mj_model.eq_type[i] == mujoco.mjtEq.mjEQ_WELD)
+        body2 = mj_model.eq_obj2id[weld]
+        mujoco.mj_forward(mj_model, mj_data)
+        anchor_world = mj_data.xpos[body2] + mj_data.xmat[body2].reshape(3, 3) @ mj_model.eq_data[weld][0:3]
+
+        np.testing.assert_allclose(mj_model.eq_data[weld][0:3], [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(anchor_world, mj_data.xpos[body2], atol=1e-6)
+
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        start = state_0.body_q.numpy().copy()
+        for _ in range(500):
+            solver.step(state_0, state_1, control, None, 0.002)
+            state_0, state_1 = state_1, state_0
+        end = state_0.body_q.numpy()
+
+        before = wp.transform_inverse(wp.transform(*start[heavy])) * wp.transform(*start[light])
+        after = wp.transform_inverse(wp.transform(*end[heavy])) * wp.transform(*end[light])
+        drift_m = float(np.linalg.norm(np.array(after.p) - np.array(before.p)))
+        turn_deg = float(2.0 * np.degrees(np.arccos(min(1.0, abs(float(wp.dot(before.q, after.q)))))))
+        self.assertLess(drift_m, 0.005)
+        self.assertLess(turn_deg, 0.5)
 
     @requires(*MUJOCO_MODULES)
     def test_mixed_loop_joints_and_equality_constraints(self):
