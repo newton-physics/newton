@@ -1691,7 +1691,7 @@ class TestSolverCoupledBasic(unittest.TestCase):
         )
         template.add_custom_values(
             **{
-                "test:slice_adr": template.joint_count,
+                "test:slice_adr": template.joint_count - 1,
                 "test:slice_num": 0,
                 "test:slice_world": template.current_world,
             }
