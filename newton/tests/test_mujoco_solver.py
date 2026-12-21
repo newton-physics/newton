@@ -1512,14 +1512,16 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
                 dynamic = int(BodyFlags.DYNAMIC)
                 # Roots start kinematic so they can switch later, then start out dynamic.
                 model.body_flags.fill_(kinematic)
-                solver = SolverMuJoCo(
-                    model,
-                    use_mujoco_cpu=False,
-                    disable_contacts=True,
-                    enable_sleeping=enable_sleeping,
-                    iterations=1,
-                    kinematic_switchable_roots=False,
-                )
+                # The tendon couples two trees, whose inertial coupling MuJoCo doesn't model.
+                with self.assertWarnsRegex(UserWarning, "inertial coupling between branches"):
+                    solver = SolverMuJoCo(
+                        model,
+                        use_mujoco_cpu=False,
+                        disable_contacts=True,
+                        enable_sleeping=enable_sleeping,
+                        iterations=1,
+                        kinematic_switchable_roots=False,
+                    )
                 model.body_flags.fill_(dynamic)
                 solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
 
@@ -9492,7 +9494,8 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.noslip_iterations.assign(np.array([5], dtype=np.int32))
         model.mujoco.noslip_tolerance.assign(np.array([1e-10], dtype=np.float32))
 
-        solver = SolverMuJoCo(model, disable_contacts=True)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "sdf_initpoints"):
+            solver = SolverMuJoCo(model, disable_contacts=True)
         mujoco = SolverMuJoCo._mujoco
         self.assertEqual(
             solver.mj_model.opt.solver, mujoco.mjtSolver.mjSOL_CG, "Should use custom attribute CG, not Newton default"
@@ -9516,12 +9519,13 @@ class TestMuJoCoOptions(unittest.TestCase):
         self.assertEqual(solver.mj_model.opt.ls_iterations, 75, "Should use custom attribute 75, not default 50")
         self.assertEqual(solver.mj_model.opt.ccd_iterations, 25)
         self.assertEqual(solver.mj_model.opt.sdf_iterations, 20)
-        self.assertEqual(solver.mj_model.opt.sdf_initpoints, 50)
+        self.assertEqual(solver.mj_model.opt.sdf_initpoints, mujoco.MjSpec().option.sdf_initpoints)
         self.assertEqual(solver.mj_model.opt.noslip_iterations, 5)
         np.testing.assert_allclose(solver.mj_model.opt.noslip_tolerance, 1e-10, rtol=1e-6)
         self.assertEqual(solver.mjw_model.opt.noslip_iterations, 5)
         np.testing.assert_allclose(solver.mjw_model.opt.noslip_tolerance.numpy(), 1e-10, rtol=1e-6)
 
+        model.mujoco.sdf_initpoints.fill_(40)
         model.mujoco.integrator.fill_(mujoco.mjtIntegrator.mjINT_RK4)
         with self.assertWarnsRegex(newton.NewtonWarning, "RK4.*intermediate"):
             SolverMuJoCo(model, use_mujoco_contacts=False)
@@ -9550,7 +9554,6 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.viscosity.assign(np.array([0.0, 0.0], dtype=np.float32))
         model.mujoco.ccd_iterations.assign(np.array([25], dtype=np.int32))
         model.mujoco.sdf_iterations.assign(np.array([20], dtype=np.int32))
-        model.mujoco.sdf_initpoints.assign(np.array([50], dtype=np.int32))
         model.mujoco.jacobian.assign(np.array([1], dtype=np.int32))
         model.mujoco.iterations.assign(np.array([150], dtype=np.int32))
         model.mujoco.ls_iterations.assign(np.array([75], dtype=np.int32))
@@ -9558,24 +9561,25 @@ class TestMuJoCoOptions(unittest.TestCase):
         model.mujoco.noslip_tolerance.assign(np.array([1e-10], dtype=np.float32))
 
         # Nonzero density/viscosity require fluid dynamics, which MuJoCo Warp does not support.
-        solver = SolverMuJoCo(
-            model,
-            impratio=3.0,
-            tolerance=1e-5,
-            ls_tolerance=0.001,
-            ccd_tolerance=1e-4,
-            density=0.0,
-            viscosity=0.0,
-            ccd_iterations=100,
-            sdf_iterations=30,
-            sdf_initpoints=80,
-            jacobian="dense",
-            iterations=5,
-            ls_iterations=3,
-            noslip_iterations=12,
-            noslip_tolerance=1e-8,
-            disable_contacts=True,
-        )
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "sdf_initpoints"):
+            solver = SolverMuJoCo(
+                model,
+                impratio=3.0,
+                tolerance=1e-5,
+                ls_tolerance=0.001,
+                ccd_tolerance=1e-4,
+                density=0.0,
+                viscosity=0.0,
+                ccd_iterations=100,
+                sdf_iterations=30,
+                sdf_initpoints=80,
+                jacobian="dense",
+                iterations=5,
+                ls_iterations=3,
+                noslip_iterations=12,
+                noslip_tolerance=1e-8,
+                disable_contacts=True,
+            )
         mjw_impratio_invsqrt = solver.mjw_model.opt.impratio_invsqrt.numpy()
         mjw_tolerance = solver.mjw_model.opt.tolerance.numpy()
         mjw_ls_tolerance = solver.mjw_model.opt.ls_tolerance.numpy()
@@ -9611,7 +9615,6 @@ class TestMuJoCoOptions(unittest.TestCase):
             )
         self.assertEqual(solver.mj_model.opt.ccd_iterations, 100, "Constructor should override custom attribute")
         self.assertEqual(solver.mj_model.opt.sdf_iterations, 30, "Constructor should override custom attribute")
-        self.assertEqual(solver.mj_model.opt.sdf_initpoints, 80, "Constructor should override custom attribute")
         self.assertEqual(solver.mj_model.opt.jacobian, SolverMuJoCo._mujoco.mjtJacobian.mjJAC_DENSE)
         self.assertEqual(solver.mj_model.opt.iterations, 5, "Constructor value should override custom attribute")
         self.assertEqual(solver.mj_model.opt.ls_iterations, 3, "Constructor value should override custom attribute")
@@ -10121,6 +10124,97 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         self.assertEqual(solver.mj_model.njnt, 0)
         self.assertEqual(solver.mj_model.nmocap, 1)
         self.assertEqual(int(solver.mj_model.body_mocapid[1]), 0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_body_plane_on_zero_dof_root(self):
+        """Keep a plane attached to a fixed root or a free kinematic mocap root."""
+        for is_kinematic in (False, True):
+            with self.subTest(is_kinematic=is_kinematic):
+                builder = newton.ModelBuilder()
+                if is_kinematic:
+                    floor = builder.add_link(xform=wp.transform(p=(0.0, 0.0, 0.5)), mass=0.0, is_kinematic=True)
+                    floor_joint = builder.add_joint_free(floor)
+                    builder.add_articulation([floor_joint])
+                    builder.add_shape_plane(body=floor, width=2.0, length=2.0)
+                    solver_options = {"kinematic_root_mode": "mocap", "kinematic_switchable_roots": False}
+                else:
+                    builder.add_mjcf(
+                        """
+                        <mujoco>
+                          <worldbody>
+                            <body name="floor" pos="0 0 0.5">
+                              <geom type="plane" size="2 2 0.1"/>
+                            </body>
+                          </worldbody>
+                        </mujoco>
+                        """
+                    )
+                    solver_options = {}
+                ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.9)), mass=1.0, label="ball")
+                builder.add_shape_sphere(body=ball, radius=0.1)
+
+                model = builder.finalize(device="cpu")
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, **solver_options)
+                plane_body = int(solver.mj_model.geom_bodyid[0])
+                self.assertGreater(plane_body, 0)
+                self.assertEqual(int(solver.mj_model.body_jntnum[plane_body]), 0)
+                if is_kinematic:
+                    self.assertGreaterEqual(int(solver.mj_model.body_mocapid[plane_body]), 0)
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                for _ in range(80):
+                    solver.step(state_in, state_out, control, None, 0.005)
+                    state_in, state_out = state_out, state_in
+                self.assertAlmostEqual(float(state_in.body_q.numpy()[ball, 2]), 0.6, delta=0.02)
+
+    @requires(*MUJOCO_MODULES)
+    def test_body_plane_nested_transforms_are_per_world(self):
+        """A floor follows every fixed ancestor at construction and after joint edits."""
+        for shape in ("plane", "box"):
+            with self.subTest(shape=shape):
+                scene = newton.ModelBuilder()
+                for parent_height, floor_height in ((0.1, 0.2), (0.3, 0.5)):
+                    world = newton.ModelBuilder()
+                    root = world.add_link(mass=0.0)
+                    parent = world.add_link(mass=0.0)
+                    floor = world.add_link(mass=0.0)
+                    if shape == "plane":
+                        world.add_shape_plane(body=floor)
+                    else:
+                        world.add_shape_box(body=floor, hx=1.0, hy=1.0, hz=0.05)
+                    joints = [
+                        world.add_joint_fixed(-1, root),
+                        world.add_joint_fixed(root, parent, parent_xform=wp.transform(p=(0, 0, parent_height))),
+                        world.add_joint_fixed(parent, floor, parent_xform=wp.transform(p=(0, 0, floor_height))),
+                    ]
+                    world.add_articulation(joints)
+                    scene.add_world(world)
+
+                model = scene.finalize(device="cuda:0" if wp.is_cuda_available() else "cpu")
+                solver = SolverMuJoCo(model)
+                np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.3, 0.8], atol=1e-6)
+
+                joint_x_p = model.joint_X_p.numpy()
+                joint_x_p[1, 2] = 0.4
+                joint_x_p[5, 2] = 0.7
+                model.joint_X_p.assign(joint_x_p)
+                with wp.ScopedDevice("cpu"):
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                solver.step(state_in, state_out, control, None, 0.005)
+                np.testing.assert_allclose(solver.mjw_data.geom_xpos.numpy()[:, 0, 2], [0.6, 1.0], atol=1e-6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_body_plane_below_moving_joint_is_rejected(self):
+        """A fixed child still has the motion of its articulated ancestor."""
+        builder = newton.ModelBuilder()
+        root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        child = builder.add_link(mass=0.0, label="fixed_child")
+        builder.add_shape_plane(body=child, label="child_plane")
+        builder.add_articulation([builder.add_joint_revolute(-1, root), builder.add_joint_fixed(root, child)])
+        with self.assertRaisesRegex(
+            ValueError, r"Plane shape 'child_plane' on body 'fixed_child'.*chain to the world contains MuJoCo joints"
+        ):
+            SolverMuJoCo(builder.finalize())
 
     @requires(*MUJOCO_MODULES)
     def test_articulated_world_dynamic_joint_types_are_exported(self):
