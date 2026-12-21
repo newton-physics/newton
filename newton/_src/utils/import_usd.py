@@ -484,7 +484,9 @@ def parse_usd(
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
             welds" in the articulation docs). If False, they are preserved only in the
             ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+            ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
+            bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+            always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -1035,10 +1037,14 @@ def parse_usd(
             return (body_idx, wp.vec3())
 
         body_prim = stage.GetPrimAtPath(body_path)
-        body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
-        target_world = usd.get_transform(target_prim, local=False, xform_cache=xform_cache)
-        local_tf = wp.transform_inverse(body_world) * target_world
-        return (body_idx, local_tf.p)
+        # Subtract in double precision: float32 world poses lose small offsets far from the origin.
+        # usd.get_transform's rotation matches the imported body frame, also under shear and tiny scales.
+        body_rot = usd.get_transform(body_prim, local=False, xform_cache=xform_cache).q
+        body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
+        body_pos = xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation()
+        target_pos = xform_cache.GetLocalToWorldTransform(target_prim).ExtractTranslation()
+        local_pos = body_quat.GetNormalized().GetInverse().Transform(target_pos - body_pos)
+        return (body_idx, wp.vec3(*local_pos))
 
     def _get_first_target(prim: Usd.Prim, rel_name: str) -> str:
         """Return the first target path of *rel_name* on *prim*, or ``""`` for world."""
@@ -1679,8 +1685,8 @@ def parse_usd(
             gravity_direction /= direction_length
         else:
             gravity_direction = -stage_up_axis.to_vec3()
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        gravity_direction = wp.transform_vector(gravity_xform, gravity_direction)
+        # Gravity is world-scoped, so the placement xform must not tilt it.
+        gravity_direction = wp.transform_vector(axis_xform, gravity_direction)
         gravity_vector = gravity_direction * scene_gravity_magnitude if gravity_enabled else wp.vec3()
         if builder.current_world >= 0:
             builder.world_gravity[builder.current_world] = gravity_vector
@@ -1732,8 +1738,7 @@ def parse_usd(
         mpm_gravity_enabled = R.get_value(
             scene_prim, prim_type=PrimType.SCENE, key="gravity_enabled", default=True, verbose=verbose
         )
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        direction = wp.transform_vector(gravity_xform, wp.vec3(*direction_array))
+        direction = wp.transform_vector(axis_xform, wp.vec3(*direction_array))
         gravity = direction * magnitude_si if mpm_gravity_enabled else wp.vec3()
         if not np.isfinite(np.asarray(gravity, dtype=float)).all():
             raise ValueError(f"{scene_path}: transformed gravity must contain only finite SI values.")
@@ -2739,6 +2744,14 @@ def parse_usd(
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
                         )
+                if (
+                    not convert_mjc_equality_constraints
+                    and -1 not in (body0_idx, body1_idx)
+                    and body0_idx != body1_idx
+                    and _joints._collision_enabled_authored(joint_prim)
+                    and not joint_desc.collisionEnabled
+                ):
+                    builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                 continue
 
             if is_eq_joint:
