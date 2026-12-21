@@ -2912,6 +2912,44 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                     solver.notify_model_changed(ModelFlags.BODY_PROPERTIES | ModelFlags.ACTUATOR_PROPERTIES)
                     self.assertAlmostEqual(damping(), expected, delta=1.0e-5 * abs(expected))
 
+    def test_direct_dampratio_uses_synced_inertial_frame(self):
+        """Resolve direct-actuator damping in the inertial frame Newton publishes, not the compiled one."""
+        mass, kp, ratio = 2.0, 100.0, 0.5
+        # MuJoCo Warp reorders the moments of the first box, which rotates its inertial frame at construction.
+        # The second box keeps its frame until the center of mass moves.
+        for half_extents in ((0.4, 0.05, 0.1), (0.05, 0.1, 0.4)):
+            mjcf = f"""
+            <mujoco>
+                <worldbody>
+                    <body>
+                        <joint name="j1" type="hinge" axis="1 0 0"/>
+                        <geom type="box" size="{" ".join(map(str, half_extents))}" mass="{mass}"/>
+                    </body>
+                </worldbody>
+                <actuator>
+                    <position joint="j1" kp="{kp}" dampratio="{ratio}"/>
+                </actuator>
+            </mujoco>
+            """
+            inertia = mass / 3.0 * (half_extents[1] ** 2 + half_extents[2] ** 2)
+
+            for use_mujoco_cpu in (False, True):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf, ctrl_direct=True)
+                model = builder.finalize()
+                solver = SolverMuJoCo(model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
+                for offset in (0.0, 0.3):
+                    with self.subTest(half_extents=half_extents, use_mujoco_cpu=use_mujoco_cpu, offset=offset):
+                        if offset:
+                            model.body_com.assign([[0.0, offset, 0.0]])
+                            solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+                        if use_mujoco_cpu:
+                            damping = float(solver.mj_model.actuator_biasprm[0, 2])
+                        else:
+                            damping = float(solver.mjw_model.actuator_biasprm.numpy()[0, 0, 2])
+                        expected = -2.0 * ratio * np.sqrt(kp * (inertia + mass * offset**2))
+                        self.assertAlmostEqual(damping, expected, delta=1.0e-5 * abs(expected))
+
     @staticmethod
     def _build_kinematic_root(kind: str):
         # Without gravity the weld carries no load, isolating how its target tracks the motion.

@@ -6817,6 +6817,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # MJWarp re-diagonalizes the inertia, so its moments only hold in its own frame.
                 self.mj_model.body_inertia[:] = self.mjw_model.body_inertia.numpy()[0]
                 self.mj_model.body_iquat[:] = self.mjw_model.body_iquat.numpy()[0]
+                # The compiled flags let mj_kinematics skip the new frames until mj_setConst recomputes them.
+                self.mj_model.body_sameframe[:] = self._mujoco.mjtSameFrame.mjSAMEFRAME_NONE
                 self._refit_body_bvh_to_inertial_frame()
             if flags & ModelFlags.BODY_PROPERTIES and self._kinematic_weld_eq is not None:
                 self.mj_data.eq_active[:] = self.mjw_data.eq_active.numpy()[0]
