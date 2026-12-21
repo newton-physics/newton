@@ -507,10 +507,14 @@ def parse_usd(
             (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
             A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
             the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-        legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-            where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-            Use for USD files authored against MuJoCo <= 3.8. Defaults to
-            False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+            ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+            Defaults to False.
+
+            .. deprecated:: 1.10
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                unauthored margins are unaffected.
         legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
             articulation is handled as in earlier releases: a joint to a body ignored by
             a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -625,7 +629,7 @@ def parse_usd(
             * - ``"path_deformable_visual_map"``
               - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
             * - ``"path_cable_attrs"``
-              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. Registered rod material properties use their USD names, dropping ``newton:`` when unambiguous. Structural keys take precedence. Wildcard attributes use their registered keys. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
             * - ``"path_cloth_attrs"``
               - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
             * - ``"path_soft_attrs"``
@@ -668,6 +672,13 @@ def parse_usd(
         warn_deprecation(
             "legacy_ignore_paths=True is deprecated. Add the bodies that should be dropped to ignore_paths, and "
             "use floating=False or base_joint to attach the remaining bodies to the world."
+        )
+
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In USD files authored against MuJoCo 3.8 or earlier, subtract "
+            "mjc:gap from each mjc:margin that sets the shape margin instead; newton:contactMargin and unauthored "
+            "margins are unaffected."
         )
 
     # Early validation of base joint parameters
@@ -1026,10 +1037,14 @@ def parse_usd(
             return (body_idx, wp.vec3())
 
         body_prim = stage.GetPrimAtPath(body_path)
-        body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
-        target_world = usd.get_transform(target_prim, local=False, xform_cache=xform_cache)
-        local_tf = wp.transform_inverse(body_world) * target_world
-        return (body_idx, local_tf.p)
+        # Subtract in double precision: float32 world poses lose small offsets far from the origin.
+        # usd.get_transform's rotation matches the imported body frame, also under shear and tiny scales.
+        body_rot = usd.get_transform(body_prim, local=False, xform_cache=xform_cache).q
+        body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
+        body_pos = xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation()
+        target_pos = xform_cache.GetLocalToWorldTransform(target_prim).ExtractTranslation()
+        local_pos = body_quat.GetNormalized().GetInverse().Transform(target_pos - body_pos)
+        return (body_idx, wp.vec3(*local_pos))
 
     def _get_first_target(prim: Usd.Prim, rel_name: str) -> str:
         """Return the first target path of *rel_name* on *prim*, or ``""`` for world."""
