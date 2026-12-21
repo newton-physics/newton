@@ -2945,7 +2945,9 @@ def test_collision_triangle_pseudonormal(test, device):
         device=device,
     )
     expected = np.zeros((len(positions), 3))
-    expected[:, 2] = (2.0, 1.0, 0.5, 0.25, 0.25, 1.0, 0.5, 1.0, 0.0)
+    # Points whose closest-point projection is outside the triangle beyond the
+    # barycentric tolerance contribute no pseudonormal.
+    expected[:, 2] = (2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0)
     np.testing.assert_allclose(normals.numpy(), expected, atol=1.0e-6)
 
 
