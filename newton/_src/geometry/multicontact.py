@@ -914,16 +914,20 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
 
     reports_admission = getattr(writer_func, "reports_admission", False)
     accepts_box_slot = getattr(writer_func, "accepts_box_slot", False)
+    admit_box_point = getattr(writer_func, "admit_box_point", None)
+    batch_boxes = accepts_box_slot and admit_box_point is not None
 
     @wp.func
-    def write_manifold_point(contact: ContactData, writer: Any, a: Any, b: Any, written: int, face: bool) -> bool:
+    def write_manifold_point(
+        contact: ContactData, writer: Any, a: Any, b: Any, written: int, face: bool, index: int = -1
+    ) -> bool:
         """Assign dense slots after gap filtering, even when different pairs interleave."""
         if wp.static(accepts_box_slot):
             if a.shape_type == int(GeoType.BOX) and b.shape_type == int(GeoType.BOX):
                 slot = written + 1
                 if face:
                     slot |= BOX_FACE_SLOT
-                return writer_func(contact, writer, -1, slot)
+                return writer_func(contact, writer, index, slot)
         if wp.static(reports_admission):
             return writer_func(contact, writer, -1)
         else:
@@ -1041,7 +1045,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         deepest_depth: float,
     ) -> tuple[int, bool, int]:
         """
-        Extract up to 4 contact points from two convex contact polygons and write them immediately.
+        Extract and write up to 4 contact points from two convex contact polygons.
 
         All intermediate work (clipping, projectors) operates in shape A's local frame.
         Final contact points are transformed to world space before writing.
@@ -1104,7 +1108,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
 
         if loop_count > 1:
             result = wp.vec4i()
-            if loop_count > 4 and geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+            box_pair = geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX)
+            if loop_count > 4 and box_pair:
                 loop_count = _reduce_box_polygon(
                     m_b,
                     loop_count,
@@ -1122,8 +1127,13 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
-            # Store which clipped endpoints penetrate without keeping projected points
-            # live across the contact writer. Each bit corresponds to a polygon vertex.
+            if wp.static(batch_boxes):
+                # Box points share all fields except their center, distance and vertex index.
+                box_points = wp.zeros(shape=(4,), dtype=wp.vec4)
+                admitted_mask = int(0)
+                matching_mask = int(0)
+                admitted_count = int(0)
+            # Each bit corresponds to a polygon vertex, including gaps in the output.
             penetrating_mask = int(0)
             for i in range(loop_count):
                 ia = int(result[i])
@@ -1139,7 +1149,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 # A positive-gap point can stand in for a matching separated
                 # witness only if the writer actually accepts the point.
                 matches = bool(False)
-                if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX):
+                if box_pair:
                     margin = contact_template.margin_a + contact_template.margin_b
                     delta = 0.5 * deepest_depth * normal_local
                     matches = (
@@ -1161,9 +1171,37 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
                 )
                 penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
+                if wp.static(batch_boxes):
+                    if box_pair:
+                        if admit_box_point(contact_data, writer_data):
+                            pos = contact_data.contact_point_center
+                            box_points[i] = wp.vec4(pos[0], pos[1], pos[2], contact_data.contact_distance)
+                            admitted_mask |= 1 << i
+                            matching_mask |= int(matches) << i
+                            admitted_count += 1
+                        continue
                 if write_manifold_point(contact_data, writer_data, geom_a, geom_b, written, whole_face):
                     written += 1
                     redundant = redundant or matches
+
+            if wp.static(batch_boxes):
+                if admitted_count > 0:
+                    # Reserve only admitted points. Keep the original vertex for sorting
+                    # and count only stored rows for the fallback witness on overflow.
+                    base = wp.atomic_add(writer_data.contact_count, 0, admitted_count)
+                    for i in range(loop_count):
+                        if (admitted_mask & (1 << i)) != 0:
+                            point = box_points[i]
+                            contact_data = contact_template
+                            contact_data.contact_point_center = wp.vec3(point[0], point[1], point[2])
+                            contact_data.contact_normal_a_to_b = normal_world
+                            contact_data.contact_distance = point[3]
+                            contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | i
+                            if write_manifold_point(
+                                contact_data, writer_data, geom_a, geom_b, written, whole_face, base + written
+                            ):
+                                written += 1
+                                redundant = redundant or (matching_mask & (1 << i)) != 0
 
             # Two penetrating endpoints are required to support the deepest point.
             if (

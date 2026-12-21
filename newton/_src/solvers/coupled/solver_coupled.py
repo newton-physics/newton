@@ -3779,6 +3779,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         filtered._contact_matching_mode = contacts.contact_matching_mode
         # Entry solvers check this stamp; the filtered rows are as reduced as their source.
         filtered._rigid_contact_body_pair_reduced = contacts.rigid_contact_body_pair_reduced
+        # Slots move with the filtered rows. Detection poses use the unchanged global shape IDs.
+        has_box_slots = contacts._box_contact_slots is not None
+        filtered._box_contact_slots = filtered.rigid_contact_tids if has_box_slots else None
+        filtered._box_detection_poses = contacts._box_detection_poses if has_box_slots else None
         recovery = contacts._mesh_recovery_contacts
         if recovery is None:
             filtered._mesh_recovery_contacts = None

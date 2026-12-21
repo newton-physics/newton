@@ -360,6 +360,25 @@ def _write_contact_at_index(
 
 
 @wp.func
+def _admit_contact(contact_data: ContactData, writer_data: ContactWriterData) -> bool:
+    contact_gap = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
+    return contact_separation(contact_data) <= contact_gap
+
+
+@wp.func
+def _admit_contact_speculative(contact_data: ContactData, writer_data: ContactWriterData) -> bool:
+    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
+    return contact_passes_speculative_gap_check(
+        contact_data,
+        writer_data.shape_transform,
+        writer_data.shape_linear_velocity,
+        writer_data.shape_angular_velocity,
+        writer_data.collision_update_dt,
+        writer_data.max_speculative_extension,
+    )
+
+
+@wp.func
 def write_contact(
     contact_data: ContactData,
     writer_data: ContactWriterData,
@@ -377,8 +396,7 @@ def write_contact(
     """
     index = output_index
     if index < 0:
-        contact_gap = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
-        if contact_separation(contact_data) > contact_gap:
+        if not _admit_contact(contact_data, writer_data):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
@@ -394,17 +412,9 @@ def write_contact_speculative(
     box_slot: int = 0,
 ) -> bool:
     """Write a present or exactly predicted contact to the output arrays."""
-    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     index = output_index
     if index < 0:
-        if not contact_passes_speculative_gap_check(
-            contact_data,
-            writer_data.shape_transform,
-            writer_data.shape_linear_velocity,
-            writer_data.shape_angular_velocity,
-            writer_data.collision_update_dt,
-            writer_data.max_speculative_extension,
-        ):
+        if not _admit_contact_speculative(contact_data, writer_data):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
@@ -417,6 +427,8 @@ def write_contact_speculative(
 # three-argument interface and need not report whether a row was admitted.
 write_contact.accepts_box_slot = True
 write_contact_speculative.accepts_box_slot = True
+write_contact.admit_box_point = _admit_contact
+write_contact_speculative.admit_box_point = _admit_contact_speculative
 
 
 # Let the manifold builder distinguish a retained point from a rejected
@@ -2630,6 +2642,7 @@ class CollisionPipeline:
             for properties in mesh_properties
         )
 
+        has_box_pairs = False
         if narrow_phase is not None:
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
@@ -2806,6 +2819,7 @@ class CollisionPipeline:
                             if mesh_sdf_identity_scale_only and runtime_scale_sdf_shapes.size > 0:
                                 unit_scale_sdf_shapes = runtime_scale_sdf_shapes
                 # Per-shape capacity masks: a variant row counts as any variant shape it can hold.
+                has_box_pairs = np.count_nonzero(capacity(route_types == int(GeoType.BOX))) > 1
                 mesh_capacity = capacity(mesh_mask)
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
@@ -3302,12 +3316,7 @@ class CollisionPipeline:
         self._reduces_body_pairs = (
             body_pair_reduction is not None and self.narrow_phase.group_contact_reducer is not None
         )
-        self._tracks_box_slots = (
-            narrow_phase is None
-            and not self._reduces_body_pairs
-            and shape_types is not None
-            and np.count_nonzero(shape_types == int(GeoType.BOX)) > 1
-        )
+        self._tracks_box_slots = has_box_pairs and not self._reduces_body_pairs
         # Transfer the already allocated AABB output to the first contact
         # buffer. Other buffers must own their own detection poses.
         self._unbound_transforms = self.geom_transform if self._tracks_box_slots else None

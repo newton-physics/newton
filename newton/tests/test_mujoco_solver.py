@@ -22,6 +22,7 @@ import warp as wp
 import newton
 from newton import BodyFlags, JointType, Mesh, ModelFlags, NewtonDeprecationWarning, NewtonWarning
 from newton._src.core.types import vec5
+from newton._src.geometry.sdf_planar_recovery import allocate_mesh_recovery
 from newton._src.sim.enums import friction_mode_from_condim
 from newton._src.solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_UNSET
 from newton._src.solvers.mujoco.constants import (
@@ -6277,13 +6278,17 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
     def test_box_witness_transport(self):
         """Rotate a held support, leave its finite face, then return, without replacing the detection."""
         builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
         cfg = builder.ShapeConfig(gap=0.05, margin=0.001)
         base = builder.add_body(is_kinematic=True)
-        builder.add_shape_box(
+        support = builder.add_shape_box(
             base, hx=0.4, hy=0.3, hz=0.1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()), cfg=cfg
         )
         box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.045), wp.quat_identity()))
-        builder.add_shape_box(box, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        moving = builder.add_shape_box(box, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        builder.add_custom_values(
+            **{"mujoco:pair_geom1": support, "mujoco:pair_geom2": moving, "mujoco:pair_margin": 0.004}
+        )
         model = builder.finalize()
         pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
         contacts = pipeline.contacts()
@@ -6315,6 +6320,49 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
                 np.testing.assert_allclose(data.contact.frame.numpy()[:count, 0, 0], 1.0, atol=1.0e-6)
             self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation)
             np.testing.assert_array_equal(contacts.rigid_contact_point1.numpy()[:count], points)
+
+        # Beyond the rim, the old vertical gap is 1 mm and the largest
+        # separating-axis gap is 2 mm. Only the explicit pair margin
+        # includes the actual diagonal distance between the finite edges.
+        poses = model.state().body_q.numpy().copy()
+        # A skew box has only one nearest vertex on the same normal.
+        skew = wp.quat(0.0, 0.1, 0.2, math.sqrt(0.95))
+        center = wp.vec3(0.402, 0.0, 0.001) - wp.quat_rotate(skew, wp.vec3(-0.02, 0.02, -0.02))
+        for pose, endpoints in (
+            ((0.4239, 0.0, 0.021, *wp.quat_identity()), ()),
+            ((0.422, 0.0, 0.021, *wp.quat_identity()), (-0.02, 0.02)),
+            ((*center, *skew), (0.0,)),
+        ):
+            with self.subTest(pose=pose):
+                poses[box] = pose
+                state.body_q.assign(poses)
+                state.joint_q.assign(poses.ravel())
+                solver.step(state, model.state(), model.control(), contacts, 0.01)
+                n = int(data.nacon.numpy()[0])
+                active = data.contact.efc_address.numpy()[:n, 0] >= 0
+                self.assertEqual(active.sum(), len(endpoints))
+                if endpoints:
+                    delta = np.array([0.002, 0.0, 0.001])
+                    gap = np.linalg.norm(delta)
+                    np.testing.assert_allclose(data.contact.dist.numpy()[:n][active], gap, atol=1.0e-7)
+                    frames = data.contact.frame.numpy()[:n][active, 0]
+                    np.testing.assert_allclose(frames, np.tile(delta / gap, (len(endpoints), 1)), atol=1.0e-5)
+                    centers = data.contact.pos.numpy()[:n][active]
+                    np.testing.assert_allclose(centers[:, 0], 0.401, atol=1.0e-7)
+                    np.testing.assert_allclose(centers[:, 2], 0.0005, atol=1.0e-7)
+                    np.testing.assert_allclose(np.sort(centers[:, 1]), endpoints, atol=1.0e-7)
+
+        # Speculative constraints use separated candidates even outside
+        # the activation margin. The finite clip still has four corners.
+        predictive = SolverMuJoCo(model, use_mujoco_contacts=False, use_speculative_contacts=True, nconmax=32)
+        poses[box] = (0.4, 0.0, 0.03, *wp.quat_identity())
+        state.body_q.assign(poses)
+        state.joint_q.assign(poses.ravel())
+        predictive.step(state, model.state(), model.control(), contacts, 0.01)
+        self.assertEqual(int(predictive.mjw_data.nacon.numpy()[0]), count)
+        predicted = predictive.mjw_data.contact
+        self.assertTrue((predicted.efc_address.numpy()[:count, 0] >= 0).all())
+        np.testing.assert_allclose(predicted.dist.numpy()[:count], 0.01, atol=1.0e-7)
 
         # With one overhanging corner the clip has five vertices.
         # The four available rows must all represent penetrating support.
@@ -6361,6 +6409,27 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         contacts.rigid_contact_margin1.fill_(0.001)
         solver._convert_contacts_to_mjwarp(model, model.state(), contacts)
         self.assertAlmostEqual(float(data.contact.pos.numpy()[0, 0]), -0.05, delta=1.0e-6)
+
+    def test_box_transport_recovery_compaction(self):
+        """Release an invalid retained pair's slots and reclaim them when the same pair returns."""
+        builder = newton.ModelBuilder()
+        builder.add_shape_box(-1, hx=0.1, hy=0.1, hz=0.02)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.039), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        contacts = pipeline.contacts()
+        state = model.state()
+        pipeline.collide(state, contacts)
+        # Recovery storage enables compaction even when no certificate is active.
+        contacts._mesh_recovery_contacts = allocate_mesh_recovery(2, model.device)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=4)
+        poses = state.body_q.numpy().copy()
+        for x, expected in ((0.25, 0), (0.0, 4), (0.25, 0)):
+            poses[body, 0] = x
+            state.body_q.assign(poses)
+            solver._convert_contacts_to_mjwarp(model, state, contacts)
+            self.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), expected)
 
     def test_box_face_to_edge_transport(self):
         """Rebuild one crossed-edge contact when the old tilted face leaves a finite support."""
@@ -6415,6 +6484,23 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         live = data.contact.type.numpy()[:n] != 0
         self.assertTrue(live.any())
         np.testing.assert_allclose(data.contact.dist.numpy()[:n][live], -0.01, atol=1.0e-6)
+
+        # A 4 by 4 micrometer patch collapses during vertex cleanup.
+        # With tilt, one end of that patch is already above the support.
+        for angle, depth in ((0.0, 2.0e-6), (0.2, 3.0e-7)):
+            with self.subTest(angle=angle):
+                rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), angle)
+                deepest = wp.vec3(0.049996, 0.039996, 0.02 - depth)
+                center = deepest - wp.quat_rotate(rotation, wp.vec3(-0.02, -0.02, -0.02))
+                pose = np.array([[*center, *rotation]], np.float32)
+                state.body_q.assign(pose)
+                state.joint_q.assign(pose.ravel())
+                solver.step(state, model.state(), model.control(), contacts, 0.01)
+                n = int(data.nacon.numpy()[0])
+                active = np.flatnonzero(data.contact.efc_address.numpy()[:n, 0] >= 0)
+                self.assertEqual(len(active), 1)
+                self.assertAlmostEqual(float(data.contact.dist.numpy()[active[0]]), -depth, delta=1.0e-8)
+                np.testing.assert_allclose(data.contact.frame.numpy()[active[0], 0], [0.0, 0.0, 1.0], atol=1.0e-6)
 
     def test_notify_body_inertial_invalidates_contact_fast_path(self):
         """notify_model_changed(BODY_INERTIAL_PROPERTIES) must invalidate the
@@ -7615,6 +7701,31 @@ class TestMuJoCoContactForce(unittest.TestCase):
         force, shape0 = self._run_and_collect_forces(model, cone="pyramidal", settle=300, avg=80)
         expected_fz = -self.BOX_MASS * self.GRAVITY if shape0 == ramp_shape else self.BOX_MASS * self.GRAVITY
         np.testing.assert_allclose(force[2], expected_fz, rtol=0.05)
+
+    def test_box_geometry_export(self):
+        """Keep box slots for force-only updates and invalidate them when exporting new geometry."""
+        model, _ = self._build_incline_model(0.0)
+        state = model.state()
+        q = state.joint_q.numpy()
+        q[2] = 0.099
+        state.joint_q.assign(q)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        for cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=cpu):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, use_mujoco_contacts=cpu)
+                pipeline = newton.CollisionPipeline(model, rigid_contact_max=solver.get_max_contact_count())
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+                generation = int(contacts.contact_generation.numpy()[0])
+                observables = None if cpu else solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+                solver.step(state, model.state(), None, contacts, 0.002, observables=observables)
+                self.assertIs(contacts._box_contact_slots, contacts.rigid_contact_tids)
+                self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation)
+                solver.update_contacts(contacts)
+                self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+                self.assertIsNone(contacts._box_contact_slots)
+                self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation + 1)
 
 
 @requires(*MUJOCO_MODULES)

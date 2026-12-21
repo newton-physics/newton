@@ -2057,7 +2057,10 @@ can reuse ordinary box contacts with ``use_mujoco_contacts=False``. Each
 contact buffer retains the shape poses from its last collision pass.
 Under a common rigid motion, the witnesses and normal move together.
 For relative motion, the solver updates the point and normal sent to
-MuJoCo Warp. A row without a valid supporting feature is inactive.
+MuJoCo Warp. At a rim the solver uses the distance between finite
+features and honors the MuJoCo activation margin, including an explicit
+pair override. Speculative constraints also use separated candidates
+beyond that margin. A row without a valid supporting feature is inactive.
 
 The original :class:`~newton.Contacts` buffer still describes the last
 collision pass. Reuse cannot discover new pairs or add rows. Call

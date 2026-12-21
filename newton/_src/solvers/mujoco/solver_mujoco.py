@@ -107,6 +107,7 @@ from .kernels import (
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
+    publish_mjc_contact_count_kernel,
     push_inputs_to_mjwarp_kernel,
     repeat_array_kernel,
     reset_joint_state_kernel,
@@ -6432,9 +6433,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         naconmax = self.mjw_data.naconmax
         recovery_contacts = contacts._mesh_recovery_contacts
         compact_stale = self._compact_stale_contacts or recovery_contacts is not None
-        # Adhesion and body transmissions also consume the packed list.
+        # Compaction must release invalid box slots and let them re-enter
+        # on a held generation, even with only mesh recovery enabled.
         box_slots = getattr(contacts, "_box_contact_slots", None)
-        repack_faces = self._compact_stale_contacts and box_slots is not None
+        repack_faces = compact_stale and box_slots is not None
         # A stale row can precede an eligible row beyond the solver's capacity.
         launch_dim = contacts.rigid_contact_max if compact_stale else min(contacts.rigid_contact_max, naconmax)
         if launch_dim > self._contact_tid_to_cid.shape[0]:
@@ -6568,6 +6570,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 not is_discrete and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
                 repack_faces,
+                self._use_speculative_contacts,
             ],
             device=model.device,
             block_dim=block_dim,
@@ -8023,7 +8026,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contact_f.zero_()
             wp.launch(
                 self._convert_mjw_contacts_to_newton_kernel,
-                dim=contacts.rigid_contact_max if preserve_geometry else mj_data.naconmax,
+                dim=contacts.rigid_contact_max if preserve_geometry else max(1, mj_data.naconmax),
                 inputs=[
                     self.mjc_geom_to_newton_shape,
                     self.mjw_model.opt.cone,
@@ -8046,6 +8049,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 outputs=[
                     contacts.rigid_contact_count,
+                    contacts.contact_generation,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
                     contacts.rigid_contact_point0,
@@ -8057,6 +8061,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
             if not preserve_geometry:
                 contacts.n_contacts = mj_data.nacon
+
+        if not preserve_geometry:
+            # Native witnesses have no Newton box slots. As in Contacts.clear(), retain pose storage for reuse.
+            contacts._box_contact_slots = None
 
     def _populate_mjc_contact_observables(
         self, contacts: Contacts, contact_f: wp.array[wp.spatial_vector] | None, *, warning_stacklevel: int
@@ -8117,7 +8125,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     contact_f, wp.array(forces_world, dtype=wp.spatial_vector, device=contact_f.device), count=count
                 )
 
-        contacts.rigid_contact_count.fill_(count)
+        wp.launch(
+            publish_mjc_contact_count_kernel,
+            dim=1,
+            inputs=[count],
+            outputs=[contacts.rigid_contact_count, contacts.contact_generation],
+            device=contacts.device,
+        )
         contacts.n_contacts = contacts.rigid_contact_count
 
     def _convert_to_mjc(

@@ -3273,6 +3273,38 @@ add_function_test(
 class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
     """MuJoCo-specific coupling hook behavior."""
 
+    @requires(*MUJOCO_MODULES)
+    def test_entry_contacts_follow_sliding_box(self):
+        """Transport the retained box manifold after filtering out a sphere contact."""
+        builder = newton.ModelBuilder()
+        builder.add_shape_sphere(-1, radius=0.05)
+        support = builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.05)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()))
+        box = builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        model = builder.finalize()
+        entry = SolverCoupled.Entry(
+            "box",
+            lambda view: SolverMuJoCo(view, use_mujoco_contacts=False),
+            bodies=[body],
+            joints=[0],
+            shapes=[support, box],
+        )
+        coupled = SolverCoupled(model, [entry])
+        state = model.state()
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 4)
+
+        q = state.joint_q.numpy()
+        q[0] += 0.1
+        state.joint_q.assign(q)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        coupled.step(state, model.state(), None, contacts, 0.002)
+        data = coupled.solver("box").mjw_data
+        self.assertEqual(int(data.nacon.numpy()[0]), 4)
+        np.testing.assert_allclose(np.sort(data.contact.pos.numpy()[:4, 0]), [0.05, 0.05, 0.15, 0.15], atol=1.0e-6)
+
     def test_gravity_acceleration_kernel_uses_global_gravity(self):
         """Use dedicated global gravity in the multi-world coupling kernel."""
         for device in get_test_devices():

@@ -201,7 +201,8 @@ class Contacts:
             self._body_pair_reduction_fallback = self.contact_counters[4:5]
 
             self.contact_generation = wp.zeros(1, dtype=wp.int32)
-            """Device-side generation counter, incremented each time :meth:`clear` is called.
+            """Device-side counter for new contact sets. It advances when :meth:`clear`
+            is called with its default arguments or a solver replaces the contact geometry.
 
             Solvers can compare this against a cached value to detect whether the
             contact set changed since the last conversion pass."""
