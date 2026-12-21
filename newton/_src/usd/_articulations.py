@@ -71,6 +71,16 @@ def _parse_articulations(
     """
     from pxr import Sdf, UsdPhysics
 
+    # OpenUSD can list the other side of an excluded joint as an articulated
+    # body while omitting this articulation's own rigid root. Reserve those
+    # roots before processing any descriptor so traversal order cannot claim them.
+    rigid_root_paths = {
+        root
+        for path, desc in articulation_entries
+        if desc.isValid and not any(re.match(pattern, str(path)) for pattern in ignore_paths)
+        for root in desc.rootPrims
+        if str(root) in body_specs
+    }
     parent_prim = None
     for path, desc in articulation_entries:
         if warn_invalid_desc(path, desc):
@@ -113,24 +123,28 @@ def _parse_articulations(
             logger.info("Extracted articulation custom attributes: %s", articulation_custom_attrs)
         body_ids = {}
         body_data = {}
-        previously_owned_body_paths: set[str] = set()
+        external_body_paths: set[str] = set()
         body_labels = []
         current_body_id = 0
         art_bodies = []
         if verbose:
             logger.info("Bodies under articulation %s:%s", path, "".join(f"\n\t{p!s}" for p in desc.articulatedBodies))
         articulated_bodies = list(desc.articulatedBodies)
+        own_rigid_roots = rigid_root_paths.intersection(desc.rootPrims)
         if any(p != Sdf.Path.emptyPath for p in articulated_bodies):
             # USD lists a link only as the neighbor of another link, which misses a link whose joints
-            # all lead to the world. Alone, such a link stays outside the articulations.
-            world_links = set()
+            # all lead to the world or whose root is reached only by an excluded joint.
+            # Without any links, leave the existing orphan-body behavior unchanged.
+            missing_bodies = set()
             for p in desc.articulatedJoints:
                 joint_desc = joint_descriptions[str(p)]
                 for body, other in ((joint_desc.body0, joint_desc.body1), (joint_desc.body1, joint_desc.body0)):
                     if other == Sdf.Path.emptyPath and str(body) in body_specs:
-                        world_links.add(body)
-            if not world_links.issubset(articulated_bodies):
-                articulated_bodies = sorted({*articulated_bodies, *world_links})
+                        missing_bodies.add(body)
+                    if joint_desc.excludeFromArticulation and body in own_rigid_roots:
+                        missing_bodies.add(body)
+            if not missing_bodies.issubset(articulated_bodies):
+                articulated_bodies = sorted({*articulated_bodies, *missing_bodies})
         for p in articulated_bodies:
             if p == Sdf.Path.emptyPath:
                 continue
@@ -138,10 +152,10 @@ def _parse_articulations(
             if key in ignored_body_paths:
                 continue
 
-            if key not in body_specs and key in path_body_map:
-                # USD can list a boundary body in both articulations. Keep
-                # the earlier owner and resolve excluded joints globally.
-                previously_owned_body_paths.add(key)
+            if (p in rigid_root_paths and p not in own_rigid_roots) or (key not in body_specs and key in path_body_map):
+                # Keep foreign roots and already imported links out of the local tree.
+                # Excluded joints may still connect them in the global pass.
+                external_body_paths.add(key)
                 continue
 
             usd_prim = stage.GetPrimAtPath(p)
@@ -186,7 +200,7 @@ def _parse_articulations(
             body_labels.append(key)
             current_body_id += 1
 
-        if not body_ids and not previously_owned_body_paths:
+        if not body_ids and not external_body_paths:
             # no bodies under the articulation or we ignored all of them
             continue
 
@@ -206,7 +220,7 @@ def _parse_articulations(
                 continue
             if str(joint_desc.body1) in ignored_body_paths:
                 continue
-            if previously_owned_body_paths.intersection((str(joint_desc.body0), str(joint_desc.body1))):
+            if external_body_paths.intersection((str(joint_desc.body0), str(joint_desc.body1))):
                 if joint_path in processed_joints:
                     continue
                 if not joint_desc.excludeFromArticulation:
