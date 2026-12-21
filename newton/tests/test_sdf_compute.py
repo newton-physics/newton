@@ -14,24 +14,27 @@ Note: These tests require GPU (CUDA) since wp.Volume only supports CUDA devices.
 """
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton import GeoType, Mesh
+from newton._src.geometry import sdf_utils
 from newton._src.geometry.sdf_texture import TextureSDFData, texture_sample_sdf
 from newton._src.geometry.sdf_utils import (
     SDF,
     SDFData,
     compute_isomesh,
+    compute_mesh_signed_volume,
     compute_offset_mesh,
     compute_offset_mesh_analytical,
     compute_sdf_from_shape,
     sample_sdf_extrapolated,
     sample_sdf_grad_extrapolated,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 # Skip all tests in this module if CUDA is not available
 # wp.Volume only supports CUDA devices
@@ -2030,6 +2033,179 @@ def _create_torus_mesh(major_r: float = 0.4, minor_r: float = 0.15, n_major: int
 
     return Mesh(verts, indices)
 
+
+class TestMeshSignedVolume(unittest.TestCase):
+    pass
+
+
+# Outward (counter-clockwise seen from outside) quads of the unit box, as indices into _BOX_CORNERS.
+_BOX_CORNERS = np.array([[x, y, z] for z in (0, 1) for y in (0, 1) for x in (0, 1)], dtype=np.float32)
+_BOX_QUADS = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+
+
+def _box_arrays(z0: float, open_top: bool, reverse: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Return the vertices and triangles of a unit box at z in [z0, z0 + 1], optionally without its top."""
+    quads = [q for k, q in enumerate(_BOX_QUADS) if not (open_top and k == 1)]
+    triangles = np.array([tri for a, b, c, d in quads for tri in ((a, b, c), (a, c, d))], dtype=np.int32)
+    if reverse:
+        triangles = triangles[:, ::-1]
+    vertices = _BOX_CORNERS + np.array([0.0, 0.0, z0], dtype=np.float32)
+    return vertices, np.ascontiguousarray(triangles)
+
+
+def _near_zero_sheet(n: int = 32, half: float = 0.4) -> tuple[np.ndarray, np.ndarray]:
+    """Return a wavy open sheet through the origin whose signed volume is near zero."""
+    axis = np.linspace(-half, half, n + 1, dtype=np.float32)
+    xx, yy = np.meshgrid(axis, axis, indexing="xy")
+    zz = 0.01 * np.sin(17.0 * xx) * np.cos(13.0 * yy)
+    vertices = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel())).astype(np.float32)
+    row = n + 1
+    corner = (np.arange(n)[:, None] * row + np.arange(n)[None, :]).ravel()
+    triangles = np.stack(
+        (
+            np.column_stack((corner, corner + 1, corner + row + 1)),
+            np.column_stack((corner, corner + row + 1, corner + row)),
+        ),
+        axis=1,
+    ).reshape(-1, 3)
+    return vertices, triangles.astype(np.int32)
+
+
+def _to_warp(vertices: np.ndarray, triangles: np.ndarray, device) -> tuple[wp.array, wp.array]:
+    """Return the points and flat triangle indices of a mesh as Warp arrays on ``device``."""
+    points = wp.array(vertices, dtype=wp.vec3, device=device)
+    indices = wp.array(triangles.reshape(-1).astype(np.int32), dtype=wp.int32, device=device)
+    return points, indices
+
+
+@wp.kernel
+def _distance_to_mesh_kernel(mesh: wp.uint64, point: wp.vec3, winding_threshold: float, out: wp.array[float]):
+    """Evaluate the winding-number signed distance used by mesh SDF construction at one point."""
+    out[0] = sdf_utils.get_distance_to_mesh(mesh, point, 10.0, winding_threshold)
+
+
+def test_open_mesh_signed_volume_repeats(test, device):
+    """Verify that repeated calls return the same near-zero signed volume."""
+    vertices, triangles = _near_zero_sheet()
+    points, indices = _to_warp(vertices, triangles, device)
+    volumes = {compute_mesh_signed_volume(points, indices) for _ in range(30)}
+    test.assertEqual(len(volumes), 1, f"signed volume changed between calls: {sorted(volumes)[:4]}")
+    centered = vertices.astype(np.float64)
+    centered -= 0.5 * (centered.min(axis=0) + centered.max(axis=0))
+    tris = centered[triangles]
+    terms = np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])) / 6.0
+    # Only the summation order differs from this float64 reference.
+    tolerance = 1e-12 * np.abs(terms).sum()
+    volume = volumes.pop()
+    test.assertAlmostEqual(volume, float(terms.sum()), delta=tolerance)
+    # Other fixed chunk sizes repeat exactly too.
+    for chunk in (1, 7, len(triangles)):
+        with mock.patch.object(sdf_utils, "_SIGNED_VOLUME_CHUNK", chunk):
+            chunked = {compute_mesh_signed_volume(points, indices) for _ in range(5)}
+        test.assertEqual(len(chunked), 1, f"chunk {chunk}: {sorted(chunked)}")
+        test.assertAlmostEqual(chunked.pop(), volume, delta=tolerance)
+
+
+def test_box_interior_sign_does_not_depend_on_origin(test, device):
+    """Verify that translation and unused vertices preserve the interior sign of a box."""
+    for open_top in (True, False):
+        for z0 in (5.0, -0.5):
+            for reverse in (False, True):
+                with test.subTest(open_top=open_top, z0=z0, reverse=reverse):
+                    vertices, triangles = _box_arrays(z0, open_top, reverse)
+                    points, indices = _to_warp(vertices, triangles, device)
+                    threshold = sdf_utils.compute_mesh_winding_threshold(points, indices)
+                    test.assertEqual(threshold, -0.5 if reverse else 0.5)
+                    if z0 == -0.5 and open_top:
+                        # Including this unused point in the bounds would flip the volume sign.
+                        extra = np.vstack((vertices, np.array([[0, 0, -12]], dtype=np.float32)))
+                        points = wp.array(extra, dtype=wp.vec3, device=device)
+                        test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), threshold)
+                    mesh = wp.Mesh(points=points, indices=indices, support_winding_number=True)
+                    out = wp.zeros(1, dtype=float, device=device)
+                    wp.launch(
+                        _distance_to_mesh_kernel,
+                        dim=1,
+                        inputs=[mesh.id, wp.vec3(0.5, 0.5, z0 + 0.3), threshold],
+                        outputs=[out],
+                        device=device,
+                    )
+                    test.assertAlmostEqual(float(out.numpy()[0]), -0.3, delta=1e-5)
+
+
+def test_reversed_winding_negates_signed_volume(test, device):
+    """Verify that reversing all triangles negates the volume and flips the threshold."""
+    torus = _create_torus_mesh()
+    meshes = {
+        "open box": _box_arrays(5.0, open_top=True),
+        "closed box": _box_arrays(5.0, open_top=False),
+        "torus": (np.asarray(torus.vertices), np.asarray(torus.indices).reshape(-1, 3)),
+    }
+    for name, (vertices, triangles) in meshes.items():
+        with test.subTest(mesh=name):
+            forward = _to_warp(vertices, triangles, device)
+            backward = _to_warp(vertices, np.ascontiguousarray(triangles[:, ::-1]), device)
+            volume = compute_mesh_signed_volume(*forward)
+            test.assertGreater(abs(volume), 1e-3)
+            test.assertAlmostEqual(compute_mesh_signed_volume(*backward), -volume, delta=1e-12 * abs(volume))
+            threshold = sdf_utils.compute_mesh_winding_threshold(*forward)
+            test.assertEqual(threshold, 0.5 if volume > 0.0 else -0.5)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(*backward), -threshold)
+
+
+def test_signed_volume_of_empty_and_zero_area_meshes(test, device):
+    """Check the default threshold for empty and zero-area meshes."""
+    meshes = {
+        "no points": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32)),
+        "no triangles": (_BOX_CORNERS, np.zeros((0, 3), dtype=np.int32)),
+        "zero area": (_BOX_CORNERS, np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 0, 0]], dtype=np.int32)),
+    }
+    for name, (vertices, triangles) in meshes.items():
+        with test.subTest(mesh=name):
+            points, indices = _to_warp(vertices, triangles, device)
+            test.assertEqual(compute_mesh_signed_volume(points, indices), 0.0)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), 0.5)
+
+
+def test_small_inverted_mesh_keeps_its_sign(test, device):
+    """Verify that a 0.1 mm inverted torus retains the inverted threshold."""
+    torus = _create_torus_mesh(n_major=96, n_minor=48)
+    vertices = np.asarray(torus.vertices, dtype=np.float32)
+    triangles = np.asarray(torus.indices).reshape(-1, 3)
+    for scale in (1.0, 1e-4):
+        with test.subTest(scale=scale):
+            # This torus is wound inward.
+            points, indices = _to_warp(vertices * np.float32(scale), triangles, device)
+            test.assertLess(compute_mesh_signed_volume(points, indices), 0.0)
+            test.assertEqual(sdf_utils.compute_mesh_winding_threshold(points, indices), -0.5)
+
+
+def test_near_zero_volume_threshold_matches_cpu(test, device):
+    """Check that near-zero volumes select the default threshold on CPU and CUDA for both windings."""
+    vertices, triangles = _near_zero_sheet(n=64)
+    for reverse in (False, True):
+        tris = np.ascontiguousarray(triangles[:, ::-1]) if reverse else triangles
+        with test.subTest(reverse=reverse):
+            thresholds = [
+                sdf_utils.compute_mesh_winding_threshold(*_to_warp(vertices, tris, d)) for d in ("cpu", device)
+            ]
+            test.assertEqual(thresholds, [0.5, 0.5], "thresholds on cpu and on the device")
+
+
+for _name, _func in (
+    ("test_open_mesh_signed_volume_repeats", test_open_mesh_signed_volume_repeats),
+    ("test_box_interior_sign_does_not_depend_on_origin", test_box_interior_sign_does_not_depend_on_origin),
+    ("test_reversed_winding_negates_signed_volume", test_reversed_winding_negates_signed_volume),
+    ("test_signed_volume_of_empty_and_zero_area_meshes", test_signed_volume_of_empty_and_zero_area_meshes),
+    ("test_small_inverted_mesh_keeps_its_sign", test_small_inverted_mesh_keeps_its_sign),
+):
+    add_function_test(TestMeshSignedVolume, _name, _func, devices=get_test_devices())
+add_function_test(
+    TestMeshSignedVolume,
+    "test_near_zero_volume_threshold_matches_cpu",
+    test_near_zero_volume_threshold_matches_cpu,
+    devices=get_cuda_test_devices(),
+)
 
 # Register CUDA-only tests using the standard pattern
 cuda_devices = get_cuda_test_devices()
