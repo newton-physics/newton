@@ -415,9 +415,14 @@ The default ``buffer_fraction`` is ``1.0``, which uses the default capacity
 estimates. Lowering it reduces GPU memory usage but may cause overflow in dense contact scenes.
 If runtime overflow warnings appear, increase ``buffer_fraction`` (or stage-specific
 ``buffer_mult_*`` values) until warnings disappear in your target scenes.
-In deterministic mode, the final iso-voxel buffer has a hard fingerprint-safe
-capacity limit that these settings cannot raise. If that limit overflows, reduce
-the SDF resolution or disable deterministic mode.
+In deterministic mode these settings size the iso-voxel buffer as well, but two
+limits stay fixed: one shape pair can hold at most 419,430 iso voxels, and the
+face-contact buffer at most 1,048,575 contacts. If either overflows, the warning
+names it; reduce the SDF resolution or the number of worlds, or disable
+deterministic mode.
+The host checks the overflow counters every 120 eager ``collide()`` calls.
+Overflows in captured CUDA graph replays are reported at the next eager check;
+a run that only replays a graph is never checked on the host.
 
 Contact reduction for hydroelastic contacts is configured on the same
 :class:`~geometry.HydroelasticSDF.Config`; see :ref:`Contact Reduction`.

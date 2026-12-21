@@ -1412,20 +1412,22 @@ class ArticulationView:
         # articulation ownership on the model.
         self.custom_frequency_counts: dict[str, int | None] = {}
         self.custom_frequency_labels: dict[str, list[str] | None] = {}
+        slot_ids = np.asarray(articulation_ids).ravel()
         for frequency, owner_array in model.custom_frequency_articulation.items():
+            # each selected articulation's rows, in row order: one sort over all rows instead of a loop
             owners = owner_array.numpy()
-            rows_by_articulation: dict[int, list[int]] = {}
-            for row, owner in enumerate(owners):
-                if owner >= 0:
-                    rows_by_articulation.setdefault(int(owner), []).append(row)
-
-            articulation_rows = [
-                [rows_by_articulation.get(articulation_id, []) for articulation_id in world_articulations]
-                for world_articulations in articulation_ids
-            ]
-            row_counts = [[len(rows) for rows in world_rows] for world_rows in articulation_rows]
-            flat_row_counts = [count for world_counts in row_counts for count in world_counts]
-            if not all_equal(flat_row_counts):
+            owned = np.flatnonzero(owners >= 0)
+            if owned.size == 0:
+                self.custom_frequency_counts[frequency] = 0
+                self.custom_frequency_labels[frequency] = []
+                continue
+            grouped = owned[np.argsort(owners[owned], kind="stable")]
+            owner_ids, group_starts, group_counts = np.unique(owners[grouped], return_index=True, return_counts=True)
+            group = np.searchsorted(owner_ids, slot_ids).clip(max=max(len(owner_ids) - 1, 0))
+            found = owner_ids[group] == slot_ids if len(owner_ids) else np.zeros(len(slot_ids), dtype=bool)
+            slot_counts = np.where(found, group_counts[group] if len(owner_ids) else 0, 0)
+            if not np.all(slot_counts == slot_counts[0]):
+                row_counts = slot_counts.reshape(world_count, count_per_world).tolist()
                 reason = f"Articulations have different row counts for custom frequency '{frequency}': {row_counts}"
                 if homogeneous:
                     raise ValueError(reason)
@@ -1434,28 +1436,25 @@ class ArticulationView:
                 self.custom_frequency_labels[frequency] = None
                 continue
 
-            value_count = flat_row_counts[0]
+            value_count = int(slot_counts[0])
             self.custom_frequency_counts[frequency] = value_count
             self.custom_frequency_labels[frequency] = []
             if value_count == 0:
                 continue
 
-            template_rows = articulation_rows[0][0]
-            offset = template_rows[0]
-            selected_indices = [row - offset for row in template_rows]
+            rows = grouped[group_starts[group][:, None] + np.arange(value_count)]
+            template_rows = rows[0]
+            offset = int(template_rows[0])
+            selected_indices = (template_rows - offset).tolist()
             # The addressable extent includes gaps between selected rows.
-            value_extent = template_rows[-1] - offset + 1
-            starts = [[rows[0] for rows in world_rows] for world_rows in articulation_rows]
+            value_extent = int(template_rows[-1]) - offset + 1
+            starts = rows[:, 0].reshape(world_count, count_per_world)
             reason = None
             model_starts = None
 
             if count_per_world > 1:
-                inner_strides = [
-                    starts[world][articulation] - starts[world][articulation - 1]
-                    for world in range(world_count)
-                    for articulation in range(1, count_per_world)
-                ]
-                if not all_equal(inner_strides):
+                inner_strides = np.diff(starts, axis=1)
+                if np.any(inner_strides != inner_strides[0, 0]):
                     if homogeneous:
                         reason = (
                             f"Custom frequency '{frequency}' has non-uniform strides within worlds, "
@@ -1463,14 +1462,14 @@ class ArticulationView:
                         )
                     else:
                         # irregular articulation origins are addressed through explicit model indices
-                        model_starts = starts
-                inner_stride = inner_strides[0]
+                        model_starts = starts.tolist()
+                inner_stride = int(inner_strides[0, 0])
             else:
                 inner_stride = value_extent
 
             if world_count > 1:
-                outer_strides = [starts[world][0] - starts[world - 1][0] for world in range(1, world_count)]
-                if not all_equal(outer_strides):
+                outer_strides = np.diff(starts[:, 0])
+                if np.any(outer_strides != outer_strides[0]):
                     if homogeneous:
                         reason = (
                             f"Custom frequency '{frequency}' has non-uniform strides between worlds, "
@@ -1478,18 +1477,13 @@ class ArticulationView:
                         )
                     else:
                         # irregular world origins are addressed through explicit model indices
-                        model_starts = starts
-                outer_stride = outer_strides[0]
+                        model_starts = starts.tolist()
+                outer_stride = int(outer_strides[0])
             else:
                 outer_stride = inner_stride * count_per_world
 
-            for world in range(world_count):
-                for articulation in range(count_per_world):
-                    relative_rows = [
-                        row - starts[world][articulation] for row in articulation_rows[world][articulation]
-                    ]
-                    if relative_rows != selected_indices:
-                        reason = f"Custom frequency '{frequency}' has inconsistent row ordering between articulations"
+            if np.any(rows - rows[:, :1] != rows[0] - offset):
+                reason = f"Custom frequency '{frequency}' has inconsistent row ordering between articulations"
 
             if reason is None:
                 self.frequency_layouts[frequency] = FrequencyLayout(

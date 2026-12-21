@@ -682,6 +682,7 @@ to twice the timestep.
 The two shapes' ``kf`` values combine with the usual priority weighting:
 the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
+Contacts of an explicit :ref:`contact pair <mujoco-contact-pairs>` ignore ``kf``.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
 ``solref``. The mapping is independent of the shape's ``solref_mode`` above,
@@ -1288,10 +1289,17 @@ gap model
 <https://mujoco.readthedocs.io/en/stable/computation/index.html#margin-and-gap>`__
 for the three contact regimes.
 
-MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. Pass
-``legacy_margin_gap=True`` to :meth:`~newton.ModelBuilder.add_mjcf` or
-:meth:`~newton.ModelBuilder.add_usd` only when reproducing Newton's pre-3.9
-import translation.
+MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. The
+deprecated ``legacy_margin_gap=True`` option of
+:meth:`~newton.ModelBuilder.add_mjcf` and :meth:`~newton.ModelBuilder.add_usd`
+restores Newton's pre-3.9 import translation of geom margins. For files
+authored against MuJoCo 3.8 or earlier, subtract the gap from each margin the
+option adjusts instead: MJCF geom margins set directly or through a default
+class, and USD ``mjc:margin`` values that set the shape margin (subtract
+``mjc:gap``). Change a default-class margin in the class only if every geom
+that inherits it has the same gap; otherwise set the margin on each geom.
+Geoms without a margin, ``newton:contactMargin`` values, and contact pair
+margins are unaffected.
 
 **Multi-contact CCD.** Constructing
 :class:`~newton.solvers.SolverMuJoCo` with ``enable_multiccd=True``
@@ -1299,6 +1307,8 @@ allows up to four contact points per geom pair instead of one. MuJoCo Warp
 currently remains single-contact for cylinder--box;
 see :ref:`Geometry Pair Contact Behavior`.
 
+
+.. _mujoco-contact-pairs:
 
 Contact pairs
 -------------
@@ -1309,6 +1319,13 @@ contact overrides. They are implemented through the MuJoCo
 parsed into MuJoCo's geom-pair contact structures by
 ``SolverMuJoCo._init_pairs``. To author a pair programmatically, use
 ``add_contact_pair`` from :doc:`newton.solvers.mujoco </api/newton_solvers_mujoco>`.
+
+With ``use_mujoco_contacts=False``, an explicit pair sets the ``condim``,
+friction, ``solref``, ``solreffriction``, ``solimp``, and margin of the
+contacts that Newton's collision pipeline emits for its two geoms, in place of
+the geom and shape-material values. Newton's per-contact stiffness, damping,
+and friction scale still apply. The pair does not create contacts: Newton's
+collision settings decide which contacts exist.
 
 
 Multi-world support
@@ -1344,9 +1361,7 @@ same three-phase cycle:
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
    and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
-   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
-   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
-   separate launches. When
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
    converted before the integrator runs.
 2. **Integrate.** ``mujoco_warp`` steps the MuJoCo model forward by ``dt``.
@@ -1354,6 +1369,29 @@ same three-phase cycle:
    populates the output ``State`` from the integrated MuJoCo data.
    Kinematic roots pass through unchanged from ``state_in`` (see
    `Kinematic links and fixed roots`_).
+
+Substeps that only feed the next substep can skip parts of this cycle with
+``step(..., state_in_flags=..., state_out_flags=...)``: the joint and force
+push, the joint pull, and the forward kinematics. MuJoCo then continues from its
+own state, and the caller keeps the Newton state consistent. See
+:meth:`~newton.solvers.SolverMuJoCo.step` for what each flag skips and what the
+caller must provide. With MuJoCo contacts, a typical substep loop reads everything
+on its first substep and writes everything on its last:
+
+.. code-block:: python
+
+   for substep in range(substeps):
+       first, last = substep == 0, substep == substeps - 1
+       solver.step(
+           state_0,
+           state_1,
+           control,
+           contacts,
+           dt,
+           state_in_flags=newton.StateFlags.ALL if first else newton.StateFlags.NONE,
+           state_out_flags=newton.StateFlags.ALL if last else newton.StateFlags.NONE,
+       )
+       state_0, state_1 = state_1, state_0
 
 Request ``CONTACT_F`` with ``solver.observables(..., contacts=contacts)`` and pass
 the container to ``solver.step(..., observables=observables)``. Forces are written
@@ -1501,6 +1539,15 @@ all solvers and content already added to the shared builder. Inside
 ``begin_world()`` / ``end_world()``, only that world's gravity is changed;
 outside a world, the global/default gravity is changed. A later import
 with ``gravity="enable"`` does not restore the previous gravity vector.
+
+An authored ``<option gravity="x y z"/>`` takes precedence the same way: it
+replaces the gravity of the builder (or of the current world inside
+``begin_world()`` / ``end_world()``) rather than being added to it. The vector
+is rotated from the MJCF up axis into the builder's up axis and then by the
+``xform`` passed to ``add_mjcf()``; with ``override_root_xform=True`` only the
+up-axis rotation applies. Pass ``parse_mujoco_options=False`` to ignore the
+``<option>`` gravity, or set ``ModelBuilder.gravity`` after the import, to keep
+a different value.
 
 .. _mujoco-sleeping:
 
@@ -1682,7 +1729,8 @@ rolling friction still requires ``condim`` 6 even without torsion. The solver
 checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
 Any positive per-contact friction scale leaves zero sliding friction at zero.
 The pyramidal force-space normal gain uses the reduced ``condim``, which can
-change the normal response.
+change the normal response. Contacts of an explicit
+:ref:`contact pair <mujoco-contact-pairs>` keep the pair's ``condim`` and friction.
 
 
 Unsupported MuJoCo features
