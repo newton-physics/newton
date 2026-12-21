@@ -258,24 +258,33 @@ def collide_capsule_capsule(
         contact_pos[0] = pos
         contact_normal = normal
 
-    # Parallel axes: 2 contacts (use first contact's normal for both)
     else:
-        # First contact: positive end of capsule 1
-        vec1 = cap1_pos + axis1
-        x2 = wp.clamp((v - mb) / mc, -1.0, 1.0)
+        # Project capsule 2's shaft onto capsule 1 and clip to its endpoints.
+        # A disjoint or zero-length interval produces a single contact.
+        x1_min = float(0.0)
+        x1_max = float(0.0)
+        if ma > 0.0:
+            extent = wp.abs(mb)
+            x1_min = wp.clamp((u - extent) / ma, -1.0, 1.0)
+            x1_max = wp.clamp((u + extent) / ma, -1.0, 1.0)
+
+        # If capsule 2 has zero shaft length, its witness is always its center.
+        denominator = mc if mc > 0.0 else 1.0
+        x2 = wp.clamp((v - mb * x1_max) / denominator, -1.0, 1.0)
+        vec1 = cap1_pos + axis1 * x1_max
         vec2 = cap2_pos + axis2 * x2
         dist, pos, normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
         contact_dist[0] = dist
         contact_pos[0] = pos
-        contact_normal = normal  # Use first contact's normal for both
+        contact_normal = normal
 
-        # Second contact: negative end of capsule 1
-        vec1 = cap1_pos - axis1
-        x2 = wp.clamp((v + mb) / mc, -1.0, 1.0)
-        vec2 = cap2_pos + axis2 * x2
-        dist, pos, _normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
-        contact_dist[1] = dist
-        contact_pos[1] = pos
+        if x1_min < x1_max:
+            x2 = wp.clamp((v - mb * x1_min) / denominator, -1.0, 1.0)
+            vec1 = cap1_pos + axis1 * x1_min
+            vec2 = cap2_pos + axis2 * x2
+            dist, pos, _normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
+            contact_dist[1] = dist
+            contact_pos[1] = pos
 
     return contact_dist, contact_pos, contact_normal
 

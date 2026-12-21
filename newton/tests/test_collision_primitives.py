@@ -809,6 +809,21 @@ class TestCollisionPrimitives(unittest.TestCase):
             ),
         ]
 
+        long_capsule = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.05, 0.5)
+        short_capsule = ([0.12, 0.0, 0.0], [0.0, 0.0, 1.0], 0.08, 0.25)
+        offset_capsule = ([0.12, 0.0, 0.4], [0.0, 0.0, -1.0], 0.08, 0.25)
+        point_capsule = ([0.12, 0.0, 0.0], [0.0, 0.0, 1.0], 0.08, 0.0)
+        parallel_manifolds = [
+            ((*long_capsule, *short_capsule, -0.01), [-0.25, 0.25]),
+            ((*short_capsule, *long_capsule, -0.01), [-0.25, 0.25]),
+            ((*long_capsule, *offset_capsule, -0.01), [0.15, 0.5]),
+            ((*offset_capsule, *long_capsule, -0.01), [0.15, 0.5]),
+            ((*long_capsule, *point_capsule, -0.01), [0.0]),
+            ((*point_capsule, *long_capsule, -0.01), [0.0]),
+        ]
+        manifold_start = len(test_cases)
+        test_cases.extend(case for case, _ in parallel_manifolds)
+
         cap1_positions = wp.array([wp.vec3(tc[0][0], tc[0][1], tc[0][2]) for tc in test_cases], dtype=wp.vec3)
         cap1_axes = wp.array([wp.vec3(tc[1][0], tc[1][1], tc[1][2]) for tc in test_cases], dtype=wp.vec3)
         cap1_radii = wp.array([tc[2] for tc in test_cases], dtype=float)
@@ -854,6 +869,14 @@ class TestCollisionPrimitives(unittest.TestCase):
                 delta=tolerance,
                 msg=f"Test case {i}: Expected distance {expected_dist:.4f}, got {distances_np[i][0]:.4f}",
             )
+
+        for i, (_, expected_z) in enumerate(parallel_manifolds, start=manifold_start):
+            with self.subTest(case=i):
+                count = len(expected_z)
+                np.testing.assert_allclose(distances_np[i, :count], expected_distances[i], atol=1e-6, rtol=0.0)
+                np.testing.assert_allclose(np.sort(positions_np[i, :count, 2]), expected_z, atol=1e-6, rtol=0.0)
+                if count == 1:
+                    self.assertGreater(distances_np[i, 1], 1.0)
 
         # Check that contact position is at midpoint between surfaces
         for i in range(len(test_cases)):
