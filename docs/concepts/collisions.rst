@@ -783,17 +783,17 @@ without enumerating pairs. The explicit pair array,
 access, normally when creating an explicit collision pipeline. SAP, tree, and
 NxN do not request this array. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
-pairs SAP and NxN can emit.
+pairs SAP, tree and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
 ``model.shape_contact_pairs`` disables the model's shape-contact pairs for
 explicit pipelines.
 
-SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+SAP, tree and NxN pipelines ignore an assigned ``model.shape_contact_pairs``:
 they still generate contacts, including hydroelastic contacts, for every pair
 that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
 estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
-when combining an assigned array with SAP or NxN.
+when combining an assigned array with SAP, tree or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 

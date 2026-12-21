@@ -726,8 +726,13 @@ add_function_test(
 
 
 def test_parallel_cylinder_contact_endpoints(test, device, *, split=False):
-    """Retain both endpoints of the contact line between parallel cylinders."""
-    rotations = (wp.quat_identity(), wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7))
+    """Retain both endpoints and the exact side normal of the contact line between parallel cylinders."""
+    # Rotated scenes, such as Y-up, leave a rounding-level cross product between the shared axes.
+    rotations = (
+        wp.quat_identity(),
+        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.5 * wp.pi),
+        wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
+    )
     for swap, rotation in product((False, True), rotations):
         with test.subTest(swap=swap, rotation=rotation):
             frame = wp.transform(wp.vec3(0.0), rotation)
@@ -750,6 +755,11 @@ def test_parallel_cylinder_contact_endpoints(test, device, *, split=False):
             point1 = contacts.rigid_contact_point1.numpy()[:count]
             points = np.where((shape0 == large)[:, None], point1, point0)
             np.testing.assert_allclose(np.sort(points[:, 2]), [-0.0075, 0.0075], atol=1.0e-5)
+            # The normal points from shape 0 to shape 1 along the frame's x axis.
+            side = np.asarray(wp.quat_rotate(rotation, wp.vec3(1.0, 0.0, 0.0)))
+            normals = contacts.rigid_contact_normal.numpy()[:count]
+            expected = np.where((shape0 == large)[:, None], side, -side)
+            np.testing.assert_allclose(normals, expected, atol=1.0e-6)
 
 
 add_function_test(
