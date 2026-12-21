@@ -568,7 +568,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         with self.subTest("xform"):
             xform = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi))
             option = '<option gravity="0 0 -3"/>'
-            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 3, 0], atol=1e-6)
+            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 0, -3], atol=1e-6)
             np.testing.assert_allclose(
                 imported_gravity(option, xform=xform, override_root_xform=True), [0, 0, -3], atol=1e-6
             )
