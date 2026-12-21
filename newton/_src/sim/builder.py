@@ -411,10 +411,10 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     )
     normal_lengths = np.linalg.norm(face_normals, axis=1)
     nondegenerate = normal_lengths > geometry_scale * geometry_scale * 1.0e-12
-    face_normals = face_normals[nondegenerate]
-    if len(face_normals) == 0:
+    raw_normals = face_normals[nondegenerate]
+    if len(raw_normals) == 0:
         return None
-    face_normals /= normal_lengths[nondegenerate, None]
+    face_normals = raw_normals / normal_lengths[nondegenerate, None]
     face_offsets = np.einsum("ij,ij->i", face_normals, triangle_points[nondegenerate, 0])
 
     # The input indices are not automatically rebuilt as a convex hull. Only
@@ -455,7 +455,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     faces = set()
     # Face windings vary; orient each face away from the interior vertex mean.
     center = vertices64.mean(axis=0)
-    for triangle in triangles[nondegenerate]:
+    for triangle, normal in zip(triangles[nondegenerate], raw_normals, strict=True):
         welded = tuple(int(welded_vertex[int(vertex)]) for vertex in triangle)
         if len(set(welded)) < 3:
             continue
@@ -464,7 +464,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
             return None
         faces.add(face)
         a, b, c = (int(vertex) for vertex in triangle)
-        if np.dot(np.cross(vertices64[b] - vertices64[a], vertices64[c] - vertices64[a]), vertices64[a] - center) < 0.0:
+        if np.dot(normal, vertices64[a] - center) < 0.0:
             b, c = c, b
         for first, second, third in ((a, b, c), (b, c, a), (c, a, b)):
             key = (int(welded_vertex[first]), int(welded_vertex[second]))
@@ -2501,6 +2501,12 @@ class ModelBuilder:
         self.joint_constraint_world_start: list[int] = []
         """Per-world joint-constraint starts accumulated for :attr:`Model.joint_constraint_world_start`."""
 
+        # rod materials (experimental)
+        self.rod_material_label: list[str] = []
+        """Experimental labels accumulated for :attr:`Model.rod_material_label`."""
+        self._joint_rod_bindings: dict[int, int] = {}
+        """Rod material index of each bound joint, kept sparse until :meth:`finalize`."""
+
         # Custom attributes (user-defined per-frequency arrays)
         self.custom_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
         """Registered custom attributes to materialize during :meth:`finalize <ModelBuilder.finalize>`."""
@@ -2592,6 +2598,11 @@ class ModelBuilder:
     def camera_count(self) -> int:
         """Number of declared cameras."""
         return len(self.camera_label)
+
+    @property
+    def rod_material_count(self) -> int:
+        """Number of experimental rod material rows in the builder."""
+        return len(self.rod_material_label)
 
     @property
     def tendon_count(self) -> int:
@@ -4302,6 +4313,8 @@ class ModelBuilder:
         label_prefixes: Sequence[str | None],
         array_backed: bool = False,
     ) -> None:
+        if builder is self and self._joint_rod_bindings:
+            raise ValueError("Copying joints with rod materials requires a separate source builder.")
         if builder.up_axis != self.up_axis:
             raise ValueError("Cannot add a builder with a different up axis.")
 
@@ -4366,6 +4379,14 @@ class ModelBuilder:
         copy_range = np.arange(copy_count, dtype=np.int64)
         start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         self._copy_shape_filters(builder, worlds, start_arrays["shape"])
+        if builder._joint_rod_bindings:
+            for joint_start, material_start in zip(
+                start_arrays["joint"].tolist(), start_arrays["rod_material"].tolist(), strict=True
+            ):
+                self._joint_rod_bindings.update(
+                    (joint_start + joint, material_start + material)
+                    for joint, material in builder._joint_rod_bindings.items()
+                )
 
         array_starts = {}
         if array_backed:
@@ -5566,10 +5587,14 @@ class ModelBuilder:
                 (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
                 A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
                 the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-                Use for USD files authored against MuJoCo <= 3.8. Defaults to
-                False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                    ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                    unauthored margins are unaffected.
             legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
                 articulation is handled as in earlier releases: a joint to a body ignored by
                 a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -5684,7 +5709,7 @@ class ModelBuilder:
                 * - ``"path_deformable_visual_map"``
                   - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
                 * - ``"path_cable_attrs"``
-                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. Registered rod material properties use their USD names, dropping ``newton:`` when unambiguous. Structural keys take precedence. Wildcard attributes use their registered keys. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
                 * - ``"path_cloth_attrs"``
                   - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
                 * - ``"path_soft_attrs"``
@@ -5813,6 +5838,14 @@ class ModelBuilder:
         A body's hinge and slide joints are merged into one Newton joint. See the
         :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
 
+        Per-DOF MJCF joint provenance is recorded in ``model.mujoco.joint_dof_label`` in Newton's
+        linear-first DOF order as ``"{body_label}/{raw_joint_name}"`` (preserving unsanitized MJCF
+        joint names, or ``"{body_name}_joint_{idx}"`` / ``"{body_name}_freejoint"`` when unnamed). Native
+        ``ball`` and ``free`` joints append ``:rotX``..``:rotZ`` and ``:transX``..``:rotZ`` axis
+        suffixes, whereas converted three-hinge ball joints retain the individual hinge names.
+        Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
+        empty unless an authored free joint remains free under ``floating=True``.
+
         Args:
             source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
             xform: The transform to apply to the imported mechanism.
@@ -5903,7 +5936,7 @@ class ModelBuilder:
                 MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
                 skipped and logged. Default is True.
             parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
-            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well. Default is True.
+            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change and, unless ``override_root_xform`` is True, by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
             up_axis: The up axis of the MuJoCo scene. The default is Z up.
             ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
             ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
@@ -5952,10 +5985,14 @@ class ModelBuilder:
                 This does not apply to ``CTRL_DIRECT`` actuators: their gains stay in the MuJoCo actuator (in actuator
                 units), and ``joint_target_kd`` is neither written nor read for them.
             path_resolver: Callback to resolve file paths. Takes (base_dir, file_path) and returns a resolved path. For <include> elements, can return either a file path or XML content directly. For asset elements (mesh, texture, etc.), must return an absolute file path. By default, assets are searched relative to the main model with the compiler asset directory, then relative to the included file without that directory prefix, and finally relative to the included file with it. Custom resolvers receive the authoring file's directory and the file path with that file's compiler asset directory prefix.
-            legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-                where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
-                Use for MJCF files authored against MuJoCo <= 3.8. Defaults
-                to False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_margin_gap: Temporary migration option for MJCF files authored against MuJoCo <= 3.8. If True,
+                ``shape_margin`` is computed as ``mj_margin - mj_gap`` instead of matching the authored margin.
+                Defaults to False.
+
+                .. deprecated:: 1.10
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                    the geom gap from each geom margin set directly or through a default class; geoms without a
+                    margin and contact pair margins are unaffected.
         """
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
@@ -8158,6 +8195,61 @@ class ModelBuilder:
             **kwargs,
         )
 
+    def _bind_rod_material(self, material: int, joints: list[int]) -> None:
+        """Assign a shared material to the generated rod joints."""
+        material = int(material)
+        for joint in joints:
+            self._joint_rod_bindings[joint] = material
+
+    def _validate_rod_material_index(self, material: int) -> None:
+        count = self.rod_material_count
+        if not self._is_integer_scalar(material) or not 0 <= int(material) < count:
+            raise ValueError(f"Rod material index {material!r} is out of range for {count} materials.")
+
+    def add_rod_material(
+        self,
+        *,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
+    ) -> int:
+        """Add a shared rod material and return its index.
+
+        Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`.
+        Each bound joint stores the index in :attr:`Model.joint_rod_material`.
+        Register solver-specific material attributes before adding the material.
+
+        .. experimental::
+
+            Rod materials and their joint bindings may change without prior notice.
+
+        Args:
+            label: Optional material label. Defaults to ``rod_material_<index>``.
+            custom_attributes: Values for registered :attr:`Model.AttributeFrequency.ROD_MATERIAL`
+                attributes. See :ref:`custom_attributes`.
+
+        Returns:
+            Index of the material in the builder.
+
+        Raises:
+            AttributeError: If a custom attribute has not been registered.
+            ValueError: If a custom attribute has the wrong frequency.
+        """
+        material = self.rod_material_count
+        if custom_attributes:
+            frequency = Model.AttributeFrequency.ROD_MATERIAL
+            # Check the whole row before writing any overrides at the new index.
+            for key in custom_attributes:
+                spec = self.custom_attributes.get(key)
+                if spec is None:
+                    raise AttributeError(
+                        f"Custom attribute '{key}' is not defined. Register it before adding a material."
+                    )
+                if spec.frequency != frequency:
+                    raise ValueError(f"Custom attribute '{key}' must have ROD_MATERIAL frequency.")
+            self._process_custom_attributes(material, custom_attributes, frequency)
+        self.rod_material_label.append(label or f"rod_material_{material}")
+        return material
+
     def add_joint_rod(
         self,
         parent: int,
@@ -8166,6 +8258,7 @@ class ModelBuilder:
         parent_xform: Transform | None = None,
         child_xform: Transform | None = None,
         rest_rotation: Quat | None = None,
+        rod_material_id: int | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
         shear_stiffness: float | None = None,
@@ -8220,6 +8313,12 @@ class ModelBuilder:
             rest_rotation: Child anchor rotation relative to the parent anchor at structural rest
                 [unitless quaternion], stored in :attr:`joint_rest_q`. If None, it uses the initial
                 relative anchor rotation at creation.
+            rod_material_id: Index returned by :meth:`add_rod_material` to assign to this joint.
+
+                .. experimental::
+
+                    The ``rod_material_id`` argument may change without prior notice.
+
             stretch_stiffness: Rod stretch stiffness (stored as ``target_ke``) [N/m]. If None, defaults to 1.0e5.
             stretch_damping: Rod stretch damping [N·s/m] (stored as ``target_kd``). If None,
                 defaults to 0.0.
@@ -8246,9 +8345,11 @@ class ModelBuilder:
 
         Raises:
             ValueError: If ``rest_rotation`` contains non-finite values or has zero
-                norm, or if any material stiffness is negative.
-
+                norm, if any material stiffness is negative, or if ``rod_material_id`` is
+                not an index returned by :meth:`add_rod_material`.
         """
+        if rod_material_id is not None:
+            self._validate_rod_material_index(rod_material_id)
         rest_rotation_value = None
         if rest_rotation is not None:
             components = tuple(float(value) for value in rest_rotation)
@@ -8317,6 +8418,8 @@ class ModelBuilder:
             rest_rotation_value = wp.quat(*self.joint_q[q_start + 3 : q_start + 7])
         self.joint_rest_q[q_start : q_start + 3] = [0.0, 0.0, 0.0]
         self.joint_rest_q[q_start + 3 : q_start + 7] = list(rest_rotation_value)
+        if rod_material_id is not None:
+            self._joint_rod_bindings[joint_id] = int(rod_material_id)
         return joint_id
 
     def add_tendon(
@@ -9440,6 +9543,13 @@ class ModelBuilder:
                     articulation_first_joint[old_articulation] = i
                 if old_articulation >= 0:
                     articulation_last_joint[old_articulation] = i
+
+        if self._joint_rod_bindings:
+            self._joint_rod_bindings = {
+                joint_remap[joint]: binding
+                for joint, binding in self._joint_rod_bindings.items()
+                if joint in joint_remap
+            }
 
         # Update articulation starts from retained joints' original articulation
         # ownership. This preserves articulation order while dropping empty
@@ -11580,6 +11690,7 @@ class ModelBuilder:
         self,
         rod: Rod,
         *,
+        rod_material_id: int | None,
         cfg: ShapeConfig | None,
         total_mass: float | None,
         stretch_stiffness: float | None,
@@ -11709,6 +11820,8 @@ class ModelBuilder:
             bend_rigidity=bend_rigidity,
             twist_rigidity=twist_rigidity,
         )
+        if rod_material_id is not None:
+            self._bind_rod_material(rod_material_id, link_joints)
         return link_bodies, link_joints
 
     def _add_rod_chain(
@@ -11879,6 +11992,7 @@ class ModelBuilder:
         self,
         *,
         rod: Rod,
+        rod_material_id: int | None = None,
         cfg: ShapeConfig | None = None,
         total_mass: float | None = None,
         stretch_stiffness: float | None = None,
@@ -11911,6 +12025,12 @@ class ModelBuilder:
 
         Args:
             rod: Initial/rest geometry, frame, topology, and constitutive-data source.
+            rod_material_id: Index returned by :meth:`add_rod_material` to assign to all generated rod joints.
+
+                .. experimental::
+
+                    The ``rod_material_id`` argument may change without prior notice.
+
             cfg: Shape configuration for the capsules. If None, :attr:`default_shape_cfg` is used.
             total_mass: Optional total rod mass [kg], distributed in proportion to each segment's
                 rest volume (equivalently, rest length for the uniform cross section).
@@ -11987,6 +12107,7 @@ class ModelBuilder:
             ValueError: If the Rod uses ``rest_straight`` with explicit rest inputs or a graph.
             ValueError: If ``body_frame_origin`` is passed with a value other than ``"com"``.
             ValueError: If ``total_mass`` is negative or non-finite.
+            ValueError: If ``rod_material_id`` is not an index returned by :meth:`add_rod_material`.
             ValueError: If a hollow rod with positive assigned mass has a negative or non-finite
                 wall thickness ``cfg.margin``, or one at least as large as the stored radius.
                 A positive ``total_mass`` also requires nonzero hollow wall thickness.
@@ -12027,10 +12148,13 @@ class ModelBuilder:
                     f"add_rod: body_frame_origin={body_frame_origin!r} is not supported; omit the argument."
                 )
 
+        if rod_material_id is not None:
+            self._validate_rod_material_index(rod_material_id)
         start_body = self.body_count
         start_joint = self.joint_count
         result = self._add_rod_object(
             rod,
+            rod_material_id=rod_material_id,
             cfg=cfg,
             total_mass=total_mass,
             stretch_stiffness=stretch_stiffness,
@@ -17493,6 +17617,15 @@ class ModelBuilder:
                     body_colors[self.body_color_groups[color]] = color
                 m.body_colors = wp.array(body_colors, dtype=int)
                 m.body_color_groups = [wp.array(group, dtype=int) for group in self.body_color_groups]
+
+            # rod materials
+            m.rod_material_label = list(self.rod_material_label)
+            m.rod_material_count = self.rod_material_count
+            if m.rod_material_count:
+                material_ids = np.full(self.joint_count, -1, dtype=np.int32)
+                for joint, material in self._joint_rod_bindings.items():
+                    material_ids[joint] = material
+                m.joint_rod_material = wp.array(material_ids, dtype=wp.int32)
 
             # joints
             m._has_rod_joints = JointType.ROD in self.joint_type  # pyright: ignore[reportPrivateUsage]

@@ -372,6 +372,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         joint = builder.add_joint_revolute(-1, body, axis=(0.0, 1.0, 0.0))
         builder.add_articulation([joint])
+        builder.add_rod_material()
         model = builder.finalize(device="cpu", requires_grad=True)
 
         conversions = {

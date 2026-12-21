@@ -42,6 +42,7 @@ from newton.tests.test_viewer_get_frame import _make_headless_viewer_gl_or_skip
 from newton.tests.unittest_utils import (
     ASSET_CACHE_REFRESH_OUTPUT_RE,
     INFO_LOG_PREFIX_RE,
+    MODULE_LOAD_OUTPUT_RE,
     MUJOCO_MODULES,
     NEWTON_ASSET_DOWNLOAD_OUTPUT_RE,
     PXR_WORK_THREAD_LIMIT_OUTPUT_RE,
@@ -892,6 +893,31 @@ add_example_batch(
 )
 add_example_test(
     TestCableExamples,
+    name="vbd.example_cable_viscoelastic_release",
+    devices=test_devices,
+    use_viewer=True,
+    variants=[
+        {
+            "test_suffix": name,
+            # 0.07 s lies on the substep grid and leaves exactly 0.2 s to measure.
+            "test_options": {"num-frames": 54, "release-time": 0.07, **options},
+            "expect_output_regexes": [
+                (
+                    INFO_LOG_PREFIX_RE
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\. "
+                    + rf"{criterion}:[^\n]*\n?",
+                    "stdout",
+                )
+            ],
+        }
+        for name, criterion, options in (
+            ("reference", "Reference motion", {}),
+            ("fast_limit", "Fast relaxation", {"visco-tau": [1e-8, 1e-8]}),
+        )
+    ],
+)
+add_example_test(
+    TestCableExamples,
     name="cable.example_cable_cross_slide_table",
     devices=test_devices,
     use_viewer=True,
@@ -1544,6 +1570,38 @@ add_example_test(
 
 class TestSteelExamples(NewtonTestCase):
     pass
+
+
+def test_steel_determinism_contact_capacity(test, device):
+    """Check that every arm copy uses the example's contact budget and the default uses automatic sizing."""
+    from newton._src.sim.collide import _estimate_rigid_contact_max  # noqa: PLC0415
+    from newton.examples.steel import example_steel_determinism_arms as arms  # noqa: PLC0415
+    from newton.examples.steel._determinism import DeterminismExample  # noqa: PLC0415
+
+    # Allocation happens before graph capture. A single box avoids downloading the arm meshes.
+    test.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+    with wp.ScopedDevice(device), patch.object(DeterminismExample, "capture"):
+        scene = newton.ModelBuilder()
+        scene.add_shape_box(scene.add_body(), hx=0.1, hy=0.1, hz=0.1)
+        with patch.object(arms, "build_scene", return_value=scene):
+            arms_example = arms.Example(ViewerNull(), args=None)
+        automatic = DeterminismExample(ViewerNull(), scene, {}, (0.0, 0.0, 0.0), {"pos": wp.vec3(0.0)})
+
+        for example in (arms_example, automatic):
+            for copies in example.copies.values():
+                for copy in copies:
+                    expected = 512 if example is arms_example else _estimate_rigid_contact_max(copy.model)
+                    with test.subTest(example=type(example).__name__, layer=copy.layer_id):
+                        test.assertEqual(copy.contacts.rigid_contact_max, expected)
+                        test.assertEqual(copy.solver._friction_patches.capacity, expected)
+
+
+add_function_test(
+    TestSteelExamples,
+    "test_steel_determinism_contact_capacity",
+    test_steel_determinism_contact_capacity,
+    devices=cuda_test_devices,
+)
 
 
 add_example_test(
