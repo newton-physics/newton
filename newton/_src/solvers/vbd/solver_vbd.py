@@ -3215,6 +3215,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         """Execute one simulation timestep using VBD with compliant ALM for rigid constraints.
 
         The solver follows a 3-phase structure:
+
         1. Initialize: Forward integrate particles and rigid bodies, detect collisions, initialize contact state
         2. Iterate: Interleave particle and rigid-body VBD iterations
         3. Finalize: Update velocities and persistent state (Dahl friction, rod relaxation,
