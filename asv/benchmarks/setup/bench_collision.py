@@ -6,6 +6,7 @@ import gc
 import warp as wp
 
 import newton
+from newton._src.geometry.tri_mesh_collision import TriMeshCollisionDetector
 
 
 class CollisionPipelineSetup:
@@ -40,3 +41,40 @@ class CollisionPipelineSetup:
     def teardown(self, world_count, broad_phase):
         # ASV keeps the instance across samples; release the timed pipeline outside the next one.
         del self.pipeline
+
+
+class TriMeshFilterSetup:
+    """Measure TriMeshCollisionDetector construction with topological n-ring filtering."""
+
+    params = ([1, 8, 64], [2, 3])
+    param_names = ["world_count", "threshold"]
+    number = 1
+    repeat = 3
+
+    def setup(self, world_count, threshold):
+        self._detector_cls = TriMeshCollisionDetector
+        world = newton.ModelBuilder()
+        world.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.5),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=20,
+            dim_y=20,
+            cell_x=0.05,
+            cell_y=0.05,
+            mass=0.01,
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(world, world_count)
+        self.model = builder.finalize()
+        # Warm up adjacency and kernels without retaining the detector.
+        self._detector_cls(self.model, topological_contact_filter_threshold=threshold)
+        gc.collect()
+        wp.synchronize_device(self.model.device)
+
+    def time_construct(self, world_count, threshold):
+        self.detector = self._detector_cls(self.model, topological_contact_filter_threshold=threshold)
+        wp.synchronize_device(self.model.device)
+
+    def teardown(self, world_count, threshold):
+        del self.detector

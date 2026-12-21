@@ -10,11 +10,13 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.enums import FRICTION_TORSIONAL_BIT, JointTargetMode, ShapeFrictionMode, friction_mode_from_condim
 from ..solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
 from . import utils as usd
 from .schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
+from .schemas import SchemaResolverMjc
 
 if TYPE_CHECKING:
     from pxr import Usd, UsdPhysics
@@ -273,6 +275,9 @@ class _UsdJointProperties:
         joint_effort_limit = self.resolver.get_value(jp_prim, PrimType.JOINT, "effort_limit")
         if joint_effort_limit is not None:
             effort_limit = joint_effort_limit if effort_limit is None else min(effort_limit, joint_effort_limit)
+        # UsdPhysics uses +inf maxForce for "unlimited"; Newton uses the finite MAXVAL.
+        if effort_limit == float("inf"):
+            effort_limit = MAXVAL
         if has_drive:
             actuator_mode = JointTargetMode.from_gains(
                 target_ke, target_kd, force_position_velocity_actuation, has_drive=True
@@ -495,10 +500,16 @@ def _resolve_shape_contact(
     defaults: ModelBuilder.ShapeConfig,
     *,
     verbose: bool,
+    raw_solref: bool = False,
 ) -> dict[str, float | None]:
-    """Select contact response values from shape, material, and builder settings."""
+    """Select contact response values from shape, material, and builder settings.
+
+    With ``raw_solref``, a shape that authors ``mjc:solref`` is in ``SOLREF_MODE_RAW``:
+    :class:`~newton.solvers.SolverMuJoCo` uses the raw solref, so the per-unit-mass
+    ke/kd derived from it are not stored in the force-space fields.
+    """
     # Contact response precedence:
-    #   per-shape mjc:solref (non-legacy) > material > legacy per-shape > default
+    #   per-shape mjc:solref (non-legacy, not raw_solref) > material > legacy per-shape > default
     mjc_has_priority = False
     for _r in resolver.resolvers:
         if _r.name == "mjc":
@@ -519,12 +530,24 @@ def _resolve_shape_contact(
         "mu_rolling": material.rollingFriction,
     }
     for _ck in ("ke", "kd", "kf", "ka"):
-        per_shape_val = resolver.get_value(prim, prim_type=PrimType.SHAPE, key=_ck, verbose=verbose)
+        per_shape_val, per_shape_resolver = resolver.get_value_with_resolver(
+            prim, prim_type=PrimType.SHAPE, key=_ck, verbose=verbose
+        )
+        if raw_solref and _ck in ("ke", "kd") and per_shape_resolver is not None and per_shape_resolver.name == "mjc":
+            # The Mjc resolver's only per-shape source for ke/kd is mjc:solref; use the next resolver's value.
+            per_shape_val = next(
+                (
+                    value
+                    for value in (r.get_value(prim, PrimType.SHAPE, _ck) for r in resolver.resolvers if r.name != "mjc")
+                    if value is not None
+                ),
+                None,
+            )
         has_shape = per_shape_val is not None and math.isfinite(float(per_shape_val))
         mat_val = getattr(material, _ck)
         has_mat = mat_val is not None and math.isfinite(mat_val)
 
-        if has_solref and _ck in ("ke", "kd") and has_shape:
+        if has_solref and not raw_solref and _ck in ("ke", "kd") and has_shape:
             shape_contact[_ck] = float(per_shape_val)
         elif has_mat:
             shape_contact[_ck] = mat_val
@@ -756,3 +779,53 @@ def _resolve_shape_shell(
         inertia_margin = margin_val
 
     return shape_is_solid, inertia_margin, shell_thickness_val
+
+
+def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, verbose: bool) -> tuple[str | None, int]:
+    """Resolve MuJoCo mesh inertia mode and authored hull vertex limit in resolver priority order.
+
+    An unauthored mode falls back to the inference of MuJoCo's USD decoder on meshes with ``MjcMeshCollisionAPI``,
+    ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``: ``(None, 0)`` for a shell mass model, which keeps Newton's
+    thickness-based shell inertia, ``"convex"`` for ``physics:approximation = "convexHull"``, and ``"exact"`` otherwise.
+    """
+    from ..utils.import_mjcf import _MESH_INERTIA_MODES  # noqa: PLC0415
+
+    for r in resolver.resolvers:
+        mode = r.get_value(prim, PrimType.SHAPE, "mesh_inertia")
+        if mode is not None:
+            resolver._collect_on_first_use(r, prim)
+            if mode not in _MESH_INERTIA_MODES:
+                raise ValueError(
+                    f"USD mesh {prim.GetPath()} has unsupported mjc:inertia {mode!r}; "
+                    f"expected one of {sorted(_MESH_INERTIA_MODES)}."
+                )
+            hullvert = int(resolver.get_value(prim, PrimType.SHAPE, "max_hull_vertices", default=-1, verbose=verbose))
+            return mode, max(hullvert, 0)
+        mass_model = r.get_value(prim, PrimType.SHAPE, "mass_model")
+        if mass_model is not None:
+            resolver._collect_on_first_use(r, prim)
+            if mass_model == "shell":
+                return None, 0
+            break
+
+    # MuJoCo's USD decoder infers the mode for meshes carrying any of these schemas.
+    if (
+        prim
+        and prim.IsValid()
+        and any(
+            usd.has_applied_api_schema(prim, schema)
+            for schema in ("MjcMeshCollisionAPI", "NewtonMeshCollisionAPI", "NewtonMassAPI")
+        )
+    ):
+        for r in resolver.resolvers:
+            if isinstance(r, SchemaResolverMjc):
+                resolver._collect_on_first_use(r, prim)
+                approximation = usd.get_attribute(prim, "physics:approximation", None)
+                fallback_mode = (
+                    "convex" if isinstance(approximation, str) and approximation.lower() == "convexhull" else "exact"
+                )
+                hullvert = int(
+                    resolver.get_value(prim, PrimType.SHAPE, "max_hull_vertices", default=-1, verbose=verbose)
+                )
+                return fallback_mode, max(hullvert, 0)
+    return None, 0
