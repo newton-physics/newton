@@ -579,6 +579,7 @@ class _SleepState:
         """Freeze quiet supported islands and publish synchronized state history."""
         model = self.model
         device = model.device
+        ivt_buffers = self.solver._ivt_buffers
         wp.launch(
             _output_motion,
             model.body_count,
@@ -672,6 +673,7 @@ class _SleepState:
                 state_out.joint_qd,
                 state_aug._joint_qdd,
                 self.solver._v_out,
+                None if ivt_buffers is None else ivt_buffers["lag_acc"],
             ],
             device=device,
         )
@@ -1270,12 +1272,16 @@ def _freeze_dofs(
     qd: wp.array[float],
     qdd: wp.array[float],
     v: wp.array[float],
+    lagged: wp.array[float],
 ):
     i = wp.tid()
     if nodes[i] >= 0 and _frozen(nodes[i], parent, awake, step_asleep, veto):
         qd[i] = 0.0
         qdd[i] = 0.0
         v[i] = 0.0
+        # The delayed velocity-terms correction came from the discarded motion.
+        if lagged:
+            lagged[i] = 0.0
 
 
 @wp.kernel(enable_backward=False)
