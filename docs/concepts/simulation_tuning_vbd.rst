@@ -662,11 +662,17 @@ If those contacts exceed the available capacity, increase the relevant
 :ref:`contact buffer <vbd-contact-buffers>`.
 
 **Collision filtering.** Directly jointed body pairs are filtered by default
-(``collision_filter_parent``), but other nearby cable segments can still
-overlap, especially with short segments or thick capsules. Unfiltered overlaps
-can produce unwanted contact forces from the first step. Inspect the initial
-geometry and exclude intentionally overlapping neighboring segments whose
-collision response is unnecessary throughout the expected motion, using
+(``collision_filter_parent``). :meth:`ModelBuilder.add_rod` also filters
+non-incident rod segments whose shortest rest arc length along the rod graph
+does not exceed the sum of their effective capsule radii
+(``radius + max(0.0, cfg.margin)``) when ``rest_overlap_collision_filter=True``
+(the default). These exclusions are added to
+:attr:`ModelBuilder.shape_collision_filter_pairs` and persist throughout
+simulation; pass ``rest_overlap_collision_filter=False`` to keep self-contact
+between those pairs without disabling ``collision_filter_parent`` or
+``junction_collision_filter``. Inspect the initial geometry and exclude any
+additional intentionally overlapping neighboring segments whose collision
+response is unnecessary throughout the expected motion, using
 :meth:`ModelBuilder.add_shape_collision_filter_pair` before ``finalize()``.
 Correct unintended initial overlaps, and preserve self-contact needed for
 folding and tight bends. Filtering additional neighboring pairs whose
