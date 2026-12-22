@@ -2068,8 +2068,15 @@ class ViewerWorkspace:
         return self._live_cache[key]
 
     def can_edit_control(self) -> bool:
-        """Allow live inputs while running or paused, but never during historical replay."""
-        return self._at_live_frame()
+        """Allow live inputs when permitted by the host policy, never during historical replay."""
+        if not self._at_live_frame():
+            return False
+        policy = getattr(self.viewer, "_control_editing_policy", None)
+        if policy is None:
+            return True
+        if callable(policy):
+            return bool(policy())
+        return bool(policy)
 
     def _capture_control_initial(self) -> None:
         """Keep one device-side baseline per example's Control, before GUI edits."""
@@ -2087,7 +2094,11 @@ class ViewerWorkspace:
     def reset_control(self, *, zero: bool = False) -> bool:
         """Reset the complete live Control in place, preserving CUDA graph bindings."""
         if not self.can_edit_control():
-            self.message = "Return to the live frame to reset Control inputs."
+            self.message = (
+                "Control inputs are read only."
+                if self._at_live_frame()
+                else "Return to the live frame to reset Control inputs."
+            )
             return False
         self._capture_control_initial()
         arrays = _component_arrays(self.bindings.control)
@@ -2670,7 +2681,11 @@ class ViewerWorkspace:
             self.message = "Read only: only Control inputs can be edited in the inspector."
             return False
         if not self.can_edit_control():
-            self.message = "Return to the live frame to edit Control inputs."
+            self.message = (
+                "Control inputs are read only."
+                if self._at_live_frame()
+                else "Return to the live frame to edit Control inputs."
+            )
             return False
         array = getattr(owner, attr, None)
         if not isinstance(array, wp.array):

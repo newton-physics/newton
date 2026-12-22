@@ -381,6 +381,7 @@ class ViewerGL(ViewerBase):
 
         self._paused = paused
         self._step_requested = False
+        self._control_editing_policy: bool | Callable[[], bool] | None = None
         self._reset_callback: Callable[[], None] | None = None
 
         # Headless has no window-close event, so a frame budget is the only
@@ -2621,17 +2622,78 @@ class ViewerGL(ViewerBase):
             return False
         return True
 
-    def _configure_example_browser(
-        self, tree: dict[str, list[tuple[str, str]]], callback: Callable[[str], None]
-    ) -> None:
-        """List Newton examples in the GUI for the example runner.
+    @override
+    def is_step_requested(self) -> bool:
+        """Report whether a single-step request is pending without consuming it.
+
+        Does not clear the request or advance history playback. Combine with
+        :meth:`is_replaying_history`, or call :meth:`is_live_step_requested`,
+        to distinguish a pending live single-step from history playback.
+
+        Returns:
+            bool: True when a single-step request is pending.
+        """
+        return bool(self._step_requested)
+
+    @override
+    def is_replaying_history(self) -> bool:
+        """Report whether the inspection timeline is replaying recorded history.
+
+        Returns:
+            bool: True while recorded history playback is active.
+        """
+        return self._history is not None and self._history.replaying
+
+    @override
+    def clear_history(self) -> None:
+        """Discard recorded inspection history frames and return to the live frame."""
+        if self._history is not None:
+            self._history.clear()
+
+    def set_control_editing_policy(self, policy: bool | Callable[[], bool] | None) -> None:
+        """Set whether solver Control inputs may be edited in the inspection workspace.
+
+        By default (``None``), Control inputs are editable on the live frame
+        and read-only while replaying recorded history. Passing ``False`` keeps
+        Control inputs read-only in the UI; passing a zero-argument callable
+        evaluates it on each check. Editing is always disabled during
+        historical replay regardless of the policy.
 
         Args:
-            tree: Example names and module paths grouped by category.
-            callback: Function called with the selected module path.
+            policy: ``True`` or ``None`` to allow live editing, ``False`` to
+                keep Control inputs read-only, or a callable returning whether
+                live editing is currently allowed.
+        """
+        if policy is not None and not isinstance(policy, bool) and not callable(policy):
+            raise TypeError("policy must be a bool, a callable returning bool, or None")
+        self._control_editing_policy = policy
+
+    def configure_example_browser(
+        self,
+        tree: dict[str, list[tuple[str, str]]],
+        callback: Callable[[str], None],
+        current: str | None = None,
+    ) -> None:
+        """List examples or host programs in the GUI browser.
+
+        Args:
+            tree: Entry names and identifiers grouped by category.
+            callback: Function called with the selected identifier when the
+                user chooses an entry in the UI.
+            current: Optional identifier to highlight as active without
+                invoking ``callback``.
         """
         if self.gui is not None:
-            self.gui.configure_example_browser(tree, callback)
+            self.gui.configure_example_browser(tree, callback, current=current)
+
+    def _configure_example_browser(
+        self,
+        tree: dict[str, list[tuple[str, str]]],
+        callback: Callable[[str], None],
+        current: str | None = None,
+    ) -> None:
+        """List Newton examples in the GUI for the example runner."""
+        self.configure_example_browser(tree, callback, current=current)
 
     def set_reset_callback(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked when the user clicks the Reset button.

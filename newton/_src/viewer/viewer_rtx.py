@@ -3272,6 +3272,15 @@ void main() {
             return True
         return False
 
+    @override
+    def is_step_requested(self) -> bool:
+        """Report whether a single-step request is pending without consuming it.
+
+        Returns:
+            bool: True when a single-step request is pending.
+        """
+        return bool(self._step_requested)
+
     def set_reset_callback(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked when the user clicks the Reset button.
 

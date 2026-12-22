@@ -970,16 +970,22 @@ class ViewerGui:
             self.workspace.detach()
 
     def configure_example_browser(
-        self, tree: dict[str, list[tuple[str, str]]], callback: Callable[[str], None]
+        self,
+        tree: dict[str, list[tuple[str, str]]],
+        callback: Callable[[str], None],
+        current: str | None = None,
     ) -> None:
         """List examples in the workspace explorer, or in a legacy sidebar header.
 
         Args:
             tree: Example names and module paths grouped by category.
             callback: Function called with the selected module path.
+            current: Optional module path or program identifier to highlight as
+                active without invoking ``callback``.
         """
         first = self._example_tree is None
         self._example_tree, self._example_switch = tree, callback
+        self._example_current = current
         if first and not self.workspace_enabled:
             self.register_ui_callback(self._draw_example_browser, position="panel")
 
