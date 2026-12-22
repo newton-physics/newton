@@ -876,6 +876,31 @@ def test_box_incident_face(test, device):
         test.assertLessEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
     test.assertEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
 
+    # Near a predictive cutoff, a portal and a clipped corner can round
+    # to opposite sides. Test the other shape order and bracket the
+    # transition using the corner's normal velocity (PR #6175).
+    builder = newton.ModelBuilder()
+    support = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.125), wp.quat_identity()), is_kinematic=True)
+    body = builder.add_body()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.001)
+    builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
+    builder.add_shape_box(support, hx=0.5, hy=0.5, hz=0.125, cfg=cfg)
+    model = builder.finalize(device)
+    state = model.state()
+    velocities[body, 4] = -2.0
+    state.body_qd.assign(velocities)
+    poses = state.body_q.numpy().copy()
+    corner = wp.quat_rotate(tilt, wp.vec3(half, -half, -half))
+    dt = 1.0 / 240.0
+    cutoff = 0.002 - corner[2] + (1.1 - 2.0 * corner[0]) * dt
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.15)
+    contacts = pipeline.contacts()
+    for delta, expected in ((-1.0e-6, 1), (1.0e-6, 0)):
+        poses[body] = (0.0, 0.0, cutoff + delta, *tilt)
+        state.body_q.assign(poses)
+        pipeline.collide(state, contacts, dt=dt)
+        test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), expected)
+
     # A short but nonzero edge gap has a diagonal closest-point direction.
     # The most separating coordinate axis only bounds the distance.
     for swap in (False, True):
