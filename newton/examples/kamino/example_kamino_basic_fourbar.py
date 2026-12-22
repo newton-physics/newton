@@ -20,7 +20,6 @@ Runs:
 """
 
 import argparse
-import collections
 import math
 
 import numpy as np
@@ -140,8 +139,11 @@ class Example:
         )
         self.solver.reset(state=self.state_0, config=reset_config)
 
-        # Largest body speed of each frame over the rest window, recorded in test mode
-        self.recent_speeds = collections.deque(maxlen=round(self.rest_window * self.fps))
+        # Largest body speed of each frame in the rest window, recorded in test mode
+        self.frame_count = 0
+        self.rest_end_frame = round(self.settle_time * self.fps)
+        self.rest_start_frame = self.rest_end_frame - round(self.rest_window * self.fps)
+        self.rest_speeds = []
 
         # Capture the simulation graph if running on CUDA
         # NOTE: This only has an effect on GPU devices
@@ -184,6 +186,7 @@ class Example:
         else:
             self.simulate()
         self.sim_time += self.frame_dt
+        self.frame_count += 1
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
@@ -197,18 +200,19 @@ class Example:
 
     def test_post_step(self):
         """Record the largest body speed of the frame for the at-rest check."""
-        if self.sim_time + 0.5 * self.frame_dt > self.settle_time - self.rest_window:
-            self.recent_speeds.append(float(np.abs(self.state_0.body_qd.numpy()).max()))
+        if self.rest_start_frame < self.frame_count <= self.rest_end_frame:
+            self.rest_speeds.append(float(np.abs(self.state_0.body_qd.numpy()).max()))
 
     def test_final(self):
         """Verify final body poses and velocities remain finite, and that the four-bar is at rest."""
         assert np.isfinite(self.state_0.body_q.numpy()).all(), "Body poses must remain finite"
         assert np.isfinite(self.state_0.body_qd.numpy()).all(), "Body velocities must remain finite"
-        if self.sim_time + 0.5 * self.frame_dt >= self.settle_time:
-            max_speed = max(self.recent_speeds)
+        if self.frame_count >= self.rest_end_frame:
+            max_speed = max(self.rest_speeds)
+            rest_start = self.settle_time - self.rest_window
             assert max_speed < self.rest_speed, (
-                f"The four-bar must be at rest, but its largest body speed over the last "
-                f"{self.rest_window:g} s is {max_speed:.3e}"
+                f"The four-bar must be at rest, but its largest body speed from {rest_start:g} s to "
+                f"{self.settle_time:g} s is {max_speed:.3e}"
             )
 
     @staticmethod
