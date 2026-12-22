@@ -8,7 +8,9 @@ Defines configurations for :class:`SolverKamino`.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+import warnings
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
 from typing import Any, Literal
 
@@ -16,8 +18,9 @@ import numpy as np
 import warp as wp
 
 from ...core.types import override
+from ...exceptions import NewtonWarning
 from ...sim import Model, ModelBuilder
-from ...utils.deprecation import warn_deprecation
+from ...utils.deprecation import external_stacklevel, warn_deprecation
 
 ###
 # Module interface
@@ -51,13 +54,13 @@ _SCC_SCENE_SETTINGS = {
 }
 
 
-def _read_scene_setting(value: Any, context: dict[str, Any]) -> Any:
-    """Read authored scene defaults without treating time samples as settings."""
+def _read_scene_setting(value: Any, context: dict[str, Any], *, parser: Callable[[Any], Any] | None = None) -> Any:
+    """Read authored scene defaults without treating time samples or schema fallbacks as settings."""
     from pxr import Usd
 
     attr = context["prim"].GetAttribute(context["attr"].usd_attribute_name)
     if attr.GetResolveInfo(Usd.TimeCode.Default()).GetSource() == Usd.ResolveInfoSourceDefault:
-        return value
+        return parser(value) if parser is not None else value
     return None
 
 
@@ -96,8 +99,23 @@ def _finalize_scene_setting(_builder: ModelBuilder, model: Model, attr: ModelBui
 
 
 def _register_scene_setting(
-    builder: ModelBuilder, name: str, dtype: type, usd_name: str, *, fallback: bool = False
+    builder: ModelBuilder,
+    name: str,
+    dtype: type,
+    usd_name: str,
+    *,
+    fallback: bool = False,
+    parser: Callable[[Any], Any] | None = None,
 ) -> None:
+    """Register a scene setting that is stored on the model only when authored.
+
+    An unauthored setting leaves no attribute on the model, so the config
+    resolution can tell it apart from one authored with the default value.
+    """
+    if fallback:
+        transformer = partial(_read_scene_fallback, usd_name=usd_name)
+    else:
+        transformer = partial(_read_scene_setting, parser=parser)
     attribute = ModelBuilder.CustomAttribute(
         name=name,
         frequency=Model.AttributeFrequency.ONCE,
@@ -105,7 +123,7 @@ def _register_scene_setting(
         dtype=dtype,
         namespace="kamino",
         usd_attribute_name="*" if fallback else usd_name,
-        usd_value_transformer=partial(_read_scene_fallback, usd_name=usd_name) if fallback else _read_scene_setting,
+        usd_value_transformer=transformer,
     )
     builder.add_custom_attribute(attribute)
     builder._add_custom_attribute_model_finalizer(attribute.key, _finalize_scene_setting)
@@ -116,6 +134,82 @@ def _model_scene_setting(model: Model, name: str) -> Any:
     if isinstance(setting, wp.array):
         return setting.numpy()[0].item()
     return setting[0] if setting is not None else None
+
+
+def _model_max_solver_iterations(model: Model) -> int | None:
+    """Return the authored ``newton:maxSolverIterations``, or ``None`` for unset or ``-1``."""
+    attribute = getattr(getattr(model, "kamino", None), "max_solver_iterations", None)
+    if attribute is None:
+        return None
+    value = int(attribute.numpy()[0])
+    return value if value >= 0 else None
+
+
+def _config_fields(cfg: Any) -> dict[str, Any]:
+    """Return the constructor arguments that reproduce a config dataclass."""
+    return {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.init}
+
+
+def _layer_settings(config_cls: type, *layers: Mapping[str, Any]) -> Any:
+    """Construct a config from layers of field values, in increasing precedence.
+
+    A mapping given for a nested config overrides its fields one by one.
+    """
+    values: dict[str, Any] = {}
+    for layer in layers:
+        for name, value in layer.items():
+            current = values.get(name)
+            nested = isinstance(value, Mapping) and is_dataclass(current)
+            values[name] = replace(current, **value) if nested else value
+    return config_cls(**values)
+
+
+def _same_setting(authored: Any, keyword: Any) -> bool:
+    """Compare an authored setting with a keyword value, allowing for the float32 storage of USD."""
+    numbers = (int, float, np.number)
+    if isinstance(authored, numbers) and isinstance(keyword, numbers):
+        if isinstance(authored, bool) or isinstance(keyword, bool):
+            return bool(authored) == bool(keyword)
+        return authored == keyword or math.isclose(authored, keyword, rel_tol=1.0e-6)
+    return authored == keyword
+
+
+def _overridden_scene_settings(authored: Mapping[str, Any], keywords: Mapping[str, Any], prefix: str = "") -> list[str]:
+    """Describe the authored settings that keyword values change, including those of nested configs."""
+
+    def describe(value: Any) -> str:
+        return f"{value:.7g}" if isinstance(value, float) else repr(value)
+
+    overridden = []
+    for name, value in authored.items():
+        if name not in keywords:
+            continue
+        keyword = keywords[name]
+        if isinstance(value, Mapping):
+            nested = _config_fields(keyword) if is_dataclass(keyword) else keyword
+            if isinstance(nested, Mapping):
+                overridden += _overridden_scene_settings(value, nested, f"{prefix}{name}.")
+        elif not _same_setting(value, keyword):
+            overridden.append(f"{prefix}{name} (authored {describe(value)}, keyword {describe(keyword)})")
+    return overridden
+
+
+def _warn_overridden_scene_settings(authored: Mapping[str, Any], keywords: Mapping[str, Any]) -> None:
+    """Warn when keyword values override settings authored in the USD scene.
+
+    Up to Newton 1.9, authored settings took precedence over the keyword values
+    of ``from_model()``. This warning points out the cases whose result changed.
+    """
+    # TODO: Remove in Newton 1.11, with _overridden_scene_settings and _same_setting.
+    overridden = _overridden_scene_settings(authored, keywords)
+    if overridden:
+        warnings.warn(
+            "Keyword values passed to from_model() override settings authored in the USD scene: "
+            + ", ".join(overridden)
+            + ". Up to Newton 1.9, the authored values took precedence; omit a keyword to keep the authored value.",
+            NewtonWarning,
+            stacklevel=external_stacklevel(),
+        )
 
 
 def _register_dynamics_solver_settings(builder: ModelBuilder) -> None:
@@ -132,36 +226,6 @@ def _scene_dynamics_solver(model: Model, *, use_schema_fallback: bool) -> str | 
     if use_schema_fallback:
         return _model_scene_setting(model, "dynamics_solver_fallback")
     return None
-
-
-def _apply_scc_scene_settings(model: Model, values: dict[str, Any]) -> None:
-    settings = {
-        name: value for name in _SCC_SCENE_SETTINGS if (value := _model_scene_setting(model, f"scc_{name}")) is not None
-    }
-    bilateral = settings.pop("bilateral_solver_type", None)
-    if bilateral is None and "bilateral_solver_type" not in values:
-        bilateral = _model_scene_setting(model, "scc_bilateral_solver_fallback")
-    if bilateral is not None:
-        if bilateral not in _SCC_BILATERAL_TOKENS:
-            raise ValueError(f'{_SCC_BILATERAL_SOLVER_USD} must be "lltb" or "lltbrcm", got {bilateral!r}.')
-        values["bilateral_solver_type"] = _SCC_BILATERAL_TOKENS[bilateral]
-
-    for name in ("unilateral_solver", "warmstart_mode", "tolerance"):
-        if name in settings:
-            values[name] = settings[name]
-
-    unilateral = values.get("unilateral_solver", "pgs")
-    if unilateral == "pgs":
-        for name in ("omega", "inequality_sweeps_per_iteration"):
-            if name in settings:
-                values[name] = settings[name]
-    elif unilateral == "apgd":
-        apgd_settings = {
-            name.removeprefix("apgd_"): value for name, value in settings.items() if name.startswith("apgd_")
-        }
-        if apgd_settings:
-            fallback = values.get("apgd", SCCAPGDConfig())
-            values["apgd"] = replace(fallback, **apgd_settings)
 
 
 ###
@@ -202,12 +266,14 @@ class ConfigBase:
         pass
 
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> ConfigBase:
+    def from_model(model: Model, **kwargs: Any) -> ConfigBase:
         """
-        Creates a :class:`ConfigBase` by attempting to parse custom attributes from a :class:`Model` if available.
+        Creates a config from the runtime defaults, the settings authored on
+        the model, and the given keyword values, in increasing precedence.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
         return ConfigBase(**kwargs)
 
@@ -359,43 +425,9 @@ class ConstraintStabilizationConfig(ConfigBase):
         Args:
             builder: The model builder instance with which to register the custom attributes.
         """
-        # Create a default instance of the config to access default values for the attributes
-        default_cfg = ConstraintStabilizationConfig()
-
-        # Register KaminoSceneAPI attributes so the USD importer will store them on the model
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="constraints_alpha",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=default_cfg.alpha,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:constraints:alpha",
-            )
-        )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="constraints_beta",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=default_cfg.beta,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:constraints:beta",
-            )
-        )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="constraints_gamma",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=default_cfg.gamma,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:constraints:gamma",
-            )
-        )
+        # Register KaminoSceneAPI attributes so the USD importer will store authored values on the model
+        for name in ("alpha", "beta", "gamma"):
+            _register_scene_setting(builder, f"constraints_{name}", wp.float32, f"newton:kamino:constraints:{name}")
         for name in _CONSTRAINT_RECOVERY_FIELDS:
             stem, *suffix = name.split("_")
             usd_name = "newton:kamino:constraints:" + stem + "".join(word.title() for word in suffix)
@@ -404,26 +436,32 @@ class ConstraintStabilizationConfig(ConfigBase):
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> ConstraintStabilizationConfig:
+    def from_model(model: Model, **kwargs: Any) -> ConstraintStabilizationConfig:
         """
-        Creates a :class:`ConstraintStabilizationConfig` by attempting
-        to parse custom attributes from a :class:`Model` if available.
+        Creates a :class:`ConstraintStabilizationConfig` from the runtime defaults,
+        the settings authored on the model, and the given keyword values, in increasing precedence.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
-        values = dict(kwargs)
-        kamino_attrs = getattr(model, "kamino", None)
-        if kamino_attrs is not None:
-            for name in ("alpha", "beta", "gamma"):
-                attribute = getattr(kamino_attrs, f"constraints_{name}", None)
-                if attribute is not None:
-                    values[name] = float(attribute.numpy()[0])
+        scene = ConstraintStabilizationConfig._scene_values(model)
+        _warn_overridden_scene_settings({"constraints": scene}, {"constraints": kwargs})
+        return _layer_settings(ConstraintStabilizationConfig, scene, kwargs)
+
+    @staticmethod
+    def _scene_values(model: Model) -> dict[str, Any]:
+        """Return the field values authored in the scene."""
+        scene = {}
+        for name in ("alpha", "beta", "gamma"):
+            value = _model_scene_setting(model, f"constraints_{name}")
+            if value is not None:
+                scene[name] = value
         for name in _CONSTRAINT_RECOVERY_FIELDS:
             value = _model_scene_setting(model, f"constraints_{name}")
             if value is not None:
-                values[name] = None if name.endswith("_time") and value == -math.inf else value
-        return ConstraintStabilizationConfig(**values)
+                scene[name] = None if name.endswith("_time") and value == -math.inf else value
+        return scene
 
     @override
     def validate(self) -> None:
@@ -545,40 +583,30 @@ class ConstrainedDynamicsConfig(ConfigBase):
         # Register KaminoSceneAPI attributes so the USD importer will store them on the model
         # TODO: Rename `name` to this to "dynamics_preconditioning" or similar
         # TODO: Rename `usd_attribute_name` to "newton:kamino:usePreconditioning" or similar
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="constraints_use_preconditioning",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.bool,
-                default=True,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:constraints:usePreconditioning",
-            )
+        _register_scene_setting(
+            builder, "constraints_use_preconditioning", wp.bool, "newton:kamino:constraints:usePreconditioning"
         )
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> ConstrainedDynamicsConfig:
+    def from_model(model: Model, **kwargs: Any) -> ConstrainedDynamicsConfig:
         """
-        Creates a :class:`ConstrainedDynamicsConfig` by attempting to
-        parse custom attributes from a :class:`Model` if available.
+        Creates a :class:`ConstrainedDynamicsConfig` from the runtime defaults,
+        the settings authored on the model, and the given keyword values, in increasing precedence.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
-        cfg = ConstrainedDynamicsConfig(**kwargs)
+        scene = ConstrainedDynamicsConfig._scene_values(model)
+        _warn_overridden_scene_settings({"dynamics": scene}, {"dynamics": kwargs})
+        return _layer_settings(ConstrainedDynamicsConfig, scene, kwargs)
 
-        # Parse solver-specific attributes imported from USD
-        kamino_attrs = getattr(model, "kamino", None)
-        if kamino_attrs is not None:
-            if hasattr(kamino_attrs, "constraints_use_preconditioning"):
-                cfg.preconditioning = bool(kamino_attrs.constraints_use_preconditioning.numpy()[0])
-
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
-        return cfg
+    @staticmethod
+    def _scene_values(model: Model) -> dict[str, Any]:
+        """Return the field values authored in the scene."""
+        preconditioning = _model_scene_setting(model, "constraints_use_preconditioning")
+        return {} if preconditioning is None else {"preconditioning": bool(preconditioning)}
 
     @override
     def validate(self) -> None:
@@ -868,97 +896,57 @@ class PADMMSolverConfig:
             )
         )
 
-        # Register KaminoSceneAPI attributes so the USD importer will store them on the model
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="padmm_primal_tolerance",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=1e-6,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:padmm:primalTolerance",
-            )
-        )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="padmm_dual_tolerance",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=1e-6,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:padmm:dualTolerance",
-            )
-        )
+        # Register KaminoSceneAPI attributes so the USD importer will store authored values on the model
+        _register_scene_setting(builder, "padmm_primal_tolerance", wp.float32, "newton:kamino:padmm:primalTolerance")
+        _register_scene_setting(builder, "padmm_dual_tolerance", wp.float32, "newton:kamino:padmm:dualTolerance")
         # Has no effect, since PADMM converges on its primal and dual residuals only
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="padmm_complementarity_tolerance",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=1e-6,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:padmm:complementarityTolerance",
-            )
+        _register_scene_setting(
+            builder,
+            "padmm_complementarity_tolerance",
+            wp.float32,
+            "newton:kamino:padmm:complementarityTolerance",
         )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="padmm_use_acceleration",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=wp.bool,
-                default=True,
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:padmm:useAcceleration",
-            )
-        )
-        builder.add_custom_attribute(
-            ModelBuilder.CustomAttribute(
-                name="padmm_warmstarting",
-                frequency=Model.AttributeFrequency.ONCE,
-                assignment=Model.AttributeAssignment.MODEL,
-                dtype=str,
-                default="containers",
-                namespace="kamino",
-                usd_attribute_name="newton:kamino:padmm:warmstarting",
-                usd_value_transformer=PADMMWarmStartMode.parse_usd_attribute,
-            )
+        _register_scene_setting(builder, "padmm_use_acceleration", wp.bool, "newton:kamino:padmm:useAcceleration")
+        _register_scene_setting(
+            builder,
+            "padmm_warmstarting",
+            str,
+            "newton:kamino:padmm:warmstarting",
+            parser=PADMMWarmStartMode.parse_usd_attribute,
         )
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> PADMMSolverConfig:
+    def from_model(model: Model, **kwargs: Any) -> PADMMSolverConfig:
         """
-        Creates a :class:`PADMMSolverConfig` by attempting to
-        parse custom attributes from a :class:`Model` if available.
+        Creates a :class:`PADMMSolverConfig` from the runtime defaults,
+        the settings authored on the model, and the given keyword values, in increasing precedence.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
-        cfg = PADMMSolverConfig(**kwargs)
+        scene = PADMMSolverConfig._scene_values(model)
+        _warn_overridden_scene_settings({"padmm": scene}, {"padmm": kwargs})
+        return _layer_settings(PADMMSolverConfig, scene, kwargs)
 
-        # Parse solver-specific attributes imported from USD
-        kamino_attrs = getattr(model, "kamino", None)
-        if kamino_attrs is not None:
-            if hasattr(kamino_attrs, "max_solver_iterations"):
-                max_iterations = kamino_attrs.max_solver_iterations.numpy()[0]
-                if max_iterations >= 0:
-                    cfg.max_iterations = max_iterations
-            if hasattr(kamino_attrs, "padmm_primal_tolerance"):
-                cfg.primal_tolerance = float(kamino_attrs.padmm_primal_tolerance.numpy()[0])
-            if hasattr(kamino_attrs, "padmm_dual_tolerance"):
-                cfg.dual_tolerance = float(kamino_attrs.padmm_dual_tolerance.numpy()[0])
-            if hasattr(kamino_attrs, "padmm_warmstarting"):
-                cfg.warmstart_mode = kamino_attrs.padmm_warmstarting[0]
-            if hasattr(kamino_attrs, "padmm_use_acceleration"):
-                cfg.use_acceleration = bool(kamino_attrs.padmm_use_acceleration.numpy()[0])
-
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
-        return cfg
+    @staticmethod
+    def _scene_values(model: Model) -> dict[str, Any]:
+        """Return the field values authored in the scene."""
+        scene = {}
+        max_iterations = _model_max_solver_iterations(model)
+        if max_iterations is not None:
+            scene["max_iterations"] = max_iterations
+        for name, attribute in (
+            ("primal_tolerance", "padmm_primal_tolerance"),
+            ("dual_tolerance", "padmm_dual_tolerance"),
+            ("warmstart_mode", "padmm_warmstarting"),
+            ("use_acceleration", "padmm_use_acceleration"),
+        ):
+            value = _model_scene_setting(model, attribute)
+            if value is not None:
+                scene[name] = value
+        return scene
 
     @override
     def validate(self) -> None:
@@ -1310,21 +1298,64 @@ class SCCSolverConfig:
     @override
     @staticmethod
     def from_model(model: Model, *, use_scene_settings: bool = True, **kwargs: Any) -> SCCSolverConfig:
-        """Creates a :class:`SCCSolverConfig` from model attributes if available.
+        """Creates a :class:`SCCSolverConfig` from the runtime defaults, the settings
+        authored on the model, and the given keyword values, in increasing precedence.
+
+        The ``apgd`` keyword accepts an :class:`SCCAPGDConfig`, which replaces the
+        authored APGD settings, or a mapping of its fields, which overrides them one by one.
 
         Args:
             model: The Newton model from which to parse configurations.
             use_scene_settings: Whether to read SCC-specific settings.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
-        values = dict(kwargs)
-        kamino_attrs = getattr(model, "kamino", None)
-        if kamino_attrs is not None and hasattr(kamino_attrs, "max_solver_iterations"):
-            max_alternating_iterations = int(kamino_attrs.max_solver_iterations.numpy()[0])
-            if max_alternating_iterations >= 0:
-                values["max_alternating_iterations"] = max_alternating_iterations
+        scene = SCCSolverConfig._scene_values(model, kwargs, use_scene_settings=use_scene_settings)
+        _warn_overridden_scene_settings({"scc": scene}, {"scc": kwargs})
+        defaults = {"apgd": SCCAPGDConfig()}
         if use_scene_settings:
-            _apply_scc_scene_settings(model, values)
-        return SCCSolverConfig(**values)
+            defaults.update(SCCSolverConfig._scene_fallbacks(model))
+        return _layer_settings(SCCSolverConfig, defaults, scene, kwargs)
+
+    @staticmethod
+    def _scene_fallbacks(model: Model) -> dict[str, Any]:
+        """Return the field values that the applied SCC schema supplies in place of the runtime defaults."""
+        bilateral = _model_scene_setting(model, "scc_bilateral_solver_fallback")
+        return {} if bilateral is None else {"bilateral_solver_type": _SCC_BILATERAL_TOKENS[bilateral]}
+
+    @staticmethod
+    def _scene_values(model: Model, overrides: Mapping[str, Any], *, use_scene_settings: bool) -> dict[str, Any]:
+        """Return the field values authored in the scene, with the APGD ones as a nested mapping.
+
+        ``overrides`` decides which unilateral solver is selected, and thus whose tuning applies.
+        """
+        scene: dict[str, Any] = {}
+        max_iterations = _model_max_solver_iterations(model)
+        if max_iterations is not None:
+            scene["max_alternating_iterations"] = max_iterations
+        if not use_scene_settings:
+            return scene
+
+        settings = {
+            name: value
+            for name in _SCC_SCENE_SETTINGS
+            if (value := _model_scene_setting(model, f"scc_{name}")) is not None
+        }
+        bilateral = settings.get("bilateral_solver_type")
+        if bilateral in _SCC_BILATERAL_TOKENS:
+            scene["bilateral_solver_type"] = _SCC_BILATERAL_TOKENS[bilateral]
+        elif bilateral is not None and "bilateral_solver_type" not in overrides:
+            raise ValueError(f'{_SCC_BILATERAL_SOLVER_USD} must be "lltb" or "lltbrcm", got {bilateral!r}.')
+
+        names = ["unilateral_solver", "warmstart_mode", "tolerance"]
+        unilateral = overrides.get("unilateral_solver", settings.get("unilateral_solver", "pgs"))
+        if unilateral == "pgs":
+            names += ["omega", "inequality_sweeps_per_iteration"]
+        scene.update({name: settings[name] for name in names if name in settings})
+        if unilateral == "apgd":
+            apgd = {name.removeprefix("apgd_"): value for name, value in settings.items() if name.startswith("apgd_")}
+            if apgd:
+                scene["apgd"] = apgd
+        return scene
 
     @override
     def validate(self) -> None:
@@ -1709,20 +1740,28 @@ class LOXSolverConfig:
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> LOXSolverConfig:
-        """Creates a :class:`LOXSolverConfig` from model attributes if available.
+    def from_model(model: Model, **kwargs: Any) -> LOXSolverConfig:
+        """Creates a :class:`LOXSolverConfig` from the runtime defaults, the settings
+        authored on the model, and the given keyword values, in increasing precedence.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over settings authored on the model.
         """
-        cfg = LOXSolverConfig(**kwargs)
-        kamino_attrs = getattr(model, "kamino", None)
-        if kamino_attrs is not None and hasattr(kamino_attrs, "max_solver_iterations"):
-            max_iterations = int(kamino_attrs.max_solver_iterations.numpy()[0])
-            if max_iterations >= 0:
-                cfg.max_iterations = max_iterations
+        scene = LOXSolverConfig._scene_values(model)
+        _warn_overridden_scene_settings({"lox": scene}, {"lox": kwargs})
+        cfg = _layer_settings(LOXSolverConfig, scene, kwargs)
         cfg.validate()
         return cfg
+
+    @staticmethod
+    def _scene_values(model: Model) -> dict[str, Any]:
+        """Return the field values authored in the scene."""
+        scene = {}
+        max_iterations = _model_max_solver_iterations(model)
+        if max_iterations is not None:
+            scene["max_iterations"] = max_iterations
+        return scene
 
     @override
     def validate(self) -> None:
@@ -1991,22 +2030,17 @@ class ForwardKinematicsSolverConfig:
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> ForwardKinematicsSolverConfig:
+    def from_model(model: Model, **kwargs: Any) -> ForwardKinematicsSolverConfig:
         """
-        Creates a :class:`ForwardKinematicsSolverConfig` by attempting
-        to parse custom attributes from a :class:`Model` if available.
+        Creates a :class:`ForwardKinematicsSolverConfig` from the runtime defaults and the given keyword values.
+
+        No settings of this config are read from the model yet.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over the runtime defaults.
         """
-        cfg = ForwardKinematicsSolverConfig(**kwargs)
-
-        # TODO: Implement these
-
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
-        return cfg
+        return ForwardKinematicsSolverConfig(**kwargs)
 
     @override
     def validate(self) -> None:
@@ -2074,17 +2108,16 @@ class MaterialManagerConfig(ConfigBase):
 
     @override
     @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> MaterialManagerConfig:
+    def from_model(model: Model, **kwargs: Any) -> MaterialManagerConfig:
         """
-        Creates a :class:`MaterialManagerConfig` by attempting to
-        parse custom attributes from a :class:`Model` if available.
+        Creates a :class:`MaterialManagerConfig` from the runtime defaults and the given keyword values.
+
+        No settings of this config are read from the model yet.
 
         Args:
             model: The Newton model from which to parse configurations.
+            **kwargs: Field values that take precedence over the runtime defaults.
         """
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
         return MaterialManagerConfig(**kwargs)
 
     @override

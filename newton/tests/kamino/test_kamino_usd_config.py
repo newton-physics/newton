@@ -5,11 +5,13 @@
 
 import math
 import unittest
+import warnings
 
 import newton
 from newton._src.solvers.kamino.config import (
     ConstrainedDynamicsConfig,
     ConstraintStabilizationConfig,
+    PADMMSolverConfig,
     SCCAPGDConfig,
     SCCSolverConfig,
 )
@@ -78,7 +80,7 @@ class TestKaminoUsdConfig(unittest.TestCase):
             SolverKamino.Config.from_model(model, dynamics_solver="scc", dynamics=ConstrainedDynamicsConfig())
 
     def test_authored_scc_configuration(self):
-        """Apply authored SCC and APGD settings over Python fallbacks without mutating them."""
+        """Apply authored SCC and APGD settings below keyword overrides without mutating them."""
         stage = self._stage("""
     uniform token newton:kamino:dynamicsSolver = "scc"
     uniform bool newton:kamino:constraints:usePreconditioning = true
@@ -92,8 +94,9 @@ class TestKaminoUsdConfig(unittest.TestCase):
     uniform int newton:kamino:scc:unilateral:apgd:maxNonlinearCorrections = 3
     uniform float newton:kamino:scc:unilateral:apgd:tolerance = 0.0004
 """)
-        fallback = SCCSolverConfig(apgd=SCCAPGDConfig(max_iterations=41, max_backtracks=12))
-        config = SolverKamino.Config.from_model(self._model(stage), dynamics_solver="padmm", scc=fallback)
+        model = self._model(stage)
+        with self.assertWarnsRegex(newton.NewtonWarning, "usePreconditioning"):
+            config = SolverKamino.Config.from_model(model, scc={"apgd": {"max_backtracks": 12}})
         self.assertEqual(config.dynamics_solver, "scc")
         self.assertTrue(config.sparse_jacobian)
         self.assertFalse(config.dynamics.preconditioning)
@@ -101,13 +104,26 @@ class TestKaminoUsdConfig(unittest.TestCase):
         self.assertEqual(config.scc.warmstart_mode, "none")
         self.assertEqual(config.scc.bilateral_solver_type, "LLTB")
         self.assertEqual(config.scc.unilateral_solver, "apgd")
-        self.assertEqual(config.scc.omega, fallback.omega)
+        self.assertEqual(config.scc.omega, SCCSolverConfig().omega)
         self.assertAlmostEqual(config.scc.tolerance, 2.0e-4)
         self.assertEqual(config.scc.apgd.max_iterations, 17)
         self.assertEqual(config.scc.apgd.max_nonlinear_corrections, 3)
         self.assertAlmostEqual(config.scc.apgd.tolerance, 4.0e-4)
         self.assertEqual(config.scc.apgd.max_backtracks, 12)
-        self.assertEqual(fallback.apgd.max_iterations, 41)
+
+        # An explicit solver selection takes precedence over the authored one.
+        with self.assertWarnsRegex(newton.NewtonWarning, r"dynamics_solver \(authored 'scc', keyword 'padmm'\)"):
+            config = SolverKamino.Config.from_model(model, dynamics_solver="padmm")
+        self.assertEqual(config.dynamics_solver, "padmm")
+
+        # A config instance is copied, without the authored SCC settings.
+        replacement = SCCSolverConfig(apgd=SCCAPGDConfig(max_iterations=41, max_backtracks=12))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", newton.NewtonWarning)
+            config = SolverKamino.Config.from_model(model, scc=replacement)
+        self.assertEqual(config.scc, replacement)
+        self.assertEqual(config.scc.unilateral_solver, "pgs")
+        self.assertEqual(config.scc.apgd.max_iterations, 41)
 
     def test_recovery_values_and_pgs_tuning(self):
         """Preserve explicit zero, false, and recovery sentinels across config merging."""
@@ -125,19 +141,18 @@ class TestKaminoUsdConfig(unittest.TestCase):
     uniform int newton:kamino:scc:unilateral:pgs:sweepsPerIteration = 5
     uniform int newton:kamino:scc:unilateral:apgd:maxIterations = 0
 """)
-        config = SolverKamino.Config.from_model(
-            self._model(stage),
-            constraints=ConstraintStabilizationConfig(
-                joint_recovery_time=0.5, limit_compliance=True, contact_recovery_speed=0.75
-            ),
-        )
+        with self.assertWarnsRegex(newton.NewtonWarning, "constraints.limit_compliance"):
+            config = SolverKamino.Config.from_model(
+                self._model(stage),
+                constraints={"limit_compliance": True, "contact_recovery_speed": 0.75},
+            )
         self.assertIsNone(config.constraints.joint_recovery_time)
         self.assertEqual(config.constraints.limit_recovery_time, 0)
         self.assertAlmostEqual(config.constraints.contact_recovery_time, 0.02)
         self.assertEqual(config.constraints.joint_recovery_speed, 0)
         self.assertEqual(config.constraints.limit_recovery_speed, math.inf)
         self.assertEqual(config.constraints.contact_recovery_speed, 0.75)
-        self.assertFalse(config.constraints.limit_compliance)
+        self.assertTrue(config.constraints.limit_compliance)
         self.assertTrue(config.constraints.contact_compliance)
         self.assertEqual(config.scc.bilateral_solver_type, "LLTBRCM")
         self.assertEqual(config.scc.omega, 1.25)
@@ -150,3 +165,186 @@ class TestKaminoUsdConfig(unittest.TestCase):
         self.assertEqual(SolverKamino.Config.from_model(model).dynamics_solver, "padmm")
         with self.assertRaisesRegex(ValueError, "omega"):
             SolverKamino.Config.from_model(model, dynamics_solver="scc")
+
+    def test_keywords_apply_without_authored_settings(self):
+        """Keep keyword values when the scene authors none of the matching settings."""
+        kwargs = {
+            "rotation_correction": "none",
+            "constraints": ConstraintStabilizationConfig(alpha=0.2, beta=0.3, gamma=0.4),
+            "dynamics": ConstrainedDynamicsConfig(preconditioning=False),
+            "padmm": PADMMSolverConfig(
+                primal_tolerance=1.0e-3,
+                dual_tolerance=2.0e-3,
+                max_iterations=7,
+                use_acceleration=False,
+                warmstart_mode="none",
+            ),
+        }
+        config = SolverKamino.Config.from_model(self._model(self._stage()), **kwargs)
+        self.assertEqual(config.rotation_correction, "none")
+        self.assertEqual(config.constraints.alpha, 0.2)
+        self.assertEqual(config.constraints.beta, 0.3)
+        self.assertEqual(config.constraints.gamma, 0.4)
+        self.assertFalse(config.dynamics.preconditioning)
+        self.assertEqual(config.padmm.primal_tolerance, 1.0e-3)
+        self.assertEqual(config.padmm.dual_tolerance, 2.0e-3)
+        self.assertEqual(config.padmm.max_iterations, 7)
+        self.assertFalse(config.padmm.use_acceleration)
+        self.assertEqual(config.padmm.warmstart_mode, "none")
+
+    def test_keywords_override_authored_settings(self):
+        """Layer keyword values over authored settings, which in turn replace the runtime defaults."""
+        stage = self._stage("""
+    uniform token newton:kamino:jointCorrection = "continuous"
+    uniform int newton:maxSolverIterations = 11
+    uniform float newton:kamino:constraints:alpha = 0.25
+    uniform float newton:kamino:constraints:beta = 0.5
+    uniform bool newton:kamino:constraints:usePreconditioning = false
+    uniform float newton:kamino:padmm:primalTolerance = 0.001
+    uniform float newton:kamino:padmm:dualTolerance = 0.002
+    uniform bool newton:kamino:padmm:useAcceleration = false
+    uniform token newton:kamino:padmm:warmstarting = "internal"
+""")
+        model = self._model(stage)
+
+        config = SolverKamino.Config.from_model(model)
+        self.assertEqual(config.rotation_correction, "continuous")
+        self.assertEqual(config.padmm.max_iterations, 11)
+        self.assertEqual(config.constraints.alpha, 0.25)
+        self.assertEqual(config.constraints.beta, 0.5)
+        self.assertEqual(config.constraints.gamma, ConstraintStabilizationConfig().gamma)
+        self.assertFalse(config.dynamics.preconditioning)
+        self.assertAlmostEqual(config.padmm.primal_tolerance, 1.0e-3)
+        self.assertAlmostEqual(config.padmm.dual_tolerance, 2.0e-3)
+        self.assertFalse(config.padmm.use_acceleration)
+        self.assertEqual(config.padmm.warmstart_mode, "internal")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", newton.NewtonWarning)
+            config = SolverKamino.Config.from_model(
+                model,
+                rotation_correction="twopi",
+                constraints={"alpha": 0.125},
+                dynamics={"preconditioning": True},
+                padmm={"max_iterations": 3, "warmstart_mode": "none"},
+            )
+        self.assertEqual(len(caught), 1)
+        messages = str(caught[0].message)
+        for setting in (
+            "rotation_correction (authored 'continuous', keyword 'twopi')",
+            "constraints.alpha (authored 0.25, keyword 0.125)",
+            "dynamics.preconditioning (authored False, keyword True)",
+            "padmm.max_iterations (authored 11, keyword 3)",
+            "padmm.warmstart_mode (authored 'internal', keyword 'none')",
+        ):
+            self.assertIn(setting, messages)
+        self.assertNotIn("constraints.beta", messages)
+        self.assertEqual(caught[0].filename, __file__)
+        self.assertEqual(config.rotation_correction, "twopi")
+        self.assertEqual(config.constraints.alpha, 0.125)
+        self.assertEqual(config.constraints.beta, 0.5)
+        self.assertTrue(config.dynamics.preconditioning)
+        self.assertEqual(config.padmm.max_iterations, 3)
+        self.assertEqual(config.padmm.warmstart_mode, "none")
+        self.assertAlmostEqual(config.padmm.primal_tolerance, 1.0e-3)
+        self.assertFalse(config.padmm.use_acceleration)
+
+        # A config instance replaces the authored settings of its group only.
+        padmm = PADMMSolverConfig(primal_tolerance=5.0e-4)
+        with self.assertWarnsRegex(newton.NewtonWarning, r"padmm.primal_tolerance \(authored 0.001, keyword 0.0005\)"):
+            config = SolverKamino.Config.from_model(model, padmm=padmm)
+        self.assertEqual(config.padmm, padmm)
+        config.padmm.rho_0 = 9.0
+        self.assertEqual(padmm.rho_0, PADMMSolverConfig().rho_0)
+        self.assertEqual(config.padmm.max_iterations, PADMMSolverConfig().max_iterations)
+        self.assertTrue(config.padmm.use_acceleration)
+        self.assertEqual(config.constraints.alpha, 0.25)
+
+        # The sub-config entry points follow the same precedence.
+        with self.assertWarnsRegex(newton.NewtonWarning, "padmm.dual_tolerance") as warning:
+            padmm = PADMMSolverConfig.from_model(model, dual_tolerance=4.0e-3)
+        self.assertEqual(warning.filename, __file__)
+        self.assertAlmostEqual(padmm.primal_tolerance, 1.0e-3)
+        self.assertEqual(padmm.dual_tolerance, 4.0e-3)
+
+    def test_rejects_invalid_subconfig(self):
+        """Reject a sub-configuration keyword that is neither a config nor a mapping."""
+        model = self._model(self._stage())
+        with self.assertRaisesRegex(TypeError, "padmm"):
+            SolverKamino.Config.from_model(model, padmm=ConstrainedDynamicsConfig())
+        with self.assertRaisesRegex(ValueError, "preconditioning=False"):
+            SolverKamino.Config.from_model(model, dynamics_solver="scc", dynamics={"preconditioning": True})
+
+    def test_no_override_warning_without_conflict(self):
+        """Stay silent when a keyword matches the authored value, or the setting is not authored or not used."""
+        stage = self._stage("""
+    uniform int newton:maxSolverIterations = 11
+    uniform float newton:kamino:constraints:alpha = 0.25
+    uniform token newton:kamino:padmm:warmstarting = "internal"
+""")
+        model = self._model(stage)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            config = SolverKamino.Config.from_model(
+                model,
+                constraints={"alpha": 0.25, "beta": 0.5},
+                padmm={"warmstart_mode": "internal"},
+                scc=SCCSolverConfig(max_alternating_iterations=5),  # not used by PADMM
+            )
+        self.assertEqual(config.constraints.beta, 0.5)
+
+    def test_override_warning_for_scc_settings(self):
+        """Report authored SCC and APGD settings by field, but not the schema's bilateral fallback."""
+        stage = self._stage(
+            """
+    uniform token newton:kamino:scc:unilateral:numericalSolver = "apgd"
+    uniform int newton:kamino:scc:unilateral:apgd:maxIterations = 17
+""",
+            schemas='(prepend apiSchemas = ["NewtonKaminoSccSceneAPI"])',
+        )
+        model = self._model(stage)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", newton.NewtonWarning)
+            config = SolverKamino.Config.from_model(
+                model, scc={"bilateral_solver_type": "LDL", "apgd": {"max_iterations": 5, "max_backtracks": 3}}
+            )
+        self.assertEqual(config.scc.apgd.max_iterations, 5)
+        self.assertEqual(len(caught), 1)
+        message = str(caught[0].message)
+        self.assertIn("scc.apgd.max_iterations (authored 17, keyword 5)", message)
+        self.assertNotIn("bilateral_solver_type", message)
+        self.assertNotIn("max_backtracks", message)
+        self.assertEqual(caught[0].filename, __file__)
+
+    def test_keyword_overrides_authored_bilateral_solver(self):
+        """Report an overridden factorization, and reject an unsupported one only when it applies."""
+        for token in ("lltb", "unsupported"):
+            with self.subTest(token=token):
+                stage = self._stage(
+                    f'uniform token newton:kamino:scc:bilateral:numericalSolver = "{token}"',
+                    schemas='(prepend apiSchemas = ["NewtonKaminoSccSceneAPI"])',
+                )
+                model = self._model(stage)
+                if token == "lltb":
+                    with self.assertWarnsRegex(newton.NewtonWarning, "scc.bilateral_solver_type"):
+                        config = SolverKamino.Config.from_model(model, scc={"bilateral_solver_type": "LDL"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "numericalSolver"):
+                        SolverKamino.Config.from_model(model)
+                    config = SolverKamino.Config.from_model(model, scc={"bilateral_solver_type": "LDL"})
+                self.assertEqual(config.scc.bilateral_solver_type, "LDL")
+
+    def test_ignored_preconditioning_warning_points_to_caller(self):
+        """Attribute the ignored preconditioning setting to the code that constructs the solver."""
+        stage = self._stage("""
+    uniform token newton:kamino:dynamicsSolver = "scc"
+    uniform bool newton:kamino:constraints:usePreconditioning = true
+""")
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        builder.add_shape_sphere(builder.add_body(mass=1.0), radius=0.1)
+        model = builder.finalize(device="cpu")
+        with self.assertWarnsRegex(newton.NewtonWarning, "usePreconditioning") as warning:
+            SolverKamino(model)
+        self.assertEqual(warning.filename, __file__)

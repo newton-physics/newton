@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -46,7 +46,6 @@ from ..solver import SolverBase, warn_unsupported_friction_modes
 
 if TYPE_CHECKING:
     from .config import (
-        ConfigBase,
         ConstrainedDynamicsConfig,
         ConstraintStabilizationConfig,
         ForwardKinematicsSolverConfig,
@@ -530,58 +529,47 @@ class SolverKamino(SolverBase, CouplingInterface):
             config._register_dynamics_solver_settings(builder)
 
             # Register KaminoSceneAPI custom attributes for each individual solver-level configurations
-            builder.add_custom_attribute(
-                ModelBuilder.CustomAttribute(
-                    name="joint_correction",
-                    frequency=Model.AttributeFrequency.ONCE,
-                    assignment=Model.AttributeAssignment.MODEL,
-                    dtype=str,
-                    default="twopi",
-                    namespace="kamino",
-                    usd_attribute_name="newton:kamino:jointCorrection",
-                    usd_value_transformer=JointCorrectionMode.parse_usd_attribute,
-                )
+            config._register_scene_setting(
+                builder,
+                "joint_correction",
+                str,
+                "newton:kamino:jointCorrection",
+                parser=JointCorrectionMode.parse_usd_attribute,
             )
 
         @staticmethod
-        def from_model(model: Model, **kwargs: dict[str, Any]) -> SolverKamino.Config:
+        def from_model(model: Model, **kwargs: Any) -> SolverKamino.Config:
             """
-            Creates a configuration container by attempting to parse
-            custom attributes from a :class:`Model` if available.
+            Creates a configuration container from the runtime defaults, the scene settings
+            authored on the model, and the given keyword values, in increasing precedence.
 
-            Scene settings from `NewtonKaminoSceneAPI` and `NewtonKaminoSccSceneAPI`
-            take precedence over the corresponding keyword values. For solver selection
-            and the SCC bilateral solver, a keyword value takes precedence over an
-            unauthored USD schema fallback. Other unspecified fields use runtime defaults.
-            When the scene selects SCC, preconditioning is disabled in the dynamics
-            fallback. An explicit Python selection of SCC requires a compatible config.
+            Scene settings are those of ``NewtonKaminoSceneAPI`` and ``NewtonKaminoSccSceneAPI``
+            imported from a USD ``PhysicsScene`` after
+            :meth:`~newton.solvers.SolverKamino.register_custom_attributes`. Only authored
+            values count; an unauthored schema fallback leaves the runtime default in place,
+            except that applying ``NewtonKaminoSccSceneAPI`` selects SCC and its ``"lltb"``
+            bilateral factorization.
+
+            Each sub-configuration keyword (``constraints``, ``dynamics``, ``padmm``, ``scc``,
+            ``lox``, ``fk``, ``materials``) accepts either a config instance, which is copied
+            and ignores the scene settings of that group, or a mapping of field
+            values, which override the scene settings of that group one by one.
+
+            When SCC is selected by the scene rather than by the ``dynamics_solver`` keyword,
+            preconditioning is disabled unless a ``dynamics`` mapping sets it, since SCC
+            requires ``dynamics.preconditioning=False``.
 
             Args:
                 model: The Newton model from which to parse configurations.
-                **kwargs: Default configuration values for fields the model does not set.
+                **kwargs: Configuration values that take precedence over scene settings.
+
+            Raises:
+                TypeError: If a sub-configuration keyword is neither a config instance nor a mapping.
             """
             # Import here to avoid module-level imports and circular dependencies
             from . import config  # noqa: PLC0415
 
-            # Select the solver before constructing Config so its solver-specific defaults apply.
-            scene_solver = config._scene_dynamics_solver(
-                model, use_schema_fallback=kwargs.get("dynamics_solver") is None
-            )
-            if scene_solver is not None:
-                kwargs["dynamics_solver"] = scene_solver
-            dynamics = kwargs.get("dynamics")
-            if scene_solver == "scc" and dynamics is not None and dynamics.preconditioning:
-                kwargs["dynamics"] = replace(dynamics, preconditioning=False)
-            cfg = SolverKamino.Config(**kwargs)
-
-            # Parse solver-specific attributes imported from USD
-            kamino_attrs = getattr(model, "kamino", None)
-            if kamino_attrs is not None:
-                if hasattr(kamino_attrs, "joint_correction"):
-                    cfg.rotation_correction = kamino_attrs.joint_correction[0]
-
-            # Parse sub-configurations from the provided kwargs, if available, otherwise use defaults
-            subconfigs: dict[str, ConfigBase] = {
+            subconfigs: dict[str, type] = {
                 "constraints": config.ConstraintStabilizationConfig,
                 "dynamics": config.ConstrainedDynamicsConfig,
                 "padmm": config.PADMMSolverConfig,
@@ -590,29 +578,92 @@ class SolverKamino(SolverBase, CouplingInterface):
                 "fk": config.ForwardKinematicsSolverConfig,
                 "materials": config.MaterialManagerConfig,
             }
-            for attr_name, config_cls in subconfigs.items():
-                nested_config = kwargs.get(attr_name, None)
-                if nested_config is not None:
-                    nested_kwargs = nested_config.__dict__
-                elif cfg.dynamics_solver == "scc" and attr_name == "dynamics":
-                    nested_kwargs = getattr(cfg, attr_name).__dict__
-                else:
-                    nested_kwargs = {}
-                if attr_name == "scc":
-                    cfg.scc = config.SCCSolverConfig.from_model(
-                        model, use_scene_settings=cfg.dynamics_solver == "scc", **nested_kwargs
-                    )
-                else:
-                    setattr(cfg, attr_name, config_cls.from_model(model, **nested_kwargs))
 
-            if cfg.dynamics_solver == "scc":
-                cfg.dynamics.preconditioning = False
+            # Split the sub-configurations into replacements of a whole group and partial field overrides.
+            values = dict(kwargs)
+            replacements: dict[str, Any] = {}
+            overrides: dict[str, Mapping[str, Any]] = {}
+            for name, config_cls in subconfigs.items():
+                value = values.pop(name, None)
+                if value is None:
+                    overrides[name] = {}
+                elif isinstance(value, Mapping):
+                    overrides[name] = value
+                elif isinstance(value, config_cls):
+                    # Copy it, so that editing the result does not change the caller's config.
+                    replacements[name] = replace(value)
+                    overrides[name] = config._config_fields(value)
+                else:
+                    raise TypeError(
+                        f"`{name}` must be a {config_cls.__name__} or a mapping of its fields, "
+                        f"got {type(value).__name__}."
+                    )
+
+            # Select the solver before constructing Config so its solver-specific defaults apply.
+            solver_requested = values.get("dynamics_solver") is not None
+            scene_selects_scc = False
+            if not solver_requested:
+                scene_solver = config._scene_dynamics_solver(model, use_schema_fallback=True)
+                if scene_solver is not None:
+                    values["dynamics_solver"] = scene_solver
+                    scene_selects_scc = scene_solver == "scc"
+            scene_rotation_correction = config._model_scene_setting(model, "joint_correction")
+            if "rotation_correction" not in values and scene_rotation_correction is not None:
+                values["rotation_correction"] = scene_rotation_correction
+
+            # A config instance cannot tell an explicit preconditioning from its default,
+            # so keep it compatible with an SCC selection that comes from the scene.
+            if scene_selects_scc and "dynamics" in replacements:
+                replacements["dynamics"].preconditioning = False
+
+            cfg = SolverKamino.Config(**values, **replacements)
+            use_scc = cfg.dynamics_solver == "scc"
+
+            scene = {
+                "constraints": config.ConstraintStabilizationConfig._scene_values(model),
+                "dynamics": config.ConstrainedDynamicsConfig._scene_values(model),
+                "padmm": config.PADMMSolverConfig._scene_values(model),
+                "scc": config.SCCSolverConfig._scene_values(model, overrides["scc"], use_scene_settings=use_scc),
+                "lox": config.LOXSolverConfig._scene_values(model),
+            }
+            if use_scc:
+                # SCC cannot use the authored preconditioning.
+                preconditioning = scene.pop("dynamics").get("preconditioning", False)
+                if preconditioning and "preconditioning" not in overrides["dynamics"]:
+                    warnings.warn(
+                        "Ignoring the authored newton:kamino:constraints:usePreconditioning = true, "
+                        "since the SCC solver requires preconditioning to be disabled.",
+                        NewtonWarning,
+                        stacklevel=external_stacklevel(),
+                    )
+
+            # Report the overridden settings, except those of the dynamics solvers that are not used.
+            # TODO: Remove in Newton 1.11.
+            inactive = {"padmm", "scc", "lox"} - {cfg.dynamics_solver}
+            authored = {name: group for name, group in scene.items() if name not in inactive}
+            if solver_requested:
+                authored["dynamics_solver"] = config._model_scene_setting(model, "dynamics_solver")
+            authored["rotation_correction"] = scene_rotation_correction
+            config._warn_overridden_scene_settings(
+                {name: value for name, value in authored.items() if value is not None},
+                {
+                    **overrides,
+                    "dynamics_solver": cfg.dynamics_solver,
+                    "rotation_correction": cfg.rotation_correction,
+                },
+            )
+
+            # Layer the scene settings over the solver-specific defaults and the overrides over both.
+            for name, config_cls in subconfigs.items():
+                if name in replacements:
+                    continue
+                current = getattr(cfg, name)
+                defaults = config._config_fields(current) if current is not None else {}
+                if name == "scc" and use_scc:
+                    defaults.update(config.SCCSolverConfig._scene_fallbacks(model))
+                setattr(cfg, name, config._layer_settings(config_cls, defaults, scene.get(name, {}), overrides[name]))
 
             cfg.validate()
-
-            # Return the fully constructed config with sub-configurations
-            # parsed from the model's custom attributes if available,
-            # otherwise using defaults or provided kwargs.
             return cfg
 
         @override

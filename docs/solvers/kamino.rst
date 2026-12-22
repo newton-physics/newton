@@ -233,15 +233,41 @@ Call :meth:`~newton.solvers.SolverKamino.register_custom_attributes` on the
 :class:`~newton.ModelBuilder` before :meth:`~newton.ModelBuilder.add_usd` to read
 the ``NewtonKaminoSceneAPI`` and ``NewtonKaminoSccSceneAPI`` settings from a USD
 ``PhysicsScene``. ``SolverKamino(model)`` and ``SolverKamino.Config.from_model()``
-apply them: an authored value takes precedence over the keyword fallbacks passed
-to ``from_model()``, and a config passed to the solver is used unchanged. SCC
-tuning is read only when SCC is selected. SCC ignores the scene's
-preconditioning setting.
+resolve each setting in increasing precedence:
+
+1. the runtime default of the config field;
+2. the value authored on the ``PhysicsScene``;
+3. the keyword value passed to ``from_model()``.
+
+Only authored values count: a schema fallback leaves the runtime default in
+place. A config passed to ``SolverKamino(model, config=...)`` is used unchanged,
+without reading the scene. ``SolverVBD`` follows the same order.
+
+A sub-configuration keyword such as ``padmm`` or ``constraints`` accepts a
+mapping of field values, which override the authored settings of that group one
+by one, or a config instance, which replaces the whole group and ignores its
+authored settings:
+
+.. code-block:: python
+
+   builder = newton.ModelBuilder()
+   newton.solvers.SolverKamino.register_custom_attributes(builder)
+   builder.add_usd("scene.usda")
+   model = builder.finalize()
+
+   # Authored tolerances are kept; only the iteration budget changes.
+   config = newton.solvers.SolverKamino.Config.from_model(model, padmm={"max_iterations": 50})
+
+``newton:maxSolverIterations`` sets ``padmm.max_iterations``,
+``scc.max_alternating_iterations``, and ``lox.max_iterations``; ``-1`` keeps
+their defaults. SCC tuning is read only when SCC is selected. SCC ignores the
+scene's preconditioning setting and warns when it is authored as ``true``.
 
 Applying ``NewtonKaminoSccSceneAPI`` alone selects SCC and supplies the
-``"lltb"`` bilateral factorization fallback. An authored bilateral solver
-token takes precedence, followed by the factorization in any Python ``scc``
-configuration passed to ``from_model()``. Author
+``"lltb"`` bilateral factorization fallback. A ``dynamics_solver`` keyword
+takes precedence over both an authored and a fallback selection. The bilateral
+factorization comes from an ``scc`` keyword, then the authored token, then the
+schema fallback. Author
 ``newton:kamino:scc:bilateral:numericalSolver = "lltbrcm"`` to select the
 same factorization as the Python default.
 
