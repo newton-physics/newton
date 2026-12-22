@@ -1474,17 +1474,25 @@ def _net_body_forces(model, contacts, contact_f):
     return net
 
 
-def _check_rows(test, contacts, contact_f):
-    """Live rows hold a finite linear force and no torque; every other row is zero."""
+def _check_rows(test, contacts, contact_f, spin=False):
+    """Live rows hold a finite linear force; every other row is zero.
+
+    The torque part is zero, except that with ``spin`` a contact reports the torque of its spin friction row,
+    which is about the contact normal (vertical for the stacked boxes).
+    """
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     test.assertTrue(np.isfinite(contact_f[:count, :3]).all())
-    np.testing.assert_array_equal(contact_f[:count, 3:], 0.0)
+    if spin:
+        test.assertTrue(np.isfinite(contact_f[:count, 3:]).all())
+        np.testing.assert_allclose(contact_f[:count, 3:5], 0.0, atol=1.0e-6)
+    else:
+        np.testing.assert_array_equal(contact_f[:count, 3:], 0.0)
     np.testing.assert_array_equal(contact_f[count:], 0.0)
 
 
 def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radius=None, **options):
-    """Report linear-only per-contact forces that sum to each box's weight at rest."""
+    """Report per-contact forces that sum to each box's weight at rest, with torque only from spin friction rows."""
     model, pipeline = _stacked_boxes(device)
     if torsion_radius is not None:
         set_torsion_radius(model, torsion_radius)
@@ -1503,7 +1511,7 @@ def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radi
         if row_overflow and step == min(10, steps) - 1:
             # Check dropped rows before the unsupported boxes leave the ground.
             contact_f = observables.contact_f.numpy()
-            _check_rows(test, contacts, contact_f)
+            _check_rows(test, contacts, contact_f, spin=torsion_radius is not None)
             count = int(contacts.rigid_contact_count.numpy()[0])
             dropped = solver._contact_slot.numpy()[:count] < 0
             test.assertTrue(dropped.any())
@@ -1512,7 +1520,7 @@ def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radi
     if row_overflow and int(contacts.rigid_contact_count.numpy()[0]) == 0:
         np.testing.assert_array_equal(contact_f, 0.0)
     else:
-        _check_rows(test, contacts, contact_f)
+        _check_rows(test, contacts, contact_f, spin=torsion_radius is not None)
     if not row_overflow:
         weight = np.linalg.norm(model.gravity.numpy()[0])
         net = _net_body_forces(model, contacts, contact_f)
@@ -1689,6 +1697,34 @@ def test_sleeping_contact_f_keeps_the_last_force(test, device):
         if asleep_steps == 10:
             break
     test.assertEqual(asleep_steps, 10)
+
+
+def test_sleeping_contact_f_keeps_the_torque(test, device):
+    """Carry the torque part of a sleeping island's skipped contacts along with their force."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    # Stand in for a spin or rolling friction couple in the recorded rows: resting contacts leave those rows unloaded.
+    history = scene.solver._sleeping.contact_force_history
+    recorded = history.numpy().copy()
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    recorded[:count, 3:] = 1.0 + np.arange(3 * count, dtype=np.float32).reshape(count, 3)
+    history.assign(recorded)
+    scene.step()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+    test.assertTrue((match >= 0).all())
+    published = scene.observables.contact_f.numpy()[:count].copy()
+    np.testing.assert_array_equal(published, recorded[match])
+    # The step must record the whole wrench, so the next step still carries the torque.
+    np.testing.assert_array_equal(history.numpy()[:count], published)
+    scene.step()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+    test.assertTrue((match >= 0).all())
+    np.testing.assert_array_equal(scene.observables.contact_f.numpy()[:count], published[match])
 
 
 def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
@@ -2009,6 +2045,7 @@ add_function_test(
 
 for _name in (
     "test_sleeping_contact_f_keeps_the_last_force",
+    "test_sleeping_contact_f_keeps_the_torque",
     "test_sleeping_contact_f_wakes_to_the_solved_force",
     "test_sleeping_contact_f_across_reset",
     "test_sleeping_contact_f_needs_every_step",
