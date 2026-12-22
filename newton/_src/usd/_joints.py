@@ -111,23 +111,25 @@ def has_initial_joint_position(R: SchemaResolverManager, joint_prim: Usd.Prim) -
         return R.get_value_with_resolver(joint_prim, PrimType.JOINT, key, default=None, verbose=False)[1] is not None
 
 
-def _equivalent_angle_within_limits(angle: float, lower: float, upper: float) -> float:
+def _equivalent_angle_within_limits(angle: float, lower: float, upper: float, tolerance: float = 1.0e-5) -> float:
     """Return ``angle`` shifted by a multiple of 2*pi into ``[lower, upper]``, or ``angle`` if none fits.
 
-    Of the equivalent angles inside the limits, the one closest to ``angle`` is returned.
+    Of the equivalent angles inside the limits, the one closest to ``angle`` is returned. An
+    equivalent angle within ``tolerance`` of a limit, as left by float32 rounding of a pose
+    authored at that limit, counts as inside and is clamped to the limit.
     """
     two_pi = 2.0 * math.pi
     if lower <= angle <= upper:
         return angle
     candidates = []
     if math.isfinite(lower):
-        candidates.append(angle + two_pi * math.ceil((lower - angle) / two_pi))
+        candidates.append(angle + two_pi * math.ceil((lower - tolerance - angle) / two_pi))
     if math.isfinite(upper):
-        candidates.append(angle + two_pi * math.floor((upper - angle) / two_pi))
-    inside = [c for c in candidates if lower <= c <= upper]
+        candidates.append(angle + two_pi * math.floor((upper + tolerance - angle) / two_pi))
+    inside = [c for c in candidates if lower - tolerance <= c <= upper + tolerance]
     if not inside:
         return angle
-    return min(inside, key=lambda c: abs(c - angle))
+    return min(max(min(inside, key=lambda c: abs(c - angle)), lower), upper)
 
 
 def unwind_world_joint_coordinate(

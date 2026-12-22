@@ -448,8 +448,15 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_rootless_world_joint_inferred_angle_respects_limits(self):
-        """An angle read from the body pose is taken inside the joint limits when an equivalent one fits (issue #6187)."""
-        for angle_deg, limits_deg in ((270.0, (0.0, 360.0)), (-90.0, (-180.0, 180.0)), (68.0, (0.0, 120.0))):
+        """Take an angle read from the body pose inside the joint limits when an equivalent one fits (issue #6187)."""
+        for angle_deg, limits_deg in (
+            (270.0, (0.0, 360.0)),
+            (-90.0, (-180.0, 180.0)),
+            (68.0, (0.0, 120.0)),
+            (180.0, (0.0, 180.0)),
+            (-180.0, (-180.0, 0.0)),
+            (270.0, (270.0, 360.0)),
+        ):
             with self.subTest(angle=angle_deg, limits=limits_deg):
                 stage, _, body_pose = self._world_joint_door_stage(
                     "revolute", math.radians(angle_deg), (1.0, 0.0, 0.0), False, limits_deg=limits_deg
@@ -465,7 +472,7 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_rootless_world_joint_ignores_position_of_other_kind(self):
-        """A linear initial position on a revolute joint does not count as its initial position (issue #6187)."""
+        """Ignore a linear initial position on a revolute joint (issue #6187)."""
         from pxr import Sdf
 
         stage, joint_zero, _ = self._world_joint_door_stage(
@@ -481,7 +488,7 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_rootless_world_joint_initial_position_differs_from_body_pose(self):
-        """An authored initial position that differs from the body pose moves the body from the authored zero (issue #6187)."""
+        """Honor an authored initial position that differs from the body pose (issue #6187)."""
         from pxr import Sdf
 
         for joint_kind, body_coordinate, position in (
@@ -516,7 +523,7 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_articulation_world_root_joint_keeps_authored_zero(self):
-        """An articulation's world root joint with an identity world-side frame keeps its zero too (issue #6187)."""
+        """Keep the zero of an articulation's world root joint with an identity world-side frame (issue #6187)."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         angle = math.radians(30.0)
@@ -552,7 +559,7 @@ def Xform "Root" (
 
     @requires("pxr.Usd")
     def test_rootless_world_joint_frame_off_axis_stays_at_body(self):
-        """A world-side frame that does not match the body by a joint motion still anchors at the body (issue #6187)."""
+        """Anchor at the body when the world-side frame does not match it by a joint motion (issue #6187)."""
         stage, _, body_pose = self._world_joint_door_stage(
             "revolute", math.radians(68.0), (0.0, 2.0, 0.0), author_position=False
         )
