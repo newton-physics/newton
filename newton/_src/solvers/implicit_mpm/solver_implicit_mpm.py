@@ -1941,7 +1941,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.grid_padding = config.grid_padding
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
-        self._preserve_sparse_status_on_reset = config.preserve_sparse_status_on_reset
+        self.preserve_sparse_status_on_reset = config.preserve_sparse_status_on_reset
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
             "max_leaf_node_count", config.max_leaf_node_count
         )
@@ -2544,9 +2544,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if world_mask is None:
             if self.model.device.is_capturing:
                 raise RuntimeError("Cannot perform a full implicit MPM reset during graph capture")
-            if not self._preserve_sparse_status_on_reset:
+            if not self.preserve_sparse_status_on_reset:
                 self.clear_sparse_grid_rebuild_status()
-        elif self._grid_status is not None and not self._preserve_sparse_status_on_reset:
+        elif self._grid_status is not None and not self.preserve_sparse_status_on_reset:
             overflow = None if self._particle_working_set is None else self._particle_working_set.overflow
             wp.launch(
                 _clear_sparse_grid_rebuild_status_masked,
