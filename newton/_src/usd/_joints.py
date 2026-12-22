@@ -145,14 +145,15 @@ def unwind_world_joint_coordinate(
     the body is authored at, so the coordinate would otherwise become the joint's zero,
     or be applied a second time when an initial position is also authored.
 
-    For a revolute or prismatic joint, the coordinate is the authored initial position
-    when there is one. Otherwise it is read from the authored world-side frame
-    ``authored_anchor`` when that frame differs from the anchor only by a motion along
-    the joint axis, which is the case when the world-side local pose is authored in
-    world coordinates. The coordinate is then removed from the parent frame and, if it
-    came from the poses, stored as the joint's initial position, so the body keeps its
-    authored pose. Other joints, and anchors that differ from the authored frame in
-    any other way, are left as they are.
+    For a revolute or prismatic joint whose authored world-side frame ``authored_anchor``
+    differs from the anchor only by a motion along the joint axis, which is the case when
+    the world-side local pose is authored in world coordinates, that motion is the
+    coordinate the body is authored at. It is removed from the parent frame, so the
+    authored frame stays the joint's zero. An authored initial position, which
+    ``builder.joint_q`` already holds, is kept as it is, even where it differs from the
+    body pose. Otherwise the coordinate is stored as the joint's initial position, so the
+    body keeps its authored pose. Other joints, and anchors that differ from the authored
+    frame in any other way, are left as they are.
 
     Args:
         builder: The builder holding the joint.
@@ -171,31 +172,29 @@ def unwind_world_joint_coordinate(
     q_index = builder.joint_q_start[joint]
     axis = wp.normalize(wp.vec3(*builder.joint_axis[builder.joint_qd_start[joint]]))
 
-    if has_initial_position:
-        coordinate = float(builder.joint_q[q_index])
+    # Joint coordinate that takes the authored frame to the anchor, if it is a motion along the axis
+    delta = wp.transform_inverse(wp.transform(*authored_anchor)) * anchor
+    offset = np.array(wp.transform_get_translation(delta), dtype=float)
+    rotation_axis, rotation_angle = wp.quat_to_axis_angle(wp.transform_get_rotation(delta))
+    rotation = np.array(rotation_axis, dtype=float) * float(rotation_angle)
+    axis_np = np.array(axis, dtype=float)
+    if kind == JointType.REVOLUTE:
+        off_axis = rotation - np.dot(rotation, axis_np) * axis_np
+        if np.linalg.norm(offset) > tolerance or np.linalg.norm(off_axis) > tolerance:
+            return
+        coordinate = float(np.dot(rotation, axis_np))
+        # quat_to_axis_angle can return angles above pi: start from the equivalent angle in (-pi, pi]
+        coordinate = math.atan2(math.sin(coordinate), math.cos(coordinate))
+        dof = builder.joint_qd_start[joint]
+        coordinate = _equivalent_angle_within_limits(
+            coordinate, builder.joint_limit_lower[dof], builder.joint_limit_upper[dof]
+        )
     else:
-        # Joint coordinate that takes the authored frame to the anchor, if it is a motion along the axis
-        delta = wp.transform_inverse(wp.transform(*authored_anchor)) * anchor
-        offset = np.array(wp.transform_get_translation(delta), dtype=float)
-        rotation_axis, rotation_angle = wp.quat_to_axis_angle(wp.transform_get_rotation(delta))
-        rotation = np.array(rotation_axis, dtype=float) * float(rotation_angle)
-        axis_np = np.array(axis, dtype=float)
-        if kind == JointType.REVOLUTE:
-            off_axis = rotation - np.dot(rotation, axis_np) * axis_np
-            if np.linalg.norm(offset) > tolerance or np.linalg.norm(off_axis) > tolerance:
-                return
-            coordinate = float(np.dot(rotation, axis_np))
-            # quat_to_axis_angle can return angles above pi: start from the equivalent angle in (-pi, pi]
-            coordinate = math.atan2(math.sin(coordinate), math.cos(coordinate))
-            dof = builder.joint_qd_start[joint]
-            coordinate = _equivalent_angle_within_limits(
-                coordinate, builder.joint_limit_lower[dof], builder.joint_limit_upper[dof]
-            )
-        else:
-            off_axis = offset - np.dot(offset, axis_np) * axis_np
-            if np.linalg.norm(rotation) > tolerance or np.linalg.norm(off_axis) > tolerance:
-                return
-            coordinate = float(np.dot(offset, axis_np))
+        off_axis = offset - np.dot(offset, axis_np) * axis_np
+        if np.linalg.norm(rotation) > tolerance or np.linalg.norm(off_axis) > tolerance:
+            return
+        coordinate = float(np.dot(offset, axis_np))
+    if not has_initial_position:
         builder.joint_q[q_index] = coordinate
 
     if coordinate == 0.0:

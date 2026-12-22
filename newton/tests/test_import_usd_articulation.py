@@ -480,6 +480,41 @@ def Xform "Root" (
         self.assertAlmostEqual(float(model.joint_q.numpy()[0]), math.radians(68.0), places=5)
 
     @requires("pxr.Usd")
+    def test_rootless_world_joint_initial_position_differs_from_body_pose(self):
+        """An authored initial position that differs from the body pose moves the body from the authored zero (issue #6187)."""
+        from pxr import Sdf
+
+        for joint_kind, body_coordinate, position in (
+            ("revolute", 0.0, math.radians(68.0)),
+            ("revolute", math.radians(20.0), math.radians(68.0)),
+            ("prismatic", 0.0, 0.3),
+            ("prismatic", 0.1, 0.3),
+        ):
+            with self.subTest(joint=joint_kind, body_coordinate=body_coordinate):
+                stage, joint_zero, _ = self._world_joint_door_stage(
+                    joint_kind, body_coordinate, (1.0, 0.0, 0.0), author_position=False
+                )
+                name, value = (
+                    ("newton:angular:position", math.degrees(position))
+                    if joint_kind == "revolute"
+                    else ("newton:linear:position", position)
+                )
+                stage.GetPrimAtPath("/World/Hinge").CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage)
+                model = builder.finalize(device="cpu")
+
+                self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
+                self.assertAlmostEqual(float(model.joint_q.numpy()[0]), position, places=5)
+                if joint_kind == "revolute":
+                    motion = wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), position))
+                else:
+                    motion = wp.transform(wp.vec3(position, 0.0, 0.0), wp.quat_identity())
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                self._assert_transform_close(state.body_q.numpy()[0], joint_zero * motion)
+
+    @requires("pxr.Usd")
     def test_articulation_world_root_joint_keeps_authored_zero(self):
         """An articulation's world root joint with an identity world-side frame keeps its zero too (issue #6187)."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
