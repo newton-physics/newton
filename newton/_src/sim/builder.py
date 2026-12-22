@@ -14631,17 +14631,19 @@ class ModelBuilder:
         """
         Sets coloring information with user-provided coloring.
 
-        Particles absent from every group have color index -1 in the finalized model.
+        Empty groups retain their color index. Particles absent from every group have
+        color index -1 in the finalized model.
 
         Args:
             particle_color_groups: A list of list or `np.array` with `dtype`=`int`. The length of the list is the number of colors
                 and each list or `np.array` contains the indices of vertices with this color.
         """
-        particle_color_groups = [
-            color_group if isinstance(color_group, np.ndarray) else np.array(color_group)
-            for color_group in particle_color_groups
-        ]
-        self.particle_color_groups = particle_color_groups
+        groups = []
+        for group in particle_color_groups:
+            indices = np.asarray(group)
+            # NumPy infers float64 for [], which cannot index particle_colors.
+            groups.append(indices if indices.size else np.empty(0, dtype=np.intp))
+        self.particle_color_groups = groups
 
     def color(
         self,
