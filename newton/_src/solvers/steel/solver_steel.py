@@ -18844,7 +18844,7 @@ def _colored_standard_unit(
                         const float res1 = {dot(1)} + {acc["rhs"](1)};
                         const float res2 = {dot(2)} + {acc["rhs"](2)};
 {setup}
-                        const float2 pair = friction_pair_solve(fp[0], fp[1], fp[2], fp[3], fp[4], res1, res2, old1, old2, radius, omega);
+                        const float2 pair = rank_one_pair_solve(fp[0], fp[1], fp[2], fp[3], fp[4], res1, res2, old1, old2, radius, omega);
                         const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
                         const float scale = mag > radius ? radius / mag : 1.0f;
                         const float new1 = pair.x * scale;
@@ -19280,12 +19280,12 @@ def _colored_prefetch_unit_body(
             # The unit's own pair (slot start_slot + 1, sibling start_slot + 2): its operator
             # setup was computed once for the step.
             pair_call = (
-                "float2 pair = friction_pair_solve(u_fp[0], u_fp[1], u_fp[2], u_fp[3], u_fp[4], "
+                "float2 pair = rank_one_pair_solve(u_fp[0], u_fp[1], u_fp[2], u_fp[3], u_fp[4], "
                 "residual, sibling_residual, old_impulse, sb_other, radius, omega);"
             )
         else:
             pair_call = (
-                "float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, "
+                "float2 pair = rank_one_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, "
                 "sb_eff > 0.0f ? 1.0f / sb_eff : 0.0f, residual, sibling_residual, old_impulse, sb_other, radius, omega);"
             )
         if friction_mode == "fixed_normal":
@@ -19688,7 +19688,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                                 if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
                             }
                             const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                            float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
+                            float2 pair = rank_one_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
                                 residual, sibling_residual, old_impulse, other, radius, omega);
                             new_impulse = pair.x;
                             const float trial_sib = pair.y;
@@ -19711,7 +19711,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                             if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
                         }
                         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
+                        float2 pair = rank_one_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
                             residual, sibling_residual, old_impulse, other, radius, omega);
                         new_impulse = pair.x;
                         const float trial_sib = pair.y;
@@ -20302,7 +20302,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                             if (bb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
                         }
                         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
+                        float2 pair = rank_one_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
                             residual, sibling_residual, old_impulse, other, radius, omega);
                         new_impulse = pair.x;
                         const float trial_sib = pair.y;
@@ -20339,7 +20339,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                             if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
                         }
                         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
+                        float2 pair = rank_one_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
                             residual, sibling_residual, old_impulse, other, radius, omega);
                         new_impulse = pair.x;
                         const float trial_sib = pair.y;
