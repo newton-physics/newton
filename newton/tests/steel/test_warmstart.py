@@ -142,8 +142,8 @@ def test_noncontact_dense_cache_is_cold_initialized(test, device):
     impulses = wp.array([[1.0, 2.0, 3.0, 4.0]], dtype=wp.float32, device=device)
     wp.launch(
         prepare_world_impulses,
-        dim=1,
-        inputs=[wp.array([2], dtype=wp.int32, device=device), 4, 1],
+        dim=(1, 2),
+        inputs=[2, wp.array([2], dtype=wp.int32, device=device), 4, 1],
         outputs=[impulses],
         device=device,
     )
