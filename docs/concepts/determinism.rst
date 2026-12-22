@@ -154,9 +154,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        rigid contact use Warp's static record count. See the
        :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
-     - No
-     - Has no ``deterministic`` option. In our measurements the default PIC
-       transfer was repeatable; the GIMP transfer is not.
+     - Yes
+     - ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` orders GIMP particle
+       updates, grid volume accumulation and proxy collider feedback.
+       With Q1 strain and either B2 or B3 velocity, enabling determinism
+       increases the Gauss-Seidel color count from 27 to 125, which can
+       increase step time.
    * - Coupled solvers (:mod:`newton.solvers.experimental.coupled`)
      - No
      - The couplers route contacts and sum coupling forces with atomics, so
