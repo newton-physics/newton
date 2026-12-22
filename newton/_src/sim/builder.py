@@ -125,7 +125,6 @@ from .shape_contact_pairs import _ShapeContactPairs
 from .shape_groups import (
     ShapeGroup,
     ShapeGroupRule,
-    ShapeSelector,
     check_shape_selector,
     query_shape_flags,
     resolve_shape_groups,
@@ -134,6 +133,8 @@ from .shape_groups import (
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 
 if TYPE_CHECKING:
+    import re
+
     from pxr import Usd
 
     from ..actuators.clamping.base import ClampingBase
@@ -5819,7 +5820,6 @@ class ModelBuilder:
         path_resolver: Callable[[str | None, str], str] | None = None,
         override_root_xform: bool = False,
         legacy_margin_gap: bool = False,
-        geom_groups_as_shape_groups: bool = False,
     ):
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
@@ -5835,6 +5835,9 @@ class ModelBuilder:
         MJCF textures default to a white tint. Without an MJCF color or base-color texture,
         mesh-file appearance and primitive palette colors are retained for compatibility.
         Other PBR texture layers are not imported.
+
+        Each geom is put in the shape group ``"mujoco_group_<g>"`` of its MuJoCo ``group`` ``g``;
+        sites are not. These group names are stable; see :ref:`shape-groups`.
 
         A body's hinge and slide joints are merged into one Newton joint. See the
         :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
@@ -5982,8 +5985,6 @@ class ModelBuilder:
                 where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
                 Use for MJCF files authored against MuJoCo <= 3.8. Defaults
                 to False (identity translation matching MuJoCo 3.9 semantics).
-            geom_groups_as_shape_groups: Add each geom to the shape group ``"mujoco_group_<g>"`` of its
-                MuJoCo ``group`` ``g``; see :ref:`shape-groups`.
         """
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
@@ -6023,7 +6024,6 @@ class ModelBuilder:
             path_resolver=path_resolver,
             override_root_xform=override_root_xform,
             legacy_margin_gap=legacy_margin_gap,
-            geom_groups_as_shape_groups=geom_groups_as_shape_groups,
         )
 
     # endregion
@@ -10036,11 +10036,11 @@ class ModelBuilder:
         self,
         name: str,
         *,
-        shapes: ShapeSelector | None = None,
+        shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
         flags: ShapeFlags | int | None = None,
         groups: Sequence[str] | None = None,
         exclude_groups: Sequence[str] | None = None,
-        exclude_shapes: ShapeSelector | None = None,
+        exclude_shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
     ) -> None:
         """Define a shape group by criteria its shapes match; see :ref:`shape-groups`.
 
@@ -10060,8 +10060,13 @@ class ModelBuilder:
             exclude_shapes: Selector of shapes left out, like ``shapes``.
 
         Raises:
-            ValueError: If the group is already defined, ``flags`` is zero, or a group in ``groups``
-                or ``exclude_groups`` depends on this one.
+            ValueError: If the group is already defined, ``flags`` is zero, a group name is empty or
+                not a string, or a group in ``groups`` or ``exclude_groups`` depends on this one.
+            TypeError: If ``groups`` or ``exclude_groups`` is a string rather than a sequence of names,
+                or ``shapes`` or ``exclude_shapes`` is not a valid selector.
+
+        Unknown group names and out-of-range shape indices are reported when the criteria are
+        evaluated, by :meth:`finalize` or :meth:`add_builder`.
         """
         (name,) = validate_shape_group_names((name,), "add_shape_group()")
         if flags is not None and not int(flags):

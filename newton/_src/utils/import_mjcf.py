@@ -673,7 +673,6 @@ def parse_mjcf(
     path_resolver: Callable[[str | None, str], str] | None = None,
     override_root_xform: bool = False,
     legacy_margin_gap: bool = False,
-    geom_groups_as_shape_groups: bool = False,
 ):
     """
     Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
@@ -689,6 +688,9 @@ def parse_mjcf(
     MJCF textures default to a white tint. Without an MJCF color or base-color texture,
     mesh-file appearance and primitive palette colors are retained for compatibility.
     Other PBR texture layers are not imported.
+
+    Each geom is put in the shape group ``"mujoco_group_<g>"`` of its MuJoCo ``group`` ``g``;
+    sites are not. These group names are stable; see :ref:`shape-groups`.
 
     A body's hinge and slide joints are merged into one Newton joint. See the
     :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
@@ -837,8 +839,6 @@ def parse_mjcf(
             where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
             Use for MJCF files authored against MuJoCo <= 3.8. Defaults
             to False (identity translation matching MuJoCo 3.9 semantics).
-        geom_groups_as_shape_groups: Add each geom to the shape group ``"mujoco_group_<g>"`` of its
-            MuJoCo ``group`` ``g``; see :ref:`shape-groups`.
     """
     # Early validation of base joint parameters
     builder._validate_base_joint_params(floating, base_joint, parent_body)
@@ -1864,8 +1864,7 @@ def parse_mjcf(
             shape_cfg.has_shape_collision = not just_visual
             shape_cfg.has_particle_collision = not just_visual
             shape_cfg.density = 0.0 if primitive_shell_inertia else geom_density
-            if geom_groups_as_shape_groups:
-                shape_cfg.groups = (*shape_cfg.groups, f"mujoco_group_{geom_group}")
+            shape_cfg.groups = (*shape_cfg.groups, f"mujoco_group_{geom_group}")
 
             # Respect MJCF contype/conaffinity=0: disable automatic broadphase contacts
             # while keeping the shape as a collider for explicit <pair> contacts.

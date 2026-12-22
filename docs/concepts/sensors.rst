@@ -155,14 +155,22 @@ unrelated to :attr:`ModelBuilder.ShapeConfig.collision_group <newton.ModelBuilde
 which decides which shapes collide.
 
 - Assign shapes to groups with :attr:`ModelBuilder.ShapeConfig.groups <newton.ModelBuilder.ShapeConfig.groups>`.
-  In MJCF, ``add_mjcf(..., geom_groups_as_shape_groups=True)`` puts each geom in ``"mujoco_group_<g>"`` of its
-  ``group`` ``g``.
+  :meth:`~newton.ModelBuilder.add_mjcf` puts each geom, but not sites, in the group ``"mujoco_group_<g>"`` of
+  its MuJoCo ``group`` ``g``; these names are stable.
 - Define a group by criteria with :meth:`ModelBuilder.add_shape_group() <newton.ModelBuilder.add_shape_group>`:
   :class:`~newton.ShapeFlags`, :ref:`labels <label-matching>`, other groups, and exclusions. Criteria are
   evaluated when the builder is finalized or added to another builder, so they also cover shapes added after
   the group is defined.
 
-Groups merge by name when builders are combined, and a model may hold any number of them. The shape BVH holds
+Groups merge by name when builders are combined, and a group defined by criteria also holds the shapes assigned
+to it, so ``add_shape_group("mujoco_group_3", ...)`` adds to the imported geoms of group 3. Since MJCF assets may
+use the same geom group for different purposes, combine the group with a label selector to take one asset's geoms:
+
+.. code-block:: python
+
+   builder.add_shape_group("robot_a_colliders", groups=["mujoco_group_3"], shapes="*/RobotA/*")
+
+A model may hold any number of groups. The shape BVH holds
 the shapes of the queried groups along with those of
 :attr:`ModelBuilder.BvhConfig.shape_flags <newton.ModelBuilder.BvhConfig.shape_flags>`, so list the queried
 groups in :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`:

@@ -178,7 +178,7 @@ class TestShapeGroups(unittest.TestCase):
         self.assertEqual(builder._shape_groups, [("robot",), ("robot",)])
 
     def test_groups_from_mjcf_geom_groups(self):
-        """Map MJCF geom groups to shape groups only when asked."""
+        """Put each MJCF geom in the shape group of its MuJoCo geom group."""
         mjcf = """
         <mujoco>
           <default>
@@ -195,17 +195,13 @@ class TestShapeGroups(unittest.TestCase):
         </mujoco>
         """
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf, geom_groups_as_shape_groups=True)
+        builder.add_mjcf(mjcf)
         groups = {
             label.rpartition("/")[2]: g for label, g in zip(builder.shape_label, builder._shape_groups, strict=True)
         }
         self.assertEqual(
             groups, {"floor": ("mujoco_group_0",), "visual": ("mujoco_group_1",), "collider": ("mujoco_group_3",)}
         )
-
-        builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
-        self.assertEqual(builder._shape_groups, [()] * 3)
 
 
 def test_intersect_ray_shape_groups(test: TestShapeGroups, device):
