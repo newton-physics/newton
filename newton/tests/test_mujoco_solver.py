@@ -6346,7 +6346,7 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         normals = contacts.rigid_contact_normal.numpy()[:4]
         self.assertEqual(np.count_nonzero(np.abs(normals[:, 0]) > 0.05), 2)
 
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=16)
+        solver = SolverMuJoCo(model, kinematic_root_mode="weld", use_mujoco_contacts=False, nconmax=16)
         data = solver.mjw_data
         local_normals = normals @ np.asarray(wp.quat_to_matrix(rotation)).reshape(3, 3)
         local_delta = contacts.rigid_contact_point1.numpy()[:4] - contacts.rigid_contact_point0.numpy()[:4]
@@ -6431,7 +6431,7 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         contacts = pipeline.contacts()
         state = model.state()
         pipeline.collide(state, contacts)
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=32)
+        solver = SolverMuJoCo(model, kinematic_root_mode="weld", use_mujoco_contacts=False, nconmax=32)
         solver._convert_contacts_to_mjwarp(model, state, contacts)
         data = solver.mjw_data
         count = int(data.nacon.numpy()[0])
@@ -6491,7 +6491,9 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
 
         # Speculative constraints use separated candidates even outside
         # the activation margin. The finite clip still has four corners.
-        predictive = SolverMuJoCo(model, use_mujoco_contacts=False, use_speculative_contacts=True, nconmax=32)
+        predictive = SolverMuJoCo(
+            model, kinematic_root_mode="weld", use_mujoco_contacts=False, use_speculative_contacts=True, nconmax=32
+        )
         poses[box] = (0.4, 0.0, 0.03, *wp.quat_identity())
         state.body_q.assign(poses)
         state.joint_q.assign(poses.ravel())
