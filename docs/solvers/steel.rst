@@ -136,6 +136,12 @@ their ordinary sweep.
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 
+The island schedule exists only in captured CUDA graphs with conditional
+nodes: a captured step chooses on the device between the island tail and
+the global colors, the latter when one island is too large for a block.
+An uncaptured step always solves the remaining pairs with the global
+colors, so its results can differ from graph replay.
+
 Internal substeps
 ~~~~~~~~~~~~~~~~~
 
