@@ -3111,10 +3111,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 finite or ``-inf`` value requires a new solver. With patch friction, a contact
                 separated by more than 1% of the smaller body's radius never holds a friction
                 anchor when another contact of its friction region touches, whatever this limit.
-            contact_surface_normal_velocity: Include mesh surface motion in normal contact and
-                restitution targets. Useful when a moving belt crosses triangle seams where
-                the contact normal tilts away from the belt normal. By default only friction
-                rows use surface motion.
+            contact_surface_normal_velocity: Include surface motion in normal contact and
+                restitution targets, from opted-in meshes or a caller-filled
+                ``contacts.rigid_contact_surface_velocity``. Useful when a moving belt crosses
+                triangle seams where the contact normal tilts away from the belt normal. By
+                default only friction rows use surface motion.
             contact_shared_anchor: Apply every contact row at the midpoint of the two witness
                 points instead of at each body's own witness point, as PhysX applies a contact at
                 one point. ``phi`` still comes from the witness points. Friction patch rows keep
@@ -3805,8 +3806,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model._variant_shape_geometry.get("_shape_mesh_properties"),
             )
         )
-        # Kinematic bodies and moving mesh surfaces both enter contact rows as target velocities.
-        self._has_contact_target_velocity = self._has_prescribed_response or self._has_surface_velocity
+        # Kinematic bodies and moving surfaces both enter contact rows as target velocities.
+        # Normal surface motion can also come from a caller-filled contact array.
+        self._has_contact_target_velocity = (
+            self._has_prescribed_response or self._has_surface_velocity or self._contact_surface_normal_velocity
+        )
         self._compute_articulation_metadata(model)
         configure_free_rigid_angular_friction(self, model)
         self._warn_unsupported_friction_modes(model)

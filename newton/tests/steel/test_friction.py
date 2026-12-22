@@ -1315,6 +1315,33 @@ def test_surface_velocity_normal_target(test, device):
             test.assertAlmostEqual(step(1).body_qd.numpy()[box, 2], 0.75, delta=0.02)
 
 
+def test_caller_surface_velocity_normal_target(test, device):
+    """Use a caller-filled normal surface velocity as the contact target on both articulated routes."""
+    for restitution, vz0, expected in ((0.0, 0.0, (0.5, 0.0, 0.0)), (0.5, -2.0, (1.75, 1.0, 0.25))):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.default_shape_cfg.restitution = restitution
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        for response in ("immediate", "propagation"):
+            solver = SolverSteel(model, articulated_contact_response=response, contact_surface_normal_velocity=True)
+            for surface, target in zip((-0.5, 0.0, 0.5), expected, strict=True):
+                with test.subTest(restitution=restitution, response=response, surface=surface):
+                    state_0, state_1 = model.state(), model.state()
+                    state_0.body_qd.assign(np.array([[0.0, 0.0, vz0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                    newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+                    pipeline.collide(state_0, contacts)
+                    # The ground is shape 0, so a negative z velocity moves its surface up into the sphere.
+                    contacts.rigid_contact_surface_velocity = wp.full(
+                        contacts.rigid_contact_max, wp.vec3(0.0, 0.0, surface), device=device
+                    )
+                    solver.step(state_0, state_1, None, contacts, DT)
+                    test.assertAlmostEqual(float(state_1.body_qd.numpy()[body, 2]), target, delta=1.0e-3)
+
+
 def test_surface_velocity_of_a_body_variant_mesh_drives_the_body(test, device):
     """Verify that a free box whose surface-velocity mesh is selected as a body variant after construction drives itself."""
     meshes = [newton.Mesh.create_box(0.1, 0.1, 0.05, compute_inertia=False) for _ in range(2)]
@@ -1358,6 +1385,7 @@ for _fn in (
     test_surface_velocity_wakes_a_sleeping_box,
     test_surface_velocity_leaves_the_normal_response_alone,
     test_surface_velocity_normal_target,
+    test_caller_surface_velocity_normal_target,
     test_surface_velocity_of_a_body_variant_mesh_drives_the_body,
 ):
     add_function_test(TestSteelSurfaceVelocity, _fn.__name__, _fn, devices=cuda_devices)
