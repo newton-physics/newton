@@ -4468,6 +4468,8 @@ class ModelBuilder:
 
         counts = self._builder_merge_counts(builder)
         self._validate_builder_merge(builder, set(counts))
+        # Snapshot before the merge: a self-merge updates these counts in place.
+        custom_frequency_counts = dict(builder._custom_frequency_counts)
         # Values can change without a schema change, so check them before copying entities.
         for full_key, attr in builder.custom_attributes.items():
             if attr.frequency == Model.AttributeFrequency.WORLD:
@@ -4909,7 +4911,7 @@ class ModelBuilder:
             custom_frequency_starts = {
                 key: (self._custom_frequency_counts.get(key, 0) - copy_count * count)
                 + np.arange(copy_count, dtype=np.int64) * count
-                for key, count in builder._custom_frequency_counts.items()
+                for key, count in custom_frequency_counts.items()
             }
             context = {
                 "builder": builder,
@@ -4918,7 +4920,7 @@ class ModelBuilder:
                 "label_prefixes": label_prefixes,
                 "entity_counts": dict(counts),
                 "entity_starts": {kind: starts(kind) for kind in counts},
-                "custom_frequency_counts": dict(builder._custom_frequency_counts),
+                "custom_frequency_counts": custom_frequency_counts,
                 "custom_frequency_starts": custom_frequency_starts,
                 "moved_copies": moved_copies,
                 "moved_xforms": moved_xforms,
