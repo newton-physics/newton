@@ -6,12 +6,14 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from dataclasses import dataclass
+from enum import IntFlag
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import warp as wp
 
+from ..core.failure_flags import FailureFlagSpec, check_failure_flags
 from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
@@ -37,7 +39,7 @@ from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
-from ..geometry.kernels import create_soft_contacts
+from ..geometry.kernels import SoftContactOverflow, create_soft_contacts, record_soft_contact_overflow
 from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_contact import MESH_SDF_CLUSTER_MIN_EDGES, _pack_mesh_seams
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -302,6 +304,31 @@ class ContactWriterData:
     shape_angular_velocity: wp.array[wp.vec3]
     collision_update_dt: float
     max_speculative_extension: float
+    # Per-world overflow attribution. Empty failure_flags disables recording.
+    shape_world: wp.array[int]
+    world_count: int
+    failure_flags: wp.array[wp.uint32]
+    rigid_contact_overflow_flag: wp.uint32
+
+
+@wp.func
+def _record_rigid_contact_overflow(shape_a: int, shape_b: int, writer_data: ContactWriterData):
+    """Latch the rigid-contact overflow bit in the world slot(s) of a dropped shape pair."""
+    if writer_data.failure_flags.shape[0] <= 0:
+        return
+    world_a = writer_data.shape_world[shape_a]
+    world_b = writer_data.shape_world[shape_b]
+    overflow_flag = writer_data.rigid_contact_overflow_flag
+    if world_a >= 0 and world_b >= 0:
+        wp.atomic_or(writer_data.failure_flags, world_a, overflow_flag)
+        if world_b != world_a:
+            wp.atomic_or(writer_data.failure_flags, world_b, overflow_flag)
+    elif world_a >= 0:
+        wp.atomic_or(writer_data.failure_flags, world_a, overflow_flag)
+    elif world_b >= 0:
+        wp.atomic_or(writer_data.failure_flags, world_b, overflow_flag)
+    else:
+        wp.atomic_or(writer_data.failure_flags, writer_data.world_count, overflow_flag)
 
 
 @wp.func
@@ -313,6 +340,7 @@ def _write_contact_at_index(
 ):
     """Write a previously accepted contact at a reserved output index."""
     if index >= writer_data.contact_max:
+        _record_rigid_contact_overflow(contact_data.shape_a, contact_data.shape_b, writer_data)
         return
 
     writer_data.out_shape0[index] = contact_data.shape_a
@@ -1984,6 +2012,7 @@ def _mark_soft_contacts(tids: wp.array[int], offsets: wp.array[int]):
 @wp.kernel
 def _gather_soft_contacts(
     offsets: wp.array[int],
+    soft_contact_overflow: SoftContactOverflow,
     source_tids: wp.array[int],
     source_particle: wp.array[int],
     source_indices: wp.array[wp.vec3i],
@@ -2005,6 +2034,8 @@ def _gather_soft_contacts(
     src = source_tids[i]
     dst = offsets[i]
     if src < 0 or dst >= particle.shape[0]:
+        if src >= 0:
+            record_soft_contact_overflow(source_indices[src][0], source_shape[src], soft_contact_overflow)
         if i < tids.shape[0]:
             tids[i] = -1
         return
@@ -2032,7 +2063,7 @@ def _soft_contact_fields(contacts: Contacts) -> list:
     ]
 
 
-def _order_soft_contacts(source: Contacts, contacts: Contacts):
+def _order_soft_contacts(source: Contacts, contacts: Contacts, soft_contact_overflow: SoftContactOverflow):
     # Each non-mesh producer has a unique replay index and emits at most one
     # row. Scanning those indices gives a stable order even for compacted SDF
     # queues. Keep the unsorted slots alive for counter_increment_replay.
@@ -2050,7 +2081,7 @@ def _order_soft_contacts(source: Contacts, contacts: Contacts):
     wp.launch(
         _gather_soft_contacts,
         dim=n,
-        inputs=[offsets, *_soft_contact_fields(source)],
+        inputs=[offsets, soft_contact_overflow, *_soft_contact_fields(source)],
         outputs=_soft_contact_fields(contacts),
         device=source.device,
     )
@@ -2147,6 +2178,69 @@ class CollisionPipeline:
                         "BodyPairReductionConfig.material_attributes must be a tuple or list of str, or None"
                     )
                 object.__setattr__(self, "material_attributes", tuple(self.material_attributes))
+
+    class FailureFlags(IntFlag):
+        """Bit flags recorded in :attr:`CollisionPipeline.failure_flags`."""
+
+        NONE = 0
+        """No failures reported."""
+
+        RIGID_CONTACT_CAPACITY = 1 << 0
+        """Rigid contact buffer exceeded ``rigid_contact_max``."""
+
+        TRIANGLE_PAIR_CAPACITY = 1 << 1
+        """Narrow-phase triangle pair buffer exceeded ``max_triangle_pairs``."""
+
+        NARROW_PHASE_BUFFER_CAPACITY = 1 << 2
+        """Narrow-phase intermediate pair buffer overflowed."""
+
+        CONTACT_REDUCTION_CAPACITY = 1 << 3
+        """Contact reduction hashtable or buffer overflowed."""
+
+        SOFT_SELF_CONTACT_CAPACITY = 1 << 4
+        """Soft (tri-mesh) self-contact buffer overflowed."""
+
+        SOFT_CONTACT_CAPACITY = 1 << 5
+        """Soft contact buffer exceeded a nonzero ``soft_contact_max``."""
+
+    _FAILURE_FLAG_SPECS: tuple[FailureFlagSpec, ...] = (
+        FailureFlagSpec(
+            FailureFlags.RIGID_CONTACT_CAPACITY,
+            "Rigid contact buffer overflowed; excess rigid contacts were dropped. "
+            "Increase CollisionPipeline(rigid_contact_max=...).",
+        ),
+        FailureFlagSpec(
+            FailureFlags.TRIANGLE_PAIR_CAPACITY,
+            "Narrow-phase triangle pair buffer overflowed; excess mesh/heightfield pairs were dropped. "
+            "Increase CollisionPipeline(max_triangle_pairs=...) or, with a prebuilt NarrowPhase, "
+            "NarrowPhase(max_triangle_pairs=...).",
+        ),
+        FailureFlagSpec(
+            FailureFlags.NARROW_PHASE_BUFFER_CAPACITY,
+            "Narrow-phase intermediate pair buffer overflowed; excess contacts may have been dropped. "
+            "Increase CollisionPipeline(shape_pairs_max=...) or, with a prebuilt NarrowPhase, "
+            "NarrowPhase(max_candidate_pairs=..., max_mesh_plane_pairs=..., max_mesh_mesh_pairs=...).",
+        ),
+        FailureFlagSpec(
+            FailureFlags.CONTACT_REDUCTION_CAPACITY,
+            "Contact reduction hashtable or buffer overflowed; excess contacts were dropped. "
+            "For mesh/global reduction increase CollisionPipeline(max_triangle_pairs=...) or "
+            "contact_reduction_hashtable_size_factor; for body-pair reduction increase rigid_contact_max "
+            "or body_pair_reduction.hashtable_size_factor; for hydroelastic reduction increase "
+            "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor.",
+        ),
+        FailureFlagSpec(
+            FailureFlags.SOFT_SELF_CONTACT_CAPACITY,
+            "Soft self-contact buffer overflowed; excess self-contacts were dropped. "
+            "Increase vertex_buffer_pre_alloc or edge_buffer_pre_alloc in "
+            "CollisionPipeline.init_soft_self_contact(...).",
+        ),
+        FailureFlagSpec(
+            FailureFlags.SOFT_CONTACT_CAPACITY,
+            "Soft contact buffer overflowed; excess soft contacts were dropped. "
+            "Increase CollisionPipeline(soft_contact_max=...).",
+        ),
+    )
 
     def __init__(
         self,
@@ -3351,6 +3445,7 @@ class CollisionPipeline:
         # the shared detector (re-pointed per Contacts buffer; see
         # _get_soft_self_contact_detector).
         self._soft_self_contact_detector: TriMeshCollisionDetector | None = None
+        self._failure_flags: wp.array[wp.uint32] = wp.zeros(model.world_count + 1, dtype=wp.uint32, device=device)
 
         # Publish only after all construction succeeds.
         if publish_capacity:
@@ -3706,11 +3801,50 @@ class CollisionPipeline:
             query_radius,
             min_query_radius=self.soft_self_contact_rest_shape_exclusion_radius,
             min_distance_filtering_ref_pos=self.model.particle_q,
+            failure_flags=self._failure_flags,
+            overflow_flag=self.FailureFlags.SOFT_SELF_CONTACT_CAPACITY,
         )
         detector.edge_edge_collision_detection(
             query_radius,
             min_query_radius=self.soft_self_contact_rest_shape_exclusion_radius,
             min_distance_filtering_ref_pos=self.model.particle_q,
+            failure_flags=self._failure_flags,
+            overflow_flag=self.FailureFlags.SOFT_SELF_CONTACT_CAPACITY,
+        )
+
+    @property
+    def failure_flags(self) -> wp.array[wp.uint32]:
+        """Per-world latched runtime failure bitmask on the pipeline device, shape ``(world_count + 1,)``.
+
+        Local worlds occupy entries ``0 .. world_count - 1`` and global entities
+        (world ``-1``) occupy the final entry ``world_count``. Bits are OR-latched
+        across :meth:`collide` calls (including inside CUDA graphs) until cleared
+        by :meth:`check_failures` with ``clear=True`` or ``failure_flags.zero_()``.
+        """
+        return self._failure_flags
+
+    def check_failures(self, *, strict: bool = False, clear: bool = False) -> None:
+        """Warn or raise on the host if any failures were recorded in :attr:`failure_flags`.
+
+        Synchronizes with the device and must be called outside graph capture.
+
+        Args:
+            strict: When ``True``, raise :class:`RuntimeError` for any set flag
+                instead of emitting :class:`~newton.NewtonWarning` for
+                warning-only flags.
+            clear: When ``True``, zero :attr:`failure_flags` after reading.
+
+        Raises:
+            RuntimeError: If called during graph capture, if a flag configured
+                to raise by default is set, or if ``strict=True`` and any flag
+                is set.
+        """
+        check_failure_flags(
+            self._failure_flags,
+            self._FAILURE_FLAG_SPECS,
+            owner_name=type(self).__name__,
+            strict=strict,
+            clear=clear,
         )
 
     def reset_contact_matching(self, world_mask: wp.array[wp.bool] | None = None) -> None:
@@ -4048,6 +4182,10 @@ class CollisionPipeline:
         writer_data.shape_angular_velocity = self._shape_angular_velocity
         writer_data.collision_update_dt = collision_update_dt
         writer_data.max_speculative_extension = max_speculative_extension
+        writer_data.shape_world = model.shape_world
+        writer_data.world_count = model.world_count
+        writer_data.failure_flags = self._failure_flags
+        writer_data.rigid_contact_overflow_flag = wp.uint32(int(self.FailureFlags.RIGID_CONTACT_CAPACITY))
         # Run narrow phase with custom contact writer (writes directly to Contacts format)
         launch_narrow_phase = self.narrow_phase.launch_custom_write
         narrow_phase_extension_kwargs = {}
@@ -4074,6 +4212,16 @@ class CollisionPipeline:
                 support_neighbors=neighbors,
                 hydroelastic_shape_sdf_data_prepared=self._hydro_shape_sdf_data_prepared,
             )
+            if model.shape_count:
+                narrow_phase_extension_kwargs.update(
+                    _failure_flags=self._failure_flags,
+                    _shape_world=model.shape_world,
+                    _world_count=model.world_count,
+                    _triangle_pair_overflow_flag=int(self.FailureFlags.TRIANGLE_PAIR_CAPACITY),
+                    _narrow_phase_overflow_flag=int(self.FailureFlags.NARROW_PHASE_BUFFER_CAPACITY),
+                    _reduction_overflow_flag=int(self.FailureFlags.CONTACT_REDUCTION_CAPACITY),
+                    _rigid_contact_overflow_flag=int(self.FailureFlags.RIGID_CONTACT_CAPACITY),
+                )
         if self._speculative_enabled:
             narrow_phase_extension_kwargs.update(
                 shape_base_gap=shape_gap,
@@ -4116,12 +4264,19 @@ class CollisionPipeline:
             wp.copy(self._unit_scale_sdf_rescaled_host, self._unit_scale_sdf_rescaled)
 
         # The reducers' counters are reused by the next pass, so latch losses on this contact stream.
-        for reducer in (self.narrow_phase.global_contact_reducer, self.narrow_phase.group_contact_reducer):
+        for reducer in (
+            self.narrow_phase.global_contact_reducer,
+            self.narrow_phase.group_contact_reducer,
+        ):
             if reducer is not None:
                 wp.launch(
                     _record_reduction_overflow,
                     dim=1,
-                    inputs=[reducer.ht_insert_failures, reducer.buffer_overflows, contacts._reduction_overflow],
+                    inputs=[
+                        reducer.ht_insert_failures,
+                        reducer.buffer_overflows,
+                        contacts._reduction_overflow,
+                    ],
                     device=self.device,
                     record_tape=False,
                 )
@@ -4290,6 +4445,15 @@ class CollisionPipeline:
             stage._soft_heightfield_work = getattr(contacts, "_soft_heightfield_work", None)
             soft_contacts = stage
 
+        soft_contact_overflow = SoftContactOverflow()
+        # Zero capacity disables soft contacts, so it is not an overflow.
+        if contacts.soft_contact_max > 0:
+            soft_contact_overflow.particle_world = model.particle_world
+            soft_contact_overflow.shape_world = model.shape_world
+            soft_contact_overflow.world_count = model.world_count
+            soft_contact_overflow.failure_flags = self._failure_flags
+            soft_contact_overflow.flag = wp.uint32(int(self.FailureFlags.SOFT_CONTACT_CAPACITY))
+
         # Generate soft contacts for particles and shapes
         if state.particle_q and self.soft_contact_max > 0 and self.soft_contact_pair_count > 0:
             wp.launch(
@@ -4321,6 +4485,7 @@ class CollisionPipeline:
                     model.heightfield_data,
                     model.heightfield_elevations,
                     self.enable_rigid_soft_full_surface_contact,
+                    soft_contact_overflow,
                 ],
                 outputs=[
                     soft_contacts.soft_contact_count,
@@ -4356,6 +4521,7 @@ class CollisionPipeline:
                 + len(self._soft_heightfield_face_pairs),
                 shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
                 shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
+                soft_contact_overflow=soft_contact_overflow,
             )
             launch_soft_ef_contacts(
                 model=model,
@@ -4377,6 +4543,7 @@ class CollisionPipeline:
                 shape_aabb_lower=None if self.requires_grad else self.narrow_phase.shape_aabb_lower,
                 shape_aabb_upper=None if self.requires_grad else self.narrow_phase.shape_aabb_upper,
                 has_volume_sdf_shapes=len(self._soft_sdf_mesh_shapes) > 0,
+                soft_contact_overflow=soft_contact_overflow,
             )
             launch_soft_heightfield_contacts(
                 model=model,
@@ -4388,10 +4555,11 @@ class CollisionPipeline:
                 tid_base=self.soft_contact_pair_count
                 + len(self.soft_edge_rigid_pairs)
                 + len(self.soft_face_rigid_pairs),
+                soft_contact_overflow=soft_contact_overflow,
             )
 
         if stage is not None:
-            _order_soft_contacts(stage, contacts)
+            _order_soft_contacts(stage, contacts, soft_contact_overflow)
 
         if self._soft_mesh_contact_data is not None and state.particle_q:
             # Run the variable-output mesh pass last so its saturated overflow
@@ -4402,6 +4570,7 @@ class CollisionPipeline:
                 contacts=contacts,
                 gap=soft_contact_gap,
                 data=self._soft_mesh_contact_data,
+                soft_contact_overflow=soft_contact_overflow,
                 sorter=self._soft_mesh_sorter,
             )
 

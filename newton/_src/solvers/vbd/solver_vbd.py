@@ -8,12 +8,14 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import IntFlag
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.failure_flags import FailureFlagSpec
 from ...core.host_transform import join_warp_values
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
@@ -568,6 +570,32 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     """
 
     supports_collision_pipeline = True
+
+    class FailureFlags(IntFlag):
+        """Bit flags recorded in :attr:`SolverVBD.failure_flags`."""
+
+        NONE = 0
+        """No failures reported."""
+
+        RIGID_BODY_CONTACT_CAPACITY = 1 << 0
+        """Per-body rigid contact buffer exceeded ``rigid_body_contact_buffer_size``."""
+
+        SELF_CONTACT_CAPACITY = 1 << 1
+        """Soft self-contact buffer exceeded ``particle_vertex_contact_buffer_size`` or ``particle_edge_contact_buffer_size``."""
+
+    _FAILURE_FLAG_SPECS = (
+        FailureFlagSpec(
+            FailureFlags.RIGID_BODY_CONTACT_CAPACITY,
+            "Per-body rigid contact buffer overflowed; excess rigid contacts were dropped. "
+            "Increase SolverVBD(rigid_body_contact_buffer_size=...).",
+        ),
+        FailureFlagSpec(
+            FailureFlags.SELF_CONTACT_CAPACITY,
+            "Soft self-contact buffer overflowed; excess self-contacts were dropped. "
+            "Increase SolverVBD(particle_vertex_contact_buffer_size=...) or "
+            "SolverVBD(particle_edge_contact_buffer_size=...).",
+        ),
+    )
 
     class ObservableKind(SolverBase.ObservableKind):
         """Standard and VBD-specific observable kinds.
@@ -3365,6 +3393,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
 
         self._reset_tendon_state(state, world_mask)
+        self._clear_failure_flags(world_mask)
 
         if model.attachment_particle_body_count > 0:
             wp.launch(
@@ -4061,13 +4090,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.shape_body,
                         self.body_inv_mass_effective,
                         self._body_color,
+                        model.body_world,
+                        model.world_count,
                         self.body_body_contact_buffer_pre_alloc,
+                        wp.uint32(int(self.FailureFlags.RIGID_BODY_CONTACT_CAPACITY)),
                     ],
                     outputs=[
                         self.body_body_contact_counts,
                         self.body_body_contact_indices,
                         self.body_body_contact_bodies,
                         self.body_body_contact_overflow_max,
+                        self._failure_flags,
                     ],
                     device=self.device,
                 )
@@ -5823,11 +5856,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._self_contact_query_radius,
                 min_query_radius=self.particle_rest_shape_contact_exclusion_radius,
                 min_distance_filtering_ref_pos=self.particle_q_rest,
+                failure_flags=self._failure_flags,
+                overflow_flag=self.FailureFlags.SELF_CONTACT_CAPACITY,
             )
             self.trimesh_collision_detector.edge_edge_collision_detection(
                 self._self_contact_query_radius,
                 min_query_radius=self.particle_rest_shape_contact_exclusion_radius,
                 min_distance_filtering_ref_pos=self.particle_q_rest,
+                failure_flags=self._failure_flags,
+                overflow_flag=self.FailureFlags.SELF_CONTACT_CAPACITY,
             )
 
         if self._self_contact_gather is not None:

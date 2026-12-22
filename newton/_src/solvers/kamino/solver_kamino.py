@@ -1383,6 +1383,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             raise ValueError("'state' argument is required.")
         self._apply_module_options()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._clear_failure_flags(world_mask)
         local_world_mask = None if world_mask is None else world_mask[: self.model.world_count]
 
         # Process None arguments

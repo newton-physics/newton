@@ -191,11 +191,39 @@ def _append_pair_compacted(
     value: wp.vec2i,
     work_items: wp.array[wp.vec2i],
     work_count: wp.array[int],
-):
-    """Append one selected pair to a compacted queue."""
+) -> bool:
+    """Append one selected pair to a compacted queue; return True on buffer overflow."""
     index = _reserve_compacted_slot(int(predicate), work_count)
     if index >= 0 and index < work_items.shape[0]:
         work_items[index] = value
+        return False
+    return predicate and index >= work_items.shape[0]
+
+
+@wp.func
+def _record_shape_pair_failure(
+    shape_a: int,
+    shape_b: int,
+    shape_world: wp.array[int],
+    world_count: int,
+    overflow_flag: wp.uint32,
+    failure_flags: wp.array[wp.uint32],
+):
+    """Latch ``overflow_flag`` into the world slot(s) of a dropped shape pair."""
+    if not failure_flags or overflow_flag == wp.uint32(0):
+        return
+    world_a = shape_world[shape_a]
+    world_b = shape_world[shape_b]
+    if world_a >= 0 and world_b >= 0:
+        wp.atomic_or(failure_flags, world_a, overflow_flag)
+        if world_b != world_a:
+            wp.atomic_or(failure_flags, world_b, overflow_flag)
+    elif world_a >= 0:
+        wp.atomic_or(failure_flags, world_a, overflow_flag)
+    elif world_b >= 0:
+        wp.atomic_or(failure_flags, world_b, overflow_flag)
+    else:
+        wp.atomic_or(failure_flags, world_count, overflow_flag)
 
 
 @wp.func
@@ -718,6 +746,10 @@ def create_narrow_phase_primitive_kernel(
         shape_collision_aabb_lower: wp.array[wp.vec3],
         shape_collision_aabb_upper: wp.array[wp.vec3],
         shape_unit_scale_sdf: wp.array[wp.int32],
+        shape_world: wp.array[int],
+        world_count: int,
+        rigid_contact_overflow_flag: wp.uint32,
+        narrow_phase_overflow_flag: wp.uint32,
         writer_data: Any,
         total_num_threads: int,
         # Output: pairs that need GJK/MPR processing
@@ -738,6 +770,8 @@ def create_narrow_phase_primitive_kernel(
         shape_pairs_sdf_sdf: wp.array[wp.vec2i],
         shape_pairs_sdf_sdf_count: wp.array[int],
         unit_scale_sdf_rescaled: wp.array[wp.int32],
+        failure_flags: wp.array[wp.uint32],
+        rigid_contact_failure_flags: wp.array[wp.uint32],
     ):
         """
         Fast narrow phase kernel for primitive shape collisions.
@@ -783,6 +817,10 @@ def create_narrow_phase_primitive_kernel(
                     idx = wp.atomic_add(shape_pairs_sdf_sdf_count, 0, 1)
                     if idx < shape_pairs_sdf_sdf.shape[0]:
                         shape_pairs_sdf_sdf[idx] = wp.vec2i(shape_a, shape_b)
+                    else:
+                        _record_shape_pair_failure(
+                            shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                        )
                     continue
 
             # Get shape data
@@ -825,6 +863,10 @@ def create_narrow_phase_primitive_kernel(
                         shape_pairs_mesh_mesh[idx] = wp.vec2i(encoded_a, encoded_b)
                         _check_unit_scale_sdf(shape_a, scale_a, shape_unit_scale_sdf, unit_scale_sdf_rescaled)
                         _check_unit_scale_sdf(shape_b, scale_b, shape_unit_scale_sdf, unit_scale_sdf_rescaled)
+                    else:
+                        _record_shape_pair_failure(
+                            shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                        )
                     continue
 
                 # All other heightfield pairs: route through mesh midphase + GJK/MPR.
@@ -836,6 +878,10 @@ def create_narrow_phase_primitive_kernel(
                 idx = wp.atomic_add(shape_pairs_mesh_count, 0, 1)
                 if idx < shape_pairs_mesh.shape[0]:
                     shape_pairs_mesh[idx] = hf_pair
+                else:
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                    )
                 continue
 
             # =====================================================================
@@ -934,6 +980,10 @@ def create_narrow_phase_primitive_kernel(
                     shape_pairs_mesh_mesh[idx] = wp.vec2i(shape_a, shape_b)
                     _check_unit_scale_sdf(shape_a, scale_a, shape_unit_scale_sdf, unit_scale_sdf_rescaled)
                     _check_unit_scale_sdf(shape_b, scale_b, shape_unit_scale_sdf, unit_scale_sdf_rescaled)
+                else:
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                    )
                 continue
 
             # Mesh-plane collision (infinite plane only)
@@ -948,6 +998,10 @@ def create_narrow_phase_primitive_kernel(
                         shape_pairs_mesh_plane[mesh_plane_idx] = wp.vec2i(shape_b, shape_a)
                         cumulative_count_before = wp.atomic_add(mesh_plane_vertex_total_count, 0, vertex_count)
                         shape_pairs_mesh_plane_cumsum[mesh_plane_idx] = cumulative_count_before + vertex_count
+                    else:
+                        _record_shape_pair_failure(
+                            shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                        )
                 continue
 
             # Mesh-convex collision
@@ -955,6 +1009,10 @@ def create_narrow_phase_primitive_kernel(
                 idx = wp.atomic_add(shape_pairs_mesh_count, 0, 1)
                 if idx < shape_pairs_mesh.shape[0]:
                     shape_pairs_mesh[idx] = wp.vec2i(shape_a, shape_b)
+                else:
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                    )
                 continue
 
             if wp.static(_tetrahedron_separation):
@@ -981,10 +1039,17 @@ def create_narrow_phase_primitive_kernel(
                     wp.atomic_add(gjk_candidate_pairs_count, 0, 1)
                     if t < gjk_candidate_pairs.shape[0]:
                         gjk_candidate_pairs[t] = wp.vec2i(shape_a, shape_b)
+                    else:
+                        _record_shape_pair_failure(
+                            shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                        )
                 else:
-                    _append_pair_compacted(
+                    if _append_pair_compacted(
                         True, wp.vec2i(shape_a, shape_b), gjk_candidate_pairs, gjk_candidate_pairs_count
-                    )
+                    ):
+                        _record_shape_pair_failure(
+                            shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                        )
                 continue
 
             margin_offset_a = data_a[3]
@@ -1328,6 +1393,14 @@ def create_narrow_phase_primitive_kernel(
                     # This keeps user-provided writers safe while still preserving
                     # overflow visibility via contact_count > contact_max.
                     if base_index + num_valid > writer_data.contact_max:
+                        _record_shape_pair_failure(
+                            contact_data.shape_a,
+                            contact_data.shape_b,
+                            shape_world,
+                            world_count,
+                            rigid_contact_overflow_flag,
+                            rigid_contact_failure_flags,
+                        )
                         continue
 
                     # Write first contact if valid
@@ -1377,8 +1450,17 @@ def create_narrow_phase_primitive_kernel(
                 wp.atomic_add(gjk_candidate_pairs_count, 0, 1)
                 if t < gjk_candidate_pairs.shape[0]:
                     gjk_candidate_pairs[t] = wp.vec2i(shape_a, shape_b)
+                else:
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                    )
             else:
-                _append_pair_compacted(True, wp.vec2i(shape_a, shape_b), gjk_candidate_pairs, gjk_candidate_pairs_count)
+                if _append_pair_compacted(
+                    True, wp.vec2i(shape_a, shape_b), gjk_candidate_pairs, gjk_candidate_pairs_count
+                ):
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, narrow_phase_overflow_flag, failure_flags
+                    )
 
     return narrow_phase_primitive_kernel
 
@@ -2013,10 +2095,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 shape_collision_aabb_upper,
                 shape_interior_point,
             )
-            # As in the fused kernel, a full contact buffer skips the query.
-            # Lane zero's view decides, so the whole warp takes one branch.
-            full = _warp_shuffle(int(writer_data.contact_count[0] >= writer_data.contact_max), 0)
-            if valid and full == 0:
+            if valid:
                 provider = cooperative_provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
@@ -2527,11 +2606,15 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
     heightfield_elevations: wp.array[wp.float32],
     shape_pairs: wp.array[wp.vec2i],
     shape_pairs_count: wp.array[int],
+    shape_world: wp.array[int],
+    world_count: int,
+    triangle_pair_overflow_flag: wp.uint32,
     total_num_threads: int,
     # outputs
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
     triangle_pair_indices: wp.array[int],
+    failure_flags: wp.array[wp.uint32],
 ):
     """Find heightfield triangles that overlap with a convex shape, one pair per thread.
 
@@ -2543,7 +2626,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
     for i in range(wp.tid(), shape_pairs_count[0], total_num_threads):
         pair = shape_pairs[i]
         hfd = heightfield_data[shape_heightfield_index[pair[0]]]
-        heightfield_vs_convex_midphase(
+        if heightfield_vs_convex_midphase(
             pair[0],
             pair[1],
             hfd,
@@ -2559,7 +2642,10 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
             shape_types[pair[1]] != GeoType.PLANE,
             i,
             triangle_pair_indices,
-        )
+        ):
+            _record_shape_pair_failure(
+                pair[0], pair[1], shape_world, world_count, triangle_pair_overflow_flag, failure_flags
+            )
 
 
 @wp.kernel(enable_backward=False)
@@ -2614,6 +2700,9 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
         heightfield_elevations: wp.array[wp.float32],
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
+        shape_world: wp.array[int],
+        world_count: int,
+        triangle_pair_overflow_flag: wp.uint32,
         total_num_threads: int,
         # Mesh pair indices the per-thread kernel leaves for the deferred kernel
         deferred_pairs: wp.array[int],
@@ -2622,6 +2711,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
         triangle_pairs: wp.array[wp.vec3i],  # (shape_a, shape_b, triangle_idx)
         triangle_pairs_count: wp.array[int],
         triangle_pair_indices: wp.array[int],
+        failure_flags: wp.array[wp.uint32],
     ):
         """Find triangles that overlap with a convex shape for mesh and heightfield pairs.
 
@@ -2673,7 +2763,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
                 if j != 0 and not wp.static(per_thread):
                     continue
                 hfd = heightfield_data[shape_heightfield_index[shape_a]]
-                heightfield_vs_convex_midphase(
+                if heightfield_vs_convex_midphase(
                     shape_a,
                     shape_b,
                     hfd,
@@ -2689,7 +2779,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
                     type_b != GeoType.PLANE,
                     i,
                     triangle_pair_indices,
-                )
+                ):
+                    _record_shape_pair_failure(
+                        shape_a, shape_b, shape_world, world_count, triangle_pair_overflow_flag, failure_flags
+                    )
                 continue
 
             # -----------------------------------------------------------------
@@ -2729,27 +2822,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
             contact_threshold = gap_sum + margin_non_mesh + margin_mesh
 
             if wp.static(per_thread):
-                if mesh_vs_convex_midphase_thread(
-                    mesh_shape,
-                    non_mesh_shape,
-                    X_mesh_ws,
-                    X_ws,
-                    mesh_id,
-                    shape_types,
-                    shape_data,
-                    shape_source,
-                    contact_threshold,
-                    shape_interior_point[non_mesh_shape],
-                    triangle_pairs,
-                    triangle_pairs_count,
-                ):
-                    slot = wp.atomic_add(deferred_pairs_count, 0, 1)
-                    if slot < deferred_pairs.shape[0]:
-                        deferred_pairs[slot] = i
-            else:
-                # Call mesh_vs_convex_midphase with the shape_data and pair contact threshold.
-                mesh_vs_convex_midphase(
-                    j,
+                status = mesh_vs_convex_midphase_thread(
                     mesh_shape,
                     non_mesh_shape,
                     X_mesh_ws,
@@ -2763,6 +2836,44 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
                     triangle_pairs,
                     triangle_pairs_count,
                 )
+                if status == 1:
+                    slot = wp.atomic_add(deferred_pairs_count, 0, 1)
+                    if slot < deferred_pairs.shape[0]:
+                        deferred_pairs[slot] = i
+                elif status == 2:
+                    _record_shape_pair_failure(
+                        mesh_shape,
+                        non_mesh_shape,
+                        shape_world,
+                        world_count,
+                        triangle_pair_overflow_flag,
+                        failure_flags,
+                    )
+            else:
+                # Call mesh_vs_convex_midphase with the shape_data and pair contact threshold.
+                if mesh_vs_convex_midphase(
+                    j,
+                    mesh_shape,
+                    non_mesh_shape,
+                    X_mesh_ws,
+                    X_ws,
+                    mesh_id,
+                    shape_types,
+                    shape_data,
+                    shape_source,
+                    contact_threshold,
+                    shape_interior_point[non_mesh_shape],
+                    triangle_pairs,
+                    triangle_pairs_count,
+                ):
+                    _record_shape_pair_failure(
+                        mesh_shape,
+                        non_mesh_shape,
+                        shape_world,
+                        world_count,
+                        triangle_pair_overflow_flag,
+                        failure_flags,
+                    )
 
     return narrow_phase_find_mesh_triangle_overlaps_kernel
 
@@ -3124,8 +3235,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
                     contact_data.gap_sum = gap_sum
                     contact_data.sort_sub_key = vertex_idx
 
-                    if writer_data.contact_count[0] < writer_data.contact_max:
-                        writer_func(contact_data, writer_data, -1)
+                    writer_func(contact_data, writer_data, -1)
 
     # Return early if contact reduction is disabled
     if not reduce_contacts:
@@ -4671,6 +4781,13 @@ class NarrowPhase:
         body_q: wp.array[wp.transform] | None = None,
         shape_body: wp.array[wp.int32] | None = None,
         _mesh_recovery: MeshRecoveryData | None = None,
+        _failure_flags: wp.array[wp.uint32] | None = None,
+        _shape_world: wp.array[wp.int32] | None = None,
+        _world_count: int = 0,
+        _triangle_pair_overflow_flag: int = 0,
+        _narrow_phase_overflow_flag: int = 0,
+        _reduction_overflow_flag: int = 0,
+        _rigid_contact_overflow_flag: int = 0,
         writer_data: Any,
         device: Devicelike | None = None,  # Device to launch on
     ) -> None:
@@ -4729,6 +4846,7 @@ class NarrowPhase:
 
         group_reducer_data = None
         contact_writer_data = writer_data
+        pipeline_failure_flags = _failure_flags if _shape_world is not None else None
         if self._group_reduction is not None:
             if body_q is None or shape_body is None:
                 raise ValueError("NarrowPhase with group reduction requires body_q and shape_body")
@@ -4736,6 +4854,11 @@ class NarrowPhase:
             self.group_contact_reducer.clear_active()
             group_reducer_data = self.group_contact_reducer.get_data_struct()
             group_reducer_data.shape_gap = shape_base_gap
+            if pipeline_failure_flags is not None:
+                group_reducer_data.shape_world = _shape_world
+                group_reducer_data.world_count = _world_count
+                group_reducer_data.failure_flags = pipeline_failure_flags
+                group_reducer_data.reduction_overflow_flag = wp.uint32(int(_reduction_overflow_flag))
             contact_writer_data = group_reducer_data
 
         # Stage 1: Launch primitive kernel for fast analytical collisions
@@ -4764,6 +4887,10 @@ class NarrowPhase:
                 shape_collision_aabb_lower,
                 shape_collision_aabb_upper,
                 self._shape_unit_scale_sdf,
+                _shape_world,
+                _world_count,
+                wp.uint32(int(_rigid_contact_overflow_flag)),
+                wp.uint32(int(_narrow_phase_overflow_flag)),
                 contact_writer_data,
                 self.total_num_threads,
             ],
@@ -4781,6 +4908,10 @@ class NarrowPhase:
                 self.shape_pairs_sdf_sdf,
                 self.shape_pairs_sdf_sdf_count,
                 self._unit_scale_sdf_rescaled,
+                pipeline_failure_flags,
+                # Only record final-output rigid-contact overflow directly; group-reduction staging
+                # writes to GlobalContactReducerData and tracks reducer capacity separately.
+                pipeline_failure_flags if self._group_reduction is None else None,
             ],
             device=device,
             block_dim=self.block_dim,
@@ -4877,6 +5008,9 @@ class NarrowPhase:
                     heightfield_elevations,
                     self.shape_pairs_mesh,
                     self.shape_pairs_mesh_count,
+                    _shape_world,
+                    _world_count,
+                    wp.uint32(int(_triangle_pair_overflow_flag)),
                     self.total_num_threads,
                 ]
             elif not self._mesh_only:
@@ -4897,6 +5031,9 @@ class NarrowPhase:
                     heightfield_elevations,
                     self.shape_pairs_mesh,
                     self.shape_pairs_mesh_count,
+                    _shape_world,
+                    _world_count,
+                    wp.uint32(int(_triangle_pair_overflow_flag)),
                     self.num_tile_blocks,
                     self._midphase_deferred_pairs,
                     self._midphase_deferred_count,
@@ -4910,6 +5047,7 @@ class NarrowPhase:
                         self.triangle_pairs,
                         self.triangle_pairs_count,
                         self._triangle_pair_indices,
+                        pipeline_failure_flags,
                     ],
                     device=device,
                     block_dim=self.tile_size_mesh_convex,
@@ -4937,6 +5075,7 @@ class NarrowPhase:
                             self.triangle_pairs,
                             self.triangle_pairs_count,
                             self._triangle_pair_indices,
+                            pipeline_failure_flags,
                         ],
                         device=device,
                         block_dim=_MIDPHASE_NARROW_TILE_SIZE,
@@ -4975,6 +5114,11 @@ class NarrowPhase:
                 assert self.global_contact_reducer is not None
                 self.global_contact_reducer.clear_active()
                 reducer_data = self.global_contact_reducer.get_data_struct()
+                if pipeline_failure_flags is not None:
+                    reducer_data.shape_world = _shape_world
+                    reducer_data.world_count = _world_count
+                    reducer_data.failure_flags = pipeline_failure_flags
+                    reducer_data.reduction_overflow_flag = wp.uint32(int(_reduction_overflow_flag))
 
                 # Mesh-plane contacts → global reducer (meshes only)
                 if self.has_meshes and self.max_mesh_plane_pairs > 0:
@@ -5359,6 +5503,10 @@ class NarrowPhase:
                 self.shape_pairs_sdf_sdf_count,
                 writer_data,
                 hydroelastic_shape_sdf_data_prepared,
+                failure_flags=pipeline_failure_flags,
+                shape_world=_shape_world,
+                world_count=_world_count,
+                rigid_contact_overflow_flag=_rigid_contact_overflow_flag,
             )
 
         if main_stream is not None:

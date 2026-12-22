@@ -91,6 +91,7 @@ from newton._src.solvers.vbd.vbd_coupling_kernels import _harvest_vbd_proxy_wren
 from newton._src.utils.mesh import MeshAdjacencyData
 from newton.solvers.experimental.coupled import SolverCoupledProxy
 from newton.tests.unittest_utils import (
+    NewtonTestCase,
     add_function_test,
     configure_sdf_for_collision_shapes,
     get_cuda_test_devices,
@@ -6034,9 +6035,12 @@ def _body_body_contact_lists_skip_static_kinematic(test, device):
             shape_body,
             body_inv_mass_effective,
             body_colors,
+            None,
+            0,
             buffer_pre_alloc,
+            wp.uint32(0),
         ],
-        outputs=[body_contact_counts, body_contact_indices, body_contact_bodies, body_contact_overflow_max],
+        outputs=[body_contact_counts, body_contact_indices, body_contact_bodies, body_contact_overflow_max, None],
         device=device,
     )
 
@@ -6075,9 +6079,12 @@ def _body_body_contact_lists_flag_same_color_pairs(test, device):
             shape_body,
             body_inv_mass_effective,
             body_colors,
+            None,
+            0,
             buffer_pre_alloc,
+            wp.uint32(0),
         ],
-        outputs=[body_contact_counts, body_contact_indices, body_contact_bodies, body_contact_overflow_max],
+        outputs=[body_contact_counts, body_contact_indices, body_contact_bodies, body_contact_overflow_max, None],
         device=device,
     )
 
@@ -11034,6 +11041,170 @@ add_function_test(
     TestVBDSolverResidual,
     "test_solver_residual_decreases_with_iterations",
     test_solver_residual_decreases_with_iterations,
+    devices=devices,
+)
+
+
+def test_vbd_failure_flags(test, device):
+    """Verify VBD per-world overflow attribution, masked reset, owned-pipeline forwarding, and graph latching."""
+    test.allowOutputRegex(r"^Warning: Per-body rigid contact buffer overflowed .*$", stream="stdout")
+
+    # Shared two-world rigid scene: world 0 has a box overlapping 3 static spheres + ground; world 1 has zero contacts.
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    w0 = newton.ModelBuilder()
+    b0 = w0.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.25), wp.quat_identity()))
+    w0.add_shape_box(b0, hx=0.5, hy=0.5, hz=0.25)
+    for x in (-0.3, 0.0, 0.3):
+        w0.add_shape_sphere(-1, xform=wp.transform(wp.vec3(x, 0.0, 0.15), wp.quat_identity()), radius=0.18)
+    builder.add_world(w0)
+    w1 = newton.ModelBuilder()
+    b1 = w1.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 5.0), wp.quat_identity()))
+    w1.add_shape_box(b1, hx=0.25, hy=0.25, hz=0.25)
+    builder.add_world(w1)
+    builder.color()
+    model = builder.finalize(device=device)
+
+    rigid_bit = int(newton.solvers.SolverVBD.FailureFlags.RIGID_BODY_CONTACT_CAPACITY)
+    state_0 = model.state()
+    state_1 = model.state()
+    control = model.control()
+
+    with test.subTest("per_world_rigid_overflow_and_masked_reset"):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, verify_buffers=False)
+        contacts = pipeline.contacts()
+        solver = newton.solvers.SolverVBD(model, iterations=1, rigid_body_contact_buffer_size=1)
+        test.assertEqual(solver.failure_flags.shape, (model.world_count + 1,))
+        test.assertEqual(solver.failure_flags.dtype, wp.uint32)
+        solver.check_failures(strict=True)
+
+        pipeline.collide(state_0, contacts)
+        pipeline.check_failures(strict=True)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+
+        np.testing.assert_array_equal(solver.failure_flags.numpy(), np.array([rigid_bit, 0, 0], dtype=np.uint32))
+        with test.assertWarns(newton.NewtonWarning) as ctx:
+            solver.check_failures()
+        test.assertIn("RIGID_BODY_CONTACT_CAPACITY", str(ctx.warning))
+        test.assertIn("rigid_body_contact_buffer_size", str(ctx.warning))
+
+        # Resetting only world 1 preserves world 0's flag; resetting world 0 clears it.
+        solver.reset(state_1, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device))
+        test.assertEqual(int(solver.failure_flags.numpy()[0]), rigid_bit)
+        with test.assertRaises(RuntimeError):
+            solver.check_failures(strict=True)
+        solver.reset(state_1, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
+        np.testing.assert_array_equal(solver.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+        solver.check_failures(strict=True)
+
+    with test.subTest("simultaneous_owned_pipeline_and_solver_overflow"):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=5, verify_buffers=False)
+        solver = newton.solvers.SolverVBD(
+            model, iterations=1, rigid_body_contact_buffer_size=1, collision_pipeline=pipeline
+        )
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+
+        test.assertNotEqual(int(pipeline.failure_flags.numpy()[0]), 0)
+        test.assertEqual(int(solver.failure_flags.numpy()[0]), rigid_bit)
+        with test.assertRaises(RuntimeError) as exc:
+            solver.check_failures(strict=True, clear=True)
+        test.assertIn("RIGID_CONTACT_CAPACITY", str(exc.exception))
+        # clear=True must clear both the owned pipeline and solver even when the pipeline raises first.
+        np.testing.assert_array_equal(pipeline.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+        np.testing.assert_array_equal(solver.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+        solver.check_failures(strict=True)
+
+        # reset() clears both solver and owned pipeline flags.
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+        solver.reset(state_1)
+        solver.check_failures(strict=True)
+        pipeline.check_failures(strict=True)
+
+        # Rejected check_failures(clear=True) during capture must not clear solver flags on replay.
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+            with test.assertRaises(RuntimeError):
+                solver.check_failures(clear=True)
+        wp.capture_launch(capture.graph)
+        test.assertNotEqual(int(pipeline.failure_flags.numpy()[0]), 0)
+        test.assertEqual(int(solver.failure_flags.numpy()[0]), rigid_bit)
+
+    with test.subTest("multi_substep_graph_launch_latches_transient_overflow"):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, verify_buffers=False)
+        contacts = pipeline.contacts()
+        solver = newton.solvers.SolverVBD(model, iterations=1, rigid_body_contact_buffer_size=1)
+        state_clean = model.state()
+        clean_q = state_clean.body_q.numpy().copy()
+        clean_q[0, 2] = 5.0
+        state_clean.body_q.assign(clean_q)
+        state_out = model.state()
+
+        # Warm up kernels before graph capture.
+        pipeline.collide(state_clean, contacts)
+        solver.step(state_clean, state_out, control, contacts, 1.0 / 60.0)
+        solver.check_failures(strict=True)
+
+        with wp.ScopedCapture(device) as capture:
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_out, control, contacts, 1.0 / 60.0)
+            pipeline.collide(state_clean, contacts)
+            solver.step(state_clean, state_out, control, contacts, 1.0 / 60.0)
+            with test.assertRaises(RuntimeError):
+                solver.check_failures(clear=True)
+
+        wp.capture_launch(capture.graph)
+        # Rejected check_failures(clear=True) during capture must not record a clear into the graph.
+        np.testing.assert_array_equal(solver.failure_flags.numpy(), np.array([rigid_bit, 0, 0], dtype=np.uint32))
+        with test.assertRaises(RuntimeError):
+            solver.check_failures(strict=True, clear=True)
+        solver.check_failures(strict=True)
+
+    with test.subTest("standalone_self_contact_overflow"):
+        cb = newton.ModelBuilder()
+        for z in (0.5, 0.505):
+            cb.add_cloth_grid(
+                pos=wp.vec3(0.0, 0.0, z),
+                rot=wp.quat_identity(),
+                vel=wp.vec3(0.0, 0.0, 0.0),
+                dim_x=4,
+                dim_y=4,
+                cell_x=0.05,
+                cell_y=0.05,
+                mass=0.1,
+            )
+        cb.color()
+        cmodel = cb.finalize(device=device)
+        csolver = newton.solvers.SolverVBD(
+            cmodel,
+            iterations=1,
+            particle_enable_self_contact=True,
+            particle_self_contact_gap=0.05,
+            particle_self_contact_margin=0.05,
+            particle_vertex_contact_buffer_size=1,
+            particle_edge_contact_buffer_size=1,
+        )
+        cs0 = cmodel.state()
+        cs1 = cmodel.state()
+        csolver.step(cs0, cs1, cmodel.control(), None, 1.0 / 60.0)
+        self_bit = int(newton.solvers.SolverVBD.FailureFlags.SELF_CONTACT_CAPACITY)
+        test.assertEqual(int(csolver.failure_flags.numpy()[-1]) & self_bit, self_bit)
+        with test.assertRaises(RuntimeError) as exc:
+            csolver.check_failures(strict=True)
+        test.assertIn("SELF_CONTACT_CAPACITY", str(exc.exception))
+        csolver.reset(cs1)
+        csolver.check_failures(strict=True)
+
+
+class TestVBDFailureFlags(NewtonTestCase):
+    def setUp(self):
+        super().setUp()
+        self.allowOutputRegex(r"^Module .* load on device .*\n?", stream="stdout")
+
+
+add_function_test(
+    TestVBDFailureFlags,
+    "test_vbd_failure_flags",
+    test_vbd_failure_flags,
     devices=devices,
 )
 

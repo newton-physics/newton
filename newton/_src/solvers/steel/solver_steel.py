@@ -4982,6 +4982,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._device_torsion.clear_status()
         self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._clear_failure_flags(world_mask)
         if self._collision_pipeline is not None:
             self._collision_pipeline.reset_contact_matching(world_mask)
         if self._sleeping is not None:
