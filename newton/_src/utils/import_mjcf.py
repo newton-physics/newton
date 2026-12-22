@@ -3274,8 +3274,13 @@ def parse_mjcf(
         combines_ball_joint = len(joint_attribs) > 1 and any(
             attrib.get("type") == "ball" for attrib, _ in joint_attribs
         )
+        # A base joint that replaces the root's joints is placed at the first of them, which the loop below collects.
+        has_replaced_joints = base_joint is not None or (floating is not None and not floating)
         is_free_base = (
-            combines_ball_joint and parent == -1 and is_slides_and_ball_base([attrib for attrib, _ in joint_attribs])
+            combines_ball_joint
+            and parent == -1
+            and not has_replaced_joints
+            and is_slides_and_ball_base([attrib for attrib, _ in joint_attribs])
         )
         if is_free_base:
             joint_type = JointType.FREE
@@ -3316,10 +3321,14 @@ def parse_mjcf(
                     unsupported_names,
                 )
             is_rotated = np.linalg.norm(np.array(world_xform.q)[:3]) > _AXIS_PARALLEL_TOLERANCE
-            if is_rotated and any(len(set(values[:3])) > 1 for values in free_dof_values.values()):
+            # Equal armature or damping acts the same along any axes, but dry friction is limited per axis.
+            depends_on_axes = any(free_dof_values["joint_friction"][:3]) or any(
+                len(set(values[:3])) > 1 for values in free_dof_values.values()
+            )
+            if is_rotated and depends_on_axes:
                 logger.warning(
-                    "MJCF body '%s': slide joints %s are imported as part of a free joint, so their different "
-                    "armature, damping or frictionloss values apply along the world axes instead of the body's axes.",
+                    "MJCF body '%s': slide joints %s are imported as part of a free joint, so their "
+                    "armature, damping and frictionloss apply along the world axes instead of the body's axes.",
                     body_label_path,
                     joint_name[:3],
                 )
@@ -4192,6 +4201,16 @@ def parse_mjcf(
                     if key not in joint_name_to_idx:
                         raise ValueError(f"Joint equality '{common['name']}' references unknown joint '{name}'.")
                     endpoints.append((joint_name_to_idx[key], mjcf_joint_name_to_dof.get(key, -1)))
+                merged_names = [
+                    n for n in (joint1_name, joint2_name) if n and sanitize_name(n) in free_base_joint_names
+                ]
+                if merged_names:
+                    logger.warning(
+                        "Skipping joint equality '%s': %s imported as part of a free joint.",
+                        common["name"] or "unnamed",
+                        " and ".join(f"'{n}'" for n in merged_names) + (" are" if len(merged_names) > 1 else " is"),
+                    )
+                    continue
                 if joint2_name and endpoints[0] == endpoints[1]:
                     raise ValueError(f"Joint equality '{common['name']}' uses joint '{joint1_name}' as both endpoints.")
                 (joint1_idx, joint1_dof), (joint2_idx, joint2_dof) = endpoints
@@ -4553,6 +4572,7 @@ def parse_mjcf(
 
             # Parse joint elements within this fixed tendon
             joint_entries = []
+            merged_names = []
             for joint_elem in fixed.findall("joint"):
                 joint_name = joint_elem.attrib.get("joint")
                 coef_str = joint_elem.attrib.get("coef", "1.0")
@@ -4573,8 +4593,24 @@ def parse_mjcf(
                         )
                     continue
 
+                if (
+                    builder.joint_type[joint_idx] == JointType.FREE
+                    and sanitize_name(joint_name) in free_base_joint_names
+                ):
+                    merged_names.append(joint_name)
+                    continue
+
                 coef = float(coef_str)
                 joint_entries.append((joint_idx, dof_idx, coef))
+
+            if merged_names:
+                # The other joints alone would give the tendon a different length.
+                logger.warning(
+                    "Skipping fixed tendon '%s': its joints %s are imported as part of a free joint.",
+                    tendon_name or "unnamed",
+                    merged_names,
+                )
+                continue
 
             if not joint_entries:
                 if verbose:

@@ -1927,6 +1927,17 @@ class TestImportMjcfBasic(unittest.TestCase):
                 builder.add_mjcf(mjcf, xform=xform, **options)
                 np.testing.assert_allclose(builder.joint_X_p[0].p, expected, atol=1e-6)
 
+        # Slides and a ball joint are only merged into a free joint if they are kept.
+        joints = self._slides_and_ball(extra='pos="0.2 0 0" limited="true" range="-1 1"')
+        mjcf = self._SLIDES_AND_BALL_MJCF.format(body="", joints=joints, children="", tail="")
+        yaw_axis = newton.ModelBuilder.JointDofConfig(axis=(0.0, 0.0, 1.0))
+        base_joint = {"joint_type": newton.JointType.REVOLUTE, "angular_axes": [yaw_axis]}
+        for name, options in (("fixed", {"floating": False}), ("custom", {"base_joint": base_joint})):
+            with self.subTest(case=f"slides and ball, {name} base"), self.assertNoLogs("newton", level="WARNING"):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf, **options)
+                np.testing.assert_allclose(builder.joint_X_p[0].p, [0.3, 0.2, 0.3], atol=1e-6)
+
     @requires("mujoco")
     def test_merged_joints_preserve_hinge_anchor(self):
         """Match native MuJoCo body poses for intersecting hinges and a slide preceding an offset hinge."""
@@ -2050,16 +2061,22 @@ class TestImportMjcfBasic(unittest.TestCase):
 
     def test_slides_and_ball_warn_about_skipped_properties(self):
         """Warn about limits, springs, actuators and per-axis values that the free joint cannot keep."""
+        child = '<body name="child"><joint name="h"/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/></body>'
+        tendon = '<tendon><fixed name="ten"><joint joint="tx" coef="1"/><joint joint="h" coef="1"/></fixed></tendon>'
         cases = (
             ("limit", "", {"extra": 'limited="true" range="-1 1"'}, "", "Ignoring the limits and springs"),
             ("spring", "", {"extra": 'stiffness="3"'}, "", "Ignoring the limits and springs"),
-            ("rotated body", 'euler="0 0 30"', {"damping": (1.0, 5.0, 20.0)}, "", "along the world axes"),
+            ("rotated damping", 'euler="0 0 30"', {"damping": (1.0, 5.0, 20.0)}, "", "along the world axes"),
+            ("rotated friction", 'euler="0 0 45"', {"friction": (1.0, 1.0, 1.0)}, "", "along the world axes"),
             ("actuator", "", {}, '<actuator><position name="act" joint="tx"/></actuator>', "actuator 'act'"),
+            ("tendon", "", {}, tendon, "fixed tendon 'ten'"),
+            ("equality", "", {}, '<equality><joint name="eq" joint1="h" joint2="tx"/></equality>', "equality 'eq'"),
+            ("two slides", "", {}, '<equality><joint name="eq" joint1="tx" joint2="ty"/></equality>', "equality 'eq'"),
         )
         for name, body, values, tail, message in cases:
             with self.subTest(case=name):
                 mjcf = self._SLIDES_AND_BALL_MJCF.format(
-                    body=body, joints=self._slides_and_ball(**values), children="", tail=tail
+                    body=body, joints=self._slides_and_ball(**values), children=child, tail=tail
                 )
                 builder = newton.ModelBuilder()
                 SolverMuJoCo.register_custom_attributes(builder)
@@ -2067,9 +2084,11 @@ class TestImportMjcfBasic(unittest.TestCase):
                     builder.add_mjcf(mjcf)
                 self.assertEqual(len(logs.output), 1, logs.output)
                 self.assertIn(message, logs.output[0])
-                self.assertEqual(builder.joint_type, [newton.JointType.FREE])
+                self.assertEqual(builder.joint_type, [newton.JointType.FREE, newton.JointType.REVOLUTE])
                 self.assertEqual(builder.joint_stiffness[:6], [0.0] * 6)
                 self.assertFalse(builder.custom_attributes["mujoco:actuator_trnid"].values)
+                self.assertFalse(builder.custom_attributes["mujoco:tendon_joint"].values)
+                self.assertEqual(builder.finalize(device="cpu").mujoco.equality_constraint_count, 0)
 
     def test_unsupported_ball_joint_combinations_raise(self):
         """Name the joints when a body combines a ball joint with joints that do not form a floating base."""
