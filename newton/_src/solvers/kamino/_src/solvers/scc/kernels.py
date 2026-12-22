@@ -872,6 +872,36 @@ def _dense_unilateral_terminal_residuals(
     return vec3f(r_p, r_d, r_c)
 
 
+@wp.func
+def _color_velocity_delta(
+    uid: int32,
+    nbc: int32,
+    nl: int32,
+    bcgo: int32,
+    lcgo: int32,
+    ccgo: int32,
+    phase: int32,
+    D: wp.array[float32],
+    row_start: int32,
+    delta: wp.array[float32],
+    vio: int32,
+) -> float32:
+    column = bcgo + uid
+    column_count = int32(1)
+    if uid >= nbc + nl:
+        column = ccgo + int32(3) * (uid - nbc - nl)
+        if phase == int32(0):
+            column += int32(2)
+        else:
+            column_count = int32(2)
+    elif uid >= nbc:
+        column = lcgo + uid - nbc
+    dv = D[row_start + column] * delta[vio + column]
+    if column_count == int32(2):
+        dv += D[row_start + column + 1] * delta[vio + column + 1]
+    return dv
+
+
 @wp.kernel
 def _solve_scc_inequalities_colored_pgs(
     problem_dim: wp.array[int32],
@@ -898,6 +928,7 @@ def _solve_scc_inequalities_colored_pgs(
     inequality_color_starts: wp.array[int32],
     solver_config: wp.array[SCCConfigStruct],
     enable_adaptive: wp.bool,
+    deterministic: wp.bool,
     solver_status: wp.array[SCCStatus],
     state_delta: wp.array[float32],
     state_v_aug: wp.array[float32],
@@ -1073,38 +1104,35 @@ def _solve_scc_inequalities_colored_pgs(
                             state_delta[vio + column + int32(1)] = delta_1
                     color_slot += threads_per_world
 
-                # The projected updates above have one owner per inequality.
-                # Spread their dense velocity updates across the whole block;
-                # small contact colors would otherwise leave most lanes idle.
                 _sync_threads()
                 row_count = contact_end - bcgo
                 color_size = color_end - color_start
-                update_task = lane
-                while update_task < color_size * row_count:
-                    local_color_slot = update_task / row_count
-                    row = bcgo + update_task - local_color_slot * row_count
-                    uid = inequality_ids_by_color[uio + color_start + local_color_slot]
-                    active = int32(0)
-                    if uid >= nbc + nl or phase == int32(0):
-                        active = int32(1)
-                    if active != int32(0):
-                        column = bcgo + uid
-                        column_count = int32(1)
-                        if uid >= nbc + nl:
-                            cid = uid - nbc - nl
-                            column = ccgo + int32(3) * cid
-                            if phase == int32(0):
-                                column += int32(2)
-                            else:
-                                column_count = int32(2)
-                        elif uid >= nbc:
-                            column = lcgo + uid - nbc
-                        row_start = ncts * row
-                        dv = problem_D[row_start + column] * state_delta[vio + column]
-                        if column_count == int32(2):
-                            dv += problem_D[row_start + column + int32(1)] * state_delta[vio + column + int32(1)]
-                        wp.atomic_add(state_v_aug, vio + row, dv)
-                    update_task += threads_per_world
+                if deterministic:
+                    # One writer per row sums the color's updates in schedule order.
+                    for row in range(bcgo + lane, contact_end, threads_per_world):
+                        v_row = state_v_aug[vio + row]
+                        for slot in range(color_start, color_end):
+                            uid = inequality_ids_by_color[uio + slot]
+                            if uid >= nbc + nl or phase == int32(0):
+                                v_row += _color_velocity_delta(
+                                    uid, nbc, nl, bcgo, lcgo, ccgo, phase, problem_D, ncts * row, state_delta, vio
+                                )
+                        state_v_aug[vio + row] = v_row
+                else:
+                    # The projected updates above have one owner per inequality.
+                    # Spread their dense velocity updates across the whole block;
+                    # small contact colors would otherwise leave most lanes idle.
+                    task = lane
+                    while task < color_size * row_count:
+                        slot = task / row_count
+                        row = bcgo + task - slot * row_count
+                        uid = inequality_ids_by_color[uio + color_start + slot]
+                        if uid >= nbc + nl or phase == int32(0):
+                            dv = _color_velocity_delta(
+                                uid, nbc, nl, bcgo, lcgo, ccgo, phase, problem_D, ncts * row, state_delta, vio
+                            )
+                            wp.atomic_add(state_v_aug, vio + row, dv)
+                        task += threads_per_world
                 _sync_threads()
 
         if adaptive:

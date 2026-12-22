@@ -1606,9 +1606,12 @@ class TestMenagerieBase(unittest.TestCase):
         mj_data = _mujoco.MjData(mj_model)
         _mujoco.mj_forward(mj_model, mj_data)
 
-        # Mirror SolverMuJoCo's enable_multiccd=False default. MuJoCo 3.8 turns
-        # multi-CCD on by default; Newton disables it via mjDSBL_MULTICCD.
-        mj_model.opt.disableflags |= int(_mujoco.mjtDisableBit.mjDSBL_MULTICCD)
+        # Mirror SolverMuJoCo, which keeps multi-CCD off unless the MJCF enables it
+        # (the last authored flag wins). MuJoCo 3.8 turns multi-CCD on by default.
+        root, _ = _load_and_expand_mjcf(str(self.mjcf_path))
+        multiccd = [flag.attrib["multiccd"] for flag in root.findall("option/flag") if "multiccd" in flag.attrib]
+        if not (multiccd and SolverMuJoCo._parse_enable_disable(multiccd[-1])):
+            mj_model.opt.disableflags |= int(_mujoco.mjtDisableBit.mjDSBL_MULTICCD)
 
         # Create mujoco_warp model/data with multiple worlds
         # Note: put_model creates arrays with nworld=1, expansion happens in _ensure_models
@@ -2152,7 +2155,9 @@ class TestMenagerie_UmiGripper(TestMenagerieMJCF):
     """UMI Gripper."""
 
     robot_folder = "umi_gripper"
-    skip_reason = "mujoco_warp: implicit integrators and fluid model not implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_WonikAllegro(TestMenagerieMJCF):

@@ -2225,6 +2225,8 @@ class ModelBuilder:
         """Mapping from child body index to ``(parent_body, joint_idx)`` pairs (one per joint, no dedup)."""
         self.joint_children: dict[int, list[tuple[int, int]]] = {}
         """Mapping from parent body index to ``(child_body, joint_idx)`` pairs (one per joint, no dedup)."""
+        self._body_filter_partners: dict[int, list[int]] = {}
+        """Bodies filtered against each body by :meth:`add_body_collision_filter_pair`."""
         self.joint_child: list[int] = []
         """Child body indices accumulated for :attr:`Model.joint_child`."""
         self.joint_axis: list[Vec3] = []
@@ -2655,6 +2657,50 @@ class ModelBuilder:
             shape_b: Second shape index
         """
         self._shape_collision_filter_pairs.append((min(shape_a, shape_b), max(shape_a, shape_b)))
+
+    def add_body_collision_filter_pair(self, body_a: int, body_b: int) -> None:
+        """Filter collisions between two bodies as a filtering loop-closure joint between them would, without the joint.
+
+        The filter also covers shapes added to either body later, and it follows the bodies through
+        :meth:`add_builder`, :meth:`add_world`, :meth:`replicate`, and :meth:`collapse_fixed_joints`.
+        The exception is a body that :meth:`collapse_fixed_joints` merges into the world: the shape pairs
+        filtered by then stay filtered, but shapes added to the other body afterward collide with the
+        merged body's now-static shapes.
+        Shapes whose :attr:`ShapeConfig.collision_filter_parent` is ``False`` keep colliding, and the
+        bodies' weld groups are not filtered.
+
+        Args:
+            body_a: First body index.
+            body_b: Second body index, different from ``body_a``.
+
+        Raises:
+            ValueError: If a body index is out of range or both indices are the same body.
+        """
+        for body in (body_a, body_b):
+            if not 0 <= body < self.body_count:
+                raise ValueError(f"Body index {body} is out of range [0, {self.body_count})")
+        if body_a == body_b:
+            raise ValueError(f"Cannot filter body {body_a} against itself")
+        partners = self._body_filter_partners.setdefault(body_a, [])
+        if body_b in partners:
+            return
+        partners.append(body_b)
+        self._body_filter_partners.setdefault(body_b, []).append(body_a)
+        self._filter_body_shapes(body_a, body_b)
+
+    def _filter_body_shapes(self, parent: int, child: int) -> None:
+        """Filter the participating shapes of two bodies against each other.
+
+        Static shapes (``parent == -1``) are only filtered against child shapes in their world.
+        """
+        for child_shape in self.body_shapes[child]:
+            if not self._shape_filters_parent(child_shape):
+                continue
+            world = self.shape_world[child_shape] if parent == -1 else -1
+            for parent_shape in self.body_shapes[parent]:
+                if not self._shape_filters_parent(parent_shape, world):
+                    continue
+                self.add_shape_collision_filter_pair(parent_shape, child_shape)
 
     @staticmethod
     def _default_filter_parent(joint_type: JointType, parent: int) -> bool:
@@ -4750,6 +4796,8 @@ class ModelBuilder:
                 new_child = child + body_start
                 self.joint_parents.setdefault(new_child, []).append((new_parent, joint))
                 self.joint_children.setdefault(new_parent, []).append((new_child, joint))
+            for body, partners in builder._body_filter_partners.items():
+                self._body_filter_partners[body + body_start] = [partner + body_start for partner in partners]
 
         attribute_specs.pop("body_q")
         if counts["body"]:
@@ -5649,7 +5697,9 @@ class ModelBuilder:
                 loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
                 welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+                ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
+                bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+                always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -6024,7 +6074,7 @@ class ModelBuilder:
                 MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
                 skipped and logged. Default is True.
             parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
-            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change and, unless ``override_root_xform`` is True, by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
+            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change but not by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
             up_axis: The up axis of the MuJoCo scene. The default is Z up.
             ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
             ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
@@ -7373,7 +7423,7 @@ class ModelBuilder:
             self.shape_material_friction_mode[shape] = row.friction_mode
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
-                self._add_joint_collision_filter_pairs(shape, body)
+                self._add_shape_filter_pairs(shape, body)
         self._body_variants[body] = _BodyVariants(variant_set, row_start, initial, material_ids)
 
     def _shape_row_attributes(self) -> list[str]:
@@ -7689,14 +7739,7 @@ class ModelBuilder:
         self.joint_constraint_count += cts_count
 
         if collision_filter_parent:
-            for child_shape in self.body_shapes[child]:
-                if not self._shape_filters_parent(child_shape):
-                    continue
-                world = self.shape_world[child_shape] if parent == -1 else -1
-                for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape, world):
-                        continue
-                    self.add_shape_collision_filter_pair(parent_shape, child_shape)
+            self._filter_body_shapes(parent, child)
 
         joint_index = self.joint_count - 1
         if joint_type == JointType.ROD:
@@ -10115,16 +10158,35 @@ class ModelBuilder:
             else:
                 self.joint_children[p].append((c, i))
 
+        # Body filter pairs follow merged bodies; pairs that end up on one body or the world, or lose a
+        # body the traversal dropped, go away.
+        body_filter_pairs = set()
+        for body, partners in self._body_filter_partners.items():
+            for partner in partners:
+                if not all(b in body_remap or b in body_merged_parent for b in (body, partner)):
+                    continue
+                new_a, new_b = (remap_body_frame(b)[0] for b in (body, partner))
+                if new_a >= 0 and new_b >= 0 and new_a != new_b:
+                    body_filter_pairs.add((min(new_a, new_b), max(new_a, new_b)))
+        self._body_filter_partners.clear()
+        for body_a, body_b in sorted(body_filter_pairs):
+            self._body_filter_partners.setdefault(body_a, []).append(body_b)
+            self._body_filter_partners.setdefault(body_b, []).append(body_a)
+
         # Merging moves shapes onto a surviving body and re-parents the joints below the removed
         # bodies, so the direct pairs that add_joint() and add_shape() added no longer cover every
-        # pair of bodies a filtering joint now connects. Complete them for the joints touching a
-        # body that absorbed others; bodies merged into the world filter nothing, as in MuJoCo.
+        # pair of bodies a filtering joint or body filter pair now connects. Complete them for the
+        # pairs touching a body that absorbed others; bodies merged into the world filter nothing,
+        # as in MuJoCo.
         merge_targets = {body_remap[target] for target in body_merged_parent.values() if target >= 0}
         if merge_targets:
             filter_pairs = set(self._shape_collision_filter_pairs)
-            for joint, (parent, child) in enumerate(zip(self.joint_parent, self.joint_child, strict=True)):
-                if parent < 0 or not self.joint_collision_filter_parent[joint]:
-                    continue
+            joint_pairs = [
+                (parent, child)
+                for joint, (parent, child) in enumerate(zip(self.joint_parent, self.joint_child, strict=True))
+                if parent >= 0 and self.joint_collision_filter_parent[joint]
+            ]
+            for parent, child in joint_pairs + sorted(body_filter_pairs):
                 if parent not in merge_targets and child not in merge_targets:
                     continue
                 for parent_shape in self.body_shapes[parent]:
@@ -10395,7 +10457,7 @@ class ModelBuilder:
         self.shape_collision_filter_parent.append(cfg.collision_filter_parent)
 
         if cfg.has_shape_collision and cfg.collision_filter_parent:
-            self._add_joint_collision_filter_pairs(shape, body)
+            self._add_shape_filter_pairs(shape, body)
 
         if shape_mass_props is not None:
             m, c, inertia = shape_mass_props
@@ -10412,8 +10474,8 @@ class ModelBuilder:
 
         return shape
 
-    def _add_joint_collision_filter_pairs(self, shape: int, body: int) -> None:
-        """Filter a shape against the shapes of bodies joined to ``body`` by filtering joints.
+    def _add_shape_filter_pairs(self, shape: int, body: int) -> None:
+        """Filter a shape against the shapes of bodies joined to ``body`` by filtering joints or body filter pairs.
 
         Shapes that do not collide or opted out of parent filtering (see
         :meth:`_shape_filters_parent`) are skipped on both sides.
@@ -10436,6 +10498,10 @@ class ModelBuilder:
                 if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
+        for partner in self._body_filter_partners.get(body, ()):
+            for partner_shape in self.body_shapes[partner]:
+                if self._shape_filters_parent(partner_shape):
+                    self.add_shape_collision_filter_pair(shape, partner_shape)
 
     def add_shape_plane(
         self,
@@ -15387,6 +15453,7 @@ class ModelBuilder:
         using vectorized numpy operations for efficiency:
 
         - Body references: shape_body, joint_parent, joint_child
+        - Material references: shape_material_id
         - Custom attribute references to bodies, joints, shapes, articulations, and particles
         - Particle references: spring, triangle, edge, and tetrahedron connectivity
         - Self-referential joints: joint_parent[i] != joint_child[i]
@@ -15436,6 +15503,20 @@ class ModelBuilder:
                 raise ValueError(
                     f"Invalid body reference in shape_body: shape {idx} ('{shape_label}') references body {shape_body[idx]}, "
                     f"but valid range is [-1, {body_count - 1}] (body_count={body_count})."
+                )
+
+        # Validate shape_material_id references: must be -1 or an ID returned by add_material()
+        if self._shape_material_id is not None:
+            material_count = len(self._material_names)
+            shape_material_id = np.array(self._shape_material_id, dtype=np.int64)
+            invalid_mask = (shape_material_id < -1) | (shape_material_id >= material_count)
+            if np.any(invalid_mask):
+                idx = np.where(invalid_mask)[0][0]
+                shape_label = self.shape_label[idx] or f"shape_{idx}"
+                raise ValueError(
+                    f"Invalid material reference in shape_material_id: shape {idx} ('{shape_label}') references "
+                    f"material {shape_material_id[idx]}, but valid range is [-1, {material_count - 1}] "
+                    f"(material_count={material_count}). Use an ID returned by add_material()."
                 )
 
         # Validate joint_parent references: must be in [-1, body_count-1]
@@ -16535,8 +16616,8 @@ class ModelBuilder:
                 Skipped checks include finiteness, symmetry,
                 positive-definiteness, bounds, and triangle-inequality checks. Does not undo earlier importer
                 processing, shape mass computation, or fixed-joint merging. Default is False.
-            skip_validation_structure: If True, skips validation of structural invariants (body/joint references,
-                particle topology, array lengths, monotonicity). Default is False.
+            skip_validation_structure: If True, skips validation of structural invariants (body/joint/material
+                references, particle topology, array lengths, monotonicity). Default is False.
             skip_validation_joint_ordering: If True, skips validation of DFS topological joint ordering within
                 articulations. Default is True (opt-in) because this check has O(n log n) complexity.
 

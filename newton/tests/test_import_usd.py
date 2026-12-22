@@ -10284,6 +10284,32 @@ def Xform "Articulation" (
                     mujoco.mj_forward(solver.mj_model, solver.mj_data)
                     self.assertEqual(solver.mj_data.ncon, 0 if filtered else 1)
 
+        # Equalities kept native filter only an explicit collisionEnabled=false between two bodies.
+        for kind in ("connect", "weld"):
+            for endpoint in ("body", "world0", "world1"):
+                for collision_enabled in (None, True, False, "sampled") if endpoint == "body" else (False,):
+                    with self.subTest(native=True, kind=kind, endpoint=endpoint, collision_enabled=collision_enabled):
+                        sampled = collision_enabled == "sampled"
+                        stage = build_stage(kind, 1.0, endpoint, None if sampled else collision_enabled, True)
+                        if sampled:
+                            # Time samples alone are not a default-time value.
+                            joint = UsdPhysics.Joint(stage.GetPrimAtPath("/World/Equality"))
+                            joint.CreateCollisionEnabledAttr().Set(True, 1.0)
+                        builder = newton.ModelBuilder()
+                        SolverMuJoCo.register_custom_attributes(builder)
+                        result = builder.add_usd(
+                            stage, enable_self_collisions=True, convert_mjc_equality_constraints=False
+                        )
+                        self.assertNotIn("/World/Equality", result["path_joint_map"])
+                        # A shape added after import is filtered too.
+                        body = result["path_body_map"]["/World/A" if endpoint == "body" else "/World/Body"]
+                        builder.add_shape_sphere(body, radius=0.1)
+                        model = builder.finalize(device="cpu")
+                        solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                        filtered = endpoint == "body" and collision_enabled is False
+                        self.assertEqual(solver.mj_data.ncon, 0 if filtered else 2)
+
     @requires("pxr.Usd", "newton_usd_schemas")
     def test_mjc_equality_connect_site_parsing(self):
         """Test that MjcEqualityConnectAPI on a spherical joint is parsed as a connect equality constraint."""
@@ -11088,7 +11114,7 @@ def Xform "Articulation" (
             stage,
             xform=wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * wp.pi)),
         )
-        np.testing.assert_allclose(builder.world_gravity[0], (-8.0, 6.0, 0.0), atol=1.0e-5)
+        np.testing.assert_allclose(builder.world_gravity[0], (6.0, 8.0, 0.0), atol=1.0e-5)
 
         builder = newton.ModelBuilder()
         builder.add_usd(
