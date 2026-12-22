@@ -10,10 +10,10 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
-from ...geometry.box_contact import (
-    BoxContactPatch,
-    box_contact_patch,
+from ...geometry.box_transport import (
+    BoxTransport,
     box_pair_motion,
+    prepare_box_transport,
     serial_box_runs,
     transport_box_contact,
 )
@@ -878,7 +878,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     moved = bool(False)
     pose_a = wp.transform_identity()
     pose_b = wp.transform_identity()
-    patch = BoxContactPatch()
+    patch = BoxTransport()
     if box_pair:
         pose_a = X_wb_a * shape_transform[shape_a]
         pose_b = X_wb_b * shape_transform[shape_b]
@@ -896,7 +896,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
             # A speculative constraint uses the true separation even
             # outside the activation margin to limit closing velocity.
             cutoff = wp.inf if speculative else margin
-            patch = box_contact_patch(
+            patch = prepare_box_transport(
                 shape_a,
                 shape_b,
                 pose_a,
@@ -908,6 +908,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
                 rigid_contact_normal[first],
                 sticky,
                 cutoff,
+                margin,
             )
 
     for tid in range(first, end):

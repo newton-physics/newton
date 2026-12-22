@@ -7,8 +7,6 @@ Contact data structures for collision detection.
 This module defines the core contact data structures used throughout the collision detection system.
 """
 
-from typing import Any
-
 import warp as wp
 
 # Bit flag and mask used to encode heightfield shape indices in collision pair buffers.
@@ -61,6 +59,7 @@ class ContactData:
         contact_stiffness: Contact stiffness. 0.0 means no stiffness was set.
         contact_damping: Contact damping scale. 0.0 means no damping was set.
         contact_friction_scale: Friction scaling factor. 0.0 means no friction was set.
+        box_slot: Retained box slot (zero when no box support is tracked).
         sort_sub_key: Sub-key for deterministic contact sorting (encodes edge/triangle/vertex index).
     """
 
@@ -78,6 +77,7 @@ class ContactData:
     contact_damping: float
     contact_friction_scale: float
     sort_sub_key: int
+    box_slot: int
 
 
 @wp.func
@@ -262,18 +262,4 @@ def contact_passes_speculative_gap_check(
             max_speculative_extension,
         )
         >= 0.0
-    )
-
-
-@wp.func
-def admit_speculative_contact(contact_data: ContactData, writer_data: Any) -> bool:
-    """Test the authored gap and the closing speed at the candidate endpoints."""
-    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
-    return contact_passes_speculative_gap_check(
-        contact_data,
-        writer_data.shape_transform,
-        writer_data.shape_linear_velocity,
-        writer_data.shape_angular_velocity,
-        writer_data.collision_update_dt,
-        writer_data.max_speculative_extension,
     )

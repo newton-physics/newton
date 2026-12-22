@@ -1,128 +1,192 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Transport finite box contacts without changing the collision buffer or its generation."""
+"""Finite box contacts from the separating axes of the two boxes."""
 
 import warp as wp
 
-from ..math import orthonormal_basis
-from .multicontact import (
-    BOX_FACE_SLOT,
-    COS_DEEPEST_CONTACT_THRESHOLD_ANGLE,
-    EPS,
-    _box_edge_witnesses,
-    _box_face_aligned,
-    _box_face_axis,
-    _clip_box_faces,
-    _reduce_box_polygon,
-    approx_max_quadrilateral_area_with_calipers,
-    body_projector_project,
-    remove_zero_length_edges,
-)
-from .penetration import _box_box_depth, _box_box_feature
+from .multicontact import EPS, MAX_CLIP_VERTEX_MERGE_DISTANCE
+from .penetration import _axis, _box_box_feature
 from .simplex_solver import FLOAT32_EPS
 
+# Low bits hold a dense, one-based slot. Full faces can reuse a material corner.
+BOX_FACE_SLOT = wp.constant(1 << 3)
+
+# The intersection of two projected rectangles has at most eight vertices.
+_BoxRows = wp.types.matrix(shape=(8, 4), dtype=wp.float32)
+
+
+@wp.struct
+class BoxContactCandidates:
+    """World midpoints and signed separations before gap filtering."""
+
+    normal: wp.vec3
+    rows: _BoxRows
+    count: int
+    complete_face: bool
+    merge_distance: float
+
+
+@wp.struct
+class BoxContactPatch:
+    """At most four retained contacts, deepest first."""
+
+    normal: wp.vec3
+    rows: wp.mat44
+    count: int
+    complete_face: bool
+
 
 @wp.func
-def box_pair_motion(
-    pose_a: wp.transform, pose_b: wp.transform, old_a: wp.transform, old_b: wp.transform
-) -> tuple[bool, wp.quat]:
-    """Return relative motion and the common rotation to apply to each row normal."""
-    qa = wp.transform_get_rotation(pose_a)
-    qb = wp.transform_get_rotation(pose_b)
-    a = wp.transform_get_rotation(old_a)
-    b = wp.transform_get_rotation(old_b)
-    delta = wp.transform_get_translation(pose_b) - wp.transform_get_translation(pose_a)
-    old = wp.transform_get_translation(old_b) - wp.transform_get_translation(old_a)
-    if wp.dot(qa - a, qa - a) == 0.0 and wp.dot(qb - b, qb - b) == 0.0:
-        return wp.length_sq(delta - old) > 0.0, wp.quat_identity()
-
-    # All witnesses and their normal move together under a rigid change of
-    # frame. Compare quaternions up to sign, allowing float32 roundoff.
-    rotation = qa * wp.quat_inverse(a)
-    other = rotation * b
-    diff = other - qb if wp.dot(other, qb) >= 0.0 else other + qb
-    if wp.dot(diff, diff) <= 1.0e-12:
-        if wp.length_sq(delta - wp.quat_rotate(rotation, old)) <= 1.0e-12 * wp.length_sq(old):
-            return False, rotation
-    return True, wp.quat_identity()
+def _row(point: wp.vec3, gap: float) -> wp.vec4:
+    return wp.vec4(point[0], point[1], point[2], gap)
 
 
 @wp.func
-def _covered_face(
-    reference: wp.transform,
+def _clip_side(src: wp.array[wp.vec3], count: int, dst: wp.array[wp.vec3], axis: int, bound: float, sign: float) -> int:
+    """Clip in a reference face's tangent coordinates. The third coordinate is the gap."""
+    size = int(0)
+    if count > 0:
+        start = src[count - 1]
+        a = sign * start[axis] - bound
+        for i in range(count):
+            end = src[i]
+            b = sign * end[axis] - bound
+            # A point on a boundary is emitted as a vertex, never a second
+            # time as the intersection of the segment with that boundary.
+            if (a < 0.0 and b > 0.0) or (b < 0.0 and a > 0.0):
+                point = start + (end - start) * (a / (a - b))
+                point[axis] = sign * bound
+                dst[size] = point
+                size += 1
+            if b <= 0.0:
+                dst[size] = end
+                size += 1
+            start = end
+            a = b
+    return size
+
+
+@wp.func
+def _face_contacts(
+    ref: wp.transform,
     half: wp.vec3,
-    other: wp.transform,
+    incident: wp.transform,
     extent: wp.vec3,
-    old_reference: wp.transform,
-    old_other: wp.transform,
-    old_normal: wp.vec3,
-) -> tuple[wp.vec3, int, bool]:
-    """Certify a reference face and decide whether its material corners still apply."""
-    old_rotation = wp.transform_get_rotation(old_reference)
-    direction = wp.quat_rotate_inv(old_rotation, old_normal)
-    axis = int(wp.argmax(wp.abs(direction)))
-    if wp.abs(direction[axis]) < COS_DEEPEST_CONTACT_THRESHOLD_ANGLE:
-        return wp.vec3(), -1, False
+    axis: int,
+) -> BoxContactCandidates:
+    """Clip the most opposed incident face against all four sides of the reference face."""
+    rotation = wp.transform_get_rotation(ref)
+    center = wp.transform_get_translation(ref)
+    offset = wp.quat_rotate_inv(rotation, wp.transform_get_translation(incident) - center)
+    relative = wp.quat_inverse(rotation) * wp.transform_get_rotation(incident)
+    sign = wp.sign(offset[axis])
+    normal = sign * _axis(axis)
+    direction = wp.quat_rotate_inv(relative, -normal)
+    face = int(wp.argmax(wp.abs(direction)))
     u = (axis + 1) % 3
     v = (axis + 2) % 3
-    face = wp.vec3()
-    face[axis] = wp.sign(direction[axis])
-    rotation = wp.transform_get_rotation(reference)
-    local = wp.quat_rotate_inv(rotation, wp.transform_get_translation(other) - wp.transform_get_translation(reference))
-    along = local[axis] * face[axis]
-    room = half - wp.abs(local)
-    if along < 0.0 or room[u] <= 0.0 or room[v] <= 0.0:
-        return wp.vec3(), -1, False
+    i = (face + 1) % 3
+    j = (face + 2) % 3
+    polygon = wp.zeros(shape=(8,), dtype=wp.vec3)
+    inside = bool(True)
+    for k in range(4):
+        corner = wp.vec3()
+        corner[face] = wp.sign(direction[face]) * extent[face]
+        corner[i] = extent[i] if k == 1 or k == 2 else -extent[i]
+        corner[j] = extent[j] if k >= 2 else -extent[j]
+        local = wp.quat_rotate(relative, corner)
+        x = offset[u] + local[u]
+        y = offset[v] + local[v]
+        # Subtract the reference support before adding the corner offset.
+        gap = (sign * offset[axis] - half[axis]) + sign * local[axis]
+        polygon[k] = wp.vec3(x, y, gap)
+        inside = inside and wp.abs(x) <= half[u] and wp.abs(y) <= half[v]
 
-    # A ball of radius d around the deepest vertex inside the reference
-    # certifies the penetrating depth d. The vertex's tangential and axial
-    # offsets sum to at most sqrt(2) times its radius. A smaller support
-    # needs the oriented footprint and an explicit minimum-axis check.
-    spare = wp.min(room[u], room[v])
-    radius_sq = wp.length_sq(extent)
-    clearance = along - half[axis]
-    bound = spare + clearance
-    relative = wp.quat_inverse(rotation) * wp.transform_get_rotation(other)
-    if spare * spare < radius_sq or along * along < radius_sq or bound < 0.0 or bound * bound < 2.0 * radius_sq:
-        r = wp.quat_to_matrix(relative)
-        if wp.dot(wp.abs(r[u]), extent) >= room[u] or wp.dot(wp.abs(r[v]), extent) >= room[v]:
-            return wp.vec3(), -1, False
-        depth = wp.dot(wp.abs(r[axis]), extent) - clearance
-        if depth > 0.0:
-            _, minimum = _box_box_depth(half, extent, relative, local)
-            if depth > minimum + EPS:
-                return wp.vec3(), -1, False
+    count = int(4)
+    if not inside:
+        tmp = wp.zeros(shape=(8,), dtype=wp.vec3)
+        count = _clip_side(polygon, count, tmp, 0, half[u], 1.0)
+        count = _clip_side(tmp, count, polygon, 0, half[u], -1.0)
+        count = _clip_side(polygon, count, tmp, 1, half[v], 1.0)
+        count = _clip_side(tmp, count, polygon, 1, half[v], -1.0)
 
-    normal = wp.quat_rotate(rotation, face)
-    old_local = wp.quat_rotate_inv(
-        old_rotation, wp.transform_get_translation(old_other) - wp.transform_get_translation(old_reference)
-    )
-    old_n = wp.quat_rotate_inv(wp.transform_get_rotation(old_other), wp.quat_rotate(old_rotation, face))
-    new_n = wp.quat_rotate_inv(wp.transform_get_rotation(other), normal)
-    if wp.length_sq(old_n - new_n) <= 1.0e-12:
-        old_spare = half - wp.abs(old_local)
-        old_r = wp.quat_to_matrix(wp.quat_inverse(old_rotation) * wp.transform_get_rotation(old_other))
-        if wp.dot(wp.abs(old_r[u]), extent) < old_spare[u] and wp.dot(wp.abs(old_r[v]), extent) < old_spare[v]:
-            return normal, axis, True
-    return normal, axis, False
+    result = BoxContactCandidates()
+    result.normal = wp.quat_rotate(rotation, normal)
+    result.count = count
+    # A zero in-plane extent collapses a rectangle to a segment or a
+    # point. Let the ordinary distance reduction remove equal endpoints.
+    result.complete_face = inside and extent[i] > 0.0 and extent[j] > 0.0
+    if not inside:
+        # Match the sliver policy of the convex manifold. Bound merging by
+        # the input face widths so a thin box keeps its two supporting sides.
+        width = wp.min(wp.min(half[u], half[v]), wp.min(extent[i], extent[j]))
+        result.merge_distance = wp.min(width, MAX_CLIP_VERTEX_MERGE_DISTANCE)
+    rows = _BoxRows()
+    for k in range(count):
+        point = polygon[k]
+        local_center = wp.vec3()
+        local_center[u] = point[0]
+        local_center[v] = point[1]
+        local_center[axis] = sign * (half[axis] + 0.5 * point[2])
+        rows[k] = _row(center + wp.quat_rotate(rotation, local_center), point[2])
+    result.rows = rows
+    return result
 
 
 @wp.func
-def _incident_box_corner(pose: wp.transform, half: wp.vec3, normal: wp.vec3, slot: int) -> wp.vec3:
-    """Rebuild a changed face deepest first within the original row count."""
-    direction = wp.quat_rotate_inv(wp.transform_get_rotation(pose), normal)
-    axis = int(wp.argmax(wp.abs(direction)))
-    u = (axis + 1) % 3
-    v = (axis + 2) % 3
-    if wp.abs(direction[u]) * half[u] > wp.abs(direction[v]) * half[v]:
-        u, v = v, u
-    corner = -wp.cw_mul(wp.sign(direction), half)
-    if slot & 1:
-        corner[u] = -corner[u]
-    if slot & 2:
-        corner[v] = -corner[v]
-    return wp.transform_point(pose, corner)
+def _crossed_edges(
+    pose: wp.transform,
+    half_a: wp.vec3,
+    half_b: wp.vec3,
+    rotation: wp.quat,
+    position: wp.vec3,
+    normal: wp.vec3,
+    feature: int,
+    tol: float,
+) -> BoxContactCandidates:
+    """Intersect projected support lines and certify finite edge parameters."""
+    i = (feature - 6) // 3
+    j = (feature - 6) % 3
+    u = _axis(i)
+    v = wp.transpose(wp.quat_to_matrix(rotation))[j]
+    a = wp.cw_mul(wp.sign(normal), half_a)
+    b = wp.cw_mul(wp.sign(wp.quat_rotate_inv(rotation, -normal)), half_b)
+    a[i] = 0.0
+    b[j] = 0.0
+    b = position + wp.quat_rotate(rotation, b)
+    result = BoxContactCandidates()
+    det = wp.dot(wp.cross(u, v), normal)
+    if det == 0.0:
+        return result
+    sa = wp.dot(wp.cross(b - a, v), normal) / det
+    sb = wp.dot(wp.cross(b - a, u), normal) / det
+    if wp.abs(sa) > half_a[i] + tol or wp.abs(sb) > half_b[j] + tol:
+        return result
+    result.normal = wp.transform_vector(pose, normal)
+    gap = wp.dot(b - a, normal)
+    center = 0.5 * (a + sa * u + b + sb * v)
+    rows = _BoxRows()
+    rows[0] = _row(wp.transform_point(pose, center), gap)
+    result.count = 1
+
+    # The projected edges diverge by |sin(angle)| per unit length.
+    # Retain the finite line band within the same surface tolerance as
+    # trim_all_in_place, collapsing a short band to the exact crossing.
+    span = EPS / wp.abs(det)
+    if 2.0 * span >= wp.min(wp.min(half_a[i], half_b[j]), MAX_CLIP_VERTEX_MERGE_DISTANCE):
+        other = -sb * wp.dot(u, v)
+        radius = half_b[j] * wp.abs(wp.dot(u, v))
+        lo = wp.max(-half_a[i] - sa, other - radius)
+        hi = wp.min(half_a[i] - sa, other + radius)
+        start = wp.max(lo, -span)
+        end = wp.min(hi, span)
+        if end - start >= wp.min(0.5 * (hi - lo), MAX_CLIP_VERTEX_MERGE_DISTANCE) and end - start > EPS:
+            rows[0] = _row(wp.transform_point(pose, center + start * u), gap)
+            rows[1] = _row(wp.transform_point(pose, center + end * u), gap)
+            result.count = 2
+    result.rows = rows
+    return result
 
 
 @wp.func(inline=False)
@@ -165,278 +229,141 @@ def _closest_box_features(
     return pa, pb, span
 
 
-@wp.struct
-class BoxContactPatch:
-    """Current support for a pair. Rows hold world midpoint and signed gap."""
-
-    normal: wp.vec3
-    rows: wp.mat44
-    count: int
-    # A covered face uses its incident material witnesses directly.
-    reference: int
-    slide: bool
-
-
-@wp.func
-def _box_row(pose_a: wp.transform, a: wp.vec3, b: wp.vec3, normal: wp.vec3) -> wp.vec4:
-    pa = wp.transform_point(pose_a, a)
-    pb = wp.transform_point(pose_a, b)
-    center = 0.5 * (pa + pb)
-    return wp.vec4(center[0], center[1], center[2], wp.dot(pb - pa, normal))
-
-
-@wp.func
-def _box_rim_contact(
-    pose_a: wp.transform,
-    half_a: wp.vec3,
-    half_b: wp.vec3,
-    rotation: wp.quat,
-    position: wp.vec3,
-    direction: wp.vec3,
-) -> BoxContactPatch:
-    """Retain both endpoints for parallel edges and one row for a single vertex."""
-    a, b, span = _closest_box_features(half_a, half_b, rotation, position)
-    normal = wp.normalize(b - a) if wp.length_sq(b - a) > 0.0 else direction
-    patch = BoxContactPatch()
-    patch.normal = wp.transform_vector(pose_a, normal)
-    patch.count = 1
-    rows = wp.mat44()
-    rows[0] = _box_row(pose_a, a, b, patch.normal)
-    if wp.length_sq(span) > EPS * EPS:
-        rows[1] = _box_row(pose_a, a + span, b + span, patch.normal)
-        patch.count = 2
-    patch.rows = rows
-    return patch
-
-
 @wp.func(inline=False)
-def _refresh_box_pair(
+def box_contact_candidates(
     pose_a: wp.transform, half_a: wp.vec3, pose_b: wp.transform, half_b: wp.vec3, cutoff: float
-) -> BoxContactPatch:
-    """Rebuild lost features once for all retained slots of the pair."""
-    patch = BoxContactPatch()
+) -> BoxContactCandidates:
+    """Use all face and crossed-edge axes. A separating gap only bounds the true distance."""
     qa = wp.transform_get_rotation(pose_a)
     qb = wp.transform_get_rotation(pose_b)
     delta = wp.transform_get_translation(pose_b) - wp.transform_get_translation(pose_a)
-    pos21 = wp.quat_rotate_inv(qa, delta)
+    position = wp.quat_rotate_inv(qa, delta)
     rotation = wp.quat_inverse(qa) * qb
-    direction, depth, feature = _box_box_feature(half_a, half_b, rotation, pos21, prefer_face=True)
-    # The old normal can miss separation along a different axis. Only
-    # a current lower bound beyond the activation margin excludes it.
-    if depth < -wp.max(0.0, cutoff):
-        return patch
-    crossed = feature >= 6
-    if crossed and depth <= 0.0:
-        # A cross product can tie a face within roundoff. Keep the face
-        # when its footprint crosses the other without enclosing a corner.
-        other = wp.quat_rotate_inv(rotation, -direction)
-        crossed = not (
-            _box_face_aligned(direction, _box_face_axis(direction)) or _box_face_aligned(other, _box_face_axis(other))
-        )
-    if crossed:
-        tol = EPS if depth > 0.0 else 0.0
-        a, b, valid = _box_edge_witnesses(half_a, half_b, rotation, pos21, direction, feature, tol)
-        if valid:
-            patch.normal = wp.quat_rotate(qa, direction)
-            patch.count = 1
-            rows = wp.mat44()
-            rows[0] = _box_row(pose_a, a, b, patch.normal)
-            patch.rows = rows
-            return patch
-        if depth <= 0.0:
-            return _box_rim_contact(pose_a, half_a, half_b, rotation, pos21, direction)
-        return patch
+    normal, depth, feature = _box_box_feature(half_a, half_b, rotation, position, prefer_face=True)
+    tol = 8.0 * FLOAT32_EPS * (wp.length(half_a) + wp.length(half_b))
+    if depth + tol < -wp.max(0.0, cutoff):
+        return BoxContactCandidates()
 
-    # Use the detector's face projection, winding and support reduction.
-    # The existing slot count can be smaller than the new polygon.
-    tangent_x, tangent_y = orthonormal_basis(direction)
-    polygon = wp.zeros(shape=(10,), dtype=wp.vec2f)
-    clipped, projector_a, projector_b = _clip_box_faces(
-        half_a, half_b, rotation, pos21, direction, tangent_x, tangent_y, polygon
-    )
-    # The normal gap between the two planes is affine in the tangent
-    # coordinates. Preserve its minimum even if cleanup merges every edge.
-    inv_a = 1.0 / wp.dot(projector_a.normal, direction)
-    inv_b = 1.0 / wp.dot(projector_b.normal, direction)
-    slope = inv_a * projector_a.normal - inv_b * projector_b.normal
-    gradient = wp.vec2(wp.dot(tangent_x, slope), wp.dot(tangent_y, slope))
-    deepest = wp.vec2()
-    minimum = float(wp.inf)
-    for i in range(clipped):
-        height = wp.dot(gradient, polygon[i])
-        if height < minimum:
-            minimum = height
-            deepest = polygon[i]
-    if depth <= 0.0:
-        gap = minimum + inv_a * projector_a.plane_d - inv_b * projector_b.plane_d
-        # Outside a finite face the SAT gap can be strictly smaller
-        # than the distance, even if the other face projects onto it.
-        tol = 8.0 * FLOAT32_EPS * (wp.length(half_a) + wp.length(half_b))
-        if clipped == 0 or gap > -depth + tol:
-            return _box_rim_contact(pose_a, half_a, half_b, rotation, pos21, direction)
+    contacts = BoxContactCandidates()
+    # Parallel supporting faces can certify the same axis in either
+    # frame. Clip the smaller face against the larger one so identical
+    # physical corners keep their identity when the pair order changes.
+    local_b = wp.quat_rotate_inv(rotation, normal)
+    ia = int(wp.argmax(wp.abs(normal)))
+    ib = int(wp.argmax(wp.abs(local_b)))
+    align_sq = (8.0 * FLOAT32_EPS) ** 2.0
+    face_a = wp.length_sq(wp.cross(normal, _axis(ia))) <= align_sq
+    face_b = wp.length_sq(wp.cross(local_b, _axis(ib))) <= align_sq
+    if face_a and face_b:
+        area_a = half_a[(ia + 1) % 3] * half_a[(ia + 2) % 3]
+        area_b = half_b[(ib + 1) % 3] * half_b[(ib + 2) % 3]
+        feature = ia if area_a >= area_b else ib + 3
+    elif face_a:
+        feature = ia
+    elif face_b:
+        feature = ib + 3
 
-    count = remove_zero_length_edges(polygon, clipped, EPS)
-    if count == 0 and clipped > 0:
-        polygon[0] = deepest
-        count = 1
-    indices = wp.vec4i(0, 1, 2, 3)
-    if count > 4:
-        count = _reduce_box_polygon(
-            polygon, count, wp.vec3(), tangent_x, tangent_y, direction, projector_a, projector_b, 0.0
-        )
-        if count > 4:
-            indices = approx_max_quadrilateral_area_with_calipers(polygon, count)
-            count = 4
-
-    # Assign available slots by increasing gap. In particular a single
-    # witness must follow the new extremum after a pivot about the old one.
-    gaps = wp.vec4(wp.inf)
-    for idx in range(count):
-        gaps[idx] = wp.dot(gradient, polygon[indices[idx]])
-    patch.normal = wp.quat_rotate(qa, direction)
-    patch.count = count
-    rows = wp.mat44()
-    for i in range(count):
-        index = int(wp.argmin(gaps))
-        gaps[index] = wp.inf
-        xy = polygon[indices[index]]
-        pt = tangent_x * xy[0] + tangent_y * xy[1]
-        pa = body_projector_project(projector_a, pt, direction)
-        pb = body_projector_project(projector_b, pt, direction)
-        rows[i] = _box_row(pose_a, pa, pb, patch.normal)
-    patch.rows = rows
-    return patch
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-return false;
-#else
-return true;
-#endif
-""")
-def serial_box_runs() -> bool:
-    """Process contiguous rows together on targets without warp matching."""
-    ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-const unsigned long long pair = (static_cast<unsigned long long>(shape_a) << 32) | unsigned(shape_b);
-return __match_any_sync(__activemask(), pair);
-#else
-return 1u;
-#endif
-""")
-def _box_peers(shape_a: int, shape_b: int) -> wp.uint32:
-    """Group only active lanes reconstructing the same ordered shape pair."""
-    ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-return (threadIdx.x & 31) == __ffs(peers) - 1;
-#else
-return true;
-#endif
-""")
-def _box_leader(peers: wp.uint32) -> bool: ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-if (__popc(peers) > 1) {
-    const int source = __ffs(peers) - 1;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        values[i] = __shfl_sync(peers, values[i], source);
-}
-#endif
-return values;
-""")
-def _from_box_leader(values: wp.vec4, peers: wp.uint32) -> wp.vec4:
-    """Read one fixed patch field from the same lane in every matching group."""
-    ...
-
-
-@wp.func
-def box_contact_patch(
-    shape_a: int,
-    shape_b: int,
-    pose_a: wp.transform,
-    half_a: wp.vec3,
-    pose_b: wp.transform,
-    half_b: wp.vec3,
-    old_a: wp.transform,
-    old_b: wp.transform,
-    normal: wp.vec3,
-    sticky: bool,
-    cutoff: float,
-) -> BoxContactPatch:
-    """Certify a covered face or rebuild the finite manifold in the current poses."""
-    patch = BoxContactPatch()
-    # Sticky replay can mix old witnesses and fresh face slots. Once the
-    # boxes move relative to one another, all rows need the same ordering.
-    if not sticky:
-        outward, k, slide = _covered_face(pose_a, half_a, pose_b, half_b, old_a, old_b, normal)
-        if k >= 0:
-            patch.normal = outward
-            patch.reference = k + 1
-            patch.slide = slide
-            patch.count = 4
-            return patch
-        outward, k, slide = _covered_face(pose_b, half_b, pose_a, half_a, old_b, old_a, -normal)
-        if k >= 0:
-            patch.normal = -outward
-            patch.reference = -(k + 1)
-            patch.slide = slide
-            patch.count = 4
-            return patch
-    # Keep cheap face transfers parallel. Only the finite-feature
-    # query is shared, independently within each active warp subset.
-    peers = _box_peers(shape_a, shape_b)
-    if _box_leader(peers):
-        patch = _refresh_box_pair(pose_a, half_a, pose_b, half_b, cutoff)
-    n = patch.normal
-    info = _from_box_leader(wp.vec4(n[0], n[1], n[2], float(patch.count)), peers)
-    patch.normal = wp.vec3(info[0], info[1], info[2])
-    patch.count = int(info[3])
-    rows = wp.mat44()
-    for index in range(4):
-        rows[index] = _from_box_leader(patch.rows[index], peers)
-    patch.rows = rows
-    return patch
-
-
-@wp.func
-def transport_box_contact(
-    patch: BoxContactPatch,
-    pose_a: wp.transform,
-    half_a: wp.vec3,
-    pose_b: wp.transform,
-    half_b: wp.vec3,
-    point_a: wp.vec3,
-    point_b: wp.vec3,
-    normal: wp.vec3,
-    tag: int,
-) -> tuple[wp.vec3, float, wp.vec3, bool]:
-    """Map one retained row to the shared patch without changing the collision buffer."""
-    slot = (tag - 1) & (BOX_FACE_SLOT - 1)
-    if slot >= patch.count:
-        return 0.5 * (point_a + point_b), wp.dot(point_b - point_a, normal), normal, False
-    n = patch.normal
-    if patch.reference == 0:
-        row = patch.rows[slot]
-        return wp.vec3(row[0], row[1], row[2]), row[3], n, True
-    # Only a full incident polygon identifies material corners. A
-    # separate deepest witness can duplicate an endpoint of a segment.
-    material = patch.slide and (tag & BOX_FACE_SLOT) != 0
-    if patch.reference > 0:
-        b = point_b if material else _incident_box_corner(pose_b, half_b, n, slot)
-        gap = wp.dot(b - wp.transform_get_translation(pose_a), n) - half_a[patch.reference - 1]
-        a = b - gap * n
+    if feature >= 6:
+        contacts = _crossed_edges(pose_a, half_a, half_b, rotation, position, normal, feature, tol)
+        if contacts.count > 0:
+            return contacts
     else:
-        a = point_a if material else _incident_box_corner(pose_a, half_a, -n, slot)
-        gap = wp.dot(wp.transform_get_translation(pose_b) - a, n) - half_b[-patch.reference - 1]
-        b = a + gap * n
-    return 0.5 * (a + b), wp.dot(b - a, n), n, True
+        if feature < 3:
+            contacts = _face_contacts(pose_a, half_a, pose_b, half_b, feature)
+        else:
+            contacts = _face_contacts(pose_b, half_b, pose_a, half_a, feature - 3)
+            contacts.normal = -contacts.normal
+        if contacts.count > 0:
+            if depth >= 0.0:
+                return contacts
+            for k in range(contacts.count):
+                if contacts.rows[k, 3] <= -depth + tol:
+                    return contacts
+
+    # For disjoint features the largest SAT gap can underestimate the
+    # Euclidean distance. At a degenerate overlap, first move B to the
+    # supporting plane, then undo that translation on its witness.
+    shift = wp.max(depth, 0.0) * normal
+    a, b, span = _closest_box_features(half_a, half_b, rotation, position + shift)
+    b -= shift
+    distance = -depth
+    if depth <= 0.0:
+        distance = wp.length(b - a)
+        if distance > 0.0:
+            normal = (b - a) / distance
+    contacts.normal = wp.quat_rotate(qa, normal)
+    contacts.count = 1
+    contacts.complete_face = False
+    rows = _BoxRows()
+    midpoint = 0.5 * (a + b)
+    rows[0] = _row(wp.transform_point(pose_a, midpoint), distance)
+    if wp.length_sq(span) > EPS * EPS:
+        rows[1] = _row(wp.transform_point(pose_a, midpoint + span), distance)
+        contacts.count = 2
+    contacts.rows = rows
+    return contacts
+
+
+@wp.func
+def reduce_box_contacts(candidates: BoxContactCandidates, mask: int, margin: float) -> BoxContactPatch:
+    """Keep the deepest admissible support and distribute remaining points over the patch."""
+    patch = BoxContactPatch()
+    patch.normal = candidates.normal
+    patch.complete_face = candidates.complete_face
+    rows = wp.mat44()
+    count = int(0)
+    if candidates.complete_face:
+        gaps = wp.vec4(wp.inf)
+        for i in range(4):
+            if (mask & (1 << i)) != 0:
+                gaps[i] = candidates.rows[i, 3]
+                count += 1
+        for i in range(count):
+            k = int(wp.argmin(gaps))
+            rows[i] = candidates.rows[k]
+            gaps[k] = wp.inf
+        patch.count = count
+        patch.rows = rows
+        return patch
+
+    # Fill physical support first, then the margin layer and finally
+    # speculative rows. Within a layer, spread excess points over the patch.
+    while mask != 0 and count < 4:
+        selected = int(-1)
+        best = float(-wp.inf)
+        best_layer = int(-1)
+        for i in range(candidates.count):
+            if (mask & (1 << i)) != 0:
+                value = candidates.rows[i]
+                gap = value[3]
+                distance_sq = float(wp.inf)
+                for j in range(count):
+                    delta = value - rows[j]
+                    delta[3] = 0.0
+                    distance_sq = wp.min(distance_sq, wp.dot(delta, delta))
+                if distance_sq <= candidates.merge_distance * candidates.merge_distance:
+                    mask &= ~(1 << i)
+                    continue
+                score = -gap if count == 0 or candidates.count <= 4 else distance_sq
+                layer = int(gap <= 0.0) + int(gap <= margin)
+                if layer > best_layer or (layer == best_layer and score > best):
+                    best = score
+                    selected = i
+                    best_layer = layer
+        if selected < 0:
+            break
+        rows[count] = candidates.rows[selected]
+        mask &= ~(1 << selected)
+        count += 1
+    patch.rows = rows
+    patch.count = count
+    return patch
+
+
+@wp.func
+def box_contact_manifold(
+    pose_a: wp.transform, half_a: wp.vec3, pose_b: wp.transform, half_b: wp.vec3, cutoff: float, margin: float = 0.0
+) -> BoxContactPatch:
+    """Recompute the current finite patch for the available retained slots."""
+    candidates = box_contact_candidates(pose_a, half_a, pose_b, half_b, cutoff)
+    return reduce_box_contacts(candidates, (1 << candidates.count) - 1, margin)

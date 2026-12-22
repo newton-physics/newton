@@ -4,9 +4,7 @@
 """
 High-level collision detection functions for convex shapes.
 
-A box pair can directly certify the distance between a support vertex
-and a face. The general path fuses MPR and GJK with shared support
-functions and a common frame transform.
+Fused MPR + GJK approach with shared support functions and frame transform:
 1. MPR with small inflate — exact normals for overlapping and near-touching shapes.
    Exits early for separated shapes (just a few support queries).
 2. Only if MPR finds no overlap: GJK for accurate speculative contacts.
@@ -365,37 +363,6 @@ def _create_triangle_seam_contact(support_map_b: Any):
     return triangle_seam_contact
 
 
-@wp.func
-def _box_face_witness(
-    half: wp.vec3,
-    other_half: wp.vec3,
-    center: wp.vec3,
-    rotation: wp.quat,
-) -> tuple[bool, wp.vec3, wp.vec3, float]:
-    """Certify the closest face and return the incident vertex in its own frame.
-
-    For separation the projected point attains the supporting-plane
-    bound. For overlap of depth d the reference box contains a ball of
-    radius d about the incident vertex, so no shorter translation can
-    separate the boxes. Leave ambiguous rim contacts to the convex query.
-    """
-    clearance = wp.abs(center) - half
-    axis = int(wp.argmax(clearance))
-    if clearance[axis] <= 0.0:
-        return False, wp.vec3(), wp.vec3(), 0.0
-    normal = wp.vec3()
-    normal[axis] = wp.sign(center[axis])
-    direction = wp.quat_rotate_inv(rotation, normal)
-    corner = -wp.cw_mul(wp.sign(direction), other_half)
-    witness = wp.quat_rotate(rotation, corner) + center
-    gap = wp.dot(witness, normal) - half[axis]
-    depth = wp.max(0.0, -gap)
-    spare = half - wp.abs(witness)
-    if depth >= half[axis] or spare[(axis + 1) % 3] <= depth or spare[(axis + 2) % 3] <= depth:
-        return False, wp.vec3(), wp.vec3(), 0.0
-    return True, corner, normal, gap
-
-
 def create_solve_convex_multi_contact(
     support_func: Any,
     writer_func: Any,
@@ -460,75 +427,54 @@ def create_solve_convex_multi_contact(
         else:
             enlarge = 0.0
 
-        certified = bool(False)
-        point_a = wp.vec3()
-        point_b = wp.vec3()
-        normal = wp.vec3()
-        signed_distance = float(0.0)
-        if geom_a.shape_type == int(GeoType.BOX) and geom_b.shape_type == int(GeoType.BOX) and not skip_multi_contact:
-            certified, corner, normal, signed_distance = _box_face_witness(
-                geom_a.scale, geom_b.scale, relative_position_b, relative_orientation_b
-            )
-            if certified:
-                point_b = wp.quat_rotate(relative_orientation_b, corner) + relative_position_b
-                point_a = point_b - signed_distance * normal
-            else:
-                inverse = wp.quat_inverse(relative_orientation_b)
-                certified, point_a, reverse_normal, signed_distance = _box_face_witness(
-                    geom_b.scale, geom_a.scale, wp.quat_rotate(inverse, -relative_position_b), inverse
-                )
-                if certified:
-                    normal = -wp.quat_rotate(relative_orientation_b, reverse_normal)
-                    point_b = point_a + signed_distance * normal
-        if not certified:
-            # MPR with inflate for overlapping shapes.
-            # Exits early (few support queries) when shapes are separated.
-            collision, point_a, point_b, normal, penetration = wp.static(solve_mpr.core)(
-                geom_a,
-                geom_b,
-                relative_orientation_b,
-                relative_position_b,
-                enlarge,
-                data_provider,
-            )
+        # MPR with inflate for overlapping shapes.
+        # Exits early (few support queries) when shapes are separated.
+        collision, point_a, point_b, normal, penetration = wp.static(solve_mpr.core)(
+            geom_a,
+            geom_b,
+            relative_orientation_b,
+            relative_position_b,
+            enlarge,
+            data_provider,
+        )
 
-            if collision:
-                if wp.static(has_penetration_refiner):
-                    point_a, point_b, normal, penetration = penetration_refiner(
-                        geom_a,
-                        geom_b,
-                        relative_orientation_b,
-                        relative_position_b,
-                        enlarge,
-                        data_provider,
-                        point_a,
-                        point_b,
-                        normal,
-                        penetration,
-                    )
-                signed_distance = -penetration + enlarge
-                # Undo the inflate on the witness points so downstream consumers
-                # (manifold builder, contact writer) see true-surface positions.
-                # The midpoint 0.5*(point_a + point_b) is unchanged (corrections cancel).
-                half_enlarge = enlarge * 0.5
-                point_a = point_a - normal * half_enlarge
-                point_b = point_b + normal * half_enlarge
-            else:
-                # GJK fallback for separated shapes -- no Minkowski inflate; accurate normals/distances.
-                # Pairs whose support-plane bound clears contact_threshold plus the rounding margin stop early;
-                # no contact is kept for them.
-                _separated, point_a, point_b, normal, signed_distance = wp.static(solve_gjk.core)(
+        if collision:
+            if wp.static(has_penetration_refiner):
+                point_a, point_b, normal, penetration = penetration_refiner(
                     geom_a,
                     geom_b,
                     relative_orientation_b,
                     relative_position_b,
-                    0.0,
+                    enlarge,
                     data_provider,
-                    max_dist=gjk_separation_cutoff(contact_threshold, position_a, position_b),
+                    point_a,
+                    point_b,
+                    normal,
+                    penetration,
                 )
-                if wp.static(has_penetration_refiner):
-                    if triangle_prism_witness_on_proxy_face(geom_a, point_a):
-                        return 0
+            signed_distance = -penetration + enlarge
+            # Undo the inflate on the witness points so downstream consumers
+            # (manifold builder, contact writer) see true-surface positions.
+            # The midpoint 0.5*(point_a + point_b) is unchanged (corrections cancel).
+            half_enlarge = enlarge * 0.5
+            point_a = point_a - normal * half_enlarge
+            point_b = point_b + normal * half_enlarge
+        else:
+            # GJK fallback for separated shapes -- no Minkowski inflate; accurate normals/distances.
+            # Pairs whose support-plane bound clears contact_threshold plus the rounding margin stop early;
+            # no contact is kept for them.
+            _separated, point_a, point_b, normal, signed_distance = wp.static(solve_gjk.core)(
+                geom_a,
+                geom_b,
+                relative_orientation_b,
+                relative_position_b,
+                0.0,
+                data_provider,
+                max_dist=gjk_separation_cutoff(contact_threshold, position_a, position_b),
+            )
+            if wp.static(has_penetration_refiner):
+                if triangle_prism_witness_on_proxy_face(geom_a, point_a):
+                    return 0
 
         if wp.static(resolve_triangle_seams):
             # Keep seam resolution out of convex kernels without mesh triangles.

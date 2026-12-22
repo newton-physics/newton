@@ -21,7 +21,7 @@ from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
-    admit_speculative_contact,
+    contact_passes_speculative_gap_check,
     contact_separation,
     contact_sort_key_layout,
     make_contact_sort_key_with_bits,
@@ -240,6 +240,7 @@ _ANALYTIC_PRIMITIVE_PAIRS = frozenset(
         (int(GeoType.SPHERE), int(GeoType.CAPSULE)),
         (int(GeoType.SPHERE), int(GeoType.BOX)),
         (int(GeoType.CAPSULE), int(GeoType.CAPSULE)),
+        (int(GeoType.BOX), int(GeoType.BOX)),
     }
 )
 
@@ -310,7 +311,6 @@ def _write_contact_at_index(
     writer_data: ContactWriterData,
     index: int,
     normal_a_to_b: wp.vec3,
-    box_slot: int,
 ):
     """Write a previously accepted contact at a reserved output index."""
     if index >= writer_data.contact_max:
@@ -342,7 +342,7 @@ def _write_contact_at_index(
     writer_data.out_normal[index] = normal_a_to_b
     writer_data.out_margin0[index] = offset_mag_a
     writer_data.out_margin1[index] = offset_mag_b
-    writer_data.out_tids[index] = box_slot
+    writer_data.out_tids[index] = contact_data.box_slot
 
     if writer_data.out_stiffness.shape[0] > 0:
         writer_data.out_stiffness[index] = contact_data.contact_stiffness
@@ -360,17 +360,10 @@ def _write_contact_at_index(
 
 
 @wp.func
-def _admit_contact(contact_data: ContactData, writer_data: ContactWriterData) -> bool:
-    contact_gap = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
-    return contact_separation(contact_data) <= contact_gap
-
-
-@wp.func
 def write_contact(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
-    box_slot: int = 0,
 ) -> bool:
     """
     Write a contact to the output arrays using ContactData and ContactWriterData.
@@ -379,15 +372,15 @@ def write_contact(
         contact_data: ContactData struct containing contact information
         writer_data: ContactWriterData struct containing body info and output arrays
         output_index: If -1, use atomic_add to get the next available index if contact distance is less than margin. If >= 0, use this index directly and skip margin check.
-        box_slot: Packed box manifold slot, or zero for other contacts.
     """
     index = output_index
     if index < 0:
-        if not _admit_contact(contact_data, writer_data):
+        contact_gap = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
+        if contact_separation(contact_data) > contact_gap:
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
-    _write_contact_at_index(contact_data, writer_data, index, normal, box_slot)
+    _write_contact_at_index(contact_data, writer_data, index, normal)
     return index < writer_data.contact_max
 
 
@@ -396,25 +389,25 @@ def write_contact_speculative(
     contact_data: ContactData,
     writer_data: ContactWriterData,
     output_index: int,
-    box_slot: int = 0,
 ) -> bool:
     """Write a present or exactly predicted contact to the output arrays."""
+    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     index = output_index
     if index < 0:
-        if not admit_speculative_contact(contact_data, writer_data):
+        if not contact_passes_speculative_gap_check(
+            contact_data,
+            writer_data.shape_transform,
+            writer_data.shape_linear_velocity,
+            writer_data.shape_angular_velocity,
+            writer_data.collision_update_dt,
+            writer_data.max_speculative_extension,
+        ):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
-    _write_contact_at_index(contact_data, writer_data, index, normal, box_slot)
+    _write_contact_at_index(contact_data, writer_data, index, normal)
     return index < writer_data.contact_max
-
-
-# Optional manifold-writer capability. Custom writers keep the existing
-# three-argument interface and need not report whether a row was admitted.
-write_contact.admit_box_point = _admit_contact
-write_contact_speculative.admit_box_point = admit_speculative_contact
-write_contact_speculative.predictive_admission = admit_speculative_contact
 
 
 @wp.func
@@ -2639,7 +2632,6 @@ class CollisionPipeline:
             for properties in mesh_properties
         )
 
-        has_box_pairs = False
         if narrow_phase is not None:
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
@@ -2700,6 +2692,7 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            has_box_pairs = True
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
             exhaustive_hulls_only = False
@@ -2826,7 +2819,16 @@ class CollisionPipeline:
                             if mesh_sdf_identity_scale_only and runtime_scale_sdf_shapes.size > 0:
                                 unit_scale_sdf_shapes = runtime_scale_sdf_shapes
                 # Per-shape capacity masks: a variant row counts as any variant shape it can hold.
-                has_box_pairs = np.count_nonzero(capacity(route_types == int(GeoType.BOX))) > 1
+                # Avoid the clipping stack and register cost in kernels that
+                # cannot receive box pairs. Include all reachable variants.
+                boxes = capacity(route_rows & (route_types == int(GeoType.BOX)))
+                if explicit_pairs_host is not None:
+                    a, b = explicit_pairs_host.T
+                    has_box_pairs = bool(np.any(boxes[a] & boxes[b]))
+                else:
+                    has_box_pairs = np.count_nonzero(boxes) > 1
+                    if has_box_pairs and model.world_count > 1:
+                        has_box_pairs = _compute_per_world_mask_pair_max(model, boxes) > 0
                 mesh_capacity = capacity(mesh_mask)
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
@@ -3036,6 +3038,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                has_box_pairs=has_box_pairs,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
@@ -3329,9 +3332,26 @@ class CollisionPipeline:
         self._reduces_body_pairs = (
             body_pair_reduction is not None and self.narrow_phase.group_contact_reducer is not None
         )
-        self._tracks_box_slots = has_box_pairs and not self._reduces_body_pairs
-        # Transfer the already allocated AABB output to the first contact
-        # buffer. Other buffers must own their own detection poses.
+        # Prebuilt narrow phases can also use the built-in writer. A custom
+        # writer may use tids for other data, and group reduction can drop rows.
+        builtin_writer = (
+            type(self.narrow_phase).launch_custom_write is NarrowPhase.launch_custom_write
+            and self.narrow_phase._contact_writer is contact_writer
+            and not self._reduces_body_pairs
+        )
+        self._tracks_box_slots = builtin_writer and self.narrow_phase._has_box_pairs
+        if self._tracks_box_slots and narrow_phase is not None:
+            if shape_types is None:
+                shape_types = model.shape_type.numpy()
+            boxes = shape_types == int(GeoType.BOX)
+            if variant_options is not None:
+                boxes = variant_options.may_be(
+                    shape_types, (int(GeoType.BOX),), colliding_only=self.broad_phase_mode != "explicit"
+                )
+            if route_mask is not None:
+                boxes &= route_mask
+            self._tracks_box_slots = np.count_nonzero(boxes) > 1
+        # Each buffer owns its detection poses. Transfer the AABB scratch to the first one.
         self._unbound_transforms = self.geom_transform if self._tracks_box_slots else None
         pair_capacity = self.narrow_phase.max_mesh_mesh_pairs
         if self._mesh_recovery_pair_max is not None:
@@ -3344,9 +3364,7 @@ class CollisionPipeline:
             and pair_capacity > 0
             and model.body_count > 0
             and self.narrow_phase.shape_pairs_mesh_mesh is not None
-            and type(self.narrow_phase).launch_custom_write is NarrowPhase.launch_custom_write
-            and self.narrow_phase._contact_writer is contact_writer
-            and not self._reduces_body_pairs
+            and builtin_writer
             and not self.requires_grad
             and self.rigid_contact_max > 0
         ):

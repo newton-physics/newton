@@ -6281,8 +6281,16 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         current.joint_qd.assign(velocity.ravel())
         data = solver.mjw_data
         other = pipeline.contacts()
-        for trial in ("full", "reuse", "fresh"):
+        for trial in ("full", "reuse", "fresh", "prebuilt"):
             with self.subTest(trial=trial):
+                if trial == "prebuilt":
+                    # Supplying the same built-in writer through the expert
+                    # constructor must preserve the sliding line of action.
+                    pipeline = newton.CollisionPipeline(
+                        model, broad_phase=pipeline.broad_phase, narrow_phase=pipeline.narrow_phase
+                    )
+                    contacts = pipeline.contacts()
+                    pipeline.collide(state, contacts)
                 if trial == "reuse":
                     pipeline.collide(state, contacts)
                     solver._convert_contacts_to_mjwarp(model, state, contacts)

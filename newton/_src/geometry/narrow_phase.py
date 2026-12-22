@@ -13,6 +13,7 @@ import warp as wp
 
 from ..core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
+from ..geometry.box_contact import BOX_FACE_SLOT, box_contact_candidates, reduce_box_contacts
 from ..geometry.collision_convex import (
     ConvexQueryResult,
     create_write_convex_query_result,
@@ -52,7 +53,6 @@ from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     SHAPE_PAIR_HFIELD_BIT,
     ContactData,
-    admit_speculative_contact,
     contact_passes_gap_check,
     contact_passes_speculative_gap_check,
     contact_separation,
@@ -71,8 +71,6 @@ from ..geometry.contact_reduction_global import (
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
     create_mesh_triangle_contacts_to_reducer_kernel,
-    decode_oct,
-    encode_oct,
     finish_group_frame_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
@@ -548,47 +546,23 @@ def _write_contact_simple_speculative(
     output_index: int,
 ):
     """Write a present or exactly predicted contact through the simple API."""
+    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     normal, _point_a_world, _point_b_world, separation = prepare_speculative_contact(contact_data)
+
     index = output_index
     if index < 0:
-        if not admit_speculative_contact(contact_data, writer_data):
+        if not contact_passes_speculative_gap_check(
+            contact_data,
+            writer_data.shape_transform,
+            writer_data.shape_linear_velocity,
+            writer_data.shape_angular_velocity,
+            writer_data.collision_update_dt,
+            writer_data.max_speculative_extension,
+        ):
             return
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     _write_contact_simple_at_index(contact_data, writer_data, index, normal, separation)
-
-
-_write_contact_simple_speculative.predictive_admission = admit_speculative_contact
-
-
-@wp.struct
-class _SpeculativeGroupWriterData:
-    """Motion inputs for convex staging only. Other reducer kernels do not need them."""
-
-    reducer: GlobalContactReducerData
-    contact_count: wp.array[int]
-    contact_max: int
-    shape_gap: wp.array[float]
-    shape_transform: wp.array[wp.transform]
-    shape_linear_velocity: wp.array[wp.vec3]
-    shape_angular_velocity: wp.array[wp.vec3]
-    collision_update_dt: float
-    max_speculative_extension: float
-
-
-@wp.func
-def _admit_staged_contact(contact: ContactData, data: _SpeculativeGroupWriterData) -> bool:
-    # Registration evaluates the normal read back from the staging buffer.
-    contact.contact_normal_a_to_b = decode_oct(encode_oct(contact.contact_normal_a_to_b))
-    return admit_speculative_contact(contact, data)
-
-
-@wp.func
-def _stage_speculative_contact(contact: ContactData, data: _SpeculativeGroupWriterData, output_index: int):
-    stage_contact_in_reducer(contact, data.reducer, output_index)
-
-
-_stage_speculative_contact.predictive_admission = _admit_staged_contact
 
 
 @wp.func
@@ -649,12 +623,13 @@ def create_narrow_phase_primitive_kernel(
     hydroelastic_enabled: bool = False,
     mesh_bounds_culling: bool = False,
     _tetrahedron_separation: bool = False,
+    _has_box_pairs: bool = True,
 ):
     """
     Create a kernel for fast analytical collision detection of primitive shapes.
 
     This kernel handles lightweight primitive pairs (sphere-sphere, sphere-capsule,
-    capsule-capsule, plane-sphere, plane-capsule) using direct analytical formulas
+    capsule-capsule, plane-sphere, plane-capsule, box-box) using direct analytical formulas
     instead of iterative GJK/MPR. Remaining pairs are routed to specialized buffers
     for mesh handling or to the GJK/MPR kernel for complex convex pairs.
 
@@ -665,11 +640,14 @@ def create_narrow_phase_primitive_kernel(
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
         mesh_bounds_culling: Cull separated oriented mesh bounds in discrete BVH queries.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
+        _has_box_pairs: Include the SAT code only when a box pair can reach this kernel.
 
     Returns:
         A warp kernel for primitive collision detection
     """
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
+    if not _has_box_pairs:
+        _module += "_no_box_pairs"
     if mesh_bounds_culling:
         _module += "_mesh_bounds"
     if _tetrahedron_separation:
@@ -874,7 +852,7 @@ def create_narrow_phase_primitive_kernel(
             # Existing mesh-mesh pairs keep their legacy SDF/BVH fallback
             # behavior. New planar SDF cases require both shapes to have
             # texture SDF data and edges; otherwise the old routing is cheaper.
-            # Keep box-box on its existing GJK/MPR path even when SDFs are
+            # Keep box-box on its analytic path even when SDFs are
             # present. The output buffer must exist for the SDF edge route.
             if (is_mesh_a and is_mesh_b) or (
                 shape_pairs_mesh_mesh.shape[0] > 0
@@ -990,6 +968,53 @@ def create_narrow_phase_primitive_kernel(
                         shape_gap[shape_a] + shape_gap[shape_b] + data_a[3] + data_b[3],
                     ):
                         continue
+
+            if wp.static(_has_box_pairs):
+                if is_box_a and is_box_b:
+                    # The search gap bounds the SAT query. Admit individual
+                    # vertices with the authored gap and their own velocities.
+                    box = ContactData()
+                    box.shape_a = shape_a
+                    box.shape_b = shape_b
+                    box.margin_a = data_a[3]
+                    box.margin_b = data_b[3]
+                    box.gap_sum = shape_base_gap[shape_a] + shape_base_gap[shape_b]
+                    margin = box.margin_a + box.margin_b
+                    candidates = box_contact_candidates(
+                        shape_transform[shape_a],
+                        scale_a,
+                        shape_transform[shape_b],
+                        scale_b,
+                        shape_gap[shape_a] + shape_gap[shape_b] + margin,
+                    )
+                    box.contact_normal_a_to_b = candidates.normal
+                    mask = int(0)
+                    for k in range(candidates.count):
+                        row = candidates.rows[k]
+                        if _admit(
+                            box,
+                            wp.vec3(row[0], row[1], row[2]),
+                            row[3],
+                            shape_transform,
+                            shape_linear_velocity,
+                            shape_angular_velocity,
+                            collision_update_dt,
+                            max_speculative_extension,
+                        ):
+                            mask |= 1 << k
+                    if mask != 0:
+                        patch = reduce_box_contacts(candidates, mask, margin)
+                        base = wp.atomic_add(writer_data.contact_count, 0, patch.count)
+                        for k in range(patch.count):
+                            if base + k >= writer_data.contact_max:
+                                break
+                            row = patch.rows[k]
+                            box.contact_point_center = wp.vec3(row[0], row[1], row[2])
+                            box.contact_distance = row[3]
+                            box.sort_sub_key = k
+                            box.box_slot = (k + 1) | (BOX_FACE_SLOT if patch.complete_face else 0)
+                            writer_func(box, writer_data, base + k)
+                    continue
 
             # Route pairs without an analytical path before allocating contact
             # storage and walking the primitive dispatch chain.
@@ -1422,8 +1447,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     - Routed hydroelastic pairs to SDF-SDF buffer
     - Handled primitive collisions analytically
 
-    The remaining pairs are complex convex-convex (plane-box, plane-cylinder,
-    plane-cone, box-box, cylinder-cylinder, etc.) that need GJK/MPR.
+    Remaining convex pairs such as plane-cone and cylinder-cylinder
+    use GJK/MPR. The primitive kernel already handled box-box pairs.
     """
     _sf = support_func.__name__ if support_func is not None else "default"
     _ppc = post_process_contact.__name__ if post_process_contact is not None else "default"
@@ -1624,7 +1649,12 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             # Find and write contacts using GJK/MPR
             wp.static(
-                create_find_contacts(writer_func, support_func=support_func, post_process_contact=post_process_contact)
+                create_find_contacts(
+                    writer_func,
+                    support_func=support_func,
+                    post_process_contact=post_process_contact,
+                    speculative=speculative,
+                )
             )(
                 pos_a,
                 pos_b,
@@ -1708,7 +1738,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     )
 
     @wp.func
-    def contact_template_for(query: ConvexPairQueryData) -> tuple[ContactData, bool]:
+    def contact_template_for(query: ConvexPairQueryData, writer_data: Any) -> tuple[ContactData, bool]:
         """Return a pair's contact template and whether it keeps a single contact."""
         contact_template = ContactData()
         contact_template.radius_eff_a = query.radius_eff_a
@@ -1717,7 +1747,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         contact_template.margin_b = query.margin_b
         contact_template.shape_a = query.shape_a
         contact_template.shape_b = query.shape_b
-        contact_template.gap_sum = query.rigid_gap
+        if wp.static(speculative):
+            contact_template.gap_sum = writer_data.shape_gap[query.shape_a] + writer_data.shape_gap[query.shape_b]
+        else:
+            contact_template.gap_sum = query.rigid_gap
         contact_template.sort_sub_key = 0
         skip_multi_contact = (
             query.type_a == GeoType.SPHERE
@@ -2096,7 +2129,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                     result.point_b = point_b
                     result.normal = normal
                     result.signed_distance = signed_distance
-                    contact_template, skip_multi_contact = contact_template_for(query)
+                    contact_template, skip_multi_contact = contact_template_for(query, writer_data)
                     # As in the fused kernel, the writer's gap check decides
                     # whether a single contact beyond the threshold is kept.
                     skip_multi_contact = skip_multi_contact or signed_distance > query.contact_threshold
@@ -2413,7 +2446,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             if not valid:
                 continue
 
-            contact_template, skip_multi_contact = contact_template_for(query)
+            contact_template, skip_multi_contact = contact_template_for(query, writer_data)
             provider = provider_type()
             provider.shape_support_data = shape_support_data
             provider.support_neighbors = support_neighbors
@@ -3392,6 +3425,7 @@ class NarrowPhase:
     """
 
     _tetrahedron_separation = False
+    _has_box_pairs = True
     _mesh_only = False
     # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
     _warp_shared_pairs = True
@@ -3708,9 +3742,8 @@ class NarrowPhase:
             hydroelastic_enabled=hydroelastic_sdf is not None,
             mesh_bounds_culling=has_meshes and not speculative and not self.mesh_sdf_texture_only,
             _tetrahedron_separation=self._tetrahedron_separation,
+            _has_box_pairs=self._has_box_pairs,
         )
-        if speculative and _group_reduction is not None:
-            contact_func = _stage_speculative_contact
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models
         # retain the original exhaustive path.
@@ -3870,7 +3903,6 @@ class NarrowPhase:
         # above so heightfield-only scenes also get the reducer allocated).
         self.export_group_contacts_kernel = None
         self.group_contact_reducer = None
-        self._speculative_group_writer = None
         if _group_reduction is not None:
             self.export_group_contacts_kernel = create_export_group_contacts_kernel(writer_func)
             self.group_contact_reducer = GlobalContactReducer(
@@ -3879,14 +3911,6 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
-            if speculative and has_generic_convex_pairs:
-                # The staging buffers live as long as the reducer. Only motion
-                # and authored gaps need rebinding on a new collision pass.
-                staging = _SpeculativeGroupWriterData()
-                staging.reducer = self.group_contact_reducer.get_data_struct()
-                staging.contact_count = staging.reducer.contact_count
-                staging.contact_max = staging.reducer.contact_max
-                self._speculative_group_writer = staging
         self._mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
             self._mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
@@ -4719,16 +4743,13 @@ class NarrowPhase:
         shape_angular_velocity = self._empty_vec3 if shape_angular_velocity is None else shape_angular_velocity
 
         group_reducer_data = None
-        staging = self._speculative_group_writer
         contact_writer_data = writer_data
         if self._group_reduction is not None:
             if body_q is None or shape_body is None:
                 raise ValueError("NarrowPhase with group reduction requires body_q and shape_body")
             # Primitive and convex contacts are staged, so clear before the primitive stage writes.
             self.group_contact_reducer.clear_active()
-            group_reducer_data = (
-                staging.reducer if staging is not None else self.group_contact_reducer.get_data_struct()
-            )
+            group_reducer_data = self.group_contact_reducer.get_data_struct()
             group_reducer_data.shape_gap = shape_base_gap
             contact_writer_data = group_reducer_data
 
@@ -4796,14 +4817,6 @@ class NarrowPhase:
             if main_stream is not None
             else contextlib.nullcontext()
         ):
-            if staging is not None:
-                staging.shape_gap = shape_base_gap
-                staging.shape_transform = shape_transform
-                staging.shape_linear_velocity = shape_linear_velocity
-                staging.shape_angular_velocity = shape_angular_velocity
-                staging.collision_update_dt = collision_update_dt
-                staging.max_speculative_extension = max_speculative_extension
-                contact_writer_data = staging
             self._launch_generic_convex(
                 device,
                 candidate_pair_count,
@@ -5741,6 +5754,7 @@ class _PipelineNarrowPhase(NarrowPhase):
         self,
         *,
         tetrahedron_separation: bool,
+        has_box_pairs: bool,
         warp_shared_pairs: bool,
         mesh_only: bool,
         exhaustive_hulls_only: bool,
@@ -5748,6 +5762,7 @@ class _PipelineNarrowPhase(NarrowPhase):
     ):
         self._mesh_only = mesh_only
         self._tetrahedron_separation = tetrahedron_separation
+        self._has_box_pairs = bool(has_box_pairs)
         self._warp_shared_pairs = warp_shared_pairs
         super().__init__(**kwargs)
         if exhaustive_hulls_only and self.split_gjk_mpr:
