@@ -897,6 +897,41 @@ def test_box_incident_face(test, device):
             contacts.rigid_contact_normal.numpy()[:n], np.tile(normal if swap else -normal, (n, 1)), atol=1.0e-6
         )
 
+    # The x face and a crossed-edge axis (1, 1, 0) / sqrt(2) differ
+    # in depth by 2 um. A portal can return the latter direction even
+    # though the former has smaller depth. Check every witness, since
+    # a correct deepest corner can hide a spurious interior contact.
+    half = 0.1
+    depth = 0.012
+    rotation = wp.normalize(wp.quat(0.0, 1.0, 1.0, 2.0))
+    corner = wp.quat_rotate(rotation, wp.vec3(half, -half, half))
+    inset = math.sqrt(2.0) * (depth + 2.0e-6) - depth
+    position = wp.vec3(half - depth, half - inset, 0.0) + corner
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    for swap in (False, True):
+        with test.subTest(near_tie=True, swap=swap):
+            builder = newton.ModelBuilder()
+            body = builder.add_body(xform=wp.transform(position, rotation))
+            for support in (swap, not swap):
+                builder.add_shape_box(-1 if support else body, hx=half, hy=half, hz=half, cfg=cfg)
+            model = builder.finalize(device)
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            n = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(n, 0)
+            p0 = contacts.rigid_contact_point0.numpy()[:n]
+            p1 = contacts.rigid_contact_point1.numpy()[:n]
+            for points in (p0, p1):
+                np.testing.assert_allclose(np.max(np.abs(points), axis=1), half, atol=1.0e-5)
+            support_first = contacts.rigid_contact_shape0.numpy()[:n] == int(not swap)
+            support = np.where(support_first[:, None], p0, p1)
+            local = np.where(support_first[:, None], p1, p0)
+            world = local @ np.asarray(wp.quat_to_matrix(rotation)).reshape(3, 3).T + np.asarray(position)
+            normal = contacts.rigid_contact_normal.numpy()[:n] * np.where(support_first, 1.0, -1.0)[:, None]
+            depths = ((support - world) * normal).sum(axis=1)
+            test.assertAlmostEqual(float(depths.max()), _box_minimum_depth(half, rotation, position), delta=1.0e-5)
+
 
 add_function_test(
     TestConvexContactWitness, "test_box_incident_face", test_box_incident_face, devices=get_test_devices()

@@ -24,7 +24,8 @@ from newton._src.math import orthonormal_basis
 
 from .contact_data import ContactData, contact_separation
 from .mpr import create_support_map_function
-from .penetration import _box_box_depth
+from .penetration import _box_box_feature
+from .simplex_solver import FLOAT32_EPS
 from .types import GeoType
 
 # Constants
@@ -930,6 +931,102 @@ def add_contact_feature_point(
     return add_avoid_duplicates_vec2(projected, count, point_2d, eps)
 
 
+@wp.func
+def _box_edge_witnesses(
+    half_a: wp.vec3,
+    half_b: wp.vec3,
+    rotation: wp.quat,
+    pos21: wp.vec3,
+    direction: wp.vec3,
+    feature: int,
+    tol: float,
+) -> tuple[wp.vec3, wp.vec3, bool]:
+    """Intersect the projected support edges and reject extensions beyond their endpoints."""
+    i = (feature - 6) // 3
+    j = (feature - 6) % 3
+    u = wp.vec3()
+    u[i] = 1.0
+    v = wp.transpose(wp.quat_to_matrix(rotation))[j]
+    a = wp.cw_mul(wp.sign(direction), half_a)
+    b = wp.cw_mul(wp.sign(wp.quat_rotate_inv(rotation, -direction)), half_b)
+    a[i] = 0.0
+    b[j] = 0.0
+    b = pos21 + wp.quat_rotate(rotation, b)
+    denom = wp.dot(wp.cross(u, v), direction)
+    if wp.abs(denom) < 1.0e-7:
+        return a, b, False
+    sa = wp.dot(wp.cross(b - a, v), direction) / denom
+    sb = wp.dot(wp.cross(b - a, u), direction) / denom
+    valid = wp.abs(sa) <= half_a[i] + tol and wp.abs(sb) <= half_b[j] + tol
+    return a + sa * u, b + sb * v, valid
+
+
+@wp.func
+def _clip_box_faces(
+    half_a: wp.vec3,
+    half_b: wp.vec3,
+    rotation: wp.quat,
+    pos21: wp.vec3,
+    direction: wp.vec3,
+    tangent_x: wp.vec3,
+    tangent_y: wp.vec3,
+    polygon: wp.array[wp.vec2],
+) -> tuple[int, BodyProjector, BodyProjector]:
+    """Clip both finite faces in the common tangent plane in A's frame."""
+    clip = wp.array(ptr=polygon.ptr + wp.uint64(5 * 8), shape=(5,), dtype=wp.vec2f)
+    projector_a = _project_box_face(
+        half_a, wp.quat_identity(), wp.vec3(), direction, wp.vec3(), tangent_x, tangent_y, False, clip
+    )
+    projector_b = _project_box_face(
+        half_b,
+        rotation,
+        pos21,
+        wp.quat_rotate_inv(rotation, -direction),
+        wp.vec3(),
+        tangent_x,
+        tangent_y,
+        True,
+        polygon,
+    )
+    count = trim_all_in_place(clip, 4, polygon, 4, 0.0, 0.0)
+    return count, projector_a, projector_b
+
+
+@wp.func(inline=False)
+def _box_axis_witnesses(
+    half_a: wp.vec3,
+    half_b: wp.vec3,
+    rotation: wp.quat,
+    pos21: wp.vec3,
+    direction: wp.vec3,
+    feature: int,
+    depth: float,
+    tol: float,
+) -> tuple[wp.vec3, wp.vec3, bool]:
+    """Find a finite witness pair on the chosen Minkowski facet in A's frame."""
+    if feature >= 6:
+        return _box_edge_witnesses(half_a, half_b, rotation, pos21, direction, feature, tol)
+
+    # The gap between face planes is affine on their projected intersection.
+    # Its minimum is attained at a clipped vertex, even for an overhang.
+    tangent_x, tangent_y = orthonormal_basis(direction)
+    polygon = wp.zeros(shape=(10,), dtype=wp.vec2f)
+    count, a, b = _clip_box_faces(half_a, half_b, rotation, pos21, direction, tangent_x, tangent_y, polygon)
+    best_depth = float(-wp.inf)
+    best_a = wp.vec3()
+    best_b = wp.vec3()
+    for i in range(count):
+        pt = tangent_x * polygon[i][0] + tangent_y * polygon[i][1]
+        pa = body_projector_project(a, pt, direction)
+        pb = body_projector_project(b, pt, direction)
+        overlap = wp.dot(pa - pb, direction)
+        if overlap > best_depth:
+            best_depth = overlap
+            best_a = pa
+            best_b = pb
+    return best_a, best_b, wp.abs(best_depth - depth) <= tol
+
+
 def create_build_manifold(support_func: Any, writer_func: Any, post_process_contact: Any, _support_funcs: Any = None):
     """
     Factory function to create manifold generation functions with a specific support mapping function.
@@ -1409,11 +1506,37 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 and not _box_face_aligned(normal, _box_face_axis(normal))
                 and not _box_face_aligned(relative_normal, _box_face_axis(relative_normal))
             ):
-                axis, depth = _box_box_depth(geom_a.scale, geom_b.scale, relative_orientation_b, relative_position_b)
+                axis, depth, feature = _box_box_feature(
+                    geom_a.scale, geom_b.scale, relative_orientation_b, relative_position_b, prefer_face=True
+                )
                 # A small but positive edge gap still has a meaningful
                 # closest-point direction. SAT alone cannot recover it.
                 if depth >= 0.0 or (depth >= -EPS and wp.length_sq(normal) == 0.0):
-                    normal = axis
+                    # Equal penetration depths can come from very different facets.
+                    # A normal and its witnesses must change together. Otherwise
+                    # reconstructing points from the old midpoint moves them off-surface.
+                    tol = 8.0 * FLOAT32_EPS * (wp.length(geom_a.scale) + wp.length(geom_b.scale))
+                    if wp.length_sq((p_a - p_b) - depth * axis) <= tol * tol:
+                        normal = axis
+                    else:
+                        pa, pb, valid = _box_axis_witnesses(
+                            geom_a.scale,
+                            geom_b.scale,
+                            relative_orientation_b,
+                            relative_position_b,
+                            axis,
+                            feature,
+                            depth,
+                            tol,
+                        )
+                        # If the projected features miss, keep the certified portal pair and its normal.
+                        if valid:
+                            p_a = pa
+                            p_b = pb
+                            normal = axis
+                        elif wp.length_sq(normal) == 0.0:
+                            # A coincident witness has no portal direction to keep.
+                            normal = axis
 
         feature_normal_a = normal
         if (
