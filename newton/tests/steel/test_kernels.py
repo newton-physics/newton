@@ -1624,6 +1624,7 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
             common = [
                 model.articulation_start,
                 solver._articulation_joint_end,
+                model._fk_joint_order,
                 model.joint_type,
                 model.joint_parent,
                 model.joint_child,
@@ -2123,6 +2124,39 @@ for _fn in (
     add_function_test(TestSteelReusedKinematics, _fn.__name__, _fn, devices=cuda_devices)
 
 
+def test_serial_step_accepts_child_first_joints(test, device):
+    """Match the joint velocities of the same articulation stored parent first."""
+    inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+    velocities = []
+    for order in ((0, 1), (1, 0)):
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        parent = builder.add_link(mass=1.0, inertia=inertia, com=(0.3, 0.08, 0.0))
+        child = builder.add_link(mass=1.0, inertia=inertia, com=(0.3, 0.08, 0.0))
+        joints = (
+            (-1, parent, (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+            (parent, child, (0.0, 0.0, 1.0), (0.5, 0.0, 0.0)),
+        )
+        indices = []
+        for joint in order:
+            joint_parent, joint_child, axis, pivot = joints[joint]
+            indices.append(
+                builder.add_joint_revolute(
+                    joint_parent, joint_child, axis=axis, parent_xform=wp.transform(pivot, wp.quat_identity())
+                )
+            )
+        builder.add_articulation(indices)
+        model = builder.finalize(device=device)
+        model.joint_q.assign(np.array([0.3, -0.2], dtype=np.float32)[list(order)])
+        model.joint_qd.assign(np.array([2.0, 5.0], dtype=np.float32)[list(order)])
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        solver = SolverSteel(model, parallel_tree=False)
+        solver.step(state_in, state_out, model.control(), None, 0.002)
+        velocities.append(state_out.joint_qd.numpy()[list(order)])
+
+    np.testing.assert_allclose(velocities[1], velocities[0], rtol=2.0e-6, atol=2.0e-6)
+
+
 class TestSteelSplitKinematics(unittest.TestCase):
     pass
 
@@ -2131,6 +2165,14 @@ add_function_test(
     TestSteelSplitKinematics,
     "test_split_kinematics_match_the_fused_fk_id_kernel",
     test_split_kinematics_match_the_fused_fk_id_kernel,
+    devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestSteelSplitKinematics,
+    "test_serial_step_accepts_child_first_joints",
+    test_serial_step_accepts_child_first_joints,
     devices=get_test_devices(),
 )
 
