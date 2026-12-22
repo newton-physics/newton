@@ -556,7 +556,7 @@ def parse_urdf(
                 s = builder.add_shape_capsule(
                     xform=xform,
                     radius=float(capsule.get("radius") or "1") * scale,
-                    half_height=float(capsule.get("height") or "1") * 0.5 * scale,
+                    half_height=float(capsule.get("length", capsule.get("height")) or "1") * 0.5 * scale,
                     color=material_info["color"],
                     **shape_kwargs,
                 )
@@ -814,6 +814,7 @@ def parse_urdf(
         builder.joint_q[start + 4] = xform.q[1]
         builder.joint_q[start + 5] = xform.q[2]
         builder.joint_q[start + 6] = xform.q[3]
+        builder.joint_target_q[start : start + 7] = builder.joint_q[start : start + 7]
     else:
         # Fixed joint to world or to parent_body
         # When parent_body is set, xform is interpreted as relative to the parent body

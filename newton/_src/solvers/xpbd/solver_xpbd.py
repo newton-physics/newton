@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -19,14 +20,15 @@ from .kernels import (
     accumulate_weighted_contact_impulse,
     apply_body_delta_velocities,
     apply_body_deltas,
+    apply_joint_damping,
     apply_joint_forces,
     apply_particle_deltas,
     apply_particle_shape_restitution,
     bending_constraint,
+    compute_joint_damping_weights,
     convert_contact_impulse_to_force,
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
-    count_body_damped_joints,
     gather_body_contact_deltas,
     solve_body_contact_positions,
     solve_body_contact_positions_per_contact,
@@ -74,6 +76,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         computed using the harmonic mean of the two bodies' contact counts,
         which is symmetric but not exact.
 
+        **Heightfield push-out speed** -- Heightfield contacts separate a
+        penetrating body at a target speed of at most 1 m/s instead of
+        removing the full penetration in one step, so a deeply buried body
+        rises gradually rather than being launched. The limit applies per
+        contact; with ``rigid_contact_con_weighting`` disabled, several
+        contacts on one body add up and can exceed it.
+
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
         approximate.  XPBD applies relaxation factors
@@ -98,13 +107,23 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a joint with one angular axis is measured within pi of the middle of a limit range narrower
+          than ``2*pi``, so such ranges may extend beyond +-pi. If both limits are at least pi from zero, or absent,
+          it is measured within pi of the position target, kept at least pi inside the limits, so an unlimited
+          drive turns toward its target the shorter way; other wider ranges are measured within pi of zero. Limits
+          are not enforced outside the measured window.
         - Passive :attr:`~newton.Model.joint_damping` is applied to PRISMATIC, REVOLUTE, BALL, and D6 joints,
-          implicitly over each joint's DOFs so that any damping stays stable, from the joint velocities at the start
-          of the step and :attr:`~newton.Control.joint_f`; gravity, contacts and :attr:`~newton.State.body_f` are
-          not included, so under those loads a stiffly damped joint creeps faster than ``force / damping``.
-          Every damped joint is solved at once, so each body's inverse mass and inertia are scaled by the number of
-          enabled damped joints acting on it. A body welded to another by a FIXED joint is counted on its own, so very
-          stiff damping on a light body welded to a heavier one is weaker than requested.
+          implicitly over each joint's DOFs, from the joint velocities at the start of the step and
+          :attr:`~newton.Control.joint_f`, so stiff damping does not limit the time step. Combined linear and
+          angular D6 damping can lose accuracy and add energy in single precision when the child anchor is far from
+          a body's center of mass relative to that body's radius of gyration.
+          Gravity, contacts and :attr:`~newton.State.body_f` are not included, so under those loads a stiffly damped
+          joint creeps faster than ``force / damping``.
+          All damped joints are solved at once, each with a share of its bodies' mass, so on bodies with several
+          stiffly damped joints the damping is weaker than requested, also against :attr:`~newton.Control.joint_f`.
+          So is stiff damping on a light body welded to a heavier one by a FIXED joint.
+          A model without damping skips this work: after giving one its first nonzero coefficient, call
+          :meth:`notify_model_changed`, and capture graphs that contain :meth:`step` again.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -188,20 +207,23 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 positional solve. Deep thin-wall recovery contacts suppress restitution while they
                 guide the shapes apart. Defaults to ``False``.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per solver iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
-            tendon_material_direct: Select the linear finite-friction material projection.
+            tendon_material_direct: Solve material transfer jointly across each anchor-to-anchor route.
 
                 .. experimental::
                     The direct material solver option may change.
 
-                Tendons outside its size or compliance range, or without a verified direct result,
-                use sweeps with the configured count and stopping tolerances.
-                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
-                Not differentiable.
+                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                settle a valid tendon, it retries with the configured sweep budget and tolerances.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
             deterministic: Opt-in determinism for this solver's atomic-emitting
                 kernel module. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current
@@ -257,10 +279,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
-        # number of enabled damped joints on each body, counted each step in case joint_enabled or joint_damping changes
-        self._body_damped_joint_count = (
-            wp.zeros(model.body_count, dtype=wp.int32, device=model.device) if model.body_count else None
-        )
+        # shares of each body's mass among its damped joints, recomputed each step
+        self._joint_damping_weight = wp.zeros(model.joint_count, dtype=wp.vec2, device=model.device)
+        self._body_damping_weight = wp.zeros(model.body_count, dtype=float, device=model.device)
+        self._refresh_joint_damping_enabled()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
         # helper variables to track constraint resolution vars
@@ -299,8 +321,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         """Refresh solver caches after model properties change.
 
         Effective inverse masses and inertia tensors are refreshed for body-property changes. The cached restitution
-        state is refreshed for shape-property changes. Tendon-property changes refresh
-        the authored tendon reset baseline.
+        state is refreshed for shape-property changes. Joint-DOF force-property changes refresh whether passive joint
+        damping is applied. Tendon-property changes refresh the authored tendon reset baseline.
 
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
@@ -314,6 +336,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._refresh_kinematic_state()
         if self.enable_restitution and flags & ModelFlags.SHAPE_PROPERTIES:
             self._refresh_rigid_restitution_enabled()
+        if flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            self._refresh_joint_damping_enabled()
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -323,6 +347,90 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _refresh_rigid_restitution_enabled(self) -> None:
         restitution = self.model.shape_material_restitution
         self._rigid_restitution_enabled = restitution is not None and restitution.size > 0
+
+    def _refresh_joint_damping_enabled(self) -> None:
+        joint_damping = self.model.joint_damping
+        if joint_damping is None or joint_damping.size == 0:
+            self._joint_damping_enabled = False
+        elif joint_damping.device.is_capturing:
+            # the values cannot be read back while a graph is captured, so assume there is damping
+            self._joint_damping_enabled = True
+        else:
+            self._joint_damping_enabled = bool(np.any(joint_damping.numpy()))
+
+    def _apply_joint_damping(
+        self,
+        state_in: State,
+        control: Control,
+        dt: float,
+        body_f: wp.array[wp.spatial_vector],
+        joint_impulse: wp.array[wp.spatial_vector] | None,
+        requires_grad: bool,
+    ) -> None:
+        """Add the wrenches of passive :attr:`Model.joint_damping` to ``body_f``; no launches if there is none."""
+        model = self.model
+        # a zero coefficient applies no force but still has a gradient
+        differentiate_damping = requires_grad and model.joint_damping.requires_grad
+        if not self._joint_damping_enabled and not differentiate_damping:
+            return
+
+        if requires_grad:
+            joint_damping_weight = wp.empty_like(self._joint_damping_weight, requires_grad=True)
+            body_damping_weight = wp.zeros_like(self._body_damping_weight, requires_grad=True)
+        else:
+            joint_damping_weight = self._joint_damping_weight
+            body_damping_weight = self._body_damping_weight
+            body_damping_weight.zero_()
+        wp.launch(
+            kernel=compute_joint_damping_weights,
+            dim=model.joint_count,
+            inputs=[
+                state_in.body_q,
+                model.body_com,
+                self.body_inv_mass_effective,
+                self.body_inv_inertia_effective,
+                model.joint_type,
+                model.joint_enabled,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_X_c,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_damping,
+                differentiate_damping,
+                dt,
+            ],
+            outputs=[joint_damping_weight, body_damping_weight],
+            device=model.device,
+        )
+        wp.launch(
+            kernel=apply_joint_damping,
+            dim=model.joint_count,
+            inputs=[
+                state_in.body_q,
+                state_in.body_qd,
+                model.body_com,
+                self.body_inv_mass_effective,
+                self.body_inv_inertia_effective,
+                joint_damping_weight,
+                body_damping_weight,
+                differentiate_damping,
+                model.joint_type,
+                model.joint_enabled,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_X_p,
+                model.joint_X_c,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_axis,
+                model.joint_damping,
+                control.joint_f,
+                dt,
+            ],
+            outputs=[body_f, joint_impulse],
+            device=model.device,
+        )
 
     def _ensure_restitution_module_options(self) -> None:
         if self.enable_restitution and restitution_kernels not in self._module_options:
@@ -668,31 +776,12 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     # the iteration loop.  Together they recover the total
                     # wrench transmitted to the child body, matching the
                     # ``Observables.body_parent_f`` convention.
-                    self._body_damped_joint_count.zero_()
-                    wp.launch(
-                        kernel=count_body_damped_joints,
-                        dim=model.joint_count,
-                        inputs=[
-                            model.joint_type,
-                            model.joint_enabled,
-                            model.joint_parent,
-                            model.joint_child,
-                            model.joint_qd_start,
-                            model.joint_damping,
-                        ],
-                        outputs=[self._body_damped_joint_count],
-                        device=model.device,
-                    )
                     wp.launch(
                         kernel=apply_joint_forces,
                         dim=model.joint_count,
                         inputs=[
                             state_in.body_q,
-                            state_in.body_qd,
                             model.body_com,
-                            self.body_inv_mass_effective,
-                            self.body_inv_inertia_effective,
-                            self._body_damped_joint_count,
                             model.joint_type,
                             model.joint_enabled,
                             model.joint_parent,
@@ -702,13 +791,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.joint_qd_start,
                             model.joint_dof_dim,
                             model.joint_axis,
-                            model.joint_damping,
                             control.joint_f,
                             dt,
                         ],
                         outputs=[body_f_tmp, joint_impulse],
                         device=model.device,
                     )
+                    self._apply_joint_damping(state_in, control, dt, body_f_tmp, joint_impulse, requires_grad)
 
                 self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f_tmp)
 
@@ -735,7 +824,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Route activation is based on the accepted pose at the start
                 # of the step, before the inertial predictor is solved.
                 self._update_tendon_guide_active(model, state_in.body_q)
-                self._prepare_tendon_route(model, state_in.body_q)
+                self._prepare_tendon_route(model)
                 self._rebaseline_tendon_geometry(state_in.body_q)
                 self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
@@ -931,6 +1020,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.body_inv_mass_effective,
                             self.body_inv_inertia_effective,
                             model.shape_body,
+                            model.shape_type,
                             contacts.rigid_contact_count,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,
@@ -1109,11 +1199,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_type,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
-                                self.tendon_segment_rest_length,
+                                self.tendon_segment_material_length,
                                 self.tendon_segment_length,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_active_damping,
                                 self._tendon_extension_start,
                                 self._tendon_other_rates,
@@ -1147,13 +1237,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_body,
                                 model.tendon_guide_type,
                                 model.tendon_guide_radius,
-                                model.tendon_guide_mu,
+                                self.tendon_guide_cap_ratio,
                                 self.tendon_guide_active,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_material_tension,
                                 self.tendon_segment_damping_tension,
                                 self.tendon_segment_lambda,
@@ -1407,10 +1497,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.tendon_guide_type,
                         model.tendon_guide_offset,
                         model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
+                        self.tendon_segment_material_length,
                         self.tendon_segment_attachment_l,
                         self.tendon_segment_attachment_r,
-                        self.tendon_segment_active_compliance,
+                        self._tendon_elasticity,
                         self.tendon_segment_active_damping,
                         self.tendon_segment_lambda,
                         self._tendon_extension_start,

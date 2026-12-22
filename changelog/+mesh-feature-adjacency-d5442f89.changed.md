@@ -1,0 +1,1 @@
+Speed up `CollisionPipeline` construction with `enable_rigid_soft_full_surface_contact=True` for replicated mesh shapes: building the mesh feature adjacency copies the edge table's shape column once instead of once per mesh shape, which removes a cost quadratic in the world count. No migration is required.

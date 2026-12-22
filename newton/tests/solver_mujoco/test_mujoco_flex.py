@@ -14,13 +14,6 @@ from newton.solvers import SolverMuJoCo, mujoco
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 
-def _builder() -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    # MuJoCo Warp 4.0.1 and earlier sink flexes into planes by the plane's gap.
-    builder.default_shape_cfg.gap = 0.0
-    return builder
-
-
 def _add_cloth(builder: newton.ModelBuilder, x: float) -> range:
     """Add a 2x2 cloth at ``x`` and return its triangle indices."""
     start = builder.tri_count
@@ -51,7 +44,7 @@ def _add_rope(builder: newton.ModelBuilder, x: float, **particle_kwargs) -> rang
 class TestMuJoCoFlex(unittest.TestCase):
     def test_element_dimensions_map_to_flexes(self):
         """Tetrahedra, triangles, and springs become 3D, 2D, and 1D flexes without duplicates."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         builder.add_soft_grid(
             pos=wp.vec3(0.0, 0.0, 1.0),
             rot=wp.quat_identity(),
@@ -97,7 +90,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_flexes_keep_a_mask_bit_beside_many_collision_groups(self):
         """Build flexes beside collision groups that fill all 32 mask bits on their own."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         for group in range(1, 33):
             body = builder.add_body()
             cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
@@ -112,7 +105,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_cloth_falls_onto_ground_in_each_world(self):
         """Replicated cloths rest on the ground while a massless particle stays pinned."""
-        cloth = _builder()
+        cloth = newton.ModelBuilder()
         cloth.add_cloth_grid(
             pos=wp.vec3(0.0, 0.0, 0.2),
             rot=wp.quat_identity(),
@@ -127,7 +120,7 @@ class TestMuJoCoFlex(unittest.TestCase):
             particle_radius=0.02,
         )
         pinned = cloth.add_particle((0.5, 0.0, 0.5), (0.0, 0.0, 0.0), 0.0)
-        builder = _builder()
+        builder = newton.ModelBuilder()
         builder.replicate(cloth, 2, spacing=(1.0, 0.0, 0.0))
         builder.add_ground_plane()
         model = builder.finalize()
@@ -144,39 +137,6 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[:, pinned], q0[:, pinned])
         np.testing.assert_allclose(q[:, :pinned, 2], 0.02, atol=5.0e-3)
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
-
-    def test_cloth_rests_on_ground_with_default_gap(self):
-        """A cloth rests on a default ground plane, or the solver warns where MuJoCo Warp sinks it by the gap."""
-        import mujoco_warp
-
-        builder = newton.ModelBuilder()
-        builder.add_cloth_grid(
-            pos=wp.vec3(0.0, 0.0, 0.1),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            dim_x=2,
-            dim_y=2,
-            cell_x=0.1,
-            cell_y=0.1,
-            mass=0.01,
-            tri_ke=1.0e3,
-            tri_ka=1.0e3,
-            particle_radius=0.02,
-        )
-        builder.add_ground_plane()
-        model = builder.finalize()
-
-        if tuple(int(v) for v in mujoco_warp.__version__.split(".")[:3]) <= (4, 0, 1):
-            with self.assertWarnsRegex(newton.NewtonWarning, "sink into planes"):
-                SolverMuJoCo(model)
-            return
-        solver = SolverMuJoCo(model)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        for _ in range(150):
-            solver.step(state_0, state_1, control, None, 2.0e-3)
-            state_0, state_1 = state_1, state_0
-        np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
 
     def test_particle_forces_accelerate_flex_particles(self):
         """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
@@ -224,7 +184,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_authored_flexes_keep_settings_in_each_world(self):
         """Authored flexes keep their settings per world, and the remaining elements are grouped automatically."""
-        world = _builder()
+        world = newton.ModelBuilder()
         mujoco.add_flex(
             world,
             triangles=_add_cloth(world, 0.0),
@@ -240,7 +200,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         # Zero-radius particles still compile, since their inertia is clamped.
         springs = _add_rope(world, 2.0, radius=0.0)
         mujoco.add_flex(world, springs=springs, young=1.0e4, edgestiffness=7.0, radius=0.03, friction=(0.5, 0.0, 0.0))
-        builder = _builder()
+        builder = newton.ModelBuilder()
         builder.replicate(world, 2)
         model = builder.finalize()
 
@@ -265,7 +225,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_add_flex_validates_input(self):
         """add_flex rejects ambiguous sources, mismatched options, reused elements, and other worlds."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         triangles = _add_cloth(builder, 0.0)
         springs = _add_rope(builder, 1.0)
         with self.assertRaises(ValueError):
@@ -292,7 +252,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_stiff_cable_rests_on_another_flex(self):
         """Flexes collide with each other, and edge equality keeps a stiff cable stable and inextensible."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         below = [builder.add_particle((0.1 * i - 0.2, 0.0, 0.1), (0.0, 0.0, 0.0), 0.0, radius=0.01) for i in range(5)]
         for a, b in itertools.pairwise(below):
             builder.add_spring(a, b, 0.0, 0.0, 0.0)
@@ -323,7 +283,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_flexes_require_mujoco_contacts(self):
         """Flex particles cannot use Newton contacts, so the combination is rejected."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         _add_cloth(builder, 0.0)
         model = builder.finalize()
         with self.assertRaises(ValueError):
@@ -364,7 +324,7 @@ class TestMuJoCoFlex(unittest.TestCase):
     def test_pins_and_contacts_in_each_world(self):
         """Pins stay at each world's position, particle-only colliders hold the cloth, and
         flex contacts export without a Newton shape on the flex side."""
-        cloth = _builder()
+        cloth = newton.ModelBuilder()
         cloth.add_cloth_grid(
             pos=wp.vec3(0.0, 0.0, 0.1),
             rot=wp.quat_identity(),
@@ -379,7 +339,7 @@ class TestMuJoCoFlex(unittest.TestCase):
             particle_radius=0.02,
             fix_left=True,
         )
-        builder = _builder()
+        builder = newton.ModelBuilder()
         builder.replicate(cloth, 2, spacing=(1.0, 0.0, 0.0))
         ground_cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, has_shape_collision=False, has_particle_collision=True)
         ground = builder.add_ground_plane(cfg=ground_cfg)
@@ -416,7 +376,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_contact_sensor_skips_flex_contacts(self):
         """Contact sensors skip exported flex contacts, whose flex side has no shape."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         _add_cloth(builder, 0.0)
         ground = builder.add_ground_plane()
         model = builder.finalize()
@@ -440,7 +400,7 @@ class TestMuJoCoFlex(unittest.TestCase):
 
     def test_only_active_element_particles_are_simulated(self):
         """Free particles and elements of inactive particles are left to other solvers."""
-        builder = _builder()
+        builder = newton.ModelBuilder()
         triangles = _add_cloth(builder, 0.0)
         cloth_particles = builder.particle_count
         # An authored flex may also cover elements of inactive particles.
@@ -466,7 +426,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_array_equal(state_1.particle_qd.numpy()[cloth_particles:], 1.0)
 
         # Models with only free particles, such as MPM sand, convert no particles.
-        builder = _builder()
+        builder = newton.ModelBuilder()
         body = builder.add_body()
         builder.add_shape_sphere(body, radius=0.1)
         builder.add_particle((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 0.01)
@@ -477,7 +437,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         """Worlds whose elements, materials, particles, or authored flexes differ are rejected."""
 
         def build(*authored):
-            builder = _builder()
+            builder = newton.ModelBuilder()
             for kwargs in authored:
                 builder.begin_world()
                 triangles = _add_cloth(builder, 0.0)

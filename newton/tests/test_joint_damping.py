@@ -588,6 +588,113 @@ def test_xpbd_undamped_joint_does_not_change_damping(test: TestJointDamping, dev
     np.testing.assert_allclose(simulate(True), simulate(False), rtol=1.0e-3, atol=1.0e-6)
 
 
+def test_xpbd_tiny_neighbor_damping_is_continuous(test: TestJointDamping, device):
+    """Raising a neighboring joint's damping from zero to a tiny value barely changes a damped hinge."""
+
+    def simulate(neighbor_damping, joint_f, dt, steps, iterations):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Z)
+        inertia = wp.mat33(np.eye(3) * 0.05)
+        body = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        other = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        joints = [
+            builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z, damping=3.0),
+            builder.add_joint_revolute(parent=body, child=other, axis=newton.Axis.X, damping=neighbor_damping),
+        ]
+        builder.add_articulation(joints)
+        builder.joint_qd[0] = 1.0
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverXPBD(model, iterations=iterations, angular_damping=0.0)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        control.joint_f.assign(np.array([0.0, joint_f], dtype=np.float32))
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, control, steps, dt=dt)
+        return state_0.body_qd.numpy()
+
+    for joint_f, dt, steps, iterations in ((0.0, 1.0 / 60.0, 1, 32), (0.0, 0.001, 200, 2), (0.1, 1.0 / 60.0, 1, 32)):
+        undamped = simulate(0.0, joint_f, dt, steps, iterations)
+        for damping in (1.0e-12, 1.0e-8):
+            with test.subTest(joint_f=joint_f, dt=dt, damping=damping):
+                np.testing.assert_allclose(simulate(damping, joint_f, dt, steps, iterations), undamped, atol=1.0e-5)
+
+
+def test_xpbd_zero_damping_keeps_gradient(test: TestJointDamping, device):
+    """The undamped forward path skips the damping solve, but the gradient at zero damping stays -dt * qd / I."""
+    for damping in (0.0, 1.0e-8):
+        with test.subTest(damping=damping):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+            body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
+            joint = builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z, damping=damping)
+            builder.add_articulation([joint])
+            builder.joint_qd[0] = 1.0
+            model = builder.finalize(device=device, requires_grad=True)
+            solver = _xpbd(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            tape = wp.Tape()
+            with tape:
+                solver.step(state_0, state_1, control, None, 0.01)
+            seed = np.zeros((1, 6), dtype=np.float32)
+            seed[0, 5] = 1.0
+            tape.backward(grads={state_1.body_qd: wp.array(seed, dtype=wp.spatial_vector, device=device)})
+            np.testing.assert_allclose(model.joint_damping.grad.numpy(), [-0.01], rtol=1.0e-3)
+
+
+def test_xpbd_damping_added_after_construction(test: TestJointDamping, device):
+    """A solver built without damping applies it once it is notified, on the host or while a graph is captured."""
+
+    def simulate(initial, notify_in_graph=False):
+        model = _build_revolute_model(device, initial)
+        solver = _xpbd(model)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        model.joint_damping.fill_(3.0)
+        if notify_in_graph:
+            with wp.ScopedCapture(device=device) as capture:
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                solver.step(state_0, state_1, control, None, 0.01)
+            wp.capture_launch(capture.graph)
+        else:
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+            solver.step(state_0, state_1, control, None, 0.01)
+        return state_1.body_qd.numpy()
+
+    expected = simulate(3.0)
+    np.testing.assert_allclose(expected[0, 5], 1.0 / 1.03, rtol=1.0e-4)  # from 1 rad/s
+    np.testing.assert_allclose(simulate(0.0), expected, rtol=1.0e-6)
+    if wp.get_device(device).is_cuda:
+        np.testing.assert_allclose(simulate(0.0, notify_in_graph=True), expected, rtol=1.0e-6)
+
+
+def test_xpbd_stiff_damped_chain_only_loses_energy(test: TestJointDamping, device):
+    """Joints with very different damping sharing bodies must not add energy together."""
+    for dampings in ((1.0e4,) * 5, (1.0e4, 1.0e-3, 10.0, 1.0e-6, 1.0e2)):
+        with test.subTest(dampings=dampings):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+            parent, joints = -1, []
+            for damping in dampings:
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01), lock_inertia=True)
+                joints.append(
+                    builder.add_joint_revolute(parent=parent, child=body, axis=newton.Axis.Z, damping=damping)
+                )
+                parent = body
+            builder.add_articulation(joints)
+            builder.joint_qd[:] = [1.0, -2.0, 2.0, -2.0, 2.0]
+            model = builder.finalize(device=device)
+            solver = _xpbd(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            energy = [float(np.sum(state_0.body_qd.numpy()[:, 5] ** 2))]
+            for _ in range(20):
+                state_0, state_1 = _step(model, solver, state_0, state_1, control, 1)
+                energy.append(float(np.sum(state_0.body_qd.numpy()[:, 5] ** 2)))
+            test.assertTrue(np.all(np.isfinite(energy)))
+            test.assertTrue(np.all(np.diff(energy) <= 1.0e-5), energy)
+
+
 def test_add_joint_ball_sets_passive_damping(test: TestJointDamping, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
     body = builder.add_link(
@@ -607,7 +714,7 @@ solvers = {
     "featherstone": (lambda model: newton.solvers.SolverFeatherstone(model, angular_damping=0.0), False),
     "semi_implicit": (lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0), True),
     "kamino": (newton.solvers.SolverKamino, False),
-    "steel": (newton.solvers.SolverSteel, False),
+    "steel": (lambda model: newton.solvers.SolverSteel(model, enable_joint_limits=False), False),
     "xpbd": (lambda model: newton.solvers.SolverXPBD(model, angular_damping=0.0), True),
 }
 
@@ -711,6 +818,30 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_undamped_joint_does_not_change_damping",
         test_xpbd_undamped_joint_does_not_change_damping,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_tiny_neighbor_damping_is_continuous",
+        test_xpbd_tiny_neighbor_damping_is_continuous,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_zero_damping_keeps_gradient",
+        test_xpbd_zero_damping_keeps_gradient,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_damping_added_after_construction",
+        test_xpbd_damping_added_after_construction,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_stiff_damped_chain_only_loses_energy",
+        test_xpbd_stiff_damped_chain_only_loses_energy,
         devices=[device],
     )
     add_function_test(

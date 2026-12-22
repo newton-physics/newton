@@ -159,6 +159,11 @@ class TestUSDDeformableMixed(unittest.TestCase):
         volume_tet, _ = group_range(builder, "soft", "/World/Volume", "tet")
         self.assertAlmostEqual(builder.tet_materials[volume_tet][0], 3846.153846153846, delta=0.02)
 
+        # The volume contact-radius fallback follows the stage length unit as well.
+        volume_p0, volume_p1 = group_range(builder, "soft", "/World/Volume", "particle")
+        for i in range(volume_p0, volume_p1):
+            self.assertAlmostEqual(builder.particle_radius[i], 0.05, places=6)
+
     def test_mixed_scene_imports_and_finalizes(self):
         """Verify that a mixed scene imports and finalizes every family in one pass.
 
@@ -693,49 +698,46 @@ class TestUSDDeformableMixed(unittest.TestCase):
         model = builder.finalize()
         self.assertEqual(model.body_count, 1)
 
-    def test_mixed_scene_simulates(self, device=None):
-        """All three imported families coexist in one SolverVBD model and stay finite."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("VBD deformable simulation requires a CUDA device")
 
-        with wp.ScopedDevice(device):
-            builder = newton.ModelBuilder()
-            builder.add_usd(_ASSET)
-            cable_ranges = [group_range(builder, "cable", p, "body") for p in group_labels(builder, "cable")]
-            particle_ranges = [
-                group_range(builder, family, path, "particle")
-                for family in ("cloth", "soft")
-                for path in group_labels(builder, family)
-            ]
-            builder.add_ground_plane()
-            builder.color()
-            model = builder.finalize()
+def test_mixed_scene_simulates(test, device):
+    """All three imported families coexist in one SolverVBD model and stay finite."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        builder.add_usd(_ASSET)
+        cable_ranges = [group_range(builder, "cable", p, "body") for p in group_labels(builder, "cable")]
+        particle_ranges = [
+            group_range(builder, family, path, "particle")
+            for family in ("cloth", "soft")
+            for path in group_labels(builder, family)
+        ]
+        builder.add_ground_plane()
+        builder.color()
+        model = builder.finalize()
 
-            solver = newton.solvers.SolverVBD(model, iterations=10)
-            state_0, state_1, control = model.state(), model.state(), model.control()
-            collision_pipeline = newton.CollisionPipeline(model)
-            contacts = collision_pipeline.contacts()
-            dt = 1.0 / 240.0
-            for _ in range(20):
-                state_0.clear_forces()
-                collision_pipeline.collide(state_0, contacts)
-                solver.step(state_0, state_1, control, contacts, dt)
-                state_0, state_1 = state_1, state_0
+        solver = newton.solvers.SolverVBD(model, iterations=10)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        collision_pipeline = newton.CollisionPipeline(model)
+        contacts = collision_pipeline.contacts()
+        dt = 1.0 / 240.0
+        for _ in range(20):
+            state_0.clear_forces()
+            collision_pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, dt)
+            state_0, state_1 = state_1, state_0
 
-            body_q = state_0.body_q.numpy()
-            for b0, b1 in cable_ranges:
-                self.assertTrue(np.isfinite(body_q[b0:b1]).all(), "non-finite cable body state")
-            particle_q = state_0.particle_q.numpy()
-            for p0, p1 in particle_ranges:
-                self.assertTrue(np.isfinite(particle_q[p0:p1]).all(), "non-finite particle state")
+        body_q = state_0.body_q.numpy()
+        for b0, b1 in cable_ranges:
+            test.assertTrue(np.isfinite(body_q[b0:b1]).all(), "non-finite cable body state")
+        particle_q = state_0.particle_q.numpy()
+        for p0, p1 in particle_ranges:
+            test.assertTrue(np.isfinite(particle_q[p0:p1]).all(), "non-finite particle state")
 
 
-devices = get_selected_cuda_test_devices()
 add_function_test(
     TestUSDDeformableMixed,
     "test_mixed_scene_simulates",
-    TestUSDDeformableMixed.test_mixed_scene_simulates,
-    devices=devices,
+    test_mixed_scene_simulates,
+    devices=get_selected_cuda_test_devices(),
 )
 
 

@@ -143,7 +143,7 @@ def _closest_heightfield_feature(
     return best, best_bary, best_y, best_normal, best_cell
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def create_soft_heightfield_face_contacts(
     face_pairs: wp.array[wp.vec2i],
     particle_q: wp.array[wp.vec3],
@@ -237,7 +237,8 @@ def create_soft_heightfield_face_contacts(
         )
 
 
-@wp.kernel
+# Only launched when the non-differentiable large-scan workspace is allocated (requires_grad=False).
+@wp.kernel(enable_backward=False)
 def find_heightfield_task_contacts(
     face_pairs: wp.array[wp.vec2i],
     particle_q: wp.array[wp.vec3],
@@ -344,6 +345,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )
     if workspace is None:
         return
@@ -356,6 +358,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         inputs=[*inputs, offsets, winners, cells_per_task, grid_size],
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )
     wp.launch(
         create_soft_heightfield_face_contacts,
@@ -364,4 +367,5 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )

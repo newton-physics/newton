@@ -55,7 +55,6 @@ def _configure_kamino_rigid_view(view: ModelView) -> None:
 
 def _make_kamino_config() -> SolverKamino.Config:
     config = SolverKamino.Config()
-    config.use_collision_detector = False
     config.use_fk_solver = False
     config.dynamics.preconditioning = True
     config.padmm.max_iterations = 120

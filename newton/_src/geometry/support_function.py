@@ -23,7 +23,7 @@ Supported primitives:
 - Convex hull (arbitrary convex mesh)
 - Triangle
 
-The module also provides utilities for packing mesh pointers into vectors and
+The module also provides utilities for packing mesh IDs into vectors and
 defining generic shape data structures that work across all primitive types.
 """
 
@@ -41,6 +41,7 @@ BOX_SUPPORT_DEADBAND = 1.0e-10
 _CENTERED_BOX_SUPPORT_TIE_EPSILON = 1.0e-6
 # Hull certification is independent of the support-walk lookup-table resolution.
 _CONVEX_HULL_VALID = wp.constant(1 << 16)
+_MESH_COPLANAR_EDGES = wp.constant(1 << 17)
 _CONVEX_SUPPORT_RESOLUTION_MASK = wp.constant((1 << 16) - 1)
 
 TRIANGLE_PRISM_EXTRUSION = 1.0
@@ -56,6 +57,88 @@ return 1.0f / sqrtf(value);
 """)
 def _support_rsqrt_rn(value: float) -> float:
     """Return a round-to-nearest reciprocal square root of a positive value."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+const unsigned int lane = threadIdx.x & 31u;
+return lane;
+#else
+return 0;
+#endif
+""")
+def _warp_lane() -> int:
+    """Return this thread's lane in its warp, or zero on the CPU."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return 32;
+#else
+return 1;
+#endif
+""")
+def _warp_lane_count() -> int:
+    """Return the number of lanes that cooperate on one warp-wide query."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float best_value = value;
+int best_index = index;
+for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other_value = __shfl_xor_sync(0xffffffffu, best_value, offset);
+    const int other_index = __shfl_xor_sync(0xffffffffu, best_index, offset);
+    if (other_value > best_value
+        || (other_value == best_value && (unsigned int)other_index < (unsigned int)best_index)) {
+        best_value = other_value;
+        best_index = other_index;
+    }
+}
+return best_index;
+#else
+return index;
+#endif
+""")
+def _warp_first_argmax(value: float, index: int) -> int:
+    """Return the lowest index holding the warp-wide maximum value.
+
+    All 32 lanes must call this together. Lanes without a candidate pass
+    index -1, which loses every tie.
+    """
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return (int)__ballot_sync(0xffffffffu, predicate != 0);
+#else
+return predicate != 0 ? 1 : 0;
+#endif
+""")
+def _warp_ballot(predicate: int) -> int:
+    """Return a bit mask of the warp's lanes whose predicate is nonzero.
+
+    All 32 lanes must call this together.
+    """
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __shfl_sync(0xffffffffu, value, source_lane);
+#else
+return value;
+#endif
+""")
+def _warp_shuffle(value: int, source_lane: int) -> int:
+    """Return ``value`` from lane ``source_lane`` of the warp.
+
+    All 32 lanes must call this together.
+    """
     ...
 
 
@@ -83,20 +166,42 @@ class AcceleratedSupportMapDataProvider:
     support_neighbors: wp.array[int]
 
 
+# Separate types keep ``scan_lanes`` out of the other kernels: the extra field made their driver JIT 2.5x slower.
+@wp.struct
+class CooperativeSupportMapDataProvider:
+    """:class:`SupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_neighbors: wp.array[int]
+    # Lanes of the warp that share each hull scan. Zero or one scans serially.
+    scan_lanes: int
+
+
+@wp.struct
+class CooperativeAcceleratedSupportMapDataProvider:
+    """:class:`AcceleratedSupportMapDataProvider` for :func:`create_warp_cooperative_support`."""
+
+    shape_support_data: wp.array[wp.vec4i]
+    support_lut: wp.array[int]
+    support_vertex_offsets: wp.array[int]
+    support_neighbors: wp.array[int]
+    scan_lanes: int
+
+
 @wp.func
-def pack_mesh_ptr(ptr: wp.uint64) -> wp.vec3:
-    """Pack a 64-bit pointer into 3 floats using 22 bits per component"""
-    # Extract 22-bit chunks from the pointer
-    chunk1 = float(ptr & wp.uint64(0x3FFFFF))  # bits 0-21
-    chunk2 = float((ptr >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
-    chunk3 = float((ptr >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
+def pack_mesh_ptr(ptr: wp.handle) -> wp.vec3:
+    """Pack a mesh ID into three floats using up to 22 bits per component."""
+    bits = wp.uint64(ptr)
+    chunk1 = float(bits & wp.uint64(0x3FFFFF))  # bits 0-21
+    chunk2 = float((bits >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
+    chunk3 = float((bits >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
 
     return wp.vec3(chunk1, chunk2, chunk3)
 
 
 @wp.func
-def unpack_mesh_ptr(arr: wp.vec3) -> wp.uint64:
-    """Unpack 3 floats back into a 64-bit pointer"""
+def unpack_mesh_ptr(arr: wp.vec3) -> wp.handle:
+    """Unpack a mesh ID from three floats."""
     # Convert floats back to integers and combine
     chunk1 = wp.uint64(arr[0]) & wp.uint64(0x3FFFFF)
     chunk2 = (wp.uint64(arr[1]) & wp.uint64(0x3FFFFF)) << wp.uint64(22)
@@ -130,6 +235,160 @@ class GenericShapeData:
     center: wp.vec3  # Precomputed local AABB center for convex seed initialization.
     bounds_half: wp.vec3  # Optional enclosing local AABB half-extents for penetration bounds.
     shape_index: int  # Index for optional model-owned support-map acceleration data.
+    smooth_edges: int  # Mesh triangle AB/BC/CA edges with coplanar manifold neighbors.
+
+
+@wp.func
+def triangle_smooth_edges(
+    shape_metadata: wp.array[wp.vec4i], topology: wp.array[int], shape: int, triangle: int, scale: wp.vec3
+) -> int:
+    """Read the triangle's coplanar edge mask when support metadata is available."""
+    if shape >= shape_metadata.shape[0]:
+        return 0
+    metadata = shape_metadata[shape]
+    if (metadata[3] & _MESH_COPLANAR_EDGES) == 0:
+        return 0
+    index = metadata[2] + triangle
+    if index < 0 or index >= topology.shape[0]:
+        return 0
+    mask = topology[index]
+    if scale[0] * scale[1] * scale[2] < 0.0:
+        mask = ((mask & 1) << 2) | (mask & 2) | ((mask & 4) >> 2)
+    return mask
+
+
+@wp.func
+def triangle_barycentric(ab: wp.vec3, ac: wp.vec3, point: wp.vec3) -> tuple[float, float, wp.vec3, float]:
+    """Return the barycentric coordinates of ``point`` along ``ab`` and ``ac``, the unit normal, and twice the area.
+
+    Cross products avoid the cancellation of the Gram determinant, which
+    float32 rounds to zero for slivers that still have a well-defined plane.
+    A collapsed triangle returns zero area.
+
+    Args:
+        ab: Edge from vertex A to B [m].
+        ac: Edge from vertex A to C [m].
+        point: Point relative to vertex A [m], projected along the normal.
+    """
+    normal = wp.cross(ab, ac)
+    area_sq = wp.dot(normal, normal)
+    if area_sq <= 0.0:
+        return 0.0, 0.0, wp.vec3(0.0), 0.0
+    u = wp.dot(wp.cross(point, ac), normal) / area_sq
+    v = wp.dot(wp.cross(ab, point), normal) / area_sq
+    area = wp.sqrt(area_sq)
+    return u, v, normal / area, area
+
+
+@wp.func
+def triangle_witness_tolerance(point: wp.vec3) -> float:
+    """Return the world-distance accuracy [m] of a convex-query witness at ``point``."""
+    return 1.0e-5 * wp.max(1.0, wp.length(point))
+
+
+@wp.func
+def triangle_seam_normal(
+    geom: GenericShapeData, point: wp.vec3, normal: wp.vec3, interior: wp.vec3
+) -> tuple[bool, wp.vec3]:
+    """Return the face normal for a contact at a coplanar seam of mesh triangle ``geom``.
+
+    An internal edge between coplanar triangles is not a surface feature, but a
+    query against one triangle can lean its normal across that edge. Callers
+    replace such a normal with the face normal, oriented toward the other
+    shape's ``interior``, when the face supports the other shape there, and
+    reject the contact otherwise. Real boundaries, creases, and vertices keep
+    ``normal``.
+
+    Args:
+        geom: Triangle shape data in its local frame, with ``smooth_edges`` set.
+        point: Contact witness on the triangle [m], in the triangle frame.
+        normal: Unit contact normal, in the triangle frame.
+        interior: A point inside the other shape [m], in the triangle frame.
+
+    Returns:
+        Whether the witness lies on a coplanar seam, and the face normal if so.
+    """
+    mask = geom.smooth_edges
+    if mask == 0:
+        return False, normal
+    ab, ac = geom.scale, geom.auxiliary
+    u, v, face, area = triangle_barycentric(ab, ac, point)
+    if area <= 0.0:
+        return False, normal
+    if wp.dot(face, interior) < 0.0:
+        face = -face
+    # Match MPR's world-distance witness accuracy, rather than using a
+    # dimensionless barycentric tolerance that varies with triangle size.
+    tolerance = triangle_witness_tolerance(point)
+    edge_ab = wp.abs(v) * area <= tolerance * wp.length(ab)
+    edge_bc = wp.abs(1.0 - u - v) * area <= tolerance * wp.length(ac - ab)
+    edge_ca = wp.abs(u) * area <= tolerance * wp.length(ac)
+    smooth = False
+    if edge_ab and edge_ca:
+        smooth = (mask & 5) == 5
+    elif edge_ab and edge_bc:
+        smooth = (mask & 3) == 3
+    elif edge_bc and edge_ca:
+        smooth = (mask & 6) == 6
+    else:
+        smooth = (edge_ab and (mask & 1) != 0) or (edge_bc and (mask & 2) != 0) or (edge_ca and (mask & 4) != 0)
+    if not smooth:
+        # A shape overlapping the triangle by a sliver along a seam leaves the
+        # penetration witness anywhere inside that sliver, beyond the tolerance.
+        # The feature the normal leans out of is exact: the triangle's support
+        # along it. A lean out of a seam, or out of a vertex between seams, is
+        # still on the continued face.
+        top = wp.max(0.0, wp.max(wp.dot(ab, normal), wp.dot(ac, normal)))
+        on_a = top <= tolerance
+        on_b = top - wp.dot(ab, normal) <= tolerance
+        on_c = top - wp.dot(ac, normal) <= tolerance
+        if on_a and on_b and on_c:
+            smooth = False
+        elif on_a and on_b:
+            smooth = (mask & 1) != 0
+        elif on_b and on_c:
+            smooth = (mask & 2) != 0
+        elif on_c and on_a:
+            smooth = (mask & 4) != 0
+        elif on_a:
+            smooth = (mask & 5) == 5
+        elif on_b:
+            smooth = (mask & 3) == 3
+        else:
+            smooth = (mask & 6) == 6
+    if smooth:
+        return True, face
+    return False, normal
+
+
+@wp.func
+def triangle_contains_projection(geom: GenericShapeData, point: wp.vec3, tolerance: float) -> bool:
+    """Return whether ``point`` projects onto mesh triangle ``geom`` along its face normal.
+
+    Args:
+        geom: Triangle shape data in its local frame, with vertex A at the origin.
+        point: Point [m] in the triangle frame.
+        tolerance: Distance [m] by which the projection may lie outside the triangle.
+    """
+    ab, ac = geom.scale, geom.auxiliary
+    u, v, _face, area = triangle_barycentric(ab, ac, point)
+    if area <= 0.0:
+        return False
+    # Compare each barycentric coordinate with the distance to its opposite edge.
+    return (
+        v * area >= -tolerance * wp.length(ab)
+        and (1.0 - u - v) * area >= -tolerance * wp.length(ac - ab)
+        and u * area >= -tolerance * wp.length(ac)
+    )
+
+
+@wp.func
+def triangle_edge_outward(start: wp.vec3, end: wp.vec3, opposite: wp.vec3) -> wp.vec3:
+    """Return the unit normal of edge ``start``-``end`` in the triangle's plane, pointing away from ``opposite``."""
+    edge = end - start
+    inward = opposite - start
+    inward = inward - edge * (wp.dot(inward, edge) / wp.max(wp.dot(edge, edge), 1.0e-30))
+    return -wp.normalize(inward)
 
 
 @wp.func
@@ -179,9 +438,7 @@ def _octahedral_support_seed(direction: wp.vec3, resolution: int, lut_start: int
 
 
 @wp.func
-def _support_map_convex_mesh(
-    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
-) -> wp.vec3:
+def _support_map_convex_mesh(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
     """Return convex-mesh support, using an edge walk when acceleration data is available."""
     mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
     scaled_dir = wp.cw_mul(direction, geom.scale)
@@ -242,6 +499,72 @@ def _support_map_convex_mesh_exhaustive(geom: GenericShapeData, direction: wp.ve
     return wp.cw_mul(mesh.points[best_idx], geom.scale)
 
 
+# Out of line: a full hull scan outweighs the call, and warp kernels query support at many sites.
+@wp.func(inline=False)
+def _support_map_convex_mesh_exhaustive_warp(geom: GenericShapeData, direction: wp.vec3) -> wp.vec3:
+    """Return :func:`_support_map_convex_mesh_exhaustive`'s vertex, scanned by a whole warp.
+
+    Every lane of the warp must call this with the same arguments. Each lane
+    scans every 32nd vertex and the warp keeps the first maximum, so the
+    result is the serial scan's.
+    """
+    mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
+    scaled_dir = wp.cw_mul(direction, geom.scale)
+    best_idx = int(-1)
+    max_dot = float(-1.0e10)
+    for i in range(_warp_lane(), mesh.points.shape[0], _warp_lane_count()):
+        dot_val = wp.dot(mesh.points[i], scaled_dir)
+        if dot_val > max_dot:
+            max_dot = dot_val
+            best_idx = i
+    best_idx = _warp_first_argmax(max_dot, best_idx)
+    if best_idx < 0:
+        best_idx = 0
+    return wp.cw_mul(mesh.points[best_idx], geom.scale)
+
+
+@wp.func
+def _support_map_convex_mesh_warp(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+    """Return :func:`_support_map_convex_mesh`'s vertex, computed by a whole warp.
+
+    Every lane of the warp must call this with the same arguments. With
+    acceleration data, the warp walks the hull as one lane would, but each
+    lane checks every 32nd neighbor of the current vertex, and the warp
+    keeps the first maximum. Otherwise it is
+    :func:`_support_map_convex_mesh_exhaustive_warp`. Either way the result
+    is the serial query's.
+    """
+    mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
+    scaled_dir = wp.cw_mul(direction, geom.scale)
+    accelerated = geom.shape_index >= 0 and data_provider.shape_support_data.shape[0] > geom.shape_index
+    if accelerated:
+        support_data = data_provider.shape_support_data[geom.shape_index]
+        packed = support_data[3]
+        resolution = packed & _CONVEX_SUPPORT_RESOLUTION_MASK
+        accelerated = packed > 0 and resolution > 0
+        if accelerated:
+            best_idx = _octahedral_support_seed(scaled_dir, resolution, support_data[0], data_provider.support_lut)
+            improved = int(1)
+            iteration = int(0)
+            while improved != 0 and iteration < mesh.points.shape[0]:
+                candidate_idx = best_idx
+                candidate_dot = wp.dot(mesh.points[best_idx], scaled_dir)
+                begin = data_provider.support_vertex_offsets[support_data[1] + best_idx]
+                end = data_provider.support_vertex_offsets[support_data[1] + best_idx + 1]
+                for slot in range(begin + _warp_lane(), end, _warp_lane_count()):
+                    vertex = data_provider.support_neighbors[support_data[2] + slot]
+                    value = wp.dot(mesh.points[vertex], scaled_dir)
+                    if value > candidate_dot or (value == candidate_dot and vertex < candidate_idx):
+                        candidate_dot = value
+                        candidate_idx = vertex
+                candidate_idx = _warp_first_argmax(candidate_dot, candidate_idx)
+                improved = int(candidate_idx != best_idx)
+                best_idx = candidate_idx
+                iteration += 1
+            return wp.cw_mul(mesh.points[best_idx], geom.scale)
+    return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+
+
 @wp.func
 def _support_map_box(geom: GenericShapeData, direction: wp.vec3) -> wp.vec3:
     """Return the support point of a box in its local frame."""
@@ -267,7 +590,7 @@ def support_map(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) 
     - CYLINDER: end radius in x, half-height in y, barrel radius in z (axis along +Z)
     - CONE: radius in x, half-height in y (axis along +Z, apex at +Z)
     - PLANE: half-width in x, half-length in y (lies in XY plane at z=0, normal along +Z)
-    - CONVEX_MESH: scale contains mesh scale, auxiliary contains packed mesh pointer
+    - CONVEX_MESH: scale contains mesh scale, auxiliary contains packed mesh ID
     - TRIANGLE: scale contains vector B-A, auxiliary contains vector C-A (relative to vertex A at origin)
     """
 
@@ -503,13 +826,55 @@ def support_map_lean_accelerated(geom: GenericShapeData, direction: wp.vec3, dat
     return support_map_lean(geom, direction, data_provider)
 
 
+_BUILTIN_SUPPORT_FUNCTIONS = (support_map, support_map_accelerated, support_map_lean, support_map_lean_accelerated)
+
+
+def create_warp_cooperative_support(support_func: Any):
+    """Create a variant of a support function whose hull scans can be shared by a whole warp.
+
+    With ``data_provider.scan_lanes`` of 32, convex meshes are queried by all
+    lanes of the warp together (see :func:`_support_map_convex_mesh_warp`), so
+    every lane must call it with the same arguments, as a kernel that solves
+    one query per warp does. It returns the serial query's vertex. Otherwise,
+    and for other shapes, it is ``support_func``.
+    """
+
+    # Long hull scans run out of line, so each of the many inlined call sites stays small.
+    # Accelerated walks are short, and a call would cost more than the walk.
+    @wp.func(inline=False)
+    def serial_convex_mesh_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+        return support_func(geom, direction, data_provider)
+
+    if support_func in (support_map_accelerated, support_map_lean_accelerated):
+        # The same support for other shapes, without inlining the hull walk they never take.
+        other_support = support_map_lean if support_func is support_map_lean_accelerated else support_map
+
+        @wp.func
+        def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+            if geom.shape_type == GeoType.CONVEX_MESH:
+                if data_provider.scan_lanes > 1:
+                    return _support_map_convex_mesh_warp(geom, direction, data_provider)
+                return serial_convex_mesh_support(geom, direction, data_provider)
+            return other_support(geom, direction, data_provider)
+
+    else:
+
+        @wp.func
+        def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+            if geom.shape_type == GeoType.CONVEX_MESH:
+                if data_provider.scan_lanes > 1:
+                    return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+                return serial_convex_mesh_support(geom, direction, data_provider)
+            return support_func(geom, direction, data_provider)
+
+    warp_cooperative_support.fuses_builtin_box_support = support_func in _BUILTIN_SUPPORT_FUNCTIONS
+    return warp_cooperative_support
+
+
 def create_shape_support_function(support_func: Any, center_ties: bool = False):
     """Create a support function with built-in shape policies."""
-    fuse_builtin_box_support = support_func in (
-        support_map,
-        support_map_accelerated,
-        support_map_lean,
-        support_map_lean_accelerated,
+    fuse_builtin_box_support = support_func in _BUILTIN_SUPPORT_FUNCTIONS or getattr(
+        support_func, "fuses_builtin_box_support", False
     )
 
     if center_ties:
@@ -639,6 +1004,35 @@ def create_triangle_prism_penetration_refiner(support_func: Any):
         return point_a, point_b, normal, penetration
 
     return refine_penetration
+
+
+TRIANGLE_PRISM_PROXY_FACE_TOLERANCE = wp.constant(1.0e-5)
+"""Distance [m] below a prism's triangle plane from which a witness point counts as on an extruded face."""
+
+
+@wp.func
+def triangle_prism_witness_on_proxy_face(geom_a: Any, point_a: wp.vec3) -> bool:
+    """Whether a separated-pair witness on shape A lies on a triangle prism's extruded side or bottom face.
+
+    Those faces only give a heightfield cell volume. Inside the terrain they are shared with the
+    neighboring cells, so a shape whose closest point to this prism lies on one is inside a neighboring
+    prism, which reports the contact against its physical face. Left in, the extruded wall pushes the
+    shape sideways once it sinks below the surface.
+
+    Args:
+        geom_a: Shape A data; anything but a triangle prism returns False.
+        point_a: GJK witness point on shape A, in shape A's frame.
+    """
+    if geom_a.shape_type != int(GeoTypeEx.TRIANGLE_PRISM):
+        return False
+    surface_normal = wp.cross(geom_a.scale, geom_a.auxiliary)
+    normal_length_sq = wp.length_sq(surface_normal)
+    if normal_length_sq < 1.0e-24:
+        return False
+    surface_normal /= wp.sqrt(normal_length_sq)
+    if surface_normal[2] < 0.0:
+        surface_normal = -surface_normal
+    return wp.dot(point_a, surface_normal) < -TRIANGLE_PRISM_PROXY_FACE_TOLERANCE
 
 
 @wp.func
@@ -808,7 +1202,7 @@ def extract_shape_data(
     shape_transform: wp.array[wp.transform],
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],  # scale (xyz), margin_offset (w) or other data
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
 ):
     """
     Extract shape data from the narrow phase API arrays.
@@ -818,7 +1212,7 @@ def extract_shape_data(
         shape_transform: World space transforms (already computed)
         shape_types: Shape types
         shape_data: Shape data (vec4 - scale xyz, margin_offset w)
-        shape_source: Source pointers (mesh IDs etc.)
+        shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
 
     Returns:
         tuple: (position, orientation, shape_data, scale, margin_offset)
@@ -843,7 +1237,7 @@ def extract_shape_data(
     result.center = wp.vec3(0.0, 0.0, 0.0)
     result.shape_index = shape_idx
 
-    # For CONVEX_MESH, pack the mesh pointer into auxiliary
+    # For CONVEX_MESH, pack the mesh ID into auxiliary
     if shape_types[shape_idx] == GeoType.CONVEX_MESH:
         result.auxiliary = pack_mesh_ptr(shape_source[shape_idx])
 

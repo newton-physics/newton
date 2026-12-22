@@ -89,7 +89,7 @@ class Example:
         # setup training parameters
         self.train_iter = 0
         self.rendered_iter = 0
-        self.train_rate = 1e7
+        self.train_rate = 4e6
         self.target = wp.vec3(0.0, -1.0, 1.5)
         self.com = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, requires_grad=True)
         self.pos_error = wp.zeros(1, dtype=wp.float32, requires_grad=True)

@@ -31,7 +31,6 @@ import newton
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
-    get_selected_cuda_test_devices,
     get_test_devices,
     requires,
 )
@@ -408,7 +407,6 @@ def _make_kamino_scc_solver(model, *, unilateral_solver, sparse):
 
 
 devices = get_test_devices()
-cuda_devices = get_selected_cuda_test_devices()
 
 # Featherstone and SemiImplicit use viscous (kf) friction rather than Coulomb,
 # so the critical-angle criterion does not apply; excluded here.

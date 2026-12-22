@@ -75,12 +75,9 @@ class Example:
         self.model.joint_target_ke.fill_(1.0)
         self.model.joint_target_kd.fill_(0.001)
 
-        # Create and configure settings for SolverKamino and the collision detector
+        # Create and configure settings for SolverKamino
         solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-        solver_config.use_collision_detector = True
         solver_config.use_fk_solver = True
-        solver_config.collision_detector.pipeline = "primitive"
-        solver_config.collision_detector.max_contacts = 32 * self.model.world_count
         solver_config.dynamics.preconditioning = True
         solver_config.padmm.primal_tolerance = 1e-4
         solver_config.padmm.dual_tolerance = 1e-4
@@ -145,6 +142,7 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
+            self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0,
                 self.state_1,
