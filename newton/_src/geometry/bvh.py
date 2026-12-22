@@ -20,68 +20,26 @@ _SHAPE_FLAG_VISIBLE = wp.constant(wp.int32(int(ShapeFlags.VISIBLE)))
 
 
 @wp.func
-def compute_shape_bounds(
-    transform: wp.transformf, scale: wp.vec3f, shape_min_bounds: wp.vec3f, shape_max_bounds: wp.vec3f
-) -> tuple[wp.vec3f, wp.vec3f]:
-    shape_min_bounds = wp.cw_mul(shape_min_bounds, scale)
-    shape_max_bounds = wp.cw_mul(shape_max_bounds, scale)
-
-    min_bound = wp.vec3f(MAXVAL)
-    max_bound = wp.vec3f(-MAXVAL)
-
-    corner_1 = wp.transform_point(transform, wp.vec3f(shape_min_bounds[0], shape_min_bounds[1], shape_min_bounds[2]))
-    min_bound = wp.min(min_bound, corner_1)
-    max_bound = wp.max(max_bound, corner_1)
-
-    corner_2 = wp.transform_point(transform, wp.vec3f(shape_max_bounds[0], shape_min_bounds[1], shape_min_bounds[2]))
-    min_bound = wp.min(min_bound, corner_2)
-    max_bound = wp.max(max_bound, corner_2)
-
-    corner_3 = wp.transform_point(transform, wp.vec3f(shape_max_bounds[0], shape_max_bounds[1], shape_min_bounds[2]))
-    min_bound = wp.min(min_bound, corner_3)
-    max_bound = wp.max(max_bound, corner_3)
-
-    corner_4 = wp.transform_point(transform, wp.vec3f(shape_min_bounds[0], shape_max_bounds[1], shape_min_bounds[2]))
-    min_bound = wp.min(min_bound, corner_4)
-    max_bound = wp.max(max_bound, corner_4)
-
-    corner_5 = wp.transform_point(transform, wp.vec3f(shape_min_bounds[0], shape_min_bounds[1], shape_max_bounds[2]))
-    min_bound = wp.min(min_bound, corner_5)
-    max_bound = wp.max(max_bound, corner_5)
-
-    corner_6 = wp.transform_point(transform, wp.vec3f(shape_max_bounds[0], shape_min_bounds[1], shape_max_bounds[2]))
-    min_bound = wp.min(min_bound, corner_6)
-    max_bound = wp.max(max_bound, corner_6)
-
-    corner_7 = wp.transform_point(transform, wp.vec3f(shape_min_bounds[0], shape_max_bounds[1], shape_max_bounds[2]))
-    min_bound = wp.min(min_bound, corner_7)
-    max_bound = wp.max(max_bound, corner_7)
-
-    corner_8 = wp.transform_point(transform, wp.vec3f(shape_max_bounds[0], shape_max_bounds[1], shape_max_bounds[2]))
-    min_bound = wp.min(min_bound, corner_8)
-    max_bound = wp.max(max_bound, corner_8)
-
-    return min_bound, max_bound
+def compute_box_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
+    """World-space bounds of a box centered at the origin of ``transform`` with half extents ``size``."""
+    center = wp.transform_get_translation(transform)
+    rotation = wp.quat_to_matrix(wp.transform_get_rotation(transform))
+    half = wp.abs(size)
+    # A box reaches the sum of its rotated axes' absolute components along each world axis.
+    extent = wp.vec3f(
+        wp.dot(wp.abs(rotation[0]), half), wp.dot(wp.abs(rotation[1]), half), wp.dot(wp.abs(rotation[2]), half)
+    )
+    return center - extent, center + extent
 
 
 @wp.func
-def compute_box_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    min_bound = wp.vec3f(MAXVAL)
-    max_bound = wp.vec3f(-MAXVAL)
-
-    for x in range(2):
-        for y in range(2):
-            for z in range(2):
-                local_corner = wp.vec3f(
-                    size[0] * (2.0 * wp.float32(x) - 1.0),
-                    size[1] * (2.0 * wp.float32(y) - 1.0),
-                    size[2] * (2.0 * wp.float32(z) - 1.0),
-                )
-                world_corner = wp.transform_point(transform, local_corner)
-                min_bound = wp.min(min_bound, world_corner)
-                max_bound = wp.max(max_bound, world_corner)
-
-    return min_bound, max_bound
+def compute_shape_bounds(
+    transform: wp.transformf, scale: wp.vec3f, shape_min_bounds: wp.vec3f, shape_max_bounds: wp.vec3f
+) -> tuple[wp.vec3f, wp.vec3f]:
+    """World-space bounds of a shape with the given local bounds, before ``scale``."""
+    center = wp.cw_mul(0.5 * (shape_min_bounds + shape_max_bounds), scale)
+    size = wp.cw_mul(0.5 * (shape_max_bounds - shape_min_bounds), scale)
+    return compute_box_bounds(wp.transform_multiply(transform, wp.transformf(center, wp.quat_identity())), size)
 
 
 @wp.func
@@ -124,87 +82,46 @@ def compute_plane_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.v
     if size[0] <= 0.0 or size[1] <= 0.0:
         size_scale = 1000.0
 
-    min_bound = wp.vec3f(MAXVAL)
-    max_bound = wp.vec3f(-MAXVAL)
-
-    for x in range(2):
-        for y in range(2):
-            local_corner = wp.vec3f(
-                size_scale * (2.0 * wp.float32(x) - 1.0),
-                size_scale * (2.0 * wp.float32(y) - 1.0),
-                0.0,
-            )
-            world_corner = wp.transform_point(transform, local_corner)
-            min_bound = wp.min(min_bound, world_corner)
-            max_bound = wp.max(max_bound, world_corner)
-
+    min_bound, max_bound = compute_box_bounds(transform, wp.vec3f(size_scale, size_scale, 0.0))
     extent = wp.vec3f(0.1)
     return min_bound - extent, max_bound + extent
 
 
 @wp.func
 def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    extent = wp.vec3f(wp.abs(size[0]), wp.abs(size[1]), wp.abs(size[2]))
-    return compute_box_bounds(transform, extent)
-
-
-@wp.func
-def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
-    if shape_type == GeoType.BOX:
-        return True
-    if shape_type == GeoType.CAPSULE:
-        return True
-    if shape_type == GeoType.CYLINDER:
-        return True
-    if shape_type == GeoType.ELLIPSOID:
-        return True
-    if shape_type == GeoType.PLANE:
-        return True
-    if shape_type == GeoType.SPHERE:
-        return True
-    if shape_type == GeoType.CONE:
-        return True
-    if shape_type == GeoType.MESH:
-        return True
-    if shape_type == GeoType.CONVEX_MESH:
-        return True
-    if shape_type == GeoType.HFIELD:
-        return True
-    if shape_type == GeoType.GAUSSIAN:
-        return True
-    return False
+    return compute_box_bounds(transform, size)
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""BVH leaf entry of an empty variant row in ``Model._bvh_shape_active_leaves``; ray queries skip it."""
+"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    bvh_shape_leaves: wp.array[wp.uint32],
-    shape_variant_row: wp.array[wp.bool],
+    variant_entries: wp.array[wp.int32],
+    flags_mask: wp.int32,
+    bvh_shape_enabled: wp.array[wp.uint32],
+    shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
-    shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
-    out_shape_enabled: wp.array[wp.uint32],
+    query_shapes: wp.array[wp.uint32],
 ):
-    """Copy the BVH leaf shapes, replacing variant rows that :func:`compute_enabled_shapes` would
-    exclude now, such as empty or fully transparent rows, by :data:`BVH_SHAPE_INACTIVE`."""
-    tid = wp.tid()
-    shape = bvh_shape_leaves[tid]
+    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape with none of ``flags_mask``
+    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
+    entry = variant_entries[wp.tid()]
+    shape = bvh_shape_enabled[entry]
     s = wp.int32(shape)
-    active = True
-    if shape_variant_row[s]:
+    active = shape_variant_shape[s] >= 0
+    if active and flags_mask != 0:
         flags = shape_flags[s]
         if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
             flags = flags & ~_SHAPE_FLAG_VISIBLE
-        active = (flags & shape_flags_mask) != 0
-    out_shape_enabled[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+        active = (flags & flags_mask) != 0
+    query_shapes[entry] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)
 def compute_enabled_shapes(
-    shape_type: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
@@ -221,9 +138,6 @@ def compute_enabled_shapes(
         flags = flags & ~_SHAPE_FLAG_VISIBLE
 
     if not bool(flags & shape_flags_mask):
-        return
-
-    if not is_supported_shape_type(shape_type[tid]):
         return
 
     index = wp.atomic_add(out_shape_enabled_count, 0, 1)
