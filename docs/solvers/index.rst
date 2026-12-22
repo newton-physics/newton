@@ -112,7 +112,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - 🟨 PADMM only
+     - 🟨 :ref:`See backend support <kamino-determinism>`
    * - :class:`~newton.solvers.SolverMuJoCo`
      - Explicit, Semi-implicit, Implicit-in-velocity
      - ✅ :sup:`1`

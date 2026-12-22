@@ -14,6 +14,7 @@ import numpy as np
 
 from ...sim import ModelBuilder
 from .actuators import ActuatorTarget, _add_actuator
+from .constants import _MJCF_ACTUATOR_DEFAULT_TAGS
 from .utils import import_mujoco_module
 
 if TYPE_CHECKING:
@@ -81,6 +82,7 @@ def add_actuator_dcmotor(
     ctrlrange: Sequence[float] | None = None,
     ctrllimited: bool | int | str = "auto",
     cranklength: float | None = None,
+    label: str | None = None,
     ctrl: float = 0.0,
     custom_attributes: dict[str, Any] | None = None,
 ) -> int:
@@ -129,6 +131,7 @@ def add_actuator_dcmotor(
             [m or rad], or velocity [m/s or rad/s], in actuator coordinates.
         ctrllimited: Control-limit tri-state (false, true, or auto).
         cranklength: Slider-crank length [m]. Required for slider-crank targets.
+        label: Optional actuator label.
         ctrl: Initial control value, with the same units as ``ctrlrange``.
         custom_attributes: Additional registered ``mujoco:actuator`` attributes.
 
@@ -180,62 +183,63 @@ def add_actuator_dcmotor(
         ctrlrange=ctrlrange,
         ctrllimited=ctrllimited,
         cranklength=cranklength,
+        label=label,
         ctrl=ctrl,
         custom_attributes=custom_attributes,
     )
 
 
-def resolve_mjcf_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
+def resolve_native_mjcf_parameters(
+    root: ET.Element, current_limit_defaults: dict[ET.Element, str | None]
+) -> dict[ET.Element, dict[str, str]]:
     """Resolve shortcuts and inherited defaults into attributes for the MJCF importer."""
     motors = root.findall("actuator/dcmotor")
-    if not motors:
+    if not motors and not current_limit_defaults:
         return {}
     mujoco = _import_mujoco()
 
     # Resolve native shortcuts without compiling a model or loading geometry/assets.
     spec = mujoco.MjSpec.from_string(_actuator_only_xml(root, motors))
-    return {motor: _parameter_attributes(actuator) for motor, actuator in zip(motors, spec.actuators, strict=True)}
+    parameters = {
+        motor: _parameter_attributes(actuator) for motor, actuator in zip(motors, spec.actuators, strict=True)
+    }
+    for motor, name in current_limit_defaults.items():
+        default = spec.default if name is None else spec.find_default(name)
+        parameters[motor] = _force_limits(default.actuator)
+    return parameters
 
 
 def _actuator_only_xml(root: ET.Element, motors: list[ET.Element]) -> str:
     """Preserve default hierarchy and shortcut order while excluding unrelated content."""
     native_root = ET.Element("mujoco")
-    actuator_tags = {
-        "general",
-        "motor",
-        "position",
-        "velocity",
-        "intvelocity",
-        "damper",
-        "cylinder",
-        "muscle",
-        "adhesion",
-        "dcmotor",
-        "orientation",
-        "pid",
-    }
     # Defaults inherit compiled values, not the original XML vectors.
     for default in root.findall("default"):
         copied = deepcopy(default)
         for node in copied.iter("default"):
             for child in list(node):
-                if child.tag != "default" and child.tag not in actuator_tags:
+                if child.tag != "default" and child.tag not in _MJCF_ACTUATOR_DEFAULT_TAGS:
                     node.remove(child)
         native_root.append(copied)
     ET.SubElement(native_root, "actuator").extend(deepcopy(motor) for motor in motors)
     return ET.tostring(native_root, encoding="unicode")
 
 
+def _force_limits(actuator: MjsActuator) -> dict[str, str]:
+    return {
+        "forcerange": " ".join(str(value) for value in actuator.forcerange),
+        "forcelimited": {0: "false", 1: "true", 2: "auto"}[int(actuator.forcelimited)],
+    }
+
+
 def _parameter_attributes(actuator: MjsActuator) -> dict[str, str]:
     """Reuse the importer's normal attribute converters for resolved native parameters."""
-    values = {}
+    values = _force_limits(actuator)
     for name in (
         "gainprm",
         "biasprm",
         "dynprm",
         "gear",
         "ctrlrange",
-        "forcerange",
         "actrange",
         "lengthrange",
         "damping",
@@ -243,7 +247,7 @@ def _parameter_attributes(actuator: MjsActuator) -> dict[str, str]:
         values[name] = " ".join(str(value) for value in getattr(actuator, name))
     for name in ("dyntype", "gaintype", "biastype", "actdim"):
         values[name] = str(int(getattr(actuator, name)))
-    for name in ("ctrllimited", "forcelimited", "actlimited"):
+    for name in ("ctrllimited", "actlimited"):
         values[name] = {0: "false", 1: "true", 2: "auto"}[int(getattr(actuator, name))]
     for name in ("cranklength", "armature"):
         values[name] = str(getattr(actuator, name))
