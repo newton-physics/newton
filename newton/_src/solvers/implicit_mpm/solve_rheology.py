@@ -65,6 +65,9 @@ from .rheology_solver_kernels import (
 
 logger = logging.getLogger(__name__)
 
+# Each environment owns its restart state, so Warp need not defer its updates.
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
+
 _TILED_SUM_BLOCK_DIM = 512
 _STRESS_DOF_COUNT = 6
 
@@ -366,7 +369,7 @@ def _nesterov_check_restart(residual: wp.array2d[float], interval: int, state: w
     if total > state[1, environment]:
         state[0, environment] = 0.0
     else:
-        state[0, environment] = state[0, environment] + float(interval)
+        state[0, environment] += float(interval)
     state[1, environment] = total
 
 
