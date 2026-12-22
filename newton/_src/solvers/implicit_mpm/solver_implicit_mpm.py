@@ -973,22 +973,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     sparse-grid capacity failures.
 
     [1] https://doi.org/10.1145/2897824.2925877
-
-    Args:
-        model: The model to simulate.
-        config: Solver configuration. See :class:`SolverImplicitMPM.Config`.
-        temporary_store: Optional Warp FEM temporary store for reusing scratch
-            allocations across steps.
-        verbose: If True, enable verbose solver output. If False, suppress details. If None, enable verbose output when
-            ``wp.config.log_level`` is configured for debug logging.
-        enable_timers: Enable per-section wall-clock timings. This must be
-            ``False`` when :meth:`step` is recorded in an outer graph
-            because section timers synchronize the device.
-
-    Raises:
-        ValueError: If an isolated multi-world model contains global MPM
-            particles, particle world IDs outside ``[-1, model.world_count)``,
-            or particles that are not stored contiguously by world.
     """
 
     @_deprecate_config_positional_arguments
@@ -1857,16 +1841,26 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Initialize the implicit MPM solver.
 
         Args:
-            model: Model containing the particles and optional colliders.
-            config: Solver configuration.
+            model: The model to simulate.
+            config: Solver configuration. See :class:`SolverImplicitMPM.Config`.
             deterministic: Use :attr:`warp.DeterministicMode.RUN_TO_RUN` for
                 repeatable GIMP transfers, grid volume and proxy forces on the
                 same GPU architecture. Defaults to ``wp.config.deterministic``.
                 Q1 strain with B2 or B3 velocity needs more Gauss-Seidel colors
                 in deterministic mode, which can increase step time.
-            temporary_store: Optional storage for temporary FEM arrays.
-            verbose: Whether to report rheology solver progress.
-            enable_timers: Whether to record simulation timings.
+            temporary_store: Optional Warp FEM temporary store for reusing
+                scratch allocations across steps.
+            verbose: If True, enable verbose solver output. If False, suppress
+                details. If None, enable verbose output when
+                ``wp.config.log_level`` is configured for debug logging.
+            enable_timers: Enable per-section wall-clock timings. This must be
+                ``False`` when :meth:`step` is recorded in an outer graph
+                because section timers synchronize the device.
+
+        Raises:
+            ValueError: If an isolated multi-world model contains global MPM
+                particles, particle world IDs outside ``[-1, model.world_count)``,
+                or particles that are not stored contiguously by world.
         """
         super().__init__(model)
         self._raise_if_kinematic_particles()
