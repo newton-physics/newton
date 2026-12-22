@@ -20,9 +20,8 @@ contacts. Body twists and Jacobian columns use Kamino's linear-first 6D
 convention. See :mod:`.projection` for the schedules that launch these kernels.
 """
 
-from __future__ import annotations
-
 from functools import cache
+from typing import Any
 
 import warp as wp
 
@@ -84,7 +83,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -282,6 +281,7 @@ def _contact_law_velocity(
     bias: wp.array[wp.vec3f],
     normal_compliance: wp.array[wp.float32],
     restitution: wp.array[wp.vec4f],
+    proximal_weight: wp.float32 = 0.0,
 ) -> wp.vec3f:
     """Add the compliance and in-kernel restitution terms to a biased contact velocity.
 
@@ -289,10 +289,11 @@ def _contact_law_velocity(
         cid: Contact row.
         velocity: Biased contact velocity ``J v + bias``.
         reaction: Current normal-last contact impulse.
-        delassus: Local Delassus block, including the normal compliance.
+        delassus: Local Delassus block, including normal compliance and proximal regularization.
         bias: Velocity bias of each contact.
         normal_compliance: Impulse-space normal compliance [1/kg] of each contact, or ``None``.
         restitution: In-kernel restitution inputs of each contact, or ``None``.
+        proximal_weight: Proximal fraction of the local diagonal, or zero for an unregularized block.
 
     Returns:
         The velocity whose hard Coulomb law is the contact law of the row.
@@ -302,6 +303,7 @@ def _contact_law_velocity(
     result[2] += _contact_normal_compliance(cid, normal_compliance) * reaction[2]
     if restitution:
         free_normal = result[2] - bias[cid][2] - (delassus @ reaction)[2]
+        free_normal += proximal_weight * delassus[2, 2] * reaction[2]
         result[2] -= _contact_restitution_target(cid, free_normal, restitution)
     return result
 
@@ -330,6 +332,8 @@ def _split_inverse_weight(
 @wp.func
 def _accumulate_body_delta(
     bid: wp.int32,
+    row: wp.int32,
+    side: wp.int32,
     color: wp.int32,
     delta: vec6f,
     occupancy: wp.array2d[wp.int32],
@@ -340,6 +344,19 @@ def _accumulate_body_delta(
         twist_delta[bid] += delta
     else:
         wp.atomic_add(twist_delta, bid, delta)
+
+
+@wp.func
+def _store_side_delta(
+    bid: wp.int32,
+    row: wp.int32,
+    side: wp.int32,
+    color: wp.int32,
+    delta: vec6f,
+    occupancy: wp.array2d[wp.int32],
+    twist_delta: wp.array2d[vec6f],
+):
+    twist_delta[row, side] = delta
 
 
 @wp.func
@@ -358,9 +375,10 @@ def _project_box_row(
     weights: ProjectionWeights,
     occupancy: wp.array2d[wp.int32],
     projected_twist: wp.array[vec6f],
-    twist_delta: wp.array[vec6f],
+    twist_delta: Any,
+    write_delta: wp.Function = _accumulate_body_delta,
 ):
-    """Project one box row and accumulate its weighted body correction.
+    """Project one box row and write its weighted body corrections with ``write_delta``.
 
     A non-finite reaction reaches the body twists, which fail the world.
     """
@@ -369,17 +387,7 @@ def _project_box_row(
     if bid_a < 0 and bid_b < 0:
         reaction[row] = 0.0
         return
-    # Each Jacobian is read once, for both the row velocity and the body correction
-    row_jacobian_a = vec6f(0.0)
-    row_jacobian_b = vec6f(0.0)
-    velocity = wp.float32(0.0)
-    if bid_a >= 0:
-        row_jacobian_a = jacobian_a[row]
-        velocity += wp.dot(row_jacobian_a, projected_twist[bid_a])
-    if bid_b >= 0:
-        row_jacobian_b = jacobian_b[row]
-        velocity += wp.dot(row_jacobian_b, projected_twist[bid_b])
-    velocity = bias[row] + velocity
+    velocity = bias[row] + _box_row_velocity(row, bid_a, bid_b, jacobian_a, jacobian_b, projected_twist)
     reaction_old = reaction[row]
     reaction_new = _project_box_local(velocity, reaction_old, delassus[row], lower[row], upper[row])
     reaction[row] = reaction_new
@@ -388,10 +396,10 @@ def _project_box_row(
         return
     if bid_a >= 0:
         correction = weights.box_response[row, 0] * delta
-        _accumulate_body_delta(bid_a, color, correction, occupancy, twist_delta)
+        write_delta(bid_a, row, 0, color, correction, occupancy, twist_delta)
     if bid_b >= 0:
         correction = weights.box_response[row, 1] * delta
-        _accumulate_body_delta(bid_b, color, correction, occupancy, twist_delta)
+        write_delta(bid_b, row, 1, color, correction, occupancy, twist_delta)
 
 
 @wp.func
@@ -416,9 +424,10 @@ def _project_contact_row(
     weights: ProjectionWeights,
     occupancy: wp.array2d[wp.int32],
     projected_twist: wp.array[vec6f],
-    twist_delta: wp.array[vec6f],
+    twist_delta: Any,
+    write_delta: wp.Function = _accumulate_body_delta,
 ):
-    """Project one contact and accumulate its weighted body correction.
+    """Project one contact and write its weighted body corrections with ``write_delta``.
 
     The local block ``delassus`` includes ``normal_compliance`` on its normal diagonal;
     ``restitution`` enables the trial-dependent in-kernel restitution target. A non-finite
@@ -429,20 +438,20 @@ def _project_contact_row(
     if bid_a < 0 and bid_b < 0:
         reaction[cid] = wp.vec3f(0.0)
         return
-    # Each Jacobian is read once, for both the contact velocity and the body correction
-    contact_jacobian_a = mat36f(0.0)
-    contact_jacobian_b = mat36f(0.0)
-    velocity = wp.vec3f(0.0)
-    if bid_a >= 0:
-        contact_jacobian_a = jacobian_a[cid]
-        velocity += contact_jacobian_a @ projected_twist[bid_a]
-    if bid_b >= 0:
-        contact_jacobian_b = jacobian_b[cid]
-        velocity += contact_jacobian_b @ projected_twist[bid_b]
-    velocity = bias[cid] + velocity
+    velocity = bias[cid] + _contact_row_velocity(cid, bid_a, bid_b, jacobian_a, jacobian_b, projected_twist)
     reaction_old = reaction[cid]
     local_delassus = delassus[cid]
-    velocity = _contact_law_velocity(cid, velocity, reaction_old, local_delassus, bias, normal_compliance, restitution)
+    velocity = _contact_law_velocity(
+        cid, velocity, reaction_old, local_delassus, bias, normal_compliance, restitution, weights.proximal_weight
+    )
+    if weights.contact_proximal_target:
+        # During the first splitting iterations, the proximal term R (lambda - c) pulls toward the target c
+        if weights.iteration_count[weights.contact_world[cid]] < weights.proximal_iterations:
+            target = weights.contact_proximal_target[cid]
+            for axis in range(3):
+                velocity[axis] += (
+                    weights.proximal_weight * local_delassus[axis, axis] * (reaction_old[axis] - target[axis])
+                )
     # An unloaded contact that is not approaching stays unloaded.
     if _is_zero_vec3(reaction_old) and velocity[2] >= 0.0:
         return
@@ -453,10 +462,10 @@ def _project_contact_row(
         return
     if bid_a >= 0:
         correction = wp.transpose(weights.contact_response[cid, 0]) @ delta
-        _accumulate_body_delta(bid_a, color, correction, occupancy, twist_delta)
+        write_delta(bid_a, cid, 0, color, correction, occupancy, twist_delta)
     if bid_b >= 0:
         correction = wp.transpose(weights.contact_response[cid, 1]) @ delta
-        _accumulate_body_delta(bid_b, color, correction, occupancy, twist_delta)
+        write_delta(bid_b, cid, 1, color, correction, occupancy, twist_delta)
 
 
 @wp.func
@@ -493,10 +502,11 @@ def _project_spatial_contact_row(
     weights: ProjectionWeights,
     occupancy: wp.array2d[wp.int32],
     projected_twist: wp.array[vec6f],
-    twist_delta: wp.array[vec6f],
+    twist_delta: Any,
     world_failed: wp.array[wp.bool],
+    write_delta: wp.Function = _accumulate_body_delta,
 ):
-    """Project one spatial contact and accumulate its weighted body correction."""
+    """Project one spatial contact and write its weighted body corrections with ``write_delta``."""
     bid_a = body_a[cid]
     bid_b = body_b[cid]
     if bid_a < 0 and bid_b < 0:
@@ -507,19 +517,18 @@ def _project_spatial_contact_row(
     # The compliance acts on the reaction only through the solve metric.
     mechanical = metric
     mechanical[0, 0] -= _contact_normal_compliance(cid, normal_compliance)
-    # The frame and each Jacobian are read once, for both the contact velocity and the body corrections
     contact_frame = frame[cid]
-    contact_jacobian_a = mat36f(0.0)
-    contact_jacobian_b = mat36f(0.0)
     velocity = vec6f(0.0)
     if bid_a >= 0:
-        contact_jacobian_a = jacobian_a[cid]
-        velocity += spatial_body_velocity(contact_jacobian_a, contact_frame, -1.0, projected_twist[bid_a])
+        velocity += spatial_body_velocity(jacobian_a[cid], contact_frame, -1.0, projected_twist[bid_a])
     if bid_b >= 0:
-        contact_jacobian_b = jacobian_b[cid]
-        velocity += spatial_body_velocity(contact_jacobian_b, contact_frame, 1.0, projected_twist[bid_b])
+        velocity += spatial_body_velocity(jacobian_b[cid], contact_frame, 1.0, projected_twist[bid_b])
     free_velocity = velocity - mechanical @ old
-    free_velocity[0] += _normal_target_bias(cid, free_velocity[0], bias, restitution)
+    free_normal = free_velocity[0]
+    if restitution:
+        # The solve keeps its proximal center, but restitution uses the mechanical trial.
+        free_normal += weights.proximal_weight * metric[0, 0] * old[0]
+    free_velocity[0] += _normal_target_bias(cid, free_normal, bias, restitution)
     reaction_new, status = solve_spatial_contact(
         metric,
         eigenvectors[cid],
@@ -536,14 +545,14 @@ def _project_spatial_contact_row(
     if wp.length_sq(delta) == 0.0:
         return
     if bid_a >= 0:
-        wrench = spatial_body_wrench(contact_jacobian_a, contact_frame, -1.0, delta)
-        _accumulate_body_delta(
-            bid_a, color, apply_body_weight(weights.inverse_weight[bid_a], wrench), occupancy, twist_delta
+        wrench = spatial_body_wrench(jacobian_a[cid], contact_frame, -1.0, delta)
+        write_delta(
+            bid_a, cid, 0, color, apply_body_weight(weights.inverse_weight[bid_a], wrench), occupancy, twist_delta
         )
     if bid_b >= 0:
-        wrench = spatial_body_wrench(contact_jacobian_b, contact_frame, 1.0, delta)
-        _accumulate_body_delta(
-            bid_b, color, apply_body_weight(weights.inverse_weight[bid_b], wrench), occupancy, twist_delta
+        wrench = spatial_body_wrench(jacobian_b[cid], contact_frame, 1.0, delta)
+        write_delta(
+            bid_b, cid, 1, color, apply_body_weight(weights.inverse_weight[bid_b], wrench), occupancy, twist_delta
         )
 
 
@@ -840,13 +849,18 @@ def _prepare_spatial_contacts(
     normal_compliance: wp.array[wp.float32],
     occupancy: wp.array2d[wp.int32],
     inverse_weight: wp.array[mat66f],
+    regularization: wp.float32,
     # Outputs:
     delassus: wp.array[mat66f],
     eigenvectors: wp.array[mat55f],
     eigenvalues: wp.array[vec5f],
     world_failed: wp.array[wp.bool],
 ):
-    """Prepare the mass-split compliant metric and its Schur spectrum."""
+    """Prepare the mass-split compliant metric and its Schur spectrum.
+
+    The diagonal of the metric is scaled by ``1 + regularization``. The row solve computes its
+    free velocity with this same metric, so the scaling forms a proximal term of the local solve only.
+    """
     cid = wp.tid()
     wid = contact_world[cid]
     if contact_local[cid] >= world_contact_count[wid]:
@@ -867,6 +881,8 @@ def _prepare_spatial_contacts(
         _split_inverse_weight(bid_b, color, inverse_weight, occupancy),
     )
     metric[0, 0] += _contact_normal_compliance(cid, normal_compliance)
+    for axis in range(6):
+        metric[axis, axis] *= 1.0 + regularization
     delassus[cid] = metric
     contact_eigenvectors, contact_eigenvalues, valid = prepare_spatial_contact(
         metric, pack_spatial_friction(cid, friction, angular_friction)
@@ -1050,11 +1066,69 @@ def _apply_twist_delta(
     twist_delta[bid] = vec6f(0.0)
 
 
-@cache
-def make_sweep_kernel(spatial: bool):
-    """Build the sweep kernel, projecting contacts as spatial contacts with angular friction."""
+@wp.kernel
+def _key_row_sides(
+    body_a: wp.array[int], body_b: wp.array[int], offset: int, sentinel: int, keys: wp.array[int], sides: wp.array[int]
+):
+    row = wp.tid()
+    # _finish_box_rows and _finish_contacts set both bodies of an unused row to -1.
+    slot = 2 * (offset + row)
+    a = body_a[row]
+    b = body_b[row]
+    keys[slot] = wp.where(a >= 0, a, sentinel)
+    keys[slot + 1] = wp.where(b >= 0, b, sentinel)
+    sides[slot] = slot
+    sides[slot + 1] = slot + 1
 
-    @wp.kernel(module="unique", enable_backward=False)
+
+@wp.kernel
+def _find_side_offsets(keys: wp.array[int], count: int, offsets: wp.array[int]):
+    body = wp.tid()
+    i = wp.lower_bound(keys, 0, count, body)
+    # Warp's lower_bound clamps to count - 1 if every key is smaller.
+    offsets[body] = wp.where(keys[i] < body, count, i)
+
+
+@wp.kernel
+def _gather_sweep(
+    body_world: wp.array[int],
+    world_active: wp.array[bool],
+    world_failed: wp.array[bool],
+    offsets: wp.array[int],
+    sides: wp.array[int],
+    deltas: wp.array[vec6f],
+    projected_twist: wp.array[vec6f],
+):
+    bid = wp.tid()
+    wid = body_world[bid]
+    if not world_active[wid] or world_failed[wid]:
+        return
+    total = vec6f(0.0)
+    for i in range(offsets[bid], offsets[bid + 1]):
+        side = sides[i]
+        total += deltas[side]
+        # A skipped row (another color or no reaction change) must contribute zero next sweep.
+        deltas[side] = vec6f(0.0)
+    projected_twist[bid] = projected_twist[bid] + total
+
+
+@cache
+def make_sweep_kernel(spatial: bool, gather: bool = False):
+    """Build the sweep kernel.
+
+    ``spatial`` projects contacts as spatial contacts with angular friction. ``gather`` writes each row's body
+    corrections to private side slots instead of accumulating them on the bodies.
+    """
+    # Select the writer explicitly: Warp 1.20 does not distinguish overloads by array rank alone.
+    SweepOutput = wp.array2d[vec6f] if gather else wp.array[vec6f]
+    write_delta = _store_side_delta if gather else _accumulate_body_delta
+    mode = wp.DeterministicMode.RUN_TO_RUN if gather else wp.DeterministicMode.NOT_GUARANTEED
+
+    @wp.kernel(
+        module="unique",
+        module_options={"deterministic": mode, "deterministic_max_records": 0},
+        enable_backward=False,
+    )
     def sweep(
         # Inputs:
         worker_count: wp.int32,
@@ -1103,7 +1177,8 @@ def make_sweep_kernel(spatial: bool):
         box_reaction: wp.array[wp.float32],
         contact_reaction: wp.array[wp.vec3f],
         angular_reaction: wp.array[wp.vec3f],
-        twist_delta: wp.array[vec6f],
+        box_twist_delta: SweepOutput,
+        contact_twist_delta: SweepOutput,
         world_failed: wp.array[wp.bool],
     ):
         """Project every row of one color, or every row when no order is given (Jacobi)."""
@@ -1138,7 +1213,8 @@ def make_sweep_kernel(spatial: bool):
                 weights,
                 occupancy,
                 projected_twist,
-                twist_delta,
+                box_twist_delta,
+                write_delta,
             )
 
         begin = wp.int32(0)
@@ -1178,8 +1254,9 @@ def make_sweep_kernel(spatial: bool):
                     weights,
                     occupancy,
                     projected_twist,
-                    twist_delta,
+                    contact_twist_delta,
                     world_failed,
+                    write_delta,
                 )
             else:
                 _project_contact_row(
@@ -1198,7 +1275,8 @@ def make_sweep_kernel(spatial: bool):
                     weights,
                     occupancy,
                     projected_twist,
-                    twist_delta,
+                    contact_twist_delta,
+                    write_delta,
                 )
 
     return sweep
@@ -1410,7 +1488,9 @@ def make_contact_residuals_kernel(spatial: bool):
         spatial: Whether the contacts are spatial contacts with angular friction.
     """
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def compute_contact_residuals(
         # Inputs:
         thread_count: wp.int32,
@@ -1520,7 +1600,9 @@ def make_iteration_residuals_kernel(spatial: bool):
         spatial: Whether the contacts are spatial contacts with angular friction.
     """
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def reduce_iteration_residuals(
         # Inputs:
         thread_count: wp.int32,
@@ -1731,3 +1813,40 @@ def make_iteration_residuals_kernel(spatial: bool):
             atomic_max_nonnegative(world_lagged_residual, wid, lagged_max)
 
     return reduce_iteration_residuals
+
+
+@wp.kernel
+def _regularize_contact_solve_blocks(
+    # Inputs:
+    contact_world: wp.array[wp.int32],
+    contact_local: wp.array[wp.int32],
+    world_contact_count: wp.array[wp.int32],
+    regularization: wp.float32,
+    # Outputs:
+    delassus: wp.array[wp.mat33f],
+):
+    """Scale the diagonal of the local contact solve blocks by ``1 + regularization``.
+
+    The blocks only form the left-hand side of the local solves; the contact law velocity
+    keeps the mechanical response, so the fixed point remains the hard contact solution.
+    """
+    cid = wp.tid()
+    if contact_local[cid] >= world_contact_count[contact_world[cid]]:
+        return
+    block = delassus[cid]
+    for row in range(3):
+        block[row, row] *= 1.0 + regularization
+    delassus[cid] = block
+
+
+@wp.kernel
+def _scale_contact_reactions(
+    # Inputs:
+    reaction: wp.array[wp.vec3f],
+    scale: wp.float32,
+    # Outputs:
+    target: wp.array[wp.vec3f],
+):
+    """Set the proximal target of each contact to its scaled warm-start reaction."""
+    cid = wp.tid()
+    target[cid] = scale * reaction[cid]

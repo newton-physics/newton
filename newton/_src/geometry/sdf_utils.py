@@ -43,21 +43,113 @@ if TYPE_CHECKING:
     from .sdf_texture import TextureSDFData
 
 
+# File format of SDF.save() / SDF.create_from_file(): an uncompressed .npz of the texture SDF
+# as kernels sample it. It is versioned on its own, independent of the internal disk cache.
+_SDF_FILE_KIND = "newton_sdf"
+_SDF_FILE_VERSION = 1
+# name -> (dtypes, shape or number of dimensions), as SDF.save() writes them
+_SDF_FILE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[int, ...] | int]] = {
+    "coarse_sdf": (("float32",), 3),  # (z, y, x) background samples
+    "subgrid_data": (("float32", "uint16", "uint8"), 3),  # (z, y, x) packed narrow-band samples
+    "subgrid_start_slots": (("uint32",), 3),  # (x, y, z) coarse cell -> subgrid block
+    "sdf_box_lower": (("float32",), (3,)),
+    "sdf_box_upper": (("float32",), (3,)),
+    "inv_sdf_dx": (("float32",), (3,)),
+    "voxel_size": (("float32",), (3,)),
+    "voxel_radius": (("float32",), ()),
+    "subgrid_size": (("int32",), ()),
+    "subgrids_min_sdf_value": (("float32",), ()),
+    "subgrids_sdf_value_range": (("float32",), ()),
+    "scale_baked": (("bool",), ()),
+    "shape_margin": (("float64",), ()),
+    "construction_padding": (("float64",), ()),
+}
+
+
+def _read_sdf_texture(texture: wp.Texture3D) -> np.ndarray:
+    """Read a texture SDF's samples back as a ``(z, y, x)`` array, without the paired channel."""
+    shape = (texture.depth, texture.height, texture.width)
+    if texture.num_channels > 1:
+        shape = (*shape, texture.num_channels)
+    samples = np.empty(shape, dtype=wp.dtype_to_numpy(texture.dtype))
+    texture.copy_to(samples)
+    # A paired texture stores each sample's positive-X neighbor in channel 1.
+    return np.ascontiguousarray(samples[..., 0]) if texture.num_channels > 1 else samples
+
+
+def _load_sdf_file(filename: str | os.PathLike[str]) -> dict[str, np.ndarray]:
+    """Read and validate a file written by :meth:`SDF.save`; raises ``ValueError`` if invalid."""
+    from .sdf_texture import SLOT_LINEAR  # noqa: PLC0415
+
+    try:
+        with open(filename, "rb") as file:
+            archive = np.load(file, allow_pickle=False)
+            if not isinstance(archive, np.lib.npyio.NpzFile):
+                raise ValueError("not an .npz archive")
+            with archive:
+                data = {name: archive[name] for name in archive.files}
+        if not all(isinstance(value, np.ndarray) for value in data.values()):
+            raise ValueError("a member is not an array")
+    except OSError:
+        raise
+    except Exception as error:  # a damaged archive fails in zipfile, zlib or NumPy's header parser
+        raise ValueError(f"{filename} is not a readable SDF file: {error}") from error
+    if "__kind__" not in data or str(data["__kind__"]) != _SDF_FILE_KIND:
+        raise ValueError(f"{filename} was not written by SDF.save()")
+    version = data.get("__format_version__")
+    if version is None or version.shape != () or version.dtype.kind not in "iu" or version != _SDF_FILE_VERSION:
+        raise ValueError(
+            f"{filename} has SDF file format version {version}; this Newton reads version {_SDF_FILE_VERSION}"
+        )
+    for name, (dtypes, shape) in _SDF_FILE_FIELDS.items():
+        if name not in data:
+            raise ValueError(f"{filename} is not a valid SDF file: it lacks {name}")
+        array = data[name]
+        if not any(array.dtype == dtype for dtype in dtypes) or (
+            array.ndim != shape if isinstance(shape, int) else array.shape != shape
+        ):
+            raise ValueError(f"{filename} is not a valid SDF file: {name} has dtype {array.dtype}, shape {array.shape}")
+        # A NaN construction padding stands for an unknown padding.
+        if array.dtype.kind == "f" and not np.isfinite(array).all() and name != "construction_padding":
+            raise ValueError(f"{filename} is not a valid SDF file: {name} is not finite")
+    coarse_cells = data["subgrid_start_slots"].shape
+    if data["coarse_sdf"].shape != tuple(n + 1 for n in reversed(coarse_cells)):
+        raise ValueError(f"{filename} is not a valid SDF file: coarse_sdf does not match subgrid_start_slots")
+    if 0 in coarse_cells or 0 in data["subgrid_data"].shape:
+        raise ValueError(f"{filename} is not a valid SDF file: the grid is empty")
+    if data["subgrid_size"] <= 0 or not (data["voxel_size"] > 0.0).all() or not (data["inv_sdf_dx"] > 0.0).all():
+        raise ValueError(
+            f"{filename} is not a valid SDF file: subgrid_size, voxel_size and inv_sdf_dx must be positive"
+        )
+    if not (data["sdf_box_upper"] > data["sdf_box_lower"]).all():
+        raise ValueError(f"{filename} is not a valid SDF file: sdf_box_upper must exceed sdf_box_lower")
+    if np.isinf(data["construction_padding"]) or data["construction_padding"] < 0.0:
+        raise ValueError(f"{filename} is not a valid SDF file: construction_padding must be finite and >= 0")
+    # Each slot packs the (x, y, z) block of its subgrid in the (z, y, x) subgrid texture.
+    slots = data["subgrid_start_slots"]
+    slots = slots[slots < int(SLOT_LINEAR)]
+    if slots.size:
+        last_block = np.array([int((slots >> shift & 0x3FF).max()) for shift in (0, 10, 20)])
+        if ((last_block + 1) * (int(data["subgrid_size"]) + 1) > data["subgrid_data"].shape[::-1]).any():
+            raise ValueError(f"{filename} is not a valid SDF file: subgrid_data is too small for subgrid_start_slots")
+    return data
+
+
 @wp.struct
 class SDFData:
     """Encapsulates all data needed for SDF-based collision detection.
 
-    Contains both sparse (narrow band) and coarse (background) SDF volumes
-    with the same spatial extents but different resolutions.
+    Stores the IDs of the sparse (narrow-band) and coarse (background) Warp volumes.
+    The volumes share spatial extents and have different resolutions.
     """
 
     # Sparse (narrow band) SDF - high resolution near surface
-    sparse_sdf_ptr: wp.uint64
+    sparse_sdf_ptr: wp.handle
     sparse_voxel_size: wp.vec3
     sparse_voxel_radius: wp.float32
 
     # Coarse (background) SDF - 8x8x8 covering entire volume
-    coarse_sdf_ptr: wp.uint64
+    coarse_sdf_ptr: wp.handle
     coarse_voxel_size: wp.vec3
 
     # Shared extents (same for both volumes)
@@ -213,7 +305,8 @@ class SDF:
     ):
         if not _internal:
             raise RuntimeError(
-                "SDF objects are created via mesh.build_sdf(), SDF.create_from_mesh(), or SDF.create_from_data()."
+                "SDF objects are created via mesh.build_sdf(), SDF.create_from_mesh(), SDF.create_from_data(), "
+                "or SDF.create_from_file()."
             )
         self.data = data
         self.sparse_volume = sparse_volume
@@ -239,7 +332,7 @@ class SDF:
         return int(self.data.sparse_sdf_ptr) == 0 and int(self.data.coarse_sdf_ptr) == 0 and self.texture_data is None
 
     def validate(self) -> None:
-        """Validate consistency of kernel pointers and owned volumes."""
+        """Validate consistency of volume IDs and owned volumes."""
         if int(self.data.sparse_sdf_ptr) == 0 and self.sparse_volume is not None:
             raise ValueError("SDFData sparse pointer is empty but sparse_volume is set.")
         if int(self.data.coarse_sdf_ptr) == 0 and self.coarse_volume is not None:
@@ -318,6 +411,137 @@ class SDF:
         """
         memo[id(self)] = self
         return self
+
+    def save(self, filename: str | os.PathLike[str]) -> None:
+        """Save this SDF's texture data to a file that :meth:`create_from_file` loads back exactly.
+
+        The file is an uncompressed ``.npz`` with the texture samples, read
+        back from the device, the grid parameters as kernels use them,
+        ``shape_margin``, the construction padding and whether shape scale is
+        baked in. The baked scale itself is not recorded: a mesh that carries
+        the loaded SDF must use the frame and scale the SDF was built for.
+
+        The format has its own version, independent of the ``cache_dir``
+        cache, and stays loadable when the cache format changes.
+
+        Args:
+            filename: File to write, replaced if it exists. Its directory
+                must exist.
+
+        Raises:
+            ValueError: If this SDF has no texture data (an SDF of empty
+                geometry, or one created from volumes only).
+            OSError: If the file cannot be written.
+        """
+        texture = self.texture_data
+        if texture is None or texture.coarse_texture is None or texture.subgrid_texture is None:
+            raise ValueError("This SDF has no texture data to save.")
+        arrays = {
+            "__kind__": np.asarray(_SDF_FILE_KIND),
+            "__format_version__": np.asarray(_SDF_FILE_VERSION, dtype=np.int32),
+            "coarse_sdf": _read_sdf_texture(texture.coarse_texture),
+            "subgrid_data": _read_sdf_texture(texture.subgrid_texture),
+            "subgrid_start_slots": texture.subgrid_start_slots.numpy(),
+            "sdf_box_lower": np.asarray(texture.sdf_box_lower, dtype=np.float32),
+            "sdf_box_upper": np.asarray(texture.sdf_box_upper, dtype=np.float32),
+            "inv_sdf_dx": np.asarray(texture.inv_sdf_dx, dtype=np.float32),
+            "voxel_size": np.asarray(texture.voxel_size, dtype=np.float32),
+            "voxel_radius": np.asarray(texture.voxel_radius, dtype=np.float32),
+            "subgrid_size": np.asarray(texture.subgrid_size, dtype=np.int32),
+            "subgrids_min_sdf_value": np.asarray(texture.subgrids_min_sdf_value, dtype=np.float32),
+            "subgrids_sdf_value_range": np.asarray(texture.subgrids_sdf_value_range, dtype=np.float32),
+            "scale_baked": np.asarray(bool(texture.scale_baked)),
+            "shape_margin": np.asarray(self.shape_margin, dtype=np.float64),
+            "construction_padding": np.asarray(
+                np.nan if self._construction_padding is None else self._construction_padding, dtype=np.float64
+            ),
+        }
+        with open(filename, "wb") as file:
+            np.savez(file, **arrays)
+
+    @staticmethod
+    def create_from_file(
+        filename: str | os.PathLike[str],
+        *,
+        device: Devicelike | None = None,
+        paired_samples: bool = True,
+    ) -> "SDF":
+        """Load an SDF saved with :meth:`save`.
+
+        The stored samples and grid parameters are uploaded unchanged, so the
+        loaded SDF samples exactly like the saved one; nothing is rebuilt.
+        Attach it to a mesh with ``newton.Mesh(vertices, indices, sdf=sdf)``.
+        The mesh must use the frame and scale the SDF was built for. Such a
+        mesh collides with its full edge set: the simplified collision edges
+        of :meth:`Mesh.build_sdf` are not built for a mesh given an SDF.
+
+        Args:
+            filename: File written by :meth:`save`.
+            device: CUDA device for the textures. When ``None``, uses the
+                current :class:`wp.ScopedDevice` or the Warp default device.
+            paired_samples: Store each SDF sample with its positive-X neighbor,
+                as in :meth:`create_from_mesh`. This only changes the texture
+                layout on the device, not the values.
+
+        Returns:
+            A validated :class:`SDF` runtime handle.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+            ValueError: If the file was not written by :meth:`save`, has an
+                unsupported format version, or is invalid.
+            RuntimeError: If the device is not a CUDA device.
+        """
+        from .sdf_texture import SLOT_EMPTY, TextureSDFData, _pack_sdf_x_pairs  # noqa: PLC0415
+
+        data = _load_sdf_file(filename)
+        with wp.ScopedDevice(device):
+            target = wp.get_device()
+            if not target.is_cuda:
+                raise RuntimeError("SDF.create_from_file requires a CUDA device: texture SDFs use CUDA 3D textures.")
+            paired = _resolve_paired_samples_flag(paired_samples, target)
+            textures = [
+                wp.Texture3D(
+                    _pack_sdf_x_pairs(data[name]) if paired else data[name],
+                    filter_mode=wp.TextureFilterMode.LINEAR,
+                    address_mode=wp.TextureAddressMode.CLAMP,
+                    normalized_coords=False,
+                    device=target,
+                )
+                for name in ("coarse_sdf", "subgrid_data")
+            ]
+            slots = wp.array(data["subgrid_start_slots"], dtype=wp.uint32, device=target)
+        subgrid_size = int(data["subgrid_size"])
+        construction_padding = float(data["construction_padding"])
+        texture = TextureSDFData()
+        texture.coarse_texture, texture.subgrid_texture = textures
+        texture.subgrid_start_slots = slots
+        for name in ("sdf_box_lower", "sdf_box_upper", "inv_sdf_dx", "voxel_size"):
+            setattr(texture, name, wp.vec3(*data[name].astype(np.float32)))
+        texture.voxel_radius = float(data["voxel_radius"])
+        texture.subgrid_size = subgrid_size
+        texture.subgrid_size_f = float(subgrid_size)
+        texture.subgrid_samples_f = float(subgrid_size + 1)
+        texture.fine_to_coarse = 1.0 / subgrid_size
+        texture.num_subgrids = int(np.count_nonzero(data["subgrid_start_slots"] != int(SLOT_EMPTY)))
+        texture.subgrids_min_sdf_value = float(data["subgrids_min_sdf_value"])
+        texture.subgrids_sdf_value_range = float(data["subgrids_sdf_value_range"])
+        texture.paired_samples = paired
+        texture.scale_baked = bool(data["scale_baked"])
+        sdf = SDF(
+            data=create_empty_sdf_data(),
+            sparse_volume=None,
+            coarse_volume=None,
+            block_coords=[],
+            texture_data=texture,
+            shape_margin=float(data["shape_margin"]),
+            construction_padding=None if np.isnan(construction_padding) else construction_padding,
+            _coarse_texture=textures[0],
+            _subgrid_texture=textures[1],
+            _internal=True,
+        )
+        sdf.validate()
+        return sdf
 
     @staticmethod
     def create_from_points(
@@ -540,8 +764,7 @@ class SDF:
                 winding_threshold = 0.5
                 if sign_method_resolved == "winding":
                     tex_mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-                    signed_volume = compute_mesh_signed_volume(pos, indices)
-                    winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
+                    winding_threshold = compute_mesh_winding_threshold(pos, indices)
                 else:
                     # Parity and pseudo-normal queries need no winding-number
                     # acceleration on the mesh.
@@ -668,13 +891,13 @@ def create_empty_sdf_data() -> SDFData:
     """Create an empty SDFData struct for shapes that don't need SDF collision.
 
     Returns:
-        An SDFData struct with zeroed pointers and extents.
+        An SDFData struct with volume IDs and extents set to zero.
     """
     sdf_data = SDFData()
-    sdf_data.sparse_sdf_ptr = wp.uint64(0)
+    sdf_data.sparse_sdf_ptr = wp.handle(0)
     sdf_data.sparse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.sparse_voxel_radius = 0.0
-    sdf_data.coarse_sdf_ptr = wp.uint64(0)
+    sdf_data.coarse_sdf_ptr = wp.handle(0)
     sdf_data.coarse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.center = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.half_extents = wp.vec3(0.0, 0.0, 0.0)
@@ -683,30 +906,153 @@ def create_empty_sdf_data() -> SDFData:
     return sdf_data
 
 
-@wp.kernel
-def compute_mesh_signed_volume_kernel(
+_SIGNED_VOLUME_CHUNK = 256
+"""Triangles per partial result of :func:`compute_mesh_signed_volume`, in array order."""
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_bounds_partials_kernel(
     points: wp.array[wp.vec3],
     indices: wp.array[wp.int32],
-    volume_sum: wp.array[wp.float32],
+    num_tris: int,
+    chunk: int,
+    bounds: wp.array2d[wp.vec3],
 ):
-    """Compute signed volume contribution from each triangle."""
-    tri_idx = wp.tid()
-    v0 = points[indices[tri_idx * 3 + 0]]
-    v1 = points[indices[tri_idx * 3 + 1]]
-    v2 = points[indices[tri_idx * 3 + 2]]
-    wp.atomic_add(volume_sum, 0, wp.dot(v0, wp.cross(v1, v2)) / 6.0)
+    """Bound only referenced vertices so unused points cannot change the winding threshold."""
+    c = wp.tid()
+    start = c * chunk * 3
+    end = wp.min((c + 1) * chunk, num_tris) * 3
+    lo = points[indices[start]]
+    hi = lo
+    for i in range(start + 1, end):
+        p = points[indices[i]]
+        lo = wp.min(lo, p)
+        hi = wp.max(hi, p)
+    bounds[0, c] = lo
+    bounds[1, c] = hi
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_signed_volume_partials_kernel(
+    points: wp.array[wp.vec3],
+    indices: wp.array[wp.int32],
+    center: wp.vec3d,
+    num_tris: int,
+    chunk: int,
+    partials: wp.array[wp.float64],
+):
+    """Sum six times the signed volume of one fixed chunk of triangles about ``center``, in triangle order, in float64."""
+    c = wp.tid()
+    start = c * chunk
+    end = wp.min(start + chunk, num_tris)
+    total = wp.float64(0.0)
+    for t in range(start, end):
+        v0 = wp.vec3d(points[indices[t * 3 + 0]]) - center
+        v1 = wp.vec3d(points[indices[t * 3 + 1]]) - center
+        v2 = wp.vec3d(points[indices[t * 3 + 2]]) - center
+        total += wp.dot(v0, wp.cross(v1, v2))
+    partials[c] = total
+
+
+def _compute_mesh_signed_volume_and_diagonal(points: wp.array, indices: wp.array) -> tuple[float, float]:
+    """Return the signed volume about the AABB center [m^3] and the AABB diagonal [m] of a mesh."""
+    num_points = points.shape[0]
+    num_tris = indices.shape[0] // 3
+    if num_points == 0 or num_tris == 0:
+        return 0.0, 0.0
+    device = points.device
+    chunk = _SIGNED_VOLUME_CHUNK
+
+    volume_chunks = (num_tris + chunk - 1) // chunk
+    bounds = wp.empty((2, volume_chunks), dtype=wp.vec3, device=device)
+    wp.launch(
+        compute_mesh_bounds_partials_kernel,
+        dim=volume_chunks,
+        inputs=[points, indices, num_tris, chunk],
+        outputs=[bounds],
+        device=device,
+    )
+    # Minimum and maximum are exact, so the bounds do not depend on the order.
+    lower, upper = bounds.numpy()
+    lo = lower.min(axis=0).astype(np.float64)
+    hi = upper.max(axis=0).astype(np.float64)
+    center = 0.5 * (lo + hi)
+
+    partials = wp.empty(volume_chunks, dtype=wp.float64, device=device)
+    wp.launch(
+        compute_mesh_signed_volume_partials_kernel,
+        dim=volume_chunks,
+        inputs=[points, indices, wp.vec3d(*center), num_tris, chunk],
+        outputs=[partials],
+        device=device,
+    )
+    return float(partials.numpy().sum() / 6.0), float(np.linalg.norm(hi - lo))
 
 
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
-    """Compute signed volume of a mesh on GPU. Positive = correct winding, negative = inverted."""
-    num_tris = indices.shape[0] // 3
-    volume_sum = wp.zeros(1, dtype=wp.float32)
-    wp.launch(compute_mesh_signed_volume_kernel, dim=num_tris, inputs=[points, indices, volume_sum])
-    return float(volume_sum.numpy()[0])
+    """Compute the signed volume of a mesh about the center of its AABB. Positive = correct winding, negative = inverted.
+
+    The reference is the center of the axis-aligned bounds of the referenced vertices. For a closed mesh this is the
+    enclosed volume. For an open mesh the volume depends on the reference point, so a fixed point in the mesh's
+    own bounds makes the sign independent of where the mesh origin is.
+
+    Each thread sums a fixed chunk of triangles in triangle order in float64, and the host sums the chunk totals
+    in a fixed order, so the result is the same in every run on a device. For meshes whose signed volume is near
+    zero, an unordered float32 sum could give either sign. The extra memory is one float64 per chunk of triangles
+    and two bounds vectors per chunk of triangles.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices; trailing indices that do not form a triangle are ignored.
+
+    Returns:
+        The signed volume [m^3], or 0.0 for a mesh without points or triangles.
+    """
+    return _compute_mesh_signed_volume_and_diagonal(points, indices)[0]
+
+
+def mesh_volume_orientation(signed_volume: float, aabb_diagonal: float, num_tris: int) -> float:
+    """Return the orientation of a mesh from its signed volume about the AABB center.
+
+    Volumes within the rounding tolerance ``eps * aabb_diagonal^3 * max(num_tris, 1)`` give 0.0: for such
+    meshes (for example flat or open sheets) the sign carries no information and could differ between devices or
+    summation orders. Each centered triangle term is at most ``aabb_diagonal^3 / 8``, so the tolerance scales
+    with the mesh and small inverted meshes keep their sign.
+
+    Args:
+        signed_volume: Signed volume about the AABB center [m^3].
+        aabb_diagonal: Length of the AABB diagonal [m].
+        num_tris: Number of triangles.
+
+    Returns:
+        1.0 for outward winding, -1.0 for inverted winding, 0.0 when the sign is not known.
+    """
+    tolerance = np.finfo(np.float64).eps * aabb_diagonal**3 * max(num_tris, 1)
+    if abs(signed_volume) <= tolerance:
+        return 0.0
+    return 1.0 if signed_volume > 0.0 else -1.0
+
+
+def compute_mesh_winding_threshold(points: wp.array, indices: wp.array) -> float:
+    """Return the winding-number threshold that classifies the inside of a mesh.
+
+    The threshold is -0.5 for a mesh with inverted winding, and 0.5 otherwise, including meshes whose signed
+    volume is within the tolerance of :func:`mesh_volume_orientation`.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices.
+
+    Returns:
+        0.5 or -0.5.
+    """
+    signed_volume, diagonal = _compute_mesh_signed_volume_and_diagonal(points, indices)
+    orientation = mesh_volume_orientation(signed_volume, diagonal, indices.shape[0] // 3)
+    return -0.5 if orientation < 0.0 else 0.5
 
 
 @wp.func
-def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
+def get_distance_to_mesh(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
     res = wp.mesh_query_point_sign_winding_number(mesh, point, max_dist, 2.0, winding_threshold)
     if res.result:
         closest = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
@@ -721,7 +1067,7 @@ def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, 
 
 
 @wp.func
-def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_parity(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using parity-based ray-cast for inside/outside classification.
 
     Cheaper than :func:`get_distance_to_mesh` (no winding-number accumulation)
@@ -735,7 +1081,7 @@ def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 
 @wp.func
-def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_normal(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using the angle-weighted pseudo-normal for the sign.
 
     Gives a stable local side-of-surface classification for open
@@ -751,8 +1097,8 @@ def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 @wp.kernel
 def sdf_from_mesh_kernel(
-    mesh: wp.uint64,
-    sdf: wp.uint64,
+    mesh: wp.handle,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
     winding_threshold: wp.float32,
@@ -779,7 +1125,7 @@ def sdf_from_mesh_kernel(
 def sdf_from_primitive_kernel(
     shape_type: wp.int32,
     shape_scale: wp.vec3,
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
 ):
@@ -814,7 +1160,7 @@ def sdf_from_primitive_kernel(
 
 @wp.kernel
 def check_tile_occupied_mesh_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     tile_points: wp.array[wp.vec3f],
     threshold: wp.vec2f,
     winding_threshold: wp.float32,
@@ -939,7 +1285,7 @@ def _compute_sdf_from_shape_impl(
 
     Returns:
         Tuple of (sdf_data, sparse_volume, coarse_volume, block_coords) where:
-        - sdf_data: SDFData struct with pointers and extents
+        - sdf_data: SDFData struct with volume IDs and extents
         - sparse_volume: wp.Volume object for sparse SDF (keep alive for reference counting)
         - coarse_volume: wp.Volume object for coarse SDF (keep alive for reference counting)
         - block_coords: List of wp.vec3us tile coordinates for allocated blocks in the sparse volume
@@ -974,11 +1320,9 @@ def _compute_sdf_from_shape_impl(
             pos = wp.array(verts, dtype=wp.vec3)
             indices = wp.array(shape_geo.indices, dtype=wp.int32)
 
-            winding_threshold = 0.5
             mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-            signed_volume = compute_mesh_signed_volume(pos, indices)
-            winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
-            if verbose and signed_volume < 0:
+            winding_threshold = compute_mesh_winding_threshold(pos, indices)
+            if verbose and winding_threshold < 0.0:
                 logger.info("Mesh has inverted winding (negative volume), using threshold -0.5")
             m_id = mesh.id
 
@@ -1358,7 +1702,7 @@ def compute_offset_mesh(
 
 @wp.kernel(enable_backward=False)
 def count_isomesh_faces_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     corner_offsets_table: wp.array[wp.vec3ub],
@@ -1399,7 +1743,7 @@ def count_isomesh_faces_kernel(
 
 @wp.kernel(enable_backward=False)
 def generate_isomesh_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     flat_edge_verts_table: wp.array[wp.vec2ub],

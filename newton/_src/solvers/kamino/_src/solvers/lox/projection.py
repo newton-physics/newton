@@ -22,14 +22,19 @@ import warp as wp
 
 from ...core.types import mat66f, vec6f
 from .anderson import AndersonProjection
-from .apgd import APGDAcceleration
 from .coloring import RowColoring
+from .nesterov import NesterovAcceleration
 from .projection_kernels import (
     _apply_twist_delta,
+    _find_side_offsets,
+    _gather_sweep,
+    _key_row_sides,
     _prepare_box_blocks,
     _prepare_contact_blocks,
     _prepare_physical_spatial_contacts,
     _prepare_spatial_contacts,
+    _regularize_contact_solve_blocks,
+    _scale_contact_reactions,
     _warmstart_box_rows,
     _warmstart_contacts,
     _warmstart_spatial_contacts,
@@ -82,13 +87,61 @@ _COLORED_WORLD_BLOCK_DIM = 64
 ###
 
 
+class _SweepGather:
+    """Collect row corrections for deterministic projection sweeps.
+
+    Each row writes separate twist corrections for bodies A and B. Once per step,
+    ``prepare`` groups those slots by body so each sweep can sum them in a fixed
+    order: box rows before contacts, in row order, with side A before side B.
+    """
+
+    def __init__(self, p: LOXProblemData):
+        nbox = p.box_rows.capacity
+        rows = nbox + p.contact_rows.capacity
+        self.side_count = 2 * rows
+        # radix_sort_pairs uses the second half of each integer array as scratch.
+        self.keys = wp.empty(2 * self.side_count, dtype=wp.int32, device=p.device)
+        self.sides = wp.empty_like(self.keys)
+        self.offsets = wp.empty(p.num_bodies + 1, dtype=wp.int32, device=p.device)
+        self.deltas = wp.empty(self.side_count, dtype=vec6f, device=p.device)
+        by_row = self.deltas.reshape((rows, 2))
+        self.box = by_row[:nbox] if nbox else None
+        self.contact = by_row[nbox:] if p.contact_rows.capacity else None
+
+    def prepare(self, p: LOXProblemData):
+        for rows, offset in ((p.box_rows, 0), (p.contact_rows, p.box_rows.capacity)):
+            wp.launch(
+                _key_row_sides,
+                dim=rows.capacity,
+                inputs=[rows.body_a, rows.body_b, offset, p.num_bodies],
+                outputs=[self.keys, self.sides],
+                device=p.device,
+            )
+        wp.utils.radix_sort_pairs(self.keys, self.sides, self.side_count, end_bit=p.num_bodies.bit_length())
+        wp.launch(
+            _find_side_offsets,
+            dim=self.offsets.size,
+            inputs=[self.keys, self.side_count],
+            outputs=[self.offsets],
+            device=p.device,
+        )
+        self.deltas.zero_()
+
+
 class ProjectionSchedule:
     """Prepare and run the projection sweeps of one LOX problem.
 
     Args:
         problem_data: Box rows, contacts, and body incidence of the LOX problem.
         color_count: Maximum number of Gauss--Seidel colors; one selects Jacobi.
-        acceleration: Acceleration of the projection sweeps; APGD requires the Jacobi schedule.
+        acceleration: Acceleration of the projection sweeps.
+        contact_proximal_regularization: Relative proximal regularization of the diagonal of the local
+            contact solve blocks.
+        contact_proximal_warmstart_scale: Scale of the warm-start reactions that the first splitting
+            iterations pull the local contact solves toward.
+        contact_proximal_target_iterations: Number of first splitting iterations that pull toward the
+            scaled warm start; zero disables the target.
+        iteration_count: Splitting iterations performed so far by each world; required with a target.
     """
 
     def __init__(
@@ -96,27 +149,57 @@ class ProjectionSchedule:
         problem_data: LOXProblemData,
         color_count: int,
         acceleration: ProjectionAcceleration = ProjectionAcceleration.NONE,
+        *,
+        contact_proximal_regularization: float = 0.0,
+        contact_proximal_warmstart_scale: float = 1.0,
+        contact_proximal_target_iterations: int = 0,
+        iteration_count: wp.array[wp.int32] | None = None,
+        deterministic: bool = False,
     ):
         self.problem_data = problem_data
         self.device = problem_data.device
+        self._deterministic = bool(deterministic)
         self._data = ProjectionData(problem_data, color_count, acceleration)
         self._acceleration = acceleration
+        self.contact_proximal_regularization = float(contact_proximal_regularization)
+        """Relative proximal regularization of the diagonal of the local contact solve blocks."""
+        self.contact_proximal_warmstart_scale = float(contact_proximal_warmstart_scale)
+        """Scale of the warm-start reactions that form the proximal target."""
+        self.contact_proximal_target_iterations = int(contact_proximal_target_iterations)
+        """Number of first splitting iterations that pull toward the proximal target."""
+        self.iteration_count = iteration_count
+        """Splitting iterations performed so far by each world."""
+        self.contact_proximal_target: wp.array[wp.vec3f] | None = None
+        """Scaled warm-start reaction of each contact, the proximal target of the first iterations, or ``None``."""
+        # The target only acts through the proximal weight, so a zero regularization leaves nothing to pull
+        contact_capacity = problem_data.contact_rows.capacity
+        if (
+            self.contact_proximal_target_iterations > 0
+            and self.contact_proximal_regularization > 0.0
+            and contact_capacity > 0
+        ):
+            if iteration_count is None:
+                raise ValueError("a proximal target requires the per-world iteration count")
+            self.contact_proximal_target = wp.zeros(contact_capacity, dtype=wp.vec3f, device=self.device)
         data = self._data
         self.coloring = RowColoring(problem_data, data.coloring) if data.coloring is not None else None
         self.color_count = data.coloring.color_count if data.coloring is not None else 1
         colored = self.coloring is not None
-        self.apgd = APGDAcceleration(problem_data, data.apgd) if data.apgd is not None else None
+        self.nesterov = NesterovAcceleration(problem_data, data.nesterov) if data.nesterov is not None else None
         self.anderson = AndersonProjection(problem_data, data.anderson) if data.anderson is not None else None
 
         row_capacity = problem_data.box_rows.capacity + problem_data.contact_rows.capacity
         blocks_per_sm = _COLORED_BLOCKS_PER_SM if colored else _JACOBI_BLOCKS_PER_SM
+        self._gather = (
+            _SweepGather(problem_data) if self._deterministic and self.device.is_cuda and row_capacity else None
+        )
         self._worker_count = row_capacity
         if self.device.is_cuda:
             max_workers = max(_SWEEP_BLOCK_DIM, self.device.sm_count * blocks_per_sm * _SWEEP_BLOCK_DIM)
             self._worker_count = min(row_capacity, max_workers)
         if colored:
             self._world_block_dim = _COLORED_WORLD_BLOCK_DIM
-            self._by_world = can_project_by_world(
+            self._by_world = not self._deterministic and can_project_by_world(
                 self.device,
                 problem_data.num_worlds,
                 problem_data.max_world_body_count,
@@ -126,7 +209,7 @@ class ProjectionSchedule:
             )
         else:
             self._world_block_dim = _JACOBI_WORLD_BLOCK_DIM
-            self._by_world = can_project_by_world(
+            self._by_world = not self._deterministic and can_project_by_world(
                 self.device,
                 problem_data.num_worlds,
                 problem_data.max_world_body_count,
@@ -153,6 +236,19 @@ class ProjectionSchedule:
     # Public API
     ###
 
+    def set_proximal_target(self) -> None:
+        """Set the proximal target from the warm-start reactions of the time step."""
+        if self.contact_proximal_target is None:
+            return
+        rows = self.problem_data.contact_rows
+        wp.launch(
+            _scale_contact_reactions,
+            dim=rows.capacity,
+            inputs=[rows.reaction, self.contact_proximal_warmstart_scale],
+            outputs=[self.contact_proximal_target],
+            device=self.device,
+        )
+
     def prepare(self, inverse_weight: wp.array[mat66f], world_failed: wp.array[wp.bool]) -> None:
         """Color the rows and prepare the local blocks for the current body weights.
 
@@ -162,6 +258,8 @@ class ProjectionSchedule:
         """
         p = self.problem_data
         self._weights = self._prepare_weights(inverse_weight)
+        if self._gather is not None:
+            self._gather.prepare(p)
         if self.coloring is not None:
             self.coloring.build()
             # The colored sweeps split each body over the rows of a color, the smoothing sweep over all its rows
@@ -177,6 +275,8 @@ class ProjectionSchedule:
             self._prepare_blocks(inverse_weight, p.body_incidence, None, None, None, world_failed)
         if self.anderson is not None:
             self.anderson.reset()
+        if self.nesterov is not None:
+            self.nesterov.reset()
 
     def project(
         self,
@@ -194,7 +294,7 @@ class ProjectionSchedule:
 
         Args:
             iterations: Number of sweeps; a colored sweep visits every color once.
-            recycle: Whether Anderson retains its direction from the previous splitting iteration.
+            recycle: Whether the acceleration carries its state from the previous splitting iteration.
             world_active: Worlds to project.
             world_failed: Failure flag of each world.
             body_world: World of each body.
@@ -202,30 +302,35 @@ class ProjectionSchedule:
         """
         self._begin_outer_iteration(world_active, recycle=recycle)
         if self._by_world:
-            self._project_by_world(iterations, world_active, self._weights, projected_twist, world_failed)
+            self._project_by_world(iterations, recycle, world_active, self._weights, projected_twist, world_failed)
             return
 
-        if self.apgd is not None:
-            self.apgd.begin(world_active)
+        if self.nesterov is not None:
+            self.nesterov.begin(world_active, iterations - 1 + int(recycle), recycle=recycle)
         self._warmstart(world_active, self._weights, world_failed)
         self._apply(body_world, world_active, world_failed, projected_twist)
+        if self.nesterov is not None:
+            self.nesterov.begin_twists(body_world, world_active, world_failed, recycle, projected_twist)
+            if recycle:
+                # The extrapolation deferred from the last sweep of the previous splitting iteration;
+                # a world without row history restarts its momentum here and stays at its warm start
+                self.nesterov.extrapolate(body_world, world_active, world_failed, projected_twist)
 
         if self.anderson is not None:
             self.anderson.begin_map(world_active, world_failed)
         for iteration in range(iterations):
             for color in range(self.color_count):
-                self._sweep(color, world_active, self._weights, projected_twist, world_failed)
-                self._apply(body_world, world_active, world_failed, projected_twist)
+                self._sweep(color, world_active, self._weights, projected_twist, world_failed, body_world)
             if self.anderson is not None:
                 self.anderson.finish_map(world_active, world_failed, self._weights, self._data.twist_delta)
                 self._apply(body_world, world_active, world_failed, projected_twist)
-            if self.apgd is not None and iteration + 1 < iterations:
-                self.apgd.extrapolate(world_active, world_failed, self._weights, self._data.twist_delta)
-                self._apply(body_world, world_active, world_failed, projected_twist)
+            if self.nesterov is not None and iteration + 1 < iterations:
+                self.nesterov.extrapolate(body_world, world_active, world_failed, projected_twist)
         if self.coloring is not None:
             # An order-independent Jacobi sweep restores the symmetry lost to the color ordering.
-            self._sweep(0, world_active, self._weights, projected_twist, world_failed, smoothing=True)
-            self._apply(body_world, world_active, world_failed, projected_twist)
+            self._sweep(0, world_active, self._weights, projected_twist, world_failed, body_world, smoothing=True)
+        if self.nesterov is not None and recycle:
+            self.nesterov.end_twists(body_world, world_active, world_failed, projected_twist)
 
     ###
     # Internals
@@ -243,6 +348,13 @@ class ProjectionSchedule:
         weights.inverse_weight = inverse_weight
         weights.box_response = p.box_rows.response
         weights.contact_response = p.contact_rows.response
+        regularization = self.contact_proximal_regularization
+        weights.proximal_weight = regularization / (1.0 + regularization)
+        if self.contact_proximal_target is not None:
+            weights.contact_world = p.contact_rows.world
+            weights.contact_proximal_target = self.contact_proximal_target
+            weights.iteration_count = self.iteration_count
+            weights.proximal_iterations = self.contact_proximal_target_iterations
         return weights
 
     def _prepare_blocks(self, inverse_weight, occupancy, box_color, contact_color, smoothing_occupancy, world_failed):
@@ -311,6 +423,18 @@ class ProjectionSchedule:
                 ],
                 device=self.device,
             )
+            if self.contact_proximal_regularization > 0.0:
+                blocks = [self._data.contact_delassus]
+                if smoothing:
+                    blocks.append(self._data.contact_smoothing_delassus)
+                for block in blocks:
+                    wp.launch(
+                        _regularize_contact_solve_blocks,
+                        dim=rows.capacity,
+                        inputs=[rows.world, rows.local, rows.world_count, self.contact_proximal_regularization],
+                        outputs=[block],
+                        device=self.device,
+                    )
             return
         # Spatial contacts apply the inverse weights directly
         self._prepare_spatial_blocks(inverse_weight, occupancy, contact_color, self._data.spatial_blocks, world_failed)
@@ -357,6 +481,7 @@ class ProjectionSchedule:
                 rows.normal_compliance,
                 occupancy,
                 inverse_weight,
+                self.contact_proximal_regularization,
             ],
             outputs=[
                 spatial_blocks.delassus,
@@ -435,7 +560,7 @@ class ProjectionSchedule:
                 device=self.device,
             )
 
-    def _sweep(self, color, world_active, weights, projected_twist, world_failed, smoothing=False) -> None:
+    def _sweep(self, color, world_active, weights, projected_twist, world_failed, body_world, smoothing=False) -> None:
         p = self.problem_data
         if self._worker_count == 0:
             return
@@ -444,7 +569,7 @@ class ProjectionSchedule:
         contact = self._data.coloring.contact if colored else None
         spatial = self._data.spatial_smoothing_blocks if smoothing else self._data.spatial_blocks
         wp.launch(
-            make_sweep_kernel(spatial is not None),
+            make_sweep_kernel(spatial is not None, gather=self._gather is not None),
             dim=self._worker_count,
             inputs=[
                 self._worker_count,
@@ -492,12 +617,23 @@ class ProjectionSchedule:
                 p.box_rows.reaction,
                 p.contact_rows.reaction,
                 p.contact_rows.angular_reaction,
-                self._data.twist_delta,
+                self._gather.box if self._gather is not None else self._data.twist_delta,
+                self._gather.contact if self._gather is not None else self._data.twist_delta,
                 world_failed,
             ],
             device=self.device,
             block_dim=_SWEEP_BLOCK_DIM,
         )
+        if self._gather is None:
+            self._apply(body_world, world_active, world_failed, projected_twist)
+        else:
+            wp.launch(
+                _gather_sweep,
+                dim=p.num_bodies,
+                inputs=[body_world, world_active, world_failed, self._gather.offsets, self._gather.sides],
+                outputs=[self._gather.deltas, projected_twist],
+                device=self.device,
+            )
 
     def _apply(self, body_world, world_active, world_failed, projected_twist) -> None:
         wp.launch(
@@ -508,7 +644,7 @@ class ProjectionSchedule:
             device=self.device,
         )
 
-    def _project_by_world(self, iterations, world_active, weights, projected_twist, world_failed) -> None:
+    def _project_by_world(self, iterations, recycle, world_active, weights, projected_twist, world_failed) -> None:
         p = self.problem_data
         coloring = self._data.coloring
         spatial = self._data.spatial_blocks
@@ -516,8 +652,8 @@ class ProjectionSchedule:
         acceleration_state = NoAccelerationState()
         if self.anderson is not None:
             acceleration_state = self.anderson.world_state
-        elif self.apgd is not None:
-            acceleration_state = self.apgd.row_state
+        elif self.nesterov is not None:
+            acceleration_state = self.nesterov.row_state
         wp.launch(
             make_project_by_world_kernel(
                 spatial is not None, self.coloring is not None, self._acceleration, p.max_world_body_count
@@ -527,6 +663,7 @@ class ProjectionSchedule:
             inputs=[
                 iterations,
                 self.color_count,
+                recycle,
                 p.world_body_offset,
                 p.world_body_count,
                 p.box_rows.capacity,

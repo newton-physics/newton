@@ -1,0 +1,1 @@
+Fix USD import of visual shapes under a mirrored (negative-determinant) transform, such as a part placed with a negative `xformOp:scale`. Visual meshes, boxes, capsules, cylinders, cones, and planes now keep the world-space geometry authored in USD; visual meshes carry the mirror as a negative `shape_scale` component, as mesh colliders already do.

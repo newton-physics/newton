@@ -83,13 +83,18 @@ def _integrate_field(s: fem.Sample, u: fem.Field):
 
 
 def test_gimp_overlap_quadrature(test, device):
-    """Integrate a grid hat function exactly across a particle domain straddling a cell face."""
+    """Integrate a grid hat function across an active domain straddling a cell face."""
     for grid_type in ("dense", "fixed", "sparse"):
         if grid_type == "sparse" and not wp.get_device(device).is_cuda:
             continue
         with test.subTest(grid_type=grid_type), wp.ScopedDevice(device):
             shift = 0.5 if grid_type == "sparse" else 0.0
-            solver, state = _make_solver(device, grid_type=grid_type, positions=(np.array((0.9, 0.4, 0.4)) - shift,))
+            position = np.array((0.9, 0.4, 0.4)) - shift
+            solver, state = _make_solver(device, grid_type=grid_type, positions=(position, position))
+            flags = solver.model.particle_flags.numpy()
+            flags[1] &= ~int(newton.ParticleFlags.ACTIVE)
+            solver.model.particle_flags.assign(flags)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
             pic = solver._particles_to_cells(state.particle_q)
             test.assertEqual(pic.active_cell_count(), 2)
             space = fem.make_polynomial_space(pic.domain.geometry, degree=1)

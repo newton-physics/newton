@@ -12,12 +12,13 @@ import warp as wp
 import newton
 import newton._src.solvers.kamino.config as kamino_config
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.geometry.detector import CollisionDetector
 from newton._src.solvers.kamino._src.integrators.euler import _integrate_semi_implicit_euler_inplace
 from newton._src.solvers.kamino._src.integrators.moreau import _integrate_moreau_jean_second_inplace
 from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
+from newton._src.solvers.kamino._src.solvers.lox import system_kernels
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.kamino.utils.make import NewtonContactDetector
 from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import (
     build_box_on_plane,
@@ -468,6 +469,8 @@ class TestSolverKaminoLOX(_LOXTestCase):
                 config.lox.fixed_iterations = fixed_iterations
                 solver = SolverKamino(model, config=config)
                 self.assertEqual(kind in solver.supported_observables, not fixed_iterations)
+                with self.assertRaisesRegex(ValueError, "body_parent_f"):
+                    solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
                 if fixed_iterations:
                     # Fixed iterations skip the convergence check that the observable reports.
                     with self.assertRaisesRegex(ValueError, "solver_residual"):
@@ -655,7 +658,6 @@ class TestSolverKaminoLOX(_LOXTestCase):
         for name, (model, body) in cases.items():
             with self.subTest(case=name):
                 config = self.make_config()
-                config.use_collision_detector = False
                 solver = SolverKamino(model, config=config)
                 state_previous = model.state()
                 state_next = model.state()
@@ -680,7 +682,6 @@ class TestSolverKaminoLOX(_LOXTestCase):
             with self.subTest(binary=binary):
                 model = _build_partially_dynamic_d6_model(binary=binary, device=self.default_device)
                 config = self.make_config()
-                config.use_collision_detector = False
                 solver = SolverKamino(model, config=config)
                 state_previous = model.state()
                 state_next = model.state()
@@ -732,7 +733,6 @@ class TestSolverKaminoLOX(_LOXTestCase):
         builder.end_world()
         model = builder.finalize(device=self.default_device)
         config = self.make_config()
-        config.use_collision_detector = False
         solver = SolverKamino(model, config=config)
         state_next = model.state()
         time_step = 0.01
@@ -744,6 +744,54 @@ class TestSolverKaminoLOX(_LOXTestCase):
 
 
 class TestSolverKaminoLOXJoints(_LOXTestCase):
+    def test_binary_joint_matrix_replay_with_dynamic_loops(self):
+        """Record both binary-joint blocks when Warp does not unroll the six matrix entries per block."""
+        if not self.default_device.is_cuda:
+            self.skipTest("Deterministic atomic recording requires CUDA.")
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        # No extra root joints: all 96 lanes emit 12 entries, exceeding Warp's minimum buffer of 1024.
+        for _ in range(8):
+            builder.begin_world()
+            a, b = builder.add_link(), builder.add_link()
+            for body in (a, b):
+                builder.add_shape_box(body)
+            builder.add_articulation([builder.add_joint_revolute(a, b, axis=newton.Axis.X, armature=1.0)])
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+        config = SolverKamino.Config(dynamics_solver="lox", deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        solver = SolverKamino(model, config)
+        lox = solver._solver_kamino.solver_fd
+        problem = lox._problem
+        joints = lox._model.joints
+        rows = problem.data.dynamic_rows
+        # J = [1, ..., 1] makes every entry of J^T J observable, including all 72 off-body entries.
+        rows.effective_inertia.fill_(1.0)
+        jacobians = np.ones((rows.count, 6), dtype=np.float32)
+        rows.jacobian_a.assign(jacobians)
+        rows.jacobian_b.assign(jacobians)
+        options = wp.get_module_options(module=system_kernels)
+        self.addCleanup(wp.set_module_options, {"max_unroll": options["max_unroll"]}, module=system_kernels)
+        wp.set_module_options({"max_unroll": 4}, module=system_kernels)
+        with wp.ScopedCapture(device=self.default_device) as capture:
+            problem.system.matrix.zero_()
+            problem.system.add_joint_rows(
+                joints.wid,
+                joints.bid_B,
+                joints.bid_F,
+                rows,
+                problem.data.structural_rows,
+                joints.kinematic_cts_offset,
+                joints.num_kinematic_cts,
+                lox._model.time.dt,
+                None,
+                0.0,
+                0.0,
+                0.0,
+            )
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(problem.system.matrix.numpy()[:, :144], 1.0)
+
     def test_joint_penalty_seed_follows_notified_mass_changes(self):
         """Seed the joint penalty again when the masses change, and keep stepping a graph captured before."""
         time_step = 0.01
@@ -838,7 +886,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                     device=self.default_device,
                 )
                 config = self.make_config()
-                config.use_collision_detector = False
                 config.lox.fixed_iterations = True
                 config.lox.joint_proximal_relaxation = 1.0
                 solver = SolverKamino(model, config=config)
@@ -861,7 +908,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                     device=self.default_device,
                 )
                 config = self.make_config()
-                config.use_collision_detector = False
                 config.lox.fixed_iterations = True
                 config.lox.max_iterations = 80
                 config.lox.joint_proximal_relaxation = relaxation
@@ -899,7 +945,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                     device=self.default_device,
                 )
                 config = self.make_config()
-                config.use_collision_detector = False
                 config.lox.fixed_iterations = True
                 config.lox.joint_proximal_relaxation = relaxation
                 solver = SolverKamino(model, config=config)
@@ -944,7 +989,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
         state_in.body_qd.assign(np.random.default_rng(1).normal(size=(2, 6)).astype(np.float32) / 0.01)
         state_out = model.state()
         config = self.make_config()
-        config.use_collision_detector = False
         config.lox.fixed_iterations = True
         config.lox.max_iterations = 80
         config.lox.joint_proximal_relaxation = 1.0
@@ -986,7 +1030,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                     velocity[body, :3] = _rotate_vector(rotation, velocity[body, :3])
                     velocity[body, 3:] = _rotate_vector(rotation, velocity[body, 3:])
             config = self.make_config()
-            config.use_collision_detector = False
             config.lox.fixed_iterations = True
             config.lox.joint_proximal_relaxation = 1.0
             solver = SolverKamino(model, config=config)
@@ -1066,9 +1109,9 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                 model = _build_massless_fixed_child_drive_model(device=self.default_device)
                 config = self.make_config()
                 config.integrator = integrator
-                config.use_collision_detector = integrator == "moreau"
                 config.lox.joint_penalty_seed_time_step = time_step
-                solver = SolverKamino(model, config=config)
+                pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
                 seed = solver._solver_kamino.solver_fd._data.joint_penalty_scale.numpy()
                 self.assertTrue(np.all(np.isfinite(seed)))
                 self.assertTrue(np.all(seed > 0.0))
@@ -1115,7 +1158,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
                 builder.body_qd[base] = wp.spatial_vectorf(0.3, 0.0, 0.0, 0.0, 0.0, 1.0)
                 model = builder.finalize(device=self.default_device)
                 config = self.make_config()
-                config.use_collision_detector = False
                 config.lox.eliminate_fixed_world_islands = eliminate
                 solver = SolverKamino(model, config=config)
                 # The welded bodies follow joint frames changed after construction
@@ -1167,7 +1209,6 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
         builder.add_articulation([world_weld, weld])
         model = builder.finalize(device=self.default_device)
         config = self.make_config()
-        config.use_collision_detector = False
         config.lox.eliminate_fixed_world_islands = False
         solver = SolverKamino(model, config=config)
         state_previous, state_next = model.state(), model.state()
@@ -1190,8 +1231,9 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
         )
         contacts = collision_pipeline.contacts()
         config = self.make_config()
-        config.use_collision_detector = False
         config.lox.gauss_seidel_max_colors = 4
+        # The explicit pair is static-static, absent from the model pairs that the estimate counts
+        config.max_contacts_per_world = 16
         solver = SolverKamino(model, config=config)
         state_previous = model.state()
         state_next = model.state()
@@ -1206,6 +1248,8 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
             solver.step(state_previous, state_next, control, contacts, dt=1.0 / 600.0)
             state_previous, state_next = state_next, state_previous
 
+        self.assertGreater(int(solver._contacts_kamino.model_active_contacts.numpy()[0]), 0)
+        solver.check_contact_capacity()
         np.testing.assert_array_equal(solver.status.numpy()["failed"], [0])
         self.assertGreater(float(state_previous.joint_qd.numpy()[0]), 0.0)
 
@@ -1302,7 +1346,7 @@ class TestSolverKaminoLOXConstraints(_LOXTestCase):
                 builder.add_ground_plane(cfg=shape)
                 builder.body_qd[body] = wp.spatial_vector(0.3, 0.0, 0.0, 0.0, 0.0, 0.0)
                 model = builder.finalize(device=self.default_device)
-                config = SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False)
+                config = SolverKamino.Config(dynamics_solver="lox")
                 config.lox.gauss_seidel_max_colors = 4
                 solver = SolverKamino(model, config=config)
                 pipeline = newton.CollisionPipeline(model)
@@ -1321,19 +1365,17 @@ class TestSolverKaminoLOXConstraints(_LOXTestCase):
 
     def test_box_on_plane_projects_detected_contact(self):
         """Project detected contacts to keep a box above the plane with every projection schedule."""
-        schedules = ((1, "none"), (4, "none"), (1, "apgd"), (1, "anderson"), (4, "anderson"))
+        schedules = ((1, "none"), (4, "none"), (1, "nesterov"), (4, "nesterov"), (1, "anderson"), (4, "anderson"))
         for max_colors, acceleration in schedules:
             with self.subTest(gauss_seidel_max_colors=max_colors, projection_acceleration=acceleration):
                 model = ModelKamino.from_newton(build_box_on_plane(ground=True).finalize(device=self.default_device))
-                detector = CollisionDetector(
-                    model,
-                    config=kamino_config.CollisionDetectorConfig(pipeline="unified"),
-                )
+                detector = NewtonContactDetector(model)
                 contacts = detector.contacts
                 config = self.make_config(compute_solution_metrics=True)
                 config.lox.gauss_seidel_max_colors = max_colors
                 config.lox.projection_acceleration = acceleration
-                solver = SolverKaminoImpl(model=model, contacts=contacts, config=config)
+                check_replay = self.default_device.is_cuda and (max_colors, acceleration) == (1, "none")
+                solver = SolverKaminoImpl(model=model, contacts=contacts, config=config, deterministic=check_replay)
                 state_previous = model.state()
                 state_next = model.state()
 
@@ -1362,6 +1404,48 @@ class TestSolverKaminoLOXConstraints(_LOXTestCase):
                     self.assertTrue(np.isfinite(getattr(metrics, name).numpy()).all(), name)
                 self.assertLess(float(metrics.r_eom.numpy()[0]), 1.0e-3)
                 self.assertLess(float(metrics.r_ncp_primal.numpy()[0]), 1.0e-5)
+                if check_replay:
+                    # Replay the same gather with the box in free fall, then supported again.
+                    control = model.control()
+                    with wp.ScopedCapture(self.default_device) as capture:
+                        solver.step(state_previous, state_next, control, contacts=contacts, detector=detector, dt=0.01)
+                    on_plane = state_previous.q_i.numpy().copy()
+                    airborne = on_plane.copy()
+                    airborne[:, 2] += 1.0
+                    free_fall_vz = 0.01 * model.gravity.numpy()[0, 2]
+                    for pose, expected_vz in ((airborne, free_fall_vz), (on_plane, 0.0)):
+                        state_previous.q_i.assign(pose)
+                        wp.capture_launch(capture.graph)
+                        self.assertAlmostEqual(float(state_next.u_i.numpy()[0, 2]), expected_vz, delta=2.0e-4)
+                if (max_colors, acceleration) == (1, "nesterov") and self.default_device.is_cuda:
+                    self._check_projection_paths_agree(solver)
+
+    def _check_projection_paths_agree(self, solver):
+        """Project the contacts of the last step through the per-world and the row-parallel kernels, over two
+        splitting iterations of a solve, and match their twists and reactions."""
+        native = solver.solver_fd
+        projection = native._projection
+        state = native._data.state
+        rows = native._problem.data.contact_rows
+        # A falling, spinning box from rest: the Jacobi sweeps of its four contacts keep correcting each other
+        reaction = np.zeros_like(rows.reaction.numpy())
+        twist = state.projected_twist.numpy() + np.array([0.1, 0.0, -0.5, 0.3, 0.2, 0.0], dtype=np.float32)
+        results = []
+        for by_world in (True, False):
+            projection._by_world = by_world
+            projection.nesterov.reset()
+            rows.reaction.assign(reaction)
+            for _iteration in range(2):
+                state.world_active.fill_(True)
+                state.world_failed.zero_()
+                state.projected_twist.assign(twist)
+                projection.project(
+                    5, True, state.world_active, state.world_failed, native._model.bodies.wid, state.projected_twist
+                )
+            results.append((state.projected_twist.numpy().copy(), rows.reaction.numpy().copy()))
+        np.testing.assert_allclose(results[1][0], results[0][0], rtol=1.0e-4, atol=1.0e-6)
+        np.testing.assert_allclose(results[1][1], results[0][1], rtol=1.0e-4, atol=1.0e-6)
+        self.assertGreater(float(np.abs(results[0][0] - twist).max()), 1.0e-3)
 
     def test_cartpole_projects_detected_joint_limit(self):
         """Project detected joint limits for a cartpole."""
@@ -1423,7 +1507,6 @@ class TestSolverKaminoLOXConstraints(_LOXTestCase):
         """Keep each body weight between its free patch complement and weight_beta times it, and below the mean."""
         model = build_boxes_fourbar(floatingbase=True, ground=False).finalize(device=self.default_device)
         config = self.make_config()
-        config.use_collision_detector = False
         solver = SolverKamino(model, config=config)
         solver.step(model.state(), model.state(), model.control(), contacts=None, dt=0.01)
         lox = solver._solver_kamino._solver_fd
@@ -1461,7 +1544,7 @@ class TestSolverKaminoLOXConstraints(_LOXTestCase):
         model = ModelKamino.from_newton(
             build_boxes_hinged(z_offset=0.1, ground=True).finalize(device=self.default_device)
         )
-        detector = CollisionDetector(model, config=kamino_config.CollisionDetectorConfig(pipeline="unified"))
+        detector = NewtonContactDetector(model)
         contacts = detector.contacts
         solver = SolverKaminoImpl(model=model, contacts=contacts, config=self.make_config())
         state_previous = model.state()

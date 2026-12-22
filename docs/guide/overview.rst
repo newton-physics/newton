@@ -13,19 +13,46 @@ Newton Physics Documentation
     
    <br />
 
-**Newton** is a GPU-accelerated, extensible, and differentiable physics simulation engine designed for robotics, research, and advanced simulation workflows. Built on top of NVIDIA Warp and integrating MuJoCo Warp, Newton provides high-performance simulation, modern Python APIs, and a flexible architecture for both users and developers.
+**Newton** is an open-source, GPU-accelerated physics simulation engine for
+robotics and simulation research, built on `NVIDIA Warp
+<https://github.com/NVIDIA/warp>`__.
+
+Newton is an umbrella project that brings many physics solvers together:
+`MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`__, Disney
+Research's Kamino, Skild AI's Steel, VBD, implicit MPM, Style3D's cloth solver,
+Featherstone, XPBD, and more. All of them simulate the same scene description,
+so you can pick the solver that fits your problem, switch between solvers that
+support your scene with little extra setup, or couple several solvers in one simulation, for example
+a MuJoCo robot arm handling a VBD cable or rigid boxes falling into MPM sand.
+
+Around the solvers, Newton provides a modular toolbox of the components you
+need to write a high-performance, accurate simulator: common
+:class:`~newton.Model`, :class:`~newton.State`, and
+:class:`~newton.solvers.SolverBase` abstractions, OpenUSD, MJCF, and URDF
+import, a GPU collision pipeline, sensors, inverse kinematics, actuators and
+controllers, and interactive viewers. Newton is designed to be extensible: you
+can replace or extend any of these components, or plug in your own solver
+through the same interfaces.
 
 
 Key Features
 ------------
 
-* **GPU-accelerated**: Leverages NVIDIA Warp for fast, scalable simulation.
-* **Multiple solver implementations**: XPBD, VBD, MuJoCo, Featherstone,
-  SemiImplicit, Kamino, ImplicitMPM, and Style3D.
-* **Modular design**: Easily extendable with new solvers and components.
-* **Differentiable**: Supports differentiable simulation for machine learning and optimization.
-* **Rich Import/Export**: Load models from URDF, MJCF, USD, and more.
-* **Open Source**: Maintained by Disney Research, Google DeepMind, and NVIDIA.
+* **Many solvers**: MuJoCo, Kamino, Steel, VBD, Implicit MPM, Style3D,
+  Featherstone, XPBD, and Semi-Implicit. See the :doc:`solvers guide
+  </solvers/index>` to compare them.
+* **Coupled solvers**: Split one simulation step across several solvers that
+  exchange forces, poses, and constraints through a shared model. See
+  :doc:`Coupled Solvers </concepts/coupling>`.
+* **Modular and extensible**: Replace or extend any component, or add your own
+  solver through the common :class:`~newton.solvers.SolverBase` interface.
+* **GPU-accelerated**: Built on NVIDIA Warp for fast, scalable simulation.
+* **Differentiable**: Supports differentiable simulation for machine learning
+  and optimization.
+* **Rich import**: Load models from OpenUSD, MJCF, and URDF.
+* **Open source**: A `Linux Foundation <https://www.linuxfoundation.org/>`__
+  project initiated by Disney Research, Google DeepMind, and NVIDIA, and
+  community-built and maintained under the Apache-2.0 license.
 
 .. admonition:: Learn More
    :class: tip
@@ -98,8 +125,10 @@ Core Concepts
   and forces applied during the simulation loop.
 - :doc:`Solver </solvers/index>`: Advances the simulation by
   integrating physics, handling contacts, and enforcing constraints.
-  Newton provides multiple solver backends, including XPBD, VBD,
-  MuJoCo, Featherstone, SemiImplicit, Kamino, ImplicitMPM, and Style3D.
+  Newton includes many solvers, including MuJoCo, Kamino, Steel, VBD,
+  ImplicitMPM, Style3D, Featherstone, XPBD, and SemiImplicit, and
+  :doc:`coupled solvers <../concepts/coupling>` combine several of them in
+  one simulation.
   Optional :doc:`solver observables <../concepts/solver_observables>` store
   requested diagnostics such as acceleration and contact force separately
   from simulation state.
@@ -133,7 +162,8 @@ Quick Links
 
 - :doc:`installation` — Setup Newton and run a first example in a couple of minutes
 - :doc:`tutorials` — Browse the guide's tutorial landing page
-- :doc:`Solver guide </solvers/index>` — Compare solver features and find backend-specific guidance
+- :doc:`Solver guide </solvers/index>` — Compare solver features and find solver-specific guidance
+- :doc:`Coupled Solvers </concepts/coupling>` — Combine several solvers in one simulation
 - :doc:`Introduction tutorial </tutorials/00_introduction>` — Walk through a first hands-on tutorial
 - :doc:`../faq` — Frequently asked questions
 - :doc:`development` — For developers and code contributors

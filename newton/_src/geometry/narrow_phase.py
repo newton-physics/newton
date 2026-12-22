@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import contextlib
 import math
-from functools import wraps
+import warnings
+from functools import lru_cache, wraps
 from typing import Any
 
 import warp as wp
 
 from ..core.types import MAXVAL, Devicelike
-from ..geometry.collision_convex import ConvexQueryResult, create_write_convex_query_result
+from ..exceptions import NewtonWarning
+from ..geometry.collision_convex import (
+    ConvexQueryResult,
+    create_write_convex_query_result,
+    gjk_separation_cutoff,
+)
 from ..geometry.collision_core import (
     MINKOWSKI_CORE_RADIUS,
     check_infinite_plane_bsphere_overlap,
@@ -23,6 +29,7 @@ from ..geometry.collision_core import (
     create_find_contacts,
     get_triangle_shape_from_mesh,
     mesh_vs_convex_midphase,
+    mesh_vs_convex_midphase_thread,
     post_process_axial_on_discrete_contact,
     post_process_minkowski_only,
 )
@@ -50,18 +57,20 @@ from ..geometry.contact_data import (
     contact_separation,
     contact_sort_key_layout,
     make_contact_sort_key_with_bits,
+    mesh_search_envelope,
     prepare_speculative_contact,
 )
 from ..geometry.contact_reduction_global import (
-    EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER,
     HASHTABLE_WARN_LOAD_PERCENT,
     GlobalContactReducer,
+    GlobalContactReducerData,
     GroupReductionConfig,
     create_export_group_contacts_kernel,
+    create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
+    create_mesh_triangle_contacts_to_reducer_kernel,
     finish_group_frame_kernel,
-    mesh_triangle_contacts_to_reducer_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
     register_group_contacts_kernel,
@@ -69,13 +78,34 @@ from ..geometry.contact_reduction_global import (
     write_contact_to_reducer,
 )
 from ..geometry.contact_sort import ContactSorter
-from ..geometry.flags import ShapeFlags
+from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.heightfield_recovery import (
+    HeightfieldRecovery,
+    create_heightfield_recovery,
+    create_heightfield_recovery_prepare,
+)
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MESH_SDF_CLUSTER_MIN_EDGES,
+    MESH_SDF_CUDA_BLOCK_DIM,
+    MESH_SDF_CUDA_BLOCK_MAX_EDGES,
+    MESH_SDF_WAVE_CHUNK_EDGES,
+    MeshSdfWaveData,
+    _mesh_bounds_overlap,
+    _mesh_sweep_may_contact,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
+    create_mesh_sdf_wave_contact_kernel,
+    create_mesh_sdf_wave_cull_kernel,
+    create_mesh_sdf_wave_search_kernel,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
+    mesh_edge_cluster_bounds,
+    mesh_pair_for_block,
+    mesh_sdf_wave_advance,
+    mesh_sdf_wave_chunk_counts,
+    mesh_sdf_wave_start,
+    scan_block_counts,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -87,16 +117,25 @@ from ..geometry.sdf_texture import TextureSDFData
 from ..geometry.simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve_closest_distance
 from ..geometry.support_function import (
     AcceleratedSupportMapDataProvider,
+    CooperativeAcceleratedSupportMapDataProvider,
+    CooperativeSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
+    _warp_ballot,
+    _warp_lane,
+    _warp_shuffle,
     create_triangle_prism_penetration_refiner,
+    create_warp_cooperative_support,
     extract_shape_data,
     support_map,
     support_map_accelerated,
     support_map_lean,
     support_map_lean_accelerated,
+    triangle_smooth_edges,
 )
 from ..geometry.types import GeoType
+from ..geometry.utils import WARP_DETERMINISM_OFF, _scan_scratch_size, resolve_deterministic_mode
+from ..utils.deprecation import external_stacklevel
 from ..utils.heightfield import (
     HeightfieldData,
     get_triangle_shape_from_heightfield,
@@ -104,8 +143,20 @@ from ..utils.heightfield import (
 )
 from .penetration import create_solve_box_penetration
 
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
+
 _SPARSE_GJK_PAIR_CAPACITY_THRESHOLD = 1_000_000
 _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
+# The planar-recovery prepass runs at low occupancy (241 registers per thread),
+# so it needs many threads per SM to hide its memory latency.
+_PLANAR_RECOVERY_THREADS_PER_SM = 256
+# Keeps the fixed cost of a mesh-SDF wave (~60 us of tail and launches) near 5%.
+_MESH_SDF_WAVE_EDGES_PER_SM = 40960
+_MESH_SDF_WAVE_CULL_WARPS_PER_SM = 64
+_MESH_SDF_WAVE_SEARCH_THREADS_PER_SM = 2048
+_MESH_SDF_WAVE_MAX_CAPACITY = 2**30
 
 
 @wp.func
@@ -145,6 +196,21 @@ def _append_pair_compacted(
     index = _reserve_compacted_slot(int(predicate), work_count)
     if index >= 0 and index < work_items.shape[0]:
         work_items[index] = value
+
+
+@wp.func
+def _mesh_can_use_geometric_culling(
+    shape: int, scale: wp.vec3, shape_sdf_index: wp.array[wp.int32], shape_mesh_properties: wp.array[wp.int32]
+) -> bool:
+    """Check for a closed, unit-scale mesh that uses BVH distances."""
+    # The default property buffer can be shorter than the shape table.
+    return (
+        shape < shape_mesh_properties.shape[0]
+        and shape_sdf_index[shape] < 0
+        and (shape_mesh_properties[shape] & MeshProperties.WATERTIGHT) != 0
+        and wp.min(scale) == 1.0
+        and wp.max(scale) == 1.0
+    )
 
 
 @wp.struct
@@ -223,8 +289,50 @@ def _penetration_bounds_half(
 # Threads per mesh-convex midphase query when there are many queries.
 _MIDPHASE_NARROW_TILE_SIZE = wp.constant(32)
 
-# Threads that share one overlap refinement's box-hull certificate.
-_REFINE_BLOCK_DIM = 32
+# Threads that share one pair in the warp-cooperative convex kernels.
+_WARP_PAIR_BLOCK_DIM = 32
+
+
+@wp.func
+def _warp_sized_hull(shape: int, shape_types: wp.array[int], shape_source: wp.array[wp.handle]) -> bool:
+    """Return whether a shape is a convex mesh with at least one vertex per warp lane.
+
+    Only such hulls gain from sharing their support queries across a warp.
+    """
+    if shape_types[shape] != GeoType.CONVEX_MESH:
+        return False
+    source = shape_source[shape]
+    if not source:
+        return False
+    return wp.mesh_get(source).points.shape[0] >= wp.static(_WARP_PAIR_BLOCK_DIM)
+
+
+@wp.func
+def _warp_shared_pair(
+    shape_a: int, shape_b: int, shape_types: wp.array[int], shape_source: wp.array[wp.handle]
+) -> bool:
+    """Return whether the warp-per-pair kernel solves a pair, sharing its hull queries.
+
+    A pair with a warp-sized hull (see :func:`_warp_sized_hull`) can take
+    hundreds of support queries. A plane pair needs few, so it stays with one
+    thread, like a pair without such a hull.
+    """
+    if shape_types[shape_a] == GeoType.PLANE or shape_types[shape_b] == GeoType.PLANE:
+        return False
+    return _warp_sized_hull(shape_a, shape_types, shape_source) or _warp_sized_hull(shape_b, shape_types, shape_source)
+
+
+# Overlap-refinement warps launched per SM: as many as fit at the 255
+# registers per thread of the refinement kernel.
+_REFINE_WARPS_PER_SM = 8
+
+# Queued refinements per refine warp up to which a whole warp solves each
+# hull pair. Measured: 1 loses the gain on robots in many worlds, 8 or more
+# slows long queues of mildly penetrating pairs.
+_REFINE_SHARED_PAIRS_PER_WARP = 4
+# Accelerated hulls scan only a vertex neighborhood. Sharing those shorter
+# scans stops paying off sooner than sharing exhaustive vertex scans.
+_REFINE_ACCELERATED_PAIRS_PER_WARP = 2
 
 
 def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
@@ -236,7 +344,7 @@ def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_collision_radius: wp.array[float],
         shape_aabb_lower: wp.array[wp.vec3],
@@ -458,8 +566,8 @@ def _write_contact_simple_speculative(
 
 @wp.func
 def _tetrahedra_separated(
-    source_a: wp.uint64,
-    source_b: wp.uint64,
+    source_a: wp.handle,
+    source_b: wp.handle,
     scale_a: wp.vec3,
     scale_b: wp.vec3,
     pose_a: wp.transform,
@@ -467,7 +575,7 @@ def _tetrahedra_separated(
     threshold: float,
 ) -> bool:
     """Reject four-vertex hulls only when their padded bounds separate in A's frame."""
-    if source_a == wp.uint64(0) or source_b == wp.uint64(0):
+    if not source_a or not source_b:
         return False
     mesh_a = wp.mesh_get(source_a)
     mesh_b = wp.mesh_get(source_b)
@@ -504,11 +612,15 @@ def _tetrahedra_separated(
     return wp.max(wp.max(lower_b - upper_a), wp.max(lower_a - upper_b)) > cutoff
 
 
+# Reuse Warp definitions by specialization so equivalent pipelines do not
+# repeat code generation. Launch buffers and counters belong to each pipeline.
+@lru_cache
 def create_narrow_phase_primitive_kernel(
     writer_func: Any,
     speculative: bool = False,
     sparse_gjk_pairs: bool = False,
     hydroelastic_enabled: bool = False,
+    mesh_bounds_culling: bool = False,
     _tetrahedron_separation: bool = False,
 ):
     """
@@ -524,12 +636,15 @@ def create_narrow_phase_primitive_kernel(
         speculative: Enable predictive contact admission.
         sparse_gjk_pairs: Preserve broad-phase pair indices in the GJK buffer.
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
+        mesh_bounds_culling: Cull separated oriented mesh bounds in discrete BVH queries.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
 
     Returns:
         A warp kernel for primitive collision detection
     """
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
+    if mesh_bounds_culling:
+        _module += "_mesh_bounds"
     if _tetrahedron_separation:
         _module += "_tetrahedra"
 
@@ -574,6 +689,8 @@ def create_narrow_phase_primitive_kernel(
             )
         return contact_passes_gap_check(contact_data)
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_primitive_kernel(
         candidate_pair: wp.array[wp.vec2i],
@@ -585,11 +702,15 @@ def create_narrow_phase_primitive_kernel(
         shape_angular_velocity: wp.array[wp.vec3],
         collision_update_dt: float,
         max_speculative_extension: float,
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
+        shape_base_gap: wp.array[float],
         shape_flags: wp.array[wp.int32],
         shape_sdf_index: wp.array[wp.int32],
         shape_edge_range: wp.array[wp.vec2i],
+        shape_mesh_properties: wp.array[wp.int32],
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
         shape_unit_scale_sdf: wp.array[wp.int32],
         writer_data: Any,
         total_num_threads: int,
@@ -734,6 +855,74 @@ def create_narrow_phase_primitive_kernel(
                 and has_sdf_edges_b
                 and not (is_box_a and is_box_b)
             ):
+                if wp.static(mesh_bounds_culling):
+                    # Unit-scale BVH distances measure the same geometry as
+                    # the mesh bounds. Texture samples and rescaled distances
+                    # can admit contacts across a wider envelope.
+                    if (
+                        is_mesh_a
+                        and is_mesh_b
+                        and _mesh_can_use_geometric_culling(shape_a, scale_a, shape_sdf_index, shape_mesh_properties)
+                        and _mesh_can_use_geometric_culling(shape_b, scale_b, shape_sdf_index, shape_mesh_properties)
+                        and not _mesh_bounds_overlap(
+                            shape_transform[shape_a],
+                            shape_transform[shape_b],
+                            shape_collision_aabb_lower[shape_a],
+                            shape_collision_aabb_upper[shape_a],
+                            shape_collision_aabb_lower[shape_b],
+                            shape_collision_aabb_upper[shape_b],
+                            mesh_search_envelope(shape_gap[shape_a] + shape_gap[shape_b], data_a[3] + data_b[3]),
+                        )
+                    ):
+                        continue
+                if wp.static(speculative):
+                    if (
+                        is_mesh_a
+                        and is_mesh_b
+                        and max_speculative_extension > 0.0
+                        and collision_update_dt > 0.0
+                        and _mesh_can_use_geometric_culling(shape_a, scale_a, shape_sdf_index, shape_mesh_properties)
+                        and _mesh_can_use_geometric_culling(shape_b, scale_b, shape_sdf_index, shape_mesh_properties)
+                        and wp.length_sq(shape_angular_velocity[shape_a]) == 0.0
+                        and wp.length_sq(shape_angular_velocity[shape_b]) == 0.0
+                    ):
+                        displacement = (
+                            shape_linear_velocity[shape_a] - shape_linear_velocity[shape_b]
+                        ) * collision_update_dt
+                        clearance = mesh_search_envelope(
+                            shape_base_gap[shape_a] + shape_base_gap[shape_b], data_a[3] + data_b[3]
+                        )
+                        if wp.length_sq(displacement) > 0.0:
+                            # Either sweep direction proves separation. Trying both keeps the
+                            # result independent of shape order: a bound spanning an opening
+                            # in one mesh can still pass through the other mesh's gaps.
+                            separated = False
+                            if shape_source[shape_b] != wp.uint64(0):
+                                separated = not _mesh_sweep_may_contact(
+                                    shape_transform[shape_a],
+                                    shape_transform[shape_b],
+                                    shape_collision_aabb_lower[shape_a],
+                                    shape_collision_aabb_upper[shape_a],
+                                    shape_collision_aabb_lower[shape_b],
+                                    shape_collision_aabb_upper[shape_b],
+                                    displacement,
+                                    clearance,
+                                    shape_source[shape_b],
+                                )
+                            if not separated and shape_source[shape_a] != wp.uint64(0):
+                                separated = not _mesh_sweep_may_contact(
+                                    shape_transform[shape_b],
+                                    shape_transform[shape_a],
+                                    shape_collision_aabb_lower[shape_b],
+                                    shape_collision_aabb_upper[shape_b],
+                                    shape_collision_aabb_lower[shape_a],
+                                    shape_collision_aabb_upper[shape_a],
+                                    -displacement,
+                                    clearance,
+                                    shape_source[shape_a],
+                                )
+                            if separated:
+                                continue
                 idx = wp.atomic_add(shape_pairs_mesh_mesh_count, 0, 1)
                 if idx < shape_pairs_mesh_mesh.shape[0]:
                     shape_pairs_mesh_mesh[idx] = wp.vec2i(shape_a, shape_b)
@@ -744,7 +933,7 @@ def create_narrow_phase_primitive_kernel(
             # Mesh-plane collision (infinite plane only)
             if is_infinite_plane_a and is_mesh_b:
                 mesh_id = shape_source[shape_b]
-                if mesh_id != wp.uint64(0):
+                if mesh_id:
                     mesh_obj = wp.mesh_get(mesh_id)
                     vertex_count = mesh_obj.points.shape[0]
                     mesh_plane_idx = wp.atomic_add(shape_pairs_mesh_plane_count, 0, 1)
@@ -778,7 +967,7 @@ def create_narrow_phase_primitive_kernel(
             # Route pairs without an analytical path before allocating contact
             # storage and walking the primitive dispatch chain.
             if (
-                type_a >= GeoType.ELLIPSOID
+                (type_a >= GeoType.ELLIPSOID and not (type_a == GeoType.CYLINDER and type_b == GeoType.CYLINDER))
                 or type_b == GeoType.CONE
                 or (type_a == GeoType.CAPSULE and type_b > GeoType.CAPSULE and type_b != GeoType.CYLINDER)
             ):
@@ -1011,6 +1200,33 @@ def create_narrow_phase_primitive_kernel(
                     contact_normal = barrel_normal
 
             # -----------------------------------------------------------------
+            # Parallel straight cylinders have a shared axial interval.
+            # Leave cap, rim, tilted and coaxial cases to GJK/MPR.
+            # -----------------------------------------------------------------
+            elif type_a == GeoType.CYLINDER and is_cylinder_b and scale_a[2] == 0.0 and scale_b[2] == 0.0:
+                axis_a = wp.quat_rotate(quat_a, wp.vec3(0.0, 0.0, 1.0))
+                axis_b = wp.quat_rotate(quat_b, wp.vec3(0.0, 0.0, 1.0))
+                # Axes that share a quaternion can still differ by rounding in a rotated scene.
+                parallel = wp.length_sq(wp.cross(axis_a, axis_b))
+                if parallel <= 1.0e-12 * wp.length_sq(axis_a) * wp.length_sq(axis_b):
+                    axis = wp.normalize(axis_a)
+                    delta = pos_b - pos_a
+                    height = wp.dot(delta, axis)
+                    radial = wp.cross(axis, wp.cross(delta, axis))
+                    separation = wp.length(radial)
+                    side_gap = separation - (scale_a[0] + scale_b[0])
+                    cap_gap = wp.abs(height) - (scale_a[1] + scale_b[1])
+                    if separation > 1.0e-6 * wp.abs(height) and cap_gap < wp.min(0.0, side_gap):
+                        lo = wp.max(-scale_a[1], height - scale_b[1])
+                        hi = wp.min(scale_a[1], height + scale_b[1])
+                        contact_normal = radial / separation
+                        center = pos_a + (scale_a[0] + 0.5 * side_gap) * contact_normal
+                        contact_pos_0 = center + lo * axis
+                        contact_pos_1 = center + hi * axis
+                        contact_dist_0 = side_gap
+                        contact_dist_1 = side_gap
+
+            # -----------------------------------------------------------------
             # Sphere-Box collision (type_a=SPHERE=2, type_b=BOX=6)
             # -----------------------------------------------------------------
             elif is_sphere_a and is_box_b:
@@ -1161,6 +1377,7 @@ def create_narrow_phase_primitive_kernel(
     return narrow_phase_primitive_kernel
 
 
+@lru_cache
 def create_narrow_phase_kernel_gjk_mpr(
     external_aabb: bool,
     writer_func: Any,
@@ -1189,6 +1406,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_kernel_gjk_mpr(
         candidate_pair: wp.array[wp.vec2i],
@@ -1196,7 +1415,7 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1209,12 +1428,15 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_collision_aabb_upper: wp.array[wp.vec3],
         writer_data: Any,
         total_num_threads: int,
+        skip_warp_shared_pairs: bool,
     ):
         """
         GJK/MPR collision detection for complex convex pairs.
 
         Pairs are pre-filtered (no meshes, no hydroelastic, no simple
-        primitives) and pre-sorted by shape type.
+        primitives) and pre-sorted by shape type. With
+        ``skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
+        selected by :func:`_warp_shared_pair` instead.
         """
         tid = wp.tid()
 
@@ -1257,6 +1479,9 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             type_a = shape_types[shape_a]
             type_b = shape_types[shape_b]
+            if skip_warp_shared_pairs:
+                if _warp_shared_pair(shape_a, shape_b, shape_types, shape_source):
+                    continue
 
             # Extract shape data
             pos_a, quat_a, shape_data_a, scale_a, margin_offset_a = extract_shape_data(
@@ -1396,14 +1621,20 @@ def create_narrow_phase_kernel_gjk_mpr(
     return narrow_phase_kernel_gjk_mpr
 
 
+@lru_cache
 def create_narrow_phase_kernels_gjk_mpr_split(
     external_aabb: bool,
     writer_func: Any,
     support_func: Any = None,
     post_process_contact: Any = None,
     speculative: bool = False,
+    warp_shared: bool = True,
 ):
-    """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels."""
+    """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels.
+
+    Without ``warp_shared`` no pair is solved by a whole warp, and the
+    refine kernel compiles only the per-lane refinement.
+    """
     if support_func is None:
         support_func = support_map
     if post_process_contact is None:
@@ -1414,24 +1645,159 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
+    # Warp-cooperative solvers handle one pair per warp: the many support
+    # queries of a pair scan its hull vertices across all lanes.
+    if warp_shared:
+        warp_support = create_warp_cooperative_support(support_func)
+        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True, roll_sides=True)
+        warp_solve_mpr = create_solve_mpr(
+            warp_support,
+            _support_funcs=warp_support_funcs,
+            depth_certificate=create_solve_box_penetration,
+            _roll_sides=True,
+        )
+        warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
+    else:
+        warp_support, warp_solve_mpr, warp_solve_gjk = support_func, solve_mpr, solve_gjk
     prepare_pair = create_prepare_convex_pair(external_aabb, speculative)
     write_result = create_write_convex_query_result(
         support_func, writer_func, post_process_contact, use_precomputed_center=True
     )
-    suffix = (
-        f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}"
+
+    @wp.func
+    def lane_zero_writer(contact_data: ContactData, writer_data: Any, output_index: int):
+        # Every lane of a warp-cooperative pair builds the same contacts.
+        if _warp_lane() == 0:
+            writer_func(contact_data, writer_data, output_index)
+
+    warp_write_result = create_write_convex_query_result(
+        warp_support, lane_zero_writer, post_process_contact, use_precomputed_center=True
     )
+    suffix = f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}_{warp_shared}"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
+    cooperative_provider_type = (
+        CooperativeAcceleratedSupportMapDataProvider if accelerated_support else CooperativeSupportMapDataProvider
+    )
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mpr_{suffix}")
+    @wp.func
+    def contact_template_for(query: ConvexPairQueryData) -> tuple[ContactData, bool]:
+        """Return a pair's contact template and whether it keeps a single contact."""
+        contact_template = ContactData()
+        contact_template.radius_eff_a = query.radius_eff_a
+        contact_template.radius_eff_b = query.radius_eff_b
+        contact_template.margin_a = query.margin_a
+        contact_template.margin_b = query.margin_b
+        contact_template.shape_a = query.shape_a
+        contact_template.shape_b = query.shape_b
+        contact_template.gap_sum = query.rigid_gap
+        contact_template.sort_sub_key = 0
+        skip_multi_contact = (
+            query.type_a == GeoType.SPHERE
+            or query.type_b == GeoType.SPHERE
+            or query.type_a == GeoType.ELLIPSOID
+            or query.type_b == GeoType.ELLIPSOID
+        )
+        return contact_template, skip_multi_contact
+
+    @wp.func
+    def resolve_overlap(
+        query: ConvexPairQueryData,
+        provider: Any,
+        pending: ConvexQueryResult,
+        witnesses_valid: bool,
+        lane: int,
+    ) -> tuple[bool, wp.vec3, wp.vec3, wp.vec3, float]:
+        """Refine a queued portal overlap.
+
+        ``pending`` carries the portal result: its witnesses, or the retry
+        seed in ``point_a`` when they are invalid, and its inflated depth in
+        ``signed_distance``. With ``provider.scan_lanes`` above one, every
+        lane of the warp must call this with the same pair.
+        """
+        resolved = False
+        point_a = wp.vec3(0.0)
+        point_b = wp.vec3(0.0)
+        normal = wp.vec3(0.0)
+        signed_distance = float(0.0)
+        # Try a distance query for a near-touching invalid portal
+        # before the heavier overlap recovery.
+        separated_pair = not witnesses_valid and pending.signed_distance <= query.enlarge
+        certificate_ready = False
+        certificate_normal = wp.vec3(0.0)
+        certificate_depth = float(0.0)
+        # The box-hull certificate scans hull edges with the whole warp.
+        if wp.static(warp_shared) and provider.scan_lanes > 1 and not separated_pair:
+            certificate_ready, certificate_normal, certificate_depth = wp.static(
+                warp_solve_mpr.cooperative_certificate
+            )(
+                query.geom_a,
+                query.geom_b,
+                query.relative_orientation_b,
+                query.relative_position_b,
+                provider,
+                pending.normal,
+                lane,
+                provider.scan_lanes,
+            )
+        penetration = float(0.0)
+        if separated_pair:
+            resolved, point_a, point_b, normal, penetration = wp.static(warp_solve_mpr.separated_core)(
+                query.geom_a,
+                query.geom_b,
+                query.relative_orientation_b,
+                query.relative_position_b,
+                query.enlarge,
+                provider,
+            )
+        if not resolved:
+            seed = pending.point_a
+            if witnesses_valid:
+                seed = wp.vec3(0.0)
+            point_a, point_b, normal, penetration, resolved = wp.static(warp_solve_mpr.refine_core)(
+                query.geom_a,
+                query.geom_b,
+                query.relative_orientation_b,
+                query.relative_position_b,
+                query.enlarge,
+                provider,
+                seed,
+                pending.point_a,
+                pending.point_b,
+                pending.normal,
+                pending.signed_distance,
+                witnesses_valid,
+                certificate_ready,
+                certificate_normal,
+                certificate_depth,
+            )
+        point_a -= normal * (0.5 * query.enlarge)
+        point_b += normal * (0.5 * query.enlarge)
+        signed_distance = -penetration + query.enlarge
+        # Unresolved refinements follow the ordinary distance query.
+        if not resolved:
+            resolved = True
+            _separated, point_a, point_b, normal, signed_distance = wp.static(warp_solve_gjk.core)(
+                query.geom_a,
+                query.geom_b,
+                query.relative_orientation_b,
+                query.relative_position_b,
+                0.0,
+                provider,
+            )
+        return resolved, point_a, point_b, normal, signed_distance
+
+    kernel_module = f"narrow_phase_mpr_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_mpr_kernel(
         candidate_pair: wp.array[wp.vec2i],
         candidate_pair_count: wp.array[int],
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1453,7 +1819,15 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         num_work_items = wp.min(query_results.shape[0], wp.min(candidate_pair.shape[0], candidate_pair_count[0]))
         block_dim = wp.block_dim()
         num_blocks = total_num_threads // block_dim
+        if num_work_items >= _DENSE_GJK_PAIR_COUNT_THRESHOLD:
+            # Pack queries into full blocks while retaining enough independent
+            # blocks to hide latency on smaller queues, including one-warp
+            # blocks for accelerated support.
+            packed_blocks = wp.max(num_blocks // 4, (num_work_items + block_dim - 1) // block_dim)
+            num_blocks = wp.min(num_blocks, packed_blocks)
         block_index = tid // block_dim
+        if block_index >= num_blocks:
+            return
         lane = tid - block_index * block_dim
         items_per_block = (num_work_items + num_blocks - 1) // num_blocks
         block_start = block_index * items_per_block
@@ -1561,16 +1935,278 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             _append_work_index_compacted(needs_refine, refine_item, gjk_work_items, gjk_work_count, True)
             _append_work_index_compacted(needs_manifold, pair_index, manifold_work_items, manifold_work_count)
 
+    warp_kernel_module = f"narrow_phase_warp_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=warp_kernel_module)
+
+    @wp.kernel(enable_backward=False, module=warp_kernel_module)
+    def narrow_phase_warp_kernel(
+        candidate_pair: wp.array[wp.vec2i],
+        candidate_pair_count: wp.array[int],
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        shape_support_data: wp.array[wp.vec4i],
+        support_lut: wp.array[int],
+        support_vertex_offsets: wp.array[int],
+        support_neighbors: wp.array[int],
+        shape_gap: wp.array[float],
+        shape_collision_radius: wp.array[float],
+        shape_aabb_lower: wp.array[wp.vec3],
+        shape_aabb_upper: wp.array[wp.vec3],
+        shape_collision_aabb_lower: wp.array[wp.vec3],
+        shape_collision_aabb_upper: wp.array[wp.vec3],
+        total_num_threads: int,
+        writer_data: Any,
+    ):
+        # One pair per warp: every lane shares the pair's support scans.
+        tid = wp.tid()
+        lanes = wp.block_dim()
+        lane = tid % lanes
+        num_work_items = wp.min(candidate_pair.shape[0], candidate_pair_count[0])
+        for pair_index in range(tid / lanes, num_work_items, total_num_threads / lanes):
+            pair = candidate_pair[pair_index]
+            # The fused kernel solves the other pairs, one per thread.
+            if pair[0] < 0 or pair[1] < 0 or not _warp_shared_pair(pair[0], pair[1], shape_types, shape_source):
+                continue
+            valid, query = wp.static(prepare_pair)(
+                pair,
+                shape_types,
+                shape_data,
+                shape_transform,
+                shape_source,
+                shape_gap,
+                shape_collision_radius,
+                shape_aabb_lower,
+                shape_aabb_upper,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
+            )
+            # As in the fused kernel, a full contact buffer skips the query.
+            # Lane zero's view decides, so the whole warp takes one branch.
+            full = _warp_shuffle(int(writer_data.contact_count[0] >= writer_data.contact_max), 0)
+            if valid and full == 0:
+                provider = cooperative_provider_type()
+                provider.shape_support_data = shape_support_data
+                provider.support_neighbors = support_neighbors
+                provider.scan_lanes = lanes
+                if wp.static(accelerated_support):
+                    provider.support_lut = support_lut
+                    provider.support_vertex_offsets = support_vertex_offsets
+                point_a = wp.vec3(0.0)
+                point_b = wp.vec3(0.0)
+                normal = wp.vec3(0.0)
+                resolved = False
+                signed_distance = float(0.0)
+                collision, point_a, point_b, normal, penetration, seed, witnesses_valid = wp.static(
+                    warp_solve_mpr.portal_core
+                )(
+                    query.geom_a,
+                    query.geom_b,
+                    query.relative_orientation_b,
+                    query.relative_position_b,
+                    query.enlarge,
+                    provider,
+                    wp.vec3(0.0),
+                )
+                if collision:
+                    query.geom_a.bounds_half = _penetration_bounds_half(
+                        query.shape_a,
+                        query.type_a,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                    query.geom_b.bounds_half = _penetration_bounds_half(
+                        query.shape_b,
+                        query.type_b,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                    refine_portal = wp.static(warp_solve_mpr.needs_refine)(
+                        query.geom_a,
+                        query.geom_b,
+                        query.relative_orientation_b,
+                        query.relative_position_b,
+                        query.enlarge,
+                        penetration,
+                        witnesses_valid,
+                    )
+                    if not witnesses_valid or refine_portal:
+                        pending = ConvexQueryResult()
+                        pending.point_a = point_a
+                        pending.point_b = point_b
+                        if not witnesses_valid:
+                            pending.point_a = seed
+                        pending.normal = normal
+                        pending.signed_distance = penetration
+                        resolved, point_a, point_b, normal, signed_distance = resolve_overlap(
+                            query, provider, pending, witnesses_valid, lane
+                        )
+                    else:
+                        resolved = True
+                        half_enlarge = 0.5 * query.enlarge
+                        point_a = point_a - normal * half_enlarge
+                        point_b = point_b + normal * half_enlarge
+                        signed_distance = -penetration + query.enlarge
+                else:
+                    # Pairs whose support-plane bound clears the contact
+                    # threshold stop early and keep no contact.
+                    resolved = True
+                    _separated, point_a, point_b, normal, signed_distance = wp.static(warp_solve_gjk.core)(
+                        query.geom_a,
+                        query.geom_b,
+                        query.relative_orientation_b,
+                        query.relative_position_b,
+                        0.0,
+                        provider,
+                        max_dist=gjk_separation_cutoff(query.contact_threshold, query.position_a, query.position_b),
+                    )
+                if resolved:
+                    result = ConvexQueryResult()
+                    result.point_a = point_a
+                    result.point_b = point_b
+                    result.normal = normal
+                    result.signed_distance = signed_distance
+                    contact_template, skip_multi_contact = contact_template_for(query)
+                    # As in the fused kernel, the writer's gap check decides
+                    # whether a single contact beyond the threshold is kept.
+                    skip_multi_contact = skip_multi_contact or signed_distance > query.contact_threshold
+                    wp.static(warp_write_result)(
+                        query.geom_a,
+                        query.geom_b,
+                        query.orientation_a,
+                        query.orientation_b,
+                        query.position_a,
+                        query.position_b,
+                        query.relative_orientation_b,
+                        query.relative_position_b,
+                        result,
+                        provider,
+                        skip_multi_contact,
+                        writer_data,
+                        contact_template,
+                    )
+
+    def create_solve_queued_pair(refine_overlap: bool):
+        @wp.func
+        def solve_queued_pair(
+            pair_index: int,
+            witnesses_valid: bool,
+            lane: int,
+            lanes: int,
+            candidate_pair: wp.array[wp.vec2i],
+            shape_types: wp.array[int],
+            shape_data: wp.array[wp.vec4],
+            shape_transform: wp.array[wp.transform],
+            shape_source: wp.array[wp.handle],
+            shape_support_data: wp.array[wp.vec4i],
+            support_lut: wp.array[int],
+            support_vertex_offsets: wp.array[int],
+            support_neighbors: wp.array[int],
+            shape_gap: wp.array[float],
+            shape_collision_radius: wp.array[float],
+            shape_aabb_lower: wp.array[wp.vec3],
+            shape_aabb_upper: wp.array[wp.vec3],
+            shape_collision_aabb_lower: wp.array[wp.vec3],
+            shape_collision_aabb_upper: wp.array[wp.vec3],
+            query_results: wp.array[ConvexQueryResult],
+            manifold_work_items: wp.array[int],
+            manifold_work_count: wp.array[int],
+        ):
+            """Solve a queued distance query or overlap refinement and queue its manifold.
+
+            ``lanes`` warp lanes share the refinement's hull scans; each of
+            them calls this with the same pair.
+            """
+            valid, query = wp.static(prepare_pair)(
+                candidate_pair[pair_index],
+                shape_types,
+                shape_data,
+                shape_transform,
+                shape_source,
+                shape_gap,
+                shape_collision_radius,
+                shape_aabb_lower,
+                shape_aabb_upper,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
+            )
+            needs_manifold = False
+            if valid:
+                provider = cooperative_provider_type()
+                provider.shape_support_data = shape_support_data
+                provider.support_neighbors = support_neighbors
+                provider.scan_lanes = lanes
+                if query.type_a != GeoType.PLANE and query.type_b != GeoType.PLANE:
+                    query.geom_a.bounds_half = _penetration_bounds_half(
+                        query.shape_a,
+                        query.type_a,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                    query.geom_b.bounds_half = _penetration_bounds_half(
+                        query.shape_b,
+                        query.type_b,
+                        shape_data,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                    )
+                if wp.static(accelerated_support):
+                    provider.support_lut = support_lut
+                    provider.support_vertex_offsets = support_vertex_offsets
+                resolved = False
+                point_a = wp.vec3(0.0)
+                point_b = wp.vec3(0.0)
+                normal = wp.vec3(0.0)
+                signed_distance = float(0.0)
+                if wp.static(refine_overlap):
+                    resolved, point_a, point_b, normal, signed_distance = resolve_overlap(
+                        query, provider, query_results[pair_index], witnesses_valid, lane
+                    )
+                else:
+                    resolved = True
+                    _separated, point_a, point_b, normal, signed_distance = wp.static(solve_gjk.core)(
+                        query.geom_a,
+                        query.geom_b,
+                        query.relative_orientation_b,
+                        query.relative_position_b,
+                        0.0,
+                        provider,
+                    )
+                if resolved and signed_distance <= query.contact_threshold and lane == 0:
+                    result = ConvexQueryResult()
+                    result.point_a = point_a
+                    result.point_b = point_b
+                    result.normal = normal
+                    result.signed_distance = signed_distance
+                    query_results[pair_index] = result
+                    needs_manifold = True
+            _append_work_index_compacted(needs_manifold, pair_index, manifold_work_items, manifold_work_count)
+
+        return solve_queued_pair
+
+    solve_queued_distance = create_solve_queued_pair(False)
+    refine_queued_pair = create_solve_queued_pair(True)
+
     def create_distance_kernel(refine_overlap: bool):
+        shared_pairs_per_warp = (
+            _REFINE_ACCELERATED_PAIRS_PER_WARP if accelerated_support else _REFINE_SHARED_PAIRS_PER_WARP
+        )
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
-        @wp.kernel(enable_backward=False, module=f"narrow_phase_gjk_{suffix}_{refine_overlap}")
+        kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
+        wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+        @wp.kernel(enable_backward=False, module=kernel_module)
         def narrow_phase_gjk_kernel(
             candidate_pair: wp.array[wp.vec2i],
             shape_types: wp.array[int],
             shape_data: wp.array[wp.vec4],
             shape_transform: wp.array[wp.transform],
-            shape_source: wp.array[wp.uint64],
+            shape_source: wp.array[wp.handle],
             shape_support_data: wp.array[wp.vec4i],
             support_lut: wp.array[int],
             support_vertex_offsets: wp.array[int],
@@ -1592,162 +2228,128 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             # Separated queries fill the front of the queue and overlap
             # refinements the back.
             num_distance = wp.min(gjk_work_items.shape[0], gjk_work_count[0])
-            num_work_items = num_distance
-            # Large accelerated hulls benefit from a cooperative certificate.
-            # Keep small exhaustive-support pairs independent across lanes so
-            # dense refinement queues retain their full pair parallelism.
-            lane = int(0)
-            first = tid
-            stride = total_num_threads
-            if wp.static(refine_overlap):
+            if wp.static(not refine_overlap):
+                for work_index in range(tid, num_distance, total_num_threads):
+                    solve_queued_distance(
+                        gjk_work_items[work_index],
+                        False,
+                        0,
+                        1,
+                        candidate_pair,
+                        shape_types,
+                        shape_data,
+                        shape_transform,
+                        shape_source,
+                        shape_support_data,
+                        support_lut,
+                        support_vertex_offsets,
+                        support_neighbors,
+                        shape_gap,
+                        shape_collision_radius,
+                        shape_aabb_lower,
+                        shape_aabb_upper,
+                        shape_collision_aabb_lower,
+                        shape_collision_aabb_upper,
+                        query_results,
+                        manifold_work_items,
+                        manifold_work_count,
+                    )
+            else:
+                # A refinement is a long serial chain of support queries, and
+                # refinements diverge from each other. A short queue leaves
+                # most lanes idle, so each warp (a one-warp block) takes a
+                # group of queued refinements, sized to spread the queue over
+                # all warps with at most one per lane. The whole warp solves
+                # the group's pairs with a warp-sized hull (see
+                # _warp_sized_hull) one by one, sharing every hull query; then each lane solves its own other pair.
+                # Sharing repeats all other work on every lane, so a long
+                # queue, more than shared_pairs_per_warp per warp,
+                # takes 32 pairs per warp, one per lane. One call serves all
+                # cases, so the refinement code is compiled once.
                 num_work_items = wp.min(gjk_work_items.shape[0] - num_distance, gjk_work_count[1])
-                if wp.static(accelerated_support):
-                    lane = tid % wp.block_dim()
-                    first = tid / wp.block_dim()
-                    stride = total_num_threads / wp.block_dim()
-            for work_index in range(first, num_work_items, stride):
-                pair_index = gjk_work_items[work_index]
-                witnesses_valid = False
-                if wp.static(refine_overlap):
-                    pair_index = gjk_work_items[gjk_work_items.shape[0] - 1 - work_index]
-                    # Negative entries mark valid witnesses awaiting certification.
-                    if pair_index < 0:
-                        pair_index = -1 - pair_index
-                        witnesses_valid = True
-                valid, query = wp.static(prepare_pair)(
-                    candidate_pair[pair_index],
-                    shape_types,
-                    shape_data,
-                    shape_transform,
-                    shape_source,
-                    shape_gap,
-                    shape_collision_radius,
-                    shape_aabb_lower,
-                    shape_aabb_upper,
-                    shape_collision_aabb_lower,
-                    shape_collision_aabb_upper,
-                )
-                needs_manifold = False
-                if valid:
-                    provider = provider_type()
-                    provider.shape_support_data = shape_support_data
-                    provider.support_neighbors = support_neighbors
-                    if query.type_a != GeoType.PLANE and query.type_b != GeoType.PLANE:
-                        query.geom_a.bounds_half = _penetration_bounds_half(
-                            query.shape_a,
-                            query.type_a,
-                            shape_data,
-                            shape_collision_aabb_lower,
-                            shape_collision_aabb_upper,
+                lane = tid % _WARP_PAIR_BLOCK_DIM
+                num_warps = total_num_threads / _WARP_PAIR_BLOCK_DIM
+                shared = wp.static(warp_shared) and num_work_items <= wp.static(shared_pairs_per_warp) * num_warps
+                group_size = _WARP_PAIR_BLOCK_DIM
+                if shared:
+                    group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
+                group_start = (tid / _WARP_PAIR_BLOCK_DIM) * group_size
+                for group in range(group_start, num_work_items, num_warps * group_size):
+                    own_pair = int(-1)
+                    own_witnesses = int(0)
+                    own_hull = int(0)
+                    if lane < group_size and group + lane < num_work_items:
+                        own_pair = gjk_work_items[gjk_work_items.shape[0] - 1 - group - lane]
+                        # Negative entries mark valid witnesses awaiting certification.
+                        if own_pair < 0:
+                            own_pair = -1 - own_pair
+                            own_witnesses = 1
+                        pair = candidate_pair[own_pair]
+                        # A queued plane pair needs a full refinement too.
+                        hull = _warp_sized_hull(pair[0], shape_types, shape_source) or _warp_sized_hull(
+                            pair[1], shape_types, shape_source
                         )
-                        query.geom_b.bounds_half = _penetration_bounds_half(
-                            query.shape_b,
-                            query.type_b,
-                            shape_data,
-                            shape_collision_aabb_lower,
-                            shape_collision_aabb_upper,
-                        )
-                    if wp.static(accelerated_support):
-                        provider.support_lut = support_lut
-                        provider.support_vertex_offsets = support_vertex_offsets
-                    resolved = False
-                    point_a = wp.vec3(0.0)
-                    point_b = wp.vec3(0.0)
-                    normal = wp.vec3(0.0)
-                    signed_distance = float(0.0)
-                    if wp.static(refine_overlap):
-                        pending = query_results[pair_index]
-                        # Try a distance query for a near-touching invalid portal
-                        # before the heavier overlap recovery.
-                        separated_pair = not witnesses_valid and pending.signed_distance <= query.enlarge
-                        certificate_ready = False
-                        certificate_normal = wp.vec3(0.0)
-                        certificate_depth = float(0.0)
-                        if wp.static(accelerated_support):
-                            if not separated_pair:
-                                certificate_ready, certificate_normal, certificate_depth = wp.static(
-                                    solve_mpr.cooperative_certificate
-                                )(
-                                    query.geom_a,
-                                    query.geom_b,
-                                    query.relative_orientation_b,
-                                    query.relative_position_b,
-                                    provider,
-                                    pending.normal,
-                                    lane,
-                                    wp.block_dim(),
-                                )
-                        if lane == 0:
-                            penetration = float(0.0)
-                            if separated_pair:
-                                resolved, point_a, point_b, normal, penetration = wp.static(solve_mpr.separated_core)(
-                                    query.geom_a,
-                                    query.geom_b,
-                                    query.relative_orientation_b,
-                                    query.relative_position_b,
-                                    query.enlarge,
-                                    provider,
-                                )
-                            if not resolved:
-                                seed = pending.point_a
-                                if witnesses_valid:
-                                    seed = wp.vec3(0.0)
-                                point_a, point_b, normal, penetration, resolved = wp.static(solve_mpr.refine_core)(
-                                    query.geom_a,
-                                    query.geom_b,
-                                    query.relative_orientation_b,
-                                    query.relative_position_b,
-                                    query.enlarge,
-                                    provider,
-                                    seed,
-                                    pending.point_a,
-                                    pending.point_b,
-                                    pending.normal,
-                                    pending.signed_distance,
-                                    witnesses_valid,
-                                    certificate_ready,
-                                    certificate_normal,
-                                    certificate_depth,
-                                )
-                            point_a -= normal * (0.5 * query.enlarge)
-                            point_b += normal * (0.5 * query.enlarge)
-                            signed_distance = -penetration + query.enlarge
-                        else:
-                            resolved = True
-                            signed_distance = 1.0e30
-                    # Unresolved refinements follow the ordinary distance query.
-                    if not resolved:
-                        resolved = True
-                        _separated, point_a, point_b, normal, signed_distance = wp.static(solve_gjk.core)(
-                            query.geom_a,
-                            query.geom_b,
-                            query.relative_orientation_b,
-                            query.relative_position_b,
-                            0.0,
-                            provider,
-                        )
-                    if resolved and signed_distance <= query.contact_threshold:
-                        result = ConvexQueryResult()
-                        result.point_a = point_a
-                        result.point_b = point_b
-                        result.normal = normal
-                        result.signed_distance = signed_distance
-                        query_results[pair_index] = result
-                        needs_manifold = True
-                _append_work_index_compacted(needs_manifold, pair_index, manifold_work_items, manifold_work_count)
+                        if wp.static(warp_shared) and shared and hull:
+                            own_hull = 1
+                    hull_lanes = _warp_ballot(own_hull)
+                    # Steps 0-31 solve the hull pair of that lane with the
+                    # whole warp; the last step solves each lane's own pair.
+                    # Without warp sharing only the last step remains.
+                    for step in range(wp.static(0 if warp_shared else _WARP_PAIR_BLOCK_DIM), _WARP_PAIR_BLOCK_DIM + 1):
+                        pair_index = int(-1)
+                        witnesses_valid = False
+                        scan_lane = int(0)
+                        scan_lanes = int(1)
+                        if step < _WARP_PAIR_BLOCK_DIM:
+                            if ((hull_lanes >> step) & 1) != 0:
+                                pair_index = _warp_shuffle(own_pair, step)
+                                witnesses_valid = _warp_shuffle(own_witnesses, step) != 0
+                                scan_lane = lane
+                                scan_lanes = _WARP_PAIR_BLOCK_DIM
+                        elif own_hull == 0:
+                            pair_index = own_pair
+                            witnesses_valid = own_witnesses != 0
+                        if pair_index >= 0:
+                            refine_queued_pair(
+                                pair_index,
+                                witnesses_valid,
+                                scan_lane,
+                                scan_lanes,
+                                candidate_pair,
+                                shape_types,
+                                shape_data,
+                                shape_transform,
+                                shape_source,
+                                shape_support_data,
+                                support_lut,
+                                support_vertex_offsets,
+                                support_neighbors,
+                                shape_gap,
+                                shape_collision_radius,
+                                shape_aabb_lower,
+                                shape_aabb_upper,
+                                shape_collision_aabb_lower,
+                                shape_collision_aabb_upper,
+                                query_results,
+                                manifold_work_items,
+                                manifold_work_count,
+                            )
 
         return narrow_phase_gjk_kernel
 
     narrow_phase_gjk_kernel = create_distance_kernel(False)
     narrow_phase_refine_kernel = create_distance_kernel(True)
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_manifold_{suffix}")
+    kernel_module = f"narrow_phase_manifold_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_manifold_kernel(
         candidate_pair: wp.array[wp.vec2i],
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1784,21 +2386,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             if not valid:
                 continue
 
-            contact_template = ContactData()
-            contact_template.radius_eff_a = query.radius_eff_a
-            contact_template.radius_eff_b = query.radius_eff_b
-            contact_template.margin_a = query.margin_a
-            contact_template.margin_b = query.margin_b
-            contact_template.shape_a = query.shape_a
-            contact_template.shape_b = query.shape_b
-            contact_template.gap_sum = query.rigid_gap
-            contact_template.sort_sub_key = 0
-            skip_multi_contact = (
-                query.type_a == GeoType.SPHERE
-                or query.type_b == GeoType.SPHERE
-                or query.type_a == GeoType.ELLIPSOID
-                or query.type_b == GeoType.ELLIPSOID
-            )
+            contact_template, skip_multi_contact = contact_template_for(query)
             provider = provider_type()
             provider.shape_support_data = shape_support_data
             provider.support_neighbors = support_neighbors
@@ -1821,7 +2409,67 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 contact_template,
             )
 
-    return narrow_phase_mpr_kernel, narrow_phase_gjk_kernel, narrow_phase_refine_kernel, narrow_phase_manifold_kernel
+    return (
+        narrow_phase_mpr_kernel,
+        narrow_phase_gjk_kernel,
+        narrow_phase_refine_kernel,
+        narrow_phase_manifold_kernel,
+        narrow_phase_warp_kernel,
+    )
+
+
+@lru_cache
+def create_prepare_heightfield_recovery_kernel(accelerated: bool):
+    """Create the query that caches one recovery direction per heightfield/convex pair."""
+    support = support_map_accelerated if accelerated else support_map
+    provider_type = AcceleratedSupportMapDataProvider if accelerated else SupportMapDataProvider
+    prepare = create_heightfield_recovery_prepare(support)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def prepare_heightfield_recovery_kernel(
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        shape_support_data: wp.array[wp.vec4i],
+        support_lut: wp.array[int],
+        support_vertex_offsets: wp.array[int],
+        support_neighbors: wp.array[int],
+        shape_interior_point: wp.array[wp.vec3],
+        shape_heightfield_index: wp.array[int],
+        heightfield_data: wp.array[HeightfieldData],
+        elevations: wp.array[float],
+        pairs: wp.array[wp.vec2i],
+        pair_count: wp.array[int],
+        recovery: wp.array[HeightfieldRecovery],
+        total_threads: int,
+    ):
+        for i in range(wp.tid(), wp.min(pair_count[0], pairs.shape[0]), total_threads):
+            pair = pairs[i]
+            if shape_types[pair[0]] != GeoType.HFIELD:
+                continue
+            position, rotation, shape, _scale, _margin = extract_shape_data(
+                pair[1], shape_transform, shape_types, shape_data, shape_source
+            )
+            if shape.shape_type == GeoType.CONVEX_MESH:
+                shape.center = shape_interior_point[pair[1]]
+            provider = provider_type()
+            provider.shape_support_data = shape_support_data
+            provider.support_neighbors = support_neighbors
+            if wp.static(accelerated):
+                provider.support_lut = support_lut
+                provider.support_vertex_offsets = support_vertex_offsets
+            recovery[i] = wp.static(prepare)(
+                shape,
+                heightfield_data[shape_heightfield_index[pair[0]]],
+                elevations,
+                shape_transform[pair[0]],
+                position,
+                rotation,
+                provider,
+            )
+
+    return prepare_heightfield_recovery_kernel
 
 
 @wp.kernel(enable_backward=False)
@@ -1841,6 +2489,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
     # outputs
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
+    triangle_pair_indices: wp.array[int],
 ):
     """Find heightfield triangles that overlap with a convex shape, one pair per thread.
 
@@ -1866,6 +2515,8 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
             triangle_pairs_count,
             # A plane's cached local AABB does not bound its surface.
             shape_types[pair[1]] != GeoType.PLANE,
+            i,
+            triangle_pair_indices,
         )
 
 
@@ -1873,7 +2524,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
 def compute_shape_interior_points_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     # outputs
     shape_interior_point: wp.array[wp.vec3],
 ):
@@ -1890,20 +2541,26 @@ def compute_shape_interior_points_kernel(
     shape_interior_point[shape] = point
 
 
-def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
+@lru_cache
+def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool = False):
     """Create the mesh/heightfield-vs-convex midphase kernel.
 
-    The wide kernel (``narrow_ratio == 0``) runs a tile block per query while
-    there are at most as many queries as blocks. Beyond that, BVH traversal
-    latency bounds the midphase, and a narrow kernel launched with
-    ``narrow_ratio`` times as many one-warp blocks runs instead.
+    Use a wide block per query for short queues. When the narrow launch
+    has a warp for every pair, it processes the full queue directly.
+    For longer queues, one thread starts each query and the warp kernel
+    processes only the heavy queries deferred by those threads.
+    Heightfield-only scenes have no deferred kernel.
     """
+    per_thread = narrow_ratio > 0 and not deferred
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mesh_overlaps_{narrow_ratio}")
+    kernel_module = f"narrow_phase_mesh_overlaps_{narrow_ratio}_{int(deferred)}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_find_mesh_triangle_overlaps_kernel(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],  # Per-shape contact gaps
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_collision_radius: wp.array[float],
@@ -1916,9 +2573,13 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
         total_num_threads: int,
+        # Mesh pair indices the per-thread kernel leaves for the deferred kernel
+        deferred_pairs: wp.array[int],
+        deferred_pairs_count: wp.array[int],
         # outputs
         triangle_pairs: wp.array[wp.vec3i],  # (shape_a, shape_b, triangle_idx)
         triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
     ):
         """Find triangles that overlap with a convex shape for mesh and heightfield pairs.
 
@@ -1929,18 +2590,31 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
         Outputs triples of ``(mesh_or_hfield_shape, other_shape, triangle_idx)``.
         """
         tid, j = wp.tid()
+        stride = total_num_threads
+        if wp.static(per_thread):
+            tid = tid * wp.block_dim() + j
+            stride = total_num_threads * wp.block_dim()
 
         num_mesh_pairs = shape_pairs_mesh_count[0]
+        use_deferred_pairs = num_mesh_pairs > total_num_threads
         if wp.static(narrow_ratio == 0):
-            # The wide GPU launch gives each query a block; past one query per
-            # block, the narrow launch takes over all of them.
             if wp.block_dim() > _MIDPHASE_NARROW_TILE_SIZE and num_mesh_pairs > total_num_threads:
                 return
-        elif num_mesh_pairs <= total_num_threads // narrow_ratio:
-            return
+        else:
+            if num_mesh_pairs <= total_num_threads // narrow_ratio:
+                return
+            # When each pair has its own warp, skip the preliminary serial walk.
+            if wp.static(deferred):
+                if use_deferred_pairs:
+                    num_mesh_pairs = wp.min(deferred_pairs_count[0], deferred_pairs.shape[0])
+            elif deferred_pairs.shape[0] > 0 and not use_deferred_pairs:
+                return
 
-        # Strided loop over mesh pairs
-        for i in range(tid, num_mesh_pairs, total_num_threads):
+        for k in range(tid, num_mesh_pairs, stride):
+            i = k
+            if wp.static(deferred):
+                if use_deferred_pairs:
+                    i = deferred_pairs[k]
             pair = shape_pairs_mesh[i]
             shape_a = pair[0]
             shape_b = pair[1]
@@ -1954,7 +2628,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
             # -----------------------------------------------------------------
             if type_a == GeoType.HFIELD:
                 # Only run on j==0; the j dimension is for tiled BVH queries (mesh only).
-                if j != 0:
+                if j != 0 and not wp.static(per_thread):
                     continue
                 hfd = heightfield_data[shape_heightfield_index[shape_a]]
                 heightfield_vs_convex_midphase(
@@ -1971,6 +2645,8 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                     triangle_pairs_count,
                     # A plane's cached local AABB does not bound its surface.
                     type_b != GeoType.PLANE,
+                    i,
+                    triangle_pair_indices,
                 )
                 continue
 
@@ -1990,9 +2666,9 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 # Mesh-mesh collision not supported in this path
                 continue
 
-            # Get mesh BVH ID and mesh transform
+            # Skip shapes without a backing mesh.
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             # Get mesh world transform
@@ -2010,22 +2686,41 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
             margin_mesh = shape_data[mesh_shape][3]
             contact_threshold = gap_sum + margin_non_mesh + margin_mesh
 
-            # Call mesh_vs_convex_midphase with the shape_data and pair contact threshold.
-            mesh_vs_convex_midphase(
-                j,
-                mesh_shape,
-                non_mesh_shape,
-                X_mesh_ws,
-                X_ws,
-                mesh_id,
-                shape_types,
-                shape_data,
-                shape_source,
-                contact_threshold,
-                shape_interior_point[non_mesh_shape],
-                triangle_pairs,
-                triangle_pairs_count,
-            )
+            if wp.static(per_thread):
+                if mesh_vs_convex_midphase_thread(
+                    mesh_shape,
+                    non_mesh_shape,
+                    X_mesh_ws,
+                    X_ws,
+                    mesh_id,
+                    shape_types,
+                    shape_data,
+                    shape_source,
+                    contact_threshold,
+                    shape_interior_point[non_mesh_shape],
+                    triangle_pairs,
+                    triangle_pairs_count,
+                ):
+                    slot = wp.atomic_add(deferred_pairs_count, 0, 1)
+                    if slot < deferred_pairs.shape[0]:
+                        deferred_pairs[slot] = i
+            else:
+                # Call mesh_vs_convex_midphase with the shape_data and pair contact threshold.
+                mesh_vs_convex_midphase(
+                    j,
+                    mesh_shape,
+                    non_mesh_shape,
+                    X_mesh_ws,
+                    X_ws,
+                    mesh_id,
+                    shape_types,
+                    shape_data,
+                    shape_source,
+                    contact_threshold,
+                    shape_interior_point[non_mesh_shape],
+                    triangle_pairs,
+                    triangle_pairs_count,
+                )
 
     return narrow_phase_find_mesh_triangle_overlaps_kernel
 
@@ -2033,6 +2728,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
 narrow_phase_find_mesh_triangle_overlaps_kernel = _create_find_mesh_triangle_overlaps_kernel(0)
 
 
+@lru_cache
 def create_narrow_phase_process_mesh_triangle_contacts_kernel(
     writer_func: Any,
     convex_support_acceleration: bool = False,
@@ -2045,14 +2741,18 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         support_func=support_func,
         use_precomputed_center=True,
         penetration_refiner=create_triangle_prism_penetration_refiner(support_func),
+        resolve_triangle_seams=True,
     )
+    recover_heightfield = create_heightfield_recovery(support_func, writer_func)
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_triangle_contacts_kernel(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -2064,6 +2764,8 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         heightfield_elevations: wp.array[wp.float32],
         triangle_pairs: wp.array[wp.vec3i],
         triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
+        heightfield_recovery: wp.array[HeightfieldRecovery],
         writer_data: Any,
         total_num_threads: int,
     ):
@@ -2099,6 +2801,9 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
                 mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
                 X_ws_a = shape_transform[shape_a]
                 shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+                shape_data_a.smooth_edges = triangle_smooth_edges(
+                    shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
+                )
 
             # Extract shape B data
             pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
@@ -2137,6 +2842,24 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
             if wp.static(convex_support_acceleration):
                 data_provider.support_lut = support_lut
                 data_provider.support_vertex_offsets = support_vertex_offsets
+            if type_a == GeoType.HFIELD and wp.static(recover_heightfield)(
+                shape_data_a,
+                shape_data_b,
+                hfd,
+                heightfield_elevations,
+                X_ws_a,
+                pos_a,
+                pos_b,
+                quat_b,
+                triple,
+                heightfield_recovery[triangle_pair_indices[i]],
+                margin_offset_a,
+                margin_offset_b,
+                gap_sum,
+                data_provider,
+                writer_data,
+            ):
+                continue
             wp.static(compute_contacts)(
                 shape_data_a,
                 shape_data_b,
@@ -2161,9 +2884,10 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
 def compute_mesh_plane_vert_counts(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
+    minimum_vertices_per_block: wp.array[wp.int32],
     vert_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
 ):
     """Compute per-pair vertex counts in parallel for mesh-plane pairs.
@@ -2177,25 +2901,28 @@ def compute_mesh_plane_vert_counts(
         mesh_shape = pair[0]
         mesh_id = shape_source[mesh_shape]
         pair_verts = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        if mesh_id != wp.uint64(0):
+        if mesh_id:
             pair_verts = wp.mesh_get(mesh_id).points.shape[0]
+        minimum_vertices_per_block[i] = 256
         vert_counts[i] = wp.int32(pair_verts)
-        wp.atomic_add(total_vert_count, 0, pair_verts)
+        wp.atomic_add(total_vert_count, 0, wp.int64(pair_verts))
 
 
 def compute_mesh_plane_block_offsets_scan(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
+    scan_scratch: wp.array[wp.int64],
+    scan_total: wp.array[int],
     device: str | None = None,
     record_tape: bool = True,
 ):
-    """Compute mesh-plane block offsets using parallel kernels and array_scan."""
+    """Compute mesh-plane block offsets using parallel kernels and an allocation-free scan."""
     n = block_counts.shape[0]
     launch_threads = min(n, total_num_threads)
     # Step 1: compute per-pair vertex counts in parallel
@@ -2206,6 +2933,7 @@ def compute_mesh_plane_block_offsets_scan(
             shape_pairs_mesh_plane,
             shape_pairs_mesh_plane_count,
             shape_source,
+            block_offsets,  # temporary per-pair work budgets until the final scan
             block_counts,  # reuse as temp storage for vert counts
             total_vert_count,
             launch_threads,
@@ -2220,19 +2948,33 @@ def compute_mesh_plane_block_offsets_scan(
         inputs=[
             total_vert_count,
             block_counts,  # still holds vert counts
+            block_offsets,  # unchanged mesh-plane budget of 256 vertices per block
             shape_pairs_mesh_plane_count,
             shape_pairs_mesh_plane.shape[0],
             target_blocks,
-            block_offsets,  # reuse as temp for block counts
+            block_counts,  # each pair's block count replaces its vert count
             launch_threads,
         ],
         device=device,
         record_tape=record_tape,
     )
     # Step 3: exclusive scan of block counts → block_offsets
-    wp.utils.array_scan(block_offsets, block_offsets, inclusive=False)
+    scan_block_counts(
+        shape_pairs_mesh_plane_count, block_counts, block_offsets, scan_scratch, scan_total, device, record_tape
+    )
 
 
+@wp.func
+def _plane_in_mesh_space(
+    mesh_pose: wp.transform, plane_origin: wp.vec3, plane_normal: wp.vec3, mesh_scale: wp.vec3
+) -> tuple[wp.vec3, float]:
+    """Express the world-space signed distance in unscaled mesh coordinates."""
+    normal = wp.quat_rotate_inv(wp.transform_get_rotation(mesh_pose), plane_normal)
+    offset = wp.dot(wp.transform_get_translation(mesh_pose) - plane_origin, plane_normal)
+    return wp.cw_mul(normal, mesh_scale), offset
+
+
+@lru_cache
 def create_narrow_phase_process_mesh_plane_contacts_kernel(
     writer_func: Any,
     reduce_contacts: bool = False,
@@ -2249,11 +2991,13 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     """
     _module = f"narrow_phase_mesh_plane_{writer_func.__name__}_{reduce_contacts}"
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],  # Unused but kept for API compatibility
         _shape_collision_aabb_upper: wp.array[wp.vec3],  # Unused but kept for API compatibility
@@ -2280,7 +3024,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -2291,7 +3035,6 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get plane world transform
             X_plane_ws = shape_transform[plane_shape]
-            X_plane_sw = wp.transform_inverse(X_plane_ws)
 
             # Get plane normal in world space (plane normal is along local +Z, pointing upward)
             plane_normal = wp.transform_vector(X_plane_ws, wp.vec3(0.0, 0.0, 1.0))
@@ -2299,6 +3042,9 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
             # Get mesh scale
             scale_data = shape_data[mesh_shape]
             mesh_scale = wp.vec3(scale_data[0], scale_data[1], scale_data[2])
+            local_normal, local_offset = _plane_in_mesh_space(
+                X_mesh_ws, wp.transform_get_translation(X_plane_ws), plane_normal, mesh_scale
+            )
 
             # Extract per-shape margin offsets (stored in shape_data.w)
             margin_offset_mesh = shape_data[mesh_shape][3]
@@ -2313,23 +3059,11 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
             # Strided loop over vertices across all threads in the launch
             total_num_threads = total_num_blocks * wp.block_dim()
             for vertex_idx in range(tid, num_vertices, total_num_threads):
-                # Get vertex position in mesh local space and transform to world space
-                vertex_local = wp.cw_mul(mesh_obj.points[vertex_idx], mesh_scale)
-                vertex_world = wp.transform_point(X_mesh_ws, vertex_local)
-
-                # Project vertex onto plane to get closest point
-                vertex_in_plane_space = wp.transform_point(X_plane_sw, vertex_world)
-                point_on_plane_local = wp.vec3(vertex_in_plane_space[0], vertex_in_plane_space[1], 0.0)
-                point_on_plane = wp.transform_point(X_plane_ws, point_on_plane_local)
-
-                # Compute distance
-                diff = vertex_world - point_on_plane
-                distance = wp.dot(diff, plane_normal)
-
-                # Check if this vertex generates a contact
+                vertex = mesh_obj.points[vertex_idx]
+                distance = wp.dot(vertex, local_normal) + local_offset
                 if distance < gap_sum + total_margin_offset:
-                    # Contact position is the midpoint
-                    contact_pos = (vertex_world + point_on_plane) * 0.5
+                    vertex_world = wp.transform_point(X_mesh_ws, wp.cw_mul(vertex, mesh_scale))
+                    contact_pos = vertex_world - 0.5 * distance * plane_normal
 
                     # Normal points from mesh to plane (negate plane normal since plane normal points up/away from plane)
                     contact_normal = -plane_normal
@@ -2355,11 +3089,13 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     if not reduce_contacts:
         return narrow_phase_process_mesh_plane_contacts_kernel
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],
         _shape_collision_aabb_upper: wp.array[wp.vec3],
@@ -2386,16 +3122,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
         # Grid stride loop over (pair, sub-block) combos for multi-block load balancing.
         for combo_idx in range(block_id, total_combos, total_num_blocks):
-            # Binary search block_offsets to find the pair for this block
-            lo = int(0)
-            hi = int(pair_count)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if block_offsets[mid + 1] <= combo_idx:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            pair_idx = int(lo)
+            pair_idx = mesh_pair_for_block(block_offsets, pair_count, total_combos, combo_idx)
             pair_block_start = block_offsets[pair_idx]
             block_in_pair = combo_idx - pair_block_start
             blocks_for_pair = block_offsets[pair_idx + 1] - pair_block_start
@@ -2407,7 +3134,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -2423,7 +3150,6 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get plane world transform
             X_plane_ws = shape_transform[plane_shape]
-            X_plane_sw = wp.transform_inverse(X_plane_ws)
 
             # Get plane normal in world space (plane normal is along local +Z)
             plane_normal = wp.transform_vector(X_plane_ws, wp.vec3(0.0, 0.0, 1.0))
@@ -2431,6 +3157,9 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
             # Get mesh scale
             scale_data = shape_data[mesh_shape]
             mesh_scale = wp.vec3(scale_data[0], scale_data[1], scale_data[2])
+            local_normal, local_offset = _plane_in_mesh_space(
+                X_mesh_ws, wp.transform_get_translation(X_plane_ws), plane_normal, mesh_scale
+            )
 
             # Extract per-shape margin offsets (stored in shape_data.w)
             margin_offset_mesh = scale_data[3]
@@ -2445,23 +3174,11 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
             # Process this block's chunk of vertices — write contacts directly
             # to the global reducer buffer (no per-block shared memory reduction).
             for vertex_idx in range(vert_start + t, vert_end, wp.block_dim()):
-                # Get vertex position in mesh local space and transform to world space
-                vertex_local = wp.cw_mul(mesh_obj.points[vertex_idx], mesh_scale)
-                vertex_world = wp.transform_point(X_mesh_ws, vertex_local)
-
-                # Project vertex onto plane to get closest point
-                vertex_in_plane_space = wp.transform_point(X_plane_sw, vertex_world)
-                point_on_plane_local = wp.vec3(vertex_in_plane_space[0], vertex_in_plane_space[1], 0.0)
-                point_on_plane = wp.transform_point(X_plane_ws, point_on_plane_local)
-
-                # Compute distance
-                diff = vertex_world - point_on_plane
-                distance = wp.dot(diff, plane_normal)
-
-                # Check if this vertex generates a contact
+                vertex = mesh_obj.points[vertex_idx]
+                distance = wp.dot(vertex, local_normal) + local_offset
                 if distance < gap_sum + total_margin_offset:
-                    # Contact position is the midpoint
-                    contact_pos = (vertex_world + point_on_plane) * 0.5
+                    vertex_world = wp.transform_point(X_mesh_ws, wp.cw_mul(vertex, mesh_scale))
+                    contact_pos = vertex_world - 0.5 * distance * plane_normal
 
                     # Normal points from mesh to plane
                     contact_normal = -plane_normal
@@ -2648,6 +3365,9 @@ class NarrowPhase:
     """
 
     _tetrahedron_separation = False
+    _mesh_only = False
+    # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
+    _warp_shared_pairs = True
 
     def __init__(
         self,
@@ -2674,13 +3394,18 @@ class NarrowPhase:
         mesh_sdf_texture_only: bool = False,
         mesh_sdf_identity_scale_only: bool = False,
         sdf_texture_paired_samples: bool = True,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         contact_max: int | None = None,
         verify_buffers: bool = True,
         contact_reduction_hashtable_size_factor: float = 0.25,
         speculative: bool = False,
         contact_writer_supports_speculative: bool = False,
+        mesh_sdf_waves: bool = False,
+        mesh_sdf_wave_capacity: int | None = None,
         _group_reduction: GroupReductionConfig | None = None,
+        _mesh_sdf_max_edges: int | None = None,
+        _mesh_sdf_mean_edges: float | None = None,
+        _mesh_edge_centers: wp.array[wp.vec4] | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -2729,10 +3454,21 @@ class NarrowPhase:
                 has no baked scale must then keep unit ``shape_scale``.
             sdf_texture_paired_samples: Whether texture SDFs store adjacent x samples together.
                 This is model-wide so mesh-SDF kernels require only two bounded static variants.
-            deterministic: Make contact generation and ordering independent of
-                GPU thread scheduling. Adds deterministic hydroelastic atomics
-                and a radix sort + gather pass. Limits the shape count; see
-                :ref:`Deterministic Contacts`.
+            deterministic: Run-to-run determinism of contact generation and
+                ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
+                (default) to inherit ``wp.config.deterministic``. ``RUN_TO_RUN``
+                makes contacts independent of GPU thread scheduling: it adds
+                deterministic hydroelastic atomics and a radix sort + gather
+                pass, and limits the shape count; see
+                :ref:`Deterministic Contacts`. ``GPU_TO_GPU`` is not supported:
+                passing it raises :class:`ValueError`, and an inherited one
+                emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
+                The ``deterministic`` attribute holds the mode that runs.
+
+                .. deprecated:: 1.9
+                    Passing a ``bool`` is deprecated; pass
+                    ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                    ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
             contact_max: Maximum number of contacts for the deterministic sort buffer.
                 Must match the ``contact_pair`` array size passed to :meth:`launch`.
                 Defaults to ``max_candidate_pairs``.  Set this to a larger value when
@@ -2763,6 +3499,19 @@ class NarrowPhase:
                 gaps and exact speculative-contact data. Defaults to False.
             contact_writer_supports_speculative: Whether a custom contact writer performs exact speculative-contact
                 admission. Required when ``speculative`` and ``contact_writer_warp_func`` are both provided.
+            mesh_sdf_waves: Process mesh-mesh SDF contacts in waves through a fixed-size edge list.
+                Applies with contact reduction on CUDA when all mesh SDFs are texture SDFs, there
+                are no heightfields, and mesh-mesh pairs are possible. Graph capture needs :func:`warp.is_conditional_graph_supported`;
+                outside a graph, each wave synchronizes with the host. Warns with
+                :class:`~newton.NewtonWarning` when these conditions are not met.
+            mesh_sdf_wave_capacity: Maximum edges per wave, from 256 to 2**30. The edge and
+                flat-contact lists together use about 20.25 bytes per edge. ``None`` sizes the
+                lists to the device, capped by the mesh pair bound when available.
+
+        .. experimental::
+
+            ``mesh_sdf_waves`` and ``mesh_sdf_wave_capacity`` may change or be removed
+            without prior notice.
         """
         self.max_candidate_pairs = max_candidate_pairs
         self.max_triangle_pairs = max_triangle_pairs
@@ -2770,6 +3519,15 @@ class NarrowPhase:
             raise ValueError("max_mesh_mesh_pairs must be non-negative or None")
         if max_mesh_plane_pairs is not None and max_mesh_plane_pairs < 0:
             raise ValueError("max_mesh_plane_pairs must be non-negative or None")
+        # A wave that cannot hold one chunk never advances; the int32 list counter must also fit
+        # the chunks reserved past the capacity.
+        if mesh_sdf_wave_capacity is not None and not (
+            MESH_SDF_WAVE_CHUNK_EDGES <= mesh_sdf_wave_capacity <= _MESH_SDF_WAVE_MAX_CAPACITY
+        ):
+            raise ValueError(
+                f"mesh_sdf_wave_capacity must be between {MESH_SDF_WAVE_CHUNK_EDGES} and "
+                f"{_MESH_SDF_WAVE_MAX_CAPACITY}, got {mesh_sdf_wave_capacity}"
+            )
         self.max_mesh_mesh_pairs = min(
             max_candidate_pairs,
             max_candidate_pairs if max_mesh_mesh_pairs is None else max_mesh_mesh_pairs,
@@ -2790,7 +3548,8 @@ class NarrowPhase:
         self.has_generic_convex_pairs = has_generic_convex_pairs
         self.sdf_texture_paired_samples = sdf_texture_paired_samples
         self.mesh_sdf_identity_scale_only = mesh_sdf_identity_scale_only
-        self.deterministic = deterministic
+        self.deterministic = resolve_deterministic_mode(deterministic, "NarrowPhase")
+        deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
         self.verify_buffers = verify_buffers
         self.speculative = speculative
         if speculative and contact_writer_warp_func is not None and not contact_writer_supports_speculative:
@@ -2864,15 +3623,29 @@ class NarrowPhase:
         # Dense mesh queries benefit from wider cooperative result batches;
         # heightfields only use lane zero and retain the leaner launch.
         self.tile_size_mesh_convex = 1 if device_obj.is_cpu else (128 if has_heightfields else 256)
-        # Must match ``MESH_SDF_BLOCK_DIM`` in sdf_contact.py: the mesh-SDF
-        # kernels assume ``wp.block_dim()`` equals that constant so the
-        # tile-stack overflow margin (``STACK_CAPACITY = 2 *
-        # MESH_SDF_BLOCK_DIM``) is correctly sized. Re-use the constant
-        # rather than duplicating the value so the two can't drift.
-        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
-        assert self.tile_size_mesh_mesh == MESH_SDF_BLOCK_DIM, (
-            "mesh-SDF tile launches must use block_dim == MESH_SDF_BLOCK_DIM"
+        # Keep BVH witness traversal out of the texture kernel. Replay only
+        # blocks that encounter a flat interior sample.
+        split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+        cluster_edges = (
+            split_flat and _mesh_edge_centers is not None and (_mesh_sdf_max_edges or 0) >= MESH_SDF_CLUSTER_MIN_EDGES
         )
+        # Keep a fixed thread budget. Small meshes benefit from one warp per
+        # pair. Use two warps when many small meshes share a large texture
+        # environment so a block can cull an entire edge cluster at once.
+        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
+        if device_obj.is_cuda and not has_heightfields and _mesh_sdf_max_edges is not None:
+            if _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES:
+                self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM
+            elif (
+                cluster_edges
+                and _mesh_sdf_mean_edges is not None
+                and _mesh_sdf_mean_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
+            ):
+                self.tile_size_mesh_mesh = 2 * MESH_SDF_CUDA_BLOCK_DIM
+        assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
+            "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
+        )
+        mesh_mesh_block_scale = MESH_SDF_BLOCK_DIM // self.tile_size_mesh_mesh
         self.tile_size_mesh_plane = 512
         # Generic block dim for non-tile-stack kernels (primitive /
         # GJK-MPR / export). Not used for the mesh-SDF tile launches,
@@ -2891,6 +3664,14 @@ class NarrowPhase:
         if candidate_pair_work_estimate < 0:
             raise ValueError("candidate_pair_work_estimate must be non-negative or None")
         self.split_gjk_mpr = device_obj.is_cuda and has_generic_convex_pairs and split_gjk_mpr
+        # Unsplit CUDA batches solve each hull pair with a whole warp. Such
+        # batches are latency-bound: thread-per-pair lanes wait on their
+        # warp's slowest pair, and overlap refinement can take hundreds of
+        # serial support queries. A warp shares every hull scan instead. The
+        # fused kernel solves the remaining pairs, one per thread.
+        self._warp_convex_pairs = (
+            device_obj.is_cuda and has_generic_convex_pairs and not split_gjk_mpr and self._warp_shared_pairs
+        )
         # Create the appropriate kernel variants
         # Primitive kernel handles lightweight primitives and routes remaining pairs
         self.primitive_kernel = create_narrow_phase_primitive_kernel(
@@ -2898,6 +3679,7 @@ class NarrowPhase:
             speculative=speculative,
             sparse_gjk_pairs=self.sparse_gjk_pairs,
             hydroelastic_enabled=hydroelastic_sdf is not None,
+            mesh_bounds_culling=has_meshes and not speculative and not self.mesh_sdf_texture_only,
             _tetrahedron_separation=self._tetrahedron_separation,
         )
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
@@ -2930,7 +3712,7 @@ class NarrowPhase:
                 speculative=speculative,
             )
 
-        if self.split_gjk_mpr:
+        if self.split_gjk_mpr or self._warp_convex_pairs:
             if use_lean_gjk_mpr:
                 split_support = support_map_lean_accelerated if convex_support_acceleration else support_map_lean
             else:
@@ -2941,20 +3723,25 @@ class NarrowPhase:
                 self.narrow_phase_gjk_kernel,
                 self.narrow_phase_refine_kernel,
                 self.narrow_phase_manifold_kernel,
+                self._narrow_phase_warp_kernel,
             ) = create_narrow_phase_kernels_gjk_mpr_split(
                 self.external_aabb,
                 contact_func,
                 support_func=split_support,
                 post_process_contact=split_post_process,
                 speculative=speculative,
+                warp_shared=self._warp_shared_pairs,
             )
         else:
             self.narrow_phase_mpr_kernel = None
             self.narrow_phase_gjk_kernel = None
             self.narrow_phase_refine_kernel = None
             self.narrow_phase_manifold_kernel = None
-        # Create triangle contacts kernel when meshes or heightfields are present
-        if has_meshes or has_heightfields:
+            self._narrow_phase_warp_kernel = None
+        # Mesh-mesh pairs go directly to the SDF or BVH kernel. They still
+        # need reducer storage, which is sized separately from this queue.
+        has_triangle_pairs = (has_meshes or has_heightfields) and not self._mesh_only
+        if has_triangle_pairs:
             self.mesh_triangle_contacts_kernel = create_narrow_phase_process_mesh_triangle_contacts_kernel(
                 writer_func,
                 convex_support_acceleration=convex_support_acceleration,
@@ -2976,9 +3763,11 @@ class NarrowPhase:
                 self.mesh_plane_contacts_kernel = create_narrow_phase_process_mesh_plane_contacts_kernel(
                     writer_func,
                 )
-            # Keep the BVH witness traversal out of the ordinary texture kernel.
-            # Replay only blocks that encountered a flat interior sample.
-            split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+            self._cluster_edges = None
+            self._edge_cluster_bounds = None
+            if cluster_edges:
+                self._cluster_edges = _mesh_edge_centers
+                self._edge_cluster_bounds = mesh_edge_cluster_bounds(_mesh_edge_centers)
 
             def mesh_kernel(precomputed, flat_pass):
                 return create_narrow_phase_process_mesh_mesh_contacts_kernel(
@@ -2991,16 +3780,61 @@ class NarrowPhase:
                     use_identity_sdf_scale=self.mesh_sdf_identity_scale_only,
                     deterministic_reduction=deterministic,
                     flat_pass=flat_pass,
+                    cluster_edges=precomputed and self._edge_cluster_bounds is not None,
                 )
 
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
             self.mesh_mesh_contacts_kernel_precomputed = mesh_kernel(True, False if split_flat else None)
             self._flat_mesh_kernels = (mesh_kernel(False, True), mesh_kernel(True, True)) if split_flat else ()
+            # The int32 chunk scan must hold every pair's chunks when the edge bound is known.
+            chunk_bound = (
+                0
+                if _mesh_sdf_max_edges is None
+                else self.max_mesh_mesh_pairs * 2 * -(-_mesh_sdf_max_edges // MESH_SDF_WAVE_CHUNK_EDGES)
+            )
+            self._mesh_sdf_waves = (
+                mesh_sdf_waves
+                and split_flat
+                and not has_heightfields
+                and self.max_mesh_mesh_pairs > 0
+                and chunk_bound <= _MESH_SDF_WAVE_MAX_CAPACITY
+            )
+            if self._mesh_sdf_waves:
+                # One search-and-reduce kernel spills or misses the instruction cache before Blackwell (sm_120).
+                split_contacts = device_obj.arch < 120
+                self._mesh_sdf_wave_kernels = tuple(
+                    (
+                        create_mesh_sdf_wave_cull_kernel(precomputed, self.mesh_sdf_identity_scale_only),
+                        *(
+                            create_mesh_sdf_wave_search_kernel(
+                                speculative, precomputed, self.mesh_sdf_identity_scale_only, deterministic, split
+                            )
+                            for split in (False, True)
+                        ),
+                        *(
+                            create_mesh_sdf_wave_contact_kernel(
+                                speculative, precomputed, self.mesh_sdf_identity_scale_only, deterministic, flat_pass
+                            )
+                            for flat_pass in (False, True)
+                        ),
+                    )
+                    for precomputed in (False, True)
+                )
+                self._mesh_sdf_wave_split_contacts = split_contacts
         else:
+            self._mesh_sdf_waves = False
             self.mesh_plane_contacts_kernel = None
             self.mesh_mesh_contacts_kernel = None
             self.mesh_mesh_contacts_kernel_precomputed = None
             self._flat_mesh_kernels = ()
+        if (mesh_sdf_waves or mesh_sdf_wave_capacity is not None) and not self._mesh_sdf_waves:
+            warnings.warn(
+                "mesh_sdf_waves and mesh_sdf_wave_capacity have no effect here: mesh-SDF waves need "
+                "mesh_sdf_waves=True, contact reduction on CUDA, texture SDFs on every mesh, no heightfields, and "
+                "at most 2**30 edge chunks across the possible mesh-mesh pairs.",
+                NewtonWarning,
+                stacklevel=external_stacklevel(),
+            )
 
         # Create global contact reduction kernels for mesh/heightfield-triangle
         # contacts (mirror the predicate used to gate ``self.reduce_contacts``
@@ -3015,10 +3849,17 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
+        self._mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
+            self._mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
+                enable_heightfields=has_heightfields,
+            )
             # Global contact reducer uses hardcoded BETA_THRESHOLD (0.1mm) same as shared-memory reduction
             # Slot layout: NUM_SPATIAL_DIRECTIONS spatial + 1 max-depth = VALUES_PER_KEY slots per key
             self.export_reduced_contacts_kernel = create_export_reduced_contacts_kernel(writer_func)
+            self._export_marked_contacts_kernel = (
+                create_export_marked_contacts_kernel(writer_func) if deterministic else None
+            )
             # Global contact reducer for all mesh contact types
             self.global_contact_reducer = GlobalContactReducer(
                 max_triangle_pairs,
@@ -3029,17 +3870,21 @@ class NarrowPhase:
             )
         else:
             self.export_reduced_contacts_kernel = None
+            self._export_marked_contacts_kernel = None
             self.global_contact_reducer = None
 
         self.hydroelastic_sdf = hydroelastic_sdf
         if self.hydroelastic_sdf is not None:
-            self.hydroelastic_sdf._validate_deterministic(deterministic)
+            self.hydroelastic_sdf._validate_deterministic(self.deterministic)
 
         # Pre-allocate all intermediate buffers.
         # Counters live in one consolidated array for efficient zeroing.
         with wp.ScopedDevice(device):
             has_mesh_like = has_meshes or has_heightfields
-            n = 0  # counter index
+            # A mesh contributes once per pair. Keep both 64-bit totals aligned
+            # at the start so the fused int32 counter reset also clears them.
+            has_weights = has_meshes and self.reduce_contacts
+            n = 4 if has_weights else 0
             gjk_idx = n
             n += 1
             split_gjk_idx = n if self.split_gjk_mpr else None
@@ -3047,11 +3892,9 @@ class NarrowPhase:
             sdf_sdf_idx = n
             n += 1
             mesh_like_idx = n if has_mesh_like else None
-            n += 2 if has_mesh_like else 0  # mesh_like pairs, triangle pairs
+            n += 3 if has_mesh_like else 0  # mesh_like pairs, triangle pairs, deferred midphase pairs
             mesh_only_idx = n if has_meshes else None
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
-            mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
-            n += 2 if mesh_weight_idx is not None else 0  # mesh-plane vertices, mesh-mesh edges
             c = wp.zeros(n, dtype=wp.int32, device=device)
             self._counter_array = c
 
@@ -3068,14 +3911,12 @@ class NarrowPhase:
             self.shape_pairs_sdf_sdf_count = c[sdf_sdf_idx : sdf_sdf_idx + 1]
             self.shape_pairs_mesh_count = c[mesh_like_idx : mesh_like_idx + 1] if has_mesh_like else None
             self.triangle_pairs_count = c[mesh_like_idx + 1 : mesh_like_idx + 2] if has_mesh_like else None
+            self._midphase_deferred_count = c[mesh_like_idx + 2 : mesh_like_idx + 3] if has_mesh_like else None
             self.shape_pairs_mesh_plane_count = c[mesh_only_idx : mesh_only_idx + 1] if has_meshes else None
             self.mesh_plane_vertex_total_count = c[mesh_only_idx + 1 : mesh_only_idx + 2] if has_meshes else None
-            self.mesh_plane_total_weight = (
-                c[mesh_weight_idx : mesh_weight_idx + 1] if mesh_weight_idx is not None else None
-            )
-            self.mesh_mesh_total_weight = (
-                c[mesh_weight_idx + 1 : mesh_weight_idx + 2] if mesh_weight_idx is not None else None
-            )
+            weights = c[:4].reshape((2, 2)).view(wp.vec2i).view(wp.int64) if has_weights else None
+            self.mesh_plane_total_weight = weights[:1] if has_weights else None
+            self.mesh_mesh_total_weight = weights[1:] if has_weights else None
             self.shape_pairs_mesh_mesh_count = c[mesh_only_idx + 2 : mesh_only_idx + 3] if has_meshes else None
 
             # Pair and work buffers
@@ -3091,10 +3932,12 @@ class NarrowPhase:
             self.split_manifold_work_items = (
                 wp.zeros(candidate_pair_work_estimate, dtype=wp.int32, device=device) if self.split_gjk_mpr else None
             )
-            # Overlap refinement runs beside separated distance queries; the
-            # events fork it from and join it back to the caller's stream.
-            self._split_refine_stream = wp.Stream(device) if self.split_gjk_mpr else None
-            self._split_refine_events = (wp.Event(device), wp.Event(device)) if self.split_gjk_mpr else None
+            # Split overlap refinements, or warp-shared hull pairs, run beside
+            # the other convex pairs; the events fork them from and join them
+            # back to the caller's stream.
+            two_streams = self.split_gjk_mpr or self._warp_convex_pairs
+            self._split_refine_stream = wp.Stream(device) if two_streams else None
+            self._split_refine_events = (wp.Event(device), wp.Event(device)) if two_streams else None
             # Generic convex pairs run beside mesh and SDF stages when the scene has them.
             overlap_convex = (
                 wp.get_device(device).is_cuda
@@ -3104,10 +3947,27 @@ class NarrowPhase:
             self._convex_stream = wp.Stream(device) if overlap_convex else None
             self._convex_events = (wp.Event(device), wp.Event(device)) if overlap_convex else None
             self.shape_pairs_mesh = (
-                wp.zeros(max_candidate_pairs, dtype=wp.vec2i, device=device) if has_mesh_like else None
+                wp.zeros(max_candidate_pairs, dtype=wp.vec2i, device=device) if has_triangle_pairs else None
+            )
+            # Mesh pair indices whose midphase query runs on a warp, not a thread.
+            self._midphase_deferred_pairs = (
+                wp.zeros(max_candidate_pairs if has_meshes else 0, dtype=wp.int32, device=device)
+                if has_triangle_pairs
+                else None
             )
             self.triangle_pairs = (
-                wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
+                wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_triangle_pairs else None
+            )
+            self._triangle_pair_indices = wp.empty(
+                max_triangle_pairs if has_heightfields else 0, dtype=wp.int32, device=device
+            )
+            self._heightfield_recovery = (
+                wp.empty(max_candidate_pairs, dtype=HeightfieldRecovery, device=device) if has_heightfields else None
+            )
+            self._prepare_heightfield_recovery_kernel = (
+                create_prepare_heightfield_recovery_kernel(convex_support_acceleration or self.reduce_contacts)
+                if has_heightfields
+                else None
             )
             self.shape_pairs_mesh_plane = (
                 wp.zeros(self.max_mesh_plane_pairs, dtype=wp.vec2i, device=device) if has_meshes else None
@@ -3191,25 +4051,62 @@ class NarrowPhase:
         self._midphase_narrow_ratio = max(self.tile_size_mesh_convex // _MIDPHASE_NARROW_TILE_SIZE, 1)
         self._midphase_narrow_kernel = (
             _create_find_mesh_triangle_overlaps_kernel(self._midphase_narrow_ratio)
-            if self.tile_size_mesh_convex > _MIDPHASE_NARROW_TILE_SIZE and (has_meshes or has_heightfields)
+            if self.tile_size_mesh_convex > _MIDPHASE_NARROW_TILE_SIZE and has_triangle_pairs
+            else None
+        )
+        self._midphase_deferred_kernel = (
+            _create_find_mesh_triangle_overlaps_kernel(self._midphase_narrow_ratio, True)
+            if self._midphase_narrow_kernel is not None and has_meshes
             else None
         )
         # Split-convex blocks distribute independent serial pair queries across
-        # lanes. Use one warp while preserving the block distribution; lanes
-        # grid-stride over larger block queues. That suits the accelerated
-        # hill-climb support map, whose per-pair cost is long and uneven. The
-        # exhaustive support scan is shorter and far more uniform, and does
-        # better with the full block: num_blocks is sized against self.block_dim,
-        # so the narrower block also launches a quarter of the threads used by
-        # the rest of the narrow phase, which throttles large replicated scenes.
+        # lanes. One-warp blocks suit the accelerated hill-climb support map,
+        # whose per-pair cost is long and uneven; the exhaustive support scan is
+        # shorter and far more uniform, and does better with the full block.
+        # Either way the launch keeps the narrow phase's thread count: the
+        # latency-bound GJK queries need every resident warp (a factory with
+        # 215k bottle pairs ran 1.2 ms per pass on a quarter of the threads).
         if device_obj.is_cuda:
             self.split_convex_block_dim = 32 if convex_support_acceleration else self.block_dim
         else:
             self.split_convex_block_dim = self.block_dim
-        self.split_convex_total_num_threads = self.split_convex_block_dim * num_blocks
+        self.split_convex_total_num_threads = self.total_num_threads
+        # Refinement warps solve their queue in groups sized to it, so launch
+        # only warps that are resident at once.
+        if device_obj.is_cuda:
+            self._split_refine_total_num_threads = min(
+                self.split_convex_total_num_threads,
+                _WARP_PAIR_BLOCK_DIM * _REFINE_WARPS_PER_SM * device_obj.sm_count,
+            )
+        else:
+            self._split_refine_total_num_threads = self.split_convex_total_num_threads
+        # One warp per candidate pair, up to 64 warps per SM, the most any
+        # architecture keeps resident; the block scheduler then balances the
+        # uneven pair costs, and further pairs grid-stride.
+        if self._warp_convex_pairs:
+            max_resident_warps = device_obj.sm_count * 64
+            self._warp_convex_total_num_threads = _WARP_PAIR_BLOCK_DIM * max(
+                1, min(candidate_pair_work_estimate, max_resident_warps)
+            )
+        else:
+            self._warp_convex_total_num_threads = 0
         # One-warp blocks spread sparse, serial-per-lane triangle solves across
         # more SMs without reducing the total number of launched threads.
         self.mesh_triangle_block_dim = 32 if device_obj.is_cuda else self.block_dim
+        self._mesh_triangle_threads = self.total_num_threads
+        if device_obj.is_cuda and has_triangle_pairs and has_meshes:
+            # A single mesh pair can produce hundreds of independent triangle
+            # queries. Give each candidate up to one warp of lanes, so a long
+            # query stalls fewer later solves in its lane's grid-stride loop.
+            # Cap empty-launch overhead when the candidate bound is loose.
+            self._mesh_triangle_threads = max(
+                self.total_num_threads,
+                min(
+                    max_triangle_pairs,
+                    candidate_pair_work_estimate * self.mesh_triangle_block_dim,
+                    8 * self.total_num_threads,
+                ),
+            )
 
         # Dynamic block allocation for mesh-mesh and mesh-plane contacts.
         # On CUDA we partition toward ~4 blocks per SM. The 128-thread mesh-mesh
@@ -3223,7 +4120,9 @@ class NarrowPhase:
         if self.reduce_contacts:
             target_blocks = device_obj.sm_count * 4 if device_obj.is_cuda else 64
             # Mesh-mesh
-            self.num_mesh_mesh_blocks = target_blocks * 4 if device_obj.is_cuda else target_blocks
+            self.num_mesh_mesh_blocks = (
+                target_blocks * 4 * mesh_mesh_block_scale if device_obj.is_cuda else target_blocks
+            )
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
             )
@@ -3231,14 +4130,27 @@ class NarrowPhase:
             mesh_mesh_scan_size = self.max_mesh_mesh_pairs + 1
             self.mesh_mesh_block_offsets = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
             self.mesh_mesh_block_counts = wp.zeros(mesh_mesh_scan_size, dtype=wp.int32, device=device)
+            self._mesh_sdf_wave = None
+            if self._mesh_sdf_waves:
+                self._mesh_sdf_wave = self._allocate_mesh_sdf_wave(
+                    device_obj, mesh_sdf_wave_capacity, _mesh_sdf_max_edges
+                )
+            self._mesh_mesh_scan_scratch = wp.zeros(
+                _scan_scratch_size(self.max_mesh_mesh_pairs, device), dtype=wp.int64, device=device
+            )
+            self._mesh_mesh_scan_total = wp.zeros(1, dtype=int, device=device)
             # Mesh-plane
             self.num_mesh_plane_blocks = target_blocks
             self.mesh_plane_target_blocks = target_blocks
             mesh_plane_scan_size = self.max_mesh_plane_pairs + 1
             self.mesh_plane_block_offsets = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
             self.mesh_plane_block_counts = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
+            self._mesh_plane_scan_scratch = wp.zeros(
+                _scan_scratch_size(self.max_mesh_plane_pairs, device), dtype=wp.int64, device=device
+            )
+            self._mesh_plane_scan_total = wp.zeros(1, dtype=int, device=device)
         else:
-            self.num_mesh_mesh_blocks = self.num_tile_blocks
+            self.num_mesh_mesh_blocks = self.num_tile_blocks * mesh_mesh_block_scale
             self.mesh_mesh_target_blocks = self.num_tile_blocks
             self.mesh_mesh_block_offsets = None
             self.mesh_mesh_block_counts = None
@@ -3247,6 +4159,95 @@ class NarrowPhase:
             self.mesh_plane_block_offsets = None
             self.mesh_plane_block_counts = None
 
+    def _allocate_mesh_sdf_wave(self, device, capacity: int | None, max_mesh_edges: int | None) -> MeshSdfWaveData:
+        if capacity is None:
+            capacity = _MESH_SDF_WAVE_EDGES_PER_SM * device.sm_count
+            if max_mesh_edges is not None:
+                capacity = min(capacity, self.max_mesh_mesh_pairs * 2 * max_mesh_edges)
+            capacity = max(capacity, MESH_SDF_WAVE_CHUNK_EDGES)
+        wave = MeshSdfWaveData()
+        # Fused and wave launches are mutually exclusive and share the pair scan buffers.
+        wave.chunk_offsets = self.mesh_mesh_block_offsets
+        wave.resume = wp.zeros(_MESH_SDF_WAVE_CULL_WARPS_PER_SM * device.sm_count, dtype=wp.int32, device=device)
+        wave.edge = wp.zeros(capacity, dtype=wp.vec2i, device=device)
+        wave.midpoint_sdf = wp.zeros(capacity, dtype=float, device=device)
+        wave.capacity = capacity
+        wave.count = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.fill_limit = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.active = wp.zeros(1, dtype=wp.int32, device=device)
+        # Flat contacts are rare; overflow is marked in place and found by a scan.
+        wave.hits = wp.zeros(capacity, dtype=wp.int32, device=device)
+        wave.hit_count = wp.zeros(1, dtype=wp.int32, device=device)
+        wave.hit_t = wp.zeros(capacity, dtype=float, device=device)
+        wave.flat_capacity = max(1, capacity // 16)
+        wave.flat = wp.zeros(wave.flat_capacity, dtype=wp.int32, device=device)
+        wave.flat_count = wp.zeros(1, dtype=wp.int32, device=device)
+        return wave
+
+    def _launch_mesh_sdf_waves(
+        self,
+        precomputed: bool,
+        search_inputs: list,
+        cull_inputs: list,
+        shape_edge_range: wp.array,
+        reducer_data: GlobalContactReducerData,
+        recovery: MeshRecoveryData,
+        device,
+    ):
+        wave = self._mesh_sdf_wave
+        cull_k, fused_search_k, split_search_k, contact_k, flat_k = self._mesh_sdf_wave_kernels[int(precomputed)]
+        split = self._mesh_sdf_wave_split_contacts
+        sm_count = wp.get_device(device).sm_count
+        pairs = [self.shape_pairs_mesh_mesh, self.shape_pairs_mesh_mesh_count]
+        wp.launch(
+            mesh_sdf_wave_chunk_counts,
+            dim=self.max_mesh_mesh_pairs + 1,
+            inputs=[*pairs, shape_edge_range, recovery, self.mesh_mesh_block_counts],
+            device=device,
+            record_tape=False,
+        )
+        scan_block_counts(
+            self.shape_pairs_mesh_mesh_count,
+            self.mesh_mesh_block_counts,
+            wave.chunk_offsets,
+            self._mesh_mesh_scan_scratch,
+            self._mesh_mesh_scan_total,
+            device=device,
+            record_tape=False,
+        )
+        wp.launch(
+            mesh_sdf_wave_start, dim=wave.resume.shape[0], inputs=[*pairs, wave], device=device, record_tape=False
+        )
+        search_threads = _MESH_SDF_WAVE_SEARCH_THREADS_PER_SM * sm_count
+        flat_threads = 32 * sm_count
+
+        def run_wave():
+            wp.launch_tiled(
+                cull_k,
+                dim=(wave.resume.shape[0],),
+                inputs=[*cull_inputs, wave],
+                device=device,
+                block_dim=32,
+                record_tape=False,
+            )
+            kernels = (
+                [(split_search_k, search_threads), (contact_k, search_threads)]
+                if split
+                else [(fused_search_k, search_threads)]
+            )
+            for kernel, threads in [*kernels, (flat_k, flat_threads)]:
+                wp.launch(
+                    kernel,
+                    dim=threads,
+                    inputs=[*search_inputs, wave, reducer_data, threads],
+                    device=device,
+                    block_dim=128,
+                    record_tape=False,
+                )
+            wp.launch(mesh_sdf_wave_advance, dim=1, inputs=[wave], device=device, record_tape=False)
+
+        wp.capture_while(wave.active, run_wave)
+
     def _launch_generic_convex(
         self,
         device: Devicelike,
@@ -3254,7 +4255,7 @@ class NarrowPhase:
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -3304,16 +4305,15 @@ class NarrowPhase:
                     block_dim=self.split_convex_block_dim,
                     record_tape=False,
                 )
-                distance_inputs = [
-                    convex_pairs,
-                    *common_inputs,
-                    self.split_convex_total_num_threads,
+                queue_inputs = [
                     self.split_query_results,
                     self.split_gjk_work_items,
                     self.split_gjk_work_count,
                     self.split_manifold_work_items,
                     self.split_manifold_work_count,
                 ]
+                distance_inputs = [convex_pairs, *common_inputs, self.split_convex_total_num_threads, *queue_inputs]
+                refine_inputs = [convex_pairs, *common_inputs, self._split_refine_total_num_threads, *queue_inputs]
                 # Refinements and separated queries use disjoint queue segments
                 # and results, so their latency tails overlap on two streams.
                 main_stream = wp.get_stream(device)
@@ -3321,22 +4321,24 @@ class NarrowPhase:
                 self._split_refine_stream.wait_event(main_stream.record_event(fork_event))
                 wp.launch(
                     kernel=self.narrow_phase_refine_kernel,
-                    dim=self.split_convex_total_num_threads,
-                    inputs=distance_inputs,
+                    dim=self._split_refine_total_num_threads,
+                    inputs=refine_inputs,
                     device=device,
                     stream=self._split_refine_stream,
-                    block_dim=_REFINE_BLOCK_DIM,
+                    block_dim=_WARP_PAIR_BLOCK_DIM,
                     record_tape=False,
                 )
-                wp.launch(
-                    kernel=self.narrow_phase_gjk_kernel,
-                    dim=self.split_convex_total_num_threads,
-                    inputs=distance_inputs,
-                    device=device,
-                    block_dim=self.split_convex_block_dim,
-                    record_tape=False,
-                )
-                main_stream.wait_event(self._split_refine_stream.record_event(join_event))
+                try:
+                    wp.launch(
+                        kernel=self.narrow_phase_gjk_kernel,
+                        dim=self.split_convex_total_num_threads,
+                        inputs=distance_inputs,
+                        device=device,
+                        block_dim=self.split_convex_block_dim,
+                        record_tape=False,
+                    )
+                finally:
+                    main_stream.wait_event(self._split_refine_stream.record_event(join_event))
                 wp.launch(
                     kernel=self.narrow_phase_manifold_kernel,
                     dim=self.split_convex_total_num_threads,
@@ -3354,33 +4356,72 @@ class NarrowPhase:
                     record_tape=False,
                 )
             else:
-                wp.launch(
-                    kernel=self.narrow_phase_kernel,
-                    dim=self.total_num_threads,
-                    inputs=[
-                        convex_pairs,
-                        convex_pair_count,
-                        shape_types,
-                        shape_data,
-                        shape_transform,
-                        shape_source,
-                        shape_support_data,
-                        support_lut,
-                        support_vertex_offsets,
-                        support_neighbors,
-                        shape_gap,
-                        shape_collision_radius,
-                        self.shape_aabb_lower,
-                        self.shape_aabb_upper,
-                        shape_collision_aabb_lower,
-                        shape_collision_aabb_upper,
-                        writer_data,
-                        self.total_num_threads,
-                    ],
-                    device=device,
-                    block_dim=self.block_dim,
-                    record_tape=False,
-                )
+                if self._warp_convex_pairs:
+                    # Hull pairs and the other pairs touch disjoint pairs and
+                    # contact slots, so their latency tails overlap.
+                    main_stream = wp.get_stream(device)
+                    fork_event, join_event = self._split_refine_events
+                    self._split_refine_stream.wait_event(main_stream.record_event(fork_event))
+                    wp.launch(
+                        kernel=self._narrow_phase_warp_kernel,
+                        dim=self._warp_convex_total_num_threads,
+                        inputs=[
+                            convex_pairs,
+                            convex_pair_count,
+                            shape_types,
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            shape_support_data,
+                            support_lut,
+                            support_vertex_offsets,
+                            support_neighbors,
+                            shape_gap,
+                            shape_collision_radius,
+                            self.shape_aabb_lower,
+                            self.shape_aabb_upper,
+                            shape_collision_aabb_lower,
+                            shape_collision_aabb_upper,
+                            self._warp_convex_total_num_threads,
+                            writer_data,
+                        ],
+                        device=device,
+                        stream=self._split_refine_stream,
+                        block_dim=_WARP_PAIR_BLOCK_DIM,
+                        record_tape=False,
+                    )
+                try:
+                    wp.launch(
+                        kernel=self.narrow_phase_kernel,
+                        dim=self.total_num_threads,
+                        inputs=[
+                            convex_pairs,
+                            convex_pair_count,
+                            shape_types,
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            shape_support_data,
+                            support_lut,
+                            support_vertex_offsets,
+                            support_neighbors,
+                            shape_gap,
+                            shape_collision_radius,
+                            self.shape_aabb_lower,
+                            self.shape_aabb_upper,
+                            shape_collision_aabb_lower,
+                            shape_collision_aabb_upper,
+                            writer_data,
+                            self.total_num_threads,
+                            self._warp_convex_pairs,
+                        ],
+                        device=device,
+                        block_dim=self.block_dim,
+                        record_tape=False,
+                    )
+                finally:
+                    if self._warp_convex_pairs:
+                        main_stream.wait_event(self._split_refine_stream.record_event(join_event))
 
     def launch_custom_write(
         self,
@@ -3390,7 +4431,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3437,18 +4478,23 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls
                 without acceleration. The final entry packs resolution in its low 16 bits
                 and strict hull validity in bit 16. Zero resolution disables acceleration.
+                For triangle meshes, bit 17 marks the presence of coplanar edge masks.
+                Without these masks, seam resolution is disabled.
             support_lut: Optional packed octahedral-direction lookup tables whose entries
                 select seed vertices for convex support walks.
             support_vertex_offsets: Optional packed CSR offsets delimiting each convex
                 vertex's entries in ``support_neighbors``. They index past the hull's
                 edge records.
-            support_neighbors: Optional packed per-hull blocks. A verified hull's block
+            support_neighbors: Optional packed topology blocks. For triangle meshes with bit 17
+                set, the block starts at ``shape_support_data[shape][2]`` and stores one mask
+                per triangle in source order. Bits 0, 1, and 2 mark coplanar neighbors
+                across edges AB, BC, and CA, respectively. A verified hull's block
                 starts with its edge count and one ``(a, b, c1, c2)`` vertex record per
                 edge, whose faces ``cross(b - a, c1 - a)`` and ``cross(c2 - a, b - a)``
                 point outward; exact box-hull depth certificates read these records.
@@ -3545,7 +4591,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3663,9 +4709,13 @@ class NarrowPhase:
                 max_speculative_extension,
                 shape_source,
                 shape_gap,
+                shape_base_gap,
                 shape_flags,
                 shape_sdf_index,
                 shape_edge_range,
+                shape_mesh_properties,
+                shape_collision_aabb_lower,
+                shape_collision_aabb_upper,
                 self._shape_unit_scale_sdf,
                 contact_writer_data,
                 self.total_num_threads,
@@ -3748,7 +4798,7 @@ class NarrowPhase:
                     record_tape=False,
                 )
 
-            if shape_interior_point is None:
+            if shape_interior_point is None and not self._mesh_only:
                 if self._shape_interior_point.shape[0] < shape_types.shape[0]:
                     self._shape_interior_point = wp.zeros(shape_types.shape[0], dtype=wp.vec3, device=device)
                 wp.launch(
@@ -3780,7 +4830,7 @@ class NarrowPhase:
                     self.shape_pairs_mesh_count,
                     self.total_num_threads,
                 ]
-            else:
+            elif not self._mesh_only:
                 midphase_kernel = narrow_phase_find_mesh_triangle_overlaps_kernel
                 midphase_dim = [self.num_tile_blocks, self.tile_size_mesh_convex]
                 midphase_inputs = [
@@ -3799,33 +4849,74 @@ class NarrowPhase:
                     self.shape_pairs_mesh,
                     self.shape_pairs_mesh_count,
                     self.num_tile_blocks,
+                    self._midphase_deferred_pairs,
+                    self._midphase_deferred_count,
                 ]
-            wp.launch(
-                kernel=midphase_kernel,
-                dim=midphase_dim,
-                inputs=midphase_inputs,
-                outputs=[
-                    self.triangle_pairs,
-                    self.triangle_pairs_count,
-                ],
-                device=device,
-                block_dim=self.tile_size_mesh_convex,
-                record_tape=False,
-            )
-            if not self._heightfield_packed_pairs and self._midphase_narrow_kernel is not None:
-                # Many queries: one warp each, so more of them hide BVH latency.
-                narrow_blocks = self.num_tile_blocks * self._midphase_narrow_ratio
-                midphase_inputs[-1] = narrow_blocks
+            if not self._mesh_only:
                 wp.launch(
-                    kernel=self._midphase_narrow_kernel,
-                    dim=[narrow_blocks, _MIDPHASE_NARROW_TILE_SIZE],
+                    kernel=midphase_kernel,
+                    dim=midphase_dim,
                     inputs=midphase_inputs,
                     outputs=[
                         self.triangle_pairs,
                         self.triangle_pairs_count,
+                        self._triangle_pair_indices,
                     ],
                     device=device,
-                    block_dim=_MIDPHASE_NARROW_TILE_SIZE,
+                    block_dim=self.tile_size_mesh_convex,
+                    record_tape=False,
+                )
+            # The wide kernel handles all pairs when even a full queue fits.
+            if (
+                not self._heightfield_packed_pairs
+                and self._midphase_narrow_kernel is not None
+                and self.max_candidate_pairs > self.num_tile_blocks
+            ):
+                # The warp kernel handles the full queue when it fits, otherwise
+                # it processes only queries deferred by the per-thread kernel.
+                narrow_blocks = self.num_tile_blocks * self._midphase_narrow_ratio
+                midphase_inputs[-3] = narrow_blocks
+                narrow_kernels = [self._midphase_narrow_kernel]
+                if self._midphase_deferred_kernel is not None:
+                    narrow_kernels.append(self._midphase_deferred_kernel)
+                for narrow_kernel in narrow_kernels:
+                    wp.launch(
+                        kernel=narrow_kernel,
+                        dim=[narrow_blocks, _MIDPHASE_NARROW_TILE_SIZE],
+                        inputs=midphase_inputs,
+                        outputs=[
+                            self.triangle_pairs,
+                            self.triangle_pairs_count,
+                            self._triangle_pair_indices,
+                        ],
+                        device=device,
+                        block_dim=_MIDPHASE_NARROW_TILE_SIZE,
+                        record_tape=False,
+                    )
+
+            if self.has_heightfields:
+                wp.launch(
+                    self._prepare_heightfield_recovery_kernel,
+                    dim=self.total_num_threads,
+                    inputs=[
+                        shape_types,
+                        shape_data,
+                        shape_transform,
+                        shape_source,
+                        shape_support_data,
+                        support_lut,
+                        support_vertex_offsets,
+                        support_neighbors,
+                        shape_interior_point,
+                        shape_heightfield_index,
+                        heightfield_data,
+                        heightfield_elevations,
+                        self.shape_pairs_mesh,
+                        self.shape_pairs_mesh_count,
+                        self._heightfield_recovery,
+                        self.total_num_threads,
+                    ],
+                    device=device,
                     record_tape=False,
                 )
 
@@ -3847,6 +4938,8 @@ class NarrowPhase:
                         block_counts=self.mesh_plane_block_counts,
                         total_vert_count=self.mesh_plane_total_weight,
                         total_num_threads=self.total_num_threads,
+                        scan_scratch=self._mesh_plane_scan_scratch,
+                        scan_total=self._mesh_plane_scan_total,
                         device=device,
                         record_tape=False,
                     )
@@ -3872,10 +4965,12 @@ class NarrowPhase:
                         record_tape=False,
                     )
 
-                # Mesh/heightfield-triangle contacts → same global reducer
+            if not self._mesh_only:
                 wp.launch(
-                    kernel=mesh_triangle_contacts_to_reducer_kernel,
-                    dim=self.total_num_threads,
+                    kernel=self._mesh_triangle_contacts_to_reducer_kernel
+                    if self.reduce_contacts
+                    else self.mesh_triangle_contacts_kernel,
+                    dim=self._mesh_triangle_threads,
                     inputs=[
                         shape_types,
                         shape_data,
@@ -3892,36 +4987,10 @@ class NarrowPhase:
                         heightfield_elevations,
                         self.triangle_pairs,
                         self.triangle_pairs_count,
-                        reducer_data,
-                        self.total_num_threads,
-                    ],
-                    device=device,
-                    block_dim=self.mesh_triangle_block_dim,
-                    record_tape=False,
-                )
-            else:
-                # Direct contact processing without reduction
-                wp.launch(
-                    kernel=self.mesh_triangle_contacts_kernel,
-                    dim=self.total_num_threads,
-                    inputs=[
-                        shape_types,
-                        shape_data,
-                        shape_transform,
-                        shape_source,
-                        shape_support_data,
-                        support_lut,
-                        support_vertex_offsets,
-                        support_neighbors,
-                        shape_interior_point,
-                        shape_gap,
-                        shape_heightfield_index,
-                        heightfield_data,
-                        heightfield_elevations,
-                        self.triangle_pairs,
-                        self.triangle_pairs_count,
-                        writer_data,
-                        self.total_num_threads,
+                        self._triangle_pair_indices,
+                        self._heightfield_recovery,
+                        reducer_data if self.reduce_contacts else writer_data,
+                        self._mesh_triangle_threads,
                     ],
                     device=device,
                     block_dim=self.mesh_triangle_block_dim,
@@ -3930,7 +4999,7 @@ class NarrowPhase:
 
             # Register mesh-plane/mesh-triangle contacts in hashtable BEFORE mesh-mesh.
             # Mesh-mesh does inline hashtable registration in its kernel.
-            if self.reduce_contacts:
+            if self.reduce_contacts and not self._mesh_only:
                 if self.speculative:
                     wp.launch(
                         kernel=reduce_buffered_contacts_speculative_kernel,
@@ -3989,7 +5058,11 @@ class NarrowPhase:
             if self.mesh_mesh_contacts_kernel is not None and self.max_mesh_mesh_pairs > 0:
                 if _mesh_recovery is not None:
                     work_device = wp.get_device(device)
-                    budget = 32 * work_device.sm_count if work_device.is_cuda else self.total_num_threads
+                    budget = (
+                        _PLANAR_RECOVERY_THREADS_PER_SM * work_device.sm_count
+                        if work_device.is_cuda
+                        else self.total_num_threads
+                    )
                     threads = min(self.max_mesh_mesh_pairs, budget)
                     wp.launch(
                         get_compute_planar_recovery_contacts(self._contact_writer),
@@ -4024,7 +5097,54 @@ class NarrowPhase:
                     if has_precomputed_edge_data
                     else self.mesh_mesh_contacts_kernel
                 )
-                if self.reduce_contacts and self.mesh_mesh_block_offsets is not None:
+                if self._mesh_sdf_waves:
+                    self._launch_mesh_sdf_waves(
+                        has_precomputed_edge_data,
+                        search_inputs=[
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            texture_sdf_data,
+                            shape_sdf_index,
+                            shape_mesh_properties,
+                            mesh_boundary_flags,
+                            shape_mesh_boundary_start,
+                            shape_gap,
+                            shape_base_gap,
+                            shape_linear_velocity,
+                            shape_angular_velocity,
+                            collision_update_dt,
+                            max_speculative_extension,
+                            shape_collision_aabb_lower,
+                            shape_collision_aabb_upper,
+                            shape_voxel_resolution,
+                            self.shape_pairs_mesh_mesh,
+                            heightfield_elevations,
+                            mesh_edge_indices,
+                            mesh_edge_centers,
+                            mesh_edge_halves,
+                            shape_edge_range,
+                        ],
+                        cull_inputs=[
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            texture_sdf_data,
+                            shape_sdf_index,
+                            shape_gap,
+                            shape_base_gap,
+                            self.shape_pairs_mesh_mesh,
+                            self.shape_pairs_mesh_mesh_count,
+                            mesh_edge_indices,
+                            mesh_edge_centers,
+                            shape_edge_range,
+                        ],
+                        shape_edge_range=shape_edge_range,
+                        reducer_data=reducer_data,
+                        recovery=mesh_recovery,
+                        device=device,
+                    )
+                elif self.reduce_contacts and self.mesh_mesh_block_offsets is not None:
                     # Mesh-mesh contacts → buffer + inline hashtable registration
                     compute_mesh_mesh_block_offsets_scan(
                         shape_pairs_mesh_mesh=self.shape_pairs_mesh_mesh,
@@ -4032,13 +5152,18 @@ class NarrowPhase:
                         shape_edge_range=shape_edge_range,
                         shape_heightfield_index=shape_heightfield_index,
                         heightfield_data=heightfield_data,
+                        shape_sdf_index=shape_sdf_index,
+                        texture_sdf_table=texture_sdf_data,
                         target_blocks=self.num_mesh_mesh_blocks,
                         block_offsets=self.mesh_mesh_block_offsets,
                         block_counts=self.mesh_mesh_block_counts,
                         total_edge_count=self.mesh_mesh_total_weight,
                         total_num_threads=self.total_num_threads,
+                        scan_scratch=self._mesh_mesh_scan_scratch,
+                        scan_total=self._mesh_mesh_scan_total,
                         device=device,
                         record_tape=False,
+                        min_edges_per_block=2 * self.tile_size_mesh_mesh,
                     )
 
                     inputs = [
@@ -4071,6 +5196,7 @@ class NarrowPhase:
                         shape_edge_range,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
+                        self._edge_cluster_bounds if mesh_edge_centers is self._cluster_edges else None,
                         reducer_data,
                         self.num_mesh_mesh_blocks,
                     ]
@@ -4090,7 +5216,7 @@ class NarrowPhase:
                     # Non-reduce fallback: direct contact write, no dynamic allocation
                     wp.launch_tiled(
                         kernel=mesh_mesh_contacts_kernel,
-                        dim=(self.num_tile_blocks,),
+                        dim=(self.num_mesh_mesh_blocks,),
                         inputs=[
                             shape_data,
                             shape_transform,
@@ -4120,7 +5246,7 @@ class NarrowPhase:
                             mesh_edge_halves,
                             shape_edge_range,
                             writer_data,
-                            self.num_tile_blocks,
+                            self.num_mesh_mesh_blocks,
                         ],
                         device=device,
                         block_dim=self.tile_size_mesh_mesh,
@@ -4129,16 +5255,11 @@ class NarrowPhase:
 
             # Export reduced contacts from hashtable
             if self.reduce_contacts:
-                # Export has only one writer lane per block, so use a wider grid than
-                # the contact-generation kernels. On CPU, tiled kernels expose one lane.
-                effective_block_dim = min(self.block_dim, EXPORT_REDUCED_CONTACTS_BLOCK_DIM)
-                export_num_blocks = max(
-                    1,
-                    EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER * self.total_num_threads // effective_block_dim,
-                )
-                wp.launch_tiled(
+                # Export is latency bound, so it runs a wider grid than the contact-generation kernels.
+                export_num_threads = EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER * self.total_num_threads
+                wp.launch(
                     kernel=self.export_reduced_contacts_kernel,
-                    dim=export_num_blocks,
+                    dim=export_num_threads,
                     inputs=[
                         self.global_contact_reducer.hashtable.keys,
                         self.global_contact_reducer.ht_values,
@@ -4152,14 +5273,29 @@ class NarrowPhase:
                         shape_data,
                         shape_gap,
                         writer_data,
-                        export_num_blocks,
-                        int(self.block_dim > 1),
-                        int(self.global_contact_reducer.deterministic),
+                        export_num_threads,
+                        self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
-                    block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
+                    # Small blocks spread the few entries of small scenes over more SMs.
+                    block_dim=64,
                     record_tape=False,
                 )
+                if self.global_contact_reducer.deterministic:
+                    wp.launch(
+                        kernel=self._export_marked_contacts_kernel,
+                        dim=self.total_num_threads,
+                        inputs=[
+                            reducer_data,
+                            shape_types,
+                            shape_data,
+                            shape_gap,
+                            writer_data,
+                            self.total_num_threads,
+                        ],
+                        device=device,
+                        record_tape=False,
+                    )
         if self.hydroelastic_sdf is not None:
             self.hydroelastic_sdf.launch(
                 texture_sdf_data,
@@ -4302,7 +5438,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4345,18 +5481,23 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls
                 without acceleration. The final entry packs resolution in its low 16 bits
                 and strict hull validity in bit 16. Zero resolution disables acceleration.
+                For triangle meshes, bit 17 marks the presence of coplanar edge masks.
+                Without these masks, seam resolution is disabled.
             support_lut: Optional packed octahedral-direction lookup tables whose entries
                 select seed vertices for convex support walks.
             support_vertex_offsets: Optional packed CSR offsets delimiting each convex
                 vertex's entries in ``support_neighbors``. They index past the hull's
                 edge records.
-            support_neighbors: Optional packed per-hull blocks. A verified hull's block
+            support_neighbors: Optional packed topology blocks. For triangle meshes with bit 17
+                set, the block starts at ``shape_support_data[shape][2]`` and stores one mask
+                per triangle in source order. Bits 0, 1, and 2 mark coplanar neighbors
+                across edges AB, BC, and CA, respectively. A verified hull's block
                 starts with its edge count and one ``(a, b, c1, c2)`` vertex record per
                 edge, whose faces ``cross(b - a, c1 - a)`` and ``cross(c2 - a, b - a)``
                 point outward; exact box-hull depth certificates read these records.
@@ -4547,6 +5688,20 @@ class NarrowPhase:
 class _PipelineNarrowPhase(NarrowPhase):
     """Build kernel variants selected from the pipeline's collision topology."""
 
-    def __init__(self, *, tetrahedron_separation: bool, **kwargs):
+    def __init__(
+        self,
+        *,
+        tetrahedron_separation: bool,
+        warp_shared_pairs: bool,
+        mesh_only: bool,
+        exhaustive_hulls_only: bool,
+        **kwargs,
+    ):
+        self._mesh_only = mesh_only
         self._tetrahedron_separation = tetrahedron_separation
+        self._warp_shared_pairs = warp_shared_pairs
         super().__init__(**kwargs)
+        if exhaustive_hulls_only and self.split_gjk_mpr:
+            # More than one wave of warps still pays for long vertex scans.
+            # Keep the queue-length fallback to one pair per lane for large batches.
+            self._split_refine_total_num_threads *= 4

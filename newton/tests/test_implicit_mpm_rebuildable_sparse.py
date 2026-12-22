@@ -10,7 +10,7 @@ import warp as wp
 import warp.fem as fem
 
 import newton
-from newton._src.solvers.implicit_mpm.solver_implicit_mpm import _WARP_AT_LEAST_1_19, ImplicitMPMScratchpad
+from newton._src.solvers.implicit_mpm.solver_implicit_mpm import ImplicitMPMScratchpad
 from newton.solvers import SolverImplicitMPM
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices, get_test_devices
 
@@ -116,10 +116,12 @@ def test_rebuildable_sparse_refreshes_retained_topologies(test, device):
 def test_rebuildable_sparse_node_capacity_validation(test, device):
     """Verify rebuildable sparse-grid node capacities reject invalid values."""
     model = _make_particle_model(device, [(0.01, 0.01, 0.01)])
-    for name in ("max_leaf_node_count", "max_lower_node_count", "max_upper_node_count"):
+    for name in ("max_active_particle_count", "max_leaf_node_count", "max_lower_node_count", "max_upper_node_count"):
         for value in (0, -2, True, 1.5):
             with test.subTest(name=name, value=value), test.assertRaisesRegex(ValueError, name):
                 _make_sparse_solver(model, max_active_cell_count=64, **{name: value})
+    with test.assertRaisesRegex(ValueError, r"max_active_particle_count \(2\) exceeds the model particle count \(1\)"):
+        _make_sparse_solver(model, max_active_cell_count=64, max_active_particle_count=model.particle_count + 1)
 
 
 def test_rebuildable_sparse_grid_reserves_explicit_hierarchy_capacity(test, device):
@@ -175,14 +177,106 @@ def test_rebuildable_sparse_rejects_inconsistent_hierarchy_capacity(test, device
         )
 
 
-def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
-    """Verify inactive particles do not contribute to sparse-grid construction."""
-    model = _make_particle_model(device, [(0.01, 0.01, 0.01), (1000.01, 1000.01, 1000.01)], (1,))
-    solver = _make_sparse_solver(model, max_active_cell_count=2)
+def test_compact_particle_quadrature(test, device):
+    """Keep particle IDs and world membership across replay, rejecting partial steps on overflow."""
+    local = newton.ModelBuilder()
+    for i in range(4):
+        local.add_particle((0.02 * i, 0.01, 0.03), (0.1 * i, 0.0, 0.0), mass=0.01, radius=0.01)
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_world(local)
+    builder.add_world(local)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(RuntimeError, "requires 8 slots"):
+        _make_sparse_solver(model, 32, max_active_particle_count=3)
 
-    test.assertTrue(solver._sparse_rebuildable)
-    test.assertEqual(solver._scratchpad.grid.cell_grid.get_active_stats().voxel_count, 1)
-    solver.check_sparse_grid_rebuild_status()
+    def activate(indices):
+        flags = np.zeros(model.particle_count, dtype=np.int32)
+        flags[list(indices)] = int(newton.ParticleFlags.ACTIVE)
+        model.particle_flags.assign(flags)
+
+    activate([1, 4, 7])
+    # Warp 1.19 only supports multi-environment NanoVDB on CUDA.
+    separate = wp.get_device(device).is_cuda or not wp.config.version.startswith("1.19.")
+    full = _make_sparse_solver(model, 32, separate_worlds=separate)
+    compact = _make_sparse_solver(model, 32, separate_worlds=separate, max_active_particle_count=3)
+    reference, state = model.state(), model.state()
+
+    def advance(solver, current):
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        solver.step(current, current, None, None, 0.001)
+
+    def fields(current):
+        mpm = current.mpm
+        return (
+            current.particle_q,
+            current.particle_qd,
+            mpm.particle_qd_grad,
+            mpm.particle_elastic_strain,
+            mpm.particle_stress,
+            mpm.particle_Jp,
+        )
+
+    advance(full, reference)
+    advance(compact, state)
+    capture = None
+    if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device) and wp.is_conditional_graph_supported():
+        with wp.ScopedCapture(device=device) as capture:
+            advance(compact, state)
+
+    def replay(indices):
+        activate(indices)
+        if capture is None:
+            advance(compact, state)
+        else:
+            wp.capture_launch(capture.graph)
+
+    def compare_step(indices):
+        replay(indices)
+        advance(full, reference)
+        for actual, expected in zip(fields(state), fields(reference), strict=True):
+            np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-6, atol=1e-6, equal_nan=False)
+
+    for indices in ([0, 6], [], [1, 4, 7]):
+        compare_step(indices)
+        compact.check_sparse_grid_rebuild_status()
+
+    # Skip the rejected step on the reference so the next comparison starts from the same state.
+    before = [a.numpy().copy() for a in fields(state)]
+    replay([0, 1, 4, 7])
+    for actual, expected in zip(fields(state), before, strict=True):
+        np.testing.assert_array_equal(actual.numpy(), expected)
+    compare_step([0, 6])
+    if separate:
+        compact.reset(state, world_mask=wp.zeros(3, dtype=wp.bool, device=device), flags=0)
+        with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
+            compact.check_sparse_grid_rebuild_status()
+        compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
+        compact.check_sparse_grid_rebuild_status()
+        replay([0, 1, 4, 7])
+    with test.assertRaisesRegex(RuntimeError, r"requires 4 slots.*increase Config\.max_active_particle_count"):
+        compact.check_sparse_grid_rebuild_status()
+    compact.reset(state, flags=0)
+    compact.check_sparse_grid_rebuild_status()
+
+
+def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
+    """Exclude inactive particles from bounded and exact sparse-grid construction."""
+    model = _make_particle_model(device, [(0.01, 0.01, 0.01), (1000.01, 1000.01, 1000.01)], (1,))
+
+    for capacity in (2, -1):
+        with test.subTest(capacity=capacity):
+            solver = _make_sparse_solver(model, max_active_cell_count=capacity)
+            test.assertEqual(solver._sparse_rebuildable, capacity > 0)
+            test.assertEqual(solver._scratchpad.grid.cell_grid.get_active_stats().voxel_count, 1)
+            solver.check_sparse_grid_rebuild_status()
+
+    model.particle_flags.zero_()
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    state = model.state()
+    solver.step(state, state, None, None, 0.001)
+    np.testing.assert_array_equal(state.particle_q.numpy(), model.particle_q.numpy())
+    test.assertEqual(state.velocity_field.space.geometry.cell_grid.get_active_stats().voxel_count, 1)
 
 
 def test_rebuildable_sparse_grid_excludes_deformable_collider_particles(test, device):
@@ -529,11 +623,256 @@ def test_rebuildable_sparse_warmstarts_collider_impulses(test, device):
 
     reference = settle(-1)
     test.assertGreater(reference[:, 2].min(), -0.5 * spacing)
-    # Before Warp 1.19, nearby-cell lookups search the wrong cells at negative coordinates (NVIDIA/warp GH-2017).
-    atol = 1.0e-6 if _WARP_AT_LEAST_1_19 else 1.0e-5
-    np.testing.assert_allclose(settle(8192), reference, atol=atol)
+    np.testing.assert_allclose(settle(8192), reference, atol=1.0e-6)
     # Graphs captured before the first step keep the warm start across replays.
-    np.testing.assert_allclose(settle(8192, capture=True), reference, atol=atol)
+    np.testing.assert_allclose(settle(8192, capture=True), reference, atol=1.0e-6)
+
+
+def test_particle_properties_notify_refreshes_masks_in_place(test, device):
+    """Verify PARTICLE_PROPERTIES refreshes the particle masks in place."""
+    active = int(newton.ParticleFlags.ACTIVE)
+    proxy = int(newton.ParticleFlags.PROXY)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for i, flags in enumerate((active, active, 0, active | proxy)):
+        builder.add_particle(
+            wp.vec3(0.01 + 0.05 * i, 0.01, 0.01),
+            wp.vec3(0.0),
+            mass=1.0,
+            radius=0.01 * (i + 1),
+            flags=flags,
+        )
+    model = builder.finalize(device=device)
+    solver = _make_sparse_solver(model, max_active_cell_count=8)
+    mpm_model = solver._mpm_model
+    masks = ("particle_flags", "material_particle_flags", "material_particle_volume")
+
+    def mask_pointers():
+        return [getattr(mpm_model, name).ptr for name in masks]
+
+    pointers = mask_pointers()
+    volume = mpm_model.particle_volume.numpy()
+
+    def check_masks(flags):
+        material = np.where(flags & proxy, flags & ~active, flags)
+        np.testing.assert_array_equal(mpm_model.particle_flags.numpy(), flags)
+        np.testing.assert_array_equal(mpm_model.material_particle_flags.numpy(), material)
+        np.testing.assert_array_equal(
+            mpm_model.material_particle_volume.numpy(), np.where(material & active, volume, 0.0)
+        )
+        test.assertEqual(mask_pointers(), pointers)
+
+    check_masks(model.particle_flags.numpy())
+
+    flags = model.particle_flags.numpy()
+    flags[0] &= ~active
+    flags[2] |= active
+    model.particle_flags.assign(flags)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    check_masks(flags)
+
+    flags[3] &= ~proxy
+    model.particle_flags.assign(flags)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    check_masks(flags)
+
+    flags[1] &= ~active
+    model.particle_flags.assign(flags)
+    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+    check_masks(flags)
+
+
+def test_notify_rejects_particle_count_change(test, device):
+    """Verify MODEL_PROPERTIES and PARTICLE_PROPERTIES notifications reject a changed particle count."""
+    model = _make_particle_model(device, [(0.01, 0.01, 0.01), (0.03, 0.01, 0.01)])
+    solver = _make_sparse_solver(model, max_active_cell_count=8)
+    masks = solver._mpm_model.particle_flags
+    model.particle_count += 1
+    for flag in (newton.ModelFlags.MODEL_PROPERTIES, newton.ModelFlags.PARTICLE_PROPERTIES):
+        with test.subTest(flag=flag.name):
+            with test.assertRaisesRegex(RuntimeError, "particle_count changed after construction"):
+                solver.notify_model_changed(flag)
+    test.assertIs(solver._mpm_model.particle_flags, masks)
+    model.particle_count -= 1
+    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+
+
+def test_particle_properties_notify_in_cuda_graph(test, device):
+    """Verify particle activity notified inside a CUDA graph matches eager MODEL_PROPERTIES notifications."""
+    if not wp.is_mempool_enabled(device):
+        test.skipTest("CUDA graph capture requires the Warp memory pool")
+
+    active = int(newton.ParticleFlags.ACTIVE)
+    cluster = [(0.01 + 0.02 * i, 0.5 + 0.02 * j, 0.01 + 0.02 * k) for i in range(2) for j in range(2) for k in range(2)]
+    positions = cluster + [(x + 1.0, y, z) for x, y, z in cluster]
+    model = _make_particle_model(device, positions)
+    all_active = model.particle_flags.numpy()
+    second_frozen = all_active.copy()
+    second_frozen[len(cluster) :] &= ~active
+    phases = (second_frozen, all_active, second_frozen)
+
+    def run(capture):
+        model.particle_flags.assign(all_active)
+        solver = _make_sparse_solver(model, max_active_cell_count=64, solver="auto")
+        state_0, state_1 = model.state(), model.state()
+        solver.step(state_0, state_1, None, None, 0.005)  # builds the inner solve graph before capture
+        state_0, state_1 = state_1, state_0
+
+        def two_steps():
+            solver.step(state_0, state_1, None, None, 0.005)
+            solver.step(state_1, state_0, None, None, 0.005)
+
+        graph = None
+        if capture:
+            with wp.ScopedCapture(device=device) as scope:
+                solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+                two_steps()
+            graph = scope.graph
+
+        results = []
+        for flags in phases:
+            before = state_0.particle_q.numpy()
+            model.particle_flags.assign(flags)
+            if capture:
+                wp.capture_launch(graph)
+            else:
+                solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+                two_steps()
+            results.append((before, state_0.particle_q.numpy()))
+        solver.check_sparse_grid_rebuild_status()
+        return results
+
+    eager = run(capture=False)
+    graph = run(capture=True)
+    for (eager_before, eager_after), (graph_before, graph_after), flags in zip(eager, graph, phases, strict=True):
+        frozen = (flags & active) == 0
+        np.testing.assert_array_equal(eager_after[frozen], eager_before[frozen])
+        np.testing.assert_array_equal(graph_after[frozen], graph_before[frozen])
+        test.assertTrue(np.all(graph_after[~frozen, 1] < graph_before[~frozen, 1]))
+        np.testing.assert_allclose(graph_after, eager_after, rtol=1.0e-5, atol=1.0e-6)
+
+
+def _make_material_block_model(device, **custom_attributes):
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for i in range(4):
+        for j in range(4):
+            for k in range(4):
+                builder.add_particle(
+                    wp.vec3(0.05 + 0.05 * i, 0.5 + 0.05 * j, 0.05 + 0.05 * k),
+                    wp.vec3(0.0),
+                    mass=1.0,
+                    radius=0.025,
+                    custom_attributes=custom_attributes,
+                )
+    return builder.finalize(device=device)
+
+
+def _make_material_block_state(model):
+    """Return a state whose particles shear the block, so that material parameters matter."""
+    state = model.state()
+    q = state.particle_q.numpy()
+    qd = np.zeros_like(q)
+    qd[:, 0] = 20.0 * (q[:, 1] - q[:, 1].mean())
+    state.particle_qd.assign(qd)
+    return state
+
+
+_COHESIVE = {"yield_stress": 1.0e3, "yield_pressure": 1.0e3}
+_COMPLIANT_VISCOUS = {"young_modulus": 1.0e3, "viscosity": 500.0, "dilatancy": 0.5}
+
+
+def _set_material(model, values):
+    for name, value in values.items():
+        getattr(model.mpm, name).fill_(value)
+
+
+def test_particle_properties_notify_refreshes_volumes(test, device):
+    """Verify PARTICLE_PROPERTIES refreshes particle volumes and densities in place."""
+    model = _make_material_block_model(device)
+    solver = _make_sparse_solver(model, max_active_cell_count=64)
+    mpm_model = solver._mpm_model
+    arrays = ("particle_volume", "particle_density", "max_particle_radius")
+
+    def array_pointers():
+        return [getattr(mpm_model, name).ptr for name in arrays]
+
+    pointers = array_pointers()
+
+    model.particle_radius.fill_(0.02)
+    model.particle_mass.fill_(2.0)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+    np.testing.assert_allclose(mpm_model.particle_volume.numpy(), 8.0 * 0.02**3, rtol=1.0e-5)
+    np.testing.assert_allclose(mpm_model.particle_density.numpy(), 2.0 / (8.0 * 0.02**3), rtol=1.0e-5)
+    np.testing.assert_allclose(mpm_model.max_particle_radius.numpy(), [0.02], rtol=1.0e-6)
+    test.assertEqual(array_pointers(), pointers)
+
+
+def _run_material_block(device, *, capture, change=None, initial=None, steps=4, **config_kwargs):
+    """Step the sheared block and return the final state, optionally changing the material after the first step.
+
+    With ``capture``, the steps after the change are replayed from a graph
+    captured before the change, with the notification recorded in the graph.
+    """
+    model = _make_material_block_model(device)
+    if initial:
+        _set_material(model, initial)
+    solver = _make_sparse_solver(model, max_active_cell_count=256, **config_kwargs)
+    state_0 = _make_material_block_state(model)
+    state_1 = model.state()
+    solver.step(state_0, state_1, None, None, 0.005)
+    state_0, state_1 = state_1, state_0
+
+    def two_steps():
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        solver.step(state_0, state_1, None, None, 0.005)
+        solver.step(state_1, state_0, None, None, 0.005)
+
+    graph = None
+    if capture:
+        with wp.ScopedCapture(device=device) as scope:
+            two_steps()
+        graph = scope.graph
+    if change:
+        _set_material(model, change)
+    for _ in range(steps // 2):
+        if graph is not None:
+            wp.capture_launch(graph)
+        else:
+            two_steps()
+    solver.check_sparse_grid_rebuild_status()
+    return state_0
+
+
+def test_material_change_reaches_captured_graph(test, device):
+    """Verify a step graph captured with rigid material follows a later compliant, viscous, dilatant material."""
+    if not wp.is_mempool_enabled(device):
+        test.skipTest("CUDA graph capture requires the Warp memory pool")
+
+    rigid = _run_material_block(device, capture=False).particle_qd.numpy()
+    eager = _run_material_block(device, capture=False, change=_COMPLIANT_VISCOUS).particle_qd.numpy()
+    graph = _run_material_block(device, capture=True, change=_COMPLIANT_VISCOUS).particle_qd.numpy()
+
+    test.assertGreater(np.max(np.abs(eager - rigid)), 1.0e-4)
+    np.testing.assert_allclose(graph, eager, rtol=1.0e-5, atol=1.0e-6)
+
+
+def test_disabled_compliance_is_ignored(test, device):
+    """Verify disabling compliance ignores the elastic material parameters."""
+    # Cohesion keeps the sheared block below the yield surface, where elasticity matters
+    compliant = {**_COHESIVE, "young_modulus": 1.0e3}
+    rigid = _run_material_block(device, capture=False, initial=_COHESIVE, enable_compliance=False)
+    material = _run_material_block(device, capture=False, initial=compliant, enable_compliance=False)
+    enabled = _run_material_block(device, capture=False, initial=compliant)
+
+    rigid_qd = rigid.particle_qd.numpy()
+    test.assertGreater(np.max(np.abs(enabled.particle_qd.numpy() - rigid_qd)), 1.0e-4)
+    np.testing.assert_allclose(material.particle_qd.numpy(), rigid_qd, rtol=1.0e-5, atol=1.0e-6)
+    # The elastic strain state ignores the modulus as well
+    rigid_strain = rigid.mpm.particle_elastic_strain.numpy()
+    test.assertGreater(np.max(np.abs(enabled.mpm.particle_elastic_strain.numpy() - rigid_strain)), 1.0e-6)
+    np.testing.assert_allclose(material.mpm.particle_elastic_strain.numpy(), rigid_strain, rtol=1.0e-5, atol=1.0e-6)
 
 
 class TestImplicitMPMRebuildableSparse(unittest.TestCase):
@@ -543,6 +882,13 @@ class TestImplicitMPMRebuildableSparse(unittest.TestCase):
 devices = get_test_devices(mode="basic")
 cuda_devices = get_selected_cuda_test_devices(mode="basic")
 
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_compact_particle_quadrature",
+    test_compact_particle_quadrature,
+    devices=devices,
+    check_output=False,
+)
 add_function_test(
     TestImplicitMPMRebuildableSparse,
     "test_rebuildable_sparse_s2_is_enabled",
@@ -675,6 +1021,50 @@ add_function_test(
     "test_rebuildable_sparse_warmstarts_collider_impulses",
     test_rebuildable_sparse_warmstarts_collider_impulses,
     devices=cuda_devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_particle_properties_notify_refreshes_masks_in_place",
+    test_particle_properties_notify_refreshes_masks_in_place,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_notify_rejects_particle_count_change",
+    test_notify_rejects_particle_count_change,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_particle_properties_notify_in_cuda_graph",
+    test_particle_properties_notify_in_cuda_graph,
+    devices=cuda_devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_particle_properties_notify_refreshes_volumes",
+    test_particle_properties_notify_refreshes_volumes,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_material_change_reaches_captured_graph",
+    test_material_change_reaches_captured_graph,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_disabled_compliance_is_ignored",
+    test_disabled_compliance_is_ignored,
+    devices=devices,
     check_output=False,
 )
 

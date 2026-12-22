@@ -16,6 +16,11 @@ from .contact_reduction import float_flip
 from .flags import ShapeFlags
 from .kernels import triangle_closest_point
 from .soft_contacts_sdf import _emit_soft_ef_contact, _shape_frames
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _HEIGHTFIELD_CELLS_PER_TASK = 256
 # The feature search sits near 128 registers per thread; smaller blocks keep occupancy from
@@ -138,7 +143,7 @@ def _closest_heightfield_feature(
     return best, best_bary, best_y, best_normal, best_cell
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def create_soft_heightfield_face_contacts(
     face_pairs: wp.array[wp.vec2i],
     particle_q: wp.array[wp.vec3],
@@ -232,7 +237,8 @@ def create_soft_heightfield_face_contacts(
         )
 
 
-@wp.kernel
+# Only launched when the non-differentiable large-scan workspace is allocated (requires_grad=False).
+@wp.kernel(enable_backward=False)
 def find_heightfield_task_contacts(
     face_pairs: wp.array[wp.vec2i],
     particle_q: wp.array[wp.vec3],
@@ -339,6 +345,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )
     if workspace is None:
         return
@@ -351,6 +358,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         inputs=[*inputs, offsets, winners, cells_per_task, grid_size],
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )
     wp.launch(
         create_soft_heightfield_face_contacts,
@@ -359,4 +367,5 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )

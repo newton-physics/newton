@@ -229,7 +229,7 @@ Before loading assets, register solver-specific attributes:
 
    model_mujoco = builder_mujoco.finalize()
    assert hasattr(model_mujoco, "mujoco")
-   assert hasattr(model_mujoco.mujoco, "condim")
+   assert hasattr(model_mujoco.mujoco, "geom_priority")
 
 MuJoCo boolean custom attributes use a ``parse_bool`` transformer (registered by :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`) that handles strings (``"true"``/``"false"``), integers, and native booleans.
 
@@ -473,8 +473,9 @@ For more information about USD integration and the schema resolver system, see :
 Values per deformable object
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-USD imports record curves, surfaces, and volumes, but do not yet read custom
-values at ``CURVE``, ``SURFACE``, or ``VOLUME`` frequency. Unassigned rows keep
+USD imports record curves, surfaces, volumes, and point sets, but do not yet
+read custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET``
+frequency. Unassigned rows keep
 the registered attribute's default. This limitation does not affect ordinary
 deformable material parsing or the supported per-particle, per-tetrahedron,
 and per-triangle custom arrays on a ``TetMesh``.
@@ -776,6 +777,85 @@ Frequencies that do not declare articulation ownership remain unavailable throug
 ``ArticulationView``. This is appropriate for global rows or relationships that can
 span multiple articulations, such as contact pairs.
 
+Per-World Custom Frequencies
+----------------------------
+
+A custom frequency can declare that each of its rows belongs to one world, like
+bodies, shapes, and joints do. Set
+:attr:`~newton.ModelBuilder.CustomFrequency.world_attribute` to the full key
+``<frequency>_world`` of a ``wp.int32`` attribute that uses the same custom frequency,
+is assigned to :class:`~newton.Model`, and declares ``references="world"``.
+
+For such a frequency, :meth:`~newton.ModelBuilder.finalize` validates the world
+indices the same way as for built-in entities: they must lie in
+``[-1, world_count - 1]``, rows must be grouped by world in ascending order, and
+global rows (world ``-1``) may only appear at the beginning or end. The finalized
+model also exposes two attributes next to the frequency's arrays, even when the
+frequency has no rows:
+
+* ``<name>_count``: the number of rows (an ``int``).
+* ``<name>_world_start``: a ``wp.array[wp.int32]`` of length ``world_count + 2``
+  with the same layout as :attr:`~newton.Model.body_world_start`. Rows of world
+  ``w`` are in ``[world_start[w], world_start[w + 1])``.
+
+The attributes are placed in the frequency's namespace, or directly on the model
+for a frequency without a namespace. Their names must not collide with existing
+attributes. MuJoCo equality constraints use this mechanism to publish
+``model.mujoco.equality_constraint_count`` and
+``model.mujoco.equality_constraint_world_start``.
+
+The per-row arrays of a custom frequency without rows are omitted from the
+finalized model. Set :attr:`~newton.ModelBuilder.CustomFrequency.publish_empty`
+to publish them as zero-length arrays instead, so code can read them without
+checking the row count. MuJoCo equality constraints do this.
+
+.. testcode:: custom-world-frequency
+
+   import newton
+   import warp as wp
+
+   template = newton.ModelBuilder()
+   template.add_custom_frequency(
+       newton.ModelBuilder.CustomFrequency(
+           name="sensor",
+           namespace="demo",
+           world_attribute="demo:sensor_world",
+       )
+   )
+   template.add_custom_attribute(
+       newton.ModelBuilder.CustomAttribute(
+           name="sensor_world",
+           namespace="demo",
+           frequency="demo:sensor",
+           dtype=wp.int32,
+           references="world",
+       )
+   )
+   template.add_custom_attribute(
+       newton.ModelBuilder.CustomAttribute(
+           name="sensor_value",
+           namespace="demo",
+           frequency="demo:sensor",
+           dtype=wp.float32,
+       )
+   )
+   # The world is inferred from the active world and remapped when replicated.
+   template.add_custom_values_batch([{"demo:sensor_value": 1.0}, {"demo:sensor_value": 2.0}])
+
+   scene = newton.ModelBuilder()
+   scene.replicate(template, 3)
+   model = scene.finalize(device="cpu")
+
+   print(model.demo.sensor_world.numpy())
+   print(model.demo.sensor_count)
+   print(model.demo.sensor_world_start.numpy())
+
+.. testoutput:: custom-world-frequency
+
+   [0 0 1 1 2 2]
+   6
+   [0 2 4 6 6]
+
 USD Parsing Support
 -------------------
 
@@ -996,9 +1076,10 @@ or articulation IDs, default references for existing rows follow the same remap
 as explicit values. References to removed objects become ``-1``. These operations
 do not change the declared default for rows added later.
 
-Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, or ``VOLUME`` to reference
-built-in deformable objects. The strings ``"curve"``, ``"surface"``, and
-``"volume"`` refer to custom frequencies, regardless of registration order.
+Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, ``VOLUME``, or
+``POINT_SET`` to reference built-in deformable objects. The strings
+``"curve"``, ``"surface"``, ``"volume"``, and ``"point_set"`` refer to custom
+frequencies, regardless of registration order.
 Existing built-in strings such as ``"body"`` and ``"world"`` remain supported.
 Registering an attribute does not rewrite its ``references`` field. Finalized
 model metadata uses enum values for built-in references and strings for custom
@@ -1040,6 +1121,14 @@ Supported reference types:
   replaced with the destination builder's ``current_world`` during merging
 * Custom frequency keys (e.g., ``"mujoco:pair"``) — offset by that frequency's count
 
+At :meth:`~newton.ModelBuilder.finalize`, integer attributes that reference
+``"particle"``, ``"body"``, ``"shape"``, ``"joint"``, or ``"articulation"`` are
+checked to be smaller than the entity count. Negative values are sentinels, such
+as ``-1`` for no entity (or the world for bodies), and are not checked. An
+out-of-range value raises a ``ValueError`` that names the attribute, the row,
+and the row's label when the frequency declares a
+:attr:`~newton.ModelBuilder.CustomFrequency.label_attribute`.
+
 Querying Counts
 ---------------
 
@@ -1059,7 +1148,7 @@ Use :meth:`~newton.Model.get_custom_frequency_count` to get the count for a cust
    pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
 
 .. note::
-   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:condim")`` for a namespaced attribute.
+   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:geom_priority")`` for a namespaced attribute.
 
 ArticulationView Limitations
 ----------------------------
