@@ -5,4 +5,3 @@ Add experimental large-world support to `SolverSteel`:
   - With `articulated_contact_response="propagation"`, solve worlds with at least 64 free bodies on a compact free-body path that applies per-body velocity limits to the propagated twists. Results in such worlds can differ slightly from earlier versions.
   - Ignore nonpositive drive stiffness in Steel's sparse mass factorization. Set a positive stiffness on drives that should contribute to the factorization.
   - Fix `SolverSteel` with `use_parallel_streams=True` failing CUDA graph capture when some articulation-size groups factor their mass matrices in the tile instead of on their own stream.
-  - Fix Steel friction patches giving a slipped end's spring and warm start to the other anchor when only one spring survives a rebuild. Results with persistent friction patches, which are on by default, can differ slightly from earlier versions.

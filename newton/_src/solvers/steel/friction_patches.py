@@ -1017,17 +1017,6 @@ def _build(
                 location1 = location1 + wp.dot(end1 - centroid, across) * across
                 location0 = location0 + wp.dot(end0 - centroid, normal) * normal
                 location1 = location1 + wp.dot(end1 - centroid, normal) * normal
-        # With one surviving spring, let the closer end try it first. Otherwise
-        # the first end can take the opposite end's history after it slips.
-        if anchors == 2 and prev_anchor_stop == prev_start + 1:
-            survivor = prev.members[prev_start]
-            center = 0.5 * (
-                _world_point(q, frame.body_a[first], prev.anchor_a[survivor])
-                + _world_point(q, frame.body_b[first], prev.anchor_b[survivor])
-            )
-            if wp.length_sq(center - location1) < wp.length_sq(center - location0):
-                first, second = second, first
-                location0, location1 = location1, location0
         for aidx in range(anchors):
             c = first
             if aidx == 1:
