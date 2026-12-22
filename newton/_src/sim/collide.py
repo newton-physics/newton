@@ -21,7 +21,7 @@ from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
-    admit_speculative_contact,
+    contact_passes_speculative_gap_check,
     contact_separation,
     contact_sort_key_layout,
     make_contact_sort_key_with_bits,
@@ -240,6 +240,7 @@ _ANALYTIC_PRIMITIVE_PAIRS = frozenset(
         (int(GeoType.SPHERE), int(GeoType.CAPSULE)),
         (int(GeoType.SPHERE), int(GeoType.BOX)),
         (int(GeoType.CAPSULE), int(GeoType.CAPSULE)),
+        (int(GeoType.BOX), int(GeoType.BOX)),
     }
 )
 
@@ -390,18 +391,23 @@ def write_contact_speculative(
     output_index: int,
 ) -> bool:
     """Write a present or exactly predicted contact to the output arrays."""
+    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     index = output_index
     if index < 0:
-        if not admit_speculative_contact(contact_data, writer_data):
+        if not contact_passes_speculative_gap_check(
+            contact_data,
+            writer_data.shape_transform,
+            writer_data.shape_linear_velocity,
+            writer_data.shape_angular_velocity,
+            writer_data.collision_update_dt,
+            writer_data.max_speculative_extension,
+        ):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
     _write_contact_at_index(contact_data, writer_data, index, normal)
     return index < writer_data.contact_max
-
-
-write_contact_speculative.predictive_admission = admit_speculative_contact
 
 
 @wp.func
@@ -2686,6 +2692,7 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            has_box_pairs = True
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
             exhaustive_hulls_only = False
@@ -2812,6 +2819,16 @@ class CollisionPipeline:
                             if mesh_sdf_identity_scale_only and runtime_scale_sdf_shapes.size > 0:
                                 unit_scale_sdf_shapes = runtime_scale_sdf_shapes
                 # Per-shape capacity masks: a variant row counts as any variant shape it can hold.
+                # Avoid the clipping stack and register cost in kernels that
+                # cannot receive box pairs. Include all reachable variants.
+                boxes = capacity(route_rows & (route_types == int(GeoType.BOX)))
+                if explicit_pairs_host is not None:
+                    a, b = explicit_pairs_host.T
+                    has_box_pairs = bool(np.any(boxes[a] & boxes[b]))
+                else:
+                    has_box_pairs = np.count_nonzero(boxes) > 1
+                    if has_box_pairs and model.world_count > 1:
+                        has_box_pairs = _compute_per_world_mask_pair_max(model, boxes) > 0
                 mesh_capacity = capacity(mesh_mask)
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
@@ -3021,6 +3038,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                has_box_pairs=has_box_pairs,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
