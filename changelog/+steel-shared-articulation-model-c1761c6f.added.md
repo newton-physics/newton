@@ -1,0 +1,1 @@
+Add `SolverSteel`'s `shared_articulation_model` option (`True` by default), which reads the joint layout of replicated articulations, and while the copies match their joint frames and body inertial data, once for all of them in forward kinematics.
