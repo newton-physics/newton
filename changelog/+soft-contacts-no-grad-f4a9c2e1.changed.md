@@ -1,1 +1,1 @@
-Reduce cold compilation time for full-surface soft contacts with `requires_grad=False`. Use `requires_grad=True` when differentiating soft contacts.
+Reduce cold compilation time for full-surface soft contacts by generating no adjoints for SDF and heightfield edge and face detection. To differentiate the gap of these contacts, evaluate it on the tape from the stored contact points, barycentric weights, and normals and the live particle positions. Particle contacts and mesh BVH contacts still need `requires_grad=True` for gradients through `CollisionPipeline.collide()`.
