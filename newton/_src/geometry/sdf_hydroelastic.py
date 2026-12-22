@@ -686,9 +686,9 @@ class HydroelasticSDF:
             self._max_pair_iso_voxels = _MAX_DETERMINISTIC_PAIR_ISO_VOXELS if deterministic else self.max_num_iso_voxels
             self._pair_voxel_overflow = wp.zeros((1,), dtype=wp.int32)
             # Highest count since the last host poll of each traversal stage, of
-            # the face contacts and of the voxels over the per-pair limit, for the
-            # overflow warning.
-            self._stage_count_peak = wp.zeros((len(_OVERFLOW_STAGES) + 2,), dtype=wp.int32)
+            # the face contacts, of the voxels over the per-pair limit and of
+            # failed reduction hashtable inserts.
+            self._stage_count_peak = wp.zeros((len(_OVERFLOW_STAGES) + 3,), dtype=wp.int32)
 
             # Face contacts written directly to GlobalContactReducer (no intermediate buffers)
             # When pre-pruning is active, far fewer contacts reach the buffer so we
@@ -1067,25 +1067,17 @@ class HydroelasticSDF:
         self._launch_counter += 1
         if self._launch_counter % self._host_warning_poll_interval == 0:
             self._warn_buffer_overflow()
-            hashtable_failures = int(self.contact_reduction.reducer.ht_insert_failures.numpy()[0])
-            if hashtable_failures > 0:
-                warnings.warn(
-                    "Hydroelastic reduction dropped contacts due to hashtable insert "
-                    f"failures ({hashtable_failures}). Increase rigid_contact_max "
-                    "and/or HydroelasticSDF.Config.contact_reduction_hashtable_size_factor.",
-                    NewtonWarning,
-                    stacklevel=_external_warning_stacklevel(),
-                )
 
     def _warn_buffer_overflow(self) -> None:
-        """Warn once per poll when a traversal or face buffer overflowed since the last poll."""
+        """Report buffer overflows and peak hashtable insert failures since the last poll."""
         peaks = self._stage_count_peak.numpy().copy()
         self._stage_count_peak.zero_()
         capacities = (self.max_num_blocks_broad, *self.iso_max_dims, self.max_num_face_contacts)
         options = ("buffer_mult_broad", *("buffer_mult_iso",) * 4, "buffer_mult_contact")
         names = (*_OVERFLOW_STAGES, "face contacts")
+        pair_voxels, hashtable_failures = peaks[-2:]
         details = []
-        for name, peak, capacity, option in zip(names, peaks[:-1], capacities, options, strict=True):
+        for name, peak, capacity, option in zip(names, peaks[:-2], capacities, options, strict=True):
             if peak <= capacity:
                 continue
             if name == "face contacts" and self._face_contacts_at_deterministic_limit:
@@ -1096,16 +1088,25 @@ class HydroelasticSDF:
             else:
                 remedy = f"increase HydroelasticSDF.Config.{option}"
             details.append(f"{name}: {int(peak):,} needed, {capacity:,} allocated ({remedy})")
-        if peaks[-1] > 0:
+        if pair_voxels > 0:
             details.append(
                 f"iso voxels over the per-pair deterministic limit of {_MAX_DETERMINISTIC_PAIR_ISO_VOXELS:,}: "
-                f"{int(peaks[-1]):,} dropped across all shape pairs (reduce the SDF resolution, "
+                f"{int(pair_voxels):,} dropped across all shape pairs (reduce the SDF resolution, "
                 "or use deterministic=wp.DeterministicMode.NOT_GUARANTEED)"
             )
         if details:
             warnings.warn(
                 "Hydroelastic buffers overflowed and contacts were dropped. A shape pair can lose part of "
                 "its contact surface, which gives wrong forces. " + "; ".join(details) + ".",
+                NewtonWarning,
+                stacklevel=_external_warning_stacklevel(),
+            )
+
+        if hashtable_failures > 0:
+            warnings.warn(
+                "Hydroelastic reduction dropped contacts due to hashtable insert "
+                f"failures ({hashtable_failures}). Increase rigid_contact_max "
+                "and/or HydroelasticSDF.Config.contact_reduction_hashtable_size_factor.",
                 NewtonWarning,
                 stacklevel=_external_warning_stacklevel(),
             )
@@ -2491,6 +2492,7 @@ def verify_collision_step(
     wp.atomic_max(stage_count_peak, 4, num_iso_voxels[0])
     wp.atomic_max(stage_count_peak, 5, num_faces)
     wp.atomic_max(stage_count_peak, 6, pair_voxel_overflow[0])
+    wp.atomic_max(stage_count_peak, 7, ht_insert_failures[0])
     has_overflow = False
     if num_broad_collide[0] > max_num_broad_collide:
         wp.printf(

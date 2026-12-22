@@ -125,6 +125,7 @@ class SolverKaminoImpl(SolverBase):
         config: SolverKaminoImpl.Config | None = None,
         *,
         midpoint_detection: bool = False,
+        deterministic: bool = False,
     ):
         """
         Initializes the Kamino physics solver for the given set of multi-body systems
@@ -139,6 +140,7 @@ class SolverKaminoImpl(SolverBase):
             config: Optional solver config.
             midpoint_detection: Whether a detector is passed to :meth:`step`,
                 allowing the ``"moreau"`` integrator.
+            deterministic: Whether to enable run-to-run deterministic solver paths.
         """
         # Ensure the input containers are valid
         if not isinstance(model, ModelKamino):
@@ -313,6 +315,7 @@ class SolverKaminoImpl(SolverBase):
                 solver_kwargs=None if uses_lox or uses_dense_scc else linear_solver_kwargs,
                 sparse=self._config.sparse_dynamics,
                 decouple_joint_dynamics=self._config.dynamics_solver in ("padmm", "scc"),
+                deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
             )
 
         # Allocate the impulses that act on the bodies, and the impulses of the original rows,
@@ -336,6 +339,7 @@ class SolverKaminoImpl(SolverBase):
                 constraints=self._config.constraints,
                 rotation_correction=self._rotation_correction,
                 compute_solution_metrics=self._problem_fd is not None,
+                deterministic=deterministic,
             )
         elif self._config.dynamics_solver == "padmm":
             self._solver_fd = PADMMSolver(
@@ -360,6 +364,7 @@ class SolverKaminoImpl(SolverBase):
                 config=self._config.scc,
                 warmstart=self._warmstart_mode,
                 collect_info=self._config.collect_solver_info,
+                deterministic=deterministic,
             )
         else:
             raise ValueError(f"Unsupported dynamics solver: {self._config.dynamics_solver}")
