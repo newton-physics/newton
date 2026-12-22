@@ -968,9 +968,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     capture resources internally. Run an uncaptured warm-up step for rheology
     modes that build an inner graph lazily, and keep model topology, solver
     configuration, captured buffers, and step arguments fixed across replays.
-    Keep :meth:`reset` outside capture and call
-    :meth:`check_sparse_grid_rebuild_status` after replay to report
-    sparse-grid capacity failures.
+    Keep full resets outside capture. If a graph resets selected worlds
+    before the host can call :meth:`check_sparse_grid_rebuild_status`, enable
+    :attr:`Config.preserve_sparse_status_on_reset` to retain failures until
+    the host handles them.
 
     [1] https://doi.org/10.1145/2897824.2925877
 
@@ -1075,6 +1076,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         counts elsewhere. Call :meth:`check_sparse_grid_rebuild_status` after
         graph replay to detect sparse-grid overflow.
         """
+        preserve_sparse_status_on_reset: bool = dataclass_field(default=False, kw_only=True)
+        """Keep sparse-grid and active-particle failures across all resets.
+
+        Enable this when automatic world resets can run before the next
+        :meth:`~newton.solvers.SolverImplicitMPM.check_sparse_grid_rebuild_status` call.
+        After discarding the affected rollout and restoring valid state, call
+        :meth:`~newton.solvers.SolverImplicitMPM.clear_sparse_grid_rebuild_status` outside capture.
+        By default, a full reset or a mask selecting any world clears both errors.
+        """
         max_active_particle_count: int = dataclass_field(default=-1, kw_only=True)
         """Maximum active particles across all worlds, or -1 for full evaluation.
 
@@ -1089,8 +1099,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             Full particle state stays resident and scans visit every particle.
 
             An overflowing step leaves particle state unchanged in all worlds.
-            Discard the affected rollout. A full reset or a reset selecting
-            any world clears the error reported by :meth:`check_sparse_grid_rebuild_status`.
+            Discard the affected rollout. See :attr:`preserve_sparse_status_on_reset`
+            for how resets affect the error.
         """
         max_leaf_node_count: int = -1
         """Maximum NanoVDB leaf-node count across all worlds.
@@ -1931,6 +1941,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.grid_padding = config.grid_padding
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
+        self._preserve_sparse_status_on_reset = config.preserve_sparse_status_on_reset
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
             "max_leaf_node_count", config.max_leaf_node_count
         )
@@ -2208,8 +2219,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         Call this method outside graph capture after replay. It synchronizes
         the solver device and is a no-op for non-rebuildable grids.
 
-        Failures accumulate across worlds until a full :meth:`reset` or a
-        reset selecting any world. An overflowing step skips particle
+        Checking never clears failures. They accumulate across worlds until
+        :meth:`clear_sparse_grid_rebuild_status` or, by default, a full
+        :meth:`reset` or a reset selecting any world. See
+        :attr:`Config.preserve_sparse_status_on_reset`. An overflowing step skips particle
         integration in every world. Later steps can advance if they fit.
         The next over-capacity step records the error again.
 
@@ -2237,12 +2250,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if status != wp.Volume.REBUILD_SUCCESS:
             raise _sparse_grid_rebuild_error(status)
 
-    def _clear_sparse_grid_rebuild_status(self) -> None:
-        """Clear the latest and accumulated sparse-grid rebuild status.
+    def clear_sparse_grid_rebuild_status(self) -> None:
+        """Clear sparse-grid rebuild and active-particle errors for all worlds.
 
-        Call this outside graph capture after handling a reported rebuild
-        failure. A subsequent :meth:`check_sparse_grid_rebuild_status` then
-        reports only failures produced after this boundary.
+        Call outside capture after handling the failure reported by
+        :meth:`check_sparse_grid_rebuild_status`. Clearing the status does
+        not restore state or recover a skipped step.
 
         Raises:
             RuntimeError: If called while the solver device is capturing a graph.
@@ -2496,10 +2509,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         every warm-start field. Each valid reset refreshes the
         previous-collider-pose cache from ``state``.
 
-        A full reset or a mask selecting any world clears both sparse-grid
-        and particle overflow status for all worlds. This acknowledges an
-        overflow without recovering the skipped step. An all-false mask
-        preserves both errors.
+        By default, a full reset or a mask selecting any world clears both
+        sparse-grid and particle overflow status for all worlds. An all-false
+        mask preserves both errors. With :attr:`Config.preserve_sparse_status_on_reset`,
+        only :meth:`clear_sparse_grid_rebuild_status` clears them.
 
         When present, the final mask entry selects
         global particle-backed history and collider poses whose world index is
@@ -2527,11 +2540,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         state_flags = int(StateFlags.ALL if flags is None else flags)
         reset_particle_history = bool(state_flags & int(StateFlags.PARTICLE))
 
-        # Clearing first ensures a capture-time rejection cannot leave state
-        # partially reset.
+        # Reject a full reset before mutating any state, even when its status is retained.
         if world_mask is None:
-            self._clear_sparse_grid_rebuild_status()
-        elif self._grid_status is not None:
+            if self.model.device.is_capturing:
+                raise RuntimeError("Cannot perform a full implicit MPM reset during graph capture")
+            if not self._preserve_sparse_status_on_reset:
+                self.clear_sparse_grid_rebuild_status()
+        elif self._grid_status is not None and not self._preserve_sparse_status_on_reset:
             overflow = None if self._particle_working_set is None else self._particle_working_set.overflow
             wp.launch(
                 _clear_sparse_grid_rebuild_status_masked,
