@@ -17,7 +17,7 @@ import warnings
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from os import PathLike
@@ -1982,6 +1982,9 @@ class ModelBuilder:
         """Names of the shape groups each shape is assigned to."""
         self._shape_group_rules: dict[str, ShapeGroupRule | None] = {}
         """Criteria of the shape groups defined by :meth:`add_shape_group`, ``None`` for groups without criteria."""
+        self._shape_group_flags: dict[str, int] = {}
+        """Flags of the shape groups defined with ``flags``, here or in merged builders; a variant row in such a
+        group is skipped while it holds a shape with none of them."""
         self.shape_type: list[int] = []
         """Geometry type ids accumulated for :attr:`Model.shape_type`."""
         self.shape_scale: list[Vec3] = []
@@ -4383,6 +4386,7 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         # Groups defined by criteria become assigned groups here; resolving them may raise.
         shape_groups = builder._resolved_shape_groups()
+        self._merge_shape_group_flags(builder._shape_group_flags)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
         copy_range = np.arange(copy_count, dtype=np.int64)
@@ -7249,6 +7253,7 @@ class ModelBuilder:
         for variant in variants:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
+        self._merge_shape_group_flags(*(variant._shape_group_flags for variant in variants))
         for variant, snapshot in zip(variants, variant_set.variants, strict=True):
             if variant._shape_group_rules:
                 for shape, groups in zip(snapshot.shapes, variant._resolved_shape_groups(), strict=True):
@@ -10060,8 +10065,9 @@ class ModelBuilder:
             exclude_shapes: Selector of shapes left out, like ``shapes``.
 
         Raises:
-            ValueError: If the group is already defined, ``flags`` is zero, a group name is empty or
-                not a string, or a group in ``groups`` or ``exclude_groups`` depends on this one.
+            ValueError: If the group is already defined, ``flags`` is zero or differs from the flags of a
+                merged group of the same name, a group name is empty or not a string, or a group in
+                ``groups`` or ``exclude_groups`` depends on this one.
             TypeError: If ``groups`` or ``exclude_groups`` is a string rather than a sequence of names,
                 or ``shapes`` or ``exclude_shapes`` is not a valid selector.
 
@@ -10096,7 +10102,20 @@ class ModelBuilder:
                 visited.add(group)
                 dependency = self._shape_group_rules.get(group)
                 pending.extend(dependency.references if dependency is not None else ())
+        if flags is not None:
+            self._merge_shape_group_flags({name: rule.flags})
         self._shape_group_rules[name] = rule
+
+    def _merge_shape_group_flags(self, *group_flags: Mapping[str, int]) -> None:
+        """Add the flags of shape groups, which must match the flags the groups already have."""
+        merged = dict(self._shape_group_flags)
+        for flags in group_flags:
+            for name, value in flags.items():
+                if merged.setdefault(name, value) != value:
+                    raise ValueError(
+                        f"Shape group {name!r} is defined with different flags, {merged[name]:#x} and {value:#x}."
+                    )
+        self._shape_group_flags = merged
 
     def _resolve_shape_groups(self) -> dict[str, np.ndarray]:
         """Membership mask of each shape group."""
@@ -16523,7 +16542,7 @@ class ModelBuilder:
             m._shape_groups = {
                 name: ShapeGroup(
                     np.flatnonzero(members).astype(np.int32),
-                    rule.flags if (rule := self._shape_group_rules.get(name)) is not None else 0,
+                    self._shape_group_flags.get(name, 0),
                 )
                 for name, members in shape_groups.items()
             }

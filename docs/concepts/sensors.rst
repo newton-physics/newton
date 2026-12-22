@@ -194,7 +194,8 @@ per world, such as a terrain, is ray cast without traversal. A queried group wit
 captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
 (:meth:`ModelBuilder.add_body_variants() <newton.ModelBuilder.add_body_variants>`) is in the groups of all the
 variant shapes it can hold, and queries skip it while it holds no shape or, for a group defined with
-``flags``, a shape with none of them.
+``flags``, a shape with none of them. This also holds after the group's builder is merged, so groups of the
+same name must be defined with the same ``flags``.
 
 Camera Images
 -------------

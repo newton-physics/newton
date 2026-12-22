@@ -177,6 +177,19 @@ class TestShapeGroups(unittest.TestCase):
         builder.approximate_meshes(method="convex_hull", shape_indices=[shape], keep_visual_shapes=True)
         self.assertEqual(builder._shape_groups, [("robot",), ("robot",)])
 
+    def test_merged_group_flags_must_match(self):
+        """Reject a group of the same name defined with other flags, in either order of definition and merge."""
+        env = newton.ModelBuilder()
+        env.add_shape_group("camera", flags=newton.ShapeFlags.VISIBLE)
+        builder = newton.ModelBuilder()
+        builder.add_shape_group("camera", flags=newton.ShapeFlags.COLLIDE_SHAPES)
+        with self.assertRaisesRegex(ValueError, "different flags"):
+            builder.add_builder(env)
+        builder = newton.ModelBuilder()
+        builder.add_builder(env)
+        with self.assertRaisesRegex(ValueError, "different flags"):
+            builder.add_shape_group("camera", flags=newton.ShapeFlags.COLLIDE_SHAPES)
+
     def test_groups_from_mjcf_geom_groups(self):
         """Put each MJCF geom in the shape group of its MuJoCo geom group."""
         mjcf = """
@@ -287,12 +300,49 @@ def test_intersect_ray_shape_group_variant_rows(test: TestShapeGroups, device):
             np.testing.assert_array_equal(_cast_down(model, name, device)[1], [site_row, -1])
 
 
+def test_intersect_ray_shape_group_variant_flags_after_merge(test: TestShapeGroups, device):
+    """Keep skipping a populated variant row that lacks a group's flags after the group's builder is merged."""
+
+    def collider(visible: bool) -> newton.ModelBuilder:
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_box(body, hx=0.2, hy=0.2, hz=0.2, cfg=newton.ModelBuilder.ShapeConfig(is_visible=visible))
+        builder.add_shape_group("seen", flags=newton.ShapeFlags.VISIBLE)
+        return builder
+
+    env = newton.ModelBuilder()
+    env.add_body_variants(env.add_body(), [collider(True), collider(False)])
+    env.add_shape_group("camera", flags=newton.ShapeFlags.VISIBLE)
+    robot = newton.ModelBuilder()
+    robot.add_builder(env)
+    builder = newton.ModelBuilder()
+    builder.replicate(robot, 2)
+    builder.default_bvh_cfg.shape_flags |= newton.ShapeFlags.COLLIDE_SHAPES
+    builder.default_bvh_cfg.shape_groups = ("camera", "seen")
+    model = builder.finalize(device=device)
+    rows = _group_shapes(model, "camera")
+    test.assertEqual(_group_shapes(model, "seen"), rows)
+    model.select_body_variants(wp.array([0, 1], dtype=wp.int32, device=device))
+    model.bvh_refit_shapes(model.state())
+    for name in ("camera", "seen"):
+        with test.subTest(shape_group=name):
+            np.testing.assert_array_equal(_cast_down(model, name, device)[1], [rows[0], -1])
+    # Both rows hold a collider, so the group skips the second for its flags, not for being empty.
+    np.testing.assert_array_equal(_cast_down(model, None, device)[1], rows)
+
+
 devices = get_test_devices()
 add_function_test(TestShapeGroups, "test_intersect_ray_shape_groups", test_intersect_ray_shape_groups, devices=devices)
 add_function_test(
     TestShapeGroups,
     "test_intersect_ray_shape_group_variant_rows",
     test_intersect_ray_shape_group_variant_rows,
+    devices=devices,
+)
+add_function_test(
+    TestShapeGroups,
+    "test_intersect_ray_shape_group_variant_flags_after_merge",
+    test_intersect_ray_shape_group_variant_flags_after_merge,
     devices=devices,
 )
 
