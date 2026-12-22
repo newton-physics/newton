@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from ..sim import Model, State
 
 
+BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
+"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
 SHAPE_BOUNDS_BLOCK_DIM = 256
 _SHAPE_FLAG_VISIBLE = wp.constant(wp.int32(int(ShapeFlags.VISIBLE)))
 
@@ -92,10 +94,6 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
     return compute_box_bounds(transform, size)
 
 
-BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
-
-
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
     variant_entries: wp.array[wp.int32],
@@ -118,30 +116,6 @@ def mark_inactive_bvh_shapes(
             flags = flags & ~_SHAPE_FLAG_VISIBLE
         active = (flags & flags_mask) != 0
     query_shapes[entry] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
-
-
-@wp.kernel(enable_backward=False)
-def compute_enabled_shapes(
-    shape_flags: wp.array[wp.int32],
-    shape_flags_mask: wp.int32,
-    shape_opacity: wp.array[wp.float32],
-    out_shape_enabled: wp.array[wp.uint32],
-    out_shape_enabled_count: wp.array[wp.int32],
-):
-    tid = wp.tid()
-
-    flags = shape_flags[tid]
-
-    # A fully transparent shape (e.g. an MJCF helper geom with rgba alpha 0) is not visible, so it must not occlude
-    # other shapes. Clear VISIBLE before applying the mask so shapes selected through other flags are kept.
-    if shape_opacity.shape[0] > 0 and shape_opacity[tid] <= 0.0:
-        flags = flags & ~_SHAPE_FLAG_VISIBLE
-
-    if not bool(flags & shape_flags_mask):
-        return
-
-    index = wp.atomic_add(out_shape_enabled_count, 0, 1)
-    out_shape_enabled[index] = wp.uint32(tid)
 
 
 @wp.func
@@ -214,9 +188,6 @@ def compute_shape_world_transforms(
 
 @wp.kernel(enable_backward=False)
 def compute_shape_bvh_bounds(
-    shape_count_enabled: wp.int32,
-    world_count: wp.int32,
-    shape_world_index: wp.array[wp.int32],
     shape_enabled: wp.array[wp.uint32],
     shape_types: wp.array[wp.int32],
     shape_sizes: wp.array[wp.vec3f],
@@ -224,22 +195,9 @@ def compute_shape_bvh_bounds(
     shape_bounds: wp.array2d[wp.vec3f],
     out_bvh_lowers: wp.array[wp.vec3f],
     out_bvh_uppers: wp.array[wp.vec3f],
-    out_bvh_groups: wp.array[wp.int32],
 ):
-    tid = wp.tid()
-    bvh_index_local = tid % shape_count_enabled
-    if bvh_index_local >= shape_count_enabled:
-        return
-
-    shape_index = shape_enabled[bvh_index_local]
-
-    world_index = shape_world_index[shape_index]
-    if world_index < 0:
-        world_index = world_count + world_index
-
-    if world_index >= world_count:
-        return
-
+    entry = wp.tid()
+    shape_index = shape_enabled[entry]
     transform = shape_transforms[shape_index]
     size = shape_sizes[shape_index]
     geom_type = shape_types[shape_index]
@@ -271,41 +229,21 @@ def compute_shape_bvh_bounds(
         max_bounds = shape_bounds[shape_index, 1]
         lower, upper = compute_shape_bounds(transform, size, min_bounds, max_bounds)
 
-    out_bvh_lowers[bvh_index_local] = lower
-    out_bvh_uppers[bvh_index_local] = upper
-    out_bvh_groups[bvh_index_local] = world_index
+    out_bvh_lowers[entry] = lower
+    out_bvh_uppers[entry] = upper
 
 
 @wp.kernel(enable_backward=False)
 def compute_particle_bvh_bounds(
-    num_particles: wp.int32,
-    world_count: wp.int32,
-    particle_world_index: wp.array[wp.int32],
     particle_position: wp.array[wp.vec3f],
     particle_radius: wp.array[wp.float32],
     out_bvh_lowers: wp.array[wp.vec3f],
     out_bvh_uppers: wp.array[wp.vec3f],
-    out_bvh_groups: wp.array[wp.int32],
 ):
-    tid = wp.tid()
-    bvh_index_local = tid % num_particles
-    if bvh_index_local >= num_particles:
-        return
-
-    particle_index = bvh_index_local
-
-    world_index = particle_world_index[particle_index]
-    if world_index < 0:
-        world_index = world_count + world_index
-
-    if world_index >= world_count:
-        return
-
-    lower, upper = compute_sphere_bounds(particle_position[particle_index], particle_radius[particle_index])
-
-    out_bvh_lowers[bvh_index_local] = lower
-    out_bvh_uppers[bvh_index_local] = upper
-    out_bvh_groups[bvh_index_local] = world_index
+    particle = wp.tid()
+    lower, upper = compute_sphere_bounds(particle_position[particle], particle_radius[particle])
+    out_bvh_lowers[particle] = lower
+    out_bvh_uppers[particle] = upper
 
 
 @wp.kernel(enable_backward=False)
@@ -314,20 +252,12 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
 
-def launch_shape_bvh_bounds(
-    model: Model,
-    lowers: wp.array[wp.vec3f],
-    uppers: wp.array[wp.vec3f],
-    groups: wp.array[wp.int32],
-) -> None:
-    """Launch the shape BVH bounds kernel into the provided ``lowers``/``uppers``/``groups`` arrays."""
+def launch_shape_bvh_bounds(model: Model, lowers: wp.array[wp.vec3f], uppers: wp.array[wp.vec3f]) -> None:
+    """Launch the shape BVH bounds kernel into the provided ``lowers``/``uppers`` arrays."""
     wp.launch(
         kernel=compute_shape_bvh_bounds,
         dim=model.bvh_shape_count_enabled,
         inputs=[
-            model.bvh_shape_count_enabled,
-            model.world_count + 1,
-            model.shape_world,
             model.bvh_shape_enabled,
             model.shape_type,
             model.shape_scale,
@@ -335,7 +265,6 @@ def launch_shape_bvh_bounds(
             model.bvh_shape_bounds,
             lowers,
             uppers,
-            groups,
         ],
         device=model.device,
     )
@@ -356,26 +285,45 @@ def launch_shape_world_transforms(model: Model, state: State) -> None:
     )
 
 
+def launch_mark_inactive_bvh_shapes(model: Model) -> None:
+    """Mark the BVH entries of variant rows that each query skips now in ``model._bvh_query_shapes``."""
+    if not model._bvh_query_variants:
+        return
+    opacity = model.shape_opacity
+    if opacity is None:
+        opacity = wp.empty(0, dtype=wp.float32, device=model.device)
+    for name, (entries, flags) in model._bvh_query_variants.items():
+        wp.launch(
+            kernel=mark_inactive_bvh_shapes,
+            dim=len(entries),
+            inputs=[
+                entries,
+                flags,
+                model.bvh_shape_enabled,
+                model._shape_variant_shape,
+                model.shape_flags,
+                opacity,
+            ],
+            outputs=[model._bvh_query_shapes[name]],
+            device=model.device,
+        )
+
+
 def launch_particle_bvh_bounds(
     model: Model,
     state: State,
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
-    groups: wp.array[wp.int32],
 ) -> None:
-    """Launch the particle BVH bounds kernel into the provided ``lowers``/``uppers``/``groups`` arrays."""
+    """Launch the particle BVH bounds kernel into the provided ``lowers``/``uppers`` arrays."""
     wp.launch(
         kernel=compute_particle_bvh_bounds,
         dim=state.particle_count,
         inputs=[
-            state.particle_count,
-            model.world_count + 1,
-            model.particle_world,
             state.particle_q,
             model.particle_radius,
             lowers,
             uppers,
-            groups,
         ],
         device=model.device,
     )

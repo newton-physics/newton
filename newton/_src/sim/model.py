@@ -2432,6 +2432,7 @@ class Model:
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_bvh_group_roots,
             compute_shape_local_bounds,
+            launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
             launch_shape_world_transforms,
         )
@@ -2476,11 +2477,7 @@ class Model:
         # Variant rows get a BVH entry if any variant shape they can hold would, whatever the opacity of the
         # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
         variant_rows = self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32)
-        flags = query_shape_flags(
-            self._shape_option_flags(),
-            self.shape_opacity.numpy() if self.shape_opacity is not None else None,
-            variant_rows,
-        )
+        flags = self._query_shape_flags()
         # The BVH holds the shapes of every query.
         queries = {None: ((flags & int(shape_flags)) != 0, int(shape_flags))}
         for name in shape_groups:
@@ -2515,8 +2512,9 @@ class Model:
 
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
-        groups = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
-        launch_shape_bvh_bounds(self, lowers, uppers, groups)
+        launch_shape_bvh_bounds(self, lowers, uppers)
+
+        groups = self._bvh_groups(self.shape_world.numpy()[shapes])
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
@@ -2526,7 +2524,7 @@ class Model:
             inputs=[self.bvh_shapes.id, self.bvh_shapes_group_roots],
             device=device,
         )
-        self._mark_inactive_bvh_shapes()
+        launch_mark_inactive_bvh_shapes(self)
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
         """Refit the shape BVH stored on this model for the current state.
@@ -2559,7 +2557,9 @@ class Model:
             return
         if backend != "warp":
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+
         from ..geometry.bvh import (  # noqa: PLC0415
+            launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
             launch_shape_world_transforms,
         )
@@ -2570,38 +2570,11 @@ class Model:
             raise RuntimeError("Model.bvh_refit_shapes() requires Model.bvh_build_shapes() to have been called first.")
         if self.bvh_shape_count_enabled == 0:
             return
-        if self.bvh_shapes is None:
-            raise RuntimeError("Model.bvh_refit_shapes() requires Model.bvh_build_shapes() to have been called first.")
 
         launch_shape_world_transforms(self, state)
-        launch_shape_bvh_bounds(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers, self.bvh_shapes.groups)
+        launch_shape_bvh_bounds(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers)
         self.bvh_shapes.refit()
-        self._mark_inactive_bvh_shapes()
-
-    def _mark_inactive_bvh_shapes(self) -> None:
-        """Mark the BVH entries of variant rows queries skip now, on the device so it also works in CUDA graphs."""
-        from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
-
-        if not self._bvh_query_variants:
-            return
-        opacity = (
-            self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
-        )
-        for name, (entries, flags) in self._bvh_query_variants.items():
-            wp.launch(
-                mark_inactive_bvh_shapes,
-                dim=len(entries),
-                inputs=[
-                    entries,
-                    flags,
-                    self.bvh_shape_enabled,
-                    self._shape_variant_shape,
-                    self.shape_flags,
-                    opacity,
-                ],
-                outputs=[self._bvh_query_shapes[name]],
-                device=self.device,
-            )
+        launch_mark_inactive_bvh_shapes(self)
 
     def _shape_group(self, name: str) -> ShapeGroup:
         """Shape group ``name``."""
@@ -2635,7 +2608,6 @@ class Model:
             raise RuntimeError("Building OptiX shapes requires the newton[optix] extra") from exc
         from ..geometry.bvh import (  # noqa: PLC0415
             SHAPE_BOUNDS_BLOCK_DIM,
-            compute_enabled_shapes,
             compute_shape_bvh_bounds,
             compute_shape_local_bounds,
             compute_shape_world_transforms,
@@ -2647,21 +2619,7 @@ class Model:
         device = self.device
         shape_count = self.shape_count
 
-        enabled = wp.empty(shape_count, dtype=wp.uint32, device=device)
-        num_enabled = wp.zeros(1, dtype=wp.int32, device=device)
-        wp.launch(
-            kernel=compute_enabled_shapes,
-            dim=shape_count,
-            inputs=[
-                self.shape_flags,
-                int(shape_flags),
-                self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=device),
-                enabled,
-                num_enabled,
-            ],
-            device=device,
-        )
-        enabled = enabled[: int(num_enabled.numpy()[0])]
+        enabled = np.flatnonzero(self._query_shape_flags() & int(shape_flags)).astype(np.int32)
         transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
         if shape_count:
             wp.launch(
@@ -2682,22 +2640,17 @@ class Model:
         )
         lowers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
         uppers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
-        groups = wp.zeros(enabled.shape[0], dtype=wp.int32, device=device)
         wp.launch(
             kernel=compute_shape_bvh_bounds,
             dim=enabled.shape[0],
             inputs=[
-                enabled.shape[0],
-                self.world_count + 1,
-                self.shape_world,
-                enabled,
+                wp.array(enabled.astype(np.uint32), dtype=wp.uint32, device=device),
                 self.shape_type,
                 self.shape_scale,
                 transforms,
                 local_bounds,
                 lowers,
                 uppers,
-                groups,
             ],
             device=device,
         )
@@ -2705,7 +2658,6 @@ class Model:
         types = self.shape_type.numpy() if shape_count else np.empty(0, dtype=np.int32)
         # Convex hulls and heightfields are traced as their triangle meshes.
         types = np.where(np.isin(types, (GeoType.CONVEX_MESH, GeoType.HFIELD)), GeoType.MESH, types).astype(np.int32)
-        enabled = enabled.numpy().astype(np.int32)
         # Bounding spheres about the shape origins.
         origins = transforms.numpy()[enabled, :3]
         radii = np.zeros(shape_count, dtype=np.float32)
@@ -2715,7 +2667,6 @@ class Model:
         # Planes are intersected analytically, outside the cells.
         bounded = types[enabled] != GeoType.PLANE
         reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
-        enabled = np.sort(enabled)
         shape_world = self.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
         plane = types[enabled] == GeoType.PLANE
         instance_shapes = enabled[~plane]
@@ -2816,6 +2767,14 @@ class Model:
             flags[self._variant_row_shapes.numpy()] = self._variant_row_flags.numpy()
         return flags
 
+    def _query_shape_flags(self) -> np.ndarray:
+        """:meth:`_shape_option_flags` as shape queries see them; see :func:`query_shape_flags`."""
+        return query_shape_flags(
+            self._shape_option_flags(),
+            self.shape_opacity.numpy() if self.shape_opacity is not None else None,
+            self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32),
+        )
+
     def _shape_current_sources(self) -> list[Any]:
         """:attr:`shape_source` with each variant row's replaced by the source of the variant shape it holds; syncs."""
         sources = list(self.shape_source)
@@ -2825,6 +2784,10 @@ class Model:
                 if held[shape] >= 0:
                     sources[shape] = self._variant_shape_source[held[shape]]
         return sources
+
+    def _bvh_groups(self, worlds: np.ndarray) -> wp.array[wp.int32]:
+        """BVH group of each item in ``worlds``: its world, or the last group if global. Refits keep the groups."""
+        return wp.array(np.where(worlds < 0, self.world_count, worlds), dtype=wp.int32, device=self.device)
 
     def bvh_build_particles(self, state: State, *, bvh_constructor: str | None = None) -> None:
         """Build or rebuild the particle BVH stored on this model.
@@ -2852,8 +2815,9 @@ class Model:
 
         lowers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
-        groups = wp.zeros(num_particles, dtype=wp.int32, device=device)
-        launch_particle_bvh_bounds(self, state, lowers, uppers, groups)
+        launch_particle_bvh_bounds(self, state, lowers, uppers)
+
+        groups = self._bvh_groups(self.particle_world.numpy())
         self.bvh_particles = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_particles_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
@@ -2885,9 +2849,7 @@ class Model:
                 "Model.bvh_refit_particles() requires Model.bvh_build_particles() to have been called first."
             )
 
-        launch_particle_bvh_bounds(
-            self, state, self.bvh_particles.lowers, self.bvh_particles.uppers, self.bvh_particles.groups
-        )
+        launch_particle_bvh_bounds(self, state, self.bvh_particles.lowers, self.bvh_particles.uppers)
         self.bvh_particles.refit()
 
     @property
