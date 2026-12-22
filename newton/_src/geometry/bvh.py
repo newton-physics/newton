@@ -149,30 +149,6 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
     return compute_box_bounds(transform, extent)
 
 
-BVH_SHAPE_TYPES = (
-    GeoType.PLANE,
-    GeoType.HFIELD,
-    GeoType.SPHERE,
-    GeoType.CAPSULE,
-    GeoType.ELLIPSOID,
-    GeoType.CYLINDER,
-    GeoType.BOX,
-    GeoType.MESH,
-    GeoType.CONE,
-    GeoType.CONVEX_MESH,
-    GeoType.GAUSSIAN,
-)
-"""Shape types the shape BVH holds."""
-
-_BVH_SHAPE_TYPE_BITS = wp.constant(wp.int32(sum(1 << int(shape_type) for shape_type in BVH_SHAPE_TYPES)))
-
-
-@wp.func
-def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
-    """Whether the shape BVH holds shapes of ``shape_type``, one of :data:`BVH_SHAPE_TYPES`."""
-    return ((_BVH_SHAPE_TYPE_BITS >> shape_type) & 1) != 0
-
-
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
 """Shape BVH leaf entry that ray queries skip, of a shape outside the query or an inactive variant row."""
 
@@ -203,7 +179,6 @@ def mark_inactive_bvh_shapes(
 
 @wp.kernel(enable_backward=False)
 def compute_enabled_shapes(
-    shape_type: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
@@ -220,9 +195,6 @@ def compute_enabled_shapes(
         flags = flags & ~_SHAPE_FLAG_VISIBLE
 
     if not bool(flags & shape_flags_mask):
-        return
-
-    if not is_supported_shape_type(shape_type[tid]):
         return
 
     index = wp.atomic_add(out_shape_enabled_count, 0, 1)

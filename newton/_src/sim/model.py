@@ -2426,7 +2426,6 @@ class Model:
         if optix_extent is not None:
             raise ValueError("optix_extent requires backend='optix'")
         from ..geometry.bvh import (  # noqa: PLC0415
-            BVH_SHAPE_TYPES,
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_bvh_group_roots,
             compute_shape_bvh_bounds_launch,
@@ -2478,14 +2477,13 @@ class Model:
             self.shape_opacity.numpy() if self.shape_opacity is not None else None,
             self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32),
         )
-        supported = np.isin(self.shape_type.numpy(), BVH_SHAPE_TYPES)
         # The BVH holds the shapes of every query.
-        queries = {None: (supported & ((flags & int(shape_flags)) != 0), int(shape_flags))}
+        queries = {None: ((flags & int(shape_flags)) != 0, int(shape_flags))}
         for name in shape_groups:
             group = self._shape_groups[name]
             members = np.zeros(shape_count, dtype=bool)
             members[group.shapes] = True
-            queries[name] = (members & supported, group.flags)
+            queries[name] = (members, group.flags)
         shapes = np.flatnonzero(np.logical_or.reduce([members for members, _ in queries.values()]))
         self.bvh_shape_enabled = wp.array(shapes.astype(np.uint32), dtype=wp.uint32, device=device)
         self.bvh_shape_count_enabled = len(shapes)
@@ -2685,7 +2683,6 @@ class Model:
             kernel=compute_enabled_shapes,
             dim=shape_count,
             inputs=[
-                self.shape_type,
                 self.shape_flags,
                 int(shape_flags),
                 self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=device),
