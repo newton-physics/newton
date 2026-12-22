@@ -12,7 +12,11 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.collision_core import post_process_minkowski_only
+from newton._src.geometry.contact_data import ContactData
 from newton._src.geometry.mpr import create_solve_mpr
+from newton._src.geometry.multicontact import create_build_manifold
+from newton._src.geometry.narrow_phase import ContactWriterData, _write_contact_simple_speculative
 from newton._src.geometry.support_function import (
     GenericShapeData,
     SupportMapDataProvider,
@@ -974,6 +978,86 @@ add_function_test(
     "test_box_incident_face_split",
     test_box_incident_face_split,
     devices=get_cuda_test_devices(),
+)
+
+
+def test_predictive_box_witnesses(test, device):
+    """Predict coincident box contacts at their respective lever arms."""
+
+    build = create_build_manifold(support_map_lean, _write_contact_simple_speculative, post_process_minkowski_only)
+
+    # Rotate about X with cos(theta) = 4/5 and sin(theta) = 3/5.
+    # The low edge is at y = -half/5, z = -7*half/5 relative to the center.
+    half = 1.0 / 32.0
+    gap = 2.0**-8
+    inset = 2.0**-17
+    rotation = wp.normalize(wp.quat(1.0, 0.0, 0.0, 3.0))
+    center = wp.vec3(0.0, 0.0, 0.125 + 1.4 * half + gap)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def generate(writer: ContactWriterData, depth_error: float):
+        support = GenericShapeData()
+        support.shape_type = int(newton.GeoType.BOX)
+        support.scale = wp.vec3(0.125)
+        box = support
+        box.scale = wp.vec3(half)
+        template = ContactData()
+        template.shape_b = 1
+        # Fix the two inputs to clipping independently of GJK roundoff.
+        # The portal is 2^-17 m inside the projected corner in X.
+        point = wp.vec3(half - inset, -half / 5.0, 0.125)
+        build(
+            support,
+            box,
+            wp.quat_identity(),
+            wp.vec3(),
+            rotation,
+            center,
+            point,
+            point + wp.vec3(0.0, 0.0, gap - depth_error),
+            wp.vec3(0.0, 0.0, 1.0),
+            SupportMapDataProvider(),
+            writer,
+            template,
+        )
+
+    writer = ContactWriterData()
+    writer.contact_max = 5
+    writer.contact_count = wp.zeros(1, dtype=int, device=device)
+    writer.contact_pair = wp.empty(5, dtype=wp.vec2i, device=device)
+    writer.contact_position = wp.empty(5, dtype=wp.vec3, device=device)
+    writer.contact_normal = wp.empty(5, dtype=wp.vec3, device=device)
+    writer.contact_penetration = wp.empty(5, dtype=float, device=device)
+    writer.shape_gap = wp.zeros(2, dtype=float, device=device)
+    writer.shape_transform = wp.array(
+        [wp.transform_identity(), wp.transform(center, rotation)],
+        dtype=wp.transform,
+        device=device,
+    )
+    writer.collision_update_dt = 1.0 / 128.0
+    writer.max_speculative_extension = 0.01
+    # The corner misses by 2^-21 m. Rotating in opposite directions changes
+    # the portal's predicted gap by +/-2^-19 m relative to the corner.
+    # In the first case neither witness qualifies, but mixing their data
+    # would admit a point. In the second, only the portal and the opposite
+    # corner qualify.
+    for wy, depth_error, count in ((32.0, 2.0**-20, 0), (-32.0, 0.0, 2)):
+        with test.subTest(omega_y=wy):
+            vz = wy * half + 32.0 * half / 5.0 - gap / writer.collision_update_dt
+            writer.shape_linear_velocity = wp.array(
+                [(0.0, 0.0, 0.0), (0.0, 0.0, vz + 2.0**-14)], dtype=wp.vec3, device=device
+            )
+            writer.shape_angular_velocity = wp.array([(0.0, 0.0, 0.0), (32.0, wy, 0.0)], dtype=wp.vec3, device=device)
+            writer.contact_count.zero_()
+            wp.launch(generate, dim=1, inputs=[writer, depth_error], device=device)
+            test.assertEqual(int(writer.contact_count.numpy()[0]), count)
+            if count:
+                x = np.sort(writer.contact_position.numpy()[:count, 0])
+                np.testing.assert_allclose(x, [-half, half - inset], atol=1.0e-7)
+
+
+add_function_test(
+    TestConvexContactWitness, "test_predictive_box_witnesses", test_predictive_box_witnesses, devices=get_test_devices()
 )
 
 

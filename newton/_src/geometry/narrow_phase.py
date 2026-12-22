@@ -52,6 +52,7 @@ from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     SHAPE_PAIR_HFIELD_BIT,
     ContactData,
+    admit_speculative_contact,
     contact_passes_gap_check,
     contact_passes_speculative_gap_check,
     contact_separation,
@@ -70,6 +71,8 @@ from ..geometry.contact_reduction_global import (
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
     create_mesh_triangle_contacts_to_reducer_kernel,
+    decode_oct,
+    encode_oct,
     finish_group_frame_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
@@ -545,23 +548,47 @@ def _write_contact_simple_speculative(
     output_index: int,
 ):
     """Write a present or exactly predicted contact through the simple API."""
-    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     normal, _point_a_world, _point_b_world, separation = prepare_speculative_contact(contact_data)
-
     index = output_index
     if index < 0:
-        if not contact_passes_speculative_gap_check(
-            contact_data,
-            writer_data.shape_transform,
-            writer_data.shape_linear_velocity,
-            writer_data.shape_angular_velocity,
-            writer_data.collision_update_dt,
-            writer_data.max_speculative_extension,
-        ):
+        if not admit_speculative_contact(contact_data, writer_data):
             return
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     _write_contact_simple_at_index(contact_data, writer_data, index, normal, separation)
+
+
+_write_contact_simple_speculative.predictive_admission = admit_speculative_contact
+
+
+@wp.struct
+class _SpeculativeGroupWriterData:
+    """Motion inputs for convex staging only. Other reducer kernels do not need them."""
+
+    reducer: GlobalContactReducerData
+    contact_count: wp.array[int]
+    contact_max: int
+    shape_gap: wp.array[float]
+    shape_transform: wp.array[wp.transform]
+    shape_linear_velocity: wp.array[wp.vec3]
+    shape_angular_velocity: wp.array[wp.vec3]
+    collision_update_dt: float
+    max_speculative_extension: float
+
+
+@wp.func
+def _admit_staged_contact(contact: ContactData, data: _SpeculativeGroupWriterData) -> bool:
+    # Registration evaluates the normal read back from the staging buffer.
+    contact.contact_normal_a_to_b = decode_oct(encode_oct(contact.contact_normal_a_to_b))
+    return admit_speculative_contact(contact, data)
+
+
+@wp.func
+def _stage_speculative_contact(contact: ContactData, data: _SpeculativeGroupWriterData, output_index: int):
+    stage_contact_in_reducer(contact, data.reducer, output_index)
+
+
+_stage_speculative_contact.predictive_admission = _admit_staged_contact
 
 
 @wp.func
@@ -3682,6 +3709,8 @@ class NarrowPhase:
             mesh_bounds_culling=has_meshes and not speculative and not self.mesh_sdf_texture_only,
             _tetrahedron_separation=self._tetrahedron_separation,
         )
+        if speculative and _group_reduction is not None:
+            contact_func = _stage_speculative_contact
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models
         # retain the original exhaustive path.
@@ -3841,6 +3870,7 @@ class NarrowPhase:
         # above so heightfield-only scenes also get the reducer allocated).
         self.export_group_contacts_kernel = None
         self.group_contact_reducer = None
+        self._speculative_group_writer = None
         if _group_reduction is not None:
             self.export_group_contacts_kernel = create_export_group_contacts_kernel(writer_func)
             self.group_contact_reducer = GlobalContactReducer(
@@ -3849,6 +3879,14 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
+            if speculative and has_generic_convex_pairs:
+                # The staging buffers live as long as the reducer. Only motion
+                # and authored gaps need rebinding on a new collision pass.
+                staging = _SpeculativeGroupWriterData()
+                staging.reducer = self.group_contact_reducer.get_data_struct()
+                staging.contact_count = staging.reducer.contact_count
+                staging.contact_max = staging.reducer.contact_max
+                self._speculative_group_writer = staging
         self._mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
             self._mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
@@ -4681,13 +4719,16 @@ class NarrowPhase:
         shape_angular_velocity = self._empty_vec3 if shape_angular_velocity is None else shape_angular_velocity
 
         group_reducer_data = None
+        staging = self._speculative_group_writer
         contact_writer_data = writer_data
         if self._group_reduction is not None:
             if body_q is None or shape_body is None:
                 raise ValueError("NarrowPhase with group reduction requires body_q and shape_body")
             # Primitive and convex contacts are staged, so clear before the primitive stage writes.
             self.group_contact_reducer.clear_active()
-            group_reducer_data = self.group_contact_reducer.get_data_struct()
+            group_reducer_data = (
+                staging.reducer if staging is not None else self.group_contact_reducer.get_data_struct()
+            )
             group_reducer_data.shape_gap = shape_base_gap
             contact_writer_data = group_reducer_data
 
@@ -4755,6 +4796,14 @@ class NarrowPhase:
             if main_stream is not None
             else contextlib.nullcontext()
         ):
+            if staging is not None:
+                staging.shape_gap = shape_base_gap
+                staging.shape_transform = shape_transform
+                staging.shape_linear_velocity = shape_linear_velocity
+                staging.shape_angular_velocity = shape_angular_velocity
+                staging.collision_update_dt = collision_update_dt
+                staging.max_speculative_extension = max_speculative_extension
+                contact_writer_data = staging
             self._launch_generic_convex(
                 device,
                 candidate_pair_count,

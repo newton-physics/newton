@@ -21,7 +21,7 @@ from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
-    contact_passes_speculative_gap_check,
+    admit_speculative_contact,
     contact_separation,
     contact_sort_key_layout,
     make_contact_sort_key_with_bits,
@@ -366,19 +366,6 @@ def _admit_contact(contact_data: ContactData, writer_data: ContactWriterData) ->
 
 
 @wp.func
-def _admit_contact_speculative(contact_data: ContactData, writer_data: ContactWriterData) -> bool:
-    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
-    return contact_passes_speculative_gap_check(
-        contact_data,
-        writer_data.shape_transform,
-        writer_data.shape_linear_velocity,
-        writer_data.shape_angular_velocity,
-        writer_data.collision_update_dt,
-        writer_data.max_speculative_extension,
-    )
-
-
-@wp.func
 def write_contact(
     contact_data: ContactData,
     writer_data: ContactWriterData,
@@ -414,7 +401,7 @@ def write_contact_speculative(
     """Write a present or exactly predicted contact to the output arrays."""
     index = output_index
     if index < 0:
-        if not _admit_contact_speculative(contact_data, writer_data):
+        if not admit_speculative_contact(contact_data, writer_data):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
@@ -426,7 +413,8 @@ def write_contact_speculative(
 # Optional manifold-writer capability. Custom writers keep the existing
 # three-argument interface and need not report whether a row was admitted.
 write_contact.admit_box_point = _admit_contact
-write_contact_speculative.admit_box_point = _admit_contact_speculative
+write_contact_speculative.admit_box_point = admit_speculative_contact
+write_contact_speculative.predictive_admission = admit_speculative_contact
 
 
 @wp.func

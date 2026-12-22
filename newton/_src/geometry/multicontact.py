@@ -1051,6 +1051,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
     admit_box_point = getattr(writer_func, "admit_box_point", None)
     batch_boxes = admit_box_point is not None
 
+    predictive_admission = getattr(writer_func, "predictive_admission", None)
+
     @wp.func
     def contact_plane_is_supporting(geom: Any, direction: wp.vec3, plane_d: float, provider: Any) -> bool:
         """Certify a fitted feature plane against the complete shape."""
@@ -1262,26 +1264,35 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
 
-                # A nearby portal witness can be less accurate tangentially than the
-                # clipped corner. Keep the corner and its key. Use the smaller gap
-                # so projection roundoff cannot lose a contact at the cutoff.
+                contact_data = contact_template
+                contact_data.contact_point_center = (
+                    wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
+                )
+                contact_data.contact_normal_a_to_b = normal_world
+                contact_data.contact_distance = signed_distance
+                contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | i
+
+                # Merge equivalent endpoints in the original corner slot. With angular
+                # motion the lever arm matters: never combine one point's closing
+                # speed with the other point's separation for prediction.
                 if box_pair:
                     delta = 0.5 * deepest_depth * normal_local
                     if (
                         wp.length_sq(a - (center_local - delta)) <= EPS * EPS
                         and wp.length_sq(b - (center_local + delta)) <= EPS * EPS
                     ):
-                        signed_distance = wp.min(signed_distance, deepest_depth)
                         redundant = True
-
-                # Transform from A-local to world space
-                contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
-
-                contact_data = contact_template
-                contact_data.contact_point_center = contact_point_world
-                contact_data.contact_normal_a_to_b = normal_world
-                contact_data.contact_distance = signed_distance
-                contact_data.sort_sub_key = (contact_template.sort_sub_key << 3) | i
+                        if wp.static(predictive_admission is not None):
+                            # Nonpositive separation always passes the predictive test.
+                            if contact_separation(contact_data) > 0.0 and not predictive_admission(
+                                contact_data, writer_data
+                            ):
+                                contact_data.contact_point_center = (
+                                    wp.quat_rotate(orientation_a, center_local) + position_a_world
+                                )
+                                contact_data.contact_distance = deepest_depth
+                        else:
+                            contact_data.contact_distance = wp.min(signed_distance, deepest_depth)
 
                 contact_data = post_process_contact(
                     contact_data, geom_a, position_a, quaternion_a, geom_b, position_b, quaternion_b
