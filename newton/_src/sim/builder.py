@@ -10,6 +10,7 @@ import ctypes
 import functools
 import gc
 import hashlib
+import heapq
 import logging
 import math
 import operator
@@ -11860,6 +11861,7 @@ class ModelBuilder:
             quaternions=quaternions,
             rest_quaternions=rest_quaternions,
             junction_collision_filter=True,
+            closed_loop=closed,
             color=color,
             warn_deprecated_body_frame_origin=warn_deprecated_body_frame_origin,
         )
@@ -12186,6 +12188,7 @@ class ModelBuilder:
         articulation_root_node: int | None = None,
         articulation_root_joint_factory: Callable[[int, Transform], int] | None = None,
         warn_deprecated_body_frame_origin: bool = False,
+        closed_loop: bool = False,
     ) -> tuple[list[int], list[int]]:
         """Build a rod graph, optionally using an importer-provided articulation root joint."""
         if cfg is None:
@@ -12619,6 +12622,7 @@ class ModelBuilder:
         else:
             all_joints = _build_joints_forest()
 
+        filtered_body_pairs = set(jointed_body_pairs)
         if junction_collision_filter:
             # Filter collisions among *non-jointed* sibling bodies incident to each junction node
             # (degree >= 3). Jointed parent/child pairs are already filtered by
@@ -12635,9 +12639,10 @@ class ModelBuilder:
                     for j in range(i + 1, len(bodies)):
                         bi = bodies[i]
                         bj = bodies[j]
-                        if (bi, bj) in jointed_body_pairs:
+                        if (bi, bj) in filtered_body_pairs:
                             # Already filtered by add_joint_rod(collision_filter_parent=True).
                             continue
+                        filtered_body_pairs.add((bi, bj))
                         for si in self.body_shapes.get(bi, []):
                             if not self.shape_flags[si] & ShapeFlags.COLLIDE_SHAPES:
                                 continue
@@ -12646,7 +12651,87 @@ class ModelBuilder:
                                     continue
                                 self.add_shape_collision_filter_pair(int(si), int(sj))
 
+        effective_radius = radius + max(0.0, float(cfg.margin))
+        if cfg.has_shape_collision and cfg.collision_filter_parent and effective_radius > 0.0:
+            self._filter_rod_self_overlap_pairs(
+                edge_u,
+                edge_v,
+                edge_len,
+                edge_bodies,
+                node_incidence,
+                effective_radius,
+                filtered_body_pairs=filtered_body_pairs,
+                closed_loop=closed_loop,
+            )
+
         return edge_bodies, all_joints
+
+    def _filter_rod_self_overlap_pairs(
+        self,
+        edge_u: list[int],
+        edge_v: list[int],
+        edge_len: list[float],
+        edge_bodies: list[int],
+        node_incidence: list[list[int]],
+        radius: float,
+        *,
+        filtered_body_pairs: set[tuple[int, int]],
+        closed_loop: bool = False,
+        diameter_factor: float = 1.1,
+    ) -> None:
+        """Filter self-collisions between non-incident rod segments separated by less than ``diameter_factor`` diameters."""
+        num_edges = len(edge_bodies)
+        if num_edges < 2 or radius <= 0.0:
+            return
+        cutoff = diameter_factor * 2.0 * radius
+
+        if closed_loop:
+            last_node = len(node_incidence) - 1
+            eff_u = [0 if u == last_node else u for u in edge_u]
+            eff_v = [0 if v == last_node else v for v in edge_v]
+            eff_inc: list[list[int]] = [[] for _ in range(last_node)]
+            for e_idx in range(num_edges):
+                eff_inc[eff_u[e_idx]].append(e_idx)
+                eff_inc[eff_v[e_idx]].append(e_idx)
+        else:
+            eff_u = edge_u
+            eff_v = edge_v
+            eff_inc = node_incidence
+
+        for e_i in range(num_edges):
+            bi = edge_bodies[e_i]
+            shapes_i = [int(s) for s in self.body_shapes.get(bi, []) if self.shape_flags[s] & ShapeFlags.COLLIDE_SHAPES]
+            if not shapes_i:
+                continue
+            u_i = eff_u[e_i]
+            v_i = eff_v[e_i]
+            dist: dict[int, float] = {u_i: 0.0, v_i: 0.0}
+            heap: list[tuple[float, int]] = [(0.0, u_i), (0.0, v_i)]
+            while heap:
+                d, node = heapq.heappop(heap)
+                if d >= cutoff:
+                    break
+                if d > dist[node]:
+                    continue
+                for e_j in eff_inc[node]:
+                    if e_j == e_i:
+                        continue
+                    u_j = eff_u[e_j]
+                    v_j = eff_v[e_j]
+                    nxt = v_j if u_j == node else u_j
+                    if d > 0.0 and e_j > e_i and u_j not in (u_i, v_i) and v_j not in (u_i, v_i):
+                        bj = edge_bodies[e_j]
+                        pair = (bi, bj) if bi <= bj else (bj, bi)
+                        if pair not in filtered_body_pairs:
+                            filtered_body_pairs.add(pair)
+                            for sj in self.body_shapes.get(bj, []):
+                                if self.shape_flags[sj] & ShapeFlags.COLLIDE_SHAPES:
+                                    for si in shapes_i:
+                                        self.add_shape_collision_filter_pair(si, int(sj))
+                    nd = d + edge_len[e_j]
+                    if nd < cutoff and nd < dist.get(nxt, float("inf")):
+                        dist[nxt] = nd
+                        heapq.heappush(heap, (nd, nxt))
 
     # endregion
 

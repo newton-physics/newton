@@ -1,0 +1,1 @@
+Filter self-collisions between non-incident rod segments separated by less than 1.1 effective diameters along the rod graph in `ModelBuilder.add_rod` so finely discretized capsules do not self-collide at rest.
