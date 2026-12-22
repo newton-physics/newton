@@ -2075,7 +2075,10 @@ pair override. Speculative constraints also use separated candidates
 beyond that margin. A row without a valid supporting feature is inactive.
 
 The original :class:`~newton.Contacts` buffer still describes the last
-collision pass. Reuse cannot discover new pairs or add rows. Call
+collision pass. A native MuJoCo geometry export invalidates the replaced
+rows for reuse. A subsequent Newton collision pass restores the box
+contacts, including when replayed from a CUDA graph. Force-only updates
+keep the original geometry. Reuse cannot discover new pairs or add rows. Call
 ``collide()`` again when the set of touching shapes changes. Custom contact
 writers and body-pair reduction remain responsible for refreshing geometry.
 

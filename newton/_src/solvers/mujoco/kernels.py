@@ -2070,9 +2070,16 @@ def _publish_contact_count(count: int, rigid_contact_count: wp.array[wp.int32], 
 
 @wp.kernel(enable_backward=False)
 def publish_mjc_contact_count_kernel(
-    count: int, rigid_contact_count: wp.array[wp.int32], contact_generation: wp.array[wp.int32]
+    count: int,
+    rigid_contact_count: wp.array[wp.int32],
+    contact_generation: wp.array[wp.int32],
+    rigid_contact_tids: wp.array[wp.int32],
 ):
-    _publish_contact_count(count, rigid_contact_count, contact_generation)
+    tid = wp.tid()
+    if tid == 0:
+        _publish_contact_count(count, rigid_contact_count, contact_generation)
+    if tid < count:
+        rigid_contact_tids[tid] = -1
 
 
 def create_convert_mjw_contacts_to_newton_kernel():
@@ -2107,6 +2114,7 @@ def create_convert_mjw_contacts_to_newton_kernel():
         rigid_contact_point0: wp.array[wp.vec3],
         rigid_contact_point1: wp.array[wp.vec3],
         rigid_contact_normal: wp.array[wp.vec3],
+        rigid_contact_tids: wp.array[wp.int32],
         contact_force: wp.array[wp.spatial_vector],
     ):
         """Convert MuJoCo contacts to Newton contact format.
@@ -2151,6 +2159,9 @@ def create_convert_mjw_contacts_to_newton_kernel():
             rigid_contact_shape0[output_idx] = shape_a
             rigid_contact_shape1[output_idx] = shape_b
             rigid_contact_normal[output_idx] = normal
+            # Native geometry owns no Newton manifold slot. Invalidate it in
+            # the row so captured exports and collision replays agree with eager calls.
+            rigid_contact_tids[output_idx] = -1
 
             # MuJoCo stores the contact midpoint in world coordinates. Reconstruct
             # the two surface points and express them in Newton's body frames.

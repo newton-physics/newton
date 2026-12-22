@@ -3852,6 +3852,31 @@ class CollisionPipeline:
             contacts.rigid_contact_max != self._rigid_contact_max or str(contacts.device) != str(self.device)
         ):
             raise ValueError("body_pair_reduction requires a Contacts buffer allocated by this pipeline's contacts()")
+
+        model = self.model
+        # update any additional parameters
+        soft_contact_gap = self.soft_contact_gap
+        if self._speculative_enabled:
+            if dt is None:
+                raise ValueError("dt must be provided when speculative contacts are enabled")
+            collision_update_dt = dt
+            if not np.isfinite(collision_update_dt) or collision_update_dt < 0.0:
+                raise ValueError(f"dt must be a non-negative finite number, got {collision_update_dt!r}")
+            max_speculative_extension = float(self.speculative_contact_gap_max)
+            speculative_active = collision_update_dt > 0.0 and max_speculative_extension > 0.0
+            search_gap = self._shape_search_gap if speculative_active else model.shape_gap
+        else:
+            collision_update_dt = 0.0
+            max_speculative_extension = 0.0
+            speculative_active = False
+            search_gap = model.shape_gap
+
+        shape_gap = model.shape_gap
+        # Eager calls copy the sticky rescale flag to the host and raise on a copy from an earlier call; never syncs.
+        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
+        if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
+            raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
+
         # Keep the buffer's full-surface capability marker in sync with this pipeline on every call.
         # collide() may be handed a Contacts created elsewhere (or by a flag-off pipeline); the edge/
         # face passes below would otherwise populate records while the marker stayed False, so
@@ -3879,34 +3904,11 @@ class CollisionPipeline:
         self._bind_box_transforms(contacts)
         if self._tracks_box_slots:
             self.geom_transform = contacts._box_detection_poses
-        model = self.model
-        # update any additional parameters
-        soft_contact_gap = self.soft_contact_gap
-        if self._speculative_enabled:
-            if dt is None:
-                raise ValueError("dt must be provided when speculative contacts are enabled")
-            collision_update_dt = dt
-            if not np.isfinite(collision_update_dt) or collision_update_dt < 0.0:
-                raise ValueError(f"dt must be a non-negative finite number, got {collision_update_dt!r}")
-            max_speculative_extension = float(self.speculative_contact_gap_max)
-            speculative_active = collision_update_dt > 0.0 and max_speculative_extension > 0.0
-            search_gap = self._shape_search_gap if speculative_active else model.shape_gap
-        else:
-            collision_update_dt = 0.0
-            max_speculative_extension = 0.0
-            speculative_active = False
-            search_gap = model.shape_gap
 
-        shape_gap = model.shape_gap
         # Rigid contact detection -- broad phase + narrow phase.
         # These kernels hardcode record_tape=False internally so they are
         # never captured on an active wp.Tape.  The differentiable
         # soft-contact kernels that follow are tape-safe and recorded normally.
-
-        # Eager calls copy the sticky rescale flag to the host and raise on a copy from an earlier call; never syncs.
-        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
-        if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
-            raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
 
         # Compute shape AABBs, zero counters, bump generation.
         # Fuses contacts.clear() + broad_phase_pair_count.zero_() + AABB update.

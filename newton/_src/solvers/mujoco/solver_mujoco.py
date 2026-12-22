@@ -8148,16 +8148,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     contacts.rigid_contact_point0,
                     contacts.rigid_contact_point1,
                     contacts.rigid_contact_normal,
+                    contacts.rigid_contact_tids,
                     contact_f,
                 ],
                 device=self.model.device,
             )
             if not preserve_geometry:
                 contacts.n_contacts = mj_data.nacon
-
-        if not preserve_geometry:
-            # Native witnesses have no Newton box slots. As in Contacts.clear(), retain pose storage for reuse.
-            contacts._box_contact_slots = None
 
     def _populate_mjc_contact_observables(
         self, contacts: Contacts, contact_f: wp.array[wp.spatial_vector] | None, *, warning_stacklevel: int
@@ -8220,9 +8217,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         wp.launch(
             publish_mjc_contact_count_kernel,
-            dim=1,
+            dim=max(count, 1),
             inputs=[count],
-            outputs=[contacts.rigid_contact_count, contacts.contact_generation],
+            outputs=[contacts.rigid_contact_count, contacts.contact_generation, contacts.rigid_contact_tids],
             device=contacts.device,
         )
         contacts.n_contacts = contacts.rigid_contact_count

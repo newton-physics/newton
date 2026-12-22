@@ -20,9 +20,12 @@ def _clear_counters_and_bump_generation(
     generation: wp.array[wp.int32],
     num_counters: int,
     bump_generation: int,
+    box_slots: wp.array[wp.int32],
 ):
-    """Zero counter array and optionally increment generation in one kernel launch."""
+    """Reset counters and box slots and optionally increment the generation."""
     tid = wp.tid()
+    if tid < box_slots.shape[0]:
+        box_slots[tid] = -1
     if tid < num_counters:
         counters[tid] = 0
     if tid == 0 and bump_generation != 0:
@@ -174,7 +177,7 @@ class Contacts:
             raise ValueError("contact_report=True requires contact_matching=True")
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
-        # Valid only for ordinary box manifolds written by CollisionPipeline.
+        # The binding survives CUDA graph replay. Only positive entries denote box slots.
         self._box_contact_slots: wp.array[wp.int32] | None = None
         self._box_detection_poses: wp.array[wp.transform] | None = None
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
@@ -429,10 +432,9 @@ class Contacts:
         """
         Clear contact data, resetting counts and optionally clearing all buffers.
 
-        By default (clear_buffers=False), only resets contact counts. This is highly optimized,
-        requiring just a single fused kernel launch that zeroes all counters and bumps the
-        generation counter. Collision detection overwrites all data up to the new
-        contact_count, and solvers only read up to count, so clearing stale data is unnecessary.
+        By default (clear_buffers=False), a single fused kernel resets contact counters,
+        invalidates any box slots and bumps the generation. Collision detection overwrites
+        all geometry up to the new contact count, so stale geometry need not be cleared.
 
         If clear_buffers=True (conservative mode), performs full buffer clearing with sentinel
         values and zeros. This requires several additional kernel launches but may be useful for debugging.
@@ -443,13 +445,13 @@ class Contacts:
                 generation via another fused kernel (e.g. :func:`compute_shape_aabbs`) can pass
                 ``False`` to avoid an unnecessary double-bump per collision pass.
         """
-        self._box_contact_slots = None
-        # Clear all counters and (optionally) bump generation in a single kernel launch.
+        # Keep the slot binding stable for captured collision and conversion kernels.
+        box_slots = self._box_contact_slots
         num_counters = self.contact_counters.shape[0]
         wp.launch(
             _clear_counters_and_bump_generation,
-            dim=max(num_counters, 1),
-            inputs=[self.contact_counters, self.contact_generation, num_counters, int(bump_generation)],
+            dim=max(num_counters, box_slots.shape[0] if box_slots is not None else 0),
+            inputs=[self.contact_counters, self.contact_generation, num_counters, int(bump_generation), box_slots],
             device=self.contact_generation.device,
             record_tape=False,
         )
@@ -459,7 +461,8 @@ class Contacts:
             # Slower than the fast path but may be useful for debugging or special cases.
             self.rigid_contact_shape0.fill_(-1)
             self.rigid_contact_shape1.fill_(-1)
-            self.rigid_contact_tids.fill_(-1)
+            if box_slots is None:
+                self.rigid_contact_tids.fill_(-1)
             self.rigid_contact_force.zero_()
 
             if self.per_contact_shape_properties:
@@ -478,9 +481,6 @@ class Contacts:
             self.soft_contact_tids.fill_(-1)
             if self._soft_contact_mesh_features is not None:
                 self._soft_contact_mesh_features.view(wp.int32).fill_(-1)
-        # else: Optimized path (default) - only counter clear needed
-        #   Collision detection overwrites all active contacts [0, contact_count)
-        #   Solvers only read [0, contact_count), so stale data is never accessed
 
     @property
     def rigid_contact_body_pair_reduced(self) -> bool:

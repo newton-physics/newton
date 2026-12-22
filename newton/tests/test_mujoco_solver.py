@@ -7842,7 +7842,7 @@ class TestMuJoCoContactForce(unittest.TestCase):
         np.testing.assert_allclose(force[2], expected_fz, rtol=0.05)
 
     def test_box_geometry_export(self):
-        """Keep box slots for force-only updates and invalidate them when exporting new geometry."""
+        """Track box slots through force updates, native exports and collision replay."""
         model, _ = self._build_incline_model(0.0)
         state = model.state()
         q = state.joint_q.numpy()
@@ -7852,19 +7852,52 @@ class TestMuJoCoContactForce(unittest.TestCase):
         for cpu in (False, True):
             with self.subTest(use_mujoco_cpu=cpu):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, use_mujoco_contacts=cpu)
-                pipeline = newton.CollisionPipeline(model, rigid_contact_max=solver.get_max_contact_count())
+                pipeline = newton.CollisionPipeline(
+                    model, rigid_contact_max=solver.get_max_contact_count(), speculative_contact_gap_max=0.01
+                )
                 contacts = pipeline.contacts()
-                pipeline.collide(state, contacts)
+                pipeline.collide(state, contacts, dt=0.002)
                 self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+                if not cpu and model.device.is_cuda:
+                    with wp.ScopedCapture(device=model.device) as capture:
+                        pipeline.collide(state, contacts, dt=0.002)
                 generation = int(contacts.contact_generation.numpy()[0])
                 observables = None if cpu else solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
                 solver.step(state, model.state(), None, contacts, 0.002, observables=observables)
-                self.assertIs(contacts._box_contact_slots, contacts.rigid_contact_tids)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertTrue(np.all(contacts.rigid_contact_tids.numpy()[:count] > 0))
                 self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation)
                 solver.update_contacts(contacts)
-                self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-                self.assertIsNone(contacts._box_contact_slots)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
                 self.assertEqual(int(contacts.contact_generation.numpy()[0]), generation + 1)
+
+                # Replay runs only device operations. The next eager conversion
+                # must use Newton's new corners, even after a native export.
+                if not cpu and model.device.is_cuda:
+                    shifted = model.state()
+                    pose = state.body_q.numpy().copy()
+                    pose[0, 0] += 0.04
+                    shifted.body_q.assign(pose)
+                    for clear in (False, True):
+                        with self.subTest(clear=clear):
+                            if clear:
+                                contacts.clear()
+                            wp.capture_launch(capture.graph)
+                            solver._convert_contacts_to_mjwarp(model, shifted, contacts)
+                            self.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), 4)
+                            x = np.sort(solver.mjw_data.contact.pos.numpy()[:4, 0])
+                            np.testing.assert_allclose(x, [-0.06, -0.06, 0.14, 0.14], atol=1.0e-6)
+                    solver.update_contacts(contacts)
+
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                for clear_buffers in (False, True):
+                    with self.subTest(clear_buffers=clear_buffers):
+                        contacts.clear_buffers = clear_buffers
+                        with self.assertRaisesRegex(ValueError, "dt must"):
+                            pipeline.collide(state, contacts, dt=-1.0)
+                        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), count)
+                        self.assertTrue(np.all(contacts.rigid_contact_tids.numpy()[:count] <= 0))
 
 
 @requires(*MUJOCO_MODULES)
