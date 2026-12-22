@@ -99,7 +99,6 @@ def validate_configuration(settings):
     """Reject constructor combinations without a defined and tested compliant row update."""
     required = {
         "velocity_iterations": 0,
-        "contact_warmstart": False,
         "contact_regularization": 0.0,
         "contact_shared_anchor": False,
         "contact_friction_shared_anchor": False,
@@ -113,15 +112,8 @@ def validate_configuration(settings):
         raise ValueError("contact_compliance requires positive iterations")
 
 
-def validate_step(solver):
-    """Reject unsupported combinations before any contact preprocessing."""
-    if getattr(solver, "_friction_anchor_beta", 0.0) > 0 or getattr(solver, "_friction_anchors_enabled", False):
-        raise ValueError("contact_compliance is not validated with friction_anchor_beta > 0")
-
-
-def start_step(solver, contacts, dt):
+def start_step(contacts, dt):
     """Check the step's host-side inputs; reads no device data, so it is capture-safe."""
-    validate_step(solver)
     if not math.isfinite(dt) or dt <= 0:
         raise ValueError("contact_compliance requires a finite positive dt")
     if contacts is None or any(
@@ -550,8 +542,8 @@ def _weight_friction_rows(
     if parent < 0 or parent >= gamma.shape[1] or gamma[world, parent] == 0.0:
         return
     mu = row_mu[world, row] * weight[world, parent]
-    # A rejected row keeps its unweighted, finite coefficient.
-    if not wp.isfinite(mu):
+    # The normal row keeps the full pair coefficient even when two anchors split the friction budget.
+    if not wp.isfinite(mu) or not wp.isfinite(row_mu[world, parent] * weight[world, parent]):
         _latch(status, _FRICTION_RANGE, -1)
         return
     row_mu[world, row] = mu

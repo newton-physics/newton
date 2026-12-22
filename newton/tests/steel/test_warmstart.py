@@ -93,6 +93,9 @@ def _gather_rows(
     count,
     decay=1.0,
     dt_scale=1.0,
+    stiffness=None,
+    friction=None,
+    patch=False,
 ):
     """Launch the identity gather of one row family and return its row buffer."""
     max_c = len(current_types)
@@ -119,7 +122,9 @@ def _gather_rows(
             wp.array([current_parents], dtype=wp.int32, device=device),
             wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
             wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
-            wp.full((1, max_c), 100.0, dtype=wp.float32, device=device),
+            wp.array(stiffness, dtype=float, device=device) if stiffness is not None else None,
+            wp.array(friction, dtype=float, device=device) if friction is not None else None,
+            None if patch else wp.full((1, max_c), 100.0, dtype=wp.float32, device=device),
             decay,
             dt_scale,
             # The previous step is 1, so the step ratio is dt_scale; generation 1 of
@@ -227,6 +232,29 @@ def test_mf_and_propagation_share_friction_ownership_rule(test, device):
         count=4,
     )
     np.testing.assert_array_equal(got, np.array([11.0, 55.0, 0.0, 0.0], dtype=np.float32))
+
+
+def test_material_weight_bounds_carried_tangent(test, device):
+    """Project prior tangents onto the current Coulomb disk for compliant and rigid rows."""
+    normal, tangent = PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
+    for stiffness, weight, expected in ((1.0, 0.005, 0.5), (1.0, 2.0, 150.0), (1.0, 0.0, 100.0), (0.0, 0.005, 100.0)):
+        with test.subTest(stiffness=stiffness, weight=weight):
+            result = _gather_rows(
+                device,
+                route=_ROUTE_FREE_BODY,
+                prev_impulses=[1.0, 150.0, 0.0],
+                prev_types=[normal, tangent, tangent],
+                prev_parents=[-1, 0, 0],
+                prev_slots=[0],
+                current_types=[normal, tangent, tangent],
+                current_parents=[-1, 0, 0],
+                current_slots=[0],
+                match_indices=[0],
+                count=3,
+                stiffness=[stiffness],
+                friction=[weight],
+            )
+            np.testing.assert_allclose(result, [1.0, expected, 0.0], rtol=1e-6)
 
 
 def test_current_slot_is_bounded_by_constraint_count(test, device):
@@ -735,6 +763,7 @@ for _fn in (
     test_slot_churn_uses_identity_and_scales_dt,
     test_mf_and_propagation_share_friction_ownership_rule,
     test_current_slot_is_bounded_by_constraint_count,
+    test_material_weight_bounds_carried_tangent,
     test_constructor_layout_and_decay_validation,
     test_contacts_none_is_valid,
 ):
@@ -829,6 +858,8 @@ def test_warm_carry_kernel_scales_rows_exactly(test: unittest.TestCase, device):
                 wp.array(current_parents, dtype=wp.int32),
                 wp.array([[0.0, 0.0, 1.0]], dtype=wp.vec3),
                 wp.array([[0.0, 0.0, 1.0]], dtype=wp.vec3),
+                None,
+                None,
                 wp.full((1, max_c), 100.0, dtype=wp.float32),
                 0.75,
                 4.0,  # dt; the previous step below is 1, so the step ratio is 4

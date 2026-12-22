@@ -23,7 +23,7 @@ from ..featherstone.kernels import (
     transform_spatial_inertia,
 )
 from ..solver import contact_friction_mode
-from .friction import contact_tangent_basis
+from .friction import contact_friction_weight, contact_tangent_basis
 from .friction_patches import (
     WARP_DETERMINISM_OFF,
     FrictionPatches,
@@ -6789,6 +6789,7 @@ def _transport_warmstart_contact(
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
     row_mu: wp.array2d[float],
+    weight: float,
     impulses: wp.array2d[float],
 ):
     """Rotate a carried tangent impulse into the current tangent frame and clamp it to the current cone.
@@ -6796,7 +6797,8 @@ def _transport_warmstart_contact(
     A carried normal impulse is dropped when it is not finite or the normal reversed.
     """
     normal_impulse = impulses[world, slot]
-    if not wp.isfinite(normal_impulse) or wp.dot(normal, previous_normal) <= 0.0:
+    valid = wp.isfinite(normal_impulse) and wp.dot(normal, previous_normal) > 0.0
+    if not valid:
         normal_impulse = 0.0
     normal_impulse = wp.max(normal_impulse, 0.0)
     impulses[world, slot] = normal_impulse
@@ -6816,11 +6818,13 @@ def _transport_warmstart_contact(
     tangent_world = impulses[world, slot + 1] * old_t0 + impulses[world, slot + 2] * old_t1
     tangent = wp.vec2(wp.dot(tangent_world, new_t0), wp.dot(tangent_world, new_t1))
     magnitude = wp.length(tangent)
-    radius = wp.max(row_mu[world, slot + 1] * normal_impulse, 0.0)
-    if not wp.isfinite(magnitude) or radius <= 0.0:
+    if not valid or not wp.isfinite(magnitude):
         tangent = wp.vec2(0.0)
-    elif magnitude > radius:
-        tangent *= radius / magnitude
+    elif row_mu:
+        # Compliant patches defer this limit until all supporting normal impulses have been gathered.
+        radius = wp.max(row_mu[world, slot + 1] * weight * normal_impulse, 0.0)
+        if magnitude > radius:
+            tangent *= radius / magnitude
     impulses[world, slot + 1] = tangent[0]
     impulses[world, slot + 2] = tangent[1]
 
@@ -6893,6 +6897,8 @@ def gather_contact_warmstart(
     row_parent: wp.array2d[int],
     contact_normal: wp.array[wp.vec3],
     previous_normal: wp.array[wp.vec3],
+    contact_stiffness: wp.array[float],
+    contact_friction: wp.array[float],
     row_mu: wp.array2d[float],
     decay: float,
     dt: float,
@@ -6976,6 +6982,7 @@ def gather_contact_warmstart(
         row_type,
         row_parent,
         row_mu,
+        contact_friction_weight(c, contact_stiffness, contact_friction),
         impulses,
     )
 
@@ -8995,8 +9002,10 @@ def project_distance_limits(
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
     joint_q_prev: wp.array[float],
+    joint_X_p: wp.array[wp.transform],
     # in/out
     joint_q: wp.array[float],
+    projection: wp.array[wp.vec3],
 ):
     """Translate the articulation of a root DISTANCE joint so that its integrated anchor is back on a bound it passed.
 
@@ -9005,7 +9014,10 @@ def project_distance_limits(
     """
     tid = wp.tid()
     joint = distance_joint[tid]
-    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
+    art = joint_articulation[joint]
+    if projection:
+        projection[art] = wp.vec3(0.0)
+    if articulation_active[art] == 0 or kinematic_joint_mask[joint] != 0:
         return
     for k in range(distance_closure_start[tid], distance_closure_start[tid + 1]):
         # The move would open an enabled closure to the world or a kinematic body.
@@ -9032,6 +9044,8 @@ def project_distance_limits(
         n = p / distance
     elif wp.length(p_prev) > 1.0e-9:
         n = wp.normalize(p_prev)
+    if projection:
+        projection[art] = wp.transform_vector(joint_X_p[joint], n * target - p)
     p = n * target
     for i in range(3):
         joint_q[q + i] = p[i]

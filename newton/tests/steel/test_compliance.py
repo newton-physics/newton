@@ -6,7 +6,6 @@
 import inspect
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -34,10 +33,12 @@ from newton.tests.steel._fixtures import (
     COLORED_VARIANTS,
     _build_mixed_response_model,
     _build_scissor_model,
+    _patch_fixture,
     run_fixture,
     select_colored_variant,
     set_torsion_radius,
 )
+from newton.tests.steel.test_friction import _ground_box
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -257,13 +258,27 @@ def test_omitted_friction_anchor_beta_keeps_patches_without_compliance(test, dev
             test.assertTrue(solver._friction_anchors_enabled)
 
 
-def test_explicit_patch_compliance_conflict_fails_before_step(test, device):
-    """Reject an explicit positive patch gain with compliance before any state can advance."""
-    with patch.object(SolverSteel, "step", side_effect=AssertionError("step must not run")):
-        with test.assertRaisesRegex(ValueError, "contact_compliance.*friction_anchor_beta"):
-            run_fixture(
-                device=device, articulated=False, enabled=True, steps=1, solver_options={"friction_anchor_beta": 0.2}
-            )
+def test_compliant_friction_patches(test, device):
+    """Use compliant normal support to hold and release a tangentially loaded patch."""
+    for response in ("immediate", "colored"):
+        options = dict(friction_anchor_beta=0.2, **_response(response))
+        for weight, sticking in ((1.0, True), (0.25, False)):
+            with test.subTest(response=response, weight=weight):
+                trace, _, solver, mass = run_fixture(
+                    device=device,
+                    articulated=True,
+                    enabled=True,
+                    lateral_force=0.5,
+                    friction_scale=weight,
+                    solver_options=options,
+                )
+                test.assertGreater(solver.compliance_contact_count, 0)
+                test.assertAlmostEqual(trace[-1, 2], 0.05 - mass * 9.81 / 3000, delta=2e-6)
+                if sticking:
+                    test.assertEqual(solver._friction_patches.current.source.numpy()[0], 0)
+                    test.assertLess(abs(trace[-1, 0]), 1e-5)
+                else:
+                    test.assertGreater(trace[-1, 0], 0.005)
 
 
 def test_shape_restitution_is_rejected(test, device):
@@ -326,7 +341,7 @@ for _fn in (
     test_native_hydro_free_body_manifold,
     test_compliance_opt_in_selects_point_friction,
     test_omitted_friction_anchor_beta_keeps_patches_without_compliance,
-    test_explicit_patch_compliance_conflict_fails_before_step,
+    test_compliant_friction_patches,
     test_shape_restitution_is_rejected,
     test_runtime_shape_restitution_is_rejected,
 ):
@@ -357,7 +372,6 @@ def test_unsupported_solver_modes_rejected(test, device):
     for key, value in (
         ("velocity_iterations", 1),
         ("contact_regularization", 0.01),
-        ("contact_warmstart", True),
         ("iterations", 0),
         ("contact_shared_anchor", True),
         ("contact_friction_shared_anchor", True),
@@ -487,19 +501,18 @@ def test_input_overflow_rejected(test, device):
 
 def test_missing_material_arrays_rejected(test, device):
     """Require the per-contact material arrays that the compliant law reads."""
-    solver = SimpleNamespace(model=SimpleNamespace(device=device))
     for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
         contacts = _contacts(device)
         setattr(contacts, name, None)
         with test.subTest(missing=name), test.assertRaisesRegex(ValueError, "hydroelastic material arrays"):
-            start_step(solver, contacts, 0.005)
+            start_step(contacts, 0.005)
     with test.assertRaisesRegex(ValueError, "hydroelastic material arrays"):
-        start_step(solver, None, 0.005)
+        start_step(None, 0.005)
     for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
         contacts = _contacts(device)
         setattr(contacts, name, wp.zeros(3, device=device))
         with test.subTest(short=name), test.assertRaisesRegex(ValueError, rf"{name} of shape \(4,\)"):
-            start_step(solver, contacts, 0.005)
+            start_step(contacts, 0.005)
 
 
 def test_invalid_contact_stiffness_rejected(test, device):
@@ -511,27 +524,35 @@ def test_invalid_contact_stiffness_rejected(test, device):
 
 def test_nonfinite_inputs_rejected(test, device):
     """Reject invalid time steps instead of emitting infinite row coefficients."""
-    solver = SimpleNamespace(model=SimpleNamespace(device=device))
     contacts = _contacts(device)
     for dt in (0, -1, float("nan"), float("inf")):
         with test.assertRaisesRegex(ValueError, "dt"):
-            start_step(solver, contacts, dt)
+            start_step(contacts, dt)
 
 
-def test_persistent_patch_guard(test, device):
-    """Reject positive persistent-anchor bias but permit a disabled dummy patch buffer."""
-    solver = SimpleNamespace(
-        model=SimpleNamespace(device=device),
-        _friction_anchor_beta=0.0,
-        _friction_patches=object(),
-    )
-    start_step(solver, _contacts(device), 0.005)
-    solver._friction_anchor_beta = 0.2
-    with test.assertRaisesRegex(ValueError, "friction_anchor_beta"):
-        start_step(solver, _contacts(device), 0.005)
-    solver._contact_compliance = True
-    with test.assertRaisesRegex(ValueError, "friction_anchor_beta"):
-        SolverSteel.step(solver, None, None, None, None, 0.005)
+def test_patch_groups_respect_compliant_friction_weight(test, device):
+    """Pool normal impulses only when they have the same effective friction weight."""
+    # Exercise both the small-pair scan and the parallel flood used by large patches.
+    for repeats in (1, 8):
+        with test.subTest(contacts=5 * repeats):
+            points = [[0.001 * i, 0, 0] for i in range(5 * repeats)]
+            model, state, contacts, patches = _patch_fixture(points, device=device)
+            contacts.rigid_contact_stiffness = wp.array([10, 20, 0, 10, 20] * repeats, dtype=float, device=device)
+            contacts.rigid_contact_friction = wp.array([0, 1, 2, 0.5, 0.5] * repeats, dtype=float, device=device)
+            patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, contact_compliance=True)
+            owners = patches.current.owner.numpy()[: len(points)].reshape(repeats, 5)
+            np.testing.assert_array_equal(owners[:, :3], owners[0, 0])
+            np.testing.assert_array_equal(owners[:, 3:], owners[0, 3])
+            test.assertNotEqual(owners[0, 0], owners[0, 3])
+
+            # Moment matching can change the weight without changing the material or the contact.
+            patches.current.displacement.fill_(wp.vec3(1.0e-6, 0.0, 0.0))
+            patches.store(state)
+            contacts.rigid_contact_friction.assign([0, 1, 2, 0.50000006, 0.50000006] * repeats)
+            patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, contact_compliance=True)
+            active = patches.current.valid.numpy() != 0
+            test.assertEqual(active.sum(), 4)
+            np.testing.assert_allclose(patches.current.displacement.numpy()[active, 0], 1.0e-6)
 
 
 def test_filtered_speculative_contacts_are_skipped(test, device):
@@ -659,6 +680,20 @@ def test_weighted_friction_overflow_rejected(test, device):
                         solver_options=options,
                     )
 
+    # Two anchors halve the coefficient on each tangent row, but the full pair product still overflows.
+    model, solver, contacts, _ = _ground_box(
+        device, contact_compliance=True, friction_anchor_beta=0.2, contact_friction_scale=6.0e37
+    )
+    initial, output, control = model.state(), model.state(), model.control()
+    newton.CollisionPipeline(model, rigid_contact_max=64).collide(initial, contacts)
+    contacts.rigid_contact_stiffness = wp.full(64, 3000.0, device=device)
+    contacts.rigid_contact_damping = wp.full(64, 20.0, device=device)
+    contacts.rigid_contact_friction = wp.ones(64, device=device)
+    solver.step(initial, output, control, contacts, 0.005)
+    contacts.rigid_contact_friction.fill_(20.0)
+    with test.assertRaisesRegex(ValueError, "Weighted contact friction coefficient exceeds float32 range"):
+        solver.step(initial, output, control, contacts, 0.005)
+
 
 def test_reset_and_open_gap_release(test, device):
     """Clear only step-local compliance data and exert no force across an open gap."""
@@ -712,7 +747,7 @@ for _fn in (
     test_nonfinite_inputs_rejected,
     test_missing_material_arrays_rejected,
     test_invalid_contact_stiffness_rejected,
-    test_persistent_patch_guard,
+    test_patch_groups_respect_compliant_friction_weight,
     test_filtered_speculative_contacts_are_skipped,
     test_nonresponding_contact_is_skipped,
     test_rolled_back_capacity_fails_without_warnings,
@@ -739,7 +774,8 @@ class _CompliantScene:
         )
         self.model = model = self.solver.model
         with wp.ScopedDevice(device):
-            self.pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
+            matching = "latest" if self.solver.contact_warmstart else "disabled"
+            self.pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, contact_matching=matching)
             self.contacts = self.pipeline.contacts()
             # Collision rewrites the contact material arrays, so each step copies them from these sources.
             self.stiffness = wp.full(32, stiffness, dtype=float)
@@ -804,6 +840,33 @@ def test_captured_steps_match_eager_steps(test, device):
         test.assertEqual(captured.solver.compliance_contact_count, eager.solver.compliance_contact_count)
         test.assertEqual(captured.solver.compliance_skipped_contact_count, 0)
         captured.solver.check_constraint_capacity()
+
+
+def test_matched_compliant_warmstart_replays(test, device):
+    """Carry compliant support across captured steps for each supported contact row family."""
+    for articulated, routing in ((False, {}), (True, {}), (True, _COLORED)):
+        opts = dict(routing, contact_warmstart=True, friction_anchor_beta=0.2)
+        with test.subTest(articulated=articulated, routing=routing):
+            cold = _CompliantScene(device, articulated=articulated, height=0.048, solver_options=routing)
+            warm = _CompliantScene(device, articulated=articulated, height=0.048, solver_options=opts)
+            graph = warm.capture()
+            for _ in range(4):
+                cold.step()
+                wp.capture_launch(graph)
+            test.assertGreater(warm.solver.compliance_contact_count, 0)
+            test.assertEqual(int(warm.contacts.rigid_contact_match_index.numpy()[0]), 0)
+            np.testing.assert_allclose(warm.pose(), cold.pose(), rtol=1e-5, atol=2e-6)
+            warm.solver.check_constraint_capacity()
+
+            # Inspect the next matched seed before a sweep can rebuild the support from scratch.
+            solver = warm.solver
+            route = int(solver._contact_path.numpy()[0])
+            slot = int(solver._contact_slot.numpy()[0])
+            impulses = next(values for path, _, _, values in solver._patch_row_arrays() if path == route)
+            impulses.zero_()
+            warm.collide()
+            solver._gather_warmstart(warm.contacts, route, 0.005)
+            test.assertGreater(impulses.numpy()[0, slot], 0.0)
 
 
 def test_capture_interleaves_with_eager_steps_and_reset(test, device):
@@ -1057,6 +1120,7 @@ class TestContactComplianceCapture(unittest.TestCase):
 for _fn in (
     test_captured_steps_match_eager_steps,
     test_capture_interleaves_with_eager_steps_and_reset,
+    test_matched_compliant_warmstart_replays,
     test_replay_reads_edited_contact_material,
     test_captured_errors_are_deferred_until_reset,
     test_captured_friction_overflow_is_deferred_until_reset,
@@ -1123,7 +1187,7 @@ def test_colored_native_hydro_matches_immediate(test, device):
 
 
 def test_colored_rising_kinematic_support_matches_immediate(test, device):
-    """Carry a compliant sphere on a kinematic platform rising at 0.1 m/s on colored rows as on immediate rows."""
+    """Carry compliant support with horizontal and vertical kinematic motion on both row paths."""
     traces = {}
     for response in ("immediate", "colored"):
         with wp.ScopedDevice(device):
@@ -1147,15 +1211,20 @@ def test_colored_rising_kinematic_support_matches_immediate(test, device):
                 model,
                 **_response(response),
                 contact_compliance=True,
-                friction_anchor_beta=0.0,
+                friction_anchor_beta=0.2,
                 iterations=8,
                 baumgarte=0.05,
             )
             state, output, control = model.state(), model.state(), model.control()
+            qd = state.joint_qd.numpy()
+            qd[6] = 0.1
+            state.joint_qd.assign(qd)
             trace = []
             for step in range(200):
                 # The step passes a kinematic body's pose through, so the test moves the platform.
                 q, qd = state.joint_q.numpy(), state.joint_qd.numpy()
+                q[0] = 0.1 * step * 0.005
+                qd[0] = 0.1
                 q[2] = -0.05 + 0.1 * step * 0.005
                 qd[2] = 0.1
                 state.joint_q.assign(q)
@@ -1174,6 +1243,7 @@ def test_colored_rising_kinematic_support_matches_immediate(test, device):
             traces[response] = np.asarray(trace)
     np.testing.assert_allclose(traces["colored"], traces["immediate"], atol=1e-6, rtol=0)
     test.assertAlmostEqual(float(traces["colored"][-1, 2]), 0.1, delta=1e-4)
+    test.assertAlmostEqual(float(traces["colored"][-1, 0]), 0.1, delta=1e-4)
 
 
 def test_colored_device_coefficients_match_host_law(test, device):

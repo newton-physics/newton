@@ -27,6 +27,13 @@ def contact_tangent_basis(n: wp.vec3):
 
 
 @wp.func
+def contact_friction_weight(c: int, stiffness: wp.array[float], friction: wp.array[float]):
+    if stiffness and stiffness[c] > 0.0 and friction[c] > 0.0:
+        return friction[c]
+    return 1.0
+
+
+@wp.func
 def friction_pair_candidate(
     a: float, c: float, d: float, residual: wp.vec2, old: wp.vec2, radius: float, omega: float
 ) -> wp.vec2:
