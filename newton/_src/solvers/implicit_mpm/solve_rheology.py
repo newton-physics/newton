@@ -1682,7 +1682,7 @@ def _resolve_batched_gs_batching(color_count: int, n_batches: int | None) -> tup
         raise ValueError("Batched Gauss-Seidel requires at least one color.")
 
     if n_batches is None:
-        # Deterministic B3/Q1 uses 125 colors, which must divide evenly into batches.
+        # Deterministic B2/Q1 and B3/Q1 both use 125 colors, which must divide evenly into batches.
         n_batches = {27: 9, 125: 5}.get(color_count, 16)
 
     if n_batches <= 0:
