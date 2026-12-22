@@ -291,12 +291,13 @@ def create_body_projectors(
 
         return projector_a, projector_b
 
+    # The angle checks require unit normals even for small faces. Zero-area features use the segment path.
     if plane_tracker_a.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_a.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_a.largest_area_sq)
         projector_a.normal = plane_tracker_a.normal * inv_len_n
         projector_a.plane_d = -wp.dot(anchor_point_a, projector_a.normal)
     if plane_tracker_b.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_b.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_b.largest_area_sq)
         projector_b.normal = plane_tracker_b.normal * inv_len_n
         projector_b.plane_d = -wp.dot(anchor_point_b, projector_b.normal)
 
