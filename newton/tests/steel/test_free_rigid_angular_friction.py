@@ -566,7 +566,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 self.assertEqual(types[s + 5], PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
                 self.assertAlmostEqual(mu[s + 3], 0.002, places=7)
                 self.assertAlmostEqual(mu[s + 5], 0.001, places=7)
-                self.assertAlmostEqual(mu[s + 1] * len(anchors), 1.0, places=6)
+            # The anchors share the sliding coefficient exactly once (by the lever rule at the center of pressure).
+            if anchors:
+                self.assertAlmostEqual(sum(float(mu[s + 1]) for s in anchors), 1.0, places=6)
 
         _simulate(
             "box", 0.0, steps=3, friction_anchor_beta=0.2, **_rows(rolling=0.002, torsional=0.001), observe=observe

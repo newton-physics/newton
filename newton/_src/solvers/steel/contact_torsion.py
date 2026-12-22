@@ -274,9 +274,9 @@ def _group_budget(solver, group, row_mu):
     """Return the undivided Coulomb coefficient, anchor witnesses and touching witnesses of a group.
 
     Point friction gives every member the full coefficient on its own tangent
-    pair. Persistent patches divide the coefficient on each anchor's tangent pair
-    by the number of anchors that received rows, so the region's budget is that
-    coefficient multiplied back. Returns None when the group cannot carry spin.
+    pair. Persistent patches give each anchor's tangent pair its share of the
+    coefficient, so the region's budget is their sum. Returns None when the group
+    cannot carry spin.
     """
     anchors = [witness for witness in group if witness.anchor]
     touching = [witness for witness in group if witness.gap <= _TOUCH_TOLERANCE]
@@ -284,7 +284,7 @@ def _group_budget(solver, group, row_mu):
         return None
     coefficient = float(row_mu[group[0].world, anchors[0].slot + 1])
     if solver._friction_anchors_enabled:
-        coefficient *= len(anchors)
+        coefficient = float(sum(row_mu[group[0].world, anchor.slot + 1] for anchor in anchors))
     if coefficient <= 0:
         return None
     return coefficient, anchors, touching
@@ -424,7 +424,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         fields["row_type"][world, row] = PGS_CONSTRAINT_TYPE_TORSION
         fields["row_parent"][world, row] = lead.slot
         # The sweep reads the group's coefficient from its own row; anchor tangent
-        # rows carry it divided by the anchor count under persistent patches.
+        # rows carry its shares under persistent patches.
         fields["row_mu"][world, row] = coefficient
         # A patch can span shape pairs; it takes the largest radius, as one pair takes the larger of its two.
         radius = float(max(max(shape_radius[w.shape_a], shape_radius[w.shape_b]) for w in group))
@@ -581,7 +581,7 @@ def torque_sweep_source(dofs, *, linked=False):
             {torsion_rows}
                 float radius = torsion_row_radius.data[off_dense + spin];
                 // The torsion row carries its group's undivided coefficient. Persistent
-                // patches divide the anchor tangent rows' coefficient by the anchor count.
+                // patches split it among the anchor tangent rows by their shares.
                 float mu = fmaxf(world_row_mu.data[off_dense + spin], 0.0f);
 {row_loads}
                 float spin_rhs = rhs_bias.data[off_dense + spin];
