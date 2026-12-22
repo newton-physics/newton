@@ -15,7 +15,9 @@ Experimental solver namespaces.
    :hidden:
 
    newton_solvers_experimental_coupled
+   newton_solvers_experimental_mpm_activity
 
 .. rubric:: Submodules
 
 - :doc:`newton.solvers.experimental.coupled <newton_solvers_experimental_coupled>`
+- :doc:`newton.solvers.experimental.mpm_activity <newton_solvers_experimental_mpm_activity>`
