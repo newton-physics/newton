@@ -6578,6 +6578,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 model.shape_type,
                 box_slots,
                 contacts._box_detection_poses if box_slots is not None else None,
+                getattr(contacts, "contact_matching_mode", "disabled") == "sticky",
                 model.shape_transform,
                 model.shape_scale,
                 model.body_flags,

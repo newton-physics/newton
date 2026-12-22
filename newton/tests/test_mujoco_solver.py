@@ -6316,6 +6316,66 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
                     data.contact.pos.numpy()[mapping, :2], (local @ rotation.T)[:, :2], atol=1.0e-6
                 )
 
+    def test_sticky_box_contact_normals(self):
+        """Preserve mixed fresh and replayed normals through conversion and rigid rotation."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+        base = builder.add_body(is_kinematic=True)
+        builder.add_shape_box(base, hx=0.075, hy=0.075, hz=0.025, cfg=cfg)
+        tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.008)
+        box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.045), tilt))
+        builder.add_shape_box(box, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit", contact_matching="sticky")
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 2)
+
+        # Level the incident box within the sticky tolerance and rotate both bodies.
+        # The two old corners keep their world normals, the two new ones follow the base.
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.075)
+        offset = wp.vec3(0.00038, 0.0, 0.0449)
+        poses = state.body_q.numpy().copy()
+        poses[:, 3:] = rotation
+        poses[box, :3] = wp.quat_rotate(rotation, offset)
+        state.body_q.assign(poses)
+        state.joint_q.assign(poses.ravel())
+        pipeline.collide(state, contacts)
+        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+        normals = contacts.rigid_contact_normal.numpy()[:4]
+        self.assertEqual(np.count_nonzero(np.abs(normals[:, 0]) > 0.05), 2)
+
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=16)
+        data = solver.mjw_data
+        local_normals = normals @ np.asarray(wp.quat_to_matrix(rotation)).reshape(3, 3)
+        local_delta = contacts.rigid_contact_point1.numpy()[:4] - contacts.rigid_contact_point0.numpy()[:4]
+        sign = np.where(contacts.rigid_contact_shape0.numpy()[:4] == 0, 1.0, -1.0)
+        gaps = np.sum((local_delta + sign[:, None] * np.asarray(offset)) * local_normals, axis=1)
+        for rotated in (False, True):
+            with self.subTest(rotated=rotated):
+                if rotated:
+                    poses[:, 3:] = wp.quat_identity()
+                    poses[box, :3] = offset
+                    state.body_q.assign(poses)
+                    state.joint_q.assign(poses.ravel())
+                solver._convert_contacts_to_mjwarp(model, state, contacts)
+                self.assertEqual(int(data.nacon.numpy()[0]), 4)
+                mapping = solver._contact_tid_to_cid.numpy()[:4]
+                expected = local_normals if rotated else normals
+                np.testing.assert_allclose(data.contact.frame.numpy()[mapping, 0], expected, atol=1.0e-6)
+                np.testing.assert_allclose(data.contact.dist.numpy()[mapping], gaps, atol=1.0e-7)
+
+        # Relative sliding after partial replay must still cover all four
+        # corners, even when just two rows have the old face normal.
+        poses[box, 0] = 0.005
+        state.body_q.assign(poses)
+        state.joint_q.assign(poses.ravel())
+        solver._convert_contacts_to_mjwarp(model, state, contacts)
+        corners = data.contact.pos.numpy()[mapping, :2] - poses[box, :2]
+        np.testing.assert_allclose(np.abs(corners), 0.02, atol=1.0e-6)
+        self.assertEqual(len(np.unique(np.sign(corners), axis=0)), 4)
+
     def test_zero_gap_box_slide_preserves_slots(self):
         """Keep material corner identities when only the incident face fits the gap."""
         # The narrower support covers every corner but not the full

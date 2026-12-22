@@ -648,6 +648,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     shape_types: wp.array[int],
     box_slot: wp.array[int],
     detection_pose: wp.array[wp.transform],
+    sticky: bool,
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
     body_flags: wp.array[int],
@@ -873,7 +874,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
             base_solreffriction = pair_solreffriction[pair_world, pairid]
             base_solimp = pair_solimp[pair_world, pairid]
 
-    n = rigid_contact_normal[first]
+    common_rotation = wp.quat_identity()
     moved = bool(False)
     pose_a = wp.transform_identity()
     pose_b = wp.transform_identity()
@@ -883,7 +884,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
         pose_b = X_wb_b * shape_transform[shape_b]
         old_a = detection_pose[shape_a]
         old_b = detection_pose[shape_b]
-        moved, n = box_pair_motion(pose_a, pose_b, old_a, old_b, n)
+        moved, common_rotation = box_pair_motion(pose_a, pose_b, old_a, old_b)
         if moved:
             if not needs_full:
                 # A cached run has a common pair margin. An immovable
@@ -896,7 +897,17 @@ def convert_newton_contacts_to_mjwarp_kernel(
             # outside the activation margin to limit closing velocity.
             cutoff = wp.inf if speculative else margin
             patch = box_contact_patch(
-                shape_a, shape_b, pose_a, shape_scale[shape_a], pose_b, shape_scale[shape_b], old_a, old_b, n, cutoff
+                shape_a,
+                shape_b,
+                pose_a,
+                shape_scale[shape_a],
+                pose_b,
+                shape_scale[shape_b],
+                old_a,
+                old_b,
+                rigid_contact_normal[first],
+                sticky,
+                cutoff,
             )
 
     for tid in range(first, end):
@@ -908,11 +919,10 @@ def convert_newton_contacts_to_mjwarp_kernel(
             if cid < 0 or cid >= naconmax:
                 continue
         valid = True
+        n = rigid_contact_normal[tid]
         if box_pair:
             point_a = wp.transform_point(X_wb_a, rigid_contact_point0[tid])
             point_b = wp.transform_point(X_wb_b, rigid_contact_point1[tid])
-            pos = 0.5 * (point_a + point_b)
-            dist = wp.dot(point_b - point_a, n)
             if moved:
                 pos, dist, n, valid = transport_box_contact(
                     patch,
@@ -922,9 +932,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
                     shape_scale[shape_b],
                     point_a,
                     point_b,
-                    rigid_contact_normal[tid],
+                    n,
                     box_slot[tid],
                 )
+            else:
+                # A partially replayed manifold may have different normals on its rows.
+                n = wp.quat_rotate(common_rotation, n)
+                pos = 0.5 * (point_a + point_b)
+                dist = wp.dot(point_b - point_a, n)
         else:
             # Strip artificial shape margins from Newton offsets before computing MuJoCo's geometry-surface anchor.
             offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
