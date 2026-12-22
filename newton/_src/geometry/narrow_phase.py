@@ -1597,7 +1597,12 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             # Find and write contacts using GJK/MPR
             wp.static(
-                create_find_contacts(writer_func, support_func=support_func, post_process_contact=post_process_contact)
+                create_find_contacts(
+                    writer_func,
+                    support_func=support_func,
+                    post_process_contact=post_process_contact,
+                    speculative=speculative,
+                )
             )(
                 pos_a,
                 pos_b,
@@ -1681,7 +1686,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     )
 
     @wp.func
-    def contact_template_for(query: ConvexPairQueryData) -> tuple[ContactData, bool]:
+    def contact_template_for(query: ConvexPairQueryData, writer_data: Any) -> tuple[ContactData, bool]:
         """Return a pair's contact template and whether it keeps a single contact."""
         contact_template = ContactData()
         contact_template.radius_eff_a = query.radius_eff_a
@@ -1690,7 +1695,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         contact_template.margin_b = query.margin_b
         contact_template.shape_a = query.shape_a
         contact_template.shape_b = query.shape_b
-        contact_template.gap_sum = query.rigid_gap
+        if wp.static(speculative):
+            contact_template.gap_sum = writer_data.shape_gap[query.shape_a] + writer_data.shape_gap[query.shape_b]
+        else:
+            contact_template.gap_sum = query.rigid_gap
         contact_template.sort_sub_key = 0
         skip_multi_contact = (
             query.type_a == GeoType.SPHERE
@@ -2069,7 +2077,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                     result.point_b = point_b
                     result.normal = normal
                     result.signed_distance = signed_distance
-                    contact_template, skip_multi_contact = contact_template_for(query)
+                    contact_template, skip_multi_contact = contact_template_for(query, writer_data)
                     # As in the fused kernel, the writer's gap check decides
                     # whether a single contact beyond the threshold is kept.
                     skip_multi_contact = skip_multi_contact or signed_distance > query.contact_threshold
@@ -2386,7 +2394,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             if not valid:
                 continue
 
-            contact_template, skip_multi_contact = contact_template_for(query)
+            contact_template, skip_multi_contact = contact_template_for(query, writer_data)
             provider = provider_type()
             provider.shape_support_data = shape_support_data
             provider.support_neighbors = support_neighbors

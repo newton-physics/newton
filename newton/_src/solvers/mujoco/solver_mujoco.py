@@ -169,6 +169,11 @@ AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
 
 
+def _equality_constraint_count(model: Model) -> int:
+    """Number of MuJoCo equality rows; models that never registered them have none."""
+    return int(getattr(getattr(model, "mujoco", None), "equality_constraint_count", 0) or 0)
+
+
 def _unique_name(label: str, used: set[str]) -> str:
     """Return ``label`` or ``label_<n>``, the first name not in ``used``, and add it to ``used``."""
     name, suffix = label, 1
@@ -8733,7 +8738,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             selected_shapes = np.arange(model.shape_count, dtype=np.int32)
             selected_bodies = np.arange(model.body_count, dtype=np.int32)
             selected_joints = np.arange(model.joint_count, dtype=np.int32)
-            selected_constraints = np.arange(model.mujoco.equality_constraint_count, dtype=np.int32)
+            selected_constraints = np.arange(_equality_constraint_count(model), dtype=np.int32)
             selected_particles = np.arange(len(particle_world))
 
         selected_joint_mimics = np.asarray(
@@ -11011,7 +11016,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Create mjc_eq_to_newton_eq: MuJoCo[world, eq] -> Newton equality constraint
             # selected_constraints[idx] is the Newton template constraint index
             neq = self.mj_model.neq
-            eq_constraints_per_world = model.mujoco.equality_constraint_count // model.world_count
+            eq_constraints_per_world = _equality_constraint_count(model) // model.world_count
             world_offsets = np.arange(nworld, dtype=np.int32)
             mjc_eq_to_newton_eq_np = np.full((nworld, neq), -1, dtype=np.int32)
             mjc_eq_to_newton_jnt_np = np.full((nworld, neq), -1, dtype=np.int32)
@@ -12330,6 +12335,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         model = self.model
         launch_args = {"dim": self.mjc_eq_to_newton_eq.shape, "device": model.device}
+        # Models built without registering MuJoCo attributes have no ``mujoco`` namespace;
+        # loop-joint connects then map no MuJoCo equality to a Newton row, so the kernels never read them.
+        mujoco_attrs = getattr(model, "mujoco", None)
+        eq_type = getattr(mujoco_attrs, "equality_constraint_type", None)
 
         if update_anchor_rel_xform_at_ref_pose:
             ref_q = SolverMuJoCo._build_ref_q(model, self._notify_ref_q)
@@ -12338,9 +12347,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 inputs=[
                     self.mjc_eq_to_newton_eq,
                     self.mjc_eq_to_newton_jnt,
-                    model.mujoco.equality_constraint_type,
-                    model.mujoco.equality_constraint_body1,
-                    model.mujoco.equality_constraint_body2,
+                    eq_type,
+                    getattr(mujoco_attrs, "equality_constraint_body1", None),
+                    getattr(mujoco_attrs, "equality_constraint_body2", None),
                     self._body_tree_joint,
                     model.joint_type,
                     model.joint_parent,
@@ -12364,7 +12373,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 self.mjc_eq_to_newton_eq,
                 self.mjc_eq_to_newton_jnt,
-                model.mujoco.equality_constraint_type,
+                eq_type,
                 self.jnt_connect_hinge_side,
                 model.joint_X_p,
                 model.joint_axis,
@@ -12816,7 +12825,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             that were projected to loop joints during import.
             Generic loop closures synthesized directly from loop joints are updated
             by the joint-connect path."""
-        if self.model.mujoco.equality_constraint_count == 0:
+        if _equality_constraint_count(self.model) == 0:
             return
 
         neq = self.mj_model.neq
@@ -13239,18 +13248,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         body_world = model.body_world.numpy()
         joint_world = model.joint_world.numpy()
-        # finalize() materializes this as an empty array at zero rows; guard on the count anyway
-        # so models assembled without the standard pipeline still work.
+        # Models built without registering MuJoCo attributes have no ``mujoco`` namespace;
+        # with it, finalize() publishes zero-length equality arrays, so guard on the count.
+        mujoco_attrs = getattr(model, "mujoco", None)
         eq_constraint_world = (
-            model.mujoco.equality_constraint_world.numpy()
-            if model.mujoco.equality_constraint_count > 0
+            mujoco_attrs.equality_constraint_world.numpy()
+            if _equality_constraint_count(model) > 0
             else np.empty(0, dtype=np.int32)
         )
         # Pair rows mark world ownership the same way (``-1`` is global), and only
         # global or template rows are compiled, so rows owned by a single world
         # would be silently dropped for every other world.
         pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
-        pair_world = model.mujoco.pair_world.numpy() if pair_count > 0 else np.empty(0, dtype=np.int32)
+        pair_world = mujoco_attrs.pair_world.numpy() if pair_count > 0 else np.empty(0, dtype=np.int32)
 
         # --- Check global world restrictions (always, regardless of world_count) ---
         # No bodies in global world
@@ -13284,7 +13294,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if world_count <= 1:
             return
 
-        actuator_world_attribute = getattr(model.mujoco, "actuator_world", None)
+        actuator_world_attribute = getattr(mujoco_attrs, "actuator_world", None)
         if actuator_world_attribute is not None:
             # Group once in actuator order; these fields are not batched by MuJoCo-Warp.
             actuator_world = actuator_world_attribute.numpy()
@@ -13294,7 +13304,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 raise ValueError("SolverMuJoCo requires matching actuator layouts across worlds.")
             rows = rows[np.argsort(actuator_world[rows], kind="stable")].reshape(world_count, row_counts[0])
             for name in ("actuator_damping", "actuator_dampingpoly", "actuator_armature", "actuator_ctrlspec"):
-                attribute = getattr(model.mujoco, name, None)
+                attribute = getattr(mujoco_attrs, name, None)
                 if attribute is not None:
                     values = attribute.numpy()[rows]
                     if np.any(values != values[0]):
@@ -13347,7 +13357,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"flags in world {np.argmax(differs)} differ from world 0."
                 )
             particle_start = model.particle_world_start.numpy()
-            mujoco_attrs = getattr(model, "mujoco", None)
             for name, (dim, attribute, _, field) in flex.ELEMENTS.items():
                 indices = getattr(model, field)
                 if indices is None or indices.size == 0:
@@ -13441,9 +13450,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     f"{references[0]}, but other worlds reference {references[1:].tolist()}."
                 )
 
-        constraints_per_world = (model.mujoco.equality_constraint_count // world_count) if world_count > 0 else 0
+        constraints_per_world = (_equality_constraint_count(model) // world_count) if world_count > 0 else 0
         if constraints_per_world > 0:
-            eq_constraint_type = model.mujoco.equality_constraint_type.numpy()
+            eq_constraint_type = mujoco_attrs.equality_constraint_type.numpy()
             constraint_types_2d = eq_constraint_type.reshape(world_count, constraints_per_world)
             # Vectorized mismatch check
             mismatches = constraint_types_2d != constraint_types_2d[0]
@@ -13464,7 +13473,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ("equality_constraint_joint1_dof", dofs_per_world),
                 ("equality_constraint_joint2_dof", dofs_per_world),
             ):
-                refs = getattr(model.mujoco, key, None)
+                refs = getattr(mujoco_attrs, key, None)
                 if refs is None or per_world == 0:
                     continue
                 refs = refs.numpy().reshape(world_count, constraints_per_world)
@@ -13487,7 +13496,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
 
             # Tendon equalities export world 0's tendon names, so later worlds must target the same tendons.
-            tendon_world = getattr(model.mujoco, "tendon_world", None)
+            tendon_world = getattr(mujoco_attrs, "tendon_world", None)
             tendon_world = tendon_world.numpy() if tendon_world is not None else np.empty(0, dtype=np.int32)
             # Index of each tendon within its world; global tendons keep a world-independent key.
             order = np.argsort(tendon_world, kind="stable")
@@ -13496,7 +13505,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             tendon_key[order] = np.arange(len(tendon_world)) - np.searchsorted(sorted_world, sorted_world)
             tendon_key = np.where(tendon_world < 0, -2 - np.arange(len(tendon_world)), tendon_key)
             for key in ("equality_constraint_tendon1", "equality_constraint_tendon2"):
-                tendon_refs = getattr(model.mujoco, key, None)
+                tendon_refs = getattr(mujoco_attrs, key, None)
                 if tendon_refs is None or len(tendon_world) == 0:
                     continue
                 tendon_refs = tendon_refs.numpy().reshape(world_count, constraints_per_world)

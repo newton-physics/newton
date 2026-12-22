@@ -30,6 +30,8 @@ class TestEqualityConstraints(unittest.TestCase):
     def test_raw_equality_rows_infer_world_ownership(self):
         """Infer omitted equality world owners from the active world."""
         builder = newton.ModelBuilder()
+        # Raw rows need the MuJoCo attributes; the typed helpers and importers register them.
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
 
         for expected_world in range(2):
             builder.begin_world()
@@ -392,7 +394,11 @@ class TestEqualityConstraints(unittest.TestCase):
         arrays) even when no constraints are present, and the count and world starts are
         published from the frequency's world attribute.
         """
+        # A plain builder registers no MuJoCo attributes, so its model has no ``mujoco`` namespace.
+        self.assertFalse(hasattr(newton.ModelBuilder().finalize(), "mujoco"))
+
         builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.begin_world()
         builder.add_body()
         builder.end_world()
@@ -577,7 +583,7 @@ class TestEqualityConstraints(unittest.TestCase):
         # Verify initial state
         self.assertEqual(builder.body_count, 4)
         self.assertEqual(builder.joint_count, 4)
-        self.assertEqual(builder._equality_constraint_count, 5)
+        self.assertEqual(builder._custom_frequency_counts["mujoco:equality_constraint"], 5)
 
         # Collapse fixed joints
         result = builder.collapse_fixed_joints(verbose=False)

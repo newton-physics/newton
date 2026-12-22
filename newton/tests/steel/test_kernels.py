@@ -400,6 +400,8 @@ def test_tiled_and_loop_kernels_step_identically(test, device):
 def _build_box_with_equality(device, *, enabled: bool, target_kind: int = 0, target: int = -1):
     """Build a free box held to the world by a MuJoCo CONNECT equality row."""
     builder = newton.ModelBuilder()
+    # Raw equality rows need the MuJoCo equality attributes registered first.
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
     builder.add_custom_values(
@@ -464,6 +466,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
 
     def build_pendulum_with_connect(eq_type: int, joint_kind: str, row_names_world: bool, torquescale: float = 1.0):
         builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         link = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
         builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
         hinge = builder.add_joint_revolute(-1, link, axis=newton.Axis.Y)
@@ -500,6 +503,7 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
     # A tree joint between the row's bodies is not a projection either: the row's anchor is
     # not enforced by it.
     builder = newton.ModelBuilder()
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     root = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
     tip = builder.add_link(xform=wp.transform((0.5, 0.0, 1.0), wp.quat_identity()))
     for body in (root, tip):
