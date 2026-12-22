@@ -498,6 +498,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
                     model.shape_material_kd.fill_(kd)
                     seed_solver._refresh_rigid_contact_state(contacts, True)
                     seed_solver.body_body_contact_lambda.assign(seed)
+                    seed_solver.body_body_contact_lambda_normal.assign(np.linalg.norm(seed, axis=1))
                     recovery_body.zero_()
                     seed_solver._step_body_body_contact_frame(
                         contacts, state.body_q, dt, 1.0, recovery_body=recovery_body
@@ -505,6 +506,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
                     # Written by the production active-recovery lookup, not merely allocated metadata.
                     test.assertEqual(int(recovery_body.numpy()[body]), 1)
                     np.testing.assert_allclose(seed_solver.body_body_contact_lambda.numpy()[0], seed[0], atol=1.0e-6)
+                    test.assertAlmostEqual(float(seed_solver.body_body_contact_lambda_normal.numpy()[0]), 1.0)
             model.shape_material_ke.assign(saved_ke)
             model.shape_material_kd.assign(saved_kd)
 

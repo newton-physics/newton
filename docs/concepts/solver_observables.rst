@@ -658,11 +658,13 @@ the force on the soft contact point, and distribute it to the record's particles
 ``soft_contact_barycentric``. Soft-contact values evaluate the contact law at the final
 configuration, rather than averaging over the step; records without penetration are zero.
 
-For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
-on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
-friction on the step's slip, bounded by the elastic normal load. Body-body normal and sliding
-forces reevaluate the compliant ALM law with the final multipliers; angular friction reports
-the stored solved couple. At finite iterations, that couple can exceed a limit recomputed
+For soft contacts the penalty law uses the mixed material stiffness. The damper resists
+compression gained after touch during the step. Regularized Coulomb friction acts on the
+step's slip and is bounded by the elastic normal load. Body-body normal and sliding
+forces reevaluate the contact law with the final multipliers. Ordinary contacts use the
+compliant ALM normal law. Hard mesh-recovery contacts use the undamped hard normal reaction,
+which also bounds friction. Angular friction reports the stored solved couple.
+At finite iterations, that couple can exceed a limit recomputed
 from the reported normal force. Both evaluations retain the pose history used by the iterations.
 
 Soft self-contact forces are not exported. :class:`~newton.sensors.SensorContact` reads the

@@ -477,8 +477,9 @@ a material stiffness :math:`k`, an internal metric :math:`\rho` that the solver
 sets when it initialises the row (once per step for joints, at every rigid
 contact detection for body-body contacts), and a multiplier :math:`\lambda`.
 With the deprecated ``rigid_avbd_alpha`` above zero the residual is stabilised
-to :math:`C - \alpha C_0`; the default under compliant ALM is zero, and the
-formulas below use that default. Its force along the row and the dual update
+to :math:`C - \alpha C_0`. For contact normals, :math:`C_0` is the initial
+compression, zero across a gap. The formulas below use the default of zero
+stabilization. The force along the row and the dual update
 after every iteration are
 
 .. math::
@@ -495,8 +496,7 @@ and :math:`k_{\text{eff}}` enters the Hessian blocks through the row's
 Jacobian. A bilateral row keeps the full force. A unilateral row keeps only
 the admissible sign: for contact :math:`f_n = \max(f, 0)` and
 :math:`\lambda_n \leftarrow \max(\,\cdot\,, 0)`. Joint multipliers persist
-across steps, scaled by 0.999 per step by default; body-body contacts
-restart theirs at zero unless ``rigid_contact_history=True``.
+across steps, scaled by 0.999 per step by default.
 
 *Joints* (``evaluate_joint_force_hessian``). The structural rows of a joint
 between parent :math:`p` and child :math:`c` are the offset of the two joint
@@ -719,12 +719,17 @@ and :math:`\mu = \sqrt{\mathtt{soft\_contact\_mu}\;\mathtt{mu}_{\text{shape}}}`.
 The normal law is the plain
 quadratic penalty :math:`E = \tfrac{k}{2}(r - d)^2` for :math:`d < r`;
 ``rigid_soft_contact_use_log_barrier=True`` switches it to the self-contact
-barrier law. Damping and friction have the same form as for self-contact,
-written in world space (``compute_projected_isotropic_friction``): the damping force
-:math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
-\mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts only while the point approaches the shape.
-The friction force is :math:`-\mu\, f_n\,
+barrier law. The normal damper acts on the compression gained after touch.
+With current penetration :math:`C = r - d` and relative substep displacement
+:math:`\Delta\mathbf{x}_{\text{rel}}` of the point relative to the shape, the
+signed post-touch approach :math:`\max(\mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}},\, -C)`
+clamps free-flight gap travel directly without subtracting comparable lengths, giving
+closing stroke :math:`\Delta C_d = \max(-\max(\mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}},\, -C),\, 0)`
+and damping force :math:`k_d\,(\Delta C_d/h)\,\mathbf{n}`. A contact that starts separated is damped
+from the moment it touches, not over the motion that closes the gap; a contact that
+already touches is damped over its whole closing displacement. Self-contact damping
+keeps the gap rate described above.
+The friction force (``compute_projected_isotropic_friction``) is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
@@ -767,13 +772,35 @@ joint's rows, drives and mimic couplings stiffen the contact only along the dire
 and rotations they hold. A joint limit adds elastic stiffness along its coordinate when
 the available limit multiplier is nonzero; this is a lagged estimate of support.
 Structural joint damping is not counted.
-For a body with positive joint stiffness, another penetrating contact whose normal
+For a body with positive joint stiffness, another touching or penetrating contact whose normal
 pushes it the opposite way adds support, with its stiffness in series with the
-inertial stiffness of its other body. This is a conditioning approximation, not a contact
+stiffness of the body behind it. That is the body's inertial stiffness; if the body has joint
+stiffness too, the stiffness of its own touching or penetrating contacts that push it back is
+added, each in series with the inertial stiffness behind it. The estimate reaches two bodies
+deep. This is a conditioning approximation, not a contact
 law: contacts that push the same way, or that hold the body only through a lever arm, are
 not counted.
-Support is estimated at contact setup; in-step collision refreshes reevaluate it using
-the state then available. This estimate can lag a change in support. Check convergence
+At impact, an unjointed body can receive a higher normal weight when it
+lands on several static or kinematic contacts with nearly parallel normals.
+For contacts that approach together, closing travel must exceed the
+initial gap or penetration. Active mesh-recovery rows are excluded.
+The weight increases smoothly between one and two effective contacts.
+The solver limits the rotational response of the combined load using
+the spread of the contact points and the fraction of closing travel
+after touch.
+The floor is capped by the smaller of the spring and damping slopes.
+Tilted impacts and moving supports can require more iterations or smaller timesteps.
+
+Without contact history, support can increase after any of the first three sweeps
+if another sweep follows. The solver revisits a contact when a new load affects a
+jointed endpoint or one of its supporting bodies. Earlier support is retained.
+With contact history a retained multiplier acts through
+the setup metric, so that estimate stands. For a row that retains a multiplier the
+setup also counts an opposing contact that closes when the body travels
+:math:`\lambda_n h^2 w` along the row's push, the distance that force would carry the
+body alone in one step (:math:`w` is the body's inverse effective mass along the normal
+at the contact). Without it the metric would fall while the retained force stays.
+In-step collision refreshes reevaluate it using the state then available. Check convergence
 at the intended iteration budget when a light supported body is driven into a heavier
 load or loses support.
 The user does not set :math:`\rho_n`. The force acts along :math:`\mathbf{n}`
@@ -820,21 +847,32 @@ resistance for the pair. Each bound only acts on contacts whose
 Normal damping resists only compression gained after contact:
 with :math:`\Delta C` the step's increase of penetration along :math:`\mathbf{n}`,
 the closing increment is :math:`\Delta C_+ = \max\!\big(\min(\Delta C,\, C),\ 0\big)`
-(bounded by both the raw and stabilized penetrations when stabilized) and the
-damping reaction at the fixed point is :math:`f_d = (k_d / h)\,\Delta C_+`,
+where :math:`C` is the current geometric penetration. The damping reaction at the fixed point is :math:`f_d = (k_d / h)\,\Delta C_+`,
 excluding travel across an initial gap. For finite normal stiffness, the
 unilateral spring and closing damper are solved together in the normal ALM row
-while the row carries load, placing :math:`k + k_d / h` inside the ALM
-elimination. The stored normal multiplier retains only the elastic reaction,
+on the loading branch, with :math:`k + k_d / h` inside the ALM elimination.
+If a collision refresh with positive stabilization delays the spring beyond
+the start of damping, the solver evaluates the damper directly from the
+geometric compression gained. The normal multiplier stores the elastic reaction,
 while sliding, torsional and rolling friction are bounded by the total
 compressive reaction, including the closing damper. At finite iterations, the
 loading branch is selected by the eliminated auxiliary deformation, which need
-not yet match the geometric
-penetration; the closing-only material law holds at convergence.
+not yet match the geometric penetration; the closing-only material law holds
+at convergence.
 
-Freshly initialized contact multipliers default to zero. With
-``rigid_contact_history=True``, matched contacts can reuse the previous step's
-multipliers. For a closing-damped row, the solver divides any retained normal
+If no body solve applied a normal contact row during an iteration, the solver
+can defer an increase in its stored normal multiplier. Without contact history,
+this check runs for the first three iterations. With history, it runs in every
+iteration. The trial normal load bounds friction immediately, and the stored
+multiplier can decrease in any iteration. Check fast oblique or spinning landings
+at the intended timestep and iteration count.
+
+Fresh contacts start with zero multipliers. With ``rigid_contact_history=True``,
+matched contacts can retain the previous step's multipliers. Reusing the same
+contact records with ``set_rigid_history_update(False)`` retains multipliers even
+when history is off.
+
+For a coupled spring–damper row, the solver divides any retained normal
 multiplier in excess of the spring force at the stabilized step-start
 compression by :math:`1 + k_d/(h\,k)` before the solve.
 At step start, contact setup bounds retained friction by the retained normal multiplier

@@ -3619,10 +3619,10 @@ class TestSolverVBDCouplingHooks(unittest.TestCase):
     def test_rigid_proxy_wrench_uses_entry_interval(self):
         """Harvest the damping force between the start and end of the coupled entry."""
         dt, radius, ke, kd = 0.02, 0.1, 2500.0, 50.0
+        start_gap = 0.002
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        cfg = builder.ShapeConfig(density=0.0, ke=ke, kd=kd, mu=0.0)
-        # The spheres start tangent. The upper sphere approaches the proxy along z.
-        for mass, height in ((5.0, 0.0), (1.0, 2.0 * radius)):
+        cfg = builder.ShapeConfig(density=0.0, ke=ke, kd=kd, mu=0.0, gap=0.005)
+        for mass, height in ((5.0, 0.0), (1.0, 2.0 * radius + start_gap)):
             body = builder.add_body(
                 xform=wp.transform((0.0, 0.0, height), wp.quat_identity()),
                 mass=mass,
@@ -3658,8 +3658,8 @@ class TestSolverVBDCouplingHooks(unittest.TestCase):
                 heights = coupled.entry_state("vbd").body_q.numpy()[:, 2]
                 compression = 2.0 * radius - abs(heights[1] - heights[0])
                 self.assertGreater(compression, 0.0)
-                # At convergence the elastic force is ke * compression. Damping uses
-                # the change from the initial tangency over the full entry interval.
+                # Damping uses only the compression gained after touch over the full entry interval.
+                # Including the initial gap in the approach would add kd * start_gap / dt to the force.
                 expected = (ke + kd / dt) * compression
                 force_z = coupled._proxy_mappings[0].coupling_forces.numpy()[0, 2]
                 np.testing.assert_allclose(-force_z, expected, rtol=1.0e-3)
