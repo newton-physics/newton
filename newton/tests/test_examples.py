@@ -1280,6 +1280,7 @@ add_example_test(
     name="robot.example_robot_anymal_d",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", "git"), "num-frames": 100, "world-count": 1, "solver": "style3d"},
+    allow_output_regexes=[(_material_binding_warning_re("/anymal"), "stderr")],
     use_viewer=True,
     test_suffix="style3d",
 )
