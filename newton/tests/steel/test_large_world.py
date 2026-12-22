@@ -4,6 +4,7 @@
 """Exercise large-world Steel contact and standalone joint paths."""
 
 import unittest
+import warnings
 from itertools import pairwise
 from unittest.mock import patch
 
@@ -732,6 +733,37 @@ class TestSteelLocalD6(unittest.TestCase):
             setattr(control, field, None)
             with self.assertRaisesRegex(ValueError, field):
                 solver.step(state, out, control, None, 0.01)
+
+    def test_local_joint_spring(self):
+        """Apply a standalone hinge's passive spring without a warning, and take a new rest pose on notify."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a, c = b.add_body(), b.add_body()
+        for body in (a, c):
+            b.add_shape_sphere(body, radius=0.1)
+        joint = b.add_joint_d6(a, c, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0))])
+        m = b.finalize(device="cpu")
+        dof, coord = int(m.joint_qd_start.numpy()[joint]), int(m.joint_q_start.numpy()[joint])
+        stiffness, rest = m.joint_stiffness.numpy(), m.joint_rest_q.numpy()
+        stiffness[dof], rest[coord] = 10.0, 0.5
+        m.joint_stiffness.assign(stiffness)
+        m.joint_rest_q.assign(rest)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="ordered")
+
+        def spin():
+            state, out = m.state(), m.state()
+            solver.step(state, out, None, None, 0.01)
+            qd = out.body_qd.numpy()
+            return float(qd[c, 5] - qd[a, 5])
+
+        self.assertGreater(spin(), 0.1)
+        # Like tree springs, local rows read the solver's copy, which a notify refreshes.
+        rest[coord] = -0.5
+        m.joint_rest_q.assign(rest)
+        self.assertGreater(spin(), 0.1)
+        solver.notify_model_changed(newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES)
+        self.assertLess(spin(), -0.1)
 
     def test_local_joint_rejects_static_endpoints(self):
         """Fixed and kinematic links have no response, so local joints cannot attach to them."""

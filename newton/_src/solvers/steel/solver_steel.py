@@ -2052,9 +2052,10 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`~newton.Model.joint_rest_q` on PRISMATIC, REVOLUTE and D6 DOFs, applied
       explicitly as ``stiffness * (rest_q - q)`` like :class:`~newton.solvers.SolverFeatherstone`,
       independently of drives and joint limits. Unlike the implicit drives, explicit springs
-      stay stable only for roughly ``dt * sqrt(stiffness / m_eff) < 2`` per DOF. Construction and
-      eager :meth:`notify_model_changed` calls warn about stiffness on other DOFs, which is ignored; a
-      notification during CUDA graph capture skips the check.
+      stay stable only for roughly ``dt * sqrt(stiffness / m_eff) < 2`` per DOF. Standalone D6
+      and REVOLUTE joints solved by ``local_d6`` apply their springs implicitly in the local block
+      instead. Construction and eager :meth:`notify_model_changed` calls warn about stiffness on
+      other DOFs, which is ignored; a notification during CUDA graph capture skips the check.
     - Joint limits: with ``enable_joint_limits=True``, every finite
       :attr:`~newton.Model.joint_limit_lower` / :attr:`~newton.Model.joint_limit_upper` of a
       PRISMATIC, REVOLUTE or D6 DOF is a unilateral row, and so is each positive
@@ -6318,13 +6319,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         n_dofs = max(int(model.joint_dof_count), 1)
         self._passive_joint_damping = wp.zeros(n_dofs, dtype=wp.float32, device=model.device)
         self._refresh_passive_joint_damping()
-        # Tree PRISMATIC, REVOLUTE and D6 DOFs carry springs; the sleep veto reads the same buffer.
+        # Tree PRISMATIC, REVOLUTE and D6 DOFs and local D6 and REVOLUTE joints carry springs;
+        # the sleep veto reads the same buffer.
         spring_dof_mask = np.zeros(n_dofs, dtype=np.int32)
         if model.joint_count:
             joint_type = model.joint_type.numpy()
             qd_start = model.joint_qd_start.numpy()
             sprung = np.isin(joint_type, [int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)])
             sprung &= model.joint_articulation.numpy() >= 0
+            if self._local_joints is not None:
+                sprung[self._local_joints.joints.numpy()] = True
             for joint in np.flatnonzero(sprung):
                 spring_dof_mask[qd_start[joint] : qd_start[joint + 1]] = 1
             # Loop-closing REVOLUTE joints warn about their ignored inputs separately.
@@ -6351,7 +6355,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if ignored:
             warnings.warn(
                 f"SolverSteel ignores the passive spring stiffness on {ignored} DOF(s) of joints other than "
-                "tree PRISMATIC, REVOLUTE and D6 joints.",
+                "tree PRISMATIC, REVOLUTE and D6 joints and local D6 joints.",
                 NewtonWarning,
                 stacklevel=stacklevel,
             )
