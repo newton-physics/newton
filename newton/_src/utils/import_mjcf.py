@@ -3289,8 +3289,8 @@ def parse_mjcf(
                 raw_joint_name = authored_joint_name or f"{body_name}_joint_{i}"
                 if authored_joint_name:
                     raw_joint_names.append(authored_joint_name)
+                    free_base_joint_names.add(authored_joint_name)
                 joint_name.append(sanitize_name(raw_joint_name))
-                free_base_joint_names.add(joint_name[-1])
                 if (
                     is_limited(joint_attrib, "limited", "range")
                     or parse_float(joint_attrib, "stiffness", 0.0) != 0.0
@@ -4191,6 +4191,15 @@ def parse_mjcf(
                         "Joint constraint: %s coupled to %s with polycoef %s", joint1_name, joint2_name, polycoef
                     )
 
+                merged_names = [n for n in (joint1_name, joint2_name) if n in free_base_joint_names]
+                if merged_names:
+                    logger.warning(
+                        "Skipping joint equality '%s': %s imported as part of a free joint.",
+                        common["name"] or "unnamed",
+                        " and ".join(f"'{n}'" for n in merged_names) + (" are" if len(merged_names) > 1 else " is"),
+                    )
+                    continue
+
                 endpoints = []
                 for name in (joint1_name, joint2_name):
                     if not name:
@@ -4201,16 +4210,6 @@ def parse_mjcf(
                     if key not in joint_name_to_idx:
                         raise ValueError(f"Joint equality '{common['name']}' references unknown joint '{name}'.")
                     endpoints.append((joint_name_to_idx[key], mjcf_joint_name_to_dof.get(key, -1)))
-                merged_names = [
-                    n for n in (joint1_name, joint2_name) if n and sanitize_name(n) in free_base_joint_names
-                ]
-                if merged_names:
-                    logger.warning(
-                        "Skipping joint equality '%s': %s imported as part of a free joint.",
-                        common["name"] or "unnamed",
-                        " and ".join(f"'{n}'" for n in merged_names) + (" are" if len(merged_names) > 1 else " is"),
-                    )
-                    continue
                 if joint2_name and endpoints[0] == endpoints[1]:
                     raise ValueError(f"Joint equality '{common['name']}' uses joint '{joint1_name}' as both endpoints.")
                 (joint1_idx, joint1_dof), (joint2_idx, joint2_dof) = endpoints
@@ -4277,7 +4276,7 @@ def parse_mjcf(
     # Keyed by DOF so inheritrange reads the same joint that actuator DOF resolution picked.
     disabled_joint_ranges: dict[int, tuple[float, float]] = {}
     mjcf_slide_joint_names: set[str] = set()
-    # Slide and ball joints that are imported together as one free joint
+    # Exact MJCF names of slide and ball joints that are imported together as one free joint
     free_base_joint_names: set[str] = set()
     # Maps tendon names to their index in the tendon custom attributes.
     # Used to resolve actuators targeting tendons.
@@ -4582,6 +4581,10 @@ def parse_mjcf(
                         logger.warning("<joint> in tendon '%s' missing joint attribute, skipping", tendon_name)
                     continue
 
+                if joint_name in free_base_joint_names:
+                    merged_names.append(joint_name)
+                    continue
+
                 # Match only exact authored MJCF joint names so 'a-b' and 'a_b' never collide,
                 # including when a root override (floating=True/False) removes the target joint.
                 joint_idx = raw_joint_name_to_idx.get(joint_name)
@@ -4591,13 +4594,6 @@ def parse_mjcf(
                         logger.warning(
                             "Tendon '%s' references unknown joint '%s', skipping joint", tendon_name, joint_name
                         )
-                    continue
-
-                if (
-                    builder.joint_type[joint_idx] == JointType.FREE
-                    and sanitize_name(joint_name) in free_base_joint_names
-                ):
-                    merged_names.append(joint_name)
                     continue
 
                 coef = float(coef_str)
@@ -4874,6 +4870,16 @@ def parse_mjcf(
                 trntype = int(SolverMuJoCo.TrnType.SLIDERCRANK)
             elif target_joint_name:
                 # Joint transmissions (trntype=0 or parent-frame trntype=1)
+                authored_joint_name = merged_attrib.get("joint") or merged_attrib["jointinparent"]
+                if authored_joint_name in free_base_joint_names:
+                    logger.warning(
+                        "Skipping %s actuator '%s': its joint '%s' is imported as part of a free joint. "
+                        "Apply the wrench through Control.joint_f instead.",
+                        actuator_type,
+                        merged_attrib.get("name", "unnamed"),
+                        authored_joint_name,
+                    )
+                    continue
                 # First check per-MJCF-joint mapping (for targeting specific DOFs in combined joints)
                 if target_joint_name in mjcf_joint_name_to_dof:
                     qd_start = mjcf_joint_name_to_dof[target_joint_name]
@@ -4882,15 +4888,6 @@ def parse_mjcf(
                     target_name_for_log = target_joint_name
                     trntype = 1 if joint_in_parent_name else 0
                 elif target_joint_name in joint_name_to_idx:
-                    if target_joint_name in free_base_joint_names:
-                        logger.warning(
-                            "Skipping %s actuator '%s': its joint '%s' is imported as part of a free joint. "
-                            "Apply the wrench through Control.joint_f instead.",
-                            actuator_type,
-                            merged_attrib.get("name", "unnamed"),
-                            target_joint_name,
-                        )
-                        continue
                     # Fallback: combined Newton joint (applies to all DOFs)
                     joint_idx = joint_name_to_idx[target_joint_name]
                     qd_start = builder.joint_qd_start[joint_idx]

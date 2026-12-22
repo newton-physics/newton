@@ -1997,7 +1997,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         )
         return slides + '<joint name="rot" type="ball" damping="0.05" armature="0.01" frictionloss="0.002"/>'
 
-    @requires("mujoco")
+    @requires(*MUJOCO_MODULES)
     def test_slides_and_ball_match_native_mujoco(self):
         """Import X, Y and Z slides plus a ball joint as one free joint that moves like native MuJoCo."""
         import mujoco
@@ -2089,6 +2089,28 @@ class TestImportMjcfBasic(unittest.TestCase):
                 self.assertFalse(builder.custom_attributes["mujoco:actuator_trnid"].values)
                 self.assertFalse(builder.custom_attributes["mujoco:tendon_joint"].values)
                 self.assertEqual(builder.finalize(device="cpu").mujoco.equality_constraint_count, 0)
+
+    def test_slides_and_ball_references_match_exact_names(self):
+        """Skip references to merged joints, but not to a joint whose name only differs in the sanitized characters."""
+        joints = self._slides_and_ball().replace('"tx"', '"t-x"')
+        child = '<body name="child"><joint name="t_x"/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/></body>'
+        tail = """
+            <equality><joint joint1="{name}"/></equality>
+            <tendon><fixed name="ten"><joint joint="{name}" coef="1"/><joint joint="t_x" coef="1"/></fixed></tendon>
+            <actuator><position joint="{name}" kp="7"/></actuator>"""
+        for floating in (None, True):
+            for name, count in (("t-x", 0), ("t_x", 1)):
+                with self.subTest(floating=floating, name=name):
+                    mjcf = self._SLIDES_AND_BALL_MJCF.format(
+                        body="", joints=joints, children=child, tail=tail.format(name=name)
+                    )
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    builder.add_mjcf(mjcf, floating=floating, convert_mjc_equality_constraints=False)
+                    self.assertEqual(builder.joint_type, [newton.JointType.FREE, newton.JointType.REVOLUTE])
+                    self.assertEqual(builder.joint_target_ke[6], 7.0 * count)
+                    self.assertEqual(len(builder.custom_attributes["mujoco:tendon_joint"].values or ()), 2 * count)
+                    self.assertEqual(builder.finalize(device="cpu").mujoco.equality_constraint_count, count)
 
     def test_unsupported_ball_joint_combinations_raise(self):
         """Name the joints when a body combines a ball joint with joints that do not form a floating base."""
