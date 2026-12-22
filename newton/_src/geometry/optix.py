@@ -212,7 +212,7 @@ def build_shape_geometry(
     return geometry, wp.array(traversables, dtype=wp.uint64, device=model.device)
 
 
-def compute_optix_shape_instances_launch(model: Model, shapes: OptixShapes) -> None:
+def launch_optix_shape_instances(model: Model, shapes: OptixShapes) -> None:
     """Write the instance of each shape in ``shapes`` from its current world transform."""
     wp.launch(
         kernel=compute_optix_shape_instances,

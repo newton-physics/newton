@@ -314,7 +314,7 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
 
-def compute_shape_bvh_bounds_launch(
+def launch_shape_bvh_bounds(
     model: Model,
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
@@ -341,7 +341,7 @@ def compute_shape_bvh_bounds_launch(
     )
 
 
-def compute_shape_world_transforms_launch(model: Model, state: State) -> None:
+def launch_shape_world_transforms(model: Model, state: State) -> None:
     """Populate ``model.bvh_shape_world_transforms`` from body poses in *state*."""
     wp.launch(
         kernel=compute_shape_world_transforms,
@@ -356,7 +356,7 @@ def compute_shape_world_transforms_launch(model: Model, state: State) -> None:
     )
 
 
-def compute_particle_bvh_bounds_launch(
+def launch_particle_bvh_bounds(
     model: Model,
     state: State,
     lowers: wp.array[wp.vec3f],

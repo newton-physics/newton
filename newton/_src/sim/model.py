@@ -2431,9 +2431,9 @@ class Model:
         from ..geometry.bvh import (  # noqa: PLC0415
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_bvh_group_roots,
-            compute_shape_bvh_bounds_launch,
             compute_shape_local_bounds,
-            compute_shape_world_transforms_launch,
+            launch_shape_bvh_bounds,
+            launch_shape_world_transforms,
         )
 
         for name in shape_groups:
@@ -2511,12 +2511,12 @@ class Model:
             self.bvh_shapes_group_roots = None
             return
 
-        compute_shape_world_transforms_launch(self, state)
+        launch_shape_world_transforms(self, state)
 
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         groups = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
-        compute_shape_bvh_bounds_launch(self, lowers, uppers, groups)
+        launch_shape_bvh_bounds(self, lowers, uppers, groups)
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
@@ -2560,8 +2560,8 @@ class Model:
         if backend != "warp":
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
         from ..geometry.bvh import (  # noqa: PLC0415
-            compute_shape_bvh_bounds_launch,
-            compute_shape_world_transforms_launch,
+            launch_shape_bvh_bounds,
+            launch_shape_world_transforms,
         )
 
         if self.shape_count == 0:
@@ -2573,8 +2573,8 @@ class Model:
         if self.bvh_shapes is None:
             raise RuntimeError("Model.bvh_refit_shapes() requires Model.bvh_build_shapes() to have been called first.")
 
-        compute_shape_world_transforms_launch(self, state)
-        compute_shape_bvh_bounds_launch(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers, self.bvh_shapes.groups)
+        launch_shape_world_transforms(self, state)
+        launch_shape_bvh_bounds(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers, self.bvh_shapes.groups)
         self.bvh_shapes.refit()
         self._mark_inactive_bvh_shapes()
 
@@ -2749,7 +2749,7 @@ class Model:
             world_count=self.world_count,
             has_global_instances=bool(np.any(shape_world[instance_shapes] < 0)),
         )
-        optix.compute_optix_shape_instances_launch(self, shapes)
+        optix.launch_optix_shape_instances(self, shapes)
         if shapes.has_instances:
             shapes.accel = optix.wo.Accel(
                 [optix.wo.instances(shapes.instances, shapes.geometry)],
@@ -2761,7 +2761,7 @@ class Model:
     def _optix_refit_shapes(self, state: State) -> None:
         """Refit :attr:`optix_shapes`; see :meth:`bvh_refit_shapes`."""
         from ..geometry.bvh import compute_shape_world_transforms  # noqa: PLC0415
-        from ..geometry.optix import compute_optix_shape_instances_launch  # noqa: PLC0415
+        from ..geometry.optix import launch_optix_shape_instances  # noqa: PLC0415
 
         shapes = self.optix_shapes
         if shapes is None:
@@ -2778,7 +2778,7 @@ class Model:
                 inputs=[state.body_q, self.shape_body, self.shape_transform, shapes.shape_world_transforms],
                 device=self.device,
             )
-        compute_optix_shape_instances_launch(self, shapes)
+        launch_optix_shape_instances(self, shapes)
         if shapes.accel is not None:
             shapes.accel.refit()
 
@@ -2841,7 +2841,7 @@ class Model:
                 are ``"sah"``, ``"median"``, ``"lbvh"``, or ``None`` to use
                 Warp's device-dependent default.
         """
-        from ..geometry.bvh import compute_bvh_group_roots, compute_particle_bvh_bounds_launch  # noqa: PLC0415
+        from ..geometry.bvh import compute_bvh_group_roots, launch_particle_bvh_bounds  # noqa: PLC0415
 
         if state.particle_q is None or state.particle_count == 0:
             return
@@ -2853,7 +2853,7 @@ class Model:
         lowers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
         groups = wp.zeros(num_particles, dtype=wp.int32, device=device)
-        compute_particle_bvh_bounds_launch(self, state, lowers, uppers, groups)
+        launch_particle_bvh_bounds(self, state, lowers, uppers, groups)
         self.bvh_particles = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_particles_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
@@ -2876,7 +2876,7 @@ class Model:
         Args:
             state: Current simulation state with particle positions.
         """
-        from ..geometry.bvh import compute_particle_bvh_bounds_launch  # noqa: PLC0415
+        from ..geometry.bvh import launch_particle_bvh_bounds  # noqa: PLC0415
 
         if state.particle_q is None or state.particle_count == 0:
             return
@@ -2885,7 +2885,7 @@ class Model:
                 "Model.bvh_refit_particles() requires Model.bvh_build_particles() to have been called first."
             )
 
-        compute_particle_bvh_bounds_launch(
+        launch_particle_bvh_bounds(
             self, state, self.bvh_particles.lowers, self.bvh_particles.uppers, self.bvh_particles.groups
         )
         self.bvh_particles.refit()
