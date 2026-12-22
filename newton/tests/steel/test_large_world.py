@@ -857,6 +857,49 @@ class TestSteelLocalD6(unittest.TestCase):
         np.testing.assert_allclose(obs.body_parent_f.numpy()[link], [0, 0, 10, 0, -3, 0], atol=2.0e-5)
         np.testing.assert_allclose(obs.body_parent_f.numpy()[payload], 0.0, atol=2.0e-5)
 
+    def test_loaded_island_welds(self):
+        """Heavy welds on different links of one tree split its mass in the island batch and track ordered solves."""
+        b = newton.ModelBuilder()
+        joints, links = [], []
+        for i in range(7):
+            pose = wp.transform(wp.vec3(0.3 * i, 0.0, 1.0), wp.quat_identity())
+            link = b.add_link(xform=pose, mass=1.0, inertia=wp.diag(wp.vec3(0.01, 0.01, 0.01)))
+            if i == 0:
+                joints.append(b.add_joint_fixed(-1, link, parent_xform=pose))
+            else:
+                joints.append(
+                    b.add_joint_revolute(
+                        links[-1],
+                        link,
+                        axis=(0.0, 1.0, 0.0),
+                        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+                        child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+                        target_ke=200.0,
+                        target_kd=5.0,
+                    )
+                )
+            links.append(link)
+        b.add_articulation(joints)
+        for link in links[1:]:
+            pose = b.body_q[link] * wp.transform(wp.vec3(0.0, 0.0, -0.15), wp.quat_identity())
+            payload = b.add_body(xform=pose, mass=50.0, inertia=wp.diag(wp.vec3(0.5, 0.5, 0.5)))
+            b.add_joint_d6(link, payload, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.15), wp.quat_identity()))
+        m = b.finalize(device="cpu")
+
+        def run(mode):
+            solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=mode, substeps=4, iterations=8)
+            a, z = m.state(), m.state()
+            newton.eval_fk(m, m.joint_q, m.joint_qd, a)
+            for _ in range(20):
+                solver.step(a, z, None, None, 1.0 / 60.0)
+                a, z = z, a
+            return solver._local_joints.split, a.body_q.numpy()
+
+        split, islands = run("islands")
+        # Five welds after the first color share the tree through five links.
+        np.testing.assert_array_equal(split.numpy().max(axis=0), [5.0, 1.0])
+        np.testing.assert_allclose(islands, run("ordered")[1], atol=0.03)
+
     def test_driven_attachment(self):
         """Limit the torque of a driven attachment and release it when disabled."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))

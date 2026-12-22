@@ -285,8 +285,10 @@ Steel keeps the first color of attachments parallel. In later colors it
 groups joints that share links and propagates their combined impulses
 through each tree once per batch. A joint sees changes on its own link
 immediately. Changes on other links of the same tree arrive at the end
-of the batch. Check convergence on tightly coupled mechanisms and use
-``local_d6="ordered"`` for propagation after each ordinary color.
+of the batch, so each joint sees such a tree with its mass divided among
+the links that the batch reaches. Heavy loads stay stable, but tightly
+coupled mechanisms can converge more slowly. Check convergence there and
+use ``local_d6="ordered"`` for propagation after each ordinary color.
 Pure free-body groups retain their existing schedule.
 
 For loaded chains, try ``local_d6_warmstart_decay=0.5`` with

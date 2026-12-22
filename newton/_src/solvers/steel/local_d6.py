@@ -168,6 +168,7 @@ def _prepare(
     twists: wp.array[wp.spatial_vector],
     decay: float,
     history: wp.array[float],
+    split: wp.array[wp.vec2],
     velocity: wp.array2d[float],
     impulses: wp.array2d[float],
     reactions: wp.array[_AxisImpulses],
@@ -276,6 +277,9 @@ def _prepare(
         jb[row] = wb
         ra[row] = _response(a, mobility, wa)
         rb[row] = _response(b, mobility, wb)
+        if split:
+            ra[row] *= split[i][0]
+            rb[row] *= split[i][1]
     diagonal_scale = wp.spatial_vector()
     for r in range(6):
         diagonal_scale[r] = wp.abs(wp.dot(ja[r], ra[r])) + wp.abs(wp.dot(jb[r], rb[r]))
@@ -860,13 +864,26 @@ class LocalD6:
         free = (plan.is_free_rigid != 0) & (plan.response_dof_count > 0)
         self.free = wp.array(free.astype(np.int32), dtype=wp.int32, device=m.device)
         self.use_runs = batch_links
+        # A batch job sees changes on other links of its trees only after the batch.
+        # As in mass splitting, each job sees a tree reached through k links with
+        # k times its inverse mass, so their simultaneous corrections cannot overshoot.
+        split = np.ones((len(indices), 2), dtype=np.float32)
         for group in groups:
             trees = {}
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
                 if not plan.is_free_rigid[art] and plan.response_dof_count[art] > 0:
                     trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
             self.schedule.append((len(ordered), len(group), trees, 1))
-            ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
+            batch = sorted(group, key=lambda i: islands[resources[i][1]])
+            jobs = {slot: i for slot, i in enumerate(batch, len(ordered)) if resources[i][0] != resources[i][1]}
+            links = {}
+            for i in jobs.values():
+                for tree, link in zip(resources[i][:2], pairs[i], strict=True):
+                    links.setdefault(tree, set()).add(link)
+            for slot, i in jobs.items():
+                split[slot] = [len(links[tree]) if tree >= 0 else 1 for tree in resources[i][:2]]
+            ordered.extend(batch)
+        self.split = wp.array(split, dtype=wp.vec2, device=m.device) if (split > 1).any() else None
         self.fused = None
         if self.mirror:
             runs = island_color_runs(
@@ -1119,6 +1136,7 @@ class LocalD6:
                 s.local_d6_warmstart_decay,
                 # Shared rows snapshot dt only after the last substep.
                 None if reuse_rows else s._ws_history_dt,
+                self.split,
                 s._propagation_body_qd,
                 s._propagation_body_impulses,
             ],
