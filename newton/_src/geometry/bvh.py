@@ -149,23 +149,23 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""Shape BVH leaf entry that ray queries skip, of a shape outside the query or an inactive variant row."""
+"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    variant_leaves: wp.array[wp.int32],
+    variant_entries: wp.array[wp.int32],
     flags_mask: wp.int32,
     bvh_shape_enabled: wp.array[wp.uint32],
     shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_opacity: wp.array[wp.float32],
-    leaves: wp.array[wp.uint32],
+    query_shapes: wp.array[wp.uint32],
 ):
-    """Mark the variant row leaves of a query that are empty, or hold a shape with none of ``flags_mask``
+    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape with none of ``flags_mask``
     if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
-    leaf = variant_leaves[wp.tid()]
-    shape = bvh_shape_enabled[leaf]
+    entry = variant_entries[wp.tid()]
+    shape = bvh_shape_enabled[entry]
     s = wp.int32(shape)
     active = shape_variant_shape[s] >= 0
     if active and flags_mask != 0:
@@ -173,7 +173,7 @@ def mark_inactive_bvh_shapes(
         if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
             flags = flags & ~_SHAPE_FLAG_VISIBLE
         active = (flags & flags_mask) != 0
-    leaves[leaf] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+    query_shapes[entry] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)

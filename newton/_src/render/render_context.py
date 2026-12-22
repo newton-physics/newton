@@ -98,7 +98,7 @@ class RenderContext:
         if shape_group is not None:
             if backend == "optix":
                 raise ValueError("The OptiX camera backend does not support shape_group")
-            model._shape_bvh_leaves(shape_group)
+            model._get_bvh_query_shapes(shape_group)
         self._model = model
         self._shape_group = shape_group
         self._deformable_surface_mode = deformable_surface_mode
@@ -542,7 +542,7 @@ class RenderContext:
         if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
 
-        shape_leaves = None
+        query_shapes = None
         if optix is not None:
             has_shapes = optix.has_instances or bool(optix.planes)
         else:
@@ -552,7 +552,7 @@ class RenderContext:
                     "call model.bvh_build_shapes(state) for manually populated models."
                 )
             if model.shape_count > 0:
-                shape_leaves = model._shape_bvh_leaves(self._shape_group)
+                query_shapes = model._get_bvh_query_shapes(self._shape_group)
             has_shapes = model.bvh_shape_count_enabled > 0
             if has_shapes and (model.bvh_shapes is None or model.bvh_shapes_group_roots is None):
                 raise RuntimeError("Shape BVH is incomplete; rebuild it with model.bvh_build_shapes(state).")
@@ -722,7 +722,7 @@ class RenderContext:
                     optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
                     model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
                     # Shapes
-                    shape_leaves,
+                    query_shapes,
                     self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
                     model.shape_scale,
                     model.shape_color,

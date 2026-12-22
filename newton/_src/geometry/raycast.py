@@ -1011,7 +1011,7 @@ def intersect_ray(
         )
         return
 
-    shape_leaves = model._shape_bvh_leaves(shape_group)
+    query_shapes = model._get_bvh_query_shapes(shape_group)
     if model.bvh_shape_count_enabled == 0:
         # The shape BVH was built but no shape was selected, so every active ray misses.
         if ray_count is None:
@@ -1153,7 +1153,7 @@ def intersect_ray(
         inputs=[
             model.bvh_shapes.id,
             model.bvh_shapes_group_roots,
-            shape_leaves,
+            query_shapes,
             model.bvh_shape_world_transforms,
             model.shape_type,
             model.shape_scale,

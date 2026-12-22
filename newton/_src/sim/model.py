@@ -1259,11 +1259,12 @@ class Model:
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
         self.bvh_shape_count_enabled: int = 0
         """Number of shapes included in the shape BVH."""
-        self._bvh_shape_leaves: dict[str | None, wp.array[wp.uint32]] = {}
-        """:attr:`bvh_shape_enabled` for queries of each shape group, or ``None`` for the others, with the shapes that
-        they skip replaced by ``0xFFFFFFFF``: those outside the group, and variant rows inactive at the last refit."""
-        self._bvh_variant_leaves: dict[str | None, tuple[wp.array[wp.int32], int]] = {}
-        """Variant row leaves of each query that has any, and the shape flags, if nonzero, that it needs any of."""
+        self._bvh_query_shapes: dict[str | None, wp.array[wp.uint32]] = {}
+        """Shape index of each :attr:`bvh_shapes` entry, or ``0xFFFFFFFF`` to skip it, by the shape group a query is
+        limited to, or ``None``: a copy of :attr:`bvh_shape_enabled` that skips the shapes outside the group and the
+        variant rows inactive at the last refit."""
+        self._bvh_query_variants: dict[str | None, tuple[wp.array[wp.int32], int]] = {}
+        """BVH entries of the variant rows of each query that has any, and the shape flags, if nonzero, a row needs any of."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
@@ -2472,7 +2473,7 @@ class Model:
                 device=device,
             )
 
-        # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
+        # Variant rows get a BVH entry if any variant shape they can hold would, whatever the opacity of the
         # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
         variant_rows = self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32)
         flags = query_shape_flags(
@@ -2492,17 +2493,17 @@ class Model:
         self.bvh_shape_count_enabled = len(shapes)
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
 
-        # Each query tests the leaves of its shapes. Refits mark those of variant rows, by the query's flags.
-        is_variant_leaf = np.isin(shapes, variant_rows)
-        self._bvh_shape_leaves = {}
-        self._bvh_variant_leaves = {}
+        # Each query skips the BVH entries of other shapes; refits update those of its variant rows, by its flags.
+        is_variant = np.isin(shapes, variant_rows)
+        self._bvh_query_shapes = {}
+        self._bvh_query_variants = {}
         for name, (members, query_flags) in queries.items():
             is_member = members[shapes]
-            leaves = np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32)
-            self._bvh_shape_leaves[name] = wp.array(leaves, dtype=wp.uint32, device=device)
-            variant_leaves = np.flatnonzero(is_member & is_variant_leaf).astype(np.int32)
-            if len(variant_leaves):
-                self._bvh_variant_leaves[name] = (wp.array(variant_leaves, dtype=wp.int32, device=device), query_flags)
+            query_shapes = np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32)
+            self._bvh_query_shapes[name] = wp.array(query_shapes, dtype=wp.uint32, device=device)
+            entries = np.flatnonzero(is_member & is_variant).astype(np.int32)
+            if len(entries):
+                self._bvh_query_variants[name] = (wp.array(entries, dtype=wp.int32, device=device), query_flags)
 
         if self.bvh_shape_count_enabled == 0:
             # drop any BVH from a previous build, it would index stale shapes
@@ -2578,27 +2579,27 @@ class Model:
         self._mark_inactive_bvh_shapes()
 
     def _mark_inactive_bvh_shapes(self) -> None:
-        """Mark the BVH leaves of variant rows queries skip now, on the device so it also works in CUDA graphs."""
+        """Mark the BVH entries of variant rows queries skip now, on the device so it also works in CUDA graphs."""
         from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
 
-        if not self._bvh_variant_leaves:
+        if not self._bvh_query_variants:
             return
         opacity = (
             self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
         )
-        for name, (variant_leaves, flags) in self._bvh_variant_leaves.items():
+        for name, (entries, flags) in self._bvh_query_variants.items():
             wp.launch(
                 mark_inactive_bvh_shapes,
-                dim=len(variant_leaves),
+                dim=len(entries),
                 inputs=[
-                    variant_leaves,
+                    entries,
                     flags,
                     self.bvh_shape_enabled,
                     self._shape_variant_shape,
                     self.shape_flags,
                     opacity,
                 ],
-                outputs=[self._bvh_shape_leaves[name]],
+                outputs=[self._bvh_query_shapes[name]],
                 device=self.device,
             )
 
@@ -2610,11 +2611,11 @@ class Model:
             raise ValueError(f"Unknown shape group {name!r}; known shape groups: {known}.")
         return group
 
-    def _shape_bvh_leaves(self, shape_group: str | None) -> wp.array[wp.uint32]:
-        """Leaves of :attr:`bvh_shapes` that queries limited to ``shape_group``, or unlimited for ``None``, visit."""
-        leaves = self._bvh_shape_leaves.get(shape_group)
-        if leaves is not None:
-            return leaves
+    def _get_bvh_query_shapes(self, shape_group: str | None) -> wp.array[wp.uint32]:
+        """Entry of ``shape_group`` in :attr:`_bvh_query_shapes`; raises if the shape BVH was not built for it."""
+        query_shapes = self._bvh_query_shapes.get(shape_group)
+        if query_shapes is not None:
+            return query_shapes
         if shape_group is None:
             raise RuntimeError(
                 "Shape queries require a shape BVH built for the queried state. ModelBuilder.finalize() builds one "
