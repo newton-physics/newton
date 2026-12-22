@@ -329,8 +329,10 @@ shown above.
      - Newton and both MuJoCo backends generate multi-point face contacts.
        For a tilted box on a box face, Newton clips the projected incident face
        to the finite support. Each retained location has its own signed distance.
-       When the deepest witness coincides with a clipped corner, the
-       manifold keeps the corner position and the smaller signed distance.
+       For coincident witnesses, distance-only detection keeps the clipped
+       corner and the smaller separation. Speculative detection uses the
+       corner if accepted, otherwise it tests the deepest witness at its
+       own location. Rotation can give the two points different closing speeds.
        A positive detection gap can include corners above the surface.
      - Prefer a single box for box-like parts; it is cheaper and usually more
        stable than a tessellated mesh.

@@ -21,7 +21,7 @@ from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
-    contact_passes_speculative_gap_check,
+    admit_speculative_contact,
     contact_separation,
     contact_sort_key_layout,
     make_contact_sort_key_with_bits,
@@ -390,23 +390,18 @@ def write_contact_speculative(
     output_index: int,
 ) -> bool:
     """Write a present or exactly predicted contact to the output arrays."""
-    contact_data.gap_sum = writer_data.shape_gap[contact_data.shape_a] + writer_data.shape_gap[contact_data.shape_b]
     index = output_index
     if index < 0:
-        if not contact_passes_speculative_gap_check(
-            contact_data,
-            writer_data.shape_transform,
-            writer_data.shape_linear_velocity,
-            writer_data.shape_angular_velocity,
-            writer_data.collision_update_dt,
-            writer_data.max_speculative_extension,
-        ):
+        if not admit_speculative_contact(contact_data, writer_data):
             return False
         index = wp.atomic_add(writer_data.contact_count, 0, 1)
 
     normal = wp.normalize(contact_data.contact_normal_a_to_b)
     _write_contact_at_index(contact_data, writer_data, index, normal)
     return index < writer_data.contact_max
+
+
+write_contact_speculative.predictive_admission = admit_speculative_contact
 
 
 @wp.func
