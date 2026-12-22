@@ -508,6 +508,26 @@ class TestSteelSubsteps(unittest.TestCase):
         else:
             np.testing.assert_allclose(results[1][1::width], 1.0, atol=2e-5)
 
+    def test_temporal_rigid_tree_classification(self):
+        """Move a free root's fixed links with it only when they hang from the root."""
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                b = newton.ModelBuilder()
+                root = b.add_link(mass=1.0, inertia=wp.diag(wp.vec3(1.0)))
+                # A massless link without a joint of its own does not ride on the root.
+                hub = b.add_link()
+                tip = b.add_link(mass=1.0, inertia=wp.diag(wp.vec3(1.0)))
+                b.add_articulation([b.add_joint_free(root), b.add_joint_fixed(hub if detached else root, tip)])
+                solver = SolverSteel(
+                    b.finalize(device="cpu"),
+                    articulated_contact_response="propagation",
+                    propagation_same_articulation_rows=True,
+                    temporal_iterations=True,
+                    contact_hertz=20.0,
+                )
+                expected = [] if detached else [root, tip]
+                np.testing.assert_array_equal(solver._temporal_load_bodies.numpy(), expected)
+
     def test_temporal_iterations(self):
         """Compare a spring and free fall to four implicit steps and check the net impulse."""
         b = newton.ModelBuilder()

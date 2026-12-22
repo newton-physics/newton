@@ -13310,10 +13310,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     joint_type is not None
                     and joint_type[joint_start] == JointType.FREE
                     and parents[0] < 0
-                    and np.all(parents[1:] >= 0)
                     and not np.any(dof_counts[1:])
                 ):
-                    rigid_links.extend(joint_child[joint_start:joint_end])
+                    # Every link must hang from the root through these fixed joints. A link out of
+                    # parent-first order keeps the tree path.
+                    attached = {int(joint_child[joint_start])}
+                    for parent, child in zip(parents[1:], joint_child[joint_start + 1 : joint_end], strict=True):
+                        if int(parent) in attached:
+                            attached.add(int(child))
+                    if len(attached) == joint_end - joint_start:
+                        rigid_links.extend(joint_child[joint_start:joint_end])
                 if np.any(dof_counts > 1):
                     single_dof = False
                 # Free-root shape: the first joint is the only world-rooted joint (up to 6 DOFs),
