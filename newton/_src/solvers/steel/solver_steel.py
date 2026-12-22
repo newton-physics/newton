@@ -12575,9 +12575,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=1, dt=dt)
-        elif self._split_tail is not None:
+        else:
             # Without a contact buffer the row build above never replaces the schedule.
-            self._split_jobs.zero_()
+            # Clear the packed jobs so no sweep replays rows of an earlier build.
+            if self._split_tail is not None:
+                self._split_jobs.zero_()
+            if self._island_pass is not None and self._island_pass[3] is not self._grid_coloring.islands:
+                self._island_pass[3].jobs.zero_()
 
         if (
             not reuse_rows
@@ -22471,10 +22475,10 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 
         snippet = f"""
 #if defined(__CUDA_ARCH__)
-        if (tile >= schedule.starts.data[0]) return;
+        const int m = min(propagation_constraint_count.data[0], {M});
+        if (m == 0 || tile >= schedule.starts.data[0]) return;
         const int world_base = 0;
         const int t = threadIdx.x;
-        const int m = min(propagation_constraint_count.data[0], {M});
         const int n_units = world_color_offsets.data[{NE}-1];
         int start = schedule.starts.data[tile + 1];
 {select}

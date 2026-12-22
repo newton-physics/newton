@@ -2202,6 +2202,52 @@ class TestSteelLargeWorld(unittest.TestCase):
         for islands, whole in zip(run(None), run(1), strict=True):
             np.testing.assert_array_equal(islands, whole)
 
+    def test_contact_free_island_step(self):
+        """A step without contacts after island-tail steps matches the same step on a fresh solver."""
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("Requires CUDA conditional graphs")
+        m = _articulated_stacks()
+        pipe = newton.CollisionPipeline(
+            m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
+        contacts = pipe.contacts()
+        options = {
+            "substeps": 2,
+            "articulated_contact_response": "propagation",
+            "solve_mode": "colored",
+            "propagation_color_order": "compact",
+            "propagation_grouped_pairs": True,
+            "iterations": 4,
+            "propagation_constraint_max": 131072,
+        }
+        ctrl = m.control()
+
+        def free_step(solver, state_in):
+            state_out = m.state()
+            with wp.ScopedCapture(device=m.device) as capture:
+                solver.step(state_in, state_out, ctrl, None, 1.0 / 120)
+            wp.capture_launch(capture.graph)
+            return state_out
+
+        solver = SolverSteel(m, **options)
+        a, z = m.state(), m.state()
+        with wp.ScopedCapture(device=m.device) as capture:
+            pipe.collide(a, contacts)
+            solver.step(a, z, ctrl, contacts, 1.0 / 120)
+            wp.copy(a.body_q, z.body_q)
+            wp.copy(a.body_qd, z.body_qd)
+            wp.copy(a.joint_q, z.joint_q)
+            wp.copy(a.joint_qd, z.joint_qd)
+        for _ in range(4):
+            wp.capture_launch(capture.graph)
+        # The contact steps solved their tail per island.
+        self.assertIsNot(solver._island_pass[3], solver._grid_coloring.islands)
+        self.assertEqual(solver._grid_coloring.large_island.numpy()[0], 0)
+        self.assertGreater(solver._grid_coloring.islands.starts.numpy()[0], 0)
+        replayed = free_step(solver, z)
+        fresh = free_step(SolverSteel(m, **options), z)
+        np.testing.assert_array_equal(replayed.body_qd.numpy(), fresh.body_qd.numpy())
+
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_friction_patch_extent(self):
         """Patch frames cleared up to the last contact count step like frames cleared across capacity."""
