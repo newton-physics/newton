@@ -16,7 +16,8 @@ from ...core.reset import reset_world_selected
 from .implicit_mpm_model import MaterialParameters
 from .rheology_solver_kernels import YieldParamVec, project_stress
 
-wp.set_module_options({"enable_backward": False})
+# Only GIMP needs ordered particle updates. Its interpolations opt in at launch.
+wp.set_module_options({"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
 
 USE_HENCKY_STRAIN_MEASURE = wp.constant(True)
 """Use Hencky instead of co-rotated elastic model (replaces (S - I) with log S in Hooke's law)"""
@@ -612,7 +613,7 @@ def add_critical_strain_offset(
         offset = float(0.0)
         for k in range(nodes_per_element):
             offset += eigenvectors[element, local_node, k] * critical_strain_offset[element * nodes_per_element + k]
-    unilateral_strain_offset[i] = unilateral_strain_offset[i] + wp.max(offset, 0.0)
+    unilateral_strain_offset[i] += wp.max(offset, 0.0)
 
 
 @wp.func

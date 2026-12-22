@@ -1679,10 +1679,8 @@ def _resolve_batched_gs_batching(color_count: int, n_batches: int | None) -> tup
         raise ValueError("Batched Gauss-Seidel requires at least one color.")
 
     if n_batches is None:
-        # Preserve the existing choices for 27 and 64 colors, and use a
-        # divisor for other stencils (e.g. five batches for 125 colors).
-        target_batches = 9 if color_count == 27 else 16
-        n_batches = next(n for n in range(target_batches, 0, -1) if color_count % n == 0)
+        # Deterministic B3/Q1 uses 125 colors, which must divide evenly into batches.
+        n_batches = {27: 9, 125: 5}.get(color_count, 16)
 
     if n_batches <= 0:
         raise ValueError(f"Batched Gauss-Seidel requires a positive batch count, got {n_batches}.")

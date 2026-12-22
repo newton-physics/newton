@@ -30,12 +30,6 @@ from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from . import (
-    contact_solver_kernels,
-    implicit_mpm_solver_kernels,
-    rasterized_collisions,
-    rheology_solver_kernels,
-)
 from .density_measurement import (
     critical_offset_values,
     deformed_particle_volumes,
@@ -1865,9 +1859,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         Args:
             model: Model containing the particles and optional colliders.
             config: Solver configuration.
-            deterministic: Warp determinism mode for the MPM kernels. Use
-                :attr:`warp.DeterministicMode.RUN_TO_RUN` for repeated runs on
-                the same GPU architecture, or ``None`` to inherit Warp's mode.
+            deterministic: Use :attr:`warp.DeterministicMode.RUN_TO_RUN` for
+                repeatable GIMP transfers, grid volume and proxy forces on the
+                same GPU architecture. Defaults to ``wp.config.deterministic``.
+                Q1 strain with B2 or B3 velocity needs more Gauss-Seidel colors
+                in deterministic mode, which can increase step time.
             temporary_store: Optional storage for temporary FEM arrays.
             verbose: Whether to report rheology solver progress.
             enable_timers: Whether to record simulation timings.
@@ -1878,20 +1874,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             # The collider merges every particle-colliding shape of a body at setup.
             raise NotImplementedError("SolverImplicitMPM does not support body variants.")
 
-        self._deterministic = deterministic
-        if hasattr(wp, "DeterministicMode"):
-            if self._deterministic is None:
-                self._deterministic = wp.config.deterministic
-            module_options = {"deterministic": self._deterministic, "deterministic_max_records": 0}
-            for module in (
-                wp.get_module(__name__),
-                implicit_mpm_solver_kernels,
-                contact_solver_kernels,
-                rasterized_collisions,
-                rheology_solver_kernels,
-                wp.get_module(solve_rheology.__module__),
-            ):
-                self._set_module_options(module_options, module=module)
+        self._deterministic = wp.config.deterministic if deterministic is None else deterministic
+        # Specialize only the proxy scatters, without changing shared Warp module options.
+        self._proxy_kernel = fem.cache.dynamic_kernel(
+            suffix="", kernel_options={"enable_backward": False, "deterministic": self._deterministic}
+        )
 
         self._initial_particle_count = int(model.particle_count)
         self._initial_world_count = int(model.world_count)
@@ -2644,7 +2631,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        self._apply_module_options()
         model = self.model
 
         with wp.ScopedDevice(model.device):
@@ -2876,13 +2862,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         del body_qd_before, state_out, contacts
         if dt <= 0.0:
             raise ValueError("MPM proxy wrench harvesting requires a positive dt")
-        self._apply_module_options()
         out_body_f.zero_()
         if self._proxy_body_impulse is None or state.body_q is None:
             return
 
         wp.launch(
-            _harvest_mpm_proxy_wrenches_kernel,
+            self._proxy_kernel(_harvest_mpm_proxy_wrenches_kernel),
             dim=min(body_local_to_proxy_global.shape[0], self._proxy_body_impulse.shape[0]),
             inputs=[
                 float(dt),
@@ -2966,7 +2951,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         step_impulse = self._proxy_body_step_impulse
         step_impulse.zero_()
         wp.launch(
-            _sum_mpm_proxy_body_impulses_kernel,
+            self._proxy_kernel(_sum_mpm_proxy_body_impulses_kernel),
             dim=state_out.collider_ids.shape[0],
             inputs=[
                 -(self._mpm_model.voxel_size**3),
@@ -3053,7 +3038,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if particle_local_to_proxy_global.shape[0] == 0:
             return
 
-        self._apply_module_options()
         super().coupling_harvest_proxy_particle_forces(
             particle_local_to_proxy_global,
             out_particle_f,
@@ -3085,7 +3069,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             return
 
         wp.launch(
-            _harvest_mpm_proxy_particle_forces_kernel,
+            self._proxy_kernel(_harvest_mpm_proxy_particle_forces_kernel),
             dim=collider_ids.shape[0],
             inputs=[
                 float(dt),
@@ -3969,7 +3953,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             for k in range(8):
                 if cell_index[p, k] != fem.NULL_ELEMENT_INDEX:
-                    cell_fractions[p, k] = cell_fractions[p, k] / tot_weight
+                    cell_fractions[p, k] /= tot_weight
 
         device = positions.device
 
@@ -5194,6 +5178,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             fem.interpolate(
                 update_particle_strains,
                 at=pic,
+                kernel_options={"deterministic": self._deterministic} if self.gimp else None,
                 values={
                     "dt": dt,
                     "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
@@ -5238,6 +5223,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             fem.interpolate(
                 advect_particles,
                 at=pic,
+                kernel_options={"deterministic": self._deterministic} if self.gimp else None,
                 values={
                     "particle_density": mpm_model.particle_density,
                     "particle_flags": mpm_model.particle_flags,
@@ -5593,15 +5579,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     dest=last_step_data.ws_stress_field,
                 )
 
-    def _color_stencil_size(self) -> int:
-        velocity_nodes_per_axis = round(self._scratchpad.velocity_nodes_per_element ** (1.0 / 3.0))
-        # A continuous Q1 strain node spans two adjacent cells along each axis.
-        return velocity_nodes_per_axis + int(self.strain_basis == "Q1")
+    def _q1_color_spacing(self) -> int:
+        if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED:
+            return 3
+        # Continuous Q1 strain spans two cells. Separate same-color velocity
+        # stencils so the order of GS updates cannot affect the result.
+        return int(np.round(np.cbrt(self._scratchpad.velocity_nodes_per_element))) + 1
 
     def _max_colors(self):
         if not self.coloring:
             return 0
-        return self._color_stencil_size() ** 3
+        if self.strain_basis == "Q1":
+            return self._q1_color_spacing() ** 3
+        return self._scratchpad.velocity_nodes_per_element
 
     def _compute_coloring(
         self,
@@ -5615,7 +5605,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         space_partition = scratch._strain_space_restriction.space_partition
         grid = space_partition.geo_partition.geometry
-        stencil_size = self._color_stencil_size()
 
         is_pic = self.strain_basis[:3] == "pic"
 
@@ -5629,6 +5618,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             # cell-based coloring
 
             # nodes in each element solved sequentially
+            stencil_size = int(np.round(np.cbrt(scratch.velocity_nodes_per_element)))
             if isinstance(grid, fem.Nanogrid):
                 voxels = grid._cell_ijk
                 voxel_envs = grid.cell_env
@@ -5662,6 +5652,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         elif self.strain_basis == "Q1":
             nodes_per_color_element = 1
+            stencil_size = self._q1_color_spacing()
             node_env_offsets = None
             env_offsets = None
             if isinstance(grid, fem.Nanogrid):
@@ -5818,7 +5809,6 @@ def _rewind_mpm_proxy_particles_kernel(
     particle_qd[local_particle] = particle_qd[local_particle] - delta_v
 
 
-@wp.kernel(enable_backward=False)
 def _harvest_mpm_proxy_particle_forces_kernel(
     dt: float,
     collider_ids: wp.array[int],
@@ -6002,7 +5992,6 @@ def _select_mpm_backward_collider_motion_kernel(
             out_body_q_prev[body] = body_q[body]
 
 
-@wp.kernel(enable_backward=False)
 def _sum_mpm_proxy_body_impulses_kernel(
     impulse_scale: float,
     collider_ids: wp.array[int],
@@ -6059,7 +6048,6 @@ def _apply_mpm_proxy_body_impulses_kernel(
     body_qd_out[body] = qd
 
 
-@wp.kernel(enable_backward=False)
 def _harvest_mpm_proxy_wrenches_kernel(
     dt: float,
     body_local_to_proxy_global: wp.array[int],

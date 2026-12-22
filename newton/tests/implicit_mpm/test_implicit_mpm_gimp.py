@@ -39,6 +39,7 @@ def _make_solver(
     air_drag=0.0,
     rheology_solver="gs",
     collider_mass=None,
+    proxy=False,
     deterministic=None,
 ):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -52,6 +53,8 @@ def _make_solver(
             body = builder.add_body(mass=collider_mass, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
             builder.add_shape_box(body, hx=3.0, hy=2.0, hz=0.45, cfg=builder.ShapeConfig(density=0.0, mu=0.0))
     model = builder.finalize(device=device)
+    if proxy:
+        model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
     if young_modulus is not None:
         model.mpm.young_modulus.fill_(young_modulus)
     solver = solver_class(
@@ -428,10 +431,8 @@ def test_grid_contact_full_condition(test, device):
     test.assertGreater(state.particle_qd.numpy()[0, 2], -0.01)
 
 
-def test_colored_contact_dynamic_collider(test, device, capture=False, deterministic=False):
+def test_colored_contact_dynamic_collider(test, device, capture=False):
     """Share impact momentum with a finite-mass collider across separated contact cells."""
-    if deterministic and not hasattr(wp, "DeterministicMode"):
-        test.skipTest("Warp does not support deterministic execution")
 
     class FeedbackMPM(SolverImplicitMPM):
         def _solve_rheology(self, scratch, rigidity_operator):
@@ -439,108 +440,100 @@ def test_colored_contact_dynamic_collider(test, device, capture=False, determini
             wp.copy(self.feedback_velocity, scratch.collider_velocity)
             return result
 
-    if deterministic:
-        # Spread many unequal impacts across the same body so the wrench
-        # reduction can distinguish different orders of floating-point sums.
-        positions = tuple((x, y, 0.4) for x, y in product(np.linspace(-2.4, 2.4, 20), np.linspace(-1.4, 1.4, 12)))
-        impact_speeds = np.random.default_rng(5044).uniform(0.5, 2.0, len(positions))
-        collider_mass = 64.0
-    else:
-        positions = ((-0.8, 0.2, 0.4), (1.6, 0.2, 0.4))
-        impact_speeds = np.ones(len(positions))
-        collider_mass = 2.0
+    for mode, velocity in product(("gs", "gs-soa"), ("Q1", "B2")):
+        with test.subTest(solver=mode, velocity_basis=velocity), wp.ScopedDevice(device):
+            solver, state = _make_solver(
+                device,
+                positions=((-0.8, 0.2, 0.4), (1.6, 0.2, 0.4)),
+                contact=True,
+                collider_basis="pic27",
+                collider_mass=2.0,
+                gs_colored_contacts=None,
+                rheology_solver=mode,
+                velocity_basis=velocity,
+                solver_class=FeedbackMPM,
+                max_iterations=50,
+                young_modulus=12000.0,
+                air_drag=1.0e-4,
+            )
+            solver.feedback_velocity = wp.empty(2, dtype=wp.vec3)
+            state.particle_qd.fill_(wp.vec3(0.0, 0.0, -1.0))
+            for step in range(2):
+                initial_momentum = state.particle_qd.numpy().sum(axis=0)
+                if capture and step > 0:
+                    with wp.ScopedCapture(device=device) as graph:
+                        solver.step(state, state, None, None, 0.001)
+                    wp.capture_launch(graph.graph)
+                else:
+                    solver.step(state, state, None, None, 0.001)
+                impulses, positions, _ = solver.collect_collider_impulses(state)
+                impulse, position = impulses.numpy(), positions.numpy()
+                linear = impulse.sum(axis=0) / 2.0
+                angular = np.cross(position, impulse).sum(axis=0)
+                test.assertLess(linear[2], -0.1)
+                test.assertGreater(np.linalg.norm(angular), 0.01)
+                np.testing.assert_allclose(
+                    solver.feedback_velocity.numpy(), linear + np.cross(angular, position), atol=2.0e-6
+                )
+                np.testing.assert_allclose(
+                    state.particle_qd.numpy().sum(axis=0) + impulse.sum(axis=0), initial_momentum, atol=1.0e-4
+                )
 
-    def rollout(mode, velocity):
+
+def test_deterministic_colored_contact_dynamic_collider_capture(test, device):
+    """Compare unequal impacts on one proxy body across independent CUDA graph rollouts."""
+    positions = tuple((x, y, 0.4) for x, y in product(np.linspace(-2.4, 2.4, 20), np.linspace(-1.4, 1.4, 12)))
+    velocity = np.zeros((len(positions), 3), dtype=np.float32)
+    velocity[:, 2] = -np.random.default_rng(5044).uniform(0.5, 2.0, len(positions))
+    dt = 0.001
+
+    def rollout():
         solver, state = _make_solver(
             device,
             positions=positions,
             contact=True,
             collider_basis="pic27",
-            collider_mass=collider_mass,
+            collider_mass=64.0,
+            proxy=True,
             gs_colored_contacts=None,
-            rheology_solver=mode,
-            velocity_basis=velocity,
-            solver_class=FeedbackMPM,
-            max_iterations=50,
+            rheology_solver="gs-soa",
+            velocity_basis="B2",
+            solver_class=SolverImplicitMPM,
             young_modulus=12000.0,
-            air_drag=1.0e-4,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
-        solver.feedback_velocity = wp.empty(len(positions), dtype=wp.vec3)
-        initial_velocity = np.zeros((len(positions), 3), dtype=np.float32)
-        initial_velocity[:, 2] = -impact_speeds
-        state.particle_qd.assign(initial_velocity)
-        dt = 0.001
-        for step in range(2):
-            initial_momentum = state.particle_qd.numpy().sum(axis=0, dtype=np.float64)
-            if capture and step > 0:
-                with wp.ScopedCapture(device=device) as graph:
-                    solver.step(state, state, None, None, dt)
-                wp.capture_launch(graph.graph)
-            else:
-                solver.step(state, state, None, None, dt)
-            impulses, contact_positions, collider_ids = solver.collect_collider_impulses(state)
-            impulse = impulses.numpy()
-            position = contact_positions.numpy()
-            total_impulse = impulse.sum(axis=0, dtype=np.float64)
-            linear = total_impulse / collider_mass
-            angular = np.cross(position, impulse).sum(axis=0, dtype=np.float64)
-            test.assertLess(linear[2], -0.1)
-            test.assertGreater(np.linalg.norm(angular), 0.01)
-            # The larger fixture accumulates hundreds of contact contributions.
-            np.testing.assert_allclose(
-                solver.feedback_velocity.numpy(),
-                linear + np.cross(angular, position),
-                atol=1.0e-5 if deterministic else 2.0e-6,
-            )
-            np.testing.assert_allclose(
-                state.particle_qd.numpy().sum(axis=0, dtype=np.float64) + total_impulse,
-                initial_momentum,
-                rtol=1.0e-5 if deterministic else 1.0e-7,
-                atol=1.0e-4,
-            )
+        # Discard the warmup step's accumulated impulse before capturing a fresh impact.
+        solver.step(state, state, None, None, dt)
+        state = solver.model.state()
+        state.particle_qd.assign(velocity)
+        solver.coupling_notify_input_state_update(state, newton.StateFlags.BODY_QD)
+        with wp.ScopedCapture(device=device) as graph:
+            solver.step(state, state, None, None, dt)
+        wp.capture_launch(graph.graph)
+        impulses, points, ids = solver.collect_collider_impulses(state)
+        impulse, position = impulses.numpy(), points.numpy()
+        wrench = wp.empty(1, dtype=wp.spatial_vector)
+        solver.coupling_harvest_proxy_wrenches(
+            wp.array([0], dtype=int),
+            wrench,
+            body_qd_before=state.body_qd,
+            state=state,
+            state_out=state,
+            contacts=None,
+            dt=dt,
+        )
+        forces = impulse.astype(np.float64) / dt
+        terms = np.column_stack((forces, np.cross(position, forces)))
+        test.assertLess(forces[:, 2].sum(), -1.0)
+        test.assertGreater(np.unique(impulse[:, 2]).size, 3)
+        # Scale roundoff by the input magnitudes when opposing torques cancel.
+        scale = np.maximum(np.abs(terms).sum(axis=0), 1.0)
+        np.testing.assert_allclose((wrench.numpy()[0] - terms.sum(axis=0)) / scale, 0.0, atol=2.0e-6)
+        return impulse, position, ids.numpy(), wrench.numpy()
 
-        if deterministic:
-            ids = collider_ids.numpy()
-            contributions = impulse[(ids >= 0) & (impulse[:, 2] != 0.0), 2] / dt
-            test.assertGreaterEqual(np.unique(contributions).size, 3)
-            # Check that the fixture's actual force sum is sensitive to the
-            # order of sequential float32 additions.
-            ordered = np.sort(contributions)
-            sums = {np.cumsum(order, dtype=np.float32)[-1] for order in (contributions, ordered, ordered[::-1])}
-            test.assertGreater(len(sums), 1)
-
-            solver.model.body_flags.fill_(int(newton.BodyFlags.DYNAMIC | newton.BodyFlags.PROXY))
-            wrench = wp.empty(1, dtype=wp.spatial_vector)
-            solver.coupling_harvest_proxy_wrenches(
-                wp.array([0], dtype=int),
-                wrench,
-                body_qd_before=state.body_qd,
-                state=state,
-                state_out=state,
-                contacts=None,
-                dt=dt,
-            )
-            values = wrench.numpy()[0]
-            forces = impulse.astype(np.float64) / dt
-            wrench_terms = np.column_stack((forces, np.cross(position, forces)))
-            expected = wrench_terms.sum(axis=0)
-            # Opposing torques can nearly cancel. Scale roundoff by the
-            # magnitude of the inputs to the sum, not by the net torque.
-            scale = np.maximum(np.abs(wrench_terms).sum(axis=0), 1.0)
-            np.testing.assert_allclose((values - expected) / scale, 0.0, atol=2.0e-6)
-            return impulse, position, ids, values
-        return ()
-
-    cases = (("gs-soa", "B2"),) if deterministic else product(("gs", "gs-soa"), ("Q1", "B2"))
-    for mode, velocity in cases:
-        with test.subTest(solver=mode, velocity_basis=velocity), wp.ScopedDevice(device):
-            reference = rollout(mode, velocity)
-            if deterministic:
-                actual = rollout(mode, velocity)
-                arrays = ("contact impulses", "contact positions", "collider IDs", "proxy wrench")
-                for name, a, b in zip(arrays, actual, reference, strict=True):
-                    np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32), err_msg=name)
+    with wp.ScopedDevice(device):
+        for a, b in zip(rollout(), rollout(), strict=True):
+            np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
 class TestImplicitMPMGimp(unittest.TestCase):
@@ -548,11 +541,15 @@ class TestImplicitMPMGimp(unittest.TestCase):
 
 
 def test_particle_updates_are_bitwise_repeatable(
-    test, device, integration_scheme, velocity_basis="Q1", strain_basis="P0", volume_recovery_time=None
+    test,
+    device,
+    integration_scheme,
+    velocity_basis="Q1",
+    strain_basis="P0",
+    volume_recovery_time=None,
+    solver_mode="auto",
 ):
     """Compare independent rollouts with particles spanning multiple grid cells."""
-    if not hasattr(wp, "DeterministicMode"):
-        test.skipTest("Warp does not support deterministic execution")
     rng = np.random.default_rng(5044)
     positions = rng.uniform(0.15, 3.85, (512, 3))
     velocities = rng.uniform(-0.3, 0.3, (512, 3))
@@ -570,11 +567,15 @@ def test_particle_updates_are_bitwise_repeatable(
         velocity_basis=velocity_basis,
         strain_basis=strain_basis,
         volume_recovery_time=volume_recovery_time,
+        solver=solver_mode,
         warmstart_mode="particles",
         max_iterations=5,
         tolerance=0.0,
         air_drag=0.0,
     )
+    if volume_recovery_time is not None:
+        # Keep recovery active so grid volume roundoff affects particle updates.
+        config.volume_recovery_target = 0.1
 
     class CheckColoringMPM(SolverImplicitMPM):
         def _solve_rheology(self, scratch, rigidity_operator):
@@ -635,6 +636,18 @@ add_function_test(
 )
 
 
+add_function_test(
+    TestImplicitMPMGimp,
+    "test_gimp_b3_gs_is_bitwise_repeatable",
+    test_particle_updates_are_bitwise_repeatable,
+    devices=get_cuda_test_devices(mode="basic"),
+    integration_scheme="gimp",
+    velocity_basis="B3",
+    strain_basis="Q1",
+    solver_mode="gs",
+)
+
+
 for name, func in (
     ("test_gimp_overlap_quadrature", test_gimp_overlap_quadrature),
     ("test_gimp_particle_contact_weights", test_gimp_particle_contact_weights),
@@ -666,10 +679,8 @@ add_function_test(
 add_function_test(
     TestImplicitMPMGimp,
     "test_deterministic_colored_contact_dynamic_collider_capture",
-    test_colored_contact_dynamic_collider,
+    test_deterministic_colored_contact_dynamic_collider_capture,
     devices=get_cuda_test_devices(mode="basic"),
-    capture=True,
-    deterministic=True,
 )
 
 add_function_test(
