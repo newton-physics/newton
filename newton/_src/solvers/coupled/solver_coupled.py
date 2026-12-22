@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,6 +20,7 @@ from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
+from ...sim.model import _BodyShapes
 from ..solver import SolverBase
 from .interface import (
     CouplingEndpointKind,
@@ -1368,10 +1370,18 @@ class SolverCoupled(SolverBase, CouplingInterface):
         model = self.model
         visible_shapes = {int(i) for i in cfg.shapes}
         include_default_static_shapes = not cfg.shapes
+        body_shapes = model.body_shapes
+        if isinstance(body_shapes, _BodyShapes):
+            bodies = list(visible_bodies)
+            if include_default_static_shapes:
+                bodies.append(-1)
+            visible_shapes.update(body_shapes.shapes_of(bodies).tolist())
+            return visible_shapes
+        # A mapping assigned to the model.
         for body in visible_bodies:
-            visible_shapes.update(int(shape) for shape in model.body_shapes.get(int(body), ()))
+            visible_shapes.update(int(shape) for shape in body_shapes.get(int(body), ()))
         if include_default_static_shapes:
-            visible_shapes.update(int(shape) for shape in model.body_shapes.get(-1, ()))
+            visible_shapes.update(int(shape) for shape in body_shapes.get(-1, ()))
         return visible_shapes
 
     def _ordered_world_subset(
@@ -2409,23 +2419,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     @staticmethod
     def _global_shape_body_shapes(
-        body_shapes: dict[int, list[int]],
+        body_shapes: Mapping[int, list[int]],
         body_global_to_local: dict[int, int],
         visible_shapes: set[int],
-    ) -> dict[int, list[int]]:
-        compact: dict[int, list[int]] = {-1: []}
-        for local_body in body_global_to_local.values():
-            compact[local_body] = []
-        for global_body, shapes in body_shapes.items():
-            if global_body < 0:
-                local_body = -1
-            else:
-                local_body = body_global_to_local.get(int(global_body))
-                if local_body is None:
-                    continue
-            for shape in shapes:
-                if int(shape) in visible_shapes:
-                    compact.setdefault(local_body, []).append(int(shape))
+    ) -> Mapping[int, list[int]]:
+        if isinstance(body_shapes, _BodyShapes):
+            return body_shapes.remap(body_global_to_local, visible_shapes)
+        # A mapping assigned to the model. A view of a model that holds a dict must hold a dict too.
+        compact: dict[int, list[int]] = {}
+        for global_body, local_body in itertools.chain(((-1, -1),), body_global_to_local.items()):
+            shapes = compact[local_body] = []
+            for shape in body_shapes.get(global_body, ()):
+                shape_id = int(shape)
+                if shape_id in visible_shapes:
+                    shapes.append(shape_id)
         return compact
 
     def _compact_articulation_starts(
