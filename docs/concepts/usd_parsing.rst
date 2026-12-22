@@ -395,10 +395,16 @@ The first release deliberately supports a narrow, predictable set of inputs:
   skipped, as are filters targeting a dedicated deformable collider (that collider is not
   represented in the model).
 * Standard ``physics:filteredPairs`` relationships are honored for shape-backed participants:
-  a rigid collider or body, a cable (every segment shape), or a deformable body prim owning a
-  cable. The relationship can be authored on either endpoint. Pairs naming a cloth or volume
-  deformable warn and are not lowered (they are particles, not shapes), as do pairs whose
-  target is missing or produced no collision participant.
+  an articulation (every colliding shape of its links), a rigid collider or body, a cable
+  (every segment shape), or a deformable body prim owning a cable. The relationship can be
+  authored on either endpoint. An articulation endpoint is the prim carrying
+  ``PhysicsArticulationRootAPI``, whether that is the root joint, an ancestor or the root body;
+  when that prim is also a collider or body, the whole articulation is filtered. To filter only
+  the root link, author the relationship on its collider instead. Plain ``Xform`` containers are
+  not expanded; use a ``UsdPhysicsCollisionGroup`` to filter a subtree. Pairs naming a cloth or
+  volume deformable warn and are not lowered (they are particles, not shapes), as do pairs
+  whose endpoint is missing, outside the imported ``root_path``, or produced no collision
+  participant; one warning per source prim names its skipped targets.
 * ``UsdPhysicsCollisionGroup`` membership is **not** applied to deformables; deformable
   collision filtering is per-pair only (the standard ``physics:filteredPairs`` and
   ``PhysicsElementCollisionFilter`` support above).

@@ -1,0 +1,1 @@
+Change `physics:filteredPairs` on a prim that is both a rigid body (or collider) and an articulation root to filter every link of the articulation instead of only that body. Author the relationship on the root link's collider to keep the narrower filter.

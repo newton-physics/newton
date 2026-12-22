@@ -24,7 +24,6 @@ from ..sim.builder import ModelBuilder
 from ..solvers.mujoco.constants import SOLREF_MODE_RAW
 from . import utils as usd
 from ._body_mass import MassInputCollider, _quat_matrix
-from ._collision_filters import _collect_filtered_pairs
 from ._mass_properties import _is_enabled_collider, _read_mass_api
 from ._resolution_policy import (
     _resolve_mesh_inertia,
@@ -103,7 +102,6 @@ def _parse_colliders(
     legacy_margin_gap: bool,
     verbose: bool,
     warn_invalid_desc: Callable[[Any, Any], bool],
-    authored_filtered_path_pairs: set[tuple[str, str]],
     _is_uniform_scale: Callable[[Any], bool],
     _UNMATERIALED_VISUAL_COLOR: tuple[float, float, float],
 ) -> None:
@@ -577,8 +575,6 @@ def _parse_colliders(
                         # A limited hull depends on vertex order, which normal and UV splitting change.
                         collider_mass = replace(collider_mass, src=visuals.get_mesh_cached(prim))
                     collider_masses.append(collider_mass)
-
-                _collect_filtered_pairs(prim, authored_filtered_path_pairs)
 
     # Match ComputeMassProperties for density while leaving contact properties as parsed.
     # UsdShade resolves ancestor and collection bindings and their relative strengths.
