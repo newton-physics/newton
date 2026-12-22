@@ -99,7 +99,8 @@ Standard observables
        and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
-     - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+     - :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverVBD`, and
+       :class:`~newton.solvers.SolverMuJoCo`
    * - ``SOLVER_ITERATIONS`` / ``observables.solver_iterations``
      - Per-world iteration count of the step; see :ref:`solver_iterations_observable`
      - :class:`~newton.solvers.SolverMuJoCo`
@@ -209,6 +210,47 @@ dynamic entities, so the global entry stays zero.
 
 The residual components (``r_p`` and ``r_d``, and ``r_c`` for SCC and LOX) and
 the iteration counts remain available through :attr:`~newton.solvers.SolverKamino.status`.
+
+For :class:`~newton.solvers.SolverMuJoCo`, the value of each world is
+
+.. math::
+
+   \frac{\lVert M\,a - f_{\mathrm{smooth}} - f_{\mathrm{constraint}} \rVert}{\operatorname{tr} M},
+
+where :math:`a` is the acceleration returned by the constraint solve, :math:`f_{\mathrm{smooth}}` the
+unconstrained generalized force, :math:`f_{\mathrm{constraint}}` the constraint force in generalized
+coordinates and :math:`M` the joint-space mass matrix. This is the gradient of MuJoCo's constraint-solver
+cost at :math:`a`, divided by the current trace of :math:`M` as MuJoCo Warp's termination test scales it. The value is a
+mass-scaled gradient norm, not a dimensionless ratio: its units follow the model's coordinates, such as
+m/s² for a purely translational DOF (where it reduces to :math:`\lvert m a - f \rvert / m`) and rad/s² for a
+rotational one, and a model with both mixes them. It is absolute and is not divided by the solver tolerance. A
+world without constraints reports zero up to floating-point rounding, which was about ``1e-7`` on MuJoCo Warp
+for an articulated model and about ``1e-15`` on the C backend in the models tested, so test for values above a
+small threshold rather than for exact zero.
+
+It measures how well MuJoCo solved its own constraint optimization. It does not measure
+interpenetration or physical plausibility. MuJoCo Warp computes in ``float32`` and raises the solver tolerance
+to at least ``1e-6``. In the models tested, a converged solve there reported values between about ``1e-7`` and
+``1e-3``, against about ``1e-12`` on the C backend (``use_mujoco_cpu=True``). These ranges depend on the model
+and are observations, not convergence guarantees. Compare values with those a larger iteration budget or the C
+backend reports for the same model, not with the requested tolerance, and calibrate any threshold on your own
+model. A value far above those ranges, or a solve that uses its whole iteration limit, suggests an unconverged
+solve. The value is evaluated from ``qfrc_smooth``, because MuJoCo Warp does not compute ``qacc_smooth`` when it
+solves with a warm start. Implicitfast does not change the value; it is evaluated on the acceleration the
+constraint solve returned, before integration.
+
+Entries follow the Newton world each MuJoCo world simulates, as for the overflow observable. Worlds built with
+:meth:`~newton.ModelBuilder.add_world`, :meth:`~newton.ModelBuilder.replicate`, or
+:meth:`~newton.ModelBuilder.begin_world` report in their own entries. A single MuJoCo world whose bodies are all
+global, such as a model built directly on a builder without any of those, reports in the final (global) entry and
+leaves entry ``0`` zero, so read the maximum over all entries instead of indexing ``0``. The
+observable requires the Euler or implicitfast integrator
+and no ``enable_sleeping``: the step in which a tree falls asleep zeroes its acceleration after the solve, so the
+value would be wrong for that step. It also requires ``noslip_iterations=0``: noslip rebuilds the acceleration from
+the updated constraint forces, so the expression then measures force balance and not convergence of the solve. It is
+unsupported in those configurations. Changing those options after allocating the observables makes the next step that requests the residual raise
+:class:`ValueError` before it advances the simulation. The C
+backend simulates a single world and evaluates the value on the host after each step.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block
 of the implicit Euler equations. A block's residual is
@@ -506,7 +548,8 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either.
+``enable_sleeping=True`` either. Stepping without the joint state in
+``state_in_flags`` raises :class:`ValueError` when it is requested.
 
 The constants are strings, so literal names work too:
 

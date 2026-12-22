@@ -17,11 +17,13 @@ the same location cost no more than distant ones.
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
 import warp as wp
 
 from ..core.types import Devicelike
-from .broad_phase_common import test_group_pair
+from .broad_phase_common import build_exclusion_offsets, exclusion_range, test_group_pair
 from .broad_phase_sap import _process_single_sap_pair
 from .flags import ShapeFlags
 from .utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF
@@ -183,6 +185,7 @@ def _morton_keys(
     shape_index: wp.array[wp.int32],
     shape_run: wp.array[wp.int32],
     active_count: int,
+    collision_group: wp.array[wp.int32],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
@@ -193,12 +196,20 @@ def _morton_keys(
     i = wp.tid()
     shape = shape_index[i]
     code = wp.uint64(0)
-    if shape < active_count:
+    # An invalid sweep can pass every separating-axis comparison and flood
+    # the mesh midphase. Keep its world slot empty, as for inactive shapes.
+    values[i] = -1
+    # Group zero cannot produce a pair. Keep the world slot but leave the
+    # leaf empty so dormant templates contribute no subtrees to traverse.
+    if shape < active_count and collision_group[shape] != 0:
+        center = _center(shape, lower, upper, displacement)
+        valid = wp.isfinite(center)
+        if valid:
+            values[i] = shape
         low = bounds[0]
         extent = wp.max(-bounds[1] - low)
         # With no spatial extent, sort by world alone.
-        if extent > 0.0:
-            center = _center(shape, lower, upper, displacement)
+        if valid and extent > 0.0:
             scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
             code = (
                 (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
@@ -207,7 +218,6 @@ def _morton_keys(
             )
     # Inactive shapes retain their slots in the world run without reading an AABB.
     keys[i] = (wp.uint64(shape_run[shape]) << wp.uint64(3 * _AXIS_BITS)) | code
-    values[i] = i
 
 
 @wp.func
@@ -236,14 +246,12 @@ def _leaf_bounds(
 
 @wp.kernel
 def _write_leaves(
-    shape_index: wp.array[wp.int32],
     sorted_values: wp.array[wp.int32],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     gap: wp.array[float],
     displacement: wp.array[wp.vec3],
     leaf_count: int,
-    active_count: int,
     nodes: wp.array[_TreeNode],
     leaf_shape: wp.array[wp.int32],
 ):
@@ -257,9 +265,7 @@ def _write_leaves(
     record.last_leaf = -1
     shape = wp.int32(-1)
     if slot < leaf_count:
-        shape = shape_index[sorted_values[slot]]
-    if shape >= active_count:
-        shape = -1
+        shape = sorted_values[slot]
     if shape >= 0:
         low, high = _leaf_bounds(shape, lower, upper, gap, displacement)
         record.lower = low
@@ -299,95 +305,114 @@ def _update_internal(nodes: wp.array[_TreeNode], arrived: wp.array[wp.int32]):
         node = node >> 1
 
 
-@wp.kernel
-def _query(
-    nodes: wp.array[_TreeNode],
-    leaf_shape: wp.array[wp.int32],
-    leaf_count: int,
-    depth: int,
-    world_start: wp.array[wp.int32],
-    thread_count: int,
-    shape_lower: wp.array[wp.vec3],
-    shape_upper: wp.array[wp.vec3],
-    shape_gap: wp.array[float],
-    shape_displacement: wp.array[wp.vec3],
-    collision_group: wp.array[int],
-    shape_run: wp.array[wp.int32],
-    filter_pairs: wp.array[wp.vec2i],
-    num_filter_pairs: int,
-    shape_body: wp.array[int],
-    body_flags: wp.array[int],
-    include_static_kinematic_pairs: bool,
-    candidate_pair: wp.array[wp.vec2i],
-    candidate_pair_count: wp.array[int],
-    max_candidate_pair: int,
-):
-    """Report every overlapping pair once.
+@cache
+def _make_query(multiple_worlds: bool, indexed: bool):
+    """Remove world clipping and exclusion indexing when the topology doesn't need them."""
 
-    The sibling subtrees along a leaf's path to the root hold every other leaf
-    exactly once, so each (leaf, level) work item walks one of them; lanes of a
-    warp share a level and walk neighboring subtrees. Within one world run,
-    the leaf with the smaller span (ties: smaller slot) reports a pair; a world
-    leaf reports all its pairs with global leaves, which never look outside
-    their own run.
-    """
-    leaf_base = leaf_shape.shape[0]
-    for work in range(wp.tid(), leaf_count * depth, thread_count):
-        level = work // leaf_count
-        leaf = work - level * leaf_count
-        shape1 = leaf_shape[leaf]
-        if shape1 < 0:
-            continue
-        run = shape_run[shape1]
-        own_begin = world_start[run]
-        own_end = world_start[run + 1]
-        # World leaves also visit the global run [0, global_end); global leaves only their own.
-        global_end = wp.where(run > 0, world_start[1], 0)
-        node = ((leaf_base + leaf) >> level) ^ 1
-        stop = _next_subtree(node)
-        loaded = bool(False)
-        query_lower = wp.vec3(0.0)
-        query_upper = wp.vec3(0.0)
-        query_span = float(0.0)
-        while node != stop:
-            height = depth - (31 - _clz(wp.uint32(node)))
-            first = (node << height) - leaf_base
-            end = first + (1 << height)
-            in_global = first < global_end
-            if not in_global and (end <= own_begin or first >= own_end):
-                node = _next_subtree(node)
+    @wp.kernel(module="unique", enable_backward=False, module_options=WARP_DETERMINISM_OFF)
+    def _query(
+        nodes: wp.array[_TreeNode],
+        leaf_shape: wp.array[wp.int32],
+        leaf_count: int,
+        depth: int,
+        world_start: wp.array[wp.int32],
+        thread_count: int,
+        shape_lower: wp.array[wp.vec3],
+        shape_upper: wp.array[wp.vec3],
+        shape_gap: wp.array[float],
+        shape_displacement: wp.array[wp.vec3],
+        collision_group: wp.array[int],
+        shape_run: wp.array[wp.int32],
+        filter_pairs: wp.array[wp.vec2i],
+        num_filter_pairs: int,
+        exclusion_offsets: wp.array[int],
+        shape_body: wp.array[int],
+        body_flags: wp.array[int],
+        include_static_kinematic_pairs: bool,
+        candidate_pair: wp.array[wp.vec2i],
+        candidate_pair_count: wp.array[int],
+        max_candidate_pair: int,
+    ):
+        """Report every overlapping pair once.
+
+        The sibling subtrees along a leaf's path to the root hold every other leaf
+        exactly once, so each (leaf, level) work item walks one of them; lanes of a
+        warp share a level and walk neighboring subtrees. The leaf with the
+        smaller span reports a pair, breaking ties by leaf index. With multiple
+        worlds, only local leaves report pairs with global shapes.
+        """
+        leaf_base = leaf_shape.shape[0]
+        for work in range(wp.tid(), leaf_count * depth, thread_count):
+            level = work // leaf_count
+            leaf = work - level * leaf_count
+            shape1 = leaf_shape[leaf]
+            if shape1 < 0:
                 continue
-            if not loaded:
-                query_lower, query_upper, query_span, _last = _node_load(nodes, leaf_base + leaf)
-                loaded = True
-            lower, upper, max_span, last_leaf = _node_load(nodes, node)
-            if (
-                last_leaf < 0
-                or _disjoint(lower, upper, query_lower, query_upper)
-                or (not in_global and (max_span < query_span or (max_span == query_span and last_leaf <= leaf)))
-            ):
-                node = _next_subtree(node)
-            elif height > 0:
-                node = 2 * node
-            else:
-                shape2 = leaf_shape[node - leaf_base]
-                if test_group_pair(collision_group[shape1], collision_group[shape2]):
-                    _process_single_sap_pair(
-                        wp.vec2i(wp.min(shape1, shape2), wp.max(shape1, shape2)),
-                        shape_lower,
-                        shape_upper,
-                        shape_gap,
-                        shape_displacement,
-                        candidate_pair,
-                        candidate_pair_count,
-                        max_candidate_pair,
-                        filter_pairs,
-                        num_filter_pairs,
-                        shape_body,
-                        body_flags,
-                        include_static_kinematic_pairs,
-                    )
-                node = _next_subtree(node)
+            if wp.static(multiple_worlds):
+                run = shape_run[shape1]
+                own_begin = world_start[run]
+                own_end = world_start[run + 1]
+                global_end = wp.where(run > 0, world_start[1], 0)
+            node = ((leaf_base + leaf) >> level) ^ 1
+            stop = _next_subtree(node)
+            loaded = bool(False)
+            query_lower = wp.vec3(0.0)
+            query_upper = wp.vec3(0.0)
+            query_span = float(0.0)
+            while node != stop:
+                if wp.static(multiple_worlds):
+                    height = depth - (31 - _clz(wp.uint32(node)))
+                    first = (node << height) - leaf_base
+                    end = first + (1 << height)
+                    internal = height > 0
+                    in_global = first < global_end
+                    if not in_global and (end <= own_begin or first >= own_end):
+                        node = _next_subtree(node)
+                        continue
+                else:
+                    internal = node < leaf_base
+                    in_global = False
+                if not loaded:
+                    query_lower, query_upper, query_span, _last = _node_load(nodes, leaf_base + leaf)
+                    loaded = True
+                lower, upper, max_span, last_leaf = _node_load(nodes, node)
+                if (
+                    last_leaf < 0
+                    or _disjoint(lower, upper, query_lower, query_upper)
+                    or (not in_global and (max_span < query_span or (max_span == query_span and last_leaf <= leaf)))
+                ):
+                    node = _next_subtree(node)
+                elif internal:
+                    node = 2 * node
+                else:
+                    shape2 = leaf_shape[node - leaf_base]
+                    if test_group_pair(collision_group[shape1], collision_group[shape2]):
+                        pair = wp.vec2i(wp.min(shape1, shape2), wp.max(shape1, shape2))
+                        relevant = filter_pairs
+                        count = num_filter_pairs
+                        if wp.static(indexed):
+                            low, high = exclusion_range(pair[0], filter_pairs, num_filter_pairs, exclusion_offsets)
+                            count = high - low
+                            if count > 0:
+                                relevant = filter_pairs[low:high]
+                        _process_single_sap_pair(
+                            pair,
+                            shape_lower,
+                            shape_upper,
+                            shape_gap,
+                            shape_displacement,
+                            candidate_pair,
+                            candidate_pair_count,
+                            max_candidate_pair,
+                            relevant,
+                            count,
+                            shape_body,
+                            body_flags,
+                            include_static_kinematic_pairs,
+                        )
+                    node = _next_subtree(node)
+
+    return _query
 
 
 class _BroadPhaseImplicitTree:
@@ -408,6 +433,7 @@ class _BroadPhaseImplicitTree:
         shape_world: wp.array[wp.int32] | np.ndarray,
         shape_flags: wp.array[wp.int32] | np.ndarray | None = None,
         *,
+        excluded: np.ndarray | None = None,
         device: Devicelike | None = None,
     ) -> None:
         """Allocate the tree for the colliding shapes.
@@ -416,6 +442,7 @@ class _BroadPhaseImplicitTree:
             shape_world: World index of each shape; ``-1`` marks global shapes that collide with every world.
             shape_flags: Optional shape flags; only shapes with
                 :attr:`~newton.ShapeFlags.COLLIDE_SHAPES` enter the tree.
+            excluded: Canonical sorted shape pairs used to accelerate the exclusion search.
             device: Device to allocate on. Defaults to the device of ``shape_world``, or the CPU for NumPy input.
         """
         if isinstance(shape_world, wp.array):
@@ -436,6 +463,7 @@ class _BroadPhaseImplicitTree:
                 raise ValueError("shape_flags and shape_world must have the same length")
             shapes = np.flatnonzero(flags_np & ShapeFlags.COLLIDE_SHAPES).astype(np.int32)
 
+        self.exclusion_offsets = build_exclusion_offsets(excluded, len(world_np), device)
         # Reserve run zero for global shapes, even when there are none.
         worlds, runs, counts = np.unique(world_np[shapes], return_inverse=True, return_counts=True)
         if len(worlds) == 0 or worlds[0] != -1:
@@ -449,6 +477,8 @@ class _BroadPhaseImplicitTree:
         """Indices of colliding shapes in the topology selected at construction."""
         self._shape_run = wp.array(shape_run, dtype=wp.int32, device=device)
         self._world_start = wp.array(world_start, dtype=wp.int32, device=device)
+        # With at most one local world, all leaves can interact across runs.
+        self._query = _make_query(len(counts) > 2, self.exclusion_offsets is not None)
         self._key_bits = 3 * _AXIS_BITS + (len(counts) - 1).bit_length()
         self._leaf_count = len(shapes)
         # All leaves on one level, so the subtree of a node of height h spans 2**h slots.
@@ -538,6 +568,7 @@ class _BroadPhaseImplicitTree:
                 self.world_index_map,
                 self._shape_run,
                 shape_count,
+                shape_collision_group,
                 shape_lower,
                 shape_upper,
                 shape_displacement,
@@ -552,14 +583,12 @@ class _BroadPhaseImplicitTree:
             _write_leaves,
             dim=self._leaf_base,
             inputs=[
-                self.world_index_map,
                 self._values,
                 shape_lower,
                 shape_upper,
                 shape_gap,
                 shape_displacement,
                 self._leaf_count,
-                shape_count,
                 self._nodes,
                 self._leaf_shape,
             ],
@@ -567,7 +596,7 @@ class _BroadPhaseImplicitTree:
         )
         wp.launch(_update_internal, dim=self._leaf_base, inputs=[self._nodes, self._arrived], **launch)
         wp.launch(
-            _query,
+            self._query,
             dim=self._query_threads,
             inputs=[
                 self._nodes,
@@ -584,6 +613,7 @@ class _BroadPhaseImplicitTree:
                 self._shape_run,
                 filter_pairs,
                 num_filter_pairs,
+                self.exclusion_offsets,
                 shape_body,
                 body_flags,
                 include_static_kinematic_pairs,

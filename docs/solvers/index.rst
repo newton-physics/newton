@@ -103,7 +103,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - ❌
+     - ✅ :sup:`3`
    * - :class:`~newton.solvers.SolverKamino`
      - Semi-implicit: Euler, Moreau-Jean
      - ✅ maximal coordinates
@@ -112,7 +112,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - 🟨 PADMM only
+     - 🟨 :ref:`See backend support <kamino-determinism>`
    * - :class:`~newton.solvers.SolverMuJoCo`
      - Explicit, Semi-implicit, Implicit-in-velocity
      - ✅ :sup:`1`

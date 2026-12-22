@@ -65,6 +65,9 @@ from .rheology_solver_kernels import (
 
 logger = logging.getLogger(__name__)
 
+# Each environment owns its restart state, so Warp need not defer its updates.
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
+
 _TILED_SUM_BLOCK_DIM = 512
 _STRESS_DOF_COUNT = 6
 
@@ -1679,7 +1682,8 @@ def _resolve_batched_gs_batching(color_count: int, n_batches: int | None) -> tup
         raise ValueError("Batched Gauss-Seidel requires at least one color.")
 
     if n_batches is None:
-        n_batches = 9 if color_count == 27 else 16
+        # Deterministic B2/Q1 and B3/Q1 both use 125 colors, which must divide evenly into batches.
+        n_batches = {27: 9, 125: 5}.get(color_count, 16)
 
     if n_batches <= 0:
         raise ValueError(f"Batched Gauss-Seidel requires a positive batch count, got {n_batches}.")

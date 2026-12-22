@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import sys
 import time
 import unittest
+import unittest.mock
+import warnings
 from enum import Enum
 
 import numpy as np
@@ -20,13 +23,14 @@ from newton._src.geometry.contact_reduction_hydroelastic import (
     _to_fixed,
 )
 from newton._src.geometry.sdf_hydroelastic import (
-    _MAX_DETERMINISTIC_ISO_VOXELS,
+    _MAX_DETERMINISTIC_PAIR_ISO_VOXELS,
     _extract_mc_corner_pair,
     _mc_corner_offset,
     classify_hydroelastic_contact,
     pack_hydro_voxel_record,
     unpack_hydro_voxel_coords,
     vec8f,
+    verify_collision_step,
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
@@ -1642,10 +1646,6 @@ def test_reduced_vs_unreduced_contact_forces(test, device, anchor_contact=False,
     (pipe_red, contacts_red), (pipe_unr, contacts_unr) = _make_pipelines(
         model, [cfg_reduced, cfg_unreduced], [500, 20000], deterministic=deterministic
     )
-    if deterministic:
-        test.assertLessEqual(pipe_red.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-        test.assertLessEqual(pipe_unr.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-
     anchor_label = "with anchor" if anchor_contact else "without anchor"
 
     for pen in [0.0, 1e-4, 1e-3, 1e-2]:
@@ -1702,10 +1702,6 @@ def test_reduced_vs_unreduced_contact_moments(test, device, deterministic=False)
     (pipe_red, contacts_red), (pipe_unr, contacts_unr) = _make_pipelines(
         model, [cfg_reduced, cfg_unreduced], [500, 20000], deterministic=deterministic
     )
-    if deterministic:
-        test.assertLessEqual(pipe_red.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-        test.assertLessEqual(pipe_unr.hydroelastic_sdf.max_num_iso_voxels, _MAX_DETERMINISTIC_ISO_VOXELS)
-
     # Filter to the cube-sphere shape pair (shape 1=cube, shape 2=sphere).
     sp = (1, 2)
 
@@ -3880,6 +3876,236 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
+def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048):
+    """Build a HydroelasticSDF from sizes alone; one iso voxel slot per 256 active tiles."""
+    return HydroelasticSDF(
+        num_shape_pairs=1,
+        total_num_tiles=8 * total_num_active_tiles,
+        total_num_active_tiles=total_num_active_tiles,
+        shape_material_kh=wp.zeros(2, dtype=wp.float32, device=device),
+        n_shapes=2,
+        device=device,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+    )
+
+
+def test_deterministic_iso_voxel_buffer_uses_estimate(test, device):
+    """Size the deterministic iso-voxel buffer like the default mode, above the per-pair fingerprint limit."""
+    fast = _build_bare_hydroelastic_sdf(device, deterministic=False)
+    det = _build_bare_hydroelastic_sdf(device, deterministic=True)
+    test.assertEqual(fast.max_num_iso_voxels, 256 * 2048)
+    test.assertGreater(fast.max_num_iso_voxels, _MAX_DETERMINISTIC_PAIR_ISO_VOXELS)
+    test.assertEqual(det.max_num_iso_voxels, fast.max_num_iso_voxels)
+
+
+def test_buffer_overflow_warning(test, device):
+    """Warn on the host when a stage overflowed since the last poll, and name what to change."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=True)
+    n_peaks = hydro._stage_count_peak.shape[0]
+
+    def set_peaks(**peaks):
+        index = {"voxels": 4, "faces": 5, "pair_voxels": 6}
+        values = np.zeros(n_peaks, dtype=np.int32)
+        for name, value in peaks.items():
+            values[index[name]] = value
+        hydro._stage_count_peak.assign(values)
+
+    set_peaks(voxels=hydro.max_num_iso_voxels, faces=hydro.max_num_face_contacts)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hydro._warn_buffer_overflow()
+    test.assertEqual(caught, [], "Counts at capacity must not warn")
+
+    set_peaks(voxels=hydro.max_num_iso_voxels + 1)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"iso voxels: [\d,]+ needed.*buffer_mult_iso"):
+        hydro._warn_buffer_overflow()
+    test.assertEqual(int(hydro._stage_count_peak.numpy().max()), 0, "The poll must reset the peaks")
+
+    # This buffer's face estimate reaches the deterministic contact-id limit, which no multiplier can raise.
+    test.assertEqual(hydro.max_num_face_contacts, (1 << 20) - 1)
+    set_peaks(faces=hydro.max_num_face_contacts + 1)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: .*deterministic limit.*NOT_GUARANTEED"):
+        hydro._warn_buffer_overflow()
+
+    set_peaks(pair_voxels=3)
+    with test.assertWarnsRegex(
+        newton.NewtonWarning, r"over the per-pair deterministic limit of [\d,]+: 3 dropped across all shape pairs"
+    ):
+        hydro._warn_buffer_overflow()
+
+
+def test_buffer_overflow_warning_hashtable_peak(test, device):
+    """Keep the worst pass even when the reducer clears its counter before the next host poll."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=False, total_num_active_tiles=256)
+    zero = wp.zeros(1, dtype=wp.int32, device=device)
+    failures = wp.zeros_like(zero)
+    for count in (5, 2, 0):
+        failures.fill_(count)
+        wp.launch(
+            verify_collision_step,
+            dim=1,
+            inputs=[zero, 1] * 5 + [zero, zero, 1, 0, zero, 1, failures, zero, 1],
+            outputs=[hydro._stage_count_peak],
+            device=device,
+        )
+        # The device printf may bypass Python's stdout capture on Windows.
+        test.assertEqual(int(hydro._stage_count_peak.numpy()[-1]), 5)
+    with test.assertWarnsRegex(newton.NewtonWarning, r"hashtable insert failures \(5\)"):
+        hydro._warn_buffer_overflow()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hydro._warn_buffer_overflow()
+    test.assertEqual(caught, [], "The next poll must not repeat the warning")
+
+
+def _box_stack_worlds(device, world_count, resolution):
+    """Replicate a world of one box resting 5 mm deep on another, with flat hydroelastic faces."""
+    world = newton.ModelBuilder()
+    world.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True,
+        kh=1.0e8,
+        sdf_max_resolution=resolution,
+        sdf_narrow_band_range=(-0.05, 0.05),
+        gap=0.01,
+    )
+    for z in (0.0, 0.995):
+        body = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+        world.add_shape_box(body=body, hx=0.5, hy=0.5, hz=0.5)
+    scene = newton.ModelBuilder()
+    scene.replicate(world, world_count, spacing=(3.0, 0.0, 0.0))
+    model = scene.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
+def test_deterministic_many_worlds_keep_all_iso_voxels(test, device):
+    """Keep every world's contacts in deterministic mode when all worlds together exceed the per-pair limit.
+
+    Identical worlds must get identical contact sets. Before face fingerprints
+    counted voxels per shape pair, the whole iso-voxel buffer was capped at the
+    per-pair limit, and the worlds whose voxels came last lost their contacts.
+    """
+    # About 19,400 iso voxels per world, so 24 worlds hold about 466,000.
+    world_count = 24
+    model, state = _box_stack_worlds(device, world_count, resolution=128)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        rigid_contact_max=200 * world_count,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    shape_world = model.shape_world.numpy()
+
+    snapshots = []
+    for _ in range(2):
+        pipeline.collide(state, contacts)
+        voxel_count = int(hydro.iso_voxel_count.numpy()[0])
+        test.assertGreater(voxel_count, _MAX_DETERMINISTIC_PAIR_ISO_VOXELS, "Scene too small to exercise the limit")
+        test.assertLessEqual(voxel_count, hydro.max_num_iso_voxels, "Iso voxel buffer overflowed")
+        test.assertEqual(int(hydro._pair_voxel_overflow.numpy()[0]), 0)
+
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+        per_world = np.bincount(shape_world[shape0], minlength=world_count)
+        test.assertGreater(per_world[0], 0)
+        np.testing.assert_array_equal(per_world, np.full(world_count, per_world[0]))
+        snapshots.append(
+            (contacts.rigid_contact_point0.numpy()[:count].copy(), contacts.rigid_contact_normal.numpy()[:count].copy())
+        )
+    for expected, actual in zip(snapshots[0], snapshots[1], strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_buffer_overflow_warns_and_keeps_contacts_finite(test, device):
+    """Report a traversal overflow as a NewtonWarning and still export finite contacts."""
+    model, state = _box_stack_worlds(device, 1, resolution=64)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        rigid_contact_max=200,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(buffer_fraction=0.002),
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 1
+    with test.assertWarnsRegex(newton.NewtonWarning, r"Hydroelastic buffers overflowed.*needed") as caught:
+        pipeline.collide(state, contacts)
+    test.assertEqual(os.path.abspath(caught.filename), os.path.abspath(__file__), "Warning must point at the caller")
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    test.assertLessEqual(count, contacts.rigid_contact_max)
+    test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
+    test.assertTrue(np.all(np.isfinite(contacts.rigid_contact_normal.numpy()[:count])))
+
+
+def test_face_buffer_overflow_warns(test, device):
+    """Count the faces that found the face-contact buffer full and warn about them.
+
+    A face that finds the buffer full undoes its count, so the count alone never
+    exceeds the capacity; the dropped faces are counted separately.
+    """
+    model, state = _box_stack_worlds(device, 1, resolution=128)
+    # Allocate about one face slot per hundred iso-voxel slots, so the faces overflow and the voxels fit.
+    with unittest.mock.patch("newton._src.geometry.sdf_hydroelastic._FACE_CONTACTS_PER_ISO_VOXEL", 0.01):
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="explicit",
+            rigid_contact_max=200,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 1
+    with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: [\d,]+ needed, [\d,]+ allocated"):
+        pipeline.collide(state, contacts)
+    test.assertLessEqual(int(hydro.iso_voxel_count.numpy()[0]), hydro.max_num_iso_voxels)
+    test.assertEqual(int(hydro.contact_reduction.contact_count.numpy()[0]), hydro.max_num_face_contacts)
+
+
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_iso_voxel_buffer_uses_estimate",
+    test_deterministic_iso_voxel_buffer_uses_estimate,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warning_hashtable_peak",
+    test_buffer_overflow_warning_hashtable_peak,
+    devices=["cpu"],
+    check_output=False,  # The kernel prints an immediate diagnostic for each failed pass.
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warning",
+    test_buffer_overflow_warning,
+    devices=["cpu"],
+)
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_many_worlds_keep_all_iso_voxels",
+    test_deterministic_many_worlds_keep_all_iso_voxels,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_buffer_overflow_warns_and_keeps_contacts_finite",
+    test_buffer_overflow_warns_and_keeps_contacts_finite,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_face_buffer_overflow_warns",
+    test_face_buffer_overflow_warns,
+    devices=cuda_devices,
+    check_output=False,
+)
 add_function_test(
     TestHydroelastic,
     "test_broad_phase_sizing_ignores_authored_pairs",
