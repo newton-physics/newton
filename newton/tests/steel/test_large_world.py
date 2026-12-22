@@ -27,6 +27,42 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
         slots.release(pool, saved[0])
 
 
+def _loaded_welds(on_first_link=False):
+    """Return a fixed-root revolute chain carrying a 50 kg weld below each moving link, and each weld's spread endpoints.
+
+    With ``on_first_link`` every weld is authored on the first moving link instead.
+    """
+    b = newton.ModelBuilder()
+    joints, links = [], []
+    for i in range(7):
+        pose = wp.transform(wp.vec3(0.3 * i, 0.0, 1.0), wp.quat_identity())
+        link = b.add_link(xform=pose, mass=1.0, inertia=wp.diag(wp.vec3(0.01, 0.01, 0.01)))
+        if i == 0:
+            joints.append(b.add_joint_fixed(-1, link, parent_xform=pose))
+        else:
+            joints.append(
+                b.add_joint_revolute(
+                    links[-1],
+                    link,
+                    axis=(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
+                    child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
+                    target_ke=200.0,
+                    target_kd=5.0,
+                )
+            )
+        links.append(link)
+    b.add_articulation(joints)
+    offset = wp.transform(wp.vec3(0.0, 0.0, -0.15), wp.quat_identity())
+    targets = {}
+    for link in links[1:]:
+        payload = b.add_body(xform=b.body_q[link] * offset, mass=50.0, inertia=wp.diag(wp.vec3(0.5, 0.5, 0.5)))
+        parent = links[1] if on_first_link else link
+        joint = b.add_joint_d6(parent, payload, parent_xform=offset, collision_filter_parent=False)
+        targets[joint] = (link, payload)
+    return b.finalize(device="cpu"), targets
+
+
 def _articulated_stacks():
     """Box stacks on 128 two-link articulations with free roots, on the ground."""
     b = newton.ModelBuilder()
@@ -859,32 +895,7 @@ class TestSteelLocalD6(unittest.TestCase):
 
     def test_loaded_island_welds(self):
         """Heavy welds on different links of one tree split its mass in the island batch and track ordered solves."""
-        b = newton.ModelBuilder()
-        joints, links = [], []
-        for i in range(7):
-            pose = wp.transform(wp.vec3(0.3 * i, 0.0, 1.0), wp.quat_identity())
-            link = b.add_link(xform=pose, mass=1.0, inertia=wp.diag(wp.vec3(0.01, 0.01, 0.01)))
-            if i == 0:
-                joints.append(b.add_joint_fixed(-1, link, parent_xform=pose))
-            else:
-                joints.append(
-                    b.add_joint_revolute(
-                        links[-1],
-                        link,
-                        axis=(0.0, 1.0, 0.0),
-                        parent_xform=wp.transform(wp.vec3(0.15, 0.0, 0.0), wp.quat_identity()),
-                        child_xform=wp.transform(wp.vec3(-0.15, 0.0, 0.0), wp.quat_identity()),
-                        target_ke=200.0,
-                        target_kd=5.0,
-                    )
-                )
-            links.append(link)
-        b.add_articulation(joints)
-        for link in links[1:]:
-            pose = b.body_q[link] * wp.transform(wp.vec3(0.0, 0.0, -0.15), wp.quat_identity())
-            payload = b.add_body(xform=pose, mass=50.0, inertia=wp.diag(wp.vec3(0.5, 0.5, 0.5)))
-            b.add_joint_d6(link, payload, parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.15), wp.quat_identity()))
-        m = b.finalize(device="cpu")
+        m, _ = _loaded_welds()
 
         def run(mode):
             solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=mode, substeps=4, iterations=8)
@@ -899,6 +910,45 @@ class TestSteelLocalD6(unittest.TestCase):
         # Five welds after the first color share the tree through five links.
         np.testing.assert_array_equal(split.numpy().max(axis=0), [5.0, 1.0])
         np.testing.assert_allclose(islands, run("ordered")[1], atol=0.03)
+
+    def test_retargeted_island_welds(self):
+        """Welds moved between links of one tree split its mass like welds authored there."""
+
+        def run(on_first_link, edits=()):
+            m, targets = _loaded_welds(on_first_link)
+            solver = SolverSteel(
+                m, articulated_contact_response="propagation", local_d6="islands", substeps=4, iterations=8
+            )
+            a, z = m.state(), m.state()
+            newton.eval_fk(m, m.joint_q, m.joint_qd, a)
+            for edit in edits:
+                endpoints = np.stack([m.joint_parent.numpy(), m.joint_child.numpy()], axis=1)
+                for joint, (link, payload) in targets.items():
+                    endpoints[joint] = {"spread": (link, payload), "gather": (targets[min(targets)][0], payload)}.get(
+                        edit, (payload, payload)
+                    )
+                accepted = solver.set_local_joint_endpoints(a, wp.array(endpoints, dtype=wp.vec2i, device="cpu"))
+                self.assertEqual(int(accepted.numpy().sum()), 0 if edit == "detach" else 6)
+            split = solver._local_joints.split.numpy().max(axis=0)
+            for _ in range(20):
+                solver.step(a, z, None, None, 1.0 / 60.0)
+                a, z = z, a
+            return split, a.body_q.numpy()
+
+        spread_split, spread = run(False)
+        gathered_split, gathered = run(True)
+        np.testing.assert_array_equal(spread_split, [5.0, 1.0])
+        np.testing.assert_array_equal(gathered_split, [1.0, 1.0])
+        for on_first_link, edits, split, expected in (
+            (True, ("spread",), spread_split, spread),
+            (False, ("gather",), gathered_split, gathered),
+            (False, ("detach", "spread"), spread_split, spread),
+        ):
+            with self.subTest(edits=edits):
+                result = run(on_first_link, edits)
+                np.testing.assert_array_equal(result[0], split)
+                self.assertTrue(np.isfinite(result[1]).all())
+                np.testing.assert_allclose(result[1], expected, atol=1.0e-4)
 
     def test_driven_attachment(self):
         """Limit the torque of a driven attachment and release it when disabled."""

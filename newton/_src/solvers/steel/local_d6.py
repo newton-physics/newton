@@ -451,6 +451,84 @@ def _factor_loops(items: wp.array[int], responses: wp.array3d[wp.spatial_vector]
 
 
 @wp.func
+def _split_tree(body: int, other: int, owners: wp.array[int]):
+    """Return the tree whose links a batch job splits at ``body``, or -1 for the world and closures."""
+    if body < 0 or (other >= 0 and owners[body] == owners[other]):
+        return -1
+    return owners[body]
+
+
+@wp.kernel
+def _count_split_links(
+    start: int,
+    joints: wp.array[int],
+    parents: wp.array[int],
+    children: wp.array[int],
+    owners: wp.array[int],
+    attached: wp.array[bool],
+    seen: wp.array[int],
+    links: wp.array[int],
+):
+    j = joints[start + wp.tid()]
+    if not attached[j]:
+        return
+    a = parents[j]
+    b = children[j]
+    for side in range(2):
+        body = wp.where(side == 0, a, b)
+        tree = _split_tree(body, wp.where(side == 0, b, a), owners)
+        # Count each link once per batch, however many jobs share it.
+        if tree >= 0:
+            if wp.atomic_add(seen, body, 1) == 0:
+                wp.atomic_add(links, tree, 1)
+
+
+@wp.kernel
+def _write_split(
+    start: int,
+    joints: wp.array[int],
+    parents: wp.array[int],
+    children: wp.array[int],
+    owners: wp.array[int],
+    links: wp.array[int],
+    split: wp.array[wp.vec2],
+):
+    i = start + wp.tid()
+    j = joints[i]
+    a = parents[j]
+    b = children[j]
+    factor = wp.vec2(1.0, 1.0)
+    tree = _split_tree(a, b, owners)
+    if tree >= 0:
+        factor[0] = float(wp.max(links[tree], 1))
+    tree = _split_tree(b, a, owners)
+    if tree >= 0:
+        factor[1] = float(wp.max(links[tree], 1))
+    split[i] = factor
+
+
+@wp.kernel
+def _clear_split(
+    start: int,
+    joints: wp.array[int],
+    parents: wp.array[int],
+    children: wp.array[int],
+    owners: wp.array[int],
+    seen: wp.array[int],
+    links: wp.array[int],
+):
+    j = joints[start + wp.tid()]
+    a = parents[j]
+    b = children[j]
+    for side in range(2):
+        body = wp.where(side == 0, a, b)
+        tree = _split_tree(body, wp.where(side == 0, b, a), owners)
+        if tree >= 0:
+            seen[body] = 0
+            links[tree] = 0
+
+
+@wp.func
 def _allowed(
     old: int, new: int, owners: wp.array[int], free: wp.array[int], world: wp.array[int], active: wp.array[int]
 ):
@@ -864,26 +942,31 @@ class LocalD6:
         free = (plan.is_free_rigid != 0) & (plan.response_dof_count > 0)
         self.free = wp.array(free.astype(np.int32), dtype=wp.int32, device=m.device)
         self.use_runs = batch_links
-        # A batch job sees changes on other links of its trees only after the batch.
-        # As in mass splitting, each job sees a tree reached through k links with
-        # k times its inverse mass, so their simultaneous corrections cannot overshoot.
-        split = np.ones((len(indices), 2), dtype=np.float32)
+        # Batches whose jobs reach one tree more than once. Endpoint edits keep links
+        # within their trees, so other batches never split a tree.
+        split_batches = []
         for group in groups:
             trees = {}
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
                 if not plan.is_free_rigid[art] and plan.response_dof_count[art] > 0:
                     trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
             self.schedule.append((len(ordered), len(group), trees, 1))
-            batch = sorted(group, key=lambda i: islands[resources[i][1]])
-            jobs = {slot: i for slot, i in enumerate(batch, len(ordered)) if resources[i][0] != resources[i][1]}
-            links = {}
-            for i in jobs.values():
-                for tree, link in zip(resources[i][:2], pairs[i], strict=True):
-                    links.setdefault(tree, set()).add(link)
-            for slot, i in jobs.items():
-                split[slot] = [len(links[tree]) if tree >= 0 else 1 for tree in resources[i][:2]]
-            ordered.extend(batch)
-        self.split = wp.array(split, dtype=wp.vec2, device=m.device) if (split > 1).any() else None
+            reached = [
+                tree for i in group if resources[i][0] != resources[i][1] for tree in resources[i][:2] if tree >= 0
+            ]
+            if len(reached) > len(set(reached)):
+                split_batches.append((len(ordered), len(group)))
+            ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
+        # A batch job sees changes on other links of its trees only after the batch.
+        # As in mass splitting, each job sees a tree reached through k links with
+        # k times its inverse mass, so their simultaneous corrections cannot overshoot.
+        # The factors follow the current endpoints and are rebuilt after every edit.
+        self.split_batches = split_batches
+        self.split = None
+        if split_batches:
+            self.split = wp.ones(len(indices), dtype=wp.vec2, device=m.device)
+            self.split_seen = wp.zeros(m.body_count, dtype=int, device=m.device)
+            self.split_links = wp.zeros(m.articulation_count, dtype=int, device=m.device)
         self.fused = None
         if self.mirror:
             runs = island_color_runs(
@@ -994,6 +1077,7 @@ class LocalD6:
         # need a valid schedule for the authored endpoints.
         self.runs = IslandRuns(len(indices), m.body_count, m.device)
         self._build_runs()
+        self._build_split(solver)
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
@@ -1060,10 +1144,40 @@ class LocalD6:
             ],
             device=m.device,
         )
+        self._build_split(s)
         if endpoints is None:
             return None
         self._build_runs()
         return self.attached
+
+    def _build_split(self, s):
+        """Count the links each split batch reaches per tree from the current attached endpoints."""
+        if self.split is None:
+            return
+        device = s.model.device
+        owners = s._body_to_articulation
+        for start, count in self.split_batches:
+            wp.launch(
+                _count_split_links,
+                dim=count,
+                inputs=[start, self.joints, self.parents, self.children, owners, self.attached],
+                outputs=[self.split_seen, self.split_links],
+                device=device,
+            )
+            wp.launch(
+                _write_split,
+                dim=count,
+                inputs=[start, self.joints, self.parents, self.children, owners, self.split_links],
+                outputs=[self.split],
+                device=device,
+            )
+            wp.launch(
+                _clear_split,
+                dim=count,
+                inputs=[start, self.joints, self.parents, self.children, owners],
+                outputs=[self.split_seen, self.split_links],
+                device=device,
+            )
 
     def _build_runs(self):
         # Closures use fixed lanes and singletons already have unique roots.
