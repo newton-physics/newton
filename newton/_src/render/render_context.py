@@ -553,7 +553,7 @@ class RenderContext:
                 )
             if model.shape_count > 0:
                 shape_leaves = model._shape_bvh_leaves(self._shape_group)
-            has_shapes = shape_leaves is not None and shape_leaves.count > 0
+            has_shapes = model.bvh_shape_count_enabled > 0
             if has_shapes and (model.bvh_shapes is None or model.bvh_shapes_group_roots is None):
                 raise RuntimeError("Shape BVH is incomplete; rebuild it with model.bvh_build_shapes(state).")
 
@@ -718,11 +718,11 @@ class RenderContext:
                     view_pinhole,
                     view_clip,
                     # Shape BVH
-                    shape_leaves.count if shape_leaves is not None else 0,
-                    optix.id if optix is not None else (model.bvh_shapes.id if has_shapes else 0),
-                    optix.world_planes.flatten() if optix is not None else model.bvh_shapes_group_roots,
+                    model.bvh_shape_count_enabled if optix is None else 0,
+                    optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
+                    model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
                     # Shapes
-                    shape_leaves.leaves if shape_leaves is not None else None,
+                    shape_leaves,
                     self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
                     model.shape_scale,
                     model.shape_color,

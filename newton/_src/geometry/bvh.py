@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import warp as wp
@@ -369,23 +368,6 @@ def compute_particle_bvh_bounds(
 def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.int32]):
     tid = wp.tid()
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
-
-
-@dataclass
-class ShapeBvhLeaves:
-    """Leaves of :attr:`Model.bvh_shapes <newton.Model.bvh_shapes>` that a query visits."""
-
-    leaves: wp.array[wp.uint32]
-    """Shape of each BVH leaf the query tests, :data:`BVH_SHAPE_INACTIVE` for the others."""
-    count: int
-    """Number of BVH leaves of the query's shapes."""
-    world_leaves: wp.array[wp.int32] | None
-    """BVH leaf of each world's only shape of the query, shape ``[world_count + 1]`` (last slot is global;
-    ``-1`` if none), if no world has more than one; ray queries then test it without traversal."""
-    variant_leaves: wp.array[wp.int32] | None
-    """BVH leaves of the query's variant rows, which :meth:`Model.bvh_refit_shapes` marks, or ``None``."""
-    flags: int
-    """:class:`~newton.ShapeFlags` a variant row must hold one of to be tested, or ``0`` for any."""
 
 
 def compute_shape_bvh_bounds_launch(

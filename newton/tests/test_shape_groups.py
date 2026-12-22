@@ -244,10 +244,8 @@ def test_intersect_ray_shape_groups(test: TestShapeGroups, device):
             expected_dist = [3.0 - _TOPS[model.shape_label[s]] if s >= 0 else -1.0 for s in expected]
             np.testing.assert_allclose(dist, expected_dist, atol=1.0e-5)
 
-    # Rebuilding replaces the queryable groups; queries of all the BVH's shapes share its leaf array.
+    # Rebuilding replaces the queryable groups.
     model.bvh_build_shapes(model.state(), shape_groups=["ground_only", "terrain"])
-    test.assertEqual(list(model._bvh_shape_leaves), [None, "ground_only", "terrain"])
-    test.assertIs(model._bvh_shape_leaves[None].leaves, model.bvh_shape_enabled)
     with test.assertRaisesRegex(ValueError, "'camera' is not in the shape BVH"):
         _cast_down(model, "camera", device)
 

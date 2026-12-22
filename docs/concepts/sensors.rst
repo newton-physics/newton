@@ -188,10 +188,10 @@ groups in :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhCon
    scanner = SensorCamera(model, shape_group="lidar")
    camera = SensorCamera(model)  # the shapes of BvhConfig.shape_flags
 
-A query of a group traverses the whole BVH and tests only the group's shapes, and a group with at most one shape
-per world, such as a terrain, is ray cast without traversal. A queried group with shapes outside
-``shape_flags`` adds them to the BVH, which every query traverses. Queries of a group allocate nothing and can be
-captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
+A query of a group traverses the whole BVH and tests only the group's shapes. If they are all global, such as a
+terrain, cast rays with ``ray_worlds`` of ``-1`` and ``enable_global_world=False`` to skip the shapes of each world.
+A queried group with shapes outside ``shape_flags`` adds them to the BVH, which every query traverses. Queries of
+a group allocate nothing and can be captured in CUDA graphs. Shape groups require the Warp backend. A body variant row
 (:meth:`ModelBuilder.add_body_variants() <newton.ModelBuilder.add_body_variants>`) is in the groups of all the
 variant shapes it can hold, and queries skip it while it holds no shape or, for a group defined with
 ``flags``, a shape with none of them. This also holds after the group's builder is merged, so groups of the
