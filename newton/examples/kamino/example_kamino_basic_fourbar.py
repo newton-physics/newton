@@ -44,7 +44,7 @@ class Example:
         robot_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         newton.solvers.SolverKamino.register_custom_attributes(robot_builder)
         robot_builder.default_shape_cfg.margin = 0.0
-        robot_builder.default_shape_cfg.gap = 0.0
+        robot_builder.default_shape_cfg.gap = 0.01
         # Load the basic four-bar mechanism either from USD or by manually building it
         # with the builder API, depending on the command-line argument `--from-usd`
         if args is not None and args.from_usd:
@@ -59,7 +59,7 @@ class Example:
             )
         else:
             # Manually build the basic four-bar mechanism using the builder API
-            basics.build_boxes_fourbar(builder=robot_builder)
+            basics.build_boxes_fourbar(builder=robot_builder, use_custom_shape_cfg=True)
 
         # Create the multi-world model by duplicating the single-robot
         # builder for the specified number of worlds
