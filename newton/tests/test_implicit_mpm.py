@@ -3097,6 +3097,40 @@ def test_proxy_particle_gravity_is_not_coupling_feedback(test, device):
         state_0, state_1 = state_1, state_0
 
 
+def test_proxy_mass_scale_with_kinematic_collider(test, device):
+    """A kinematic collider must not freeze the mass of another proxy at its pre-coupling value."""
+    builder = _make_mpm_particle_builder(dimensions=(1, 1, 1))
+    dynamic = builder.add_body()
+    kinematic = builder.add_body(is_kinematic=True)
+    bodies = [dynamic, kinematic]
+    for body in bodies:
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    coupled = SolverCoupledProxy(
+        model=model,
+        entries=[
+            SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=bodies),
+            SolverCoupled.Entry(
+                name="mpm",
+                solver=lambda view: SolverImplicitMPM(view, _make_mpm_config()),
+                particles=range(model.particle_count),
+            ),
+        ],
+        coupling=SolverCoupledProxy.Config(
+            proxies=[SolverCoupledProxy.Proxy(source="rigid", destination="mpm", bodies=bodies, mass_scale=10.0)]
+        ),
+    )
+    solver = coupled.solver("mpm")
+    expected = 10.0 * model.body_mass.numpy()[dynamic]
+    np.testing.assert_allclose(solver._mpm_model.collider_body_mass.numpy(), [expected, 0.0])
+
+    # An explicit override remains authoritative even on a subsequent proxy mass refresh.
+    override = wp.full_like(model.body_mass, value=3.0)
+    solver.setup_collider(body_mass=override)
+    coupled.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [3.0, 3.0])
+
+
 def test_proxy_rewind_leaves_rigid_colliders_alone(test, device):
     """Rewind lagged feedback and gravity only from proxy bodies the solve treats as compliant."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
@@ -4199,6 +4233,14 @@ add_function_test(
     TestImplicitMPM,
     "test_proxy_particle_gravity_is_not_coupling_feedback",
     test_proxy_particle_gravity_is_not_coupling_feedback,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_mass_scale_with_kinematic_collider",
+    test_proxy_mass_scale_with_kinematic_collider,
     devices=devices,
     check_output=False,
 )

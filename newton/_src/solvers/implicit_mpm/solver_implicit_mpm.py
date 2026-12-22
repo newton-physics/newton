@@ -2659,6 +2659,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         """Refresh solver data derived from the model.
 
+        ``ModelFlags.BODY_INERTIAL_PROPERTIES`` refreshes model-derived collider
+        masses in place, keeping kinematic bodies rigid. Explicit mass overrides
+        and external collider models are unaffected. Call :meth:`setup_collider`
+        if a collider switches between rigid and compliant.
+
         ``ModelFlags.PARTICLE_PROPERTIES`` refreshes everything derived from
         the particle flags, masses, radii and ``model.mpm.*`` material arrays:
         particle volumes and densities, and the transfer and material particle
@@ -2686,10 +2691,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if flags & (ModelFlags.MODEL_PROPERTIES | ModelFlags.PARTICLE_PROPERTIES):
             self._validate_particle_count()
             self._mpm_model.notify_particle_material_changed()
+        if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
+            self._mpm_model.refresh_collider_body_mass()
 
     @override
     def _non_graphable_model_flags(self) -> int:
-        # Particle data is refreshed by kernels writing existing arrays, for both flags.
+        # Both particle and collider updates write existing arrays on the device.
         return 0
 
     @override
