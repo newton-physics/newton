@@ -707,6 +707,14 @@ class TestImportUsdMPM(unittest.TestCase):
                     rtol=1.0e-6,
                 )
 
+        with self.subTest("xform"):
+            stage, _scene = self._stage()
+            self._points(stage, "/World/Sand", [Gf.Vec3f()], widths=[0.1])
+            builder = newton.ModelBuilder()
+            pitch = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * wp.pi)
+            builder.add_usd(stage, xform=wp.transform(wp.vec3(), pitch), load_visual_shapes=False)
+            np.testing.assert_allclose(np.asarray(builder.gravity), [0.0, 0.0, -9.81], rtol=1.0e-6, atol=1.0e-6)
+
     def test_rejects_invalid_gravity_before_particle_mutation(self):
         """Validate MPM scene gravity before appending imported particles."""
         from pxr import Gf

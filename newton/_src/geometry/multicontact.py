@@ -290,6 +290,46 @@ def contact_feature_supports_anchor(tracker: IncrementalPlaneTracker, anchor: wp
 
 
 @wp.func
+def _recover_support_edge(
+    tracker: IncrementalPlaneTracker,
+    polygon: wp.array[wp.vec2],
+    points: _SamplePoints,
+    count: int,
+    anchor: wp.vec3,
+    normal: wp.vec3,
+) -> tuple[IncrementalPlaneTracker, int]:
+    """Recover a supporting segment when perturbed samples pick up a steep adjacent face."""
+    if tracker.largest_area_sq == 0.0 or not excess_normal_deviation(normal, wp.normalize(tracker.normal)):
+        return tracker, count
+
+    # The tilted queries can reach vertices behind the witness plane. Only
+    # recover an unambiguous edge, leaving projection and support checks to
+    # the same path as a directly sampled segment.
+    first = int(-1)
+    second = int(-1)
+    for i in range(count):
+        offset = wp.dot(points[i] - anchor, normal)
+        if offset > EPS:
+            return tracker, count
+        if offset >= -EPS:
+            if second >= 0:
+                return tracker, count
+            if first < 0:
+                first = i
+            else:
+                second = i
+    if second < 0:
+        return tracker, count
+
+    polygon[0] = polygon[first]
+    polygon[1] = polygon[second]
+    edge = IncrementalPlaneTracker()
+    edge.reference_point = points[first]
+    edge.previous_point = points[second]
+    return edge, 2
+
+
+@wp.func
 def compute_line_segment_projector_normal(
     segment_dir: wp.vec3,
     reference_normal: wp.vec3,
@@ -1597,7 +1637,16 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b_count = 4
                 valid_planes = True
             else:
+                if geom_a.shape_type == int(GeoType.CONVEX_MESH) and a_count > 2:
+                    plane_tracker_a, a_count = _recover_support_edge(
+                        plane_tracker_a, a_buffer, points_a, a_count, p_a, normal
+                    )
+                if geom_b.shape_type == int(GeoType.CONVEX_MESH) and b_count > 2:
+                    plane_tracker_b, b_count = _recover_support_edge(
+                        plane_tracker_b, b_buffer, points_b, b_count, p_b, -normal
+                    )
                 projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
+
                 valid_planes = not excess_normal_deviation(normal, projector_a.normal) and not excess_normal_deviation(
                     normal, projector_b.normal
                 )
