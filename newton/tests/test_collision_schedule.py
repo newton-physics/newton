@@ -915,7 +915,7 @@ add_function_test(
 )
 
 
-def _box_mesh(half: float) -> newton.Mesh:
+def _box_mesh(half: float, device) -> newton.Mesh:
     corners = np.array(
         [[x, y, z] for x in (-half, half) for y in (-half, half) for z in (-half, half)], dtype=np.float32
     )
@@ -937,7 +937,7 @@ def _box_mesh(half: float) -> newton.Mesh:
         dtype=np.int32,
     )
     mesh = newton.Mesh(corners, faces.flatten())
-    mesh.build_sdf(max_resolution=32, narrow_band_range=(-0.02, 0.05), margin=0.01)
+    mesh.build_sdf(max_resolution=32, narrow_band_range=(-0.02, 0.05), margin=0.01, device=device)
     return mesh
 
 
@@ -949,7 +949,7 @@ def test_collision_schedule_captures_mesh_mesh_sdf(test, device):
     """
     if not wp.is_conditional_graph_supported():
         test.skipTest("CUDA graph capture requires conditional graph support")
-    mesh = _box_mesh(0.05)
+    mesh = _box_mesh(0.05, device)
     counts = []
     for capture in (False, True):
         builder = newton.ModelBuilder(gravity=wp.vec3(0.0, 0.0, -9.81))

@@ -876,6 +876,31 @@ def test_box_incident_face(test, device):
         test.assertLessEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
     test.assertEqual(int(reduced.rigid_contact_count.numpy()[0]), 1)
 
+    # Near a predictive cutoff, a portal and a clipped corner can round
+    # to opposite sides. Test the other shape order and bracket the
+    # transition using the corner's normal velocity (PR #6175).
+    builder = newton.ModelBuilder()
+    support = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -0.125), wp.quat_identity()), is_kinematic=True)
+    body = builder.add_body()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.001)
+    builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
+    builder.add_shape_box(support, hx=0.5, hy=0.5, hz=0.125, cfg=cfg)
+    model = builder.finalize(device)
+    state = model.state()
+    velocities[body, 4] = -2.0
+    state.body_qd.assign(velocities)
+    poses = state.body_q.numpy().copy()
+    corner = wp.quat_rotate(tilt, wp.vec3(half, -half, -half))
+    dt = 1.0 / 240.0
+    cutoff = 0.002 - corner[2] + (1.1 - 2.0 * corner[0]) * dt
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.15)
+    contacts = pipeline.contacts()
+    for delta, expected in ((-1.0e-6, 1), (1.0e-6, 0)):
+        poses[body] = (0.0, 0.0, cutoff + delta, *tilt)
+        state.body_q.assign(poses)
+        pipeline.collide(state, contacts, dt=dt)
+        test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), expected)
+
     # A short but nonzero edge gap has a diagonal closest-point direction.
     # The most separating coordinate axis only bounds the distance.
     for swap in (False, True):
@@ -896,6 +921,41 @@ def test_box_incident_face(test, device):
         np.testing.assert_allclose(
             contacts.rigid_contact_normal.numpy()[:n], np.tile(normal if swap else -normal, (n, 1)), atol=1.0e-6
         )
+
+    # The x face and a crossed-edge axis (1, 1, 0) / sqrt(2) differ
+    # in depth by 2 um. A portal can return the latter direction even
+    # though the former has smaller depth. Check every witness, since
+    # a correct deepest corner can hide a spurious interior contact.
+    half = 0.1
+    depth = 0.012
+    rotation = wp.normalize(wp.quat(0.0, 1.0, 1.0, 2.0))
+    corner = wp.quat_rotate(rotation, wp.vec3(half, -half, half))
+    inset = math.sqrt(2.0) * (depth + 2.0e-6) - depth
+    position = wp.vec3(half - depth, half - inset, 0.0) + corner
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    for swap in (False, True):
+        with test.subTest(near_tie=True, swap=swap):
+            builder = newton.ModelBuilder()
+            body = builder.add_body(xform=wp.transform(position, rotation))
+            for support in (swap, not swap):
+                builder.add_shape_box(-1 if support else body, hx=half, hy=half, hz=half, cfg=cfg)
+            model = builder.finalize(device)
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            n = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(n, 0)
+            p0 = contacts.rigid_contact_point0.numpy()[:n]
+            p1 = contacts.rigid_contact_point1.numpy()[:n]
+            for points in (p0, p1):
+                np.testing.assert_allclose(np.max(np.abs(points), axis=1), half, atol=1.0e-5)
+            support_first = contacts.rigid_contact_shape0.numpy()[:n] == int(not swap)
+            support = np.where(support_first[:, None], p0, p1)
+            local = np.where(support_first[:, None], p1, p0)
+            world = local @ np.asarray(wp.quat_to_matrix(rotation)).reshape(3, 3).T + np.asarray(position)
+            normal = contacts.rigid_contact_normal.numpy()[:n] * np.where(support_first, 1.0, -1.0)[:, None]
+            depths = ((support - world) * normal).sum(axis=1)
+            test.assertAlmostEqual(float(depths.max()), _box_minimum_depth(half, rotation, position), delta=1.0e-5)
 
 
 add_function_test(

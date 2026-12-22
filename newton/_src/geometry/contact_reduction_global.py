@@ -76,9 +76,7 @@ from .contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
     ContactData,
     compute_contact_approach_speed,
-    contact_passes_gap_check,
     contact_passes_speculative_gap_check,
-    contact_separation,
 )
 from .contact_reduction import (
     MAX_CONTACTS_PER_PAIR,
@@ -780,6 +778,10 @@ class GlobalContactReducerData:
     reclaimed_contact_bits: wp.array[wp.uint32]
     reclaimed_contact_count: wp.array[wp.int32]
     capacity: int
+    # Read by the primitive and convex kernels when they stage through
+    # :func:`stage_contact_in_reducer`; those reserve indices but never skip a batch.
+    contact_max: int
+    shape_gap: wp.array[float]
 
     # Deterministic fingerprint per contact (triangle/edge/vertex index).
     # Used as a deterministic tiebreaker in make_contact_value so that
@@ -1100,6 +1102,7 @@ class GlobalContactReducer:
         self.enable_reduction = enable_reduction
 
         self.group_reduction = group_reduction
+        self._empty_shape_gap = wp.zeros(0, dtype=float, device=device)
         self.values_per_key = NUM_SPATIAL_DIRECTIONS + 1 if group_reduction is None else GROUP_VALUES_PER_KEY
 
         # Contact buffer (struct of arrays)
@@ -1292,6 +1295,8 @@ class GlobalContactReducer:
         data.reclaimed_contact_bits = self.reclaimed_contact_bits
         data.reclaimed_contact_count = self.reclaimed_contact_count
         data.capacity = self.capacity
+        data.contact_max = 2**31 - 1
+        data.shape_gap = self._empty_shape_gap
         data.contact_fingerprints = self.contact_fingerprints
         data.contact_area = self.contact_area
         data.contact_pressure = self.contact_pressure
@@ -2513,36 +2518,19 @@ def _group_find_or_insert(key: wp.uint64, keys: wp.array[wp.uint64], active_slot
     return -1
 
 
-@wp.struct
-class GroupContactWriterData:
-    """Supply the staging buffer and exact admission policy to primitive and convex queries."""
-
-    reducer: GlobalContactReducerData
-    contact_count: wp.array[wp.int32]
-    contact_max: int
-    shape_gap: wp.array[float]
-    shape_transform: wp.array[wp.transform]
-    shape_linear_velocity: wp.array[wp.vec3]
-    shape_angular_velocity: wp.array[wp.vec3]
-    collision_update_dt: float
-    speculative: bool
-    max_speculative_extension: float
-
-
 @wp.func
 def stage_contact_in_reducer(
-    contact_data: ContactData,
-    writer: GroupContactWriterData,
+    contact_data: Any,
+    reducer_data: GlobalContactReducerData,
     output_index: int,
-) -> bool:
-    """Stage a contact and report whether it will enter group reduction.
+):
+    """Writer that stages a contact for group reduction, at ``output_index`` when one was reserved.
 
-    Primitive batches reserve indices only for admitted contacts. Convex
-    manifolds need the admission decision before emitting a fallback witness.
+    Reserved indices come from ``reducer_data.contact_count``, as do the ones
+    :func:`export_contact_to_buffer` allocates, so both share one staging range.
     """
-    reducer_data = writer.reducer
     if output_index < 0:
-        contact_id = export_contact_to_buffer(
+        export_contact_to_buffer(
             shape_a=contact_data.shape_a,
             shape_b=contact_data.shape_b,
             position=contact_data.contact_point_center,
@@ -2551,38 +2539,16 @@ def stage_contact_in_reducer(
             fingerprint=contact_data.sort_sub_key,
             reducer_data=reducer_data,
         )
-        if contact_id < 0:
-            return False
-        contact_data.gap_sum = writer.shape_gap[contact_data.shape_a] + writer.shape_gap[contact_data.shape_b]
-        if contact_passes_gap_check(contact_data):
-            return True
-        # A zero prediction cap still admits touching surfaces when
-        # the authored gap is negative. Only None disables speculation.
-        if not writer.speculative:
-            return False
-        # Registration predicts motion along the staged (octahedral) normal.
-        contact_data.contact_normal_a_to_b = decode_oct(reducer_data.normal[contact_id])
-        return contact_passes_speculative_gap_check(
-            contact_data,
-            writer.shape_transform,
-            writer.shape_linear_velocity,
-            writer.shape_angular_velocity,
-            writer.collision_update_dt,
-            writer.max_speculative_extension,
-        )
+        return
     if output_index >= reducer_data.capacity:
         wp.atomic_add(reducer_data.buffer_overflows, 0, 1)
-        return False
+        return
     contact_id = output_index + 1  # ID zero is reserved.
     pos = contact_data.contact_point_center
     reducer_data.position_depth[contact_id] = wp.vec4(pos[0], pos[1], pos[2], contact_data.contact_distance)
     reducer_data.normal[contact_id] = encode_oct(contact_data.contact_normal_a_to_b)
     reducer_data.shape_pairs[contact_id] = wp.vec2i(contact_data.shape_a, contact_data.shape_b)
     reducer_data.contact_fingerprints[contact_id] = contact_data.sort_sub_key
-    return True
-
-
-stage_contact_in_reducer.reports_admission = True
 
 
 @wp.func
@@ -2632,7 +2598,7 @@ def _register_group_contact(
     contact_data = _staged_contact_data(contact_id, reducer_data, shape_types, shape_data, shape_gap)
     n = contact_data.contact_normal_a_to_b
     # The writer's separation: centerline distance less both margins.
-    gap = contact_separation(contact_data)
+    gap = contact_data.contact_distance - contact_data.margin_a - contact_data.margin_b
     admitted = gap <= contact_data.gap_sum
     if speculative != 0:
         admitted = contact_passes_speculative_gap_check(

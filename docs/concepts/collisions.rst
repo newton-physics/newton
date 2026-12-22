@@ -329,6 +329,8 @@ shown above.
      - Newton and both MuJoCo backends generate multi-point face contacts.
        For a tilted box on a box face, Newton clips the projected incident face
        to the finite support. Each retained location has its own signed distance.
+       When the deepest witness coincides with a clipped corner, the
+       manifold keeps the corner position and the smaller signed distance.
        A positive detection gap can include corners above the surface.
      - Prefer a single box for box-like parts; it is cheaper and usually more
        stable than a tessellated mesh.
@@ -734,6 +736,11 @@ Filter pairs are automatically populated in several cases:
   collision and parent filtering enabled. Their worlds must match unless either shape is global
   (world ``-1``). For joints to the world, :class:`~newton.ModelBuilder` enables this filter by default
   for fixed joints only. The same rule applies when copying a builder into a scene.
+- **Body filter pairs**: :meth:`~ModelBuilder.add_body_collision_filter_pair` filters two bodies
+  like a filtering loop-closure joint between them would, without the joint. USD import adds one
+  for each MuJoCo CONNECT or WELD equality between two bodies that authors
+  ``physics:collisionEnabled=false`` and is kept as an equality
+  (``convert_mjc_equality_constraints=False``).
 - **Disabled self-collision**: All shape pairs within an articulation when ``enable_self_collisions=False``
 - **USD filtered pairs**: Pairs defined by ``physics:filteredPairs`` relationships in USD files
 - **USD collision disabled**: Shapes with ``physics:collisionEnabled=false`` (filtered against all other shapes)
@@ -786,17 +793,17 @@ without enumerating pairs. The explicit pair array,
 access, normally when creating an explicit collision pipeline. SAP, tree, and
 NxN do not request this array. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
-pairs SAP and NxN can emit.
+pairs SAP, tree and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
 ``model.shape_contact_pairs`` disables the model's shape-contact pairs for
 explicit pipelines.
 
-SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+SAP, tree and NxN pipelines ignore an assigned ``model.shape_contact_pairs``:
 they still generate contacts, including hydroelastic contacts, for every pair
 that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
 estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
-when combining an assigned array with SAP or NxN.
+when combining an assigned array with SAP, tree or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -2055,7 +2062,10 @@ Reusing box contacts
 With the built-in collision pipeline, :class:`~newton.solvers.SolverMuJoCo`
 can reuse ordinary box contacts with ``use_mujoco_contacts=False``. Each
 contact buffer retains the shape poses from its last collision pass.
-Under a common rigid motion, the witnesses and normal move together.
+Filtered coupled entries retain their own copy of these poses.
+Under a common rigid motion, each row's witnesses and normal move together.
+After relative motion, a partially replayed sticky manifold is rebuilt
+from the current box geometry so its rows use one corner ordering.
 For relative motion, the solver updates the point and normal sent to
 MuJoCo Warp. At a rim the solver uses the distance between finite
 features and honors the MuJoCo activation margin, including an explicit

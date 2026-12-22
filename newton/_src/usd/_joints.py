@@ -124,9 +124,12 @@ def resolve_joint_parent_child(
 
 
 def _collision_enabled_authored(joint_prim: Usd.Prim) -> bool:
-    """Whether the joint prim authors ``physics:collisionEnabled`` (an explicit per-joint choice)."""
+    """Whether the joint prim authors ``physics:collisionEnabled`` at the default time (an explicit choice)."""
+    from pxr import Usd
+
     attr = joint_prim.GetAttribute("physics:collisionEnabled")
-    return bool(attr) and attr.HasAuthoredValue()
+    # Time samples alone resolve to the fallback at the default time, which the parsed joint reads.
+    return bool(attr) and attr.GetResolveInfo(Usd.TimeCode.Default()).GetSource() == Usd.ResolveInfoSourceDefault
 
 
 def _joint_filters_parent(
