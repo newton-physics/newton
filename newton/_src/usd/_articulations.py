@@ -358,6 +358,7 @@ def _parse_articulations(
                         # Defensive fallback; root joints should have exactly one side
                         # outside the articulation.
                         world_body_path = b0
+                    group = merged_joint_groups.get(joint_names[i])
                     recovered_world_frame = False
                     world_body_prim = stage.GetPrimAtPath(world_body_path) if world_body_path else None
                     if world_body_prim is not None and world_body_prim.IsValid():
@@ -369,6 +370,13 @@ def _parse_articulations(
                         # Relative rotation or separated anchors cannot determine a
                         # joint's world frame from its child without changing zero.
                         # Their coordinates are initialized from the imported poses.
+                        world_body_xform = wp.transform_identity()
+                    elif (group is None or len(group) == 1) and root_joint_desc.type in (
+                        UsdPhysics.ObjectType.PrismaticJoint,
+                        UsdPhysics.ObjectType.RevoluteJoint,
+                    ):
+                        # A scalar joint has an authored zero even without a world-side prim.
+                        # Derive its missing coordinate from the placed child, not vice versa.
                         world_body_xform = wp.transform_identity()
                     else:
                         # body0/body1 can resolve to world with an empty path (""),
@@ -411,7 +419,6 @@ def _parse_articulations(
                         else wp.transform_identity()
                     )
                     root_incoming_xform = incoming_world_xform * root_frame_xform * world_body_xform
-                    group = merged_joint_groups.get(joint_names[i])
                     if group is not None and len(group) > 1:
                         joint = parse_merged_joints(group, incoming_xform=root_incoming_xform)
                     else:
@@ -423,7 +430,7 @@ def _parse_articulations(
                         joint is not None
                         and recovered_world_frame
                         and builder.joint_parent[joint] == -1
-                        and builder.joint_type[joint] in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.D6)
+                        and builder.joint_type[joint] == JointType.D6
                     ):
                         motion = _initial_joint_motion(builder, joint)
                         if motion is not None:

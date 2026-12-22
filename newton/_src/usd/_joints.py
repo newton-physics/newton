@@ -578,6 +578,10 @@ def parse_joint(
     # Apply saved initial joint state after joint creation
     if key in (UsdPhysics.ObjectType.RevoluteJoint, UsdPhysics.ObjectType.PrismaticJoint):
         joint_type_str = "revolute" if key == UsdPhysics.ObjectType.RevoluteJoint else "prismatic"
+        if initial_position is None and parent_id == -1:
+            motion = wp.transform_inverse(builder.joint_X_p[joint_index]) * (builder.body_q[child_id] * child_tf)
+            axis = builder.joint_axis[builder.joint_qd_start[joint_index]]
+            initial_position = wp.quat_twist_angle_signed(axis, motion.q) if is_revolute else wp.dot(axis, motion.p)
         if initial_position is not None:
             builder.joint_q[builder.joint_q_start[joint_index]] = initial_position
             if verbose:
