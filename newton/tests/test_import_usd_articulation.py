@@ -14,6 +14,7 @@ import newton
 import newton.examples
 from newton import JointType
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
+from newton._src.usd._joints import unwind_world_joint_coordinate
 from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -421,11 +422,34 @@ def Xform "Root" (
             joint.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
         return stage, wp.transform(zero_pos, zero_rot), wp.transform(body_pos, body_rot)
 
+    def _add_usd(self, builder, stage, authors_position):
+        """Import ``stage``, expecting the warning for the non-schema initial-position attribute it authors."""
+        if not authors_position:
+            builder.add_usd(stage)
+            return
+        with self.assertWarnsRegex(newton.NewtonWarning, "non-schema attribute"):
+            builder.add_usd(stage)
+
     def _assert_transform_close(self, actual, expected):
         expected = np.array(expected)
         np.testing.assert_allclose(actual[:3], expected[:3], atol=1.0e-5)
         # q and -q are the same rotation
         self.assertGreater(abs(float(np.dot(actual[3:], expected[3:]))), 1.0 - 1.0e-6)
+
+    def test_unwind_world_joint_coordinate_uses_shortest_arc(self):
+        """Infer a prismatic coordinate when the frame difference is a negated identity quaternion (issue #6187)."""
+        builder = newton.ModelBuilder()
+        body = builder.add_link()
+        joint = builder.add_joint_prismatic(
+            -1,
+            body,
+            parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat(0.0, 0.0, 0.0, -1.0)),
+            axis=(1.0, 0.0, 0.0),
+        )
+        unwind_world_joint_coordinate(builder, joint, wp.transform_identity(), has_initial_position=False)
+
+        self.assertAlmostEqual(float(builder.joint_q[builder.joint_q_start[joint]]), 0.3, places=6)
+        self._assert_transform_close(np.array(builder.joint_X_p[joint]), wp.transform_identity())
 
     @requires("pxr.Usd")
     def test_rootless_world_joint_keeps_authored_zero(self):
@@ -437,7 +461,7 @@ def Xform "Root" (
                     joint_kind, coordinate, (1.0, 0.0, 0.0), author_position
                 )
                 builder = newton.ModelBuilder()
-                builder.add_usd(stage)
+                self._add_usd(builder, stage, author_position)
                 model = builder.finalize(device="cpu")
 
                 self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
@@ -508,7 +532,7 @@ def Xform "Root" (
                 )
                 stage.GetPrimAtPath("/World/Hinge").CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
                 builder = newton.ModelBuilder()
-                builder.add_usd(stage)
+                self._add_usd(builder, stage, True)
                 model = builder.finalize(device="cpu")
 
                 self._assert_transform_close(model.joint_X_p.numpy()[0], joint_zero)
@@ -547,7 +571,7 @@ def Xform "Root" (
                     joint.GetPrim().CreateAttribute("newton:angular:position", Sdf.ValueTypeNames.Float).Set(30.0)
 
                 builder = newton.ModelBuilder()
-                builder.add_usd(stage)
+                self._add_usd(builder, stage, author_position)
                 model = builder.finalize(device="cpu")
                 self.assertEqual(model.articulation_count, 1)
 
