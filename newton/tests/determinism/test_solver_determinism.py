@@ -17,7 +17,8 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.kamino._src.dynamics import delassus, dual, wrenches
 from newton._src.solvers.kamino._src.kinematics import jacobians, limits
-from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig
+from newton._src.solvers.kamino._src.solvers.lox import system_kernels
+from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig, LOXSolverConfig, SCCSolverConfig
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
 from newton._src.solvers.style3d import contact as style3d_contact_kernels
@@ -626,16 +627,19 @@ def test_rigid_pile_determinism(test, device, solver_name, use_graph):
     _run_isolated(test, "_check_rigid_pile_determinism", str(device), solver_name, use_graph)
 
 
-def _build_kamino_scene(device):
-    """Per world: two stacked boxes on the ground and a hinged chain that swings into its joint limits."""
+def _build_kamino_scene(device, *, world_count=16, num_links=3, start_at_limit=False):
+    """Stack boxes on the ground next to an optional hinged chain."""
     world = newton.ModelBuilder()
     cfg = newton.ModelBuilder.ShapeConfig(gap=0.0)
+    if not num_links:  # Spatial friction for the contact-only LOX replay.
+        cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+        cfg.mu_torsional, cfg.mu_rolling = 0.02, 0.01
     for k in range(2):
         body = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.25 + 0.5 * k), wp.quat_identity()))
         world.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=cfg)
         world.add_articulation([world.add_joint_free(parent=-1, child=body)])
     joints, parent = [], -1
-    for k in range(3):
+    for k in range(num_links):
         body = world.add_link(xform=wp.transform(wp.vec3(2.25 + 0.5 * k, 0.0, 0.6), wp.quat_identity()))
         world.add_shape_box(body, hx=0.22, hy=0.05, hz=0.05, cfg=cfg)
         anchor = wp.vec3(2.0, 0.0, 0.6) if k == 0 else wp.vec3(0.25, 0.0, 0.0)
@@ -647,32 +651,48 @@ def _build_kamino_scene(device):
                 parent_xform=wp.transform(anchor, wp.quat_identity()),
                 child_xform=wp.transform(wp.vec3(-0.25, 0.0, 0.0), wp.quat_identity()),
                 limit_lower=-0.4,
-                limit_upper=0.4,
+                limit_upper=-0.01 if start_at_limit else 0.4,
             )
         )
         parent = body
-    world.add_articulation(joints)
+    if joints:
+        world.add_articulation(joints)
 
     scene = newton.ModelBuilder()
-    scene.add_ground_plane()
-    for w in range(16):
+    scene.add_ground_plane(cfg=cfg if not num_links else None)
+    for w in range(world_count):
         scene.add_world(world, xform=wp.transform(wp.vec3(6.0 * w, 0.0, 0.0), wp.quat_identity()))
     return scene.finalize(device=device)
 
 
-def _run_kamino_rollout(device, sparse_jacobian, capture_first_step):
-    model = _build_kamino_scene(device)
-    config = newton.solvers.SolverKamino.Config.from_model(model)
-    config.sparse_jacobian = sparse_jacobian
-    config.deterministic = DETERMINISTIC_MODE
-    solver = newton.solvers.SolverKamino(model, config=config)
+def _run_kamino_rollout(device, capture_first_step, *, dynamics_solver="padmm", num_links=3, **options):
+    padmm = dynamics_solver == "padmm"
+    step_pairs = 75 if padmm else 2
+    model = _build_kamino_scene(device, world_count=16 if padmm else 2, num_links=num_links, start_at_limit=not padmm)
+    if "scc" in options:
+        options["scc"] = SCCSolverConfig(**options["scc"])
+    if "lox" in options:
+        options["lox"] = LOXSolverConfig(**options["lox"])
+    solver_type = newton.solvers.SolverKamino
+    config = solver_type.Config.from_model(
+        model, dynamics_solver=dynamics_solver, deterministic=DETERMINISTIC_MODE, **options
+    )
+    solver = solver_type(model, config=config)
+    if dynamics_solver == "lox" and num_links:
+        # Another solver changes the kernel mode before this one reseeds its joint penalties.
+        off = wp.DeterministicMode.NOT_GUARANTEED
+        solver_type(model, config=solver_type.Config(dynamics_solver="lox", deterministic=off))
+        np.testing.assert_equal(wp.get_module_options(system_kernels)["deterministic"], off)
+        solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+        np.testing.assert_equal(wp.get_module_options(system_kernels)["deterministic"], DETERMINISTIC_MODE)
     pipeline = newton.CollisionPipeline(
         model, rigid_contact_max=64 * model.world_count, deterministic=wp.DeterministicMode.RUN_TO_RUN
     )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     control = model.control()
-    control.joint_f.assign(np.where(np.arange(model.joint_dof_count) % 15 >= 12, 0.5, 0.0).astype(np.float32))
+    if padmm:
+        control.joint_f.assign(np.where(np.arange(model.joint_dof_count) % 15 >= 12, 0.5, 0.0).astype(np.float32))
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
     def step_pair():
@@ -685,34 +705,37 @@ def _run_kamino_rollout(device, sparse_jacobian, capture_first_step):
         # The first step runs inside the capture, so solver setup must not read back from the device there.
         with wp.ScopedCapture(device=device) as capture:
             step_pair()
-        for _ in range(74):
+        for _ in range(step_pairs):
             wp.capture_launch(capture.graph)
     else:
-        for _ in range(75):
+        for _ in range(step_pairs):
             step_pair()
 
+    if dynamics_solver == "lox":
+        np.testing.assert_array_equal(solver.status.numpy()["failed"], 0)
     snapshot = _snapshot(state_0, ("body_q", "body_qd"))
     for field, values in snapshot.items():
         if not np.isfinite(values).all():
             raise AssertionError(f"Kamino rollout produced non-finite {field}")
-    for kind, counts in (
-        ("contacts", solver._contacts_kamino.world_active_contacts.numpy()),
-        ("limits", solver._solver_kamino._limits.world_active_limits.numpy()),
-    ):
-        if counts.min() < 2:
-            raise AssertionError(f"Kamino rollout must exercise several {kind} per world, got {counts.min()}")
+    if solver._contacts_kamino.world_active_contacts.numpy().min() < 2:
+        raise AssertionError("Expected several contacts per world")
+    if num_links and solver._solver_kamino._limits.world_active_limits.numpy().min() < 2:
+        raise AssertionError("Expected several joint limits per articulated world")
     return snapshot
 
 
-def _check_kamino_determinism(device, sparse_jacobian, capture_first_step):
+def _check_kamino_determinism(device, options, capture_first_step):
     with wp.ScopedDevice(device):
-        first = _run_kamino_rollout(device, sparse_jacobian, capture_first_step)
-        second = _run_kamino_rollout(device, sparse_jacobian, capture_first_step)
-    _assert_snapshots_equal(first, second)
+        first = _run_kamino_rollout(device, capture_first_step, **options)
+        second = _run_kamino_rollout(device, capture_first_step, **options)
+        _assert_snapshots_equal(first, second)
+        if capture_first_step and options.get("dynamics_solver") == "lox":
+            _assert_snapshots_equal(first, _run_kamino_rollout(device, False, **options))
 
 
-def test_kamino_determinism(test, device, sparse_jacobian, capture_first_step):
-    _run_isolated(test, "_check_kamino_determinism", str(device), sparse_jacobian, capture_first_step)
+def test_kamino_determinism(test, device, options, capture_first_step):
+    """Check that independent Kamino rollouts match bitwise."""
+    _run_isolated(test, "_check_kamino_determinism", str(device), options, capture_first_step)
 
 
 def _linear_solver(linear_solver_type, **kwargs):
@@ -722,21 +745,32 @@ def _linear_solver(linear_solver_type, **kwargs):
 class TestSolverDeterminism(unittest.TestCase):
     def test_kamino_rejects_unsupported_deterministic_configs(self):
         """Reject unsupported determinism configurations at construction and after mutation."""
+        config_type = newton.solvers.SolverKamino.Config
         for name, options in (
-            ("scc solver", {"dynamics_solver": "scc"}),
-            ("lox solver", {"dynamics_solver": "lox"}),
+            (
+                "SCC capped RCM",
+                {"dynamics_solver": "scc", "scc": SCCSolverConfig(bilateral_solver_kwargs={"rcm_max_bfs_iters": 2})},
+            ),
             ("padmm with sparse dynamics", {"sparse_jacobian": True, "sparse_dynamics": True}),
             ("CRF linear solver", {"dynamics": _linear_solver("CRF")}),
             ("LLTBRCM with rcm_max_bfs_iters", {"dynamics": _linear_solver("LLTBRCM", rcm_max_bfs_iters=2)}),
         ):
             with self.subTest(name):
-                config_type = newton.solvers.SolverKamino.Config
                 with self.assertRaisesRegex(ValueError, "does not support"):
                     config_type(deterministic=DETERMINISTIC_MODE, **options)
                 config = config_type(**options)
                 config.deterministic = DETERMINISTIC_MODE
                 with self.assertRaisesRegex(ValueError, "does not support"):
                     config.validate()
+
+        # CRF omits the assembled Jacobian products required by SCC, regardless of determinism.
+        for mode in (None, wp.DeterministicMode.NOT_GUARANTEED, DETERMINISTIC_MODE):
+            with self.subTest(scc_crf=mode), self.assertRaisesRegex(ValueError, "SCC.*CRF"):
+                config_type(
+                    dynamics_solver="scc",
+                    dynamics=ConstrainedDynamicsConfig(preconditioning=False, linear_solver_type="CRF"),
+                    deterministic=mode,
+                )
 
 
 def _emit_warning_for_policy_test(category_name, message):
@@ -1001,9 +1035,15 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             solver_type.Config(deterministic=True)
         with self.assertRaisesRegex(ValueError, "GPU_TO_GPU"):
             solver_type.Config(deterministic=wp.DeterministicMode.GPU_TO_GPU)
+        # SCC and LOX do not use the dual problem's traversal cap.
+        capped = _linear_solver("LLTBRCM", rcm_max_bfs_iters=2)
+        capped.preconditioning = False
+        for dynamics_solver in ("scc", "lox"):
+            with self.subTest(dynamics_solver=dynamics_solver):
+                solver_type.Config(dynamics_solver=dynamics_solver, dynamics=capped, deterministic=DETERMINISTIC_MODE)
         for options in (
-            {"dynamics_solver": "scc"},
-            {"dynamics_solver": "lox"},
+            {"dynamics_solver": "scc", "scc": SCCSolverConfig(bilateral_solver_kwargs={"rcm_max_bfs_iters": 2})},
+            {"dynamics": _linear_solver("CRF")},
             {"sparse_jacobian": True, "sparse_dynamics": True},
         ):
             with self.subTest(options=options):
@@ -1165,17 +1205,25 @@ for solver_name in ("featherstone", "mujoco"):
         requires=("mujoco", "mujoco_warp") if solver_name == "mujoco" else (),
     )
 
-for name, sparse_jacobian, capture_first_step in (
-    ("dense_jacobian", False, False),
-    ("sparse_jacobian", True, False),
-    ("dense_jacobian_graph", False, True),
+# Seven hinges give both Schur cases more than 32 bilateral rows per world.
+sparse_schur = {"dynamics_solver": "scc", "sparse_dynamics": True, "num_links": 7}
+for name, options, capture_first_step in (
+    ("dense_jacobian", {"sparse_jacobian": False}, False),
+    ("sparse_jacobian", {"sparse_jacobian": True}, False),
+    ("dense_jacobian_graph", {"sparse_jacobian": False}, True),
+    ("scc_dense_pgs", {"dynamics_solver": "scc", "num_links": 7}, False),
+    ("scc_sparse_noschur_pgs", {"dynamics_solver": "scc", "sparse_dynamics": True}, False),
+    ("scc_sparse_schur_pgs", {**sparse_schur, "scc": {"use_schur_complement": True}}, False),
+    ("scc_sparse_apgd", {**sparse_schur, "scc": {"use_schur_complement": True, "unilateral_solver": "apgd"}}, False),
+    ("lox_anderson", {"dynamics_solver": "lox", "lox": {"projection_acceleration": "anderson"}}, False),
+    ("lox_spatial_nesterov_graph", {"dynamics_solver": "lox", "num_links": 0}, True),
 ):
     add_function_test(
         TestSolverDeterminism,
         f"test_kamino_determinism_{name}",
         test_kamino_determinism,
         devices=devices,
-        sparse_jacobian=sparse_jacobian,
+        options=options,
         capture_first_step=capture_first_step,
         check_output=False,
     )

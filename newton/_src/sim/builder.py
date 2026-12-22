@@ -32,7 +32,6 @@ from ..core.host_transform import (
     join_warp_values,
     pack_transforms,
     pack_warp_values,
-    quat_multiply_rows,
     quat_rotate_rows,
     quat_to_matrix,
     store_transform_rows,
@@ -2225,6 +2224,8 @@ class ModelBuilder:
         """Mapping from child body index to ``(parent_body, joint_idx)`` pairs (one per joint, no dedup)."""
         self.joint_children: dict[int, list[tuple[int, int]]] = {}
         """Mapping from parent body index to ``(child_body, joint_idx)`` pairs (one per joint, no dedup)."""
+        self._body_filter_partners: dict[int, list[int]] = {}
+        """Bodies filtered against each body by :meth:`add_body_collision_filter_pair`."""
         self.joint_child: list[int] = []
         """Child body indices accumulated for :attr:`Model.joint_child`."""
         self.joint_axis: list[Vec3] = []
@@ -2529,12 +2530,6 @@ class ModelBuilder:
         self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
         """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
-        # Equality constraints are canonical MuJoCo custom attributes and must be available
-        # independently of SolverMuJoCo. Lazy import avoids a module-level solver dependency.
-        from ..solvers.mujoco.equality import _register_equality_constraint_attributes  # noqa: PLC0415
-
-        _register_equality_constraint_attributes(self)
-
         self._array_backed_attributes: dict[str, _ArrayBackedAttribute] = {}
         """Array-backed attributes and their list-materialization descriptors."""
 
@@ -2563,34 +2558,6 @@ class ModelBuilder:
             yield
         finally:
             self._raw_array_access_active = previous_value
-
-    def _eq_attr(self, name: str) -> ModelBuilder.CustomAttribute:
-        """Return the per-equality-constraint :class:`CustomAttribute` for the bare ``name`` (no ``mujoco:`` prefix)."""
-        return self.custom_attributes[f"mujoco:{name}"]
-
-    def _eq_values_raw(self, name: str) -> list[Any]:
-        """Backing values list for equality field ``name`` (no default-filling); empty list if unset.
-
-        Internal callers (``finalize`` validation/collapse) read this instead of :meth:`_eq_list`
-        to avoid materializing a dense, default-filled copy of every equality row up front.
-        """
-        return self._eq_attr(name).values or []
-
-    def _eq_list(self, name: str) -> list[Any]:
-        """Dense list of equality-constraint ``name`` values, default-filled to match :meth:`finalize`."""
-        attr = self._eq_attr(name)
-        count = self._equality_constraint_count
-        if not attr.values:
-            return [attr.default] * count
-        return [
-            (attr.values[i] if i < len(attr.values) and attr.values[i] is not None else attr.default)
-            for i in range(count)
-        ]
-
-    @property
-    def _equality_constraint_count(self) -> int:
-        """Number of equality constraints added to this builder (from the ``mujoco:equality_constraint`` counter)."""
-        return self._custom_frequency_counts.get("mujoco:equality_constraint", 0)
 
     @property
     def camera_count(self) -> int:
@@ -2656,6 +2623,50 @@ class ModelBuilder:
         """
         self._shape_collision_filter_pairs.append((min(shape_a, shape_b), max(shape_a, shape_b)))
 
+    def add_body_collision_filter_pair(self, body_a: int, body_b: int) -> None:
+        """Filter collisions between two bodies as a filtering loop-closure joint between them would, without the joint.
+
+        The filter also covers shapes added to either body later, and it follows the bodies through
+        :meth:`add_builder`, :meth:`add_world`, :meth:`replicate`, and :meth:`collapse_fixed_joints`.
+        The exception is a body that :meth:`collapse_fixed_joints` merges into the world: the shape pairs
+        filtered by then stay filtered, but shapes added to the other body afterward collide with the
+        merged body's now-static shapes.
+        Shapes whose :attr:`ShapeConfig.collision_filter_parent` is ``False`` keep colliding, and the
+        bodies' weld groups are not filtered.
+
+        Args:
+            body_a: First body index.
+            body_b: Second body index, different from ``body_a``.
+
+        Raises:
+            ValueError: If a body index is out of range or both indices are the same body.
+        """
+        for body in (body_a, body_b):
+            if not 0 <= body < self.body_count:
+                raise ValueError(f"Body index {body} is out of range [0, {self.body_count})")
+        if body_a == body_b:
+            raise ValueError(f"Cannot filter body {body_a} against itself")
+        partners = self._body_filter_partners.setdefault(body_a, [])
+        if body_b in partners:
+            return
+        partners.append(body_b)
+        self._body_filter_partners.setdefault(body_b, []).append(body_a)
+        self._filter_body_shapes(body_a, body_b)
+
+    def _filter_body_shapes(self, parent: int, child: int) -> None:
+        """Filter the participating shapes of two bodies against each other.
+
+        Static shapes (``parent == -1``) are only filtered against child shapes in their world.
+        """
+        for child_shape in self.body_shapes[child]:
+            if not self._shape_filters_parent(child_shape):
+                continue
+            world = self.shape_world[child_shape] if parent == -1 else -1
+            for parent_shape in self.body_shapes[parent]:
+                if not self._shape_filters_parent(parent_shape, world):
+                    continue
+                self.add_shape_collision_filter_pair(parent_shape, child_shape)
+
     @staticmethod
     def _default_filter_parent(joint_type: JointType, parent: int) -> bool:
         """Default ``collision_filter_parent``: ``False`` for non-fixed joints to world; ``True`` otherwise."""
@@ -2711,6 +2722,10 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
+            and existing.preserve_referenced_bodies == incoming.preserve_referenced_bodies
+            and existing.merge_handler is incoming.merge_handler
+            and existing.collapse_fixed_joints_handler is incoming.collapse_fixed_joints_handler
+            and existing.loop_joint_resolver is incoming.loop_joint_resolver
             # A declaration without notify flags is compatible with any flags.
             and (
                 existing.notify_flags is None
@@ -4750,6 +4765,8 @@ class ModelBuilder:
                 new_child = child + body_start
                 self.joint_parents.setdefault(new_child, []).append((new_parent, joint))
                 self.joint_children.setdefault(new_parent, []).append((new_child, joint))
+            for body, partners in builder._body_filter_partners.items():
+                self._body_filter_partners[body + body_start] = [partner + body_start for partner in partners]
 
         attribute_specs.pop("body_q")
         if counts["body"]:
@@ -4887,57 +4904,37 @@ class ModelBuilder:
         self.actuator_count += copy_count * counts["actuator"]
 
         self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
-        eq_count = builder._equality_constraint_count
-        if eq_count and len(moved_copies):
-            eq_base = self._equality_constraint_count - copy_count * eq_count
-            self._transform_world_equalities(builder, eq_base + moved_copies * eq_count, moved_xforms)
+        merge_handlers = self._custom_attribute_handlers(builder, "merge_handler")
+        if merge_handlers:
+            custom_frequency_starts = {
+                key: (self._custom_frequency_counts.get(key, 0) - copy_count * count)
+                + np.arange(copy_count, dtype=np.int64) * count
+                for key, count in builder._custom_frequency_counts.items()
+            }
+            context = {
+                "builder": builder,
+                "copy_count": copy_count,
+                "worlds": worlds,
+                "label_prefixes": label_prefixes,
+                "entity_counts": dict(counts),
+                "entity_starts": {kind: starts(kind) for kind in counts},
+                "custom_frequency_counts": dict(builder._custom_frequency_counts),
+                "custom_frequency_starts": custom_frequency_starts,
+                "moved_copies": moved_copies,
+                "moved_xforms": moved_xforms,
+            }
+            for handler in merge_handlers:
+                handler(self, context)
 
-    def _transform_world_equalities(self, builder: ModelBuilder, starts: np.ndarray, xforms: np.ndarray) -> None:
-        """Place the world-side equality frames of the copies of ``builder`` whose rows begin at ``starts``."""
-        # Import locally to avoid a cycle while the public simulation package initializes.
-        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
-        from ..solvers.mujoco.equality import MJC_OBJ_BODY, MJC_OBJ_UNKNOWN  # noqa: PLC0415
-
-        def source(name: str) -> list:
-            return builder._eq_list(f"equality_constraint_{name}")
-
-        def destination(name: str, targets: np.ndarray) -> list:
-            attr = self._eq_attr(f"equality_constraint_{name}")
-            if attr.values is None:
-                attr.values = []
-            if targets.max() >= len(attr.values):
-                # Rows past the authored column get values, so one added later without this frame is no missed row.
-                attr.values.extend([None] * (self._equality_constraint_count - len(attr.values)))
-                self._placement_filled_attribute_keys.add(attr.key)
-            return attr.values
-
-        # Rows are selected once in the source; arrays below are shaped (moved copy, row, ...).
-        kind, body1, body2 = (np.asarray(source(name)) for name in ("type", "body1", "body2"))
-        on_bodies = np.isin(source("objtype"), (MJC_OBJ_UNKNOWN, MJC_OBJ_BODY))
-        weld = on_bodies & (kind == EqType.WELD)
-        world_first = np.flatnonzero(weld & (body1 < 0))
-        world_second = np.flatnonzero(weld & (body1 >= 0) & (body2 < 0))
-        anchored = np.concatenate((np.flatnonzero(on_bodies & (kind == EqType.CONNECT) & (body1 < 0)), world_second))
-
-        if len(anchored):
-            anchors = source("anchor")
-            points = pack_warp_values([anchors[row] for row in anchored.tolist()], wp.vec3)
-            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
-            targets = starts[:, None] + anchored[None]
-            values = destination("anchor", targets)
-            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
-                values[target] = wp.vec3.from_buffer_copy(point)
-        welded = np.concatenate((world_first, world_second))
-        if len(welded):
-            relposes = source("relpose")
-            poses = pack_transforms([relposes[row] for row in welded.tolist()])
-            first = transform_multiply_rows(xforms[:, None], poses[None, : len(world_first)])
-            # Match collapse_fixed_joints: body2's anchor moves, but relpose.p stays in body1.
-            second = np.tile(poses[len(world_first) :], (len(xforms), 1, 1))
-            second[..., 3:] = quat_multiply_rows(second[..., 3:], transform_inverse_rows(xforms)[:, None, 3:])
-            targets = starts[:, None] + welded[None]
-            placed = np.concatenate((first, second), axis=1)
-            store_transform_rows(destination("relpose", targets), targets.ravel(), placed.reshape(-1, 7))
+    @staticmethod
+    def _custom_attribute_handlers(builder: ModelBuilder, name: str) -> list[Callable]:
+        """Return the distinct ``name`` callbacks declared by ``builder``'s custom attributes, in declaration order."""
+        handlers = []
+        for attribute in builder.custom_attributes.values():
+            handler = getattr(attribute, name)
+            if handler is not None and all(handler is not known for known in handlers):
+                handlers.append(handler)
+        return handlers
 
     def _model_value_key(self, attribute: CustomAttribute) -> int:
         """Return the value key of a ``ONCE`` or ``WORLD`` attribute in the current world context.
@@ -5649,7 +5646,9 @@ class ModelBuilder:
                 loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
                 welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+                ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
+                bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+                always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -5906,8 +5905,8 @@ class ModelBuilder:
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
         MuJoCo-specific custom attributes are registered on the builder automatically.
-        Importing ``<dcmotor>`` actuators requires the optional ``mujoco-core`` package
-        (included in ``newton[sim]``) to resolve native defaults, and raises
+        Importing ``<dcmotor>`` actuators or resolving current-based saturation in ``<dcmotor>``
+        defaults requires the optional ``mujoco-core`` package (included in ``newton[sim]``) and raises
         :class:`ImportError` if it is unavailable. Other MJCF import remains independent of MuJoCo.
 
         Geom material defaults and RGBA are preserved. Meshes also retain base-color textures
@@ -6024,7 +6023,7 @@ class ModelBuilder:
                 MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
                 skipped and logged. Default is True.
             parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
-            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change and, unless ``override_root_xform`` is True, by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
+            parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change but not by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
             up_axis: The up axis of the MuJoCo scene. The default is Z up.
             ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
             ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
@@ -6354,10 +6353,9 @@ class ModelBuilder:
 
         for full_key, attr in attributes.items():
             freq_key = attr.frequency
-            if (
-                attr.reference_value_transformer is not None
-                or freq_key in (Model.AttributeFrequency.ONCE, Model.AttributeFrequency.WORLD)
-                or full_key == "mujoco:equality_constraint_target"
+            if attr.reference_value_transformer is not None or freq_key in (
+                Model.AttributeFrequency.ONCE,
+                Model.AttributeFrequency.WORLD,
             ):
                 fallback_attributes[full_key] = attr
                 continue
@@ -6595,7 +6593,6 @@ class ModelBuilder:
 
             use_current_world = reference == Model.AttributeFrequency.WORLD
             value_offset = 0 if use_current_world else get_offset(reference)
-            is_equality_target_attr = full_key == "mujoco:equality_constraint_target"
             source_values = attr.values
             if attr.reference_value_transformer is not None:
                 # Remap all rows of this attribute in one call so the transformer
@@ -6629,34 +6626,9 @@ class ModelBuilder:
                     source_values = list(transformed)
                 needs_remap = False
             else:
-                needs_remap = value_offset != 0 or use_current_world or is_equality_target_attr
+                needs_remap = value_offset != 0 or use_current_world
 
             if needs_remap:
-
-                def transform_equality_target_value(entity_idx: int, value: Any) -> Any:
-                    try:
-                        target = int(value)
-                    except (TypeError, ValueError):
-                        return value
-                    if target < 0:
-                        return value
-
-                    target_kind_attr = builder.custom_attributes.get("mujoco:equality_constraint_target_kind")
-                    target_kind = 0
-                    if (
-                        target_kind_attr is not None
-                        and target_kind_attr.values
-                        and entity_idx < len(target_kind_attr.values)
-                        and target_kind_attr.values[entity_idx] is not None
-                    ):
-                        try:
-                            target_kind = int(target_kind_attr.values[entity_idx])
-                        except (TypeError, ValueError):
-                            target_kind = 0
-
-                    if target_kind == 1:
-                        return target + entity_offsets["joint"]
-                    return value
 
                 def transform_value(
                     value: Any,
@@ -6690,10 +6662,7 @@ class ModelBuilder:
                 def transform_enum_value(
                     entity_idx: int,
                     value: Any,
-                    is_equality_target: bool = is_equality_target_attr,
                 ) -> Any:
-                    if is_equality_target:
-                        return transform_equality_target_value(entity_idx, value)
                     return transform_value(value)
 
                 if value_offset and not self._custom_attribute_defaults_match(
@@ -7045,10 +7014,9 @@ class ModelBuilder:
             xform: Optional transform that places the copy. It moves the root bodies and
                 root joint frames, static shapes, particles, tetrahedral rest poses, and
                 free-root joint state and targets, and rotates their world-frame velocities.
-                It also moves the world-side ``mujoco:equality_constraint_anchor`` and
-                ``mujoco:equality_constraint_relpose`` frames of ``CONNECT`` and ``WELD``
-                equality constraints between a body and the world. Other world-frame data,
-                such as other custom attributes, is copied unchanged.
+                Custom attributes are copied unchanged unless they place world-frame data
+                themselves through :attr:`CustomAttribute.merge_handler`, as MuJoCo
+                equality constraints between a body and the world do.
             label_prefix: Optional prefix prepended to all entity labels
                 from the source builder. Labels are joined with ``/``
                 (e.g., ``"left/panda/base_link"``).
@@ -7373,7 +7341,7 @@ class ModelBuilder:
             self.shape_material_friction_mode[shape] = row.friction_mode
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
-                self._add_joint_collision_filter_pairs(shape, body)
+                self._add_shape_filter_pairs(shape, body)
         self._body_variants[body] = _BodyVariants(variant_set, row_start, initial, material_ids)
 
     def _shape_row_attributes(self) -> list[str]:
@@ -7689,14 +7657,7 @@ class ModelBuilder:
         self.joint_constraint_count += cts_count
 
         if collision_filter_parent:
-            for child_shape in self.body_shapes[child]:
-                if not self._shape_filters_parent(child_shape):
-                    continue
-                world = self.shape_world[child_shape] if parent == -1 else -1
-                for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape, world):
-                        continue
-                    self.add_shape_collision_filter_pair(parent_shape, child_shape)
+            self._filter_body_shapes(parent, child)
 
         joint_index = self.joint_count - 1
         if joint_type == JointType.ROD:
@@ -9124,6 +9085,7 @@ class ModelBuilder:
                 and (j in joints_to_keep or self.joint_label[j] in joints_to_keep)
             }
 
+        declared_loop_joints = self._custom_loop_joint_mask()
         articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
         articulated_parents = {self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
         # An articulation may start at a body connected to world by a standalone
@@ -9133,29 +9095,20 @@ class ModelBuilder:
             for j in range(self.joint_count)
             if self.joint_parent[j] == -1
             and self.joint_type[j] != JointType.FIXED
+            and (declared_loop_joints is None or not declared_loop_joints[j])
             and self.joint_child[j] in articulated_parents
             and self.joint_child[j] not in articulated_children
         }
         # A standalone FIXED joint to a body with a tree joint can close a loop.
         # Warn because collapse may merge across it or drop it, opening the loop.
-        # A converted MuJoCo weld keeps its equality row, which SolverMuJoCo enforces and SolverSteel rejects once
-        # collapsing drops the joint (target kind 1 is a joint).
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        equality_joints = set()
-        if target_kind_attr is not None and target_attr is not None and target_attr.values:
-            for eq_idx, target in enumerate(target_attr.values):
-                kinds = target_kind_attr.values
-                if target is not None and kinds and eq_idx < len(kinds) and kinds[eq_idx] is not None:
-                    if int(kinds[eq_idx]) == 1:
-                        equality_joints.add(int(target))
+        # Custom attributes handle removed loop joints in their collapse handlers.
         loop_welds = [
             j
             for j in range(self.joint_count)
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
             and j not in kept_fixed
-            and j not in equality_joints
+            and (declared_loop_joints is None or not declared_loop_joints[j])
             and (self.joint_child[j] in articulated_children or self.joint_child[j] in standalone_roots)
         ]
         if loop_welds:
@@ -9206,10 +9159,9 @@ class ModelBuilder:
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
             child = self.joint_child[i]
-            is_loop_equality_fixed = (
-                i in equality_joints and self.joint_type[i] == JointType.FIXED and self.joint_articulation[i] < 0
-            )
-            if is_loop_equality_fixed and i not in kept_fixed:
+            standalone = self.joint_articulation[i] < 0
+            declared_loop = standalone and declared_loop_joints is not None and declared_loop_joints[i]
+            if declared_loop and self.joint_type[i] == JointType.FIXED and i not in kept_fixed:
                 continue
 
             q_start = self.joint_q_start[i]
@@ -9269,10 +9221,11 @@ class ModelBuilder:
                     }
                 )
 
-            # A standalone world joint can enter an articulation at its root,
-            # but must not displace an articulated joint at the chain's tip.
-            standalone = self.joint_articulation[i] < 0
-            if parent == -1:
+            # Declared loops never place a body. Otherwise a standalone world
+            # joint can enter an articulation at its root but not at its tip.
+            if declared_loop:
+                defer = True
+            elif parent == -1:
                 defer = standalone and child in articulated_children
             else:
                 defer = standalone and child in articulated_bodies and self.joint_type[i] != JointType.FIXED
@@ -9282,7 +9235,7 @@ class ModelBuilder:
                 loop_neighbors.setdefault(parent, set()).add(child)
                 loop_neighbors.setdefault(child, set()).add(parent)
 
-            if defer or is_loop_equality_fixed:
+            if defer:
                 deferred_loops.append(data)
             else:
                 body_children[parent].append(child)
@@ -9292,16 +9245,8 @@ class ModelBuilder:
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
-        # Preserve body frames still required by constraints when collapsing into world.
-        for body1, body2 in zip(
-            self._eq_list("equality_constraint_body1"),
-            self._eq_list("equality_constraint_body2"),
-            strict=False,
-        ):
-            if body1 >= 0:
-                bodies_requiring_body_frame.add(body1)
-            if body2 >= 0:
-                bodies_requiring_body_frame.add(body2)
+        # Preserve body frames required by custom attributes as well as loop joints.
+        bodies_requiring_body_frame.update(self._custom_attribute_preserved_bodies(original_counts))
 
         # A particle-body attachment needs a surviving body to anchor to and to receive the
         # reaction force, so its body must not be merged into the world.
@@ -9764,37 +9709,58 @@ class ModelBuilder:
         self._curve_joint_start = [record[4] for record in curve_records]
         self._curve_joint_end = [record[5] for record in curve_records]
 
-        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+        def map_reference_indices(value: Any, remap_index: Callable[[int, Any], Any]) -> Any:
+            """Apply ``remap_index(index, leaf)`` to every integer index in a reference value."""
             if isinstance(value, bool):
                 return value
             if isinstance(value, list):
-                return [remap_object_reference(v, remap) for v in value]
+                return [map_reference_indices(v, remap_index) for v in value]
             if isinstance(value, tuple):
-                return tuple(remap_object_reference(v, remap) for v in value)
+                return tuple(map_reference_indices(v, remap_index) for v in value)
             if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.integer):
                 transformed = value.copy()
                 for index in np.ndindex(value.shape):
-                    transformed[index] = remap_object_reference(value[index], remap)
+                    transformed[index] = map_reference_indices(value[index], remap_index)
                 return transformed
             value_type = type(value)
             if wp.types.type_is_vector(value_type) and wp.types.type_is_int(value_type._wp_scalar_type_):
-                return value_type(*(remap_object_reference(v, remap) for v in value))
+                return value_type(*(map_reference_indices(v, remap_index) for v in value))
             # Covers Python int as well as Warp scalar integer types (wp.int32 etc.),
             # whose default `dtype(0)` instances are not Python ints.
             try:
                 idx = int(value)
             except (TypeError, ValueError):
                 return value
-            return remap.get(idx, -1) if idx >= 0 else value
+            return remap_index(idx, value)
 
+        def remap_object_reference(value: Any, remap: dict[int, int]) -> Any:
+            return map_reference_indices(value, lambda idx, leaf: remap.get(idx, -1) if idx >= 0 else leaf)
+
+        # Body references follow merges: a reference to a body that was merged into its parent
+        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
+        # Negative values are sentinels and stay unchanged.
+        def remap_body_index(idx: int, leaf: Any) -> Any:
+            if idx in body_remap or idx in body_merged_parent:
+                return remap_body_frame(idx)[0]
+            return leaf
+
+        def remap_joint_index(idx: int, leaf: Any) -> Any:
+            return leaf if idx < 0 else joint_remap.get(idx, -1)
+
+        reference_remaps = {
+            Model.AttributeFrequency.ARTICULATION: lambda value: remap_object_reference(value, articulation_remap),
+            Model.AttributeFrequency.CURVE: lambda value: remap_object_reference(value, curve_remap),
+            Model.AttributeFrequency.BODY: lambda value: map_reference_indices(value, remap_body_index),
+            Model.AttributeFrequency.JOINT: lambda value: map_reference_indices(value, remap_joint_index),
+        }
         object_remaps = {
             Model.AttributeFrequency.ARTICULATION: articulation_remap,
             Model.AttributeFrequency.CURVE: curve_remap,
         }
         for custom_attr in self.custom_attributes.values():
-            remap = object_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
-            if remap is None or self._custom_attribute_defaults_match(
-                remap_object_reference(custom_attr.default, remap), custom_attr.default
+            remap_reference = reference_remaps.get(Model._normalize_attribute_reference(custom_attr.references))
+            if remap_reference is None or self._custom_attribute_defaults_match(
+                remap_reference(custom_attr.default), custom_attr.default
             ):
                 continue
             # Fill old rows before their indices change; leave defaults for future rows alone.
@@ -9950,126 +9916,6 @@ class ModelBuilder:
                 merge_xform, axis_to_vec3(self.tendon_guide_axis[guide_idx])
             )
 
-        # Remap equality constraint body/joint indices and transform anchors for merged bodies.
-        # Import locally to avoid a cycle while the public simulation package initializes.
-        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
-
-        # Each ``*_values`` is the ``list`` backing the string-frequency CustomAttribute. These
-        # lists are sparse: ``add_custom_values`` only populates the fields that were supplied,
-        # so an omitted optional field can be ``None``, shorter than the row count, or absent
-        # entirely. Reads go through ``_at`` (default fallback), and writes pad the list to the
-        # row index before assignment.
-        body1_attr = self._eq_attr("equality_constraint_body1")
-        body2_attr = self._eq_attr("equality_constraint_body2")
-        type_attr = self._eq_attr("equality_constraint_type")
-        anchor_attr = self._eq_attr("equality_constraint_anchor")
-        relpose_attr = self._eq_attr("equality_constraint_relpose")
-        joint1_attr = self._eq_attr("equality_constraint_joint1")
-        joint2_attr = self._eq_attr("equality_constraint_joint2")
-        enabled_attr = self._eq_attr("equality_constraint_enabled")
-        body1_values = body1_attr.values or []
-        body2_values = body2_attr.values or []
-        type_values = type_attr.values or []
-        if anchor_attr.values is None:
-            anchor_attr.values = []
-        anchor_values = anchor_attr.values
-        if relpose_attr.values is None:
-            relpose_attr.values = []
-        relpose_values = relpose_attr.values
-        joint1_values = joint1_attr.values or []
-        joint2_values = joint2_attr.values or []
-        if enabled_attr.values is None:
-            enabled_attr.values = []
-        enabled_values = enabled_attr.values
-
-        def _at(values: list, idx: int, default: Any) -> Any:
-            if idx >= len(values):
-                return default
-            return default if values[idx] is None else values[idx]
-
-        # Body/joint index remapping for body1/body2/joint1/joint2 is handled generically below
-        # via the ``references`` field. Here we only apply the MuJoCo-specific fixups that depend
-        # on the original indices: anchor/relpose frame transforms when a referenced body was
-        # merged into its parent, and disabling rows whose joint reference was removed.
-        for i in range(self._equality_constraint_count):
-            old_body1 = _at(body1_values, i, body1_attr.default)
-            old_body2 = _at(body2_values, i, body2_attr.default)
-            constraint_type = _at(type_values, i, type_attr.default)
-
-            # Transform anchor/relpose from merged body's frame to parent body's frame
-            if old_body1 in body_merged_parent:
-                _, merge_xform = remap_body_frame(old_body1)
-                if constraint_type == EqType.CONNECT:
-                    anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
-                    while len(anchor_values) <= i:
-                        anchor_values.append(None)
-                    anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                if constraint_type == EqType.WELD:
-                    relpose = _at(relpose_values, i, relpose_attr.default)
-                    while len(relpose_values) <= i:
-                        relpose_values.append(None)
-                    relpose_values[i] = merge_xform * relpose
-
-            if old_body2 in body_merged_parent and constraint_type == EqType.WELD:
-                _, merge_xform = remap_body_frame(old_body2)
-                anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
-                relpose = _at(relpose_values, i, relpose_attr.default)
-                while len(anchor_values) <= i:
-                    anchor_values.append(None)
-                while len(relpose_values) <= i:
-                    relpose_values.append(None)
-                anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                # relpose.p is the anchor's held position in body1's frame, which body2's merge leaves in
-                # place; only body2's orientation relative to body1 picks up the merge.
-                relpose_values[i] = wp.transform(
-                    wp.transform_get_translation(relpose),
-                    wp.transform_get_rotation(relpose) * wp.quat_inverse(wp.transform_get_rotation(merge_xform)),
-                )
-
-            old_joint1 = _at(joint1_values, i, joint1_attr.default)
-            old_joint2 = _at(joint2_values, i, joint2_attr.default)
-
-            # Negative joints are "no joint" sentinels, as in the solver; only removed joints disable a row.
-            if old_joint1 >= 0 and old_joint1 not in joint_remap:
-                if verbose:
-                    logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint1)
-                while len(enabled_values) <= i:
-                    enabled_values.append(None)
-                enabled_values[i] = False
-
-            if old_joint2 >= 0 and old_joint2 not in joint_remap:
-                if verbose:
-                    logger.warning("Equality constraint references removed joint %s, disabling constraint", old_joint2)
-                while len(enabled_values) <= i:
-                    enabled_values.append(None)
-                enabled_values[i] = False
-
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        if target_kind_attr is not None and target_attr is not None and target_attr.values:
-            for eq_idx in range(len(target_attr.values)):
-                target = target_attr.values[eq_idx]
-                if target is None:
-                    continue
-                target_kind_value = (
-                    target_kind_attr.values[eq_idx]
-                    if target_kind_attr.values and eq_idx < len(target_kind_attr.values)
-                    else None
-                )
-                try:
-                    target_kind = int(target_kind_value) if target_kind_value is not None else 0
-                    old_target = int(target)
-                except (TypeError, ValueError):
-                    continue
-                if old_target < 0:
-                    continue
-                if target_kind == 1:
-                    if old_target in joint_remap:
-                        target_attr.values[eq_idx] = joint_remap[old_target]
-                    else:
-                        target_attr.values[eq_idx] = -1
-                        target_kind_attr.values[eq_idx] = 0
-
         # Remap particle-body attachments onto the reindexed bodies. When the anchored body was
         # merged into its parent, the local anchor must be re-expressed in the surviving parent's
         # frame so the attachment keeps its world-space position.
@@ -10090,42 +9936,27 @@ class ModelBuilder:
             else:
                 self.camera_body[camera] = body_remap[old_body]
 
-        # Generic entity-reference remap for any custom attribute that points at bodies or joints
-        # (e.g. ``mujoco:equality_constraint_body1/joint1`` and MuJoCo tendon joint references).
-        # Body references follow merges: a reference to a body that was merged into its parent
-        # resolves to the surviving parent. Joint references to removed joints collapse to -1.
-        # Domain-specific fixups that need the original indices run above, before this rewrite.
-        def _remap_body_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx in body_remap or idx in body_merged_parent:
-                new_body, _ = remap_body_frame(idx)
-                return new_body
-            return value
+        # Attribute-specific fixups need the original body and joint indices, so they run before
+        # the generic reference rewrite below.
+        collapse_handlers = self._custom_attribute_handlers(self, "collapse_fixed_joints_handler")
+        if collapse_handlers:
+            handler_context = {
+                "body_remap": body_remap,
+                "joint_remap": joint_remap,
+                "articulation_remap": articulation_remap,
+                "body_merged_parent": body_merged_parent,
+                "body_merged_transform": body_merged_transform,
+                "verbose": verbose,
+            }
+            for handler in collapse_handlers:
+                handler(self, handler_context)
 
-        def _remap_joint_reference(value: Any) -> Any:
-            if value is None:
-                return value
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return value
-            if idx == -1:
-                return value
-            return joint_remap.get(idx, -1)
-
+        # Generic entity-reference remap for any custom attribute that points at bodies or joints.
         for custom_attr in self.custom_attributes.values():
             reference = Model._normalize_attribute_reference(custom_attr.references)
-            if reference == Model.AttributeFrequency.BODY:
-                remap_reference = _remap_body_reference
-            elif reference == Model.AttributeFrequency.JOINT:
-                remap_reference = _remap_joint_reference
-            else:
+            if reference not in (Model.AttributeFrequency.BODY, Model.AttributeFrequency.JOINT):
                 continue
+            remap_reference = reference_remaps[reference]
             if custom_attr.values is None:
                 continue
             if isinstance(custom_attr.values, dict):
@@ -10147,16 +9978,35 @@ class ModelBuilder:
             else:
                 self.joint_children[p].append((c, i))
 
+        # Body filter pairs follow merged bodies; pairs that end up on one body or the world, or lose a
+        # body the traversal dropped, go away.
+        body_filter_pairs = set()
+        for body, partners in self._body_filter_partners.items():
+            for partner in partners:
+                if not all(b in body_remap or b in body_merged_parent for b in (body, partner)):
+                    continue
+                new_a, new_b = (remap_body_frame(b)[0] for b in (body, partner))
+                if new_a >= 0 and new_b >= 0 and new_a != new_b:
+                    body_filter_pairs.add((min(new_a, new_b), max(new_a, new_b)))
+        self._body_filter_partners.clear()
+        for body_a, body_b in sorted(body_filter_pairs):
+            self._body_filter_partners.setdefault(body_a, []).append(body_b)
+            self._body_filter_partners.setdefault(body_b, []).append(body_a)
+
         # Merging moves shapes onto a surviving body and re-parents the joints below the removed
         # bodies, so the direct pairs that add_joint() and add_shape() added no longer cover every
-        # pair of bodies a filtering joint now connects. Complete them for the joints touching a
-        # body that absorbed others; bodies merged into the world filter nothing, as in MuJoCo.
+        # pair of bodies a filtering joint or body filter pair now connects. Complete them for the
+        # pairs touching a body that absorbed others; bodies merged into the world filter nothing,
+        # as in MuJoCo.
         merge_targets = {body_remap[target] for target in body_merged_parent.values() if target >= 0}
         if merge_targets:
             filter_pairs = set(self._shape_collision_filter_pairs)
-            for joint, (parent, child) in enumerate(zip(self.joint_parent, self.joint_child, strict=True)):
-                if parent < 0 or not self.joint_collision_filter_parent[joint]:
-                    continue
+            joint_pairs = [
+                (parent, child)
+                for joint, (parent, child) in enumerate(zip(self.joint_parent, self.joint_child, strict=True))
+                if parent >= 0 and self.joint_collision_filter_parent[joint]
+            ]
+            for parent, child in joint_pairs + sorted(body_filter_pairs):
                 if parent not in merge_targets and child not in merge_targets:
                     continue
                 for parent_shape in self.body_shapes[parent]:
@@ -10427,7 +10277,7 @@ class ModelBuilder:
         self.shape_collision_filter_parent.append(cfg.collision_filter_parent)
 
         if cfg.has_shape_collision and cfg.collision_filter_parent:
-            self._add_joint_collision_filter_pairs(shape, body)
+            self._add_shape_filter_pairs(shape, body)
 
         if shape_mass_props is not None:
             m, c, inertia = shape_mass_props
@@ -10444,8 +10294,8 @@ class ModelBuilder:
 
         return shape
 
-    def _add_joint_collision_filter_pairs(self, shape: int, body: int) -> None:
-        """Filter a shape against the shapes of bodies joined to ``body`` by filtering joints.
+    def _add_shape_filter_pairs(self, shape: int, body: int) -> None:
+        """Filter a shape against the shapes of bodies joined to ``body`` by filtering joints or body filter pairs.
 
         Shapes that do not collide or opted out of parent filtering (see
         :meth:`_shape_filters_parent`) are skipped on both sides.
@@ -10468,6 +10318,10 @@ class ModelBuilder:
                 if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
+        for partner in self._body_filter_partners.get(body, ()):
+            for partner_shape in self.body_shapes[partner]:
+                if self._shape_filters_parent(partner_shape):
+                    self.add_shape_collision_filter_pair(shape, partner_shape)
 
     def add_shape_plane(
         self,
@@ -15419,6 +15273,7 @@ class ModelBuilder:
         using vectorized numpy operations for efficiency:
 
         - Body references: shape_body, joint_parent, joint_child
+        - Material references: shape_material_id
         - Custom attribute references to bodies, joints, shapes, articulations, and particles
         - Particle references: spring, triangle, edge, and tetrahedron connectivity
         - Self-referential joints: joint_parent[i] != joint_child[i]
@@ -15468,6 +15323,20 @@ class ModelBuilder:
                 raise ValueError(
                     f"Invalid body reference in shape_body: shape {idx} ('{shape_label}') references body {shape_body[idx]}, "
                     f"but valid range is [-1, {body_count - 1}] (body_count={body_count})."
+                )
+
+        # Validate shape_material_id references: must be -1 or an ID returned by add_material()
+        if self._shape_material_id is not None:
+            material_count = len(self._material_names)
+            shape_material_id = np.array(self._shape_material_id, dtype=np.int64)
+            invalid_mask = (shape_material_id < -1) | (shape_material_id >= material_count)
+            if np.any(invalid_mask):
+                idx = np.where(invalid_mask)[0][0]
+                shape_label = self.shape_label[idx] or f"shape_{idx}"
+                raise ValueError(
+                    f"Invalid material reference in shape_material_id: shape {idx} ('{shape_label}') references "
+                    f"material {shape_material_id[idx]}, but valid range is [-1, {material_count - 1}] "
+                    f"(material_count={material_count}). Use an ID returned by add_material()."
                 )
 
         # Validate joint_parent references: must be in [-1, body_count-1]
@@ -16567,8 +16436,8 @@ class ModelBuilder:
                 Skipped checks include finiteness, symmetry,
                 positive-definiteness, bounds, and triangle-inequality checks. Does not undo earlier importer
                 processing, shape mass computation, or fixed-joint merging. Default is False.
-            skip_validation_structure: If True, skips validation of structural invariants (body/joint references,
-                particle topology, array lengths, monotonicity). Default is False.
+            skip_validation_structure: If True, skips validation of structural invariants (body/joint/material
+                references, particle topology, array lengths, monotonicity). Default is False.
             skip_validation_joint_ordering: If True, skips validation of DFS topological joint ordering within
                 articulations. Default is True (opt-in) because this check has O(n log n) complexity.
 
@@ -18266,33 +18135,54 @@ class ModelBuilder:
                 )
             yield (shape_a, shape_b) if shape_a <= shape_b else (shape_b, shape_a)
 
-    def _equality_loop_joint_mask(self) -> np.ndarray | None:
-        """Mask of the joints that imported MuJoCo equality constraints target, ``None`` without any.
+    def _custom_loop_joint_mask(self) -> np.ndarray | None:
+        """Mask of the joints that custom attributes declare as loop closures, ``None`` without any.
 
-        Such joints (MJCF equality welds and connects imported as loop joints) never place a body;
-        see :func:`~newton._src.utils.topology.tree_joint_mask`. The mask comes from
-        :func:`~newton._src.solvers.mujoco.equality.equality_loop_joint_mask`, which
-        :class:`~newton.solvers.SolverMuJoCo` applies to the finalized rows.
+        Such joints never place a body; see :attr:`CustomAttribute.loop_joint_resolver` and
+        :func:`~newton._src.utils.topology.tree_joint_mask`.
         """
-        target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
-        target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
-        if target_kind_attr is None or target_attr is None or not target_attr.values:
-            return None
-        from ..solvers.mujoco.equality import equality_loop_joint_mask  # noqa: PLC0415
+        mask = None
+        for resolver in self._custom_attribute_handlers(self, "loop_joint_resolver"):
+            joints = np.fromiter((int(joint) for joint in resolver(self)), dtype=np.int64)
+            if len(joints) == 0:
+                continue
+            if np.any((joints < 0) | (joints >= self.joint_count)):
+                raise ValueError(
+                    f"loop_joint_resolver returned joint indices outside [0, {self.joint_count}): "
+                    f"{joints[(joints < 0) | (joints >= self.joint_count)].tolist()}"
+                )
+            if mask is None:
+                mask = np.zeros(self.joint_count, dtype=bool)
+            mask[joints] = True
+        return mask
 
-        kinds = target_kind_attr.values or {}
-        if not isinstance(kinds, dict):
-            kinds = dict(enumerate(kinds))
-        targets = target_attr.values
-        if not isinstance(targets, dict):
-            targets = dict(enumerate(targets))
-        rows = [row for row, target in targets.items() if target is not None]
-        kind_default = target_kind_attr.default
-        return equality_loop_joint_mask(
-            [kind_default if kinds.get(row) is None else kinds[row] for row in rows],
-            [targets[row] for row in rows],
-            self.joint_count,
-        )
+    def _custom_attribute_preserved_bodies(self, counts: dict[str, int]) -> set[int]:
+        """Bodies referenced by custom attributes that set :attr:`CustomAttribute.preserve_referenced_bodies`.
+
+        Args:
+            counts: Row counts of the built-in frequencies, keyed like :meth:`_builder_merge_counts`.
+        """
+        bodies: set[int] = set()
+        for attribute in self.custom_attributes.values():
+            if not attribute.preserve_referenced_bodies:
+                continue
+            count = self._custom_attribute_row_count(attribute, counts)
+            rows = []
+            if count > 0:
+                values = attribute._values_with_defaults(count)
+                rows = values[:count] if isinstance(values, list) else [values[row] for row in range(count)]
+            if attribute.frequency == Model.AttributeFrequency.WORLD:
+                # The global row ``-1`` of a WORLD attribute can reference a body too.
+                stored = attribute.values
+                rows.append(stored.get(-1, attribute.default) if isinstance(stored, dict) else attribute.default)
+            if not rows:
+                continue
+            try:
+                indices = np.asarray(rows, dtype=np.int64).ravel()
+            except (TypeError, ValueError):
+                continue
+            bodies.update(indices[indices >= 0].tolist())
+        return bodies
 
     def _weld_group_filter_pairs(self) -> np.ndarray:
         """Shape pairs that filtering tree joints add between weld groups, shape [pair_count, 2].
@@ -18305,8 +18195,9 @@ class ModelBuilder:
         keep colliding, and a joint below one of them filters that side alone. Tree joints come
         from :func:`~newton._src.utils.topology.tree_joint_mask`, shared with
         :class:`~newton.solvers.SolverMuJoCo`: the joints of articulations and the first world
-        joint of every other body, never a joint an imported MuJoCo equality constraint targets.
-        Loop-closure joints (MJCF equality welds among them) neither weld nor expand, they keep
+        joint of every other body, never a joint that a custom attribute declares a loop closure
+        through :attr:`CustomAttribute.loop_joint_resolver` (such as the loop joints of imported
+        MuJoCo equality constraints). Loop-closure joints neither weld nor expand, they keep
         their direct pair. Bodies welded to the world form no group, as in MuJoCo, so a joint
         below one of them filters that body alone. Shapes whose
         :attr:`ShapeConfig.collision_filter_parent` is ``False`` take no part.
@@ -18326,7 +18217,7 @@ class ModelBuilder:
         joint_type = np.asarray(self.joint_type, dtype=np.int64)
         dof_count = np.asarray(self.joint_dof_dim, dtype=np.int64).reshape(-1, 2).sum(axis=1)
         is_tree = tree_joint_mask(
-            joint_parent, joint_child, self.joint_articulation, body_count, self._equality_loop_joint_mask()
+            joint_parent, joint_child, self.joint_articulation, body_count, self._custom_loop_joint_mask()
         )
         joint_filters = np.asarray(self.joint_collision_filter_parent, dtype=bool)
         is_weld = is_tree & ((joint_type == JointType.FIXED) | (dof_count == 0))

@@ -26,6 +26,7 @@ from newton._src.geometry.kernels import (
 )
 from newton._src.geometry.narrow_phase import _PipelineNarrowPhase
 from newton._src.geometry.sdf_contact import (
+    MESH_SDF_CLUSTER_MIN_EDGES,
     compute_mesh_boundary_flags,
     sample_sdf_grad_using_mesh,
     sample_sdf_using_mesh,
@@ -2025,11 +2026,157 @@ add_function_test(
 )
 
 
+def test_body_active(test, device):
+    """Exclude inactive bodies for one call without changing the model or replaying stale contacts."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for x in (0.0, 0.2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.25)
+    model = builder.finalize(device=device)
+    state = model.state()
+    groups = model.shape_collision_group.numpy().copy()
+    active = wp.ones(2, dtype=int, device=device)
+    for mode in ("explicit", "nxn", "sap", "tree"):
+        with test.subTest(mode=mode):
+            pipe = newton.CollisionPipeline(model, broad_phase=mode)
+            contacts = pipe.contacts()
+            pipe.collide(state, contacts)
+            if wp.get_device(device).is_cuda:
+                with wp.ScopedCapture(device=device) as capture:
+                    pipe.collide(state, contacts, body_active=active)
+                # Mask scratch must be usable before the graph's first replay.
+                active.zero_()
+                pipe.collide(state, contacts, body_active=active)
+                test.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
+            for mask, count in (((0, 1), 1), ((0, 0), 0), ((1, 1), 3)):
+                active.assign(np.array(mask, dtype=np.int32))
+                if wp.get_device(device).is_cuda:
+                    wp.capture_launch(capture.graph)
+                else:
+                    pipe.collide(state, contacts, body_active=active)
+                test.assertEqual(pipe.broad_phase_pair_count.numpy()[0], count)
+                test.assertEqual(contacts.rigid_contact_count.numpy()[0], count)
+                np.testing.assert_array_equal(model.shape_collision_group.numpy(), groups)
+            active.zero_()
+            pipe.collide(state, contacts)
+            test.assertEqual(contacts.rigid_contact_count.numpy()[0], 3)
+            active.fill_(1)
+    with test.assertRaisesRegex(ValueError, "body_active"):
+        pipe.collide(state, contacts, body_active=active[:1])
+
+
+add_function_test(TestCollisionPipelineFilterPairs, "test_body_active", test_body_active, devices=get_test_devices())
+
+
+def test_tree_exclusion_ranges(test, device):
+    """Keep the implicit tree's per-shape exclusion ranges safe when a captured filter list changes."""
+    builder = newton.ModelBuilder()
+    for _ in range(5):
+        builder.add_shape_sphere(builder.add_body(), radius=0.25)
+    for a, b in ((0, 1), (2, 3), (2, 4)):
+        builder.add_shape_collision_filter_pair(a, b)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipe = newton.CollisionPipeline(model, broad_phase="tree")
+    contacts = pipe.contacts()
+    np.testing.assert_array_equal(pipe.broad_phase.exclusion_offsets.numpy(), [0, 1, 1, 3, 3, 3])
+    pipe.collide(state, contacts)
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            pipe.collide(state, contacts)
+    all_pairs = {(i, j) for i in range(5) for j in range(i + 1, 5)}
+    for excluded in (((0, 1), (2, 3), (2, 4)), ((0, 3), (1, 4), (3, 4)), ((1, 2), (1, 3), (1, 4))):
+        pipe.shape_pairs_excluded.assign(np.asarray(excluded, dtype=np.int32))
+        if wp.get_device(device).is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            pipe.collide(state, contacts)
+        n = int(pipe.broad_phase_pair_count.numpy()[0])
+        pairs = sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+        test.assertEqual(pairs, sorted(all_pairs.difference(excluded)))
+
+    # A shorter active prefix can end inside a different shape's original range.
+    pipe.shape_pairs_excluded_count = 1
+    pipe.collide(state, contacts)
+    n = int(pipe.broad_phase_pair_count.numpy()[0])
+    pairs = sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+    test.assertEqual(pairs, sorted(all_pairs.difference({(1, 2)})))
+
+
+def test_tree_replay(test, device):
+    """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
+    b = newton.ModelBuilder()
+    b.add_ground_plane()
+    for world in range(2):
+        b.begin_world()
+        # Exercise both ID orders for dynamic-kinematic pairs and a static ground.
+        for i in range(3):
+            x = (0.6 if world == 0 else 0.2) * i
+            body = b.add_body(
+                xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()),
+                is_kinematic=world == 1 and i != 1,
+            )
+            b.add_shape_sphere(body, radius=0.25)
+        b.end_world()
+    b.add_shape_collision_filter_pair(0, 2)
+    m = b.finalize(device=device)
+    state = m.state()
+    pipelines = [
+        newton.CollisionPipeline(
+            m, broad_phase=mode, speculative_contact_gap_max=0.5, include_static_kinematic_pairs=include
+        )
+        for include in (False, True)
+        for mode in ("nxn", "tree")
+    ]
+    streams = [pipe.contacts() for pipe in pipelines]
+
+    def collide():
+        for pipe, contacts in zip(pipelines, streams, strict=True):
+            pipe.collide(state, contacts, dt=0.1)
+
+    def pairs(pipe):
+        n = int(pipe.broad_phase_pair_count.numpy()[0])
+        return sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+
+    collide()
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            collide()
+    q = state.body_q.numpy()
+    v = state.body_qd.numpy()
+    groups = m.shape_collision_group.numpy()
+    for x, velocity, group in ((0.0, 0.0, 1), (0.0, 1.0, 1), (0.5, 0.0, 0), (0.5, 0.0, 1), (8.0, 0.0, 1)):
+        q[0, 0] = x
+        v[0, 0] = velocity
+        v[1, 0] = -velocity
+        groups[1] = group
+        state.body_q.assign(q)
+        state.body_qd.assign(v)
+        m.shape_collision_group.assign(groups)
+        if wp.get_device(device).is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            collide()
+        for j in (0, 2):
+            test.assertEqual(pairs(pipelines[j]), pairs(pipelines[j + 1]))
+            test.assertEqual(streams[j].rigid_contact_count.numpy()[0], streams[j + 1].rigid_contact_count.numpy()[0])
+
+
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_tree_exclusion_ranges",
+    test_tree_exclusion_ranges,
+    devices=get_test_devices(),
+)
+add_function_test(TestCollisionPipelineFilterPairs, "test_tree_replay", test_tree_replay, devices=get_test_devices())
+
+
 def test_collision_filter_consistent_across_broadphases(test, device):
     """Verify that all broad phase modes produce the same contact pairs when collision filtering is applied.
 
     Creates three overlapping spheres and excludes one pair, then checks that
-    EXPLICIT, NXN, and SAP all report exactly the same set of contacting shape pairs.
+    all broad phases report exactly the same set of contacting shape pairs.
     """
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2072,7 +2219,6 @@ def test_collision_filter_consistent_across_broadphases(test, device):
         for name, pairs in [("EXPLICIT", pairs_explicit), ("NXN", pairs_nxn), ("SAP", pairs_sap)]:
             test.assertNotIn(excluded, pairs, f"Excluded pair {excluded} must not appear in {name} contacts")
 
-        # All three broad phases must report the same set of contacting pairs
         test.assertEqual(pairs_explicit, pairs_nxn, "EXPLICIT and NXN should produce the same contact pairs")
         test.assertEqual(pairs_explicit, pairs_sap, "EXPLICIT and SAP should produce the same contact pairs")
 
@@ -5635,6 +5781,45 @@ def test_dynamic_shape_scale_graph_replay_matches_rebuild(test, device):
     test.assertFalse(np.array_equal(points, initial_points))
 
 
+def test_mesh_edge_cluster_replay(test, device):
+    """Culling consecutive edge groups must preserve contacts across mesh and block boundaries."""
+    sphere = newton.Mesh.create_sphere(1.0, num_latitudes=64, num_longitudes=96, compute_inertia=False)
+    box = newton.Mesh.create_box(0.12, 0.12, 0.12)
+    for mesh in (box, sphere):
+        mesh.build_sdf(max_resolution=32, device=device, edge_lower_angle_threshold_rad=0.0)
+
+    builder = newton.ModelBuilder()
+    # The box offsets the sphere's first edge within the packed cluster.
+    body = builder.add_body(xform=wp.transform((1.24, 0.0, 0.0), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=box)
+    builder.add_shape_mesh(-1, mesh=sphere, scale=(1.2, 1.0, 0.9))
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, dynamic_shape_scale=True)
+    phase = pipeline.narrow_phase
+    test.assertIsNotNone(phase._edge_cluster_bounds)
+    # Force more than one window per block with a partial cluster at their boundary.
+    phase.num_mesh_mesh_blocks = 2
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+
+    # The graph retains the original bounds. Eager collision walks every edge.
+    block_count = int(phase.mesh_mesh_block_offsets.numpy()[1])
+    test.assertEqual(block_count, 2)
+    test.assertGreater(int(model._shape_edge_range.numpy()[1, 1]), block_count * MESH_SDF_CLUSTER_MIN_EDGES)
+    with mock.patch.object(phase, "_edge_cluster_bounds", None):
+        for scale in (1.2, 1.16):
+            model.shape_scale.assign(np.array([[1.0, 1.0, 1.0], [scale, 1.0, 0.9]], dtype=np.float32))
+            wp.capture_launch(capture.graph)
+            actual = _sorted_contact_points(contacts)
+            pipeline.collide(state, contacts)
+            expected = _sorted_contact_points(contacts)
+            test.assertGreater(len(expected), 0)
+            np.testing.assert_array_equal(actual, expected)
+
+
 def test_packed_mesh_edges_use_mesh_coordinates(test, device):
     """Read caller-packed edges in unscaled mesh coordinates, matching edges read from the mesh."""
     scale = np.array((2.0, 1.6, 1.8), dtype=np.float32)
@@ -5734,6 +5919,12 @@ add_function_test(
     TestDeterministicPipeline,
     "test_dynamic_shape_scale_graph_replay_matches_rebuild",
     test_dynamic_shape_scale_graph_replay_matches_rebuild,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestDeterministicPipeline,
+    "test_mesh_edge_cluster_replay",
+    test_mesh_edge_cluster_replay,
     devices=get_cuda_test_devices(),
 )
 add_function_test(
@@ -7349,6 +7540,43 @@ def test_full_surface_contact_order(test, device):
     test.assertLess(check_order(), initial_count)
 
 
+def test_full_surface_backward_preserves_contacts(test, device):
+    """Keep edge and face records fixed when differentiating through collision detection."""
+    builder = newton.ModelBuilder()
+    builder.add_shape_box(body=-1, hx=0.5, hy=0.5, hz=0.5)
+    builder.add_cloth_grid(
+        pos=wp.vec3(-0.1, -0.1, 0.45),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.2,
+        cell_y=0.2,
+        mass=0.1,
+    )
+    model = builder.finalize(device=device, requires_grad=True)
+    pipeline = newton.CollisionPipeline(
+        model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.1, soft_contact_max=64
+    )
+    state, contacts = model.state(), pipeline.contacts()
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
+
+    count = int(contacts.soft_contact_count.numpy()[0])
+    tids = contacts.soft_contact_tids.numpy().copy()
+    corners = contacts.soft_contact_indices.numpy()[:count]
+    test.assertTrue(np.any((corners[:, 1] >= 0) & (corners[:, 2] < 0)))
+    test.assertTrue(np.any(corners[:, 2] >= 0))
+
+    # Edge and face locations are frozen. Only seed those rows, leaving particle contacts alone.
+    seed = np.zeros((contacts.soft_contact_max, 3), dtype=np.float32)
+    seed[np.flatnonzero(corners[:, 1] >= 0)] = 1.0
+    tape.backward(grads={contacts.soft_contact_body_pos: wp.array(seed, dtype=wp.vec3, device=device)})
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), count)
+    np.testing.assert_array_equal(contacts.soft_contact_tids.numpy(), tids)
+    np.testing.assert_array_equal(state.particle_q.grad.numpy(), 0.0)
+
+
 def test_full_surface_replay_spans_candidate_space(test, device):
     """The pipeline sizes soft_contact_tids to the full particle+edge+face candidate space even when
     soft_contact_max is overridden smaller, so differentiable backward never loses a thread (E2)."""
@@ -7527,11 +7755,14 @@ def test_small_heightfield_between_deformable_vertices(test, device):
     )
     state = model.state()
     contacts = pipeline.contacts()
-    pipeline.collide(state, contacts)
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
     total = int(contacts.soft_contact_count.numpy()[0])
     test.assertGreater(total, 0)
     indices = contacts.soft_contact_indices.numpy()[:total]
     test.assertGreater(int(np.sum(indices[:, 1] >= 0)), 0)
+    tape.backward()
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), total)
 
     positions = state.particle_q.numpy()
     positions[:, 2] = 0.08
@@ -7625,6 +7856,7 @@ def test_full_surface_nonuniform_mesh_accurate_distance(test, device):
 for _name, _fn in (
     ("test_soft_contact_tids_decoupled_from_capacity", test_soft_contact_tids_decoupled_from_capacity),
     ("test_full_surface_contact_order", test_full_surface_contact_order),
+    ("test_full_surface_backward_preserves_contacts", test_full_surface_backward_preserves_contacts),
     ("test_full_surface_replay_spans_candidate_space", test_full_surface_replay_spans_candidate_space),
     ("test_collide_syncs_full_surface_marker", test_collide_syncs_full_surface_marker),
     ("test_full_surface_supports_finite_plane", test_full_surface_supports_finite_plane),

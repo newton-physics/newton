@@ -102,7 +102,7 @@ def _validate_primitive_sdf_inputs(
 #   centred-difference samples for the gradient. Far fewer texture fetches
 #   per query in principle; routes everything through the GPU's filter unit
 #   (8-bit fixed-point interpolation weights). Used by the mesh-SDF
-#   narrow phase, where the small extra jitter is absorbed by PGS.
+#   edge search. Accepted contacts use float32 interpolation for depth.
 #
 # Paired storage uses two-channel, ``LINEAR``-filtered textures: channel zero
 # stores the sample at X and channel one its +X neighbor. Scalar storage uses
@@ -832,20 +832,6 @@ def _texture_sdf_cell_radius(sdf: TextureSDFData, point: wp.vec3) -> float:
     if cell.start_slot >= SLOT_LINEAR:
         return sdf.voxel_radius * sdf.subgrid_size_f
     return sdf.voxel_radius
-
-
-@wp.func
-def _locate_cell_pair(sdf: TextureSDFData, f0: wp.vec3, f1: wp.vec3) -> tuple[_CellLookup, _CellLookup]:
-    """Resolve two cells while sharing a common subgrid-slot lookup."""
-    loc0 = _locate_cell_coords(sdf, f0)
-    loc1 = _locate_cell_coords(sdf, f1)
-    start_slot0 = sdf.subgrid_start_slots[loc0.x_base, loc0.y_base, loc0.z_base]
-    start_slot1 = start_slot0
-    if loc0.x_base != loc1.x_base or loc0.y_base != loc1.y_base or loc0.z_base != loc1.z_base:
-        start_slot1 = sdf.subgrid_start_slots[loc1.x_base, loc1.y_base, loc1.z_base]
-    loc0.start_slot = start_slot0
-    loc1.start_slot = start_slot1
-    return loc0, loc1
 
 
 @wp.func
@@ -1634,6 +1620,35 @@ def _texture_read_voxel_corners_scalar(sdf: TextureSDFData, ix: int, iy: int, iz
 
 
 @wp.func
+def _hardware_address(sdf: TextureSDFData, point: wp.vec3) -> tuple[wp.Texture3D, wp.vec3, bool]:
+    """Translate a clamped SDF point into coarse or packed texture coordinates."""
+    cells = wp.vec3(
+        float(sdf.coarse_texture.width - 1),
+        float(sdf.coarse_texture.height - 1),
+        float(sdf.coarse_texture.depth - 1),
+    )
+    f = wp.cw_mul(point - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    f = wp.min(wp.max(f, wp.vec3(0.0)), cells * sdf.subgrid_size_f)
+    # As in _locate_cell_coords, select the subgrid from the integer voxel.
+    voxel = wp.vec3i(f)
+    base = wp.min(wp.vec3i(wp.vec3(voxel) * sdf.fine_to_coarse), wp.vec3i(cells) - wp.vec3i(1))
+    slot = sdf.subgrid_start_slots[base[0], base[1], base[2]]
+    tex = sdf.coarse_texture
+    uvw = f * sdf.fine_to_coarse + wp.vec3(0.5)
+    if slot < SLOT_LINEAR:
+        block = wp.vec3(
+            float(slot & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(10)) & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(20)) & wp.uint32(0x3FF)),
+        )
+        tex = sdf.subgrid_texture
+        # Fold the integer texel offset and half-texel shift together before
+        # adding the fractional position, preserving a single rounding.
+        uvw = (block * sdf.subgrid_samples_f - wp.vec3(base) * sdf.subgrid_size_f + wp.vec3(0.5)) + f
+    return tex, uvw, slot < SLOT_LINEAR
+
+
+@wp.func
 def _texture_sample_pair(
     texture0: wp.Texture3D,
     uvw0: wp.vec3f,
@@ -1658,67 +1673,8 @@ def _texture_sample_sdf_hw_clamped_pair_variant(
 ) -> wp.vec2f:
     """Sample two already-clamped SDF positions while overlapping texture latency."""
 
-    f0 = wp.cw_mul(clamped0 - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    f1 = wp.cw_mul(clamped1 - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    loc0, loc1 = _locate_cell_pair(sdf, f0, f1)
-
-    texture0 = sdf.coarse_texture
-    texture1 = sdf.coarse_texture
-    uvw0 = wp.vec3f(0.0)
-    uvw1 = wp.vec3f(0.0)
-
-    if loc0.start_slot >= SLOT_LINEAR:
-        cx0 = float(loc0.x_base)
-        cy0 = float(loc0.y_base)
-        cz0 = float(loc0.z_base)
-        coarse_f0 = (
-            wp.vec3(float(loc0.ix) + loc0.tx, float(loc0.iy) + loc0.ty, float(loc0.iz) + loc0.tz) * sdf.fine_to_coarse
-        )
-        uvw0 = wp.vec3f(
-            cx0 + (coarse_f0[0] - cx0) + 0.5,
-            cy0 + (coarse_f0[1] - cy0) + 0.5,
-            cz0 + (coarse_f0[2] - cz0) + 0.5,
-        )
-    else:
-        texture0 = sdf.subgrid_texture
-        block_x0 = float(loc0.start_slot & wp.uint32(0x3FF))
-        block_y0 = float((loc0.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z0 = float((loc0.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx0 = float(loc0.ix) - float(loc0.x_base) * sdf.subgrid_size_f
-        ly0 = float(loc0.iy) - float(loc0.y_base) * sdf.subgrid_size_f
-        lz0 = float(loc0.iz) - float(loc0.z_base) * sdf.subgrid_size_f
-        uvw0 = wp.vec3f(
-            block_x0 * sdf.subgrid_samples_f + lx0 + 0.5 + loc0.tx,
-            block_y0 * sdf.subgrid_samples_f + ly0 + 0.5 + loc0.ty,
-            block_z0 * sdf.subgrid_samples_f + lz0 + 0.5 + loc0.tz,
-        )
-
-    if loc1.start_slot >= SLOT_LINEAR:
-        cx1 = float(loc1.x_base)
-        cy1 = float(loc1.y_base)
-        cz1 = float(loc1.z_base)
-        coarse_f1 = (
-            wp.vec3(float(loc1.ix) + loc1.tx, float(loc1.iy) + loc1.ty, float(loc1.iz) + loc1.tz) * sdf.fine_to_coarse
-        )
-        uvw1 = wp.vec3f(
-            cx1 + (coarse_f1[0] - cx1) + 0.5,
-            cy1 + (coarse_f1[1] - cy1) + 0.5,
-            cz1 + (coarse_f1[2] - cz1) + 0.5,
-        )
-    else:
-        texture1 = sdf.subgrid_texture
-        block_x1 = float(loc1.start_slot & wp.uint32(0x3FF))
-        block_y1 = float((loc1.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z1 = float((loc1.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx1 = float(loc1.ix) - float(loc1.x_base) * sdf.subgrid_size_f
-        ly1 = float(loc1.iy) - float(loc1.y_base) * sdf.subgrid_size_f
-        lz1 = float(loc1.iz) - float(loc1.z_base) * sdf.subgrid_size_f
-        uvw1 = wp.vec3f(
-            block_x1 * sdf.subgrid_samples_f + lx1 + 0.5 + loc1.tx,
-            block_y1 * sdf.subgrid_samples_f + ly1 + 0.5 + loc1.ty,
-            block_z1 * sdf.subgrid_samples_f + lz1 + 0.5 + loc1.tz,
-        )
-
+    texture0, uvw0, fine0 = _hardware_address(sdf, clamped0)
+    texture1, uvw1, fine1 = _hardware_address(sdf, clamped1)
     values = _texture_sample_pair(texture0, uvw0, texture1, uvw1, paired_samples)
     # Cover texture latency with the independent extrapolation roots.
     diff_mag0 = float(0.0)
@@ -1729,9 +1685,9 @@ def _texture_sample_sdf_hw_clamped_pair_variant(
         diff_mag1 = wp.sqrt(diff_sq1)
     value0 = values[0]
     value1 = values[1]
-    if loc0.start_slot < SLOT_LINEAR:
+    if fine0:
         value0 = value0 * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
-    if loc1.start_slot < SLOT_LINEAR:
+    if fine1:
         value1 = value1 * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
     return wp.vec2f(value0 + diff_mag0, value1 + diff_mag1)
 
@@ -1783,45 +1739,10 @@ def _texture_sample_sdf_hw_clamped_variant(
     paired_samples: bool,
 ) -> float:
     """Sample a hardware SDF from a point already clamped to its domain."""
-    f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    loc = _locate_cell(sdf, f)
-
-    sdf_val = float(0.0)
-
-    if loc.start_slot >= SLOT_LINEAR:
-        # ``cx + tx + 0.5`` lands at the centre of voxel (cx, cy, cz) and
-        # ``+tx`` walks toward (cx+1, ...). The HW filter returns the
-        # interpolated value in one fetch.
-        cx = float(loc.x_base)
-        cy = float(loc.y_base)
-        cz = float(loc.z_base)
-        coarse_f = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz) * sdf.fine_to_coarse
-        sdf_val = _texture_sample_sdf_x0(
-            sdf.coarse_texture,
-            wp.vec3f(
-                cx + (coarse_f[0] - cx) + 0.5,
-                cy + (coarse_f[1] - cy) + 0.5,
-                cz + (coarse_f[2] - cz) + 0.5,
-            ),
-            paired_samples,
-        )
-    else:
-        block_x = float(loc.start_slot & wp.uint32(0x3FF))
-        block_y = float((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z = float((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx = float(loc.ix) - float(loc.x_base) * sdf.subgrid_size_f
-        ly = float(loc.iy) - float(loc.y_base) * sdf.subgrid_size_f
-        lz = float(loc.iz) - float(loc.z_base) * sdf.subgrid_size_f
-        ox = block_x * sdf.subgrid_samples_f + lx + 0.5
-        oy = block_y * sdf.subgrid_samples_f + ly + 0.5
-        oz = block_z * sdf.subgrid_samples_f + lz + 0.5
-        raw = _texture_sample_sdf_x0(
-            sdf.subgrid_texture,
-            wp.vec3f(ox + loc.tx, oy + loc.ty, oz + loc.tz),
-            paired_samples,
-        )
-        sdf_val = raw * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
-
+    texture, uvw, fine = _hardware_address(sdf, clamped)
+    sdf_val = _texture_sample_sdf_x0(texture, uvw, paired_samples)
+    if fine:
+        sdf_val = sdf_val * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
     return sdf_val + diff_mag
 
 
@@ -1847,9 +1768,9 @@ def _texture_sample_sdf_hw_variant(
     coordinate; the texture unit returns the trilinearly filtered value
     using its 8-bit fixed-point interpolation weights. Eight times fewer
     texture fetches than :func:`texture_sample_sdf` for the value-only
-    path; the small interpolation-weight precision loss (~1/256
-    relative) is harmless in PGS / TGS contact solvers but should be
-    avoided in stress-integration paths like hydroelastic contact.
+    path. Use this for search and culling. For contact depths and stress
+    integration, use :func:`texture_sample_sdf` so displacements smaller
+    than 1/256 of a cell still affect the result.
 
     Args:
         sdf: Texture SDF data.
@@ -2044,9 +1965,9 @@ def texture_sample_sdf_grad_only_hw(
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, no value sample.
 
-    For callers that already know the SDF value at ``local_pos`` (e.g. the
-    SDF narrow-phase reuses Brent's converged value): six HW samples, and
-    the centre value is computed by the caller from prior context.
+    Six hardware samples estimate the gradient. The mesh narrow phase
+    computes the depth separately with :func:`texture_sample_sdf` to
+    preserve small changes in separation.
 
     When ``local_pos`` is outside the SDF box, the gradient is the
     unit vector from the clamped boundary point to ``local_pos``. Unlike
