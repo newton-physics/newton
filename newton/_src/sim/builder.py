@@ -9134,7 +9134,10 @@ class ModelBuilder:
             parent = self.joint_parent[i]
             child = self.joint_child[i]
             is_loop_equality_fixed = (
-                i in equality_joints and self.joint_type[i] == JointType.FIXED and self.joint_articulation[i] < 0
+                declared_loop_joints is not None
+                and declared_loop_joints[i]
+                and self.joint_type[i] == JointType.FIXED
+                and self.joint_articulation[i] < 0
             )
             if is_loop_equality_fixed and joint_lbl not in joints_to_keep and i not in joints_to_keep:
                 continue
