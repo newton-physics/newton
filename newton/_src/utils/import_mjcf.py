@@ -927,7 +927,7 @@ def parse_mjcf(
             MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
             skipped and logged. Default is True.
         parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
-        parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change and, unless ``override_root_xform`` is True, by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
+        parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If True, an authored ``<option gravity="...">`` (or ``<flag gravity="disable"/>``) replaces the gravity of the builder, or of the current world inside ``begin_world()`` / ``end_world()``; the vector is rotated by the up-axis change but not by ``xform``. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well, so the builder gravity is kept. Default is True.
         up_axis: The up axis of the MuJoCo scene. The default is Z up.
         ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
         ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
@@ -1177,11 +1177,8 @@ def parse_mjcf(
         if not gravity_enabled:
             option_gravity = wp.vec3()
         elif option_gravity is not None:
-            # Rotate into the builder frame like the USD importer: up-axis change, then xform.
-            gravity_rotation = quat_between_axes(up_axis, builder.up_axis)
-            if not override_root_xform:
-                gravity_rotation = wp.transform_get_rotation(xform) * gravity_rotation
-            option_gravity = wp.quat_rotate(gravity_rotation, option_gravity)
+            # Gravity is world-scoped, so the asset placement xform must not tilt it.
+            option_gravity = wp.quat_rotate(quat_between_axes(up_axis, builder.up_axis), option_gravity)
         if option_gravity is not None:
             if builder.current_world >= 0:
                 builder.world_gravity[builder.current_world] = option_gravity

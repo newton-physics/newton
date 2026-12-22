@@ -145,6 +145,7 @@ class LOXSolver:
         rotation_correction: JointCorrectionMode = JointCorrectionMode.TWOPI,
         *,
         compute_solution_metrics: bool = False,
+        deterministic: bool = False,
     ):
         """Creates a LOX solver.
 
@@ -169,6 +170,7 @@ class LOXSolver:
         self._device: wp.DeviceLike = None
         self._problem: LOXProblem | None = None
         self._data: LOXData | None = None
+        self._deterministic: bool = False
 
         if model is not None:
             self.finalize(
@@ -181,6 +183,7 @@ class LOXSolver:
                 constraints,
                 rotation_correction,
                 compute_solution_metrics=compute_solution_metrics,
+                deterministic=deterministic,
             )
 
     ###
@@ -220,6 +223,7 @@ class LOXSolver:
         rotation_correction: JointCorrectionMode = JointCorrectionMode.TWOPI,
         *,
         compute_solution_metrics: bool = False,
+        deterministic: bool = False,
     ) -> None:
         """Allocates the solver data structures on the model's device.
 
@@ -253,6 +257,7 @@ class LOXSolver:
         self._constraints = constraints
         self._model = model
         self._device = model.device
+        self._deterministic = bool(deterministic)
         self._problem = LOXProblem(
             model=model,
             data=data,
@@ -584,6 +589,7 @@ class LOXSolver:
                 self._config.contact_proximal_warmstart_window, self._config.max_iterations
             ),
             iteration_count=self._data.state.iteration_count,
+            deterministic=self._deterministic,
         )
 
     def _initialize_splitting(
