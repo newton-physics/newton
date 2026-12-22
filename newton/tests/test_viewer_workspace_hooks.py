@@ -97,6 +97,7 @@ def _record_two_frames(viewer, state):
 
 class TestViewerWorkspaceHooks(unittest.TestCase):
     def test_viewer_base_defaults(self):
+        """Report the ViewerBase history and step defaults and ignore clear_history."""
         viewer = ViewerNull()
         self.assertFalse(viewer.is_step_requested())
         self.assertFalse(viewer.is_live_step_requested())
@@ -105,6 +106,7 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         viewer.clear_history()
 
     def test_control_editing_policy_bool_callable_and_validation(self):
+        """Enforce bool and callable control editing policies while keeping replay read-only."""
         model, state, control = _make_simple_model_and_control()
         viewer = _make_stub_viewer(model)
         _make_stub_gui(viewer)
@@ -152,6 +154,7 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
             viewer.set_control_editing_policy("readonly")  # type: ignore[arg-type]
 
     def test_configure_example_browser_sets_current_without_firing_callback(self):
+        """Highlight the configured current program without invoking the selection callback."""
         viewer = _make_stub_viewer()
         gui = _make_stub_gui(viewer, workspace_enabled=True)
         selected: list[str] = []
@@ -245,6 +248,7 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         self.assertEqual(len(history.frames), 1)
 
     def test_history_query_clear_and_non_consuming_step_inspection(self):
+        """Inspect pending steps and history playback without consuming requests, and clear history."""
         model, state, _ = _make_simple_model_and_control()
         viewer = _make_stub_viewer(model)
 
@@ -297,6 +301,7 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         self.assertEqual(len(history.frames), 0)
 
     def test_viewer_rtx_step_request_inspection(self):
+        """Inspect a pending ViewerRTX step request without consuming it."""
         rtx = ViewerRTX.__new__(ViewerRTX)
         rtx._paused = True
         rtx._step_requested = False
@@ -308,6 +313,36 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         # Non-consuming check leaves should_step() returning True once.
         self.assertTrue(rtx.should_step())
         self.assertFalse(rtx.is_step_requested())
+
+    def test_example_browser_expands_current_program_when_catalog_lists_it_later(self):
+        """Expand the current program's folders once a later catalog lists it."""
+        viewer = _make_stub_viewer()
+        gui = _make_stub_gui(viewer, workspace_enabled=True)
+        viewer.configure_example_browser({}, lambda _m: None, current="newton.examples.robot.example_robot_g1")
+
+        ws = ViewerWorkspace.__new__(ViewerWorkspace)
+        ws.gui = gui
+        ws.example_search = ""
+        ws._example_expanded = set()
+        ws._example_rows = []
+        ws._example_all_folders = ()
+        ws._example_stats = (0, 0, 0)
+        ws._example_query = None
+        ws._example_last_current = None
+        ws._example_current_revealed = False
+
+        ws._rebuild_example_rows({"basic": [("pendulum", "newton.examples.basic.example_basic_pendulum")]})
+        self.assertNotIn("robot", ws._example_expanded)
+
+        catalog = {"robot": [("g1", "newton.examples.robot.example_robot_g1")]}
+        viewer.configure_example_browser(catalog, lambda _m: None)
+        ws._rebuild_example_rows(catalog)
+        self.assertIn("robot", ws._example_expanded)
+
+        # A collapsed folder stays collapsed on an unchanged reconfiguration.
+        ws._example_expanded.discard("robot")
+        ws._rebuild_example_rows(catalog)
+        self.assertNotIn("robot", ws._example_expanded)
 
 
 if __name__ == "__main__":

@@ -178,6 +178,7 @@ class ViewerWorkspace:
         self._example_query = None
         self._example_expanded: set[str] = set()
         self._example_last_current: str | None = None
+        self._example_current_revealed = False
         self._example_all_folders: tuple[str, ...] = ()
         self._example_stats: tuple[int, int, int] = (0, 0, 0)
         self.left_width = 280.0
@@ -1377,8 +1378,12 @@ class ViewerWorkspace:
 
         if current != self._example_last_current:
             self._example_last_current = current
-            if current_ancestors:
-                self._example_expanded.update(current_ancestors)
+            self._example_current_revealed = False
+        # Reveal the current program once it is in the catalog, including when a
+        # later catalog first lists it; do not reopen folders the user collapsed.
+        if current_ancestors and not self._example_current_revealed:
+            self._example_expanded.update(current_ancestors)
+            self._example_current_revealed = True
 
         all_folders: list[str] = []
 
