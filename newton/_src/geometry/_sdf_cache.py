@@ -78,8 +78,9 @@ Schema versioning
 -----------------
 
 Bump :data:`CACHE_FORMAT_VERSION` whenever the cooked dictionary's
-shape, dtypes, or quantization conventions change.  Existing on-disk
-caches are then transparently invalidated and recooked.
+shape, dtypes, or quantization conventions change, or when the same
+inputs can cook to different values.  Existing on-disk caches are then
+transparently invalidated and recooked.
 """
 
 from __future__ import annotations
@@ -101,13 +102,18 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-CACHE_FORMAT_VERSION: int = 2
+CACHE_FORMAT_VERSION: int = 3
 """Version of the on-disk cooked-SDF cache format.
 
 Bump when the dictionary returned by
 :func:`newton._src.geometry.sdf_texture.build_sparse_sdf_from_mesh`
-changes shape, dtypes, or quantization meaning.  Existing cache files
-become invalid and are transparently re-cooked.
+changes shape, dtypes, or quantization meaning, or when the same inputs
+can cook to different values.  Existing cache files become invalid and
+are transparently re-cooked.
+
+Version 3: the winding threshold's sign comes from a fixed-order float64
+signed volume about the center of the mesh bounds, with a tolerance band
+that selects the default sign; version 2 cooks could hold the other sign.
 """
 
 

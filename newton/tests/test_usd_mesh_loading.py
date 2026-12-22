@@ -144,13 +144,14 @@ class TestUsdMeshHelpers(unittest.TestCase):
         assert_np_equal(result.vertices[1], np.array([100.0, 0.0, 0.0], dtype=np.float32))
 
     def test_get_mesh_accepts_legacy_prim_keyword(self):
-        """Keep ``prim=`` working for compatibility with the existing API."""
+        """Keep the deprecated ``prim=`` working, with a deprecation warning."""
         from pxr import Usd
 
         stage = Usd.Stage.CreateInMemory()
         mesh_prim = _define_triangle_mesh(stage).GetPrim()
 
-        mesh = newton.usd.get_mesh(prim=mesh_prim, compute_inertia=False)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, r"get_mesh\(prim=\.\.\.\) is deprecated"):
+            mesh = newton.usd.get_mesh(prim=mesh_prim, compute_inertia=False)
 
         self.assertIsInstance(mesh, newton.Mesh)
         assert_np_equal(mesh.indices, np.array([0, 1, 2], dtype=np.int32))
@@ -299,13 +300,14 @@ class TestUsdMeshHelpers(unittest.TestCase):
                         )
 
     def test_mesh_create_from_usd_accepts_legacy_prim_keyword(self):
-        """Keep ``Mesh.create_from_usd(prim=...)`` working."""
+        """Keep the deprecated ``Mesh.create_from_usd(prim=...)`` working, with a deprecation warning."""
         from pxr import Usd
 
         stage = Usd.Stage.CreateInMemory()
         mesh_prim = _define_triangle_mesh(stage).GetPrim()
 
-        mesh = newton.Mesh.create_from_usd(prim=mesh_prim, compute_inertia=False)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, r"create_from_usd\(prim=\.\.\.\) is deprecated"):
+            mesh = newton.Mesh.create_from_usd(prim=mesh_prim, compute_inertia=False)
 
         self.assertIsInstance(mesh, newton.Mesh)
         assert_np_equal(mesh.vertices[1], np.array([1.0, 0.0, 0.0], dtype=np.float32))
@@ -430,7 +432,7 @@ class TestUsdMeshHelpers(unittest.TestCase):
                             np.testing.assert_array_equal(point_indices, [0, 1, 2, 3])
 
         mesh, uv_indices, point_indices = newton.usd.get_mesh(
-            prim=source.GetPrim(), return_uv_indices=True, return_source_point_indices=True, compute_inertia=False
+            source.GetPrim(), return_uv_indices=True, return_source_point_indices=True, compute_inertia=False
         )
         self.assertIsNone(uv_indices)
         np.testing.assert_array_equal(point_indices, [0, 1, 2, 3])

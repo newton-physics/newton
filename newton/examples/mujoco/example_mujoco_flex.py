@@ -51,8 +51,6 @@ def build_world() -> newton.ModelBuilder:
     """Build one world: a cloth above a rigid box, and a cable above a soft block beside it."""
     builder = newton.ModelBuilder()
     SolverMuJoCo.register_custom_attributes(builder)
-    # MuJoCo Warp 4.0.1 and earlier sink flexes into shapes by the shape's gap, so keep gaps at zero.
-    builder.default_shape_cfg.gap = 0.0
 
     box = builder.add_body(xform=wp.transform((0.0, 0.0, BOX_HALF), wp.quat_identity()), label="box")
     builder.add_shape_box(box, hx=BOX_HALF, hy=BOX_HALF, hz=BOX_HALF)
@@ -77,9 +75,10 @@ def build_world() -> newton.ModelBuilder:
     )
 
     segment = CABLE_LENGTH / CABLE_SEGMENTS
+    # Lay the cable between the block's interior tetrahedron faces, whose opposing contacts would wedge it.
     cable = [
         builder.add_particle(
-            (0.45, -0.5 * CABLE_LENGTH + i * segment, 0.5), (0.0, 0.0, 0.0), 0.005, radius=PARTICLE_RADIUS
+            (0.475, -0.5 * CABLE_LENGTH + i * segment, 0.5), (0.0, 0.0, 0.0), 0.005, radius=PARTICLE_RADIUS
         )
         for i in range(CABLE_SEGMENTS + 1)
     ]
@@ -121,7 +120,6 @@ class Example:
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.default_shape_cfg.gap = 0.0
         builder.add_ground_plane()
         builder.replicate(build_world(), self.world_count, spacing=(2.0, 2.0, 0.0))
         self.model = builder.finalize()

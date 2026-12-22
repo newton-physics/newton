@@ -14,9 +14,12 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
+from . import contact as contact_kernels
+from . import kernels as style3d_kernels
 from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
+from .collision import kernels as collision_kernels
 from .contact import Contact
 from .kernels import (
     accept_friction_correction,
@@ -159,6 +162,8 @@ class SolverStyle3D(SolverBase):
             )
 
     """
+
+    SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.CONTACT_F})
 
     class Dynamics(IntFlag):
         """Select dynamics to advance, combining flags with bitwise OR (``|``)."""
@@ -440,6 +445,7 @@ class SolverStyle3D(SolverBase):
         linear_iterations: int = _LEGACY_UNSET,
         drag_spring_stiff: float = _LEGACY_UNSET,
         enable_mouse_dragging: bool = _LEGACY_UNSET,
+        deterministic: wp.DeterministicMode | None = None,
         dynamics: Dynamics = Dynamics.DEFORMABLE,
     ):
         """Initialize the Style3D solver.
@@ -461,6 +467,10 @@ class SolverStyle3D(SolverBase):
             linear_iterations: Deprecated keyword option for :attr:`Config.linear_iterations`.
             drag_spring_stiff: Deprecated keyword option for :attr:`Config.drag_spring_stiff`.
             enable_mouse_dragging: Deprecated keyword option for :attr:`Config.enable_mouse_dragging`.
+            deterministic: Opt-in determinism for cloth, affine-body, and contact
+                accumulation. Pass a :class:`warp.DeterministicMode`, or
+                ``None`` (default) to inherit the current
+                ``wp.config.deterministic`` mode.
             dynamics: Dynamics to advance, selected with :class:`Dynamics` flags.
                 Combine flags with bitwise OR (``|``). Defaults to
                 :attr:`Dynamics.DEFORMABLE` for deformable particles, including cloth.
@@ -509,6 +519,7 @@ class SolverStyle3D(SolverBase):
         enable_affine_body = bool(dynamics & SolverStyle3D.Dynamics.AFFINE_BODY)
 
         super().__init__(model)
+        self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         self._style3d_attr = getattr(model, "style3d", None)
         self.dynamics = dynamics
@@ -597,21 +608,25 @@ class SolverStyle3D(SolverBase):
             contacts: :class:`newton.Contacts` used for collision response.
             dt: Time step in seconds.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
-                This solver declares no supported observables, so only an empty
-                container is accepted.
+                ``CONTACT_F`` reports contact wrenches evaluated at the final internal
+                configuration. See :ref:`style3d-contact-forces` for conventions and supported rows.
 
         Raises:
             ValueError: If :attr:`Config.iterations` is less than 1. Neither
                 input nor output state is modified in this case.
         """
-        self.validate_observables(observables, contacts)
-        self._require_unreduced_contacts(contacts)
-
+        self._apply_module_options()
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
-        if self.dynamics == SolverStyle3D.Dynamics.NONE:
-            return
-        if self._dof_block_count == 0:
+        # Reject incompatible contacts before validate_observables records their layout.
+        self._require_unreduced_contacts(contacts)
+        if self._particle_count and isinstance(contacts, Contacts):
+            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
+        self.validate_observables(observables, contacts)
+
+        if self.dynamics == SolverStyle3D.Dynamics.NONE or self._dof_block_count == 0:
+            if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
+                observables.contact_f.zero_()
             return
 
         self._to_internal_state(state_in, dt)
@@ -744,6 +759,7 @@ class SolverStyle3D(SolverBase):
                     contacts,
                     state_in.body_q,
                     state_out.body_q,
+                    state_in.body_qd,
                     particle_q,
                     self._rhs[: self._particle_count],
                     self._x_prev[: self._particle_count],
@@ -815,6 +831,35 @@ class SolverStyle3D(SolverBase):
                 outputs=[self._x, self._dx],
                 device=self.device,
             )
+
+        if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
+            contact_f = observables.contact_f
+            contact_f.zero_()
+            if self._contact is not None:
+                self._contact.eval_contacts(
+                    contacts,
+                    self._x,
+                    self._x_prev,
+                    self._x_inertia,
+                    self._particle_flags,
+                    None,
+                    None,
+                    dt,
+                    contact_f=contact_f,
+                )
+            elif self.collision is not None and contacts.soft_contact_max > 0:
+                self.collision.eval_body_contacts(
+                    dt,
+                    contacts,
+                    state_in.body_q,
+                    state_out.body_q,
+                    state_in.body_qd,
+                    particle_q,
+                    self._x_prev[: self._particle_count],
+                    None,
+                    None,
+                    contact_f=contact_f[contacts.rigid_contact_max :],
+                )
 
         wp.launch(
             kernel=update_velocity_kernel,
@@ -1011,6 +1056,32 @@ class SolverStyle3D(SolverBase):
         if self._affine_body_count > 0:
             self._affine_body.from_internal_state(
                 state_in, state_out, self._x[self._particle_count :], self._v[self._particle_count :], dt
+            )
+
+    def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
+        """Configure deterministic accumulation and record bounds for the solver kernels."""
+        effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
+        for module in (style3d_kernels, collision_kernels, contact_kernels):
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
+            )
+        # Only the dynamic candidate loops need an explicit bound. Keeping them
+        # in unique modules avoids inflating the body-contact scatter buffers.
+        for kernel in (
+            collision_kernels.handle_vertex_triangle_contacts_kernel,
+            collision_kernels.handle_edge_edge_contacts_kernel,
+            collision_kernels.solve_untangling_kernel,
+        ):
+            self._set_module_options(
+                {
+                    "deterministic": effective_deterministic,
+                    # Untangling emits three face updates per candidate and two final
+                    # edge updates per output array; buffer row zero stores the count.
+                    "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
+                    if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
+                    else 0,
+                },
+                module=kernel.module,
             )
 
     def _update_drag_info(self, index: int, pos: wp.vec3, bary_coord: wp.vec3):

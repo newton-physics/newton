@@ -10,7 +10,6 @@ import warp as wp
 
 import newton
 from newton._src.geometry.contact_reduction_global import (
-    EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     PREDICTIVE_BIN_ID,
     GlobalContactReducer,
     GlobalContactReducerData,
@@ -69,7 +68,7 @@ def _extract_speculative_plane_proxy_scale(
     shape_types: wp.array[wp.int32],
     shape_data: wp.array[wp.vec4],
     shape_transform: wp.array[wp.transform],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     shape_gap: wp.array[wp.float32],
     shape_collision_radius: wp.array[wp.float32],
     shape_aabb_lower: wp.array[wp.vec3],
@@ -654,10 +653,10 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
     reducer.exported_flags.zero_()
     shape_types = wp.zeros(2, dtype=wp.int32, device=device)
     shape_data = wp.zeros(2, dtype=wp.vec4, device=device)
-    total_blocks = 128
-    wp.launch_tiled(
+    total_threads = 128
+    wp.launch(
         _export_reduced_contacts,
-        dim=total_blocks,
+        dim=total_threads,
         inputs=[
             reducer.hashtable.keys,
             reducer.ht_values,
@@ -671,18 +670,16 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
             shape_data,
             shape_gap,
             writer_data,
-            total_blocks,
-            int(not device.is_cpu),
+            total_threads,
             int(reducer.deterministic),
         ],
         device=device,
-        block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     )
     if reducer.deterministic:
         wp.launch(
             _export_marked_contacts,
-            dim=total_blocks,
-            inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_blocks],
+            dim=total_threads,
+            inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
             device=device,
         )
     return int(contact_count.numpy()[0]), contact_position.numpy()
@@ -878,7 +875,7 @@ def test_speculative_plane_proxy_adds_gap_once(test, device):
             shape_types,
             shape_data,
             shape_transform,
-            wp.zeros(2, dtype=wp.uint64, device=device),
+            wp.zeros(2, dtype=wp.handle, device=device),
             wp.array([0.2, 0.3], dtype=wp.float32, device=device),
             wp.zeros(2, dtype=wp.float32, device=device),
             shape_aabb_lower,
@@ -1224,7 +1221,7 @@ def test_speculative_narrow_phase_launch(test, device):
             shape_types=shape_types,
             shape_data=shape_data,
             shape_transform=shape_transform,
-            shape_source=wp.zeros(2, dtype=wp.uint64, device=device),
+            shape_source=wp.zeros(2, dtype=wp.handle, device=device),
             shape_sdf_index=wp.full(2, -1, dtype=wp.int32, device=device),
             shape_gap=shape_gap,
             shape_base_gap=shape_base_gap,
@@ -1317,6 +1314,128 @@ def test_speculative_mesh_sdf_candidates(test, device):
 
     contacts = _collide(model, model.state(), speculative=True)
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+
+def test_speculative_mesh_sweep_rejects_flyby(test, device):
+    """Keep a crossing of a rotated wall and reject a glancing path that clears its end."""
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.61086524)
+    start = wp.quat_rotate(rotation, wp.vec3(-0.18, -0.115, 0.0))
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    body = builder.add_body(xform=wp.transform(start, rotation))
+    box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    wall = newton.Mesh.create_box(0.01, 0.15, 0.15, duplicate_vertices=False)
+    builder.add_shape_mesh(body, mesh=box, cfg=cfg)
+    builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0), rotation), mesh=wall, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+    contacts = pipeline.contacts()
+
+    graph = None
+    if wp.get_device(device).is_cuda:
+        pipeline.collide(state, contacts, dt=0.03)
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts, dt=0.03)
+        graph = capture.graph
+
+    for side_speed in (0.0, 24.0, 0.0):
+        velocity = wp.quat_rotate(rotation, wp.vec3(10.0, side_speed, 0.0))
+        state.body_qd.fill_(wp.spatial_vector(velocity[0], velocity[1], velocity[2], 0.0, 0.0, 0.0))
+        if graph is None:
+            pipeline.collide(state, contacts, dt=0.03)
+        else:
+            wp.capture_launch(graph)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertEqual(count > 0, side_speed == 0.0, f"Wall-tangent speed {side_speed} m/s")
+
+
+def test_speculative_mesh_sweep_preserves_scaled_bvh_contacts(test, device):
+    """Preserve contacts admitted by the BVH distance for a nonuniformly scaled mesh."""
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.005, margin=0.0)
+    # Rotate the scene so the world bounds overlap while the target-local bounds are separated.
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.61086524)
+    start = wp.quat_rotate(rotation, wp.vec3(0.0, 1.075, 0.0))
+    body = builder.add_body(xform=wp.transform(start, rotation))
+    velocity = wp.quat_rotate(rotation, wp.vec3(10.0, 0.0, 0.0))
+    builder.body_qd[body] = (velocity[0], velocity[1], velocity[2], 0.0, 0.0, 0.0)
+    probe = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    target = newton.Mesh.create_box(1.0, duplicate_vertices=False)
+    builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+    builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0), rotation), mesh=target, scale=(0.1, 1.0, 1.0), cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    # The geometric Y gap is 0.05 m, while the BVH admission distance is 0.005 m.
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts, dt=0.03)
+    test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+
+def _mesh_pair(mesh: newton.Mesh, offset: tuple[float, float, float]) -> newton.Mesh:
+    """Return two copies of ``mesh`` displaced by ``-offset`` and ``+offset``."""
+    offset = np.array(offset, dtype=np.float32)
+    return newton.Mesh(
+        np.concatenate((mesh.vertices - offset, mesh.vertices + offset)),
+        np.concatenate((mesh.indices, mesh.indices + len(mesh.vertices))),
+    )
+
+
+def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"):
+    """Reject BVH flybys through mesh openings and preserve texture-SDF contacts."""
+    box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
+    target = _mesh_pair(post, (0.0, 0.11, 0.0))
+    if field == "custom":
+        solid = newton.Mesh.create_box(0.025, 0.17, 0.15, duplicate_vertices=False)
+        target.sdf = solid.build_sdf(max_resolution=64, device=device)
+    elif field == "baked":
+        target.build_sdf(max_resolution=64, device=device)
+    if field != "bvh":
+        box.build_sdf(max_resolution=64, device=device)
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    body = builder.add_body(xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0)))
+    builder.body_qd[body] = (10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    builder.add_shape_mesh(body, mesh=box, cfg=cfg)
+    builder.add_shape_mesh(-1, mesh=target, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+    contacts = pipeline.contacts()
+
+    for y in (0.0, 0.11, 0.0):
+        state.body_q.fill_(wp.transform(wp.vec3(-0.2, y, 0.0)))
+        pipeline.collide(state, contacts, dt=0.03)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertEqual(count > 0, y != 0.0 or field != "bvh", f"Initial y position {y} m")
+
+
+def test_speculative_mesh_sweep_ignores_shape_order(test, device):
+    """Reject a flyby through an opening whichever mesh of an equal-sized pair comes first."""
+    box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
+    # Both meshes have the same edge count, so neither is preferred as the sweep probe.
+    probe = _mesh_pair(box, (0.0, 0.0, 0.045))
+    target = _mesh_pair(post, (0.0, 0.11, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    for probe_first in (True, False):
+        with test.subTest(probe_first=probe_first):
+            builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+            body = builder.add_body(xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0)))
+            builder.body_qd[body] = (10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if probe_first:
+                builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+                builder.add_shape_mesh(-1, mesh=target, cfg=cfg)
+            else:
+                builder.add_shape_mesh(-1, mesh=target, cfg=cfg)
+                builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+            model = builder.finalize(device=device)
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts, dt=0.03)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
 
 def test_speculative_axial_shapes_reach_triangle_mesh(test, device):
@@ -1893,6 +2012,44 @@ add_function_test(
     "test_speculative_mesh_sdf_candidates",
     test_speculative_mesh_sdf_candidates,
     devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_rejects_flyby",
+    test_speculative_mesh_sweep_rejects_flyby,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_preserves_scaled_bvh_contacts",
+    test_speculative_mesh_sweep_preserves_scaled_bvh_contacts,
+    devices=["cpu"],
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_keeps_opening_clear",
+    test_speculative_mesh_sweep_keeps_opening_clear,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_ignores_shape_order",
+    test_speculative_mesh_sweep_ignores_shape_order,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_preserves_baked_sdf",
+    test_speculative_mesh_sweep_keeps_opening_clear,
+    devices=get_cuda_test_devices(),
+    field="baked",
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_preserves_custom_sdf",
+    test_speculative_mesh_sweep_keeps_opening_clear,
+    devices=get_cuda_test_devices(),
+    field="custom",
 )
 add_function_test(
     TestSpeculativeMeshContacts,

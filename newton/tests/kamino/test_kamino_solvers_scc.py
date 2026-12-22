@@ -3,8 +3,6 @@
 
 """Unit tests for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 import unittest
 from itertools import product
 from types import SimpleNamespace
@@ -78,7 +76,7 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
 )
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCState, convert_config_to_struct
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.test_kamino_solvers_padmm import (
     TestSetup,
     add_null_components,
@@ -95,6 +93,11 @@ from newton.tests.kamino.utils.make import (
 from newton.tests.kamino.utils.solver_configs import make_scc_dense_config, make_scc_sparse_config
 from newton.tests.unittest_utils import NewtonTestCase, requires
 from newton.tests.utils import basics, testing
+
+
+def _make_pipeline(model: newton.Model, contacts_per_world: int) -> newton.CollisionPipeline:
+    """Create a collision pipeline with room for ``contacts_per_world`` contacts in each world."""
+    return newton.CollisionPipeline(model, rigid_contact_max=contacts_per_world * model.world_count)
 
 
 @wp.kernel
@@ -158,7 +161,7 @@ def _build_five_box_stack() -> newton.ModelBuilder:
     from newton._src.geometry import inertia  # noqa: PLC0415
 
     builder = newton.ModelBuilder()
-    shape_cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=0.0)
+    shape_cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=1.0e-3)
     hx = hy = hz = 0.1
     mass = 1.0
     i_I_i = inertia.compute_inertia_box_from_mass(mass=mass, hx=hx, hy=hy, hz=hz)
@@ -188,7 +191,7 @@ def _build_high_mass_ratio_sphere_stack() -> newton.ModelBuilder:
     from newton._src.geometry import inertia  # noqa: PLC0415
 
     builder = newton.ModelBuilder()
-    shape_cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=0.0)
+    shape_cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=1.0e-3)
     radius = 0.1
     for body_index, mass in enumerate((1.0, 100.0)):
         i_I_i = inertia.compute_inertia_sphere_from_mass(mass=mass, radius=radius)
@@ -227,7 +230,7 @@ def _build_reduced_kapla_tower(layer_count: int = 6) -> tuple[newton.ModelBuilde
 
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     SolverKamino.register_custom_attributes(builder)
-    shape_cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.5, gap=0.0, margin=0.0)
+    shape_cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.5, gap=1.0e-3, margin=0.0)
     bodies = []
     initial_positions = []
     for layer in range(layer_count):
@@ -586,70 +589,6 @@ class TestSCCSolver(NewtonTestCase):
         self.assertEqual(schedule, (False, False, False))
         solver._use_schur_complement = False
         self.assertEqual(SCCSolver._make_bilateral_solve_schedule(solver, configs), (True, True, True))
-
-    def test_00a_scc_contact_capacity_uses_geometry_heuristic(self):
-        """Limit SCC contact allocation while honoring explicit overrides."""
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        for box_index in range(16):
-            body = builder.add_body(xform=wp.transform(wp.vec3(float(box_index), 0.0, 0.5), wp.quat_identity()))
-            builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5)
-        model = builder.finalize(device=self.device)
-
-        config = SolverKamino.Config(
-            dynamics_solver="scc",
-            sparse_jacobian=False,
-            use_collision_detector=True,
-        )
-        solver = SolverKamino(model, config)
-        self.assertEqual(solver._contacts_kamino.world_max_contacts_host, [1000])
-        self.assertLess(
-            solver._contacts_kamino.model_max_contacts_host,
-            solver._model_kamino.geoms.model_minimum_contacts,
-        )
-        override_config = SolverKamino.Config(
-            dynamics_solver="scc",
-            sparse_jacobian=False,
-            use_collision_detector=True,
-            collision_detector=kamino_config.CollisionDetectorConfig(max_contacts_per_world=37),
-        )
-        override_solver = SolverKamino(model, override_config)
-        self.assertEqual(override_solver._contacts_kamino.world_max_contacts_host, [37])
-
-    def test_00a2_scc_contact_capacity_reports_per_world_overflow(self):
-        """Report contacts dropped when one world exhausts its capacity."""
-        expect_contact_capacity_warning(self)
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        for world_index in range(50):
-            builder.begin_world()
-            if world_index == 0:
-                for box_index in range(10):
-                    body = builder.add_body(xform=wp.transform(wp.vec3(float(box_index), 0.0, 0.5), wp.quat_identity()))
-                    builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5)
-            else:
-                builder.add_body(is_kinematic=True)
-            builder.end_world()
-        model = builder.finalize(device=self.device)
-
-        config = SolverKamino.Config(
-            dynamics_solver="scc",
-            sparse_jacobian=False,
-            use_collision_detector=True,
-            collision_detector=kamino_config.CollisionDetectorConfig(max_contacts_per_world=1),
-        )
-        solver = SolverKamino(model, config)
-        state_0 = model.state()
-        state_1 = model.state()
-        solver.step(state_0, state_1, control=None, contacts=None, dt=1.0e-3)
-        self.assertGreater(
-            int(solver._collision_detector_kamino._unified_pipeline.dropped_contact_count.numpy()[0]),
-            0,
-        )
-        self.assertEqual(
-            int(solver._collision_detector_kamino._unified_pipeline._contact_overflow_warning_emitted.numpy()[0]),
-            1,
-        )
 
     def test_00b_bilateral_solver_selection(self):
         """Verify SCC constructs and validates the configured bilateral solver."""
@@ -1056,6 +995,7 @@ class TestSCCSolver(NewtonTestCase):
                     0,  # world_start
                     # No decoupled joint rows
                     *SparseDecoupledRows(self.device).disabled_inputs(float_array([1.0])),
+                    False,  # reconstruct body_space in the kernel
                 ],
                 device=self.device,
                 block_dim=threads_per_world,
@@ -1150,21 +1090,15 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
                 config.scc.max_alternating_iterations = 200
                 config.scc.tolerance = 1.0e-4
                 config.scc.warmstart_mode = "none"
                 # Resolve sticking below the 1e-6 m/s rest-speed assertion.
                 config.scc.apgd.tolerance = 1.0e-7
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 for _ in range(100):
@@ -2445,14 +2379,8 @@ class TestSCCSolver(NewtonTestCase):
                     ),
                     sparse_dynamics=sparse,
                     sparse_jacobian=True,
-                    use_collision_detector=True,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=64 * model.world_count,
-                        max_contacts_per_world=64,
-                        max_contacts_per_pair=16,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 64))
                 state_in = model.state()
                 state_out = model.state()
                 control = model.control()
@@ -2527,6 +2455,7 @@ class TestSCCSolver(NewtonTestCase):
                 inequality_sweeps_per_iteration=1,
             ),
             warmstart=WarmStartMode.NONE,
+            deterministic=True,
         )
         solver.reset()
 
@@ -2537,6 +2466,7 @@ class TestSCCSolver(NewtonTestCase):
         problem.delassus.matvec(solver.data.solution.lambdas, full, solver.all_worlds_mask)
         full_np = full.numpy()
 
+        solver.data.state.v_aug.fill_(123.0)
         _sparse_bilateral_matvec(solver._sparse_path, problem)
         joint_np = solver.data.state.v_aug.numpy()
 
@@ -2545,7 +2475,7 @@ class TestSCCSolver(NewtonTestCase):
         self.assertGreater(njc, 0)
         self.assertGreater(dim, njc)
         np.testing.assert_allclose(joint_np[:njc], full_np[:njc], rtol=1e-5, atol=1e-5)
-        np.testing.assert_array_equal(joint_np[njc:dim], 0.0)
+        np.testing.assert_array_equal(joint_np[njc:], 0.0)
 
     def test_05_scc_solve_multi_world_contacts(self):
         builder = newton.ModelBuilder()
@@ -2749,16 +2679,10 @@ class TestSCCSolver(NewtonTestCase):
             with self.subTest(sparse=sparse):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=512,
-                        max_contacts_per_world=512,
-                        max_contacts_per_pair=8,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 512))
                 state_0 = model.state()
                 state_1 = model.state()
                 if self.device.is_cuda and wp.is_mempool_enabled(self.device):
@@ -3063,12 +2987,6 @@ class TestSCCSolver(NewtonTestCase):
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
         config = SolverKamino.Config(
-            use_collision_detector=True,
-            collision_detector=kamino_config.CollisionDetectorConfig(
-                max_contacts_per_world=8,
-                max_contacts_per_pair=8,
-                default_gap=gap,
-            ),
             dynamics_solver="scc",
             scc=kamino_config.SCCSolverConfig(
                 tolerance=1e-5,
@@ -3077,7 +2995,8 @@ class TestSCCSolver(NewtonTestCase):
                 inequality_sweeps_per_iteration=4,
             ),
         )
-        solver = SolverKamino(model, config=config)
+        config.dynamics.cull_unreachable_contacts = False
+        solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 8))
 
         solver.step(state_0, state_1, control=None, contacts=None, dt=1e-3)
         self.assertEqual(int(solver._contacts_kamino.model_active_contacts.numpy()[0]), 1)
@@ -3166,16 +3085,10 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 joint_qd = state_0.joint_qd.numpy()
@@ -3238,18 +3151,12 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
                 # Resolve the correction for the analytical velocity/distance checks.
                 config.scc.apgd.max_nonlinear_corrections = 8
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 joint_qd = state_0.joint_qd.numpy()
@@ -3298,18 +3205,12 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16 * len(frictions),
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
                 # Resolve the correction for the analytical velocity/distance checks.
                 config.scc.apgd.max_nonlinear_corrections = 8
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 joint_qd = state_0.joint_qd.numpy().reshape(len(frictions), -1).copy()
@@ -3378,17 +3279,14 @@ class TestSCCSolver(NewtonTestCase):
         baseline_pairs = model.material_pair_values.numpy().copy()
         updated_pairs = baseline_pairs.copy()
         updated_pairs["mu"][1, pair_column] = 0.125
-        for pipeline in (None, "primitive", "unified"):
-            with self.subTest(pipeline=pipeline):
+        for owned in (False, True):
+            with self.subTest(owned=owned):
                 model.material_pair_values.assign(baseline_pairs)
                 model.shape_material_mu.fill_(0.5)
                 model.shape_material_mu_static.fill_(0.5)
-                config = SolverKamino.Config(dynamics_solver="scc", use_collision_detector=pipeline is not None)
-                if pipeline is not None:
-                    config.collision_detector = kamino_config.CollisionDetectorConfig(
-                        pipeline=pipeline, max_contacts_per_world=16, max_contacts_per_pair=8
-                    )
-                solver = SolverKamino(model, config=config)
+                config = SolverKamino.Config(dynamics_solver="scc")
+                pipeline = newton.CollisionPipeline(model)
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline if owned else None)
                 model.material_pair_values.assign(updated_pairs)
                 updated = np.full(model.shape_count, 0.625, dtype=np.float32)
                 # Shapes sharing a named material can still have distinct fallback values.
@@ -3402,11 +3300,10 @@ class TestSCCSolver(NewtonTestCase):
                 qd[:, 0] = initial_speed
                 state_in.joint_qd.assign(qd.reshape(-1))
                 newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-                collision = newton.CollisionPipeline(model) if pipeline is None else None
-                contacts = collision.contacts() if collision is not None else None
+                contacts = None if owned else pipeline.contacts()
                 for _ in range(steps):
-                    if collision is not None:
-                        collision.collide(state_in, contacts)
+                    if not owned:
+                        pipeline.collide(state_in, contacts)
                     solver.step(state_in, state_out, control=None, contacts=contacts, dt=dt)
                     state_in, state_out = state_out, state_in
 
@@ -3439,15 +3336,16 @@ class TestSCCSolver(NewtonTestCase):
         builder.add_shape_box(-1, xform=ground_pose, hx=1.0, hy=1.0, hz=0.1, cfg=shape_cfg)
         model = builder.finalize(device=self.device)
 
-        for pipeline in ("primitive", "unified"):
-            with self.subTest(pipeline=pipeline):
-                config = SolverKamino.Config(dynamics_solver="scc", use_collision_detector=True)
-                config.collision_detector = kamino_config.CollisionDetectorConfig(
-                    pipeline=pipeline, max_contacts_per_world=16, max_contacts_per_pair=8
-                )
-                solver = SolverKamino(model, config=config)
+        for owned in (False, True):
+            with self.subTest(owned=owned):
+                config = SolverKamino.Config(dynamics_solver="scc")
+                pipeline = newton.CollisionPipeline(model)
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline if owned else None)
                 state_in, state_out = model.state(), model.state()
-                solver.step(state_in, state_out, control=None, contacts=None, dt=2.0e-3)
+                contacts = None if owned else pipeline.contacts()
+                if not owned:
+                    pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, control=None, contacts=contacts, dt=2.0e-3)
 
                 resolved = solver._contacts_kamino
                 count = int(resolved.model_active_contacts.numpy()[0])
@@ -3492,16 +3390,10 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 joint_qd = state_0.joint_qd.numpy()
@@ -3597,14 +3489,13 @@ class TestSCCSolver(NewtonTestCase):
                 use_fk_solver=False,
                 sparse_jacobian=False,
                 sparse_dynamics=False,
-                use_collision_detector=True,
                 scc=kamino_config.SCCSolverConfig(
                     use_schur_complement=use_schur_complement,
                     max_alternating_iterations=max_alternating_iterations,
                     tolerance=0.0,
                 ),
             )
-            solver = SolverKamino(model, config=config)
+            solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
             state_in, state_out = model.state(), model.state()
             state_in.joint_qd.assign(initial_qd)
             newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
@@ -3674,14 +3565,13 @@ class TestSCCSolver(NewtonTestCase):
             use_fk_solver=False,
             sparse_jacobian=sparse,
             sparse_dynamics=sparse,
-            use_collision_detector=True,
             scc=kamino_config.SCCSolverConfig(
                 use_schur_complement=use_schur_complement,
                 max_alternating_iterations=max_alternating_iterations,
                 tolerance=0.0,
             ),
         )
-        solver = SolverKamino(model, config=config)
+        solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
         state_in, state_out = model.state(), model.state()
         state_in.joint_qd.assign(initial_qd)
         newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
@@ -3722,6 +3612,33 @@ class TestSCCSolver(NewtonTestCase):
         reference, _, _ = self._step_articulated_bar_on_ground(False, 300)
         schur, _, _ = self._step_articulated_bar_on_ground(True, 30, sparse=True)
         np.testing.assert_allclose(schur, reference, rtol=0.0, atol=1.0e-4)
+
+    def test_sparse_schur_sweeps_multipoint_contacts_in_group_order(self):
+        """Recover the prescribed separation velocity in one deterministic PGS sweep."""
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        # The four corner normals of each box act on the same DoF after Schur elimination.
+        penetrations = np.array([0.001, 0.002])
+        for i, penetration in enumerate(penetrations):
+            pose = wp.transformf((0.6 * i, 0.0, 0.04 - penetration), wp.quat_identity())
+            body = builder.add_link(xform=pose)
+            builder.add_shape_box(body, hx=0.12, hy=0.08, hz=0.04)
+            builder.add_articulation([builder.add_joint_prismatic(-1, body, axis=newton.Axis.Z, parent_xform=pose)])
+        model = builder.finalize(device=self.device)
+        mode = wp.DeterministicMode.RUN_TO_RUN
+        config = make_scc_sparse_config(deterministic=mode)
+        config.scc.use_schur_complement = True
+        config.scc.max_alternating_iterations = 1
+        config.scc.inequality_sweeps_per_iteration = 1
+        solver = SolverKamino(model, config, collision_pipeline=newton.CollisionPipeline(model, deterministic=mode))
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        dt = 0.005
+        solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+
+        expected = config.constraints.gamma * (penetrations - config.constraints.delta) / dt
+        np.testing.assert_allclose(state_out.body_qd.numpy()[:, 2], expected, rtol=0.0, atol=1.0e-5)
 
     def test_08d3d_dense_schur_keeps_arms_on_kinematic_base_apart(self):
         """Color two arms on one kinematic base as separate nodes.
@@ -3768,10 +3685,9 @@ class TestSCCSolver(NewtonTestCase):
             use_fk_solver=False,
             sparse_jacobian=False,
             sparse_dynamics=False,
-            use_collision_detector=True,
             scc=kamino_config.SCCSolverConfig(use_schur_complement=True, max_alternating_iterations=1),
         )
-        solver = SolverKamino(model, config=config)
+        solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
         state_in, state_out = model.state(), model.state()
         newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
         solver.step(state_in, state_out, control=model.control(), contacts=None, dt=0.005)
@@ -3822,16 +3738,10 @@ class TestSCCSolver(NewtonTestCase):
                     config = SolverKamino.Config(
                         dynamics_solver="scc",
                         scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                        use_collision_detector=True,
                         sparse_dynamics=sparse,
                         sparse_jacobian=sparse,
-                        collision_detector=kamino_config.CollisionDetectorConfig(
-                            max_contacts=16,
-                            max_contacts_per_world=16,
-                            max_contacts_per_pair=8,
-                        ),
                     )
-                    solver = SolverKamino(model, config=config)
+                    solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                     state_0 = model.state()
                     state_1 = model.state()
                     for _ in range(steps):
@@ -3888,16 +3798,10 @@ class TestSCCSolver(NewtonTestCase):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
                     scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 joint_qd = state_0.joint_qd.numpy()
@@ -3923,7 +3827,7 @@ class TestSCCSolver(NewtonTestCase):
 
     @requires("git", "pxr.Usd")
     def test_08b_dr_legs_contact_capacity_scales_with_world_count(self):
-        """Scale DR Legs contact capacity with the replicated world count."""
+        """Reserve the DR Legs contact capacity in every replicated world."""
         if not self.device.is_cuda:
             self.skipTest("Dr Legs multi-world capacity regression uses the CUDA graph path")
 
@@ -3935,15 +3839,14 @@ class TestSCCSolver(NewtonTestCase):
         world_count = 3
         args = SimpleNamespace(
             world_count=world_count,
-            use_kamino_contacts=False,
             dynamics_solver="scc",
+            integrator="euler",
         )
         example = Example(ViewerNull(num_frames=1), args)
 
-        expected_capacity = 72 * world_count
-        self.assertEqual(example.model.rigid_contact_max, expected_capacity)
-        self.assertEqual(example.contacts.rigid_contact_max, expected_capacity)
-        self.assertEqual(example.collision_pipeline.rigid_contact_max, expected_capacity)
+        self.assertEqual(example.solver.world_contact_capacity, [72] * world_count)
+        self.assertGreaterEqual(example.collision_pipeline.rigid_contact_max, 72 * world_count)
+        self.assertEqual(example.contacts.rigid_contact_max, example.collision_pipeline.rigid_contact_max)
 
     @requires("git", "pxr.Usd")
     def test_09_dr_legs_scc_first_contact_remains_finite(self):
@@ -3963,7 +3866,6 @@ class TestSCCSolver(NewtonTestCase):
 
         args = SimpleNamespace(
             world_count=1,
-            use_kamino_contacts=True,
             dynamics_solver="scc",
             bilateral_solver_type=backend,
             ldl_ordering=ordering,
@@ -4019,7 +3921,6 @@ class TestSCCSolver(NewtonTestCase):
 
         args = SimpleNamespace(
             world_count=1,
-            use_kamino_contacts=True,
             dynamics_solver="scc",
         )
         example = Example(ViewerNull(num_frames=1), args)
@@ -4079,7 +3980,6 @@ class TestSCCSolver(NewtonTestCase):
 
         args = SimpleNamespace(
             world_count=1,
-            use_kamino_contacts=True,
             dynamics_solver="scc",
         )
         example = Example(ViewerNull(num_frames=1), args)
@@ -4891,7 +4791,6 @@ class TestSCCSolver(NewtonTestCase):
             dynamics_solver="scc",
             sparse_dynamics=True,
             sparse_jacobian=True,
-            use_collision_detector=True,
             integrator="moreau",
             constraints=kamino_config.ConstraintStabilizationConfig(
                 contact_recovery_time=time_step * (1.0 / 0.01 - 1.0), delta=0.0
@@ -4901,7 +4800,7 @@ class TestSCCSolver(NewtonTestCase):
                 bilateral_solve_interval=1,
             ),
         )
-        solver = SolverKamino(model, config=config)
+        solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
         state_0 = model.state()
         state_1 = model.state()
         body_qd = state_0.body_qd.numpy()
@@ -4945,16 +4844,10 @@ class TestSCCSolver(NewtonTestCase):
             with self.subTest(sparse=sparse):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
-                    use_collision_detector=True,
                     sparse_dynamics=sparse,
                     sparse_jacobian=sparse,
-                    collision_detector=kamino_config.CollisionDetectorConfig(
-                        max_contacts=16,
-                        max_contacts_per_world=16,
-                        max_contacts_per_pair=8,
-                    ),
                 )
-                solver = SolverKamino(model, config=config)
+                solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
                 state_0.body_f.assign(body_force)
@@ -5397,7 +5290,7 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
         """
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverKamino.register_custom_attributes(builder)
-        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.0, margin=0.0)
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=1.0e-3, margin=0.0)
         radius = 0.02
         parent, joints = -1, []
         for k in range(6):
@@ -5436,7 +5329,13 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
 
     @staticmethod
     def _rollout_armature_dominant_chain(
-        model, config, num_worlds: int = 1, steps: int = 3, capture: bool = False, seeds: tuple[int, ...] = (0,)
+        model,
+        config,
+        num_worlds: int = 1,
+        steps: int = 3,
+        capture: bool = False,
+        seeds: tuple[int, ...] = (0,),
+        detect: bool = False,
     ) -> tuple[SolverKamino, np.ndarray]:
         """Step the chain from fixed velocities and targets, and return the joint velocities after each step.
 
@@ -5446,6 +5345,7 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
 
         Args:
             seeds: Seeds of the random velocities and targets; world ``w`` uses ``seeds[w % len(seeds)]``.
+            detect: Whether the solver owns a collision pipeline that detects contacts every step.
         """
         patterns = []
         for seed in seeds:
@@ -5453,7 +5353,8 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
             targets = rng.uniform(-0.3, 0.3, model.joint_coord_count // num_worlds)
             patterns.append((targets, rng.uniform(-0.5, 0.5, model.joint_dof_count // num_worlds)))
         worlds = [patterns[w % len(patterns)] for w in range(num_worlds)]
-        solver = SolverKamino(model, config)
+        pipeline = _make_pipeline(model, 16) if detect else None
+        solver = SolverKamino(model, config, collision_pipeline=pipeline)
         model.joint_q.zero_()
         model.joint_qd.assign(np.concatenate([velocities for _, velocities in worlds]))
         state_in, state_out = model.state(), model.state()
@@ -5495,6 +5396,13 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
             with self.subTest(use_schur_complement=use_schur_complement, unilateral_solver=unilateral_solver):
                 (_, dense), (solver, sparse) = rollout(configs[0]), rollout(configs[1])
                 np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
+                if not use_schur_complement and unilateral_solver == "pgs":
+                    # Force the matrix-free budget fallback on this small decoupled chain.
+                    configs[1].deterministic = wp.DeterministicMode.RUN_TO_RUN
+                    budget = "newton._src.solvers.kamino._src.solvers.scc.solver._MAX_CACHED_BILATERAL_COUPLING_ENTRIES"
+                    with mock.patch(budget, 0):
+                        _, matrix_free = rollout(configs[1])
+                    np.testing.assert_allclose(matrix_free, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
                 if use_schur_complement and wp.get_device(test_context.device).is_cuda:
                     # The chain must keep taking the paths that form row products and matrix
                     # entries from the Jacobian blocks themselves.
@@ -5514,12 +5422,7 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
         model = self._build_armature_dominant_chain(effort_limit=100.0, ground=True)
         configs = []
         for factory in (make_scc_dense_config, make_scc_sparse_config):
-            config = factory(
-                collision_detector=kamino_config.CollisionDetectorConfig(
-                    max_contacts=16, max_contacts_per_world=16, max_contacts_per_pair=8
-                )
-            )
-            config.use_collision_detector = True
+            config = factory()
             config.scc.use_schur_complement = True
             config.scc.unilateral_solver = "pgs"
             configs.append(config)
@@ -5531,9 +5434,9 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
             certified.append(int(np.count_nonzero((eligible != 0) & (failure == 0))))
             return original(condensation, compact_inputs)
 
-        _, dense = self._rollout_armature_dominant_chain(model, configs[0])
+        _, dense = self._rollout_armature_dominant_chain(model, configs[0], detect=True)
         with mock.patch.object(EffortLimitCondensation, "publish", autospec=True, side_effect=publish):
-            solver, sparse = self._rollout_armature_dominant_chain(model, configs[1])
+            solver, sparse = self._rollout_armature_dominant_chain(model, configs[1], detect=True)
         path = solver._solver_kamino._solver_fd._sparse_path
         self.assertIsNotNone(solver._solver_kamino._problem_fd.joint_decoupling)
         self.assertIsNotNone(path.effort_limit_condensation)

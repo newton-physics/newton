@@ -77,8 +77,8 @@ def _create_witness_kernel(distance_query=None, *, refinement_normal=None):
 
     @wp.kernel(module="unique", enable_backward=False)
     def kernel(
-        mesh_a: wp.uint64,
-        mesh_b: wp.uint64,
+        mesh_a: wp.handle,
+        mesh_b: wp.handle,
         rotation: wp.quat,
         position: wp.vec3,
         max_iter: int,

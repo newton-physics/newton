@@ -113,13 +113,21 @@ can inherit ``model.vbd`` settings.
        go, and the radius cap of 0.5 x this x query radius.
      - Rarely; DAT damping with a query radius you cannot raise.
      - Values near 1 leave no safety for detection error.
+   * - ``particle_contact_initialization`` (False)
+     - Predict the initial displacement from current contact gaps, masses,
+       stiffnesses and friction.
+     - Resting layers jitter or a supported sheet slides too slowly at low
+       iteration counts. See :ref:`vbd-jitter-pipeline`.
+     - Adds four contact sweeps (32 with self-contact) and 80 bytes per
+       candidate slot. A drape can slip too far and a gripper can release
+       the cloth late.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
-       start. Always pass it together with the gap.
+       start.
      - Visible gaps between layers are too small; see
        :ref:`vbd-margin-gap-guide`.
      - Rest neighbours beyond the topological filter push each other when it
@@ -201,19 +209,9 @@ can inherit ``model.vbd`` settings.
      - Excessive damping can slow settling after a disturbance. Rebuild the
        solver after changes.
 
-Deprecated aliases remain for one release cycle: ``particle_self_contact_radius``
-(legacy radius and margin pair) and ``particle_collision_detection_interval``
-(now the self-contact slot of the collision schedule). New code should not use them. Passing a
-margin without a gap also triggers the legacy meaning of the margin and a
-deprecation warning, so always pass both.
-
 .. _vbd-rigid-compliance:
 
-Rigid constraints use compliant ALM. The ``rigid_avbd_alpha``,
-``rigid_avbd_joint_alpha``, ``rigid_avbd_contact_alpha``, and
-``rigid_avbd_gamma`` arguments are deprecated; omit them. Scenes tuned for the
-removed legacy AVBD path need revalidation; the same settings can produce
-different behavior.
+Rigid constraints use compliant ALM.
 
 Finite stiffness permits some stretch, joint displacement, or contact
 penetration even after convergence. If deformation is larger than expected,
@@ -430,6 +428,10 @@ positive stiffness. Tune the Dahl parameters under cyclic loading and
 unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 ``dahl_tau`` sets the deformation scale over which it evolves. See the
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
+
+**Viscoelastic relaxation (experimental).** Use for cables whose force decays
+under a held deformation or that creep under a held load. Relaxing rods are
+stiffer during fast motion and can need more iterations. See :ref:`vbd-cable-relaxation`.
 
 Time step, substeps and iterations
 ``````````````````````````````````
@@ -898,10 +900,21 @@ Work through these steps in order and stop at the first one that fixes it.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
-4. Increasing the iterations or the collision detection frequency also helps,
-   but both increase the computational cost. Only use them as the last resort.
-   Iterations: ``iterations``. Detection frequency: set the self-contact slot
-   to the ``ITERATIONS`` schedule and give it a frequency,
+4. If resting layers jitter less in a test with friction disabled, restore
+   friction and try ``particle_contact_initialization=True`` at the current
+   iteration count. Run the same scene again with the predictor off and
+   enough extra iterations to match the frame time. Compare residual motion
+   over the same stationary interval in both runs.
+   Raising ``friction_epsilon`` changes the friction law and may weaken a grasp.
+
+   For a drape or grasp, check slip distance and release time against a
+   separate reference run with the predictor off and the same time step.
+   Use enough iterations in the reference run for those measurements to
+   stabilize.
+5. As a last resort, increase ``iterations`` or the collision detection
+   frequency. Both increase the cost per step. If the contact set changes
+   during the solve, try more frequent detection. For example, set the
+   self-contact slot to the ``ITERATIONS`` schedule with a frequency of 2.
 
    .. code-block:: python
 
@@ -915,7 +928,7 @@ Work through these steps in order and stop at the first one that fixes it.
           collision_frequency={newton.solvers.SolverBase.CollisionSlot.SOFT_SELF_CONTACT: 2},
       )
 
-   which detects before the inertial step and then before every second
+   This detects before the inertial step and then before every second
    iteration, in place of the pass after the inertial step. With
    ``rigid_soft_enable_dat`` on, give the ``RIGID`` slot the same type and
    frequency; the solver raises in ``step`` otherwise, because the two DAT
@@ -1341,6 +1354,9 @@ before the next step:
 
 - :attr:`ModelFlags.JOINT_DOF_PROPERTIES` for rod gains in
   ``model.joint_target_ke`` or ``model.joint_target_kd``.
+- :attr:`ModelFlags.JOINT_DOF_FORCE_PROPERTIES` for rod material coefficients in
+  ``model.vbd.rod_material_*`` or joint material indices in
+  ``model.joint_rod_material``.
 - :attr:`ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES` for rod rest
   rotations in ``model.joint_rest_q``.
 - :attr:`ModelFlags.JOINT_PROPERTIES` after toggling ``model.joint_enabled``.
@@ -1466,6 +1482,10 @@ These examples demonstrate cable setup and behavior:
      - :github:`cable_bundle_hysteresis <newton/examples/cable/example_cable_bundle_hysteresis.py>`
      - Cyclic bending leaves residual curvature; compare with ``--no-dahl``
        for the elastic response.
+   * - Viscoelastic release
+     - :github:`cable_viscoelastic_release <newton/examples/vbd/example_cable_viscoelastic_release.py>`
+     - Compare the relaxing cable's tip drop with elastic controls at its equilibrium
+       and instantaneous stiffnesses. With ``--no-visco`` all three follow the same motion.
    * - Cable-driven table
      - :github:`cable_cross_slide_table <newton/examples/cable/example_cable_cross_slide_table.py>`
      - Driven pulleys move two carriages through a cable loop with wrapping

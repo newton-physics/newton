@@ -12,8 +12,9 @@ import warp as wp
 import newton
 from newton import ModelBuilder
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.geometry import CollisionDetector, ContactAggregation, ContactMode
+from newton._src.solvers.kamino._src.geometry import ContactAggregation, ContactMode
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.kamino.utils.make import NewtonContactDetector
 from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils import basics
 
@@ -40,23 +41,16 @@ class TestContactAggregation(NewtonTestCase):
 
     def test_contact_aggregation(self):
         """
-        Test the collision detector with the primitive pipeline
-        on multiple worlds containing boxes_nunchaku model.
+        Test contact aggregation on multiple worlds containing boxes_nunchaku model.
         """
-        # Create and set up a model builder
+        # Create and set up a model builder, sinking the bodies slightly so their resting contacts are detected
         builder = ModelBuilder()
-        builder.replicate(builder=self.build_func(), copy_count=3)
+        builder.replicate(builder=self.build_func(z_offset=-1.0e-3), copy_count=3)
         model = ModelKamino.from_newton(builder.finalize(self.default_device))
         data = model.data()
 
-        # Create a collision detector with primitive pipeline
-        config = CollisionDetector.Config(
-            pipeline="primitive",
-            broadphase="explicit",
-            bvtype="aabb",
-        )
-        detector = CollisionDetector(model=model, config=config)
-        self.assertIs(detector.device, self.default_device)
+        # Create a collision detector
+        detector = NewtonContactDetector(model)
 
         # Create a contacts aggregator
         aggregator = ContactAggregation(model=model, contacts=detector.contacts)
@@ -122,6 +116,7 @@ class TestContactAggregation(NewtonTestCase):
                 np.testing.assert_allclose(
                     actual=body_net_force_np[w, b],
                     desired=expected_force,
+                    atol=1e-6,
                     err_msg=f"World {w} Body {b} net force mismatch",
                 )
                 self.assertEqual(
@@ -142,6 +137,7 @@ class TestContactAggregation(NewtonTestCase):
                 np.testing.assert_allclose(
                     actual=geom_net_force_np[w, g],
                     desired=expected_force,
+                    atol=1e-6,
                     err_msg=f"World {w} Geom {g} net force mismatch",
                 )
                 self.assertEqual(

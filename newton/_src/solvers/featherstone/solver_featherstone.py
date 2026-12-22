@@ -88,9 +88,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         Floating-base systems require an explicit free joint with which the body is connected to the world,
         see :meth:`newton.ModelBuilder.add_joint_free`.
 
-    Semi-implicit time integration is a variational integrator that
-    preserves energy, however it not unconditionally stable, and requires a time-step
-    small enough to support the required stiffness and damping forces.
+    Semi-implicit time integration requires a time step small enough for the
+    stiffness and damping forces in the model.
 
     See: https://en.wikipedia.org/wiki/Semi-implicit_Euler_method
 
@@ -99,6 +98,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
     Joint limitations:
         - Supported joint types: PRISMATIC, REVOLUTE, BALL, FIXED, FREE, DISTANCE (treated as FREE), D6.
           ROD joints are not supported.
+        - FREE and DISTANCE joints ignore :attr:`~newton.Model.joint_damping` on all six degrees of freedom
+          (three linear and three angular).
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_limit_ke`/:attr:`~newton.Model.joint_limit_kd`,
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and :attr:`~newton.Control.joint_f`
           are supported.
@@ -166,7 +167,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         """
         Args:
             model: The model to be simulated.
-            angular_damping: Angular damping factor. Defaults to 0.05.
+            angular_damping: Accepted for compatibility and unused by this solver.
             update_mass_matrix_interval: How often to update the mass matrix (every n-th time the :meth:`step` function gets called). The update is also forced on the next step after :meth:`notify_model_changed` reports body, joint DOF or inertial changes. Both decisions are made on the host when :meth:`step` runs, so a captured CUDA graph replays the choice made at capture time; use an interval of 1 or recapture after such a notification. Defaults to 1.
             use_tile_gemm: Whether to use operators from Warp's Tile API to solve for joint accelerations. A kernel is compiled per distinct articulation size. Defaults to False.
             fuse_cholesky: Whether to fuse the Cholesky decomposition into the inertia matrix evaluation kernel when using the Tile API. Only used if `use_tile_gemm` is true. Defaults to True.
@@ -260,6 +261,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         self._particle_f_work = (
             wp.empty((model.particle_count,), dtype=wp.vec3, device=model.device) if model.particle_count else None
         )
+        self._allocate_particle_qd_force_work()
 
         if self.use_tile_gemm and model.joint_count:
             if self.fuse_cholesky and not self._has_joint_mimics:
@@ -716,26 +718,30 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
+            particle_state = state_in
             if particle_f is not None:
+                # Particle forces see the velocity that integration imposes on kinematic particles this step.
+                particle_state = self._particle_force_state(state_in, control, dt)
+
                 # damped springs
-                eval_spring_forces(model, state_in, particle_f)
+                eval_spring_forces(model, particle_state, particle_f)
 
                 # triangle elastic and lift/drag forces
-                eval_triangle_forces(model, state_in, control, particle_f)
+                eval_triangle_forces(model, particle_state, control, particle_f)
 
                 # triangle bending
-                eval_bending_forces(model, state_in, particle_f)
+                eval_bending_forces(model, particle_state, particle_f)
 
                 # tetrahedral FEM
-                eval_tetrahedra_forces(model, state_in, control, particle_f)
+                eval_tetrahedra_forces(model, particle_state, control, particle_f)
 
                 # particle-particle interactions
-                eval_particle_contact_forces(model, state_in, particle_f)
+                eval_particle_contact_forces(model, particle_state, particle_f)
 
                 # particle shape contact for non-articulated models; articulated models run this after ID
                 # so contacts see the freshly reconstructed public COM twist.
                 if not model.joint_count:
-                    eval_particle_body_contact_forces(model, state_in, contacts, particle_f, body_f)
+                    eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
 
             # muscles
             if False:
@@ -820,7 +826,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 if particle_f is not None:
                     eval_particle_body_contact_forces(
                         model,
-                        state_in,
+                        particle_state,
                         contacts,
                         particle_f,
                         body_f,

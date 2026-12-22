@@ -5,8 +5,6 @@
 KAMINO: Detection and removal of the numerically redundant rows of batched symmetric positive semi-definite matrices
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
@@ -36,7 +34,7 @@ __all__ = ["RedundantRowShift"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 ###
 # Constants
@@ -418,7 +416,9 @@ def _make_shift_redundant_rows_kernel(block_dim: int, max_rows: int, shared: boo
     diagonal_offset = rows
     ratio_offset = 2 * rows
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def _shift_redundant_rows(
         # Inputs:
         ld: wp.array[wp.int32],
@@ -605,7 +605,9 @@ def _make_check_kernel():
     tile = _CHECK_TILE
     forward, backward = _make_triangular_solves(1)
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def _check_shifted_rows(
         # Inputs:
         num_rows: wp.array[wp.int32],
@@ -709,11 +711,21 @@ def _make_check_kernel():
 ###
 
 
+def _span(a: wp.array) -> tuple[int, int]:
+    """The range of byte addresses spanned by the entries of an array, from its shape and strides."""
+    offsets = [(n - 1) * stride for n, stride in zip(a.shape, a.strides, strict=True)]
+    start = a.ptr + sum(min(offset, 0) for offset in offsets)
+    end = a.ptr + sum(max(offset, 0) for offset in offsets) + wp.types.type_size_in_bytes(a.dtype)
+    return start, end
+
+
 def _overlap(a: wp.array, b: wp.array) -> bool:
     """Whether the memory spans of two arrays overlap, which empty arrays never do."""
-    if a.capacity == 0 or b.capacity == 0:
+    if a.size == 0 or b.size == 0:
         return False
-    return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+    a_start, a_end = _span(a)
+    b_start, b_end = _span(b)
+    return a_start < b_end and b_start < a_end
 
 
 class RedundantRowShift:

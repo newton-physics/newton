@@ -358,9 +358,9 @@ def _has_dynamic_cts(act_type: int, k_p: float, k_d: float, tau_max: float, arma
     return armature > 0.0 or damping > 0.0 or _has_unbounded_implicit_pd(act_type, k_p, k_d, tau_max)
 
 
-def _has_friction_cts(dof_type: JointDoFType, f_j: float) -> bool:
+def _has_friction_cts(dof_type: JointDoFType, f_j: float, f_load_j: float = 0.0) -> bool:
     """Returns whether an axis has a Coulomb-friction constraint row."""
-    return dof_type != JointDoFType.FREE and f_j > 0.0
+    return dof_type != JointDoFType.FREE and (f_j > 0.0 or f_load_j > 0.0)
 
 
 @wp.func
@@ -416,9 +416,12 @@ def has_rod_dynamic_cts_wp(k_p: float, k_d: float) -> bool:
 
 
 @wp.func
-def has_friction_cts_wp(dof_type: int, f_j: float) -> bool:
-    """Returns whether one joint DoF has a Coulomb-friction constraint row."""
-    return dof_type != JointDoFType.FREE and f_j > 0.0
+def has_friction_cts_wp(dof_type: int, f_j: float, f_load_j: float) -> bool:
+    """Returns whether one joint DoF has a Coulomb-friction constraint row.
+
+    A row exists when the DoF has constant friction ``f_j`` or load-dependent friction ``f_load_j``.
+    """
+    return dof_type != JointDoFType.FREE and (f_j > 0.0 or f_load_j > 0.0)
 
 
 class JointCorrectionMode(IntEnum):
@@ -501,6 +504,20 @@ def _axis_rotmatn_from_vec3f(vec: wp.vec3f) -> wp.mat33f:
     ay = wp.normalize(ay)
     az = wp.cross(ax, ay)
     return wp.matrix_from_cols(ax, ay, az)
+
+
+@wp.func
+def complete_joint_axis_basis(axes: mat63f, start: int, count: int) -> wp.mat33f:
+    """Complete a basis while preserving the order and signs of the supplied axes."""
+    if count == 0:
+        return wp.identity(3, dtype=wp.float32)
+    first = axes[start]
+    if count == 1:
+        return _axis_rotmatn_from_vec3f(first)
+    second = axes[start + 1]
+    if count == 3:
+        return wp.matrix_from_cols(first, second, axes[start + 2])
+    return wp.matrix_from_cols(first, second, wp.cross(first, second))
 
 
 class JointDoFType(IntEnum):
@@ -1234,12 +1251,12 @@ class JointDoFType(IntEnum):
         # Determine the joint axes matrix based on the DoF type and axes
         if dof_type == JointDoFType.FIXED or dof_type == JointDoFType.ROD:
             pass  # R_axis_j is already set to identity
-        elif dof_type == JointDoFType.REVOLUTE:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.PRISMATIC:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
+        elif (
+            dof_type == JointDoFType.REVOLUTE
+            or dof_type == JointDoFType.PRISMATIC
+            or dof_type == JointDoFType.CYLINDRICAL
+        ):
+            R_axis_j = complete_joint_axis_basis(dof_axes, 0, 1)
         elif dof_type == JointDoFType.UNIVERSAL:
             ax = dof_axes[0]
             ay = dof_axes[1]
@@ -1464,6 +1481,20 @@ class JointsModel:
     Coulomb friction force or torque of each joint DoF [N, N·m].
 
     Each translational DoF uses a force [N], and each rotational DoF uses a torque [N·m].
+    Shape of ``(sum_of_num_joint_dofs,)``.
+    """
+
+    f_load_j: wp.array[wp.float32] | None = None
+    """
+    Load-dependent Coulomb friction of each joint DoF [m], i.e. friction torque per unit radial
+    force (e.g. ``mu * r`` for a pin in a bushing). Its product with the radial constraint force of
+    the previous step is added to ``f_j``. Nonzero only on revolute DoFs.
+    Shape of ``(sum_of_num_joint_dofs,)``.
+    """
+
+    f_load_force_max_j: wp.array[wp.float32] | None = None
+    """
+    Largest radial force [N] that :attr:`f_load_j` multiplies; ``inf`` leaves it unbounded.
     Shape of ``(sum_of_num_joint_dofs,)``.
     """
 

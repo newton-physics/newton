@@ -139,17 +139,17 @@ def _load_sdf_file(filename: str | os.PathLike[str]) -> dict[str, np.ndarray]:
 class SDFData:
     """Encapsulates all data needed for SDF-based collision detection.
 
-    Contains both sparse (narrow band) and coarse (background) SDF volumes
-    with the same spatial extents but different resolutions.
+    Stores the IDs of the sparse (narrow-band) and coarse (background) Warp volumes.
+    The volumes share spatial extents and have different resolutions.
     """
 
     # Sparse (narrow band) SDF - high resolution near surface
-    sparse_sdf_ptr: wp.uint64
+    sparse_sdf_ptr: wp.handle
     sparse_voxel_size: wp.vec3
     sparse_voxel_radius: wp.float32
 
     # Coarse (background) SDF - 8x8x8 covering entire volume
-    coarse_sdf_ptr: wp.uint64
+    coarse_sdf_ptr: wp.handle
     coarse_voxel_size: wp.vec3
 
     # Shared extents (same for both volumes)
@@ -332,7 +332,7 @@ class SDF:
         return int(self.data.sparse_sdf_ptr) == 0 and int(self.data.coarse_sdf_ptr) == 0 and self.texture_data is None
 
     def validate(self) -> None:
-        """Validate consistency of kernel pointers and owned volumes."""
+        """Validate consistency of volume IDs and owned volumes."""
         if int(self.data.sparse_sdf_ptr) == 0 and self.sparse_volume is not None:
             raise ValueError("SDFData sparse pointer is empty but sparse_volume is set.")
         if int(self.data.coarse_sdf_ptr) == 0 and self.coarse_volume is not None:
@@ -764,8 +764,7 @@ class SDF:
                 winding_threshold = 0.5
                 if sign_method_resolved == "winding":
                     tex_mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-                    signed_volume = compute_mesh_signed_volume(pos, indices)
-                    winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
+                    winding_threshold = compute_mesh_winding_threshold(pos, indices)
                 else:
                     # Parity and pseudo-normal queries need no winding-number
                     # acceleration on the mesh.
@@ -892,13 +891,13 @@ def create_empty_sdf_data() -> SDFData:
     """Create an empty SDFData struct for shapes that don't need SDF collision.
 
     Returns:
-        An SDFData struct with zeroed pointers and extents.
+        An SDFData struct with volume IDs and extents set to zero.
     """
     sdf_data = SDFData()
-    sdf_data.sparse_sdf_ptr = wp.uint64(0)
+    sdf_data.sparse_sdf_ptr = wp.handle(0)
     sdf_data.sparse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.sparse_voxel_radius = 0.0
-    sdf_data.coarse_sdf_ptr = wp.uint64(0)
+    sdf_data.coarse_sdf_ptr = wp.handle(0)
     sdf_data.coarse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.center = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.half_extents = wp.vec3(0.0, 0.0, 0.0)
@@ -907,30 +906,153 @@ def create_empty_sdf_data() -> SDFData:
     return sdf_data
 
 
-@wp.kernel
-def compute_mesh_signed_volume_kernel(
+_SIGNED_VOLUME_CHUNK = 256
+"""Triangles per partial result of :func:`compute_mesh_signed_volume`, in array order."""
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_bounds_partials_kernel(
     points: wp.array[wp.vec3],
     indices: wp.array[wp.int32],
-    volume_sum: wp.array[wp.float32],
+    num_tris: int,
+    chunk: int,
+    bounds: wp.array2d[wp.vec3],
 ):
-    """Compute signed volume contribution from each triangle."""
-    tri_idx = wp.tid()
-    v0 = points[indices[tri_idx * 3 + 0]]
-    v1 = points[indices[tri_idx * 3 + 1]]
-    v2 = points[indices[tri_idx * 3 + 2]]
-    wp.atomic_add(volume_sum, 0, wp.dot(v0, wp.cross(v1, v2)) / 6.0)
+    """Bound only referenced vertices so unused points cannot change the winding threshold."""
+    c = wp.tid()
+    start = c * chunk * 3
+    end = wp.min((c + 1) * chunk, num_tris) * 3
+    lo = points[indices[start]]
+    hi = lo
+    for i in range(start + 1, end):
+        p = points[indices[i]]
+        lo = wp.min(lo, p)
+        hi = wp.max(hi, p)
+    bounds[0, c] = lo
+    bounds[1, c] = hi
+
+
+@wp.kernel(enable_backward=False)
+def compute_mesh_signed_volume_partials_kernel(
+    points: wp.array[wp.vec3],
+    indices: wp.array[wp.int32],
+    center: wp.vec3d,
+    num_tris: int,
+    chunk: int,
+    partials: wp.array[wp.float64],
+):
+    """Sum six times the signed volume of one fixed chunk of triangles about ``center``, in triangle order, in float64."""
+    c = wp.tid()
+    start = c * chunk
+    end = wp.min(start + chunk, num_tris)
+    total = wp.float64(0.0)
+    for t in range(start, end):
+        v0 = wp.vec3d(points[indices[t * 3 + 0]]) - center
+        v1 = wp.vec3d(points[indices[t * 3 + 1]]) - center
+        v2 = wp.vec3d(points[indices[t * 3 + 2]]) - center
+        total += wp.dot(v0, wp.cross(v1, v2))
+    partials[c] = total
+
+
+def _compute_mesh_signed_volume_and_diagonal(points: wp.array, indices: wp.array) -> tuple[float, float]:
+    """Return the signed volume about the AABB center [m^3] and the AABB diagonal [m] of a mesh."""
+    num_points = points.shape[0]
+    num_tris = indices.shape[0] // 3
+    if num_points == 0 or num_tris == 0:
+        return 0.0, 0.0
+    device = points.device
+    chunk = _SIGNED_VOLUME_CHUNK
+
+    volume_chunks = (num_tris + chunk - 1) // chunk
+    bounds = wp.empty((2, volume_chunks), dtype=wp.vec3, device=device)
+    wp.launch(
+        compute_mesh_bounds_partials_kernel,
+        dim=volume_chunks,
+        inputs=[points, indices, num_tris, chunk],
+        outputs=[bounds],
+        device=device,
+    )
+    # Minimum and maximum are exact, so the bounds do not depend on the order.
+    lower, upper = bounds.numpy()
+    lo = lower.min(axis=0).astype(np.float64)
+    hi = upper.max(axis=0).astype(np.float64)
+    center = 0.5 * (lo + hi)
+
+    partials = wp.empty(volume_chunks, dtype=wp.float64, device=device)
+    wp.launch(
+        compute_mesh_signed_volume_partials_kernel,
+        dim=volume_chunks,
+        inputs=[points, indices, wp.vec3d(*center), num_tris, chunk],
+        outputs=[partials],
+        device=device,
+    )
+    return float(partials.numpy().sum() / 6.0), float(np.linalg.norm(hi - lo))
 
 
 def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
-    """Compute signed volume of a mesh on GPU. Positive = correct winding, negative = inverted."""
-    num_tris = indices.shape[0] // 3
-    volume_sum = wp.zeros(1, dtype=wp.float32)
-    wp.launch(compute_mesh_signed_volume_kernel, dim=num_tris, inputs=[points, indices, volume_sum])
-    return float(volume_sum.numpy()[0])
+    """Compute the signed volume of a mesh about the center of its AABB. Positive = correct winding, negative = inverted.
+
+    The reference is the center of the axis-aligned bounds of the referenced vertices. For a closed mesh this is the
+    enclosed volume. For an open mesh the volume depends on the reference point, so a fixed point in the mesh's
+    own bounds makes the sign independent of where the mesh origin is.
+
+    Each thread sums a fixed chunk of triangles in triangle order in float64, and the host sums the chunk totals
+    in a fixed order, so the result is the same in every run on a device. For meshes whose signed volume is near
+    zero, an unordered float32 sum could give either sign. The extra memory is one float64 per chunk of triangles
+    and two bounds vectors per chunk of triangles.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices; trailing indices that do not form a triangle are ignored.
+
+    Returns:
+        The signed volume [m^3], or 0.0 for a mesh without points or triangles.
+    """
+    return _compute_mesh_signed_volume_and_diagonal(points, indices)[0]
+
+
+def mesh_volume_orientation(signed_volume: float, aabb_diagonal: float, num_tris: int) -> float:
+    """Return the orientation of a mesh from its signed volume about the AABB center.
+
+    Volumes within the rounding tolerance ``eps * aabb_diagonal^3 * max(num_tris, 1)`` give 0.0: for such
+    meshes (for example flat or open sheets) the sign carries no information and could differ between devices or
+    summation orders. Each centered triangle term is at most ``aabb_diagonal^3 / 8``, so the tolerance scales
+    with the mesh and small inverted meshes keep their sign.
+
+    Args:
+        signed_volume: Signed volume about the AABB center [m^3].
+        aabb_diagonal: Length of the AABB diagonal [m].
+        num_tris: Number of triangles.
+
+    Returns:
+        1.0 for outward winding, -1.0 for inverted winding, 0.0 when the sign is not known.
+    """
+    tolerance = np.finfo(np.float64).eps * aabb_diagonal**3 * max(num_tris, 1)
+    if abs(signed_volume) <= tolerance:
+        return 0.0
+    return 1.0 if signed_volume > 0.0 else -1.0
+
+
+def compute_mesh_winding_threshold(points: wp.array, indices: wp.array) -> float:
+    """Return the winding-number threshold that classifies the inside of a mesh.
+
+    The threshold is -0.5 for a mesh with inverted winding, and 0.5 otherwise, including meshes whose signed
+    volume is within the tolerance of :func:`mesh_volume_orientation`.
+
+    Args:
+        points: Mesh vertex positions [m].
+        indices: Flat triangle vertex indices.
+
+    Returns:
+        0.5 or -0.5.
+    """
+    signed_volume, diagonal = _compute_mesh_signed_volume_and_diagonal(points, indices)
+    orientation = mesh_volume_orientation(signed_volume, diagonal, indices.shape[0] // 3)
+    return -0.5 if orientation < 0.0 else 0.5
 
 
 @wp.func
-def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
+def get_distance_to_mesh(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
     res = wp.mesh_query_point_sign_winding_number(mesh, point, max_dist, 2.0, winding_threshold)
     if res.result:
         closest = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
@@ -945,7 +1067,7 @@ def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, 
 
 
 @wp.func
-def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_parity(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using parity-based ray-cast for inside/outside classification.
 
     Cheaper than :func:`get_distance_to_mesh` (no winding-number accumulation)
@@ -959,7 +1081,7 @@ def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 
 @wp.func
-def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_normal(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using the angle-weighted pseudo-normal for the sign.
 
     Gives a stable local side-of-surface classification for open
@@ -975,8 +1097,8 @@ def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 @wp.kernel
 def sdf_from_mesh_kernel(
-    mesh: wp.uint64,
-    sdf: wp.uint64,
+    mesh: wp.handle,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
     winding_threshold: wp.float32,
@@ -1003,7 +1125,7 @@ def sdf_from_mesh_kernel(
 def sdf_from_primitive_kernel(
     shape_type: wp.int32,
     shape_scale: wp.vec3,
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
 ):
@@ -1038,7 +1160,7 @@ def sdf_from_primitive_kernel(
 
 @wp.kernel
 def check_tile_occupied_mesh_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     tile_points: wp.array[wp.vec3f],
     threshold: wp.vec2f,
     winding_threshold: wp.float32,
@@ -1163,7 +1285,7 @@ def _compute_sdf_from_shape_impl(
 
     Returns:
         Tuple of (sdf_data, sparse_volume, coarse_volume, block_coords) where:
-        - sdf_data: SDFData struct with pointers and extents
+        - sdf_data: SDFData struct with volume IDs and extents
         - sparse_volume: wp.Volume object for sparse SDF (keep alive for reference counting)
         - coarse_volume: wp.Volume object for coarse SDF (keep alive for reference counting)
         - block_coords: List of wp.vec3us tile coordinates for allocated blocks in the sparse volume
@@ -1198,11 +1320,9 @@ def _compute_sdf_from_shape_impl(
             pos = wp.array(verts, dtype=wp.vec3)
             indices = wp.array(shape_geo.indices, dtype=wp.int32)
 
-            winding_threshold = 0.5
             mesh = wp.Mesh(points=pos, indices=indices, support_winding_number=True)
-            signed_volume = compute_mesh_signed_volume(pos, indices)
-            winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
-            if verbose and signed_volume < 0:
+            winding_threshold = compute_mesh_winding_threshold(pos, indices)
+            if verbose and winding_threshold < 0.0:
                 logger.info("Mesh has inverted winding (negative volume), using threshold -0.5")
             m_id = mesh.id
 
@@ -1582,7 +1702,7 @@ def compute_offset_mesh(
 
 @wp.kernel(enable_backward=False)
 def count_isomesh_faces_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     corner_offsets_table: wp.array[wp.vec3ub],
@@ -1623,7 +1743,7 @@ def count_isomesh_faces_kernel(
 
 @wp.kernel(enable_backward=False)
 def generate_isomesh_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     flat_edge_verts_table: wp.array[wp.vec2ub],

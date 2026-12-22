@@ -1085,7 +1085,7 @@ class TestStateControlConversions(NewtonTestCase):
 
         # A solver step reports saturated actuator efforts on the actuated DoFs of both worlds.
         model_newton.set_gravity((0.0, 0.0, 0.0))
-        solver = SolverKamino(model_newton, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model_newton, SolverKamino.Config())
         state_0, state_1 = model_newton.state(), model_newton.state()
         control = model_newton.control()
         control.joint_target_q.assign([2.0, 0.0, 0.0, 2.0])
@@ -1124,9 +1124,6 @@ class TestStateControlConversions(NewtonTestCase):
 
         # Create a Newton control container
         control_newton: Control = model_newton.control()
-        control_newton.joint_target_q = wp.clone(model_newton.joint_q, device=self.default_device)
-        # TODO: remove above lines if joint_target_q in newton gets updated to take into account
-        # initial pose like joint_q does (cf issue #3380 in newton)
         self.assertIsInstance(control_newton.joint_f, wp.array)
         self.assertEqual(control_newton.joint_f.size, model_newton.joint_dof_count)
 
