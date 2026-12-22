@@ -704,6 +704,26 @@ class TestImportUsdFilteredPairs(unittest.TestCase):
         expected = {(min(a, c), max(a, c)) for a in robot for c in cable}
         self.assertLessEqual(expected, set(builder.shape_collision_filter_pairs))
 
+    def test_deformable_owner_above_root_path_keeps_its_filters(self):
+        """A deformable body prim above root_path filters its cable as authoring on the cable does."""
+        from pxr import UsdGeom
+
+        def import_cable(source):
+            stage = _new_stage()
+            owner = UsdGeom.Xform.Define(stage, "/World/Owner").GetPrim()
+            owner.AddAppliedSchema("PhysicsDeformableBodyAPI")
+            cable = _add_cable_curve(stage, "/World/Owner/Cable", [(0.1 * i, 0.0, 1.0) for i in range(4)]).GetPrim()
+            if source == "owner":
+                _filter(owner, "/World/Owner/Cable")
+            elif source == "cable":
+                _filter(cable, "/World/Owner")
+            return _label_pairs(_import(stage, root_path="/World/Owner/Cable"))
+
+        nonadjacent = ("/World/Owner/Cable_edge_capsule_0", "/World/Owner/Cable_edge_capsule_2")
+        self.assertNotIn(nonadjacent, import_cable(None))
+        self.assertIn(nonadjacent, import_cable("owner"))
+        self.assertEqual(import_cable("owner"), import_cable("cable"))
+
     def test_instanced_articulation_target(self):
         """A collider targeting an instanced articulation through its instance proxy path filters every link."""
         stage = _new_stage()

@@ -2066,8 +2066,10 @@ def parse_usd(
         _deformable_import_cable(_deformable_ctx, set(), roots, cable_prims=cable_prims)
 
     authored_articulation_root_paths = []
-    # physics:filteredPairs targets of each source prim under root_path, kept directed so every
-    # source's skipped targets are reported; applied once all shape-backed endpoints exist.
+    # physics:filteredPairs targets of each source prim, kept directed so every source's skipped
+    # targets are reported; applied once all shape-backed endpoints exist. Sources are the prims
+    # under root_path plus the deformable prims the scout found, whose governing body prim can sit
+    # above root_path.
     authored_filtered_targets: dict[str, list[str]] = {}
     for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
         if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
@@ -2076,6 +2078,14 @@ def parse_usd(
             targets = prim.GetRelationship("physics:filteredPairs").GetTargets()
             if targets:
                 authored_filtered_targets[str(prim.GetPath())] = [str(target) for target in targets]
+    for deformable_path in (*_deformable_prims.body_owner, *_deformable_prims.native_physics_exclude_paths):
+        if deformable_path in authored_filtered_targets:
+            continue
+        deformable_prim = stage.GetPrimAtPath(deformable_path)
+        if deformable_prim and deformable_prim.HasRelationship("physics:filteredPairs"):
+            targets = deformable_prim.GetRelationship("physics:filteredPairs").GetTargets()
+            if targets:
+                authored_filtered_targets[deformable_path] = [str(target) for target in targets]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
     if articulation_entries:
