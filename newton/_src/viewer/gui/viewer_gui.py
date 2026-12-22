@@ -43,6 +43,13 @@ if TYPE_CHECKING:
 _SIDEBAR_WIDTH_PX = 300.0
 
 
+class _KeepCurrent:
+    """Sentinel type for an omitted ``current`` argument."""
+
+
+_KEEP_CURRENT: Any = _KeepCurrent()
+
+
 class ViewerGui:
     """Shared ImGui rendering for concrete viewers (GL / RTX)."""
 
@@ -973,7 +980,7 @@ class ViewerGui:
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: str | None = None,
+        current: Any = _KEEP_CURRENT,
     ) -> None:
         """List examples in the workspace explorer, or in a legacy sidebar header.
 
@@ -981,11 +988,13 @@ class ViewerGui:
             tree: Example names and module paths grouped by category.
             callback: Function called with the selected module path.
             current: Optional module path or program identifier to highlight as
-                active without invoking ``callback``.
+                active without invoking ``callback``. Omitting it keeps the
+                current highlight; passing ``None`` clears it.
         """
         first = self._example_tree is None
         self._example_tree, self._example_switch = tree, callback
-        self._example_current = current
+        if current is not _KEEP_CURRENT:
+            self._example_current = current
         if first and not self.workspace_enabled:
             self.register_ui_callback(self._draw_example_browser, position="panel")
 

@@ -22,7 +22,7 @@ from ..utils.render import copy_rgb_frame_uint8
 from .camera import Camera
 from .gl.frame_cache import FrameCache
 from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL
-from .gui.viewer_gui import ViewerGui
+from .gui.viewer_gui import _KEEP_CURRENT, ViewerGui
 from .image_logger import ImageLogger
 from .picking import Picking
 from .plot_logger import PlotLogger
@@ -2672,7 +2672,7 @@ class ViewerGL(ViewerBase):
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: str | None = None,
+        current: Any = _KEEP_CURRENT,
     ) -> None:
         """List examples or host programs in the GUI browser.
 
@@ -2681,7 +2681,8 @@ class ViewerGL(ViewerBase):
             callback: Function called with the selected identifier when the
                 user chooses an entry in the UI.
             current: Optional identifier to highlight as active without
-                invoking ``callback``.
+                invoking ``callback``. Omitting it keeps the current
+                highlight; passing ``None`` clears it.
         """
         if self.gui is not None:
             self.gui.configure_example_browser(tree, callback, current=current)
@@ -2690,7 +2691,7 @@ class ViewerGL(ViewerBase):
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: str | None = None,
+        current: Any = _KEEP_CURRENT,
     ) -> None:
         """List Newton examples in the GUI for the example runner."""
         self.configure_example_browser(tree, callback, current=current)

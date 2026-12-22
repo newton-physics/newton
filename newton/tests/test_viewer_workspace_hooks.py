@@ -194,6 +194,56 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         self.assertIsNone(gui._example_current)
         self.assertEqual(selected, ["newton.examples.basic.example_basic_urdf"])
 
+    def test_configure_example_browser_keeps_highlight_when_current_is_omitted(self):
+        """Keep the active highlight when the browser is reconfigured without current."""
+        viewer = _make_stub_viewer()
+        gui = _make_stub_gui(viewer, workspace_enabled=True)
+        selected: list[str] = []
+        catalog = {"basic": [("pendulum", "newton.examples.basic.example_basic_pendulum")]}
+
+        viewer.configure_example_browser(
+            catalog, selected.append, current="newton.examples.basic.example_basic_pendulum"
+        )
+        self.assertEqual(gui._example_current, "newton.examples.basic.example_basic_pendulum")
+        viewer._configure_example_browser(catalog, selected.append)
+        self.assertEqual(gui._example_current, "newton.examples.basic.example_basic_pendulum")
+        self.assertEqual(selected, [])
+
+        # An explicit None still clears the highlight.
+        viewer.configure_example_browser(catalog, selected.append, current=None)
+        self.assertIsNone(gui._example_current)
+
+    def test_clear_history_during_open_frame_drops_active_snapshots(self):
+        """Stop showing or committing snapshots captured before history was cleared mid-frame."""
+        model, state, _ = _make_simple_model_and_control()
+        viewer = _make_stub_viewer(model)
+
+        # Replay: the snapshot captured by begin_frame() must not survive the clear.
+        history = _record_two_frames(viewer, state)
+        history.select(0)
+        history.begin_frame(0.0)
+        self.assertIsNotNone(history._replay)
+        viewer.clear_history()
+        self.assertIsNone(history._replay)
+        self.assertIs(history.state(state), state)
+        history.end_frame()
+        self.assertEqual(len(history.frames), 0)
+
+        # Recording: the pending snapshot must not be committed after the clear.
+        history = _record_two_frames(viewer, state)
+        history.begin_frame(0.2)
+        history.state(state)
+        self.assertIsNotNone(history._pending)
+        viewer.clear_history()
+        history.end_frame()
+        self.assertEqual(len(history.frames), 0)
+
+        # Recording continues on the next frame.
+        history.begin_frame(0.3)
+        history.state(state)
+        history.end_frame()
+        self.assertEqual(len(history.frames), 1)
+
     def test_history_query_clear_and_non_consuming_step_inspection(self):
         model, state, _ = _make_simple_model_and_control()
         viewer = _make_stub_viewer(model)
