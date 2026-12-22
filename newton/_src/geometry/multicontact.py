@@ -1040,6 +1040,12 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
+            check_witness = (
+                should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            )
+
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
             penetrating_mask = int(0)
@@ -1053,6 +1059,24 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # The edge-interior test excludes endpoints. Compare both surface
+                # witnesses at the same resolution as the sampled feature vertices.
+                # Separated candidates can have different approach velocities.
+                if (
+                    check_witness
+                    and not redundant
+                    and wp.min(signed_distance, deepest_depth) <= contact_template.margin_a + contact_template.margin_b
+                ):
+                    shift = contact_point_local - center_local
+                    half_delta = 0.5 * (signed_distance - deepest_depth) * normal_local
+                    if wp.max(wp.length_sq(shift - half_delta), wp.length_sq(shift + half_delta)) <= EPS * EPS:
+                        # Keep the deeper candidate so a gap-rejected vertex can
+                        # never suppress the only contact admitted by the writer.
+                        if deepest_depth < signed_distance:
+                            contact_point_local = center_local
+                            signed_distance = deepest_depth
+                        redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -1069,13 +1093,8 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 penetrating_mask |= int(contact_separation(contact_data) <= 0.0) << i
                 writer_func(contact_data, writer_data, -1)
 
-            # Two penetrating endpoints are required to support the deepest point.
-            if (
-                (penetrating_mask & (penetrating_mask - 1)) != 0
-                and should_include_deepest_contact(normal_dot)
-                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
-                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-            ):
+            # An interior witness needs two penetrating endpoints to support it.
+            if check_witness and not redundant and (penetrating_mask & (penetrating_mask - 1)) != 0:
                 for i in range(loop_count):
                     j = (i + 1) % loop_count
                     if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:
