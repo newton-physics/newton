@@ -568,7 +568,8 @@ class TestColoring(unittest.TestCase):
             with self.subTest(groups=groups):
                 builder.set_coloring(groups)
                 model = builder.finalize(device="cpu")
-                self.assertEqual(len(model.particle_color_groups), len(groups))
+                for actual, original in zip(model.particle_color_groups, groups, strict=True):
+                    np.testing.assert_array_equal(actual.numpy(), original)
                 np.testing.assert_array_equal(model.particle_colors.numpy(), expected)
 
 
