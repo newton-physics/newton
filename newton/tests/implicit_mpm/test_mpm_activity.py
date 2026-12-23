@@ -187,6 +187,7 @@ def test_streaming_recycles_only_leaving_sites(test, device):
         solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
         solver.step(state, state, None, None, 0.001)
         sleeping.post_step(state)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
         pool.post_step(state)
 
     step()
