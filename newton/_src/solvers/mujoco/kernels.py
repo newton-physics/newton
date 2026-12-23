@@ -2429,28 +2429,19 @@ def apply_mjc_particle_f_kernel(
 
 @wp.func
 def body_gravity_scale_correction_func(
-    mjc_body_to_newton: wp.array2d[wp.int32],
-    body_flags: wp.array[wp.int32],
     body_mass: wp.array[float],
     body_gravity_scale: wp.array[wp.float32],
     gravity: wp.array[wp.vec3],
     option_world: int,
-    gravity_enabled: int,
     world: int,
-    mjc_body: int,
+    newton_body: int,
 ) -> wp.vec3:
-    """Return the force ``m * (s - 1) * g`` that applies the body's gravity scale on top of MuJoCo's gravity."""
-    newton_body = mjc_body_to_newton[world, mjc_body]
-    if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0:
-        return wp.vec3(0.0, 0.0, 0.0)
-    scale = body_gravity_scale[newton_body]
-    if gravity_enabled == 0 or scale == 1.0:
-        return wp.vec3(0.0, 0.0, 0.0)
+    """Return the force ``m * (s - 1) * g`` that applies a body's gravity scale on top of MuJoCo's gravity."""
     # The gravity MuJoCo applies to this world; see update_model_properties_kernel.
     gravity_index = world
     if option_world < 0:
         gravity_index = gravity.shape[0] - 1
-    return body_mass[newton_body] * (scale - 1.0) * gravity[gravity_index]
+    return body_mass[newton_body] * (body_gravity_scale[newton_body] - 1.0) * gravity[gravity_index]
 
 
 @wp.func
@@ -2465,7 +2456,6 @@ def apply_mjc_body_f_func(
     gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
-    xfrc_gravity_correction: wp.array2d[wp.vec3],
     world: int,
     mjc_body: int,
 ):
@@ -2473,21 +2463,8 @@ def apply_mjc_body_f_func(
 
     Iterates over MuJoCo bodies [world, mjc_body], looks up the Newton body
     index, and writes its force (zero if ``body_f`` is not given) plus the
-    gravity scale correction ``m * (s - 1) * g`` at its center of mass, which it also records in
-    ``xfrc_gravity_correction``.
+    gravity scale correction ``m * (s - 1) * g`` at its center of mass.
     """
-    correction = body_gravity_scale_correction_func(
-        mjc_body_to_newton,
-        body_flags,
-        body_mass,
-        body_gravity_scale,
-        gravity,
-        option_world,
-        gravity_enabled,
-        world,
-        mjc_body,
-    )
-    xfrc_gravity_correction[world, mjc_body] = correction
     newton_body = mjc_body_to_newton[world, mjc_body]
     if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0:
         xfrc_applied[world, mjc_body] = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
@@ -2496,7 +2473,10 @@ def apply_mjc_body_f_func(
     f = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
     if body_f:
         f = body_f[newton_body]
-    if wp.length_sq(correction) > 0.0:
+    if gravity_enabled != 0 and body_gravity_scale[newton_body] != 1.0:
+        correction = body_gravity_scale_correction_func(
+            body_mass, body_gravity_scale, gravity, option_world, world, newton_body
+        )
         f = f + wp.spatial_vector(correction, wp.vec3(0.0, 0.0, 0.0))
     xfrc_applied[world, mjc_body] = f
 
@@ -2513,7 +2493,6 @@ def apply_mjc_body_f_kernel(
     gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
-    xfrc_gravity_correction: wp.array2d[wp.vec3],
 ):
     world, mjc_body = wp.tid()
     apply_mjc_body_f_func(
@@ -2526,7 +2505,6 @@ def apply_mjc_body_f_kernel(
         option_world,
         gravity_enabled,
         xfrc_applied,
-        xfrc_gravity_correction,
         world,
         mjc_body,
     )
@@ -2547,7 +2525,7 @@ def update_xfrc_gravity_correction_kernel(
     xfrc_applied: wp.array2d[wp.spatial_vector],
     xfrc_gravity_correction: wp.array2d[wp.vec3],
 ):
-    """Replace the gravity scale correction recorded in ``xfrc_applied`` with the model's current one.
+    """Swap the gravity scale correction ``xfrc_gravity_correction`` holds in ``xfrc_applied`` for the current one.
 
     The rest of ``xfrc_applied`` is kept, or cleared with ``replace``, in the worlds ``world_mask`` selects (all
     if ``None``).
@@ -2555,17 +2533,14 @@ def update_xfrc_gravity_correction_kernel(
     world, mjc_body = wp.tid()
     if world_mask and not world_mask[world]:
         return
-    correction = body_gravity_scale_correction_func(
-        mjc_body_to_newton,
-        body_flags,
-        body_mass,
-        body_gravity_scale,
-        gravity,
-        option_world,
-        gravity_enabled,
-        world,
-        mjc_body,
-    )
+    # The correction apply_mjc_body_f_func adds.
+    correction = wp.vec3(0.0, 0.0, 0.0)
+    newton_body = mjc_body_to_newton[world, mjc_body]
+    if newton_body >= 0 and gravity_enabled != 0:
+        if (body_flags[newton_body] & BodyFlags.KINEMATIC) == 0 and body_gravity_scale[newton_body] != 1.0:
+            correction = body_gravity_scale_correction_func(
+                body_mass, body_gravity_scale, gravity, option_world, world, newton_body
+            )
     f = wp.spatial_vector(correction, wp.vec3(0.0, 0.0, 0.0))
     if not replace:
         previous = xfrc_gravity_correction[world, mjc_body]
@@ -4989,7 +4964,6 @@ def push_inputs_to_mjwarp_kernel(
     option_world: int,
     gravity_enabled: int,
     xfrc_applied: wp.array2d[wp.spatial_vector],
-    xfrc_gravity_correction: wp.array2d[wp.vec3],
     body_free_qd_start: wp.array[wp.int32],
     mjc_actuator_ctrl_source: wp.array[wp.int32],
     mjc_actuator_to_newton_idx: wp.array[wp.int32],
@@ -5120,7 +5094,6 @@ def push_inputs_to_mjwarp_kernel(
             option_world,
             gravity_enabled,
             xfrc_applied,
-            xfrc_gravity_correction,
             worldid,
             tid,
         )

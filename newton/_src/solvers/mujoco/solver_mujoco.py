@@ -7160,7 +7160,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._option_world,
                 int(not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_GRAVITY),
                 d.xfrc_applied,
-                self._xfrc_gravity_correction,
                 self.body_free_qd_start,
                 self.mjc_actuator_ctrl_source,
                 self.mjc_actuator_to_newton_idx,
@@ -7346,7 +7345,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 outputs=[
                     xfrc,
-                    self._xfrc_gravity_correction,
                 ],
                 device=model.device,
             )
@@ -11596,7 +11594,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Allocate reusable scratch for graph-capturable model updates."""
         # Constant refreshes must use published properties, not pending model edits.
         self._notify_body_flags = wp.clone(self.model.body_flags)
-        # The body_gravity_scale correction in xfrc_applied, which steps without the force flags reuse.
+        # The body_gravity_scale correction a notification or reset last put in xfrc_applied.
         self._xfrc_gravity_correction = wp.zeros(
             (1 if self.use_mujoco_cpu else self.mjw_data.nworld, self.mjc_body_to_newton.shape[1]),
             dtype=wp.vec3,
