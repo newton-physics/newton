@@ -3130,6 +3130,12 @@ def test_proxy_mass_scale_with_kinematic_collider(test, device):
     coupled.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
     np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [3.0, 3.0])
 
+    # The parent model is external to the MPM view. Its massless kinematic body needs no masking.
+    model.body_mass.assign([1.0, 0.0])
+    solver.setup_collider(model=model)
+    model.body_mass.assign([2.0, 0.0])
+    np.testing.assert_array_equal(solver._mpm_model.collider_body_mass.numpy(), [2.0, 0.0])
+
 
 def test_proxy_rewind_leaves_rigid_colliders_alone(test, device):
     """Rewind lagged feedback and gravity only from proxy bodies the solve treats as compliant."""

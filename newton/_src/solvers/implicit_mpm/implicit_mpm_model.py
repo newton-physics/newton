@@ -859,7 +859,9 @@ class ImplicitMPMModel:
         if not body_mass_is_explicit and model.body_flags is not None:
             body_flags = model.body_flags.numpy()
             kinematic_bodies = (body_flags & int(newton.BodyFlags.KINEMATIC)) != 0
-            # Even a currently massless kinematic body may receive a proxy mass later.
+            # We only refresh masked masses for the solver's own proxies. Keep external arrays shared when possible.
+            if model is not self.model:
+                kinematic_bodies &= effective_body_mass != 0.0
             if np.any(kinematic_bodies):
                 uses_masked_body_mass = model is self.model
                 effective_body_mass[kinematic_bodies] = 0.0
