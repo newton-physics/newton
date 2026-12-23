@@ -11,6 +11,7 @@ import re
 import warnings
 from typing import TYPE_CHECKING
 
+from ..core._warnings import _external_warning_stacklevel
 from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 
@@ -156,6 +157,16 @@ def _apply_filtered_pairs(
             return [], f"it is outside the imported root_path {root_path}"
         return [], "it produced no collision participant (it may be disabled, ignored, malformed, or non-colliding)"
 
+    def _colliding_shape_ids(path: str) -> tuple[list[int], str | None]:
+        """Resolve an endpoint to its colliding shapes, or the reason it has none."""
+        shape_ids, reason = _resolve_collision_shape_ids(path)
+        if reason is not None:
+            return [], reason
+        colliding = [shape for shape in shape_ids if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
+        if not colliding:
+            return [], "its shapes are disabled or visual-only" if shape_ids else "it has no collision shapes"
+        return colliding, None
+
     # Apply each source's targets: every native shape and cable capsule exists now, and the
     # deformable maps allow precise unsupported diagnostics. Shape indices are stable from here
     # on (collapse_fixed_joints only remaps bodies). Seed the dedup set from the builder so pairs
@@ -169,24 +180,20 @@ def _apply_filtered_pairs(
         targets = [target for target in authored_filtered_targets[source] if target != source]
         if not targets:
             continue
-        source_shapes, source_reason = _resolve_collision_shape_ids(source)
-        if not source_shapes and source_reason is None:
-            source_reason = "it has no collision shapes"
+        source_shapes, source_reason = _colliding_shape_ids(source)
         # (target, the prim the reason is about, reason) for each target whose pairs were not imported.
         skipped: list[tuple[str, str, str]] = []
         for target in targets:
             if source_reason is not None:
                 skipped.append((target, source, source_reason))
                 continue
-            target_shapes, target_reason = _resolve_collision_shape_ids(target)
-            if not target_shapes:
-                skipped.append((target, target, target_reason or "it has no collision shapes"))
+            target_shapes, target_reason = _colliding_shape_ids(target)
+            if target_reason is not None:
+                skipped.append((target, target, target_reason))
                 continue
             for shape1 in source_shapes:
-                if not builder.shape_flags[shape1] & ShapeFlags.COLLIDE_SHAPES:
-                    continue
                 for shape2 in target_shapes:
-                    if shape1 == shape2 or not builder.shape_flags[shape2] & ShapeFlags.COLLIDE_SHAPES:
+                    if shape1 == shape2:
                         continue
                     pair = (shape1, shape2) if shape1 < shape2 else (shape2, shape1)
                     if pair not in existing_filter_pairs:
@@ -205,7 +212,7 @@ def _apply_filtered_pairs(
                 if len(skipped) > _WARNING_SAMPLE:
                     message += f" and {len(skipped) - _WARNING_SAMPLE} more"
             message += "."
-        warnings.warn(message, NewtonWarning, stacklevel=3)
+        warnings.warn(message, NewtonWarning, stacklevel=_external_warning_stacklevel())
 
 
 # Skipped targets one filteredPairs warning names; the rest are counted.

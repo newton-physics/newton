@@ -218,7 +218,12 @@ class TestImportUsdCollisionGroups(unittest.TestCase):
                             )
 
                     builder = newton.ModelBuilder()
-                    builder.add_usd(stage, load_visual_shapes=load_visual_shapes)
+                    if endpoint_kind == "body":
+                        builder.add_usd(stage, load_visual_shapes=load_visual_shapes)
+                    else:
+                        # Relationships on or to a disabled collider import nothing and warn.
+                        with self.assertWarnsRegex(newton.NewtonWarning, "disabled or visual-only"):
+                            builder.add_usd(stage, load_visual_shapes=load_visual_shapes)
                     shape_ids = {
                         f"/{body_name}/{shape_name}": builder.shape_label.index(f"/{body_name}/{shape_name}")
                         for body_name in ("A", "B")
@@ -523,6 +528,38 @@ class TestImportUsdFilteredPairs(unittest.TestCase):
                 _filter(stage.GetPrimAtPath(source), target)
                 with self.assertWarnsRegex(newton.NewtonWarning, _filtered_pairs_warning(reported)):
                     newton.ModelBuilder().add_usd(stage)
+
+    def test_noncolliding_endpoints_warn_at_the_caller(self):
+        """Warn, from the add_usd() call, for an endpoint whose shapes are all disabled or visual-only."""
+        from pxr import UsdGeom, UsdPhysics
+
+        def disable(path):
+            def mutate(stage):
+                UsdPhysics.CollisionAPI(stage.GetPrimAtPath(path)).GetCollisionEnabledAttr().Set(False)
+
+            return mutate
+
+        def add_visual_body(stage):
+            UsdPhysics.RigidBodyAPI.Apply(UsdGeom.Xform.Define(stage, "/World/V").GetPrim())
+            UsdGeom.Cube.Define(stage, "/World/V/mesh")
+
+        cases = {
+            "disabled target": (disable("/World/D"), "/World/C", "/World/D", "/World/D"),
+            "disabled source": (disable("/World/C"), "/World/C", "/World/D", "/World/C"),
+            "visual-only body target": (add_visual_body, "/World/C", "/World/V", "/World/V"),
+        }
+        for name, (mutate, source, target, reported) in cases.items():
+            with self.subTest(name):
+                stage = _floating_stage()
+                mutate(stage)
+                baseline = set(_import(stage, load_visual_shapes=True).shape_collision_filter_pairs)
+                _filter(stage.GetPrimAtPath(source), target)
+                builder = newton.ModelBuilder()
+                with self.assertWarnsRegex(newton.NewtonWarning, _filtered_pairs_warning(reported)) as caught:
+                    builder.add_usd(stage, load_visual_shapes=True)
+                self.assertIn("disabled or visual-only", str(caught.warning))
+                self.assertEqual(caught.filename, __file__)
+                self.assertEqual(set(builder.shape_collision_filter_pairs), baseline)
 
     def test_target_outside_the_import_warns(self):
         """Warn when a filteredPairs target exists on the stage but lies outside the imported ``root_path``."""
