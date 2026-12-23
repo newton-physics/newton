@@ -1708,12 +1708,12 @@ def _create_contact_geometry_func(
                 texture_sdf, point_unscaled, texture_sdf.paired_samples
             )
             # Centered normals smooth cell boundaries near the contact shell.
-            # Keep them at all distances for nonuniform scales so flat samples
-            # on a medial plane still trigger mesh witness recovery.
+            # Check the shape scale even when baking has made the SDF
+            # query scale identity. Nonuniform shapes always use centered normals.
             if (
                 (dist_unscaled - texture_sdf.voxel_radius) * min_sdf_scale <= margin_sum
-                or sdf_scale[0] != sdf_scale[1]
-                or sdf_scale[1] != sdf_scale[2]
+                or mesh_scale_sdf[0] != mesh_scale_sdf[1]
+                or mesh_scale_sdf[1] != mesh_scale_sdf[2]
             ):
                 direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):

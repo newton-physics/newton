@@ -1,1 +1,0 @@
-Speed up mesh-SDF collision by skipping interior refinement for separated edges and reusing depth samples for normals away from contact. Keep centered differences near contact and for nonuniform scales. Separated contact positions, normals, and reduced contact counts can change.
