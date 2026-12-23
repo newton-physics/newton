@@ -188,21 +188,28 @@ def compute_shape_local_bounds(
         out_bounds[shape_index, 1] = max_point
 
 
+@wp.func
+def shape_world_transform(
+    body_transforms: wp.array[wp.transform],
+    shape_body: wp.array[wp.int32],
+    shape_transform: wp.array[wp.transformf],
+    shape: wp.int32,
+) -> wp.transformf:
+    body = shape_body[shape]
+    if body < 0:
+        return shape_transform[shape]
+    return wp.mul(body_transforms[body], shape_transform[shape])
+
+
 @wp.kernel(enable_backward=False)
 def compute_shape_world_transforms(
-    in_body_transforms: wp.array[wp.transform],
-    in_shape_body: wp.array[wp.int32],
-    in_shape_transform: wp.array[wp.transformf],
+    body_transforms: wp.array[wp.transform],
+    shape_body: wp.array[wp.int32],
+    shape_transform: wp.array[wp.transformf],
     out_transforms: wp.array[wp.transformf],
 ):
-    tid = wp.tid()
-
-    body = in_shape_body[tid]
-    body_transform = wp.transform_identity()
-    if body >= 0:
-        body_transform = in_body_transforms[body]
-
-    out_transforms[tid] = wp.mul(body_transform, in_shape_transform[tid])
+    shape = wp.tid()
+    out_transforms[shape] = shape_world_transform(body_transforms, shape_body, shape_transform, shape)
 
 
 @wp.func
@@ -212,15 +219,21 @@ def bvh_group(world: wp.int32, world_count: wp.int32) -> wp.int32:
 
 
 def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
-    """Create the shape BVH bounds kernel. Builds also compute the BVH groups; refits keep them."""
+    """Create the kernel that computes the world transform and bounds of each shape in the BVH.
+
+    Builds also compute the BVH groups; refits keep them.
+    """
 
     @wp.kernel(enable_backward=False)
     def compute_shape_bvh_bounds(
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
-        shape_transforms: wp.array[wp.transformf],
+        body_transforms: wp.array[wp.transform],
+        shape_body: wp.array[wp.int32],
+        shape_transform: wp.array[wp.transformf],
         shape_bounds: wp.array2d[wp.vec3f],
+        out_shape_world_transforms: wp.array[wp.transformf],
         out_bvh_lowers: wp.array[wp.vec3f],
         out_bvh_uppers: wp.array[wp.vec3f],
         shape_world: wp.array[wp.int32],
@@ -228,8 +241,9 @@ def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
         out_bvh_groups: wp.array[wp.int32],
     ):
         entry = wp.tid()
-        shape_index = shape_enabled[entry]
-        transform = shape_transforms[shape_index]
+        shape_index = wp.int32(shape_enabled[entry])
+        transform = shape_world_transform(body_transforms, shape_body, shape_transform, shape_index)
+        out_shape_world_transforms[shape_index] = transform
         size = shape_sizes[shape_index]
         geom_type = shape_types[shape_index]
 
@@ -305,11 +319,12 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
 
 def launch_shape_bvh_bounds(
     model: Model,
+    state: State,
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
     groups: wp.array[wp.int32] | None = None,
 ) -> None:
-    """Compute the shape BVH bounds into ``lowers``/``uppers``, and the BVH groups if ``groups`` is given."""
+    """Compute ``model.bvh_shape_world_transforms`` and the shape BVH bounds, and the BVH groups if ``groups`` is given."""
     wp.launch(
         kernel=compute_shape_bvh_bounds if groups is None else compute_shape_bvh_bounds_and_groups,
         dim=model.bvh_shape_count_enabled,
@@ -317,28 +332,16 @@ def launch_shape_bvh_bounds(
             model.bvh_shape_enabled,
             model.shape_type,
             model.shape_scale,
-            model.bvh_shape_world_transforms,
+            state.body_q,
+            model.shape_body,
+            model.shape_transform,
             model.bvh_shape_bounds,
+            model.bvh_shape_world_transforms,
             lowers,
             uppers,
             model.shape_world,
             model.world_count,
             groups,
-        ],
-        device=model.device,
-    )
-
-
-def launch_shape_world_transforms(model: Model, state: State) -> None:
-    """Populate ``model.bvh_shape_world_transforms`` from body poses in *state*."""
-    wp.launch(
-        kernel=compute_shape_world_transforms,
-        dim=model.shape_count,
-        inputs=[
-            state.body_q,
-            model.shape_body,
-            model.shape_transform,
-            model.bvh_shape_world_transforms,
         ],
         device=model.device,
     )

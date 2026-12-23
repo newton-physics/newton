@@ -1268,7 +1268,8 @@ class Model:
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
-        """World-space shape transforms computed during shape BVH build/refit, shape ``[shape_count]`` [m, unitless quaternion]."""
+        """World-space transforms of the shapes in :attr:`bvh_shapes` at the last build or refit, zero for other shapes,
+        shape ``[shape_count]`` [m, unitless quaternion]."""
 
         self.optix_shapes: OptixShapes | None = None
         """OptiX acceleration over selected shapes, the counterpart of :attr:`bvh_shapes` for
@@ -2434,7 +2435,6 @@ class Model:
             compute_shape_local_bounds,
             launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
-            launch_shape_world_transforms,
         )
 
         for name in shape_groups:
@@ -2488,7 +2488,7 @@ class Model:
         shapes = np.flatnonzero(np.logical_or.reduce([members for members, _ in queries.values()]))
         self.bvh_shape_enabled = wp.array(shapes.astype(np.uint32), dtype=wp.uint32, device=device)
         self.bvh_shape_count_enabled = len(shapes)
-        self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
+        self.bvh_shape_world_transforms = wp.zeros(shape_count, dtype=wp.transformf, device=device)
 
         # Each query skips the BVH entries of other shapes; refits update those of its variant rows, by its flags.
         is_variant = np.isin(shapes, variant_rows)
@@ -2508,12 +2508,10 @@ class Model:
             self.bvh_shapes_group_roots = None
             return
 
-        launch_shape_world_transforms(self, state)
-
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         groups = wp.empty(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
-        launch_shape_bvh_bounds(self, lowers, uppers, groups)
+        launch_shape_bvh_bounds(self, state, lowers, uppers, groups)
 
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
@@ -2561,7 +2559,6 @@ class Model:
         from ..geometry.bvh import (  # noqa: PLC0415
             launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
-            launch_shape_world_transforms,
         )
 
         if self.shape_count == 0:
@@ -2571,8 +2568,7 @@ class Model:
         if self.bvh_shape_count_enabled == 0:
             return
 
-        launch_shape_world_transforms(self, state)
-        launch_shape_bvh_bounds(self, self.bvh_shapes.lowers, self.bvh_shapes.uppers)
+        launch_shape_bvh_bounds(self, state, self.bvh_shapes.lowers, self.bvh_shapes.uppers)
         self.bvh_shapes.refit()
         launch_mark_inactive_bvh_shapes(self)
 
@@ -2610,7 +2606,6 @@ class Model:
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_shape_bvh_bounds,
             compute_shape_local_bounds,
-            compute_shape_world_transforms,
         )
         from ..geometry.types import GeoType  # noqa: PLC0415
 
@@ -2620,14 +2615,7 @@ class Model:
         shape_count = self.shape_count
 
         enabled = np.flatnonzero(self._query_shape_flags() & int(shape_flags)).astype(np.int32)
-        transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
-        if shape_count:
-            wp.launch(
-                kernel=compute_shape_world_transforms,
-                dim=shape_count,
-                inputs=[state.body_q, self.shape_body, self.shape_transform, transforms],
-                device=device,
-            )
+        transforms = wp.zeros(shape_count, dtype=wp.transformf, device=device)
 
         # World-space bounds size the cell that holds each world.
         local_bounds = wp.empty((shape_count, 2), dtype=wp.vec3f, device=device)
@@ -2647,8 +2635,11 @@ class Model:
                 wp.array(enabled.astype(np.uint32), dtype=wp.uint32, device=device),
                 self.shape_type,
                 self.shape_scale,
-                transforms,
+                state.body_q,
+                self.shape_body,
+                self.shape_transform,
                 local_bounds,
+                transforms,
                 lowers,
                 uppers,
                 None,
