@@ -2672,7 +2672,7 @@ class ViewerGL(ViewerBase):
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: Any = _KEEP_CURRENT,
+        current: str | None = _KEEP_CURRENT,
     ) -> None:
         """List examples or host programs in the GUI browser.
 
@@ -2691,7 +2691,7 @@ class ViewerGL(ViewerBase):
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: Any = _KEEP_CURRENT,
+        current: str | None = _KEEP_CURRENT,
     ) -> None:
         """List Newton examples in the GUI for the example runner."""
         self.configure_example_browser(tree, callback, current=current)

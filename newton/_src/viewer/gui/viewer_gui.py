@@ -980,7 +980,7 @@ class ViewerGui:
         self,
         tree: dict[str, list[tuple[str, str]]],
         callback: Callable[[str], None],
-        current: Any = _KEEP_CURRENT,
+        current: str | None = _KEEP_CURRENT,
     ) -> None:
         """List examples in the workspace explorer, or in a legacy sidebar header.
 
