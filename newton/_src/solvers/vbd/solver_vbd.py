@@ -653,7 +653,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_joint_linear_kd: float | None = None,  # Absolute damping for non-rod linear joint constraints
         rigid_joint_angular_kd: float | None = None,  # Absolute damping for non-rod angular joint constraints
         # Tendons
-        tendon_max_sweeps: int = 256,
+        tendon_max_sweeps: int | None = None,
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
@@ -869,7 +869,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 solve, and the joint dual update with Warp's ``fast_math``
                 (approximate division and square root). Results change at the
                 floating-point rounding level. Ignored on CPU.
-            tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
+            tendon_max_sweeps: Maximum capstan material sweeps per solve. By default, up to 256,
+                or eight for provisional elastic-wrap solves with early-out. An explicit limit applies at every pose.
             tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
                 Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
@@ -881,7 +882,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 .. experimental::
                     The direct material solver option may change.
 
-                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                Inextensible tendons and rigid-wrap routes with more than 32 segments between anchors use sweeps.
+                Elastic wraps use an extended direct workspace. If direct projection cannot
                 settle a valid tendon, it retries with the configured sweep budget and tolerances.
                 Direct mode requires at least one iteration and internal rigid-body integration.
                 The direct solve is not differentiable.
