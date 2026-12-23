@@ -218,6 +218,7 @@ def create_compute_gjk_mpr_contacts(
     use_precomputed_center: bool = False,
     penetration_refiner: Any = None,
     resolve_triangle_seams: bool = False,
+    speculative: bool = False,
 ):
     """
     Factory function to create a compute_gjk_mpr_contacts function with a specific writer function.
@@ -229,6 +230,7 @@ def create_compute_gjk_mpr_contacts(
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
         resolve_triangle_seams: Whether to resolve contacts at coplanar mesh seams.
+        speculative: Whether the search gap includes a velocity extension.
 
     Returns:
         A compute_gjk_mpr_contacts function with the writer function baked in
@@ -298,7 +300,12 @@ def create_compute_gjk_mpr_contacts(
         contact_template.margin_b = margin_b
         contact_template.shape_a = shape_a
         contact_template.shape_b = shape_b
-        contact_template.gap_sum = rigid_gap
+        # The expanded gap finds candidates. Only the authored gap guarantees
+        # admission before the writer checks each point's approach velocity.
+        if wp.static(speculative):
+            contact_template.gap_sum = writer_data.shape_gap[shape_a] + writer_data.shape_gap[shape_b]
+        else:
+            contact_template.gap_sum = rigid_gap
         contact_template.sort_sub_key = sort_sub_key
 
         wp.static(
@@ -563,7 +570,9 @@ def check_infinite_plane_bsphere_overlap(
     return center_dist <= other_radius
 
 
-def create_find_contacts(writer_func: Any, support_func: Any = None, post_process_contact: Any = None):
+def create_find_contacts(
+    writer_func: Any, support_func: Any = None, post_process_contact: Any = None, *, speculative: bool = False
+):
     """
     Factory function to create a find_contacts function with a specific writer function.
 
@@ -575,6 +584,7 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
         writer_func: Function to write contact data (signature: (ContactData, writer_data) -> None)
         support_func: Support mapping function (defaults to support_map)
         post_process_contact: Post-processing function (defaults to post_process_axial_on_discrete_contact)
+        speculative: Whether the search gap includes a velocity extension.
 
     Returns:
         A find_contacts function with the writer function baked in
@@ -661,7 +671,10 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
                         contact.shape_b = shape_b
                         contact.margin_a = margin_a
                         contact.margin_b = margin_b
-                        contact.gap_sum = rigid_gap
+                        if wp.static(speculative):
+                            contact.gap_sum = writer_data.shape_gap[shape_a] + writer_data.shape_gap[shape_b]
+                        else:
+                            contact.gap_sum = rigid_gap
                         wp.static(write_query)(
                             shape_data_a,
                             shape_data_b,
@@ -694,6 +707,7 @@ def create_find_contacts(writer_func: Any, support_func: Any = None, post_proces
                 post_process_contact=post_process_contact,
                 support_func=support_func,
                 use_precomputed_center=True,
+                speculative=speculative,
             )
         )(
             shape_data_a,

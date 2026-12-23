@@ -86,8 +86,8 @@ def _built_rows(device, q: float, *, gap: float, lower: float = -1.0, upper: flo
         wp.launch_tiled(
             kernel,
             dim=[1],
-            inputs=[1, *inputs],
-            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device)],
+            inputs=[1, *inputs, None],
+            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None, None],
             block_dim=32,
             device=device,
         )
@@ -620,8 +620,8 @@ def test_warp_builder_matches_reference_row_order_and_values(test, device, scala
         wp.launch_tiled(
             kernel,
             dim=[(articulation_count + warps_per_block - 1) // warps_per_block],
-            inputs=[articulation_count, *inputs],
-            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device)],
+            inputs=[articulation_count, *inputs, None],
+            outputs=[*outputs, ROW_SLOTS_ATOMIC, wp.zeros(1, dtype=wp.int32, device=device), None, None, None],
             block_dim=32 * warps_per_block,
             device=device,
         )
@@ -1457,6 +1457,7 @@ def test_count_pass_assigns_no_drive_slot_above_the_sentinel(test, device):
                 wp.array([1.0], dtype=wp.float32, device=device),
                 wp.array([0.0], dtype=wp.float32, device=device),
                 ints([0]),
+                ints([1]),
                 max_constraints,
             ],
             outputs=[drive_slot, world_slot_counter, mode, element_row_cursor],
@@ -1478,14 +1479,19 @@ def test_saturated_pgs_drive_differs_from_the_augmented_drive(test, device):
     """
     effort_limit = 5.0
     model = _build_slider(device, effort_limit=effort_limit)
+    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval"):
+        SolverSteel(model, drive_mode="scaled", update_mass_matrix_interval=2)
     qd = {}
-    for drive_mode in ("augmented", "rows"):
+    for drive_mode in ("augmented", "scaled", "rows"):
         solver = SolverSteel(model, drive_mode=drive_mode, iterations=100)
         state_0, state_1 = model.state(), model.state()
         solver.step(state_0, state_1, model.control(), None, DT)
         qd[drive_mode] = float(state_1.joint_qd.numpy()[0])
     augmented_mass = MASS + ARMATURE + DT * KD + DT * DT * KE
     test.assertAlmostEqual(qd["augmented"], DT * effort_limit / augmented_mass, delta=1.0e-6)
+    scale = effort_limit / (KE * TARGET_POS + KD * TARGET_VEL)
+    scaled_mass = MASS + ARMATURE + scale * (DT * KD + DT * DT * KE)
+    test.assertAlmostEqual(qd["scaled"], DT * effort_limit / scaled_mass, delta=1.0e-6)
     test.assertAlmostEqual(qd["rows"], DT * effort_limit / (MASS + ARMATURE), delta=1.0e-6)
     test.assertGreater(qd["rows"] - qd["augmented"], 1.0e-3)
 
