@@ -1927,6 +1927,8 @@ def parse_usd(
     # even when articulations are present in the USD.
     processed_joints: set[str] = set()
     excluded_articulation_joints: dict[str, wp.transform] = {}
+    # Body paths each imported articulation owns, keyed by its descriptor path; filteredPairs endpoints use them.
+    articulation_body_paths: dict[str, set[str]] = {}
 
     cable_attachments_by_body: dict[str, list[_CableAttachmentCandidate]] = {}
     if _deformable_prims.cables and _deformable_prims.attachments:
@@ -2102,6 +2104,7 @@ def parse_usd(
             path_body_map=path_body_map,
             processed_joints=processed_joints,
             excluded_articulation_joints=excluded_articulation_joints,
+            articulation_body_paths=articulation_body_paths,
             articulation_has_self_collision=articulation_has_self_collision,
             builder_custom_attr_articulation=builder_custom_attr_articulation,
             incoming_world_xform=incoming_world_xform,
@@ -2531,20 +2534,13 @@ def parse_usd(
 
     _apply_collision_groups(builder, stage, imported_rigid_collider_groups, path_shape_map)
 
-    # An articulation endpoint is the prim of a valid imported articulation descriptor; it covers every link.
-    path_articulation_bodies: dict[str, set[str]] = {}
-    for articulation_path, articulation_desc in articulation_entries:
-        if not articulation_desc.isValid or any(re.match(p, str(articulation_path)) for p in ignore_paths):
-            continue
-        path_articulation_bodies.setdefault(str(articulation_path), set()).update(
-            str(body) for body in articulation_desc.articulatedBodies if str(body) in path_body_map
-        )
-
     _apply_filtered_pairs(
         builder,
         stage,
         authored_filtered_targets,
-        path_articulation_bodies=path_articulation_bodies,
+        path_articulation_bodies={
+            path: {body for body in bodies if body in path_body_map} for path, bodies in articulation_body_paths.items()
+        },
         root_path=root_path,
         ignore_paths=ignore_paths,
         path_shape_map=path_shape_map,

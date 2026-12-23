@@ -41,6 +41,7 @@ def _parse_articulations(
     path_body_map: dict[str, int],
     processed_joints: set[str],
     excluded_articulation_joints: dict[str, wp.transform],
+    articulation_body_paths: dict[str, set[str]],
     articulation_has_self_collision: dict[int, bool],
     builder_custom_attr_articulation: list[ModelBuilder.CustomAttribute],
     incoming_world_xform: wp.transform,
@@ -213,6 +214,7 @@ def _parse_articulations(
             body_labels.append(key)
             current_body_id += 1
 
+        articulation_body_paths[articulation_path] = set(body_ids)
         if len(body_ids) == 0:
             # no bodies under the articulation or we ignored all of them
             continue

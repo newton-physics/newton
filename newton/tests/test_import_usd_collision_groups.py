@@ -315,6 +315,15 @@ def _make_stage(root_api_on="joint"):
     return stage, root_a
 
 
+def _add_excluded_joint(stage, body0, body1):
+    from pxr import UsdPhysics
+
+    joint = UsdPhysics.SphericalJoint.Define(stage, "/World/excluded_joint")
+    joint.CreateBody0Rel().SetTargets([body0])
+    joint.CreateBody1Rel().SetTargets([body1])
+    joint.CreateExcludeFromArticulationAttr(True)
+
+
 def _filter(prim, *targets):
     from pxr import Sdf, UsdPhysics
 
@@ -449,6 +458,14 @@ class TestImportUsdFilteredPairs(unittest.TestCase):
                 pairs = _label_pairs(_import(stage))
                 self.assertEqual(pairs - baseline, _cross(_ROBOT_A, (_TABLE[0], *_ROBOT_B)))
                 self.assertLessEqual(baseline, pairs)
+            with self.subTest(root_api_on=root_api_on, excluded_joint_to="/World/robotB/link1"):
+                # OpenUSD lists the far endpoint of an excluded joint among robotA's articulatedBodies.
+                stage, root_a = _make_stage(root_api_on)
+                _add_excluded_joint(stage, "/World/robotA/link1", "/World/robotB/link1")
+                baseline = _label_pairs(_import(stage))
+                _filter(root_a, _TABLE[0])
+                pairs = _label_pairs(_import(stage))
+                self.assertEqual(pairs - baseline, _cross(_ROBOT_A, (_TABLE[0],)))
 
     def test_articulation_target_covers_every_link(self):
         """Filter a collider against every link of a target articulation, authored on either endpoint."""
