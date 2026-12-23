@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
 SHAPE_BOUNDS_BLOCK_DIM = 256
 _SHAPE_FLAG_VISIBLE = wp.constant(wp.int32(int(ShapeFlags.VISIBLE)))
 
@@ -91,7 +90,15 @@ def compute_plane_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.v
 
 @wp.func
 def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    return compute_box_bounds(transform, size)
+    center = wp.transform_get_translation(transform)
+    rotation = wp.quat_to_matrix(wp.transform_get_rotation(transform))
+    # An ellipsoid reaches the length of its scaled rotation row along each world axis.
+    extent = wp.vec3f(
+        wp.length(wp.cw_mul(rotation[0], size)),
+        wp.length(wp.cw_mul(rotation[1], size)),
+        wp.length(wp.cw_mul(rotation[2], size)),
+    )
+    return center - extent, center + extent
 
 
 @wp.kernel(enable_backward=False)
@@ -129,6 +136,18 @@ def compute_gaussian_bounds(gaussians_data: Gaussian.Data, tid: wp.int32) -> tup
     scale = wp.vec3f(scale[0] * ks, scale[1] * ks, scale[2] * ks)
 
     return compute_ellipsoid_bounds(transform, scale)
+
+
+@wp.kernel(enable_backward=False)
+def compute_gaussian_bvh_bounds(
+    gaussians_data: Gaussian.Data,
+    lowers: wp.array[wp.vec3f],
+    uppers: wp.array[wp.vec3f],
+):
+    tid = wp.tid()
+    lower, upper = compute_gaussian_bounds(gaussians_data, tid)
+    lowers[tid] = lower
+    uppers[tid] = upper
 
 
 @wp.kernel(enable_backward=False)

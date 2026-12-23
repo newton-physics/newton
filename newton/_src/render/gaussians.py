@@ -6,37 +6,11 @@ from __future__ import annotations
 import warp as wp
 
 from ..geometry import Gaussian
-from ..geometry.bvh import compute_ellipsoid_bounds
 from ..geometry.raycast import map_ray_to_local
 from ..geometry.types import SH_C0
 from ..math import safe_div
 from ..utils.color import ColorSpace, srgb_to_linear_wp
 from .types import GaussianRenderMode, RenderConfig, RenderState
-
-
-@wp.func
-def compute_gaussian_bounds(gaussians_data: Gaussian.Data, tid: wp.int32) -> tuple[wp.vec3f, wp.vec3f]:
-    transform = gaussians_data.transforms[tid]
-    scale = gaussians_data.scales[tid]
-
-    mod = gaussians_data.min_response / wp.max(gaussians_data.opacities[tid], wp.float32(1e-6))
-    min_response = wp.clamp(mod, wp.float32(1e-6), wp.float32(0.97))
-    ks = wp.sqrt(wp.log(min_response) / wp.float32(-0.5))
-    scale = wp.vec3f(scale[0] * ks, scale[1] * ks, scale[2] * ks)
-
-    return compute_ellipsoid_bounds(transform, scale)
-
-
-@wp.kernel
-def compute_gaussian_bvh_bounds(
-    gaussians_data: Gaussian.Data,
-    lowers: wp.array[wp.vec3f],
-    uppers: wp.array[wp.vec3f],
-):
-    tid = wp.tid()
-    lower, upper = compute_gaussian_bounds(gaussians_data, tid)
-    lowers[tid] = lower
-    uppers[tid] = upper
 
 
 @wp.func

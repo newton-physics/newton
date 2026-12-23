@@ -122,6 +122,33 @@ def test_tiled_local_bounds(test: TestShapeBvhBounds, device: str):
             )
 
 
+def test_ellipsoid_bounds(test: TestShapeBvhBounds, device: str):
+    """Verify the bounds of rotated ellipsoids and Gaussian splats touch their surfaces on every side."""
+    rng = np.random.default_rng(1234)
+    count = 16
+    positions = _make_points(rng, count, 2.0)
+    rotations = rng.normal(size=(count, 4)).astype(np.float32)
+    rotations /= np.linalg.norm(rotations, axis=1, keepdims=True)
+    sizes = rng.uniform(0.05, 1.0, size=(count, 3)).astype(np.float32)
+    axes = np.array([np.array(wp.quat_to_matrix(wp.quat(*q))).reshape(3, 3) for q in rotations]) * sizes[:, None]
+
+    builder = newton.ModelBuilder()
+    for position, rotation, size in zip(positions, rotations, sizes, strict=True):
+        builder.add_shape_ellipsoid(
+            body=-1, xform=wp.transform(position, wp.quat(*rotation)), rx=size[0], ry=size[1], rz=size[2]
+        )
+    model = builder.finalize(device=device)
+    gaussian = newton.Gaussian(positions=positions, rotations=rotations, scales=sizes, min_response=0.1)
+    gaussian.finalize(device=device)
+
+    cutoff = np.sqrt(-2.0 * np.log(gaussian.min_response))
+    for bvh, radius in ((model.bvh_shapes, 1.0), (gaussian._warp_bvh, cutoff)):
+        # The support point of an ellipsoid along a world axis is as far as that row of its scaled axes is long.
+        extents = radius * np.linalg.norm(axes, axis=2)
+        np.testing.assert_allclose(bvh.lowers.numpy(), positions - extents, atol=1.0e-5)
+        np.testing.assert_allclose(bvh.uppers.numpy(), positions + extents, atol=1.0e-5)
+
+
 def test_tiled_local_bounds_rebuild(test: TestShapeBvhBounds, device: str):
     """Verify a tiled bounds rebuild re-reads mutated mesh points rather than reusing the first result."""
     rng = np.random.default_rng(1234)
@@ -157,6 +184,7 @@ def test_tiled_local_bounds_rebuild(test: TestShapeBvhBounds, device: str):
 
 
 add_function_test(TestShapeBvhBounds, "test_tiled_local_bounds", test_tiled_local_bounds, devices=get_test_devices())
+add_function_test(TestShapeBvhBounds, "test_ellipsoid_bounds", test_ellipsoid_bounds, devices=get_test_devices())
 add_function_test(
     TestShapeBvhBounds, "test_tiled_local_bounds_rebuild", test_tiled_local_bounds_rebuild, devices=get_test_devices()
 )
