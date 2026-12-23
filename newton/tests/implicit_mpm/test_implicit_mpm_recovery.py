@@ -239,7 +239,13 @@ def test_sdf_gradient_blocks_nearest_face_at_corner(test, device):
         model = builder.finalize(device=device)
         # Keep the contacts of every particle, including those behind others
         solver = SolverImplicitMPM(
-            model, config=_config(0.1, collider_normal_from_sdf_gradient=True, collider_contact_shielding=False)
+            model,
+            config=_config(
+                0.1,
+                collider_basis="pic",
+                collider_normal_from_sdf_gradient=True,
+                collider_contact_shielding=False,
+            ),
         )
         contacts = _capture_contacts(solver)
         state = model.state()

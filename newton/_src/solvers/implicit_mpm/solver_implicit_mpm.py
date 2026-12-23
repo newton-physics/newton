@@ -136,6 +136,7 @@ from .implicit_mpm_solver_kernels import (
     rotate_matrix_rows,
     scatter_field_dof_values,
     scatter_point_dof_values,
+    sparse_grid_translation,
     strain_delta_form,
     strain_rhs,
     transfer_gimp_impulses,
@@ -3367,6 +3368,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             point_environment = self._particle_environment
         with self._timer("Allocate grid"):
             if self.grid_type == "sparse":
+                translation = sparse_grid_translation(voxel_size)
                 point_mask = self._update_grid_point_mask(positions, particle_flags)
                 if self._separate_worlds:
                     if self._sparse_rebuildable:
@@ -3394,6 +3396,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             self._environment_count,
                             point_mask=point_mask,
                             voxel_size=voxel_size,
+                            translation=translation,
                             temporary_store=temporary_store,
                             device=positions.device,
                             rebuildable=True,
@@ -3437,6 +3440,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             cell_environment,
                             self._environment_count,
                             voxel_size=voxel_size,
+                            translation=translation,
                             temporary_store=temporary_store,
                             device=positions.device,
                         )
@@ -3463,7 +3467,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     else:
                         if volume.get_voxel_count() == 0:
                             volume = wp.Volume.allocate_by_voxels(
-                                wp.zeros(1, dtype=wp.vec3i, device=positions.device), voxel_size=voxel_size
+                                wp.zeros(1, dtype=wp.vec3i, device=positions.device),
+                                voxel_size=voxel_size,
+                                translation=translation,
                             )
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
@@ -3854,7 +3860,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         cell_lookup = domain.element_partition_lookup
         separate_worlds = self._separate_worlds
-        grid_offset = 0.5 if self.grid_type == "sparse" else 0.0
 
         @fem.cache.dynamic_kernel(suffix=f"{domain.name}_{'isolated' if separate_worlds else 'shared'}_overlap")
         def particle_locations_gimp(
@@ -3900,7 +3905,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 split[a] = wp.where(lo[a] < 0.0, 0.0, wp.where(hi[a] > 1.0, 1.0, hi[a]))
 
             # Cell origins are integer grid coordinates; round away lookup roundoff.
-            origin = center / voxel_size - uc + wp.vec3(grid_offset)
+            origin = center / voxel_size - uc
             home_ijk = wp.vec3i(int(wp.round(origin[0])), int(wp.round(origin[1])), int(wp.round(origin[2])))
 
             tot_weight = float(0.0)
