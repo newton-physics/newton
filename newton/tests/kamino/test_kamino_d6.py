@@ -648,10 +648,13 @@ class TestKaminoD6(unittest.TestCase):
         mass.CreateDiagonalInertiaAttr(Gf.Vec3f(1.0))
         joint = UsdPhysics.Joint.Define(stage, "/Planar")
         joint.CreateBody1Rel().SetTargets([body.GetPath()])
-        for axis, bound in (("transX", 1.0), ("transY", 1.0), ("rotZ", 90.0)):
+        # USD D6 axes without a limit are free, so lock the out-of-plane axes (low > high).
+        limits = {"transX": (-1.0, 1.0), "transY": (-1.0, 1.0), "rotZ": (-90.0, 90.0)}
+        limits |= dict.fromkeys(("transZ", "rotX", "rotY"), (1.0, -1.0))
+        for axis, (low, high) in limits.items():
             limit = UsdPhysics.LimitAPI.Apply(joint.GetPrim(), axis)
-            limit.CreateLowAttr(-bound)
-            limit.CreateHighAttr(bound)
+            limit.CreateLowAttr(low)
+            limit.CreateHighAttr(high)
         usd_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         usd_builder.add_usd(stage)
         self.assertEqual(usd_builder.joint_type, [newton.JointType.D6])

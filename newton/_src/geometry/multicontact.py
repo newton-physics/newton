@@ -204,6 +204,46 @@ def contact_feature_supports_anchor(tracker: IncrementalPlaneTracker, anchor: wp
 
 
 @wp.func
+def _recover_support_edge(
+    tracker: IncrementalPlaneTracker,
+    polygon: wp.array[wp.vec2],
+    points: _SamplePoints,
+    count: int,
+    anchor: wp.vec3,
+    normal: wp.vec3,
+) -> tuple[IncrementalPlaneTracker, int]:
+    """Recover a supporting segment when perturbed samples pick up a steep adjacent face."""
+    if tracker.largest_area_sq == 0.0 or not excess_normal_deviation(normal, wp.normalize(tracker.normal)):
+        return tracker, count
+
+    # The tilted queries can reach vertices behind the witness plane. Only
+    # recover an unambiguous edge, leaving projection and support checks to
+    # the same path as a directly sampled segment.
+    first = int(-1)
+    second = int(-1)
+    for i in range(count):
+        offset = wp.dot(points[i] - anchor, normal)
+        if offset > EPS:
+            return tracker, count
+        if offset >= -EPS:
+            if second >= 0:
+                return tracker, count
+            if first < 0:
+                first = i
+            else:
+                second = i
+    if second < 0:
+        return tracker, count
+
+    polygon[0] = polygon[first]
+    polygon[1] = polygon[second]
+    edge = IncrementalPlaneTracker()
+    edge.reference_point = points[first]
+    edge.previous_point = points[second]
+    return edge, 2
+
+
+@wp.func
 def compute_line_segment_projector_normal(
     segment_dir: wp.vec3,
     reference_normal: wp.vec3,
@@ -251,12 +291,13 @@ def create_body_projectors(
 
         return projector_a, projector_b
 
+    # The angle checks require unit normals even for small faces. Zero-area features use the segment path.
     if plane_tracker_a.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_a.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_a.largest_area_sq)
         projector_a.normal = plane_tracker_a.normal * inv_len_n
         projector_a.plane_d = -wp.dot(anchor_point_a, projector_a.normal)
     if plane_tracker_b.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_b.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_b.largest_area_sq)
         projector_b.normal = plane_tracker_b.normal * inv_len_n
         projector_b.plane_d = -wp.dot(anchor_point_b, projector_b.normal)
 
@@ -435,11 +476,31 @@ def trim_in_place(
 
 
 @wp.func
+def line_side_radius(geom: Any, feature_count: int, radius_eff: float) -> float:
+    """Radius [m] about the line of a capsule's or cylinder's side feature, else zero.
+
+    Args:
+        geom: Shape data of the feature's shape.
+        feature_count: Number of vertices of the contact feature.
+        radius_eff: Minkowski radius [m] split off a capsule's core, else zero.
+    """
+    if feature_count == 2:
+        if geom.shape_type == int(GeoType.CAPSULE):
+            # The collision core may stand in for the capsule; its sides curve with the full radius.
+            return wp.max(geom.scale[0], radius_eff)
+        if geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0:
+            return geom.scale[0]
+    return 0.0
+
+
+@wp.func
 def trim_all_in_place(
     trim_poly: wp.array[wp.vec2],
     trim_poly_count: int,
     loop: wp.array[wp.vec2],
     loop_count: int,
+    trim_radius: float,
+    loop_radius: float,
 ) -> int:
     """
     Trim a polygon using all edges of another polygon (Sutherland-Hodgman clipping).
@@ -451,6 +512,10 @@ def trim_all_in_place(
         trim_poly_count: Number of vertices in the trimming polygon.
         loop: Array of vertices in the loop to be trimmed (2D).
         loop_count: Number of vertices in the loop.
+        trim_radius: Radius [m] with which a line feature of ``trim_poly``
+            curves away across its line, such as a cylinder side; zero for
+            sharp edges and polygons.
+        loop_radius: Same as ``trim_radius``, for ``loop``.
 
     Returns:
         New number of vertices in the trimmed loop.
@@ -464,9 +529,18 @@ def trim_all_in_place(
         # whose spacing grows as the crossing angle decreases.
         start = loop[0]
         end = loop[1]
-        if trim_poly_count == 2:
+        other_start = trim_poly[0]
+        other_end = trim_poly[1]
+        other_radius = trim_radius
+        if trim_poly_count == 2 and (loop_count != 2 or trim_radius <= loop_radius):
+            # Two lines clip the more curved one, and its contacts keep their
+            # witnesses on it. The flatter feature's witnesses then lie on its
+            # tangent plane off its line, within EPS of its surface (see below).
             start = trim_poly[0]
             end = trim_poly[1]
+            other_start = loop[0]
+            other_end = loop[1]
+            other_radius = loop_radius
         direction = end - start
         length_sq = wp.length_sq(direction)
         if length_sq <= EPS * EPS:
@@ -474,8 +548,6 @@ def trim_all_in_place(
         lo = float(0.0)
         hi = float(1.0)
         if trim_poly_count == 2 and loop_count == 2:
-            other_start = loop[0]
-            other_end = loop[1]
             other_direction = other_end - other_start
             # The pair already has a GJK/MPR contact. Project parallel
             # supporting lines onto a shared tangent to tolerate normal error.
@@ -486,6 +558,15 @@ def trim_all_in_place(
             other_length_sq = wp.length_sq(other_direction)
             cross = direction[0] * other_direction[1] - direction[1] * other_direction[0]
             if other_length_sq > 0.0 and wp.abs(cross) > 1.0e-6 * wp.sqrt(length_sq * other_length_sq):
+                # A skew segment can project past the other barrel's rim.
+                # Bound the witnesses along that axis as well.
+                along = wp.dot(direction, other_direction)
+                if other_radius > 0.0 and along != 0.0:
+                    projection = wp.dot(other_start - start, other_direction)
+                    lower = projection / along
+                    upper = (projection + other_length_sq) / along
+                    lo = wp.max(lo, wp.min(lower, upper))
+                    hi = wp.min(hi, wp.max(lower, upper))
                 # Keep separation within EPS of its closest value so normal
                 # error does not drop nearly parallel contacts.
                 inv_other_length = 1.0 / wp.sqrt(other_length_sq)
@@ -498,8 +579,15 @@ def trim_all_in_place(
                 closest = float(0.0)
                 if separation_lo * separation_hi > 0.0:
                     closest = wp.min(wp.abs(separation_lo), wp.abs(separation_hi))
-                band_lo = (-(closest + EPS) - offset) / slope
-                band_hi = (closest + EPS - offset) / slope
+                # Sharp edges part as fast as their lines. A rounded side
+                # only curves away, by offset^2 / (2 radius), so its tangent-
+                # plane error grows by at most EPS from the closest point.
+                # The true gap between the features grows even more slowly.
+                width = closest + EPS
+                if other_radius > 0.0:
+                    width = wp.sqrt(closest * closest + 2.0 * other_radius * EPS)
+                band_lo = (-width - offset) / slope
+                band_hi = (width - offset) / slope
                 overlap = (hi - lo) * wp.sqrt(length_sq)
                 lo = wp.max(lo, wp.min(band_lo, band_hi))
                 hi = wp.min(hi, wp.max(band_lo, band_hi))
@@ -820,8 +908,9 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         is_line_side = geom.shape_type == int(GeoType.CAPSULE) or (
             geom.shape_type == int(GeoType.CYLINDER) and geom.scale[2] == 0.0
         )
-        if is_line_side and wp.abs(normal[2]) <= 1.0e-4:
-            # Allow GJK/MPR normal error in rotated frames. Radial
+        if is_line_side and wp.abs(normal[2]) < SIN_TILT_ANGLE:
+            # The perturbed directions reach both ends of the side, also for
+            # nearly parallel axes and GJK/MPR normal error. Radial
             # perturbations must not turn a side segment into a polygon.
             radial = wp.normalize(wp.vec3(normal[0], normal[1], 0.0)) * geom.scale[0]
             point[0] = radial[0]
@@ -933,7 +1022,14 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
         )
 
         redundant = bool(False)
-        loop_count = trim_all_in_place(m_a, m_a_count, m_b, m_b_count)
+        loop_count = trim_all_in_place(
+            m_a,
+            m_a_count,
+            m_b,
+            m_b_count,
+            line_side_radius(geom_a, m_a_count, contact_template.radius_eff_a),
+            line_side_radius(geom_b, m_b_count, contact_template.radius_eff_b),
+        )
 
         loop_count = remove_zero_length_edges(m_b, loop_count, merge_distance)
 
@@ -944,6 +1040,12 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 loop_count = 4
             else:
                 result = wp.vec4i(0, 1, 2, 3)
+
+            check_witness = (
+                should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            )
 
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
@@ -958,6 +1060,27 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # Match both surface points at the same tolerance used to sample
+                # support vertices. Outside the static gap, distinct points can
+                # have different approach velocities and need separate checks.
+                if check_witness and not redundant:
+                    delta = contact_point_local - center_local
+                    offset = 0.5 * (signed_distance - deepest_depth) * normal_local
+                    separation = wp.min(signed_distance, deepest_depth) - (
+                        contact_template.margin_a + contact_template.margin_b
+                    )
+                    if (
+                        wp.length_sq(delta - offset) <= EPS * EPS
+                        and wp.length_sq(delta + offset) <= EPS * EPS
+                        and separation <= contact_template.gap_sum
+                    ):
+                        # Rounding can put the two depths on opposite sides of
+                        # the gap. Write the deeper one in the clipped slot.
+                        if deepest_depth < signed_distance:
+                            contact_point_local = center_local
+                            signed_distance = deepest_depth
+                        redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -975,12 +1098,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
-            if (
-                (penetrating_mask & (penetrating_mask - 1)) != 0
-                and should_include_deepest_contact(normal_dot)
-                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
-                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-            ):
+            if check_witness and not redundant and (penetrating_mask & (penetrating_mask - 1)) != 0:
                 for i in range(loop_count):
                     j = (i + 1) % loop_count
                     if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:
@@ -1350,6 +1468,14 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                             quaternion_b_ws,
                         )
         else:
+            if geom_a.shape_type == int(GeoType.CONVEX_MESH) and a_count > 2:
+                plane_tracker_a, a_count = _recover_support_edge(
+                    plane_tracker_a, a_buffer, points_a, a_count, p_a, normal
+                )
+            if geom_b.shape_type == int(GeoType.CONVEX_MESH) and b_count > 2:
+                plane_tracker_b, b_count = _recover_support_edge(
+                    plane_tracker_b, b_buffer, points_b, b_count, p_b, -normal
+                )
             projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
 
             valid_planes = not excess_normal_deviation(normal, projector_a.normal) and not excess_normal_deviation(

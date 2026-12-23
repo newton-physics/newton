@@ -56,9 +56,6 @@ class TendonMaterialStatus(IntEnum):
     """Use sweeps for a tendon outside the direct solver's size or compliance range."""
 
 
-# Kernels can allocate uninitialized arrays from Warp 1.20; older versions pay for a zero-fill.
-_scratch = wp.empty if tuple(int(part) for part in wp.config.version.split(".")[:2]) >= (1, 20) else wp.zeros
-
 _EPS = wp.float64(2.220446049250313e-16)
 _HUGE = wp.float64(1.0e300)
 # Compensated sums support slack inputs spanning at most 2**68 in magnitude.
@@ -92,13 +89,13 @@ def _redistribute_slack(
     edge_offset: int,
     total: wp.float64,
 ):
-    result = _scratch(shape=32, dtype=wp.float64)
-    fit = _scratch(shape=32, dtype=wp.float64)
-    fit_error = _scratch(shape=32, dtype=wp.float64)
-    block_sum = _scratch(shape=32, dtype=wp.float64)
-    block_error = _scratch(shape=32, dtype=wp.float64)
-    block_count = _scratch(shape=32, dtype=int)
-    block_end = _scratch(shape=32, dtype=int)
+    result = wp.empty(shape=32, dtype=wp.float64)
+    fit = wp.empty(shape=32, dtype=wp.float64)
+    fit_error = wp.empty(shape=32, dtype=wp.float64)
+    block_sum = wp.empty(shape=32, dtype=wp.float64)
+    block_error = wp.empty(shape=32, dtype=wp.float64)
+    block_count = wp.empty(shape=32, dtype=int)
+    block_end = wp.empty(shape=32, dtype=int)
 
     zero = wp.float64(0.0)
     unchanged = bool(True)

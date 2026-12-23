@@ -194,7 +194,8 @@ at the solver boundary:
   position coordinates only.
 * MuJoCo-side quantities keep MuJoCo's absolute convention: the solver
   adds ``ref`` back when it writes ``qpos``, ``jnt_range``, and
-  position-actuator ``ctrl``, so the compiled MuJoCo model and its
+  position-actuator ``ctrl`` (the position target inside a single
+  position-velocity actuator's force), so the compiled MuJoCo model and its
   runtime observables (``qpos``, sensors) match the authored MJCF and
   native MuJoCo exactly.
 * Attributes in the ``mujoco.*`` custom-attribute namespace (for example
@@ -284,11 +285,13 @@ Geometry types
      -
    * - :attr:`~newton.GeoType.PLANE`
      - ``mjGEOM_PLANE``
-     - Must be attached to a static body (``body=-1``); attaching to a
-       non-static body raises ``ValueError`` at conversion time. Planes
-       are infinite for collision in MuJoCo regardless of size; the
-       configured :attr:`~newton.Model.shape_scale` only affects rendering, defaulting to
-       ``5 × 5 × 5`` when unset.
+     - Can be attached to the world (``body=-1``) or to a body whose chain
+       to the world contains no MuJoCo joints. This includes fixed roots,
+       roots :ref:`exported as mocap bodies <mujoco-kinematic-root-mode>`,
+       and their fixed descendants. Other attachments raise ``ValueError``
+       at conversion time. Planes are infinite for collision in MuJoCo.
+       The configured :attr:`~newton.Model.shape_scale` controls rendering
+       and defaults to ``5 × 5 × 5`` when unset.
    * - :attr:`~newton.GeoType.HFIELD`
      - ``mjGEOM_HFIELD``
      - Heightfield data is stored normalized to ``[0, 1]`` on the Newton
@@ -445,7 +448,7 @@ Shape-material contact stiffness and damping
 damping (``N/m`` and ``N·s/m``), but their realized response depends on the
 active mapping. On the force-space Newton-contacts path,
 :class:`~newton.solvers.SolverMuJoCo` mixes the two shapes' gains and scales the
-pair by ``1 - dmax`` and the sum of the bodies' translational
+stiffness by ``1 - dmax`` and the sum of the bodies' translational
 ``body_invweight0[..., 0]`` values before writing per-contact ``solref``. Here
 ``dmax = solimp[1]``. This inverse-weight scaling is Newton's implemented
 force-space contract. For pyramidal contacts with ``condim > 1``, the factor
@@ -454,11 +457,24 @@ for the summed pyramid-edge normal response. Here ``mu`` is the final sliding
 friction after contact overrides. Elliptic and frictionless contacts retain
 the inverse-weight factor alone. Because the pyramid factor scales the normal
 gain by ``mu**2``, pyramidal contacts with small nonzero ``mu`` settle much more
-slowly than ``ke`` suggests; use ``cone="elliptic"`` when low friction and an
-accurate normal response are both needed. The same mapping applies to positive
-per-contact stiffness and damping overrides, except for the hydroelastic patch
-response below; zero per-contact damping otherwise retains the critical-damping
-fallback.
+slowly than ``ke`` suggests. Use ``cone="elliptic"`` when low friction and an
+accurate normal response are both needed.
+
+MuJoCo's impedance makes a contact respond as if the body were
+``1 / (1 - d_eff)`` times heavier, where ``1 - d_eff = g / (dmax + g)``
+and ``g`` is the factor above divided by the inverse weight. Shape-material
+damping is scaled by ``1 / sqrt(1 - d_eff)`` more than stiffness. This matches
+a single contact's damping ratio ``kd / (2 * sqrt(ke * m))``, but its natural
+frequency remains ``sqrt(1 - d_eff)`` times lower. Each contact is tuned as if
+it carried the whole body. At high effective impedance, ``N`` similar contacts
+resisting the same motion give about ``1 / sqrt(N)`` of the damping ratio of
+``N`` parallel spring-dampers.
+
+Explicit per-contact stiffness and damping retain their existing conversion.
+Outside the :ref:`mujoco-hydroelastic-patch-response`, both gains receive the
+same scaling, preserving ``damping / stiffness`` before timestep limiting;
+zero damping retains the critical-damping fallback. The hydroelastic patch
+response uses its separate mapping below.
 
 This resting-contact approximation is not the full scalar contact effective mass
 :math:`(J M^{-1} J^T)^{-1}` for arbitrary articulated or off-center contacts.
@@ -604,8 +620,8 @@ For positive numeric ``ke`` and ``kd``, the legacy
 Under this unit-mass numerical mapping, ``sqrt(ke)`` behaves like a frequency
 and holding the numerical damping ratio fixed requires ``kd`` to scale with
 ``sqrt(ke)``. This is not a dimensionally physical critical-damping rule for an
-arbitrary contact mass. The force-space path applies the implemented
-``body_invweight0`` factor above before the same conversion; the formula then
+arbitrary contact mass. The force-space paths apply the stiffness and damping
+scalings described above before this conversion; the formula then
 describes the scaled numerical ``solref``, not an exact Jacobian-derived contact
 response. See the implementation in
 :github:`newton/_src/solvers/mujoco/kernels.py` and its force-space contact tests
@@ -621,11 +637,11 @@ reduce the step passed to :meth:`~newton.solvers.SolverMuJoCo.step` instead. See
 MuJoCo's `refsafe option
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-flag-refsafe>`__.
 
-For overdamped Newton contacts with per-contact stiffness and damping, except
-the :ref:`mujoco-hydroelastic-patch-response`, the adapter caps damping when the
-requested time constant falls below this floor.
-It adjusts the damping ratio to preserve stiffness. Underdamped contacts keep
-their existing conversion. If the critical-damping time constant is below the
+For overdamped shape-material force-space gains and explicit per-contact gains,
+except the :ref:`mujoco-hydroelastic-patch-response`, the adapter caps damping
+when the requested time constant falls below this floor.
+It adjusts the damping ratio to preserve stiffness. The damping cap applies
+only to overdamped contacts. If the critical-damping time constant is below the
 floor, MuJoCo can still soften the contact. Use a smaller timestep to retain
 the requested gains.
 With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
@@ -668,6 +684,7 @@ to twice the timestep.
 The two shapes' ``kf`` values combine with the usual priority weighting:
 the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
+Contacts of an explicit :ref:`contact pair <mujoco-contact-pairs>` ignore ``kf``.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
 ``solref``. The mapping is independent of the shape's ``solref_mode`` above,
@@ -697,9 +714,13 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
    * - :attr:`~newton.JointTargetMode.VELOCITY`
      - One actuator: ``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``.
    * - :attr:`~newton.JointTargetMode.POSITION_VELOCITY`
-     - Two actuators — a position actuator (``gainprm = [kp]``,
-       ``biasprm = [0, -kp, 0]``) and a velocity actuator
-       (``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``).
+     - One actuator: ``gainprm = [1]``, ``biasprm = [0, -kp, -kd]``, whose
+       ``ctrl`` is the force ``kp * (target_q + ref) + kd * target_qd``.
+       Ball joints, axes that ``mujoco:actuator`` rows with
+       ``ctrl_source=JOINT_TARGET`` target, and native MuJoCo
+       (``use_mujoco_cpu=True``) get two actuators instead — a
+       position actuator (``gainprm = [kp]``, ``biasprm = [0, -kp, 0]``) and
+       a velocity actuator (``gainprm = [kd]``, ``biasprm = [0, 0, -kd]``).
    * - :attr:`~newton.JointTargetMode.NONE`,
        :attr:`~newton.JointTargetMode.EFFORT`
      - No MuJoCo actuator created.
@@ -717,6 +738,16 @@ to simulate it. Joints without actuators can be exported with the unused clamp
 disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
 
 For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
+
+The single :attr:`~newton.JointTargetMode.POSITION_VELOCITY` actuator behaves
+like the actuator pair: the solver keeps each target while its
+:class:`~newton.Control` array is ``None`` and recomputes ``ctrl`` every step
+from the kept targets and the notified gains. Code that reads MuJoCo's
+actuator arrays (``nu``, ``ctrl``, ``actuator_force``) sees one row per such
+axis, and a model written with ``save_to_mjcf`` takes that force as ``ctrl``.
+MuJoCo Warp's ``ctrl`` is float32, so the velocity force is rounded together
+with ``kp * (target_q + ref)`` and is lost when it is smaller than about
+``6e-8 * kp * |target_q + ref|``, which the actuator pair kept.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
@@ -870,17 +901,20 @@ then read or update finalized fields via
 
    mujoco.add_equality_connect(builder, body1, body2, anchor=(0.0, 0.0, 0.0))
 
-The helpers write rows in the MuJoCo
+The helpers register and write rows in the MuJoCo
 :ref:`custom-attribute namespace <mujoco-custom-attributes>`. The equivalent
 lower-level form uses :meth:`~newton.ModelBuilder.add_custom_values` with the
-``mujoco:equality_constraint_*`` keys; fields that do not apply to connect
-constraints retain their registered defaults.
+``mujoco:equality_constraint_*`` keys. A plain :class:`~newton.ModelBuilder`
+does not define these keys, so register them first with
+:meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`; fields that do
+not apply to connect constraints retain their registered defaults.
 
 .. code-block:: python
 
    import newton
    import warp as wp
 
+   newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
    builder.add_custom_values(
        **{
            "mujoco:equality_constraint_type": int(
@@ -1260,10 +1294,17 @@ gap model
 <https://mujoco.readthedocs.io/en/stable/computation/index.html#margin-and-gap>`__
 for the three contact regimes.
 
-MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. Pass
-``legacy_margin_gap=True`` to :meth:`~newton.ModelBuilder.add_mjcf` or
-:meth:`~newton.ModelBuilder.add_usd` only when reproducing Newton's pre-3.9
-import translation.
+MJCF and USD margin/gap values use direct MuJoCo 3.9+ semantics. The
+deprecated ``legacy_margin_gap=True`` option of
+:meth:`~newton.ModelBuilder.add_mjcf` and :meth:`~newton.ModelBuilder.add_usd`
+restores Newton's pre-3.9 import translation of geom margins. For files
+authored against MuJoCo 3.8 or earlier, subtract the gap from each margin the
+option adjusts instead: MJCF geom margins set directly or through a default
+class, and USD ``mjc:margin`` values that set the shape margin (subtract
+``mjc:gap``). Change a default-class margin in the class only if every geom
+that inherits it has the same gap; otherwise set the margin on each geom.
+Geoms without a margin, ``newton:contactMargin`` values, and contact pair
+margins are unaffected.
 
 **Multi-contact CCD.** Constructing
 :class:`~newton.solvers.SolverMuJoCo` with ``enable_multiccd=True``
@@ -1271,6 +1312,8 @@ allows up to four contact points per geom pair instead of one. MuJoCo Warp
 currently remains single-contact for cylinder--box;
 see :ref:`Geometry Pair Contact Behavior`.
 
+
+.. _mujoco-contact-pairs:
 
 Contact pairs
 -------------
@@ -1281,6 +1324,13 @@ contact overrides. They are implemented through the MuJoCo
 parsed into MuJoCo's geom-pair contact structures by
 ``SolverMuJoCo._init_pairs``. To author a pair programmatically, use
 ``add_contact_pair`` from :doc:`newton.solvers.mujoco </api/newton_solvers_mujoco>`.
+
+With ``use_mujoco_contacts=False``, an explicit pair sets the ``condim``,
+friction, ``solref``, ``solreffriction``, ``solimp``, and margin of the
+contacts that Newton's collision pipeline emits for its two geoms, in place of
+the geom and shape-material values. Newton's per-contact stiffness, damping,
+and friction scale still apply. The pair does not create contacts: Newton's
+collision settings decide which contacts exist.
 
 
 Multi-world support
@@ -1316,9 +1366,7 @@ same three-phase cycle:
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
    and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
-   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
-   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
-   separate launches. When
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
    converted before the integrator runs.
 2. **Integrate.** ``mujoco_warp`` steps the MuJoCo model forward by ``dt``.
@@ -1326,6 +1374,29 @@ same three-phase cycle:
    populates the output ``State`` from the integrated MuJoCo data.
    Kinematic roots pass through unchanged from ``state_in`` (see
    `Kinematic links and fixed roots`_).
+
+Substeps that only feed the next substep can skip parts of this cycle with
+``step(..., state_in_flags=..., state_out_flags=...)``: the joint and force
+push, the joint pull, and the forward kinematics. MuJoCo then continues from its
+own state, and the caller keeps the Newton state consistent. See
+:meth:`~newton.solvers.SolverMuJoCo.step` for what each flag skips and what the
+caller must provide. With MuJoCo contacts, a typical substep loop reads everything
+on its first substep and writes everything on its last:
+
+.. code-block:: python
+
+   for substep in range(substeps):
+       first, last = substep == 0, substep == substeps - 1
+       solver.step(
+           state_0,
+           state_1,
+           control,
+           contacts,
+           dt,
+           state_in_flags=newton.StateFlags.ALL if first else newton.StateFlags.NONE,
+           state_out_flags=newton.StateFlags.ALL if last else newton.StateFlags.NONE,
+       )
+       state_0, state_1 = state_1, state_0
 
 Request ``CONTACT_F`` with ``solver.observables(..., contacts=contacts)`` and pass
 the container to ``solver.step(..., observables=observables)``. Forces are written
@@ -1474,17 +1545,26 @@ all solvers and content already added to the shared builder. Inside
 outside a world, the global/default gravity is changed. A later import
 with ``gravity="enable"`` does not restore the previous gravity vector.
 
+An authored ``<option gravity="x y z"/>`` takes precedence the same way: it
+replaces the gravity of the builder (or of the current world inside
+``begin_world()`` / ``end_world()``) rather than being added to it. The vector
+is rotated from the MJCF up axis into the builder's up axis but not by the
+``xform`` passed to ``add_mjcf()``, so placing an asset does not tilt world
+gravity. Pass ``parse_mujoco_options=False`` to ignore the
+``<option>`` gravity, or set ``ModelBuilder.gravity`` after the import, to keep
+a different value.
+
 .. _mujoco-sleeping:
 
 Sleeping
 --------
 
 MuJoCo Warp can exclude stationary constraint islands from collision
-detection and the compact Newton solver. Newton keeps this optimization
+detection and the constraint solver. Newton keeps this optimization
 disabled by default. Enable it when simulating many passive objects that
-spend substantial time at rest. Sleeping adds island bookkeeping and uses the
-compact-solver path even while everything remains awake, so scenes in which
-most degrees of freedom remain awake can be slower than with sleeping disabled.
+spend substantial time at rest. Sleeping adds island bookkeeping, so scenes in
+which most degrees of freedom remain awake can be slower than with sleeping
+disabled.
 Benchmark representative workloads before enabling it::
 
     solver = SolverMuJoCo(
@@ -1524,22 +1604,13 @@ adding the body::
         },
     )
 
-``INIT`` makes the tree start asleep and is the intended way to construct a
-solver with compact ``nvmax`` storage. The setting applies to the shared model,
+``INIT`` makes the tree start asleep. The setting applies to the shared model,
 so replicated worlds receive the same initial tree policies. Their default
 joint velocities must also match because MuJoCo Warp uses one shared initial
 sleep state; solver construction rejects differing per-world defaults.
 
-``nvmax`` sizes the compact solver's active-DOF workspace per world. If it is
-``None``, MuJoCo Warp uses the model's full ``nv``. This is the safe starting
-point but does not reduce compact-workspace memory. Tune a smaller value to
-the maximum number of DOFs expected to be awake simultaneously. The capacity
-must include every DOF that is awake in the initial MuJoCo state; Newton rejects
-smaller values before allocating solver data. ``nvmax`` is rejected when
-sleeping is disabled because MuJoCo Warp would otherwise allocate unused
-compact-solver workspace. If more than ``nvmax`` DOFs become active later,
-MuJoCo Warp sets the ``NVMAX`` bit in
-``solver.mjw_data.overflow``; increase ``nvmax`` and recreate the solver.
+MuJoCo Warp solves only the awake islands, so sleeping needs no active-DOF
+capacity; the deprecated ``nvmax`` argument is ignored.
 
 MuJoCo Warp automatically wakes islands for applied forces and contacts.
 Actuated trees are not allowed to sleep by default. If their sleep policy is
@@ -1554,9 +1625,9 @@ capture.
 
 See MuJoCo's `sleeping-islands documentation
 <https://mujoco.readthedocs.io/en/stable/programming/simulation.html#sleeping-islands>`_
-and `MuJoCo Warp compact-solver guide
-<https://mujoco.readthedocs.io/en/latest/mjwarp/#compact-solver>`_ for the
-underlying sleep policy, wake triggers, and ``nvmax`` tuning guidance.
+and `MuJoCo Warp island-solver guide
+<https://mujoco.readthedocs.io/en/latest/mjwarp/#island-solver>`_ for the
+underlying sleep policy and wake triggers.
 
 
 .. _mujoco-custom-attributes:
@@ -1602,8 +1673,14 @@ such as MJCF ``solreflimit`` or USD ``mjc:solreflimit`` remain in the
 joint-limit gains.
 
 MuJoCo joint ``damping`` maps to :attr:`~newton.Model.joint_damping`;
-``stiffness`` maps to :attr:`~newton.Model.joint_stiffness`, and scalar
-``springref - ref`` maps to :attr:`~newton.Model.joint_rest_q`.
+``stiffness`` maps to :attr:`~newton.Model.joint_stiffness`, scalar
+``springref - ref`` maps to :attr:`~newton.Model.joint_rest_q`, and mesh
+``mjc:inertia`` on meshes with ``MjcMeshCollisionAPI`` maps to MuJoCo's mesh
+inertia modes. When it is unauthored on a mesh with ``MjcMeshCollisionAPI``,
+``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``, the mode is ``"convex"`` for
+``physics:approximation = "convexHull"`` and ``"exact"`` otherwise, while a
+shell mass model from ``newton:massModel`` or ``mjc:shellinertia`` keeps
+Newton's thickness-based shell inertia.
 When importing MuJoCo-authored USD, opt into that mapping explicitly::
 
     from newton.usd import SchemaResolverMjc, SchemaResolverNewton
@@ -1648,7 +1725,8 @@ rolling friction still requires ``condim`` 6 even without torsion. The solver
 checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
 Any positive per-contact friction scale leaves zero sliding friction at zero.
 The pyramidal force-space normal gain uses the reduced ``condim``, which can
-change the normal response.
+change the normal response. Contacts of an explicit
+:ref:`contact pair <mujoco-contact-pairs>` keep the pair's ``condim`` and friction.
 
 
 Unsupported MuJoCo features
@@ -1795,6 +1873,10 @@ for a fixed-root articulation after constructing the solver, call
 :attr:`~newton.ModelFlags.JOINT_PROPERTIES` flag to
 synchronize the updated fixed-root poses into MuJoCo.
 
+MuJoCo also uses each world's joint frames for bodies attached by fixed
+joints, both at construction and after
+:attr:`~newton.ModelFlags.JOINT_PROPERTIES` updates.
+
 .. _mujoco-kinematic-root-mode:
 
 Kinematic root mode
@@ -1803,7 +1885,8 @@ Kinematic root mode
 The ``kinematic_root_mode`` argument of :class:`~newton.solvers.SolverMuJoCo`
 selects how kinematic roots with non-fixed joints are exported:
 
-- ``"weld"`` (default) keeps the root's joint and holds it with a weld; see
+- ``"weld"`` (used when the argument is omitted, which is deprecated: the
+  default will change to ``"mocap"``) keeps the root's joint and holds it with a weld; see
   `Kinematic welds`_. Each such root adds its degrees of freedom and the six
   constraint rows of its weld to MuJoCo. It can become dynamic at runtime, and
   contacts, jointed dynamic descendants, and constraints all see its velocity.
@@ -1896,7 +1979,8 @@ stay kinematic.
 With ``kinematic_switchable_roots=False``, only roots that are kinematic in
 some world at solver creation get a weld, so the compiled MuJoCo model has no
 unused welds. To start such a root dynamic, mark it kinematic before creating
-the solver and switch it right after:
+the solver and switch it right after. Pass ``kinematic_root_mode="weld"``:
+under ``"mocap"`` the root would be a mocap body that cannot become dynamic.
 
 .. testcode:: mujoco-kinematic-switching
 
@@ -1906,7 +1990,7 @@ the solver and switch it right after:
    crate = builder.add_body(is_kinematic=True)
    builder.add_shape_box(crate, hx=0.1, hy=0.1, hz=0.1)
    model = builder.finalize()
-   solver = SolverMuJoCo(model, kinematic_switchable_roots=False)
+   solver = SolverMuJoCo(model, kinematic_switchable_roots=False, kinematic_root_mode="weld")
 
    model.body_flags.fill_(int(newton.BodyFlags.DYNAMIC))
    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)

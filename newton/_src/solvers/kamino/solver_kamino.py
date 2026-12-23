@@ -499,8 +499,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         ``RUN_TO_RUN`` makes repeated runs on one device bitwise identical, given contacts in the same
         order each run. ``NOT_GUARANTEED`` disables it. ``None`` (default) inherits
-        ``wp.config.deterministic``. Supported only with PADMM and dense dynamics; see
-        :ref:`kamino-determinism`.
+        ``wp.config.deterministic``. Supported with PADMM (dense dynamics), SCC (dense or sparse
+        dynamics), and LOX; see :ref:`kamino-determinism`.
         """
 
         @staticmethod
@@ -680,6 +680,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                     "The SCC solver currently requires `dynamics.preconditioning=False` so convergence checks and "
                     "contact cone updates stay in physical constraint units."
                 )
+            if self.dynamics_solver == "scc" and self.dynamics.linear_solver_type == "CRF":
+                raise ValueError('SCC requires assembled Jacobian products and cannot use the "CRF" linear solver.')
             if self.dynamics_solver == "padmm" and self.sparse_dynamics and self.dynamics.linear_solver_type == "LDL":
                 raise ValueError("Sparse PADMM does not support LDL; use dense PADMM or an iterative linear solver.")
             if (
@@ -736,14 +738,22 @@ class SolverKamino(SolverBase, CouplingInterface):
         def _deterministic_unsupported(self) -> str | None:
             """Return why these settings cannot run ``RUN_TO_RUN``, or ``None`` if they can."""
             unsupported = None
-            if self.dynamics_solver != "padmm":
-                unsupported = f'the "{self.dynamics_solver}" backend'
-            elif self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
-                unsupported = "PADMM with sparse dynamics"
-                if self.dynamics.linear_solver_type == "CRF":
-                    unsupported += ', which the "CRF" linear solver enables'
-            elif self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None:
-                unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            if self.dynamics_solver == "padmm":
+                if self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
+                    unsupported = "PADMM with sparse dynamics"
+                    if self.dynamics.linear_solver_type == "CRF":
+                        unsupported += ', which the "CRF" linear solver enables'
+                elif (
+                    self.dynamics.linear_solver_type == "LLTBRCM"
+                    and self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None
+                ):
+                    unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            elif (
+                self.dynamics_solver == "scc"
+                and self.scc.bilateral_solver_type == "LLTBRCM"
+                and self.scc.bilateral_solver_kwargs.get("rcm_max_bfs_iters") is not None
+            ):
+                unsupported = "the `rcm_max_bfs_iters` bilateral solver option"
             if unsupported is None:
                 return None
             return f"SolverKamino does not support deterministic=RUN_TO_RUN with {unsupported}"
@@ -1164,6 +1174,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             contacts=self._contacts_kamino,
             config=self._config,
             midpoint_detection=midpoint_detection,
+            deterministic=self._deterministic == wp.DeterministicMode.RUN_TO_RUN,
         )
 
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
@@ -1468,6 +1479,21 @@ class SolverKamino(SolverBase, CouplingInterface):
             self._set_module_options(options, module=module)
         # The limit kernel claims one slot per DoF of a joint, in a loop; Warp reserves one per call site.
         self._set_module_options({**options, "deterministic_max_records": 6}, module=limits)
+        if self._config.dynamics_solver == "lox":
+            from ._src.solvers.lox import (  # noqa: PLC0415
+                anderson,
+                coloring,
+                metrics,
+                nesterov,
+                problem_kernels,
+                projection_kernels,
+                system_kernels,
+            )
+
+            for module in (anderson, coloring, metrics, nesterov, problem_kernels, projection_kernels):
+                self._set_module_options(options, module=module)
+            # A binary joint adds six diagonal and six cross-body entries to the same matrix per lane.
+            self._set_module_options({**options, "deterministic_max_records": 12}, module=system_kernels)
 
     @override
     def step(
@@ -1648,7 +1674,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which properties changed.
         """
+        # A notification can factor the system and reseed LOX before the next step.
+        self._apply_module_options()
         self._validate_rod_joint_properties(flags)
+        self._validate_joint_friction_load(flags)
         self._validate_structural_invariants(flags)
         self._solver_kamino.validate_model_changed(flags)
 
@@ -1802,6 +1831,29 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
         - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
 
+        Two per-DoF :class:`~newton.Model` attributes configure
+        :ref:`load-dependent Coulomb friction <kamino-load-dependent-friction>` on revolute
+        joints, which the PADMM and SCC backends support:
+
+        - ``joint_friction_load`` [m], default ``0``: friction torque per unit radial force on
+          the joint. It must be finite and nonnegative.
+        - ``joint_friction_radial_force_limit`` [N], default ``inf``: largest radial force that
+          ``joint_friction_load`` multiplies. It must be positive.
+
+        A step's friction bound is
+        ``max(joint_friction, 0) + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
+        where ``F_r`` is the joint's reaction force normal to its axis in the previous step.
+        After editing either attribute on a model that a solver already uses, call
+        :meth:`notify_model_changed` with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES`.
+        The call raises :class:`RuntimeError` if an edit enables or disables friction on a DoF,
+        i.e. changes whether either ``joint_friction`` or ``joint_friction_load`` is positive;
+        create a new solver to apply such an edit.
+
+        .. experimental::
+
+            ``joint_friction_load``, ``joint_friction_radial_force_limit`` and their load law may
+            change without the normal deprecation period.
+
         Args:
             builder: The model builder to register the custom attributes to.
             fk_actuation_flags: Optional dictionary of {joint_index: fk_actuation_flag} integer flags,
@@ -1852,6 +1904,27 @@ class SolverKamino(SolverBase, CouplingInterface):
                     default=0.0,
                 )
             )
+        # Load-dependent joint friction
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_load",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=0.0,
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_radial_force_limit",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=float("inf"),
+            )
+        )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1899,6 +1972,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         - muscles
         - distance joints, and rod joints with the FK solver, or with
           armature, joint damping, joint friction, finite limits, or target modes
+        - nonzero load-dependent joint friction with the LOX backend
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:
@@ -1941,6 +2015,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             if len(unsupported_joint_types) > 0:
                 joint_desc = [f"{name} ({count} instances)" for name, count in unsupported_joint_types.items()]
                 unsupported_features.append("joint types: " + ", ".join(joint_desc))
+            unsupported_features.extend(SolverKamino._find_unsupported_joint_friction_load(model, use_lox))
 
         if not use_lox:
             singular_bodies = SolverKamino._find_unsupported_singular_inertia_bodies(model)
@@ -1975,6 +2050,32 @@ class SolverKamino(SolverBase, CouplingInterface):
         unsupported = SolverKamino._find_unsupported_rod_joint_properties(self.model, self._rod_joints)
         if len(unsupported) > 0:
             raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+
+    def _validate_joint_friction_load(self, flags: ModelFlags | int) -> None:
+        """Raise if a runtime edit sets load-dependent joint friction that Kamino cannot honor.
+
+        Raises:
+            ValueError: If ``joint_friction_load`` is invalid or unsupported by the backend.
+        """
+        if not flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            return
+        if not hasattr(self.model, "joint_friction_load"):
+            return
+        unsupported = SolverKamino._find_unsupported_joint_friction_load(
+            self.model, self._config.dynamics_solver == "lox"
+        )
+        if len(unsupported) > 0:
+            raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+        self._kamino.validate_joint_friction_load(self.model, self._model_kamino.joints.dof_type.numpy())
+
+    @staticmethod
+    def _find_unsupported_joint_friction_load(model: Model, use_lox: bool) -> list[str]:
+        """Finds load-dependent joint friction that the selected backend does not model."""
+        if not use_lox or not hasattr(model, "joint_friction_load") or model.joint_dof_count == 0:
+            return []
+        if np.any(model.joint_friction_load.numpy() != 0.0):
+            return ["LOX with nonzero joint_friction_load (supported by PADMM and SCC)"]
+        return []
 
     @staticmethod
     def _find_unsupported_rod_joint_properties(model: Model, rod_joints: np.ndarray) -> list[str]:
