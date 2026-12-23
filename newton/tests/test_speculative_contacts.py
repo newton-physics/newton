@@ -10,7 +10,6 @@ import warp as wp
 
 import newton
 from newton._src.geometry.contact_reduction_global import (
-    EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     PREDICTIVE_BIN_ID,
     GlobalContactReducer,
     GlobalContactReducerData,
@@ -76,6 +75,7 @@ def _extract_speculative_plane_proxy_scale(
     shape_aabb_upper: wp.array[wp.vec3],
     shape_collision_aabb_lower: wp.array[wp.vec3],
     shape_collision_aabb_upper: wp.array[wp.vec3],
+    shape_interior_point: wp.array[wp.vec3],
     proxy_scale: wp.array[wp.vec3],
     valid_result: wp.array[wp.int32],
 ):
@@ -91,6 +91,7 @@ def _extract_speculative_plane_proxy_scale(
         shape_aabb_upper,
         shape_collision_aabb_lower,
         shape_collision_aabb_upper,
+        shape_interior_point,
     )
     valid_result[0] = int(valid)
     proxy_scale[0] = query.geom_a.scale
@@ -654,10 +655,10 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
     reducer.exported_flags.zero_()
     shape_types = wp.zeros(2, dtype=wp.int32, device=device)
     shape_data = wp.zeros(2, dtype=wp.vec4, device=device)
-    total_blocks = 128
-    wp.launch_tiled(
+    total_threads = 128
+    wp.launch(
         _export_reduced_contacts,
-        dim=total_blocks,
+        dim=total_threads,
         inputs=[
             reducer.hashtable.keys,
             reducer.ht_values,
@@ -671,18 +672,16 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
             shape_data,
             shape_gap,
             writer_data,
-            total_blocks,
-            int(not device.is_cpu),
+            total_threads,
             int(reducer.deterministic),
         ],
         device=device,
-        block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     )
     if reducer.deterministic:
         wp.launch(
             _export_marked_contacts,
-            dim=total_blocks,
-            inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_blocks],
+            dim=total_threads,
+            inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
             device=device,
         )
     return int(contact_count.numpy()[0]), contact_position.numpy()
@@ -885,6 +884,7 @@ def test_speculative_plane_proxy_adds_gap_once(test, device):
             shape_aabb_upper,
             shape_collision_aabb_lower,
             shape_collision_aabb_upper,
+            wp.zeros(2, dtype=wp.vec3, device=device),
         ],
         outputs=[proxy_scale, valid_result],
         device=device,

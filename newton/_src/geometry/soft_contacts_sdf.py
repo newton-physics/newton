@@ -553,9 +553,11 @@ def _emit_soft_ef_contact(
 ):
     """Append one edge/face record into the single unified soft-contact stream.
 
-    Uses :func:`counter_increment` on the shared soft counter so the chosen index is recorded per
-    thread (in ``soft_contact_tids``) for differentiable backward replay, matching the legacy
-    particle pass. ``tid_base`` offsets this pass's thread ids into the shared tids array so the
+    Edge and face detection fixes the contact geometry for the gap calculation. Keep its
+    producers off the tape: replaying this helper would append a second copy of each record.
+    The gap still differentiates through the live particle positions.
+
+    ``tid_base`` offsets this pass's thread ids into the shared tids array so the
     three passes (particle / edge / face) never alias the same tids slot: particle uses ``[0, ...)``,
     edge ``[n_particle_pairs, ...)``, face ``[n_particle_pairs + n_edge_pairs, ...)``. The offsets
     are static (pair counts fixed at pipeline init), so this stays CUDA-graph-capturable.
@@ -573,16 +575,11 @@ def _emit_soft_ef_contact(
         soft_contact_normal[idx] = normal
 
 
-def _create_soft_face_contact_kernel(compact_sdf: bool, *, enable_backward: bool | None = None):
-    if compact_sdf:
-        enable_backward = False
-    suffix = "_fwd" if (not compact_sdf and enable_backward is False) else ""
-    module_name = f"soft_face_contacts_{compact_sdf}{suffix}"
-
-    # Compaction and non-grad forward passes never need an adjoint.
+def _create_soft_face_contact_kernel(compact_sdf: bool):
+    module_name = f"soft_face_contacts_{compact_sdf}"
     wp.set_module_options(WARP_DETERMINISM_OFF, module=module_name)
 
-    @wp.kernel(module=module_name, enable_backward=enable_backward)
+    @wp.kernel(module=module_name, enable_backward=False)
     def soft_face_contact_kernel(
         face_pairs: wp.array[wp.vec2i],
         particle_q: wp.array[wp.vec3],
@@ -741,7 +738,6 @@ def _create_soft_face_contact_kernel(compact_sdf: bool, *, enable_backward: bool
 
 
 create_soft_face_contacts = _create_soft_face_contact_kernel(False)
-create_soft_face_contacts_fwd = _create_soft_face_contact_kernel(False, enable_backward=False)
 classify_soft_face_contacts = _create_soft_face_contact_kernel(True)
 
 
@@ -869,16 +865,11 @@ _SDF_SPECIALIZED_GEO_TYPES = (
 _SDF_FACE_KERNEL_BY_GEO = {geo: _create_soft_sdf_contact_kernel(int(geo)) for geo in _SDF_SPECIALIZED_GEO_TYPES}
 
 
-def _create_soft_edge_contact_kernel(compact_sdf: bool, *, enable_backward: bool | None = None):
-    if compact_sdf:
-        enable_backward = False
-    suffix = "_fwd" if (not compact_sdf and enable_backward is False) else ""
-    module_name = f"soft_edge_contacts_{compact_sdf}{suffix}"
-
-    # Compaction and non-grad forward passes never need an adjoint.
+def _create_soft_edge_contact_kernel(compact_sdf: bool):
+    module_name = f"soft_edge_contacts_{compact_sdf}"
     wp.set_module_options(WARP_DETERMINISM_OFF, module=module_name)
 
-    @wp.kernel(module=module_name, enable_backward=enable_backward)
+    @wp.kernel(module=module_name, enable_backward=False)
     def soft_edge_contact_kernel(
         edge_pairs: wp.array[wp.vec2i],
         particle_q: wp.array[wp.vec3],
@@ -1019,7 +1010,6 @@ def _create_soft_edge_contact_kernel(compact_sdf: bool, *, enable_backward: bool
 
 
 create_soft_edge_contacts = _create_soft_edge_contact_kernel(False)
-create_soft_edge_contacts_fwd = _create_soft_edge_contact_kernel(False, enable_backward=False)
 classify_soft_edge_contacts = _create_soft_edge_contact_kernel(True)
 
 
@@ -1252,8 +1242,7 @@ def launch_soft_ef_contacts(
         n_pairs = len(pairs)
         if not n_pairs:
             continue
-        # Tape replay cannot use a queue overwritten by a later pass. An undersized workspace
-        # also uses the fused path, never truncating or overrunning a queue.
+        # Keep the fused path for differentiable pipelines and undersized workspaces.
         compact = (
             device_is_cuda
             and not contacts.requires_grad
@@ -1264,10 +1253,8 @@ def launch_soft_ef_contacts(
             sdf_fallback_count.zero_()
         if compact:
             kernel = classify_soft_edge_contacts if edge else classify_soft_face_contacts
-        elif contacts.requires_grad:
-            kernel = create_soft_edge_contacts if edge else create_soft_face_contacts
         else:
-            kernel = create_soft_edge_contacts_fwd if edge else create_soft_face_contacts_fwd
+            kernel = create_soft_edge_contacts if edge else create_soft_face_contacts
         wp.launch(
             kernel,
             dim=n_pairs,
@@ -1285,7 +1272,7 @@ def launch_soft_ef_contacts(
             outputs=[sdf_fallback_tids, sdf_fallback_count, *outputs],
             device=device,
             block_dim=sdf_block_dim if edge else _SDF_FACE_CLASSIFY_BLOCK_DIM,
-            record_tape=contacts.requires_grad,
+            record_tape=False,
         )
         if not compact:
             continue

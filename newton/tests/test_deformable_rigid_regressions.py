@@ -483,7 +483,7 @@ def test_large_heightfield_task_contacts(test, device):
         pipeline.collide(state, contacts)
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
 
-    # As with SDF compaction, differentiable collision retains the serial replay path.
+    # Differentiable pipelines still use the serial heightfield scan.
     grad_model = builder.finalize(device=device, requires_grad=True)
     grad_pipeline = newton.CollisionPipeline(
         grad_model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.05
@@ -689,6 +689,55 @@ def test_identical_meshes_share_contact_precomputation(test, device):
     # Identical instances share the actual adjacency spans, not just feature construction.
     offsets = pipeline._soft_mesh_contact_data.adjacency[0].numpy()
     np.testing.assert_array_equal(offsets, np.zeros_like(offsets))
+
+
+def test_replicated_mesh_adjacency_matches_single_world(test, device):
+    """Build replicated mesh adjacency equal to one world's, without copying the edge table per shape."""
+    sphere = newton.Mesh.create_sphere(0.2, num_latitudes=8, num_longitudes=8, compute_inertia=False)
+    world = newton.ModelBuilder()
+    world.add_shape_mesh(body=-1, mesh=sphere)
+    world.add_cloth_grid(
+        pos=wp.vec3(-0.3, -0.3, 0.25),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.3,
+        cell_y=0.3,
+        mass=0.1,
+    )
+
+    def adjacency(world_count):
+        builder = newton.ModelBuilder()
+        builder.replicate(world, world_count)
+        model = builder.finalize(device=device)
+        data = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True)._soft_mesh_contact_data
+        return model, data, [array.numpy() for array in data.adjacency[:5]]
+
+    _, _, single = adjacency(1)
+    world_count = 4
+    model, data, replicated = adjacency(world_count)
+    # Every instance shares the topology spans; edge rows are grouped by shape, one shape per world.
+    np.testing.assert_array_equal(replicated[0], np.repeat(single[0], world_count))
+    for k in (1, 2, 4):
+        np.testing.assert_array_equal(replicated[k], single[k])
+    np.testing.assert_array_equal(replicated[3], np.tile(single[3], world_count))
+
+    # Each per-shape edge lookup must search the edge table in place; a converted copy per shape is quadratic.
+    edges = data.rigid_features[2]
+    meshes = soft_contacts_mesh._collision_meshes(model, model.shape_type.numpy() == int(newton.GeoType.MESH))
+    searchsorted = np.searchsorted
+    copied = []
+
+    def counting_searchsorted(a, v, *args, **kwargs):
+        if not a.flags.c_contiguous or np.result_type(a, np.asarray(v)) != a.dtype:
+            copied.append(a.size)
+        return searchsorted(a, v, *args, **kwargs)
+
+    with mock.patch.object(soft_contacts_mesh.np, "searchsorted", counting_searchsorted):
+        soft_contacts_mesh._build_feature_adjacency(model, meshes, edges)
+    test.assertEqual(len(meshes), world_count)
+    test.assertLessEqual(sum(copied), len(edges))
 
 
 def _pinched_pad_contact_normals(device, depth, offset=(0.0, 0.0, 0.0), yaw=0.0):
@@ -2202,6 +2251,7 @@ for device in get_test_devices():
         test_cloth_settles_on_heightfield_stairs,
         test_convex_hull_edges_use_collision_numbering,
         test_identical_meshes_share_contact_precomputation,
+        test_replicated_mesh_adjacency_matches_single_world,
         test_full_surface_skips_meshes_without_particle_collision,
         test_mesh_pad_pinch_recovery_uses_nearest_exit,
         test_dat_budget_counts_full_surface_mesh_queries,

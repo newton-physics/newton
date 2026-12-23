@@ -20,19 +20,21 @@ from newton._src.geometry.kernels import (
     vertex_adjacent_to_triangle,
 )
 from newton._src.geometry.tri_mesh_collision import (
+    TriMeshCollisionDetector,
     _as_numpy,
     _broadcast_replicated_csr,
     _compute_vertex_n_ring_sets,
     build_edge_n_ring_edge_collision_filter,
     build_tri_mesh_collision_info,
     build_vertex_n_ring_tris_collision_filter,
+    leq_n_ring_vertices,
     one_ring_vertices,
+    set_to_csr,
 )
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     accumulate_self_contact_force_and_hessian,
 )
-from newton._src.solvers.vbd.tri_mesh_collision import TriMeshCollisionDetector, leq_n_ring_vertices, set_to_csr
 from newton._src.utils.mesh import MeshAdjacency
 from newton.solvers import SolverVBD
 from newton.tests.unittest_utils import (
@@ -1136,6 +1138,96 @@ def test_triangle_triangle_intersection_world_filtering(test, device):
     )
 
 
+def test_triangle_triangle_intersection_nearly_coplanar(test, device):
+    """Reject separated near-coplanar pairs and retain crossings after scaling."""
+    # The bounding boxes overlap, but the triangles are disjoint even in XY.
+    # Their heights differ by only a few float32 ULPs, as on a resting garment.
+    low = 1.0 - 5.0 * np.finfo(np.float32).eps
+    vertices = np.array([(0, 0, low), (-3, 4, 1), (-5, 1, 1), (2, 3, low), (4, 7, low), (-1, 7, 1)], dtype=np.float32)
+    _, detector = init_model(vertices, [0, 1, 2, 3, 4, 5], device)
+    crossed = vertices.copy()
+    crossed[3:] = [(-2, 1, 0), (-2, 1, 2), (-2, 2, 1)]
+    # The two sloping faces have overlapping projections but a small
+    # constant separation. Their bounding boxes overlap on all axes.
+    parallel = np.array([(0, 0, 0), (1, 0, 1), (0, 1, 1)] * 2, dtype=np.float32)
+    parallel[3:] += (0.1, 0.1, 0.21)
+    coplanar = parallel.copy()
+    coplanar[:, 2] = 1.0
+    # Dyadic coordinates keep the tilted faces exactly coplanar in FP32.
+    # Rounding decimal coordinates independently can introduce a real gap.
+    overlap = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0)] * 2, dtype=np.float32)
+    overlap[3:, :2] += 0.125
+    overlap[:, 2] = 2.0 * overlap[:, 0] - 2.75 * overlap[:, 1] + 1.0
+    separated = overlap.copy()
+    separated[3:, 2] += 2.0**-20
+    # The same disjoint XY projections on a tilted plane. Rounding the
+    # transformed positions to FP32 alone can turn this into a crossing.
+    tilted = vertices.copy()
+    tilted[:, 2] = 2.0 * tilted[:, 0] - 2.75 * tilted[:, 1]
+    # Shrinking this long, thin pair makes Warp snap both planes together.
+    slender = np.array([(0, 0, 0), (128, 0, 0), (0, 0.01, 0.001)] * 2, dtype=np.float32)
+    slender[3:, 2] += 2.0e-6
+    # Both pairs touch at the origin. Scaling by 64/5 or 64/10 rounds
+    # the vertex or edge off the other triangle, even in FP64.
+    flat = np.array([(1, -1, 0), (-3, 3, 0), (-3, -1, 0), (0, 0, 0), (2, 0, 0), (0, 1, 0)], dtype=np.float32)
+    edge = np.array([(-1, -1, 0), (1, -1, 0), (-1, 1, 0), (0, 0, -8), (0, 0, 2), (1, 0, 1)], dtype=np.float32)
+    # The two diagonals cross at x = y = 1024/1025. Comparing rounded
+    # interval endpoints can lose this touch even with exact scaling.
+    diagonal = np.array(
+        [(0, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 2.0**-12), (1, 0, 1), (1, 1, -(2.0**-22))], dtype=np.float32
+    )
+    # Distinct vertex indices coincide at (-1, 0, 1).
+    coincident = np.array(
+        [(-1, 0, 1), (1, -1, 0), (0, 1, 1), (-2, 0, 2.0**-21), (-1, 0, 1), (1, 1, -1)], dtype=np.float32
+    )
+    # Translation in FP32 can round either of these gaps to zero.
+    flat_gap = flat.copy()
+    flat_gap[3, :2] = 2.0**-24
+    edge_gap = edge.copy()
+    edge_gap[3:5, 0] = 2.0**-25
+    # Edges (0, 1) and (3, 5) share a midpoint. The signed volume at
+    # the touch cancels beyond FP64 precision in one argument order.
+    midpoint = (
+        np.array(
+            [
+                (266485, 1475280, 1231051),
+                (992475, 1690182, 1093269),
+                (1503650, 0, 1213854),
+                (0, 423364, 2324320),
+                (1627279, 1620015, 2329393),
+                (1258960, 2742098, 0),
+            ],
+            dtype=np.float32,
+        )
+        * 2.0**-20
+    )
+    midpoint_gap = midpoint.copy()
+    midpoint_gap[3, 0] = -(2.0**-50)
+    for name, points, expected, scales in (
+        ("disjoint", vertices, [0, 0], (1.0, 0.001)),
+        ("parallel", parallel, [0, 0], (1.0, 0.001)),
+        ("coplanar", coplanar, [1, 1], (1.0,)),
+        ("tilted overlap", overlap, [1, 1], (1.0, 2.0**-10)),
+        ("tilted gap", separated, [0, 0], (1.0, 2.0**-10)),
+        ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
+        ("tilted", tilted, [0, 0], (1.0,)),
+        ("slender", slender, [0, 0], (1.0,)),
+        ("flat touch", flat, [1, 1], (1.0,)),
+        ("edge touch", edge, [1, 1], (1.0,)),
+        ("diagonal touch", diagonal, [1, 1], (1.0,)),
+        ("coincident vertices", coincident, [1, 1], (1.0,)),
+        ("flat gap", flat_gap, [0, 0], (1.0,)),
+        ("edge gap", edge_gap, [0, 0], (1.0,)),
+        ("midpoint touch", midpoint, [1, 1], (1.0,)),
+        ("midpoint gap", midpoint_gap, [0, 0], (1.0,)),
+    ):
+        for scale in scales:
+            with test.subTest(pair=name, scale=scale):
+                detector.refit(wp.array(scale * points, dtype=wp.vec3, device=device))
+                detector.triangle_triangle_intersection_detection()
+                test.assertEqual(detector.triangle_intersecting_triangles_count.numpy().tolist(), expected)
+
+
 def test_global_soft_primitives_filter_compatible_worlds(test, device):
     vertices = np.array(
         [
@@ -2228,6 +2320,12 @@ add_function_test(
     TestCollision,
     "test_triangle_triangle_intersection_world_filtering",
     test_triangle_triangle_intersection_world_filtering,
+    devices=devices,
+)
+add_function_test(
+    TestCollision,
+    "test_triangle_triangle_intersection_nearly_coplanar",
+    test_triangle_triangle_intersection_nearly_coplanar,
     devices=devices,
 )
 add_function_test(

@@ -136,6 +136,9 @@ class _ConvexSupportData(NamedTuple):
     lut: np.ndarray
     vertex_offsets: np.ndarray
     neighbors: np.ndarray
+    # Vertex count of the collision layout the tables index. Deduplication can
+    # shrink it, unless surface velocities keep the source mesh's vertices.
+    vertex_count: int = -1
 
 
 class Mesh:
@@ -186,6 +189,7 @@ class Mesh:
 
     # Older serialized meshes have no instance attribute for this lazy cache.
     _convex_support_data: _ConvexSupportData | None = None
+    _coplanar_edge_masks: np.ndarray | None = None
 
     def __init__(
         self,
@@ -338,11 +342,24 @@ class Mesh:
         if idx_max >= vertex_count:
             raise ValueError(f"indices contains index {idx_max} which exceeds vertex count {vertex_count}.")
 
-    def _replace_geometry(self, vertices: Sequence[Vec3] | np.ndarray, indices: Sequence[int] | np.ndarray) -> None:
+    def _replace_geometry(
+        self,
+        vertices: Sequence[Vec3] | np.ndarray,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        recompute_inertia: bool = False,
+    ) -> None:
         """Replace vertices and indices as one validated geometry update."""
         normalized_vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         normalized_indices = self._normalize_indices(indices)
         self._validate_indices(normalized_vertices, normalized_indices)
+        if recompute_inertia:
+            from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+                1.0, normalized_vertices, normalized_indices, is_solid=self.is_solid
+            )
+            self.has_inertia = True
         self._vertices = normalized_vertices
         self._indices = normalized_indices
         self.invalidate_cache()
@@ -1245,6 +1262,7 @@ class Mesh:
         self._canonical_ids = None
         self._collision_edges = None
         self._convex_support_data = None
+        self._coplanar_edge_masks = None
         self._is_watertight = None
         self._finalized_meshes = {}
 
@@ -1840,7 +1858,10 @@ class Mesh:
         Args:
             source: USD mesh prim, stage, file path, or URL to load the mesh
                 from.
-            prim: Legacy keyword alias for ``source`` when loading a USD prim.
+            prim: Deprecated alias of ``source``.
+
+                .. deprecated:: 1.10
+                    Pass the prim as ``source`` instead.
             **kwargs: Additional arguments passed to :func:`newton.usd.get_mesh`
                 (e.g. ``root_path``, ``load_normals``, ``load_uvs``).
 

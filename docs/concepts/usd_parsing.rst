@@ -287,6 +287,15 @@ The first release deliberately supports a narrow, predictable set of inputs:
   units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
   density volume, collision radius, and any stiffness derived from the isotropic material.
 
+  Volumes author no contact radius, so simulation TetMeshes use a
+  Newton-specific 0.5 mm radius fallback (``0.0005 / metersPerUnit`` in stage units) when
+  ``ModelBuilder.default_particle_radius`` has its stock value. This is Newton's fallback,
+  not a volume-radius default from the proposal. To use a different radius, set
+  :attr:`newton.ModelBuilder.default_particle_radius` to a non-stock value before ``add_usd()``
+  (the stock 0.1 always selects the fallback) or overwrite
+  :attr:`newton.ModelBuilder.particle_radius` over the soft body's particle range afterward.
+  Bare TetMeshes without the simulation API continue to use the builder default directly.
+
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
   compatibility extension outside the proposal range. Values at or outside ``[-1, 1]`` and
@@ -302,6 +311,11 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
+    For experimental :ref:`rod relaxation <vbd-cable-relaxation>`, apply
+    ``NewtonVbdCurvesMaterialAPI`` alongside ``PhysicsCurvesDeformableMaterialAPI``
+    and call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+    importing. VBD reads the four ``float4`` properties at USD default time.
+    It warns and skips an invalid property or a missing base API.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -619,7 +633,14 @@ independent of any solver. Cable and cloth entries expose validated authored ``m
 and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are preserved under
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
-body and not repeated there). Cable material metadata includes structural stiffness and damping.
+body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping
+and registered rod material properties, even when another curve represents its welded graph.
+For named rod material properties, only authored default-time values reach the
+converter. Wildcard converters receive ``None`` and the material prim in context.
+Keys omit the ``newton:`` prefix unless the shorter name is already in use.
+Structural properties take precedence over custom properties with identical keys.
+For example, ``vbd:rod:relaxationTime`` holds a four-float tuple. The importer skips
+a shared row if all authored values and their registered defaults are zero.
 A cloth entry also keeps moduli its isotropic membrane cannot express. This lets another solver
 rebuild the supported state without re-parsing the stage.
 A cable entry carries a ``graph_component`` identifier only when the curve was welded into a rod
@@ -1059,7 +1080,7 @@ The table below shows MuJoCo attribute remapping examples, including both direct
      - Revolute and prismatic joints: larger magnitude of the range. Ignored when ``mjc:actuatorfrclimited`` is ``"false"``, or ``"auto"`` with an empty range. A smaller drive ``maxForce`` takes precedence.
    * - ``mjc:margin``
      - ``margin``
-     - Direct mapping (identity under MuJoCo 3.9+). Pass ``legacy_margin_gap=True`` to :meth:`~newton.ModelBuilder.add_usd` for the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation.
+     - Direct mapping (identity under MuJoCo 3.9+). The deprecated ``legacy_margin_gap=True`` of :meth:`~newton.ModelBuilder.add_usd` restores the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation. Instead, subtract ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and unauthored margins are unaffected.
    * - ``mjc:gap``
      - ``gap``
      - Direct mapping

@@ -718,8 +718,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` and
-    :class:`~newton.solvers.SolverKamino` opt in; passing
+    :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverSteel` and
+    :class:`~newton.solvers.SolverKamino` opt in. Passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
@@ -1459,8 +1459,10 @@ class SolverBase:
         * ``ModelFlags.JOINT_DOF_PROPERTIES``: Full joint DOF update, including
           force, armature, and reference-pose properties (legacy behavior).
         * ``ModelFlags.JOINT_DOF_FORCE_PROPERTIES``: Joint friction, damping,
-          target gains/modes, effort limits, passive stiffness, or limit
-          coefficients/bounds have changed.
+          target gains/modes, effort limits, passive stiffness, limit
+          coefficients/bounds, or rod material coefficients and bindings have
+          changed. VBD preserves the input State's relaxation history.
+          See :ref:`vbd-cable-relaxation` for stress-free initialization.
         * ``ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES``: Joint armature has changed.
         * ``ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES``: Joint reference poses
           or spring references have changed, including Rod rest rotations in

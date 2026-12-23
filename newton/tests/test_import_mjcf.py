@@ -540,6 +540,51 @@ class TestImportMjcfBasic(unittest.TestCase):
             builder.end_world()
         np.testing.assert_array_equal(builder.finalize().gravity.numpy(), [[0, 0, 0], [0, 0, -3], [0, 0, -3]])
 
+    def test_option_gravity_vector(self):
+        """Apply ``<option gravity>`` to the builder; a disabled gravity flag still wins."""
+
+        def imported_gravity(option, **kwargs):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(f"<mujoco>{option}<worldbody/></mujoco>", **kwargs)
+            return np.array(builder.gravity)
+
+        cases = {
+            '<option gravity="0 0 0"/>': [0, 0, 0],
+            '<option gravity="0 0 -3"/>': [0, 0, -3],
+            '<option gravity="-4 4 -10"/>': [-4, 4, -10],
+            '<option gravity="0 0 -3"/><option timestep="0.01"/>': [0, 0, -3],
+            '<option gravity="0 0 -3"><flag gravity="disable"/></option>': [0, 0, 0],
+            '<option gravity="0 0 -3"/><option gravity="0 0 -5"/>': [0, 0, -5],
+            "<option/>": [0, 0, -9.81],
+        }
+        for option, expected in cases.items():
+            with self.subTest(option=option):
+                np.testing.assert_allclose(imported_gravity(option), expected, atol=1e-6)
+
+        with self.subTest("up_axis"):
+            gravity = imported_gravity('<option gravity="0 -3 0"/>', up_axis="Y")
+            np.testing.assert_allclose(gravity, [0, 0, -3], atol=1e-6)
+
+        with self.subTest("xform"):
+            xform = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi))
+            option = '<option gravity="0 0 -3"/>'
+            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 0, -3], atol=1e-6)
+            np.testing.assert_allclose(
+                imported_gravity(option, xform=xform, override_root_xform=True), [0, 0, -3], atol=1e-6
+            )
+
+        with self.subTest("world"):
+            builder = newton.ModelBuilder()
+            builder.begin_world()
+            builder.add_mjcf('<mujoco><option gravity="0 0 -3"/><worldbody/></mujoco>')
+            builder.end_world()
+            np.testing.assert_allclose(builder.world_gravity[0], [0, 0, -3], atol=1e-6)
+
+        with self.subTest("parse_mujoco_options"):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf('<mujoco><option gravity="0 0 -3"/><worldbody/></mujoco>', parse_mujoco_options=False)
+            np.testing.assert_allclose(builder.gravity, [0, 0, -9.81], atol=1e-6)
+
     @requires(*MUJOCO_MODULES)
     def test_option_flag_bits_match_native_mujoco(self):
         """Match each supported flag to native MuJoCo while retaining Newton defaults."""
@@ -2371,6 +2416,69 @@ class TestImportMjcfBasic(unittest.TestCase):
                 self.assertEqual(exported.actuator_trnid[i, 0], newton_dof[actuator_target[name]])
 
 
+class TestMjcfFrameJointInertial(unittest.TestCase):
+    """``<joint>``, ``<freejoint>`` and ``<inertial>`` inside a ``<frame>`` belong to the enclosing body."""
+
+    BODY = '<mujoco><worldbody><body name="b" pos="0 0 1">{inner}<geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.05"/></body></worldbody></mujoco>'
+
+    def _build(self, inner):
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(self.BODY.format(inner=inner))
+        return builder
+
+    def test_hinge_in_frame_is_transformed(self):
+        """Rotate and offset a hinge by its enclosing frame."""
+        builder = self._build('<frame euler="90 0 0" pos="0.2 0 0"><joint name="h" type="hinge" axis="0 1 0"/></frame>')
+        self.assertEqual(builder.joint_dof_count, 1)
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 0.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.2, 0.0, 0.0], atol=1e-6)
+
+    def test_nested_frames_compose(self):
+        """Compose the transforms of nested frames for a joint."""
+        builder = self._build(
+            '<frame pos="0.1 0 0" euler="0 0 90"><frame pos="0.2 0 0">'
+            '<joint type="hinge" axis="1 0 0" pos="0 0.05 0"/></frame></frame>'
+        )
+        self.assertEqual(builder.joint_dof_count, 1)
+        # Outer frame rotates +90 deg about z: x axis -> y axis.
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 1.0, 0.0], atol=1e-6)
+        # anchor = (0.1,0,0) + Rz(90) * ((0.2,0,0) + (0,0.05,0)) = (0.05, 0.2, 0)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.05, 0.2, 0.0], atol=1e-6)
+
+    def test_joint_order_follows_document_order(self):
+        """Keep joints in document order across frames and the body."""
+        builder = self._build(
+            '<frame><joint name="x" axis="1 0 0"/></frame><joint name="y" axis="0 1 0"/>'
+            '<frame><joint name="z" axis="0 0 1"/></frame>'
+        )
+        np.testing.assert_allclose(
+            np.array([list(a) for a in builder.joint_axis]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], atol=1e-6
+        )
+
+    def test_deeply_nested_frames(self):
+        """Parse a joint under deeply nested frames without recursion errors."""
+        depth = 1500
+        builder = self._build("<frame>" * depth + '<joint type="hinge" axis="0 1 0"/>' + "</frame>" * depth)
+        self.assertEqual(builder.joint_dof_count, 1)
+
+    def test_freejoint_in_frame(self):
+        """Attach a freejoint inside a frame to the enclosing body."""
+        builder = self._build("<frame><freejoint/></frame>")
+        self.assertEqual(builder.joint_dof_count, 6)
+
+    def test_inertial_in_frame(self):
+        """Transform an inertial's position and principal axes by its frame."""
+        builder = self._build(
+            '<joint type="hinge" axis="0 1 0"/>'
+            '<frame pos="0.5 0 0" euler="0 0 90"><inertial pos="0.1 0 0" mass="3" diaginertia="0.1 0.2 0.3"/></frame>'
+        )
+        self.assertAlmostEqual(builder.body_mass[0], 3.0, places=5)
+        # com = (0.5,0,0) + Rz(90) * (0.1,0,0) = (0.5, 0.1, 0)
+        np.testing.assert_allclose(np.array(builder.body_com[0]), [0.5, 0.1, 0.0], atol=1e-6)
+        # Rz(90) swaps the x and y principal moments.
+        np.testing.assert_allclose(np.diag(np.array(builder.body_inertia[0]).reshape(3, 3)), [0.2, 0.1, 0.3], atol=1e-6)
+
+
 class TestMjcfSlideCoordinateScale(unittest.TestCase):
     """Tests for scale applied to MJCF slide coordinates."""
 
@@ -3306,6 +3414,67 @@ class TestImportMjcfMeshInertia(unittest.TestCase):
                 import_mjcf.load_meshes_from_file = original
         self.assertEqual(requested, [False, True])
 
+    @requires("trimesh", *MUJOCO_MODULES)
+    def test_obj_polygons_split_like_mujoco(self):
+        """OBJ polygon faces that are not planar give the mass properties and fitted primitives of MuJoCo.
+
+        MuJoCo splits a quad along its shorter diagonal and larger polygons by ear clipping, rather
+        than into a fan, and the volume of a polygon that is not planar depends on the split.
+        """
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        # A twisted hexagonal prism away from the origin, whose top and sides are not planar.
+        angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+        radii = np.array([1.0, 0.6, 1.1, 0.7, 1.2, 0.5])
+        bottom = np.stack((0.8 + radii * np.cos(angles), 0.5 + radii * np.sin(angles), np.zeros(6)), axis=1)
+        top = np.stack(
+            (
+                0.8 + 0.7 * radii * np.cos(angles + 0.4),
+                0.5 + 0.7 * radii * np.sin(angles + 0.4),
+                1.0 + 0.25 * np.array([1, -1, 1, -1, 1, -1]),
+            ),
+            axis=1,
+        )
+        obj = "".join(f"v {x:.6f} {y:.6f} {z:.6f}\n" for x, y, z in np.concatenate((bottom, top)))
+        obj += "f 6 5 4 3 2 1\nf 7 8 9 10 11 12\n"
+        obj += "".join(f"f {i + 1} {(i + 1) % 6 + 1} {(i + 1) % 6 + 7} {i + 7}\n" for i in range(6))
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "prism.obj").write_text(obj)
+            mjcf = """<mujoco><asset><mesh name="prism" file="prism.obj"/></asset>
+              <worldbody><body name="body"><freejoint/><geom type="mesh" mesh="prism"/></body></worldbody></mujoco>"""
+            self.assert_matches_native(mjcf, directory)
+            mjcf = """<mujoco><asset><mesh name="prism" file="prism.obj"/></asset>
+              <worldbody><body name="body"><freejoint/><geom type="box" mesh="prism"/></body></worldbody></mujoco>"""
+            builder = self.assert_matches_native(mjcf, directory)
+            native = mujoco.MjModel.from_xml_path(os.path.join(directory, "model.xml"))
+            np.testing.assert_allclose(builder.shape_transform[0].p, native.geom_pos[0], rtol=0.0, atol=1e-6)
+            np.testing.assert_allclose(builder.shape_scale[0], native.geom_size[0], rtol=0.0, atol=1e-6)
+
+    @requires("trimesh", *MUJOCO_MODULES)
+    def test_obj_quads_split_like_mujoco_keep_materials(self):
+        """Quads split along their shorter diagonal keep the OBJ's material and its face tokens."""
+        # A box whose top is twisted and uneven, so its side and top quads are not planar.
+        bottom = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.7, 0.0), (0.0, 0.7, 0.0)]
+        top = [(0.2, -0.1, 1.0), (1.1, 0.15, 1.3), (0.85, 0.9, 0.9), (-0.1, 0.65, 1.2)]
+        obj = "mtllib materials/red.mtl\nusemtl red\n"
+        obj += "".join(f"v {x} {y} {z}\nvt {x} {y}\n" for x, y, z in bottom + top)
+        obj += "vn 0 0 1\n"
+        # Negative indices count back from the last vertex read.
+        obj += "".join(f"f {' '.join(f'{i}/{i}/-1' for i in cap)}\n" for cap in ((-5, -6, -7, -8), (-4, -3, -2, -1)))
+        obj += "".join(
+            f"f {i + 1}/{i + 1}/1 {(i + 1) % 4 + 1}/{(i + 1) % 4 + 1}/1 {(i + 1) % 4 + 5}/{(i + 1) % 4 + 5}/1 {i + 5}/{i + 5}/1\n"
+            for i in range(4)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "materials").mkdir()
+            Path(directory, "materials", "red.mtl").write_text("newmtl red\nKd 1 0 0\n")
+            Path(directory, "box.obj").write_text(obj)
+            mjcf = """<mujoco><asset><mesh name="box" file="box.obj"/></asset>
+              <worldbody><body name="body"><freejoint/><geom type="mesh" mesh="box"/></body></worldbody></mujoco>"""
+            builder = self.assert_matches_native(mjcf, directory)
+        mesh = builder.shape_source[0]
+        np.testing.assert_allclose(mesh.color, (1.0, 0.0, 0.0))
+        self.assertEqual(len(mesh.indices), 3 * 12)
+
 
 class TestImportMjcfInlineMesh(unittest.TestCase):
     """Tests for MJCF mesh assets authored with inline arrays."""
@@ -4064,7 +4233,9 @@ f 4 5 8
         for _i in range(0, nbBuilders):
             builder.add_world(individual_builder)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+        # The tendons couple sibling links, whose inertial coupling MuJoCo doesn't model.
+        with self.assertWarnsRegex(UserWarning, "inertial coupling between branches"):
+            solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
         mujoco = SolverMuJoCo._mujoco
 
         tendon_names = [
@@ -5788,14 +5959,11 @@ f 4 5 8
                         np.testing.assert_allclose(s[:size_count], reference.geom_size[0, :size_count], rtol=1e-4)
                         t = builder.shape_transform[0]
                         np.testing.assert_allclose([t.p[0], t.p[1], t.p[2]], reference.geom_pos[0], rtol=1e-5)
-                        if geom_type != "sphere":
-                            rot = np.array(wp.quat_to_matrix(t.q)).reshape(3, 3)
-                            reference_rot = np.zeros(9)
-                            mujoco.mju_quat2Mat(reference_rot, reference.geom_quat[0])
-                            # Principal-axis signs are arbitrary; compare corresponding axes as lines.
-                            reference_rot = reference_rot.reshape(3, 3)
-                            for axis in range(3):
-                                self.assertAlmostEqual(abs(rot[:, axis] @ reference_rot[:, axis]), 1.0, places=4)
+                        # Principal-axis signs are arbitrary, but Newton picks MuJoCo's.
+                        rot = np.array(wp.quat_to_matrix(t.q)).reshape(3, 3)
+                        reference_rot = np.zeros(9)
+                        mujoco.mju_quat2Mat(reference_rot, reference.geom_quat[0])
+                        np.testing.assert_allclose(rot, reference_rot.reshape(3, 3), atol=1e-5)
 
     @requires("trimesh", *MUJOCO_MODULES)
     def test_mesh_geom_type_defaults(self):
@@ -6574,6 +6742,9 @@ class TestImportMjcfSolverParams(unittest.TestCase):
             <geom type="sphere" size="0.1"/>
         </body>
     </worldbody>
+    <actuator>
+        <motor joint="free_joint" gear="0 0 1 0 0 0"/>
+    </actuator>
 </mujoco>
 """
         # Test with floating=False - should create a fixed joint
@@ -6593,6 +6764,12 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         self.assertEqual(model2.joint_count, 1)
         joint_type2 = model2.joint_type.numpy()[0]
         self.assertEqual(joint_type2, newton.JointType.FREE)
+        expected_free_labels = [
+            f"test_joint_type_free/worldbody/floating_body/free_joint:{axis}"
+            for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ")
+        ]
+        self.assertEqual(model2.mujoco.joint_dof_label, expected_free_labels)
+        self.assertEqual(model2.mujoco.actuator_trnid.numpy().tolist(), [[0, 0]])
 
         # Test with floating=None (default) - should preserve the free joint from MJCF
         builder3 = newton.ModelBuilder()
@@ -6602,6 +6779,8 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         self.assertEqual(model3.joint_count, 1)
         joint_type3 = model3.joint_type.numpy()[0]
         self.assertEqual(joint_type3, newton.JointType.FREE)
+        self.assertEqual(model3.mujoco.joint_dof_label, expected_free_labels)
+        self.assertEqual(model3.mujoco.actuator_trnid.numpy().tolist(), [[0, 0]])
 
     def test_geom_group_parsing(self):
         """Test parsing of geom visualization groups from MJCF."""
@@ -7070,7 +7249,8 @@ class TestImportMjcfSolverParams(unittest.TestCase):
 </mujoco>
 """
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf, legacy_margin_gap=True)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "legacy_margin_gap=True is deprecated"):
+            builder.add_mjcf(mjcf, legacy_margin_gap=True)
         model = builder.finalize()
         shape_margin = model.shape_margin.numpy()
         shape_gap = model.shape_gap.numpy()
@@ -8290,6 +8470,34 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
         self.assertAlmostEqual(joint_X_p[0], 0.0, places=5)
         self.assertAlmostEqual(joint_X_p[1], 0.0, places=5)
         self.assertAlmostEqual(joint_X_p[2], 2.0, places=5)
+
+    def test_nested_body_frames_keep_local_precision(self):
+        """Joint frames deep in a chain are the authored local poses, not differences of world poses."""
+        depth = 12
+        body_pos = (0.31, -0.17, 0.23)
+        # Unit quaternions, so that normalizing them cannot round differently.
+        body_quat = (0.8, 0.0, 0.6, 0.0)
+        frame_pos = (0.035, 0.059098, -0.042039)
+        frame_quat = (0.6, 0.0, 0.0, -0.8)
+        body = '<body pos="{} {} {}" quat="{} {} {} {}"><joint type="hinge"/><geom size="0.01"/>'.format(
+            *body_pos, *body_quat
+        )
+        # Every third body sits in a frame of its parent.
+        frame = '<frame pos="{} {} {}" quat="{} {} {} {}">'.format(*frame_pos, *frame_quat)
+        chain = "".join(frame + body if i % 3 == 2 else body for i in range(depth))
+        closing = "".join("</body></frame>" if i % 3 == 2 else "</body>" for i in reversed(range(depth)))
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(f"<mujoco><worldbody>{chain}{closing}</worldbody></mujoco>")
+        self.assertEqual(builder.joint_count, depth)
+
+        def xyzw(quat):
+            return wp.quat(*quat[1:], quat[0])
+
+        local = wp.transform(wp.vec3(*body_pos), xyzw(body_quat))
+        in_frame = wp.transform(wp.vec3(*frame_pos), xyzw(frame_quat)) * local
+        for i in range(1, depth):
+            expected = np.array(in_frame if i % 3 == 2 else local)
+            np.testing.assert_allclose(np.array(builder.joint_X_p[i]), expected, rtol=0.0, atol=1e-9, err_msg=f"{i}")
 
     def test_frame_geom_inside_body_is_body_relative(self):
         """Test that geoms inside frames inside bodies have body-relative transforms.
@@ -11576,6 +11784,123 @@ class TestMjcfPartialVectorDefaults(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
 
 
+@requires(*MUJOCO_MODULES)
+class TestMjcfSharedActuatorDefaults(unittest.TestCase):
+    """Compare shared actuator defaults against native MuJoCo."""
+
+    def test_shared_actuator_defaults_match_native(self):
+        """Inherit mechanical defaults across tags, classes and explicit overrides."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <general gear="7 0 0 0 0 2" ctrlrange="-0.5 0.5" forcerange="-3 3" armature="0.2"/>
+                <default class="child">
+                    <position gear="4" ctrllimited="false" armature="0.3"/>
+                    <motor gear="5" forcerange="-6 6" armature=""/>
+                    <default class="leaf">
+                        <velocity gear="6" ctrlrange="-1 1"/>
+                    </default>
+                </default>
+                <default class="damped">
+                    <general ctrllimited="false"/>
+                    <damper ctrlrange="0 2"/>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <motor joint="j"/>
+                <velocity joint="j"/>
+                <general joint="j" class="child" armature="  "/>
+                <position joint="j" class="leaf" gear="8" ctrllimited="true" ctrlrange="-2 2"/>
+                <motor joint="j" class="damped"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("gear", "ctrllimited", "ctrlrange", "forcelimited", "forcerange", "armature"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
+    def test_shortcut_limit_resets_match_native(self):
+        """Clear inherited limits where native shortcut defaults overwrite them."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <general ctrlrange="-2 2" forcerange="-2 2" forcelimited="true"/>
+                <default class="sat0">
+                    <dcmotor saturation="0" motorconst="1" resistance="1"/>
+                </default>
+                <default class="sat3">
+                    <dcmotor saturation="0x1.8p+1" motorconst="1" resistance="1"/>
+                </default>
+                <default class="negative">
+                    <dcmotor saturation="-2" motorconst="1" resistance="1"/>
+                </default>
+                <default class="current">
+                    <dcmotor saturation="0 3" motorconst="2" resistance="1"/>
+                    <default class="inherited">
+                        <dcmotor saturation="0 4"/>
+                    </default>
+                    <default class="overridden">
+                        <dcmotor saturation="0 3" motorconst="2 4"/>
+                    </default>
+                </default>
+                <default class="position_range">
+                    <position inheritrange="0x1p+0"/>
+                </default>
+                <default class="pid_range">
+                    <pid inheritrange="1"/>
+                </default>
+                <default class="override">
+                    <position inheritrange="1"/>
+                    <motor ctrlrange="-3 3"/>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j" range="-1 1"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <motor joint="j" class="sat0"/>
+                <motor joint="j" class="sat3"/>
+                <motor joint="j" class="negative"/>
+                <motor joint="j" class="current"/>
+                <motor joint="j" class="inherited"/>
+                <motor joint="j" class="overridden"/>
+                <motor joint="j" class="position_range"/>
+                <position joint="j" class="position_range"/>
+                <motor joint="j" class="pid_range"/>
+                <motor joint="j" class="override"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("ctrllimited", "ctrlrange", "forcelimited", "forcerange"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
+
 class TestActuatorShortcutTypeDefaults(unittest.TestCase):
     """Verify actuator shortcut types set implicit biastype/gaintype correctly.
 
@@ -14215,6 +14540,105 @@ class TestMjcfPrimitiveColors(unittest.TestCase):
         np.testing.assert_allclose(builder.shape_color[0], [0.0, 1.0, 0.0], atol=1.0e-6)
 
 
+class TestImportMjcfJointDofLabels(unittest.TestCase):
+    MJCF = """<mujoco model="robot">
+        <worldbody>
+            <body name="root_body" pos="0 0 1">
+                <freejoint name="root-free"/>
+                <geom type="sphere" size="0.1"/>
+                <body name="hinge_slide" pos="0 0 0.2">
+                    <joint name="hinge-a" type="hinge" axis="1 0 0"/>
+                    <joint name="slide_b" type="slide" axis="1 0 0"/>
+                    <geom type="sphere" size="0.05"/>
+                </body>
+                <body name="underscore_ambig" pos="0 0 0.4">
+                    <joint name="a_b" type="hinge" axis="1 0 0"/>
+                    <joint name="c" type="hinge" axis="0 1 0"/>
+                    <geom type="sphere" size="0.05"/>
+                </body>
+                <body name="ball_body" pos="0 0 0.6">
+                    <joint name="sph-joint" type="ball"/>
+                    <geom type="sphere" size="0.05"/>
+                </body>
+                <body name="three_hinge" pos="0 0 0.8">
+                    <joint name="rx" type="hinge" axis="1 0 0"/>
+                    <joint name="ry" type="hinge" axis="0 1 0"/>
+                    <joint name="rz" type="hinge" axis="0 0 1"/>
+                    <geom type="sphere" size="0.05"/>
+                </body>
+            </body>
+        </worldbody>
+    </mujoco>"""
+
+    def test_mjcf_joint_dof_labels(self):
+        """Ensure add_mjcf populates mujoco:joint_dof_label across merged, hyphenated, ball, and free joints."""
+        prefix = "robot/worldbody/root_body"
+        for convert_3d in (False, True):
+            for floating in (None, True):
+                with self.subTest(convert_3d_hinge_to_ball_joints=convert_3d, floating=floating):
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(self.MJCF, convert_3d_hinge_to_ball_joints=convert_3d, floating=floating)
+                    model = builder.finalize(device="cpu")
+
+                    expected = [
+                        f"{prefix}/root-free:transX",
+                        f"{prefix}/root-free:transY",
+                        f"{prefix}/root-free:transZ",
+                        f"{prefix}/root-free:rotX",
+                        f"{prefix}/root-free:rotY",
+                        f"{prefix}/root-free:rotZ",
+                        # Newton orders linear DOFs before angular DOFs on combined joints.
+                        f"{prefix}/hinge_slide/slide_b",
+                        f"{prefix}/hinge_slide/hinge-a",
+                        f"{prefix}/underscore_ambig/a_b",
+                        f"{prefix}/underscore_ambig/c",
+                        f"{prefix}/ball_body/sph-joint:rotX",
+                        f"{prefix}/ball_body/sph-joint:rotY",
+                        f"{prefix}/ball_body/sph-joint:rotZ",
+                        f"{prefix}/three_hinge/rx",
+                        f"{prefix}/three_hinge/ry",
+                        f"{prefix}/three_hinge/rz",
+                    ]
+                    self.assertEqual(model.mujoco.joint_dof_label, expected)
+
+        # Synthetic floating base on a root without an authored free joint keeps empty DOF labels.
+        fixed_root_mjcf = """<mujoco model="fixed_root">
+            <worldbody>
+                <body name="base"><geom type="sphere" size="0.1"/></body>
+            </worldbody>
+        </mujoco>"""
+        synth_builder = newton.ModelBuilder()
+        synth_builder.add_mjcf(fixed_root_mjcf, floating=True)
+        synth_model = synth_builder.finalize(device="cpu")
+        self.assertEqual(synth_model.mujoco.joint_dof_label, [""] * 6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_mjcf_joint_dof_labels_solver_mapping(self):
+        """Ensure SolverMuJoCo.mjc_jnt_to_newton_dof maps MuJoCo joints back to MJCF DOF labels."""
+        prefix = "robot/worldbody/root_body"
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(self.MJCF, convert_3d_hinge_to_ball_joints=False)
+        model = builder.finalize(device="cpu")
+
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_switchable_roots=False)
+        jnt_to_dof = solver.mjc_jnt_to_newton_dof.numpy()[0]
+        mapped_labels = [model.mujoco.joint_dof_label[int(d)] for d in jnt_to_dof]
+        self.assertEqual(
+            mapped_labels,
+            [
+                f"{prefix}/root-free:transX",
+                f"{prefix}/hinge_slide/slide_b",
+                f"{prefix}/hinge_slide/hinge-a",
+                f"{prefix}/underscore_ambig/a_b",
+                f"{prefix}/underscore_ambig/c",
+                f"{prefix}/ball_body/sph-joint:rotX",
+                f"{prefix}/three_hinge/rx",
+                f"{prefix}/three_hinge/ry",
+                f"{prefix}/three_hinge/rz",
+            ],
+        )
+
+
 class TestImportMjcfHeightfieldOrientation(unittest.TestCase):
     def test_hfield_row_orientation_matches_mujoco(self):
         """Import an asymmetric MJCF heightfield and verify MuJoCo's data layout.
@@ -14396,6 +14820,203 @@ class TestImportMjcfHeightfieldOrientation(unittest.TestCase):
             png_payload = gray_png((high_low * 255).astype(np.uint8))
             png = '<hfield name="terrain" file="terrain.png" nrow="4" ncol="4" size="2 2 1 0.1"/>'
             np.testing.assert_allclose(imported_grid(png, {"terrain.png": png_payload}), flipped)
+
+
+class TestImportMjcfMocapBodies(unittest.TestCase):
+    @requires(*MUJOCO_MODULES)
+    def test_mocap_body_flags_and_collapse_preservation(self):
+        mjcf = """<mujoco>
+          <worldbody>
+            <body name="target" mocap="true" pos="0.1 0.2 0.3">
+              <geom type="sphere" size="0.02" contype="0" conaffinity="0"/>
+            </body>
+            <body name="static_wall" pos="1 0 0">
+              <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+            <body name="arm" pos="0 0 0.5">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+            </body>
+          </worldbody>
+        </mujoco>"""
+        for collapse in (False, True):
+            with self.subTest(collapse_fixed_joints=collapse):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf, collapse_fixed_joints=collapse)
+                model = builder.finalize(device="cpu")
+                target_idx = model.body_label.index("worldbody/target")
+                arm_idx = model.body_label.index("worldbody/arm")
+                self.assertEqual(int(model.body_flags.numpy()[target_idx]), int(newton.BodyFlags.KINEMATIC))
+                self.assertEqual(int(model.body_flags.numpy()[arm_idx]), int(newton.BodyFlags.DYNAMIC))
+                if collapse:
+                    self.assertNotIn("worldbody/static_wall", model.body_label)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                    self.assertEqual(solver.mj_model.nmocap, 1)
+                    self.assertEqual(solver.mj_model.nq, 1)
+                    np.testing.assert_allclose(solver.mj_data.mocap_pos[0], [0.1, 0.2, 0.3], atol=1e-6)
+
+        # floating=True floats non-mocap roots (static_wall + arm -> 2 free joints = 14 coords)
+        # while keeping mocap="true" world-fixed (0 coords, nmocap=1).
+        float_builder = newton.ModelBuilder()
+        float_builder.add_mjcf(mjcf, floating=True, collapse_fixed_joints=True)
+        float_model = float_builder.finalize(device="cpu")
+        self.assertEqual(float_model.joint_coord_count, 14)
+        float_solver = SolverMuJoCo(
+            float_model, use_mujoco_cpu=True, disable_contacts=True, kinematic_switchable_roots=False
+        )
+        self.assertEqual(float_solver.mj_model.nmocap, 1)
+        self.assertEqual(float_solver.mj_model.nq, 14)
+
+    @requires(*MUJOCO_MODULES)
+    def test_mocap_body_with_weld_and_collapse_fixed_joints(self):
+        weld_template = """<mujoco>
+          <worldbody>
+            <body name="target" mocap="true" pos="0.1 0.2 0.3">
+              <geom type="sphere" size="0.02" contype="0" conaffinity="0"/>
+            </body>
+            <body name="arm" pos="0 0 0.5">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+            </body>
+          </worldbody>
+          <equality>
+            <weld body1="{b1}" body2="{b2}"/>
+          </equality>
+        </mujoco>"""
+        for b1, b2 in (("target", "arm"), ("arm", "target")):
+            with self.subTest(body1=b1, body2=b2):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(weld_template.format(b1=b1, b2=b2), collapse_fixed_joints=True)
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.body_label, ["worldbody/target", "worldbody/arm"])
+                solver = SolverMuJoCo(
+                    model, use_mujoco_cpu=True, disable_contacts=True, kinematic_switchable_roots=False
+                )
+                self.assertEqual(solver.mj_model.nmocap, 1)
+                self.assertEqual(solver.mj_model.njnt, 1)
+                self.assertEqual(solver.mj_model.neq, 1)
+
+        # Explicitly keeping a converted loop-closing equality FIXED joint preserves it in joint_remap.
+        keep_builder = newton.ModelBuilder()
+        keep_builder.add_mjcf(weld_template.format(b1="target", b2="arm"), collapse_fixed_joints=False)
+        eq_jnt_idx = int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0])
+        collapse_res = keep_builder.collapse_fixed_joints(joints_to_keep=[eq_jnt_idx])
+        self.assertIn(eq_jnt_idx, collapse_res["joint_remap"])
+        remapped_eq_jnt = collapse_res["joint_remap"][eq_jnt_idx]
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0]), remapped_eq_jnt
+        )
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target_kind"].values[0]),
+            int(MjcEqualityTargetKind.JOINT),
+        )
+
+        # Equality weld between the roots of two separate articulations must not merge the dynamic body.
+        standalone_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(standalone_builder)
+        unit_inertia = wp.mat33(np.eye(3, dtype=np.float32))
+        kin_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, is_kinematic=True, label="kin_root")
+        standalone_builder.add_articulation(
+            [standalone_builder.add_joint_fixed(parent=-1, child=kin_body, label="kin_fixed")]
+        )
+        dyn_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, label="dyn_root")
+        standalone_builder.add_articulation(
+            [standalone_builder.add_joint_free(parent=-1, child=dyn_body, label="dyn_free")]
+        )
+        weld_jnt = standalone_builder.add_joint_fixed(parent=kin_body, child=dyn_body, label="eq_weld")
+        standalone_builder.add_custom_values(
+            **{
+                "mujoco:equality_constraint_type": 1,
+                "mujoco:equality_constraint_body1": kin_body,
+                "mujoco:equality_constraint_body2": dyn_body,
+                "mujoco:equality_constraint_target": weld_jnt,
+                "mujoco:equality_constraint_target_kind": 1,
+            }
+        )
+        standalone_builder.collapse_fixed_joints()
+        standalone_model = standalone_builder.finalize(device="cpu")
+        self.assertEqual(standalone_model.body_label, ["kin_root", "dyn_root"])
+        self.assertEqual(standalone_model.joint_dof_count, 6)
+
+        # Explicitly retaining an equality weld in joints_to_keep remaps one merged endpoint while keeping
+        # both endpoints distinct so finalize() does not see a self-referential joint.
+        pair_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(pair_builder)
+        body_a = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_a")
+        body_x = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_x")
+        body_y = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_y")
+        j_free = pair_builder.add_joint_free(parent=-1, child=body_a, label="j_free")
+        j_ax = pair_builder.add_joint_fixed(parent=body_a, child=body_x, label="j_ax")
+        j_ay = pair_builder.add_joint_fixed(parent=body_a, child=body_y, label="j_ay")
+        pair_builder.add_articulation([j_free, j_ax, j_ay])
+        j_weld = pair_builder.add_joint_fixed(parent=body_x, child=body_y, label="j_weld")
+        pair_builder.add_custom_values(
+            **{
+                "mujoco:equality_constraint_type": 1,
+                "mujoco:equality_constraint_body1": body_x,
+                "mujoco:equality_constraint_body2": body_y,
+                "mujoco:equality_constraint_target": j_weld,
+                "mujoco:equality_constraint_target_kind": 1,
+            }
+        )
+        pair_res = pair_builder.collapse_fixed_joints(joints_to_keep=[j_weld])
+        remapped_weld = pair_res["joint_remap"][j_weld]
+        self.assertNotEqual(pair_builder.joint_parent[remapped_weld], pair_builder.joint_child[remapped_weld])
+        pair_model = pair_builder.finalize(device="cpu")
+        self.assertEqual(pair_model.body_label, ["body_a", "body_y"])
+
+    def test_mocap_body_validation_rejects_nested_or_jointed_bodies(self):
+        nested_mjcf = """<mujoco>
+          <worldbody>
+            <body name="parent"><geom size="0.1"/><body name="bad" mocap="true"><geom size="0.05"/></body></body>
+          </worldbody>
+        </mujoco>"""
+        with self.assertRaisesRegex(ValueError, "child of <worldbody>"):
+            newton.ModelBuilder().add_mjcf(nested_mjcf)
+
+        # Hierarchical composition attaching a mocap root under an existing parent body must also raise.
+        comp_builder = newton.ModelBuilder()
+        parent_body = comp_builder.add_body(mass=1.0, label="parent")
+        mocap_root_mjcf = """<mujoco>
+          <worldbody><body name="target" mocap="true"><geom size="0.05"/></body></worldbody>
+        </mujoco>"""
+        with self.assertRaisesRegex(ValueError, "Only root bodies"):
+            comp_builder.add_mjcf(mocap_root_mjcf, parent_body=parent_body)
+
+        jointed_mjcf = """<mujoco>
+          <worldbody>
+            <body name="bad" mocap="true"><joint name="h" type="hinge"/><geom size="0.05"/></body>
+          </worldbody>
+        </mujoco>"""
+        with self.assertRaisesRegex(ValueError, "cannot declare joints"):
+            newton.ModelBuilder().add_mjcf(jointed_mjcf)
+
+        framed_joint_mjcf = """<mujoco>
+          <worldbody>
+            <body name="bad" mocap="true"><frame pos="0 0 0.1"><joint name="h" type="hinge"/></frame><geom size="0.05"/></body>
+          </worldbody>
+        </mujoco>"""
+        with self.assertRaisesRegex(ValueError, "cannot declare joints"):
+            newton.ModelBuilder().add_mjcf(framed_joint_mjcf)
+
+        # A joint belonging to an articulated child body wrapped in a <frame> under a mocap root is valid.
+        framed_child_mjcf = """<mujoco>
+          <worldbody>
+            <body name="target" mocap="true">
+              <geom type="sphere" size="0.02"/>
+              <frame pos="0 0 0.1">
+                <body name="arm">
+                  <joint name="h" type="hinge" axis="0 1 0"/>
+                  <geom type="sphere" size="0.05"/>
+                </body>
+              </frame>
+            </body>
+          </worldbody>
+        </mujoco>"""
+        valid_builder = newton.ModelBuilder()
+        valid_builder.add_mjcf(framed_child_mjcf)
+        valid_model = valid_builder.finalize(device="cpu")
+        self.assertEqual(valid_model.joint_dof_count, 1)
 
 
 if __name__ == "__main__":
