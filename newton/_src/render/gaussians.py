@@ -86,7 +86,7 @@ def ray_gsplat_hit_response(
         max_response = canonical_ray_max_kernel_response(ray_origin_local, wp.normalize(ray_direction_local))
 
         alpha = wp.min(wp.float32(1.0), max_response * opacity)
-        if max_response > min_response and alpha > wp.static(1.0 / 255.0):
+        if alpha > min_response and alpha > wp.static(1.0 / 255.0):
             return alpha, hit_distance
     return 0.0, -1.0
 

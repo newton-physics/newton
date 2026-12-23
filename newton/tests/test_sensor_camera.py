@@ -2502,6 +2502,17 @@ class TestSensorCamera(unittest.TestCase):
                 color = self._render_gaussian_hdr(color_space, [[0.0, 0.0, -2.0]], [1.0], [[-4.0, 0.0, 4.0]])
                 np.testing.assert_allclose(color, expected, atol=1e-4)
 
+    def test_gaussian_cutoff_applies_to_alpha(self):
+        """Skip splats whose alpha is below the minimum response, even where the ray crosses their bounds."""
+        # The ray passes each splat at a response of about 0.126: above the minimum of 0.1, unless scaled by opacity.
+        positions = [[0.72, 0.72, -2.0 - 0.01 * i] for i in range(64)]
+        for opacity, visible in ((1.0, True), (0.7, False)):
+            with self.subTest(opacity=opacity):
+                color = self._render_gaussian_hdr(
+                    newton.utils.ColorSpace.LINEAR, positions, [opacity] * 64, [[0.0, 0.0, 0.0]] * 64
+                )
+                np.testing.assert_allclose(color, [0.5 if visible else 0.0] * 3, atol=1e-4)
+
     def test_gaussian_srgb_overlapping_splats_blend_in_encoded_space(self):
         """Blend overlapping sRGB splats in encoded space and decode the result once."""
         # Two coincident-axis splats with alpha 0.5 each: the near one (0.8) is blended over the far one (0.2).
