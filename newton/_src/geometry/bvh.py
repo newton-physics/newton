@@ -186,64 +186,96 @@ def compute_shape_world_transforms(
     out_transforms[tid] = wp.mul(body_transform, in_shape_transform[tid])
 
 
-@wp.kernel(enable_backward=False)
-def compute_shape_bvh_bounds(
-    shape_enabled: wp.array[wp.uint32],
-    shape_types: wp.array[wp.int32],
-    shape_sizes: wp.array[wp.vec3f],
-    shape_transforms: wp.array[wp.transformf],
-    shape_bounds: wp.array2d[wp.vec3f],
-    out_bvh_lowers: wp.array[wp.vec3f],
-    out_bvh_uppers: wp.array[wp.vec3f],
-):
-    entry = wp.tid()
-    shape_index = shape_enabled[entry]
-    transform = shape_transforms[shape_index]
-    size = shape_sizes[shape_index]
-    geom_type = shape_types[shape_index]
+@wp.func
+def bvh_group(world: wp.int32, world_count: wp.int32) -> wp.int32:
+    """BVH group of an item: its world, or the last group if global."""
+    return wp.where(world < 0, world_count, world)
 
-    lower = wp.vec3f()
-    upper = wp.vec3f()
 
-    if geom_type == GeoType.SPHERE:
-        lower, upper = compute_sphere_bounds(wp.transform_get_translation(transform), size[0])
-    elif geom_type == GeoType.CAPSULE:
-        lower, upper = compute_capsule_bounds(transform, size)
-    elif geom_type == GeoType.CYLINDER:
-        lower, upper = compute_cylinder_bounds(transform, size)
-    elif geom_type == GeoType.CONE:
-        lower, upper = compute_cone_bounds(transform, size)
-    elif geom_type == GeoType.PLANE:
-        lower, upper = compute_plane_bounds(transform, size)
-    elif geom_type == GeoType.ELLIPSOID:
-        lower, upper = compute_ellipsoid_bounds(transform, size)
-    elif geom_type == GeoType.BOX:
-        lower, upper = compute_box_bounds(transform, size)
-    elif (
-        geom_type == GeoType.MESH
-        or geom_type == GeoType.CONVEX_MESH
-        or geom_type == GeoType.HFIELD
-        or geom_type == GeoType.GAUSSIAN
+def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
+    """Create the shape BVH bounds kernel. Builds also compute the BVH groups; refits keep them."""
+
+    @wp.kernel(enable_backward=False)
+    def compute_shape_bvh_bounds(
+        shape_enabled: wp.array[wp.uint32],
+        shape_types: wp.array[wp.int32],
+        shape_sizes: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_bounds: wp.array2d[wp.vec3f],
+        out_bvh_lowers: wp.array[wp.vec3f],
+        out_bvh_uppers: wp.array[wp.vec3f],
+        shape_world: wp.array[wp.int32],
+        world_count: wp.int32,
+        out_bvh_groups: wp.array[wp.int32],
     ):
-        min_bounds = shape_bounds[shape_index, 0]
-        max_bounds = shape_bounds[shape_index, 1]
-        lower, upper = compute_shape_bounds(transform, size, min_bounds, max_bounds)
+        entry = wp.tid()
+        shape_index = shape_enabled[entry]
+        transform = shape_transforms[shape_index]
+        size = shape_sizes[shape_index]
+        geom_type = shape_types[shape_index]
 
-    out_bvh_lowers[entry] = lower
-    out_bvh_uppers[entry] = upper
+        lower = wp.vec3f()
+        upper = wp.vec3f()
+
+        if geom_type == GeoType.SPHERE:
+            lower, upper = compute_sphere_bounds(wp.transform_get_translation(transform), size[0])
+        elif geom_type == GeoType.CAPSULE:
+            lower, upper = compute_capsule_bounds(transform, size)
+        elif geom_type == GeoType.CYLINDER:
+            lower, upper = compute_cylinder_bounds(transform, size)
+        elif geom_type == GeoType.CONE:
+            lower, upper = compute_cone_bounds(transform, size)
+        elif geom_type == GeoType.PLANE:
+            lower, upper = compute_plane_bounds(transform, size)
+        elif geom_type == GeoType.ELLIPSOID:
+            lower, upper = compute_ellipsoid_bounds(transform, size)
+        elif geom_type == GeoType.BOX:
+            lower, upper = compute_box_bounds(transform, size)
+        elif (
+            geom_type == GeoType.MESH
+            or geom_type == GeoType.CONVEX_MESH
+            or geom_type == GeoType.HFIELD
+            or geom_type == GeoType.GAUSSIAN
+        ):
+            min_bounds = shape_bounds[shape_index, 0]
+            max_bounds = shape_bounds[shape_index, 1]
+            lower, upper = compute_shape_bounds(transform, size, min_bounds, max_bounds)
+
+        out_bvh_lowers[entry] = lower
+        out_bvh_uppers[entry] = upper
+        if wp.static(compute_groups):
+            out_bvh_groups[entry] = bvh_group(shape_world[shape_index], world_count)
+
+    return compute_shape_bvh_bounds
 
 
-@wp.kernel(enable_backward=False)
-def compute_particle_bvh_bounds(
-    particle_position: wp.array[wp.vec3f],
-    particle_radius: wp.array[wp.float32],
-    out_bvh_lowers: wp.array[wp.vec3f],
-    out_bvh_uppers: wp.array[wp.vec3f],
-):
-    particle = wp.tid()
-    lower, upper = compute_sphere_bounds(particle_position[particle], particle_radius[particle])
-    out_bvh_lowers[particle] = lower
-    out_bvh_uppers[particle] = upper
+def create_particle_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
+    """Create the particle BVH bounds kernel. Builds also compute the BVH groups; refits keep them."""
+
+    @wp.kernel(enable_backward=False)
+    def compute_particle_bvh_bounds(
+        particle_position: wp.array[wp.vec3f],
+        particle_radius: wp.array[wp.float32],
+        out_bvh_lowers: wp.array[wp.vec3f],
+        out_bvh_uppers: wp.array[wp.vec3f],
+        particle_world: wp.array[wp.int32],
+        world_count: wp.int32,
+        out_bvh_groups: wp.array[wp.int32],
+    ):
+        particle = wp.tid()
+        lower, upper = compute_sphere_bounds(particle_position[particle], particle_radius[particle])
+        out_bvh_lowers[particle] = lower
+        out_bvh_uppers[particle] = upper
+        if wp.static(compute_groups):
+            out_bvh_groups[particle] = bvh_group(particle_world[particle], world_count)
+
+    return compute_particle_bvh_bounds
+
+
+compute_shape_bvh_bounds = create_shape_bvh_bounds_kernel(compute_groups=False)
+compute_shape_bvh_bounds_and_groups = create_shape_bvh_bounds_kernel(compute_groups=True)
+compute_particle_bvh_bounds = create_particle_bvh_bounds_kernel(compute_groups=False)
+compute_particle_bvh_bounds_and_groups = create_particle_bvh_bounds_kernel(compute_groups=True)
 
 
 @wp.kernel(enable_backward=False)
@@ -252,10 +284,15 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
 
-def launch_shape_bvh_bounds(model: Model, lowers: wp.array[wp.vec3f], uppers: wp.array[wp.vec3f]) -> None:
-    """Launch the shape BVH bounds kernel into the provided ``lowers``/``uppers`` arrays."""
+def launch_shape_bvh_bounds(
+    model: Model,
+    lowers: wp.array[wp.vec3f],
+    uppers: wp.array[wp.vec3f],
+    groups: wp.array[wp.int32] | None = None,
+) -> None:
+    """Compute the shape BVH bounds into ``lowers``/``uppers``, and the BVH groups if ``groups`` is given."""
     wp.launch(
-        kernel=compute_shape_bvh_bounds,
+        kernel=compute_shape_bvh_bounds if groups is None else compute_shape_bvh_bounds_and_groups,
         dim=model.bvh_shape_count_enabled,
         inputs=[
             model.bvh_shape_enabled,
@@ -265,6 +302,9 @@ def launch_shape_bvh_bounds(model: Model, lowers: wp.array[wp.vec3f], uppers: wp
             model.bvh_shape_bounds,
             lowers,
             uppers,
+            model.shape_world,
+            model.world_count,
+            groups,
         ],
         device=model.device,
     )
@@ -314,16 +354,20 @@ def launch_particle_bvh_bounds(
     state: State,
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
+    groups: wp.array[wp.int32] | None = None,
 ) -> None:
-    """Launch the particle BVH bounds kernel into the provided ``lowers``/``uppers`` arrays."""
+    """Compute the particle BVH bounds into ``lowers``/``uppers``, and the BVH groups if ``groups`` is given."""
     wp.launch(
-        kernel=compute_particle_bvh_bounds,
+        kernel=compute_particle_bvh_bounds if groups is None else compute_particle_bvh_bounds_and_groups,
         dim=state.particle_count,
         inputs=[
             state.particle_q,
             model.particle_radius,
             lowers,
             uppers,
+            model.particle_world,
+            model.world_count,
+            groups,
         ],
         device=model.device,
     )

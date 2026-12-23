@@ -2512,9 +2512,9 @@ class Model:
 
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
-        launch_shape_bvh_bounds(self, lowers, uppers)
+        groups = wp.empty(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
+        launch_shape_bvh_bounds(self, lowers, uppers, groups)
 
-        groups = self._bvh_groups(self.shape_world.numpy()[shapes])
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
@@ -2651,6 +2651,9 @@ class Model:
                 local_bounds,
                 lowers,
                 uppers,
+                None,
+                0,
+                None,
             ],
             device=device,
         )
@@ -2785,10 +2788,6 @@ class Model:
                     sources[shape] = self._variant_shape_source[held[shape]]
         return sources
 
-    def _bvh_groups(self, worlds: np.ndarray) -> wp.array[wp.int32]:
-        """BVH group of each item in ``worlds``: its world, or the last group if global. Refits keep the groups."""
-        return wp.array(np.where(worlds < 0, self.world_count, worlds), dtype=wp.int32, device=self.device)
-
     def bvh_build_particles(self, state: State, *, bvh_constructor: str | None = None) -> None:
         """Build or rebuild the particle BVH stored on this model.
 
@@ -2815,9 +2814,9 @@ class Model:
 
         lowers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(num_particles, dtype=wp.vec3f, device=device)
-        launch_particle_bvh_bounds(self, state, lowers, uppers)
+        groups = wp.empty(num_particles, dtype=wp.int32, device=device)
+        launch_particle_bvh_bounds(self, state, lowers, uppers, groups)
 
-        groups = self._bvh_groups(self.particle_world.numpy())
         self.bvh_particles = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_particles_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
