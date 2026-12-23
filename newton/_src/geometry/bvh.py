@@ -47,31 +47,19 @@ def compute_sphere_bounds(pos: wp.vec3f, radius: wp.float32) -> tuple[wp.vec3f, 
 
 
 @wp.func
-def compute_capsule_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    radius = size[0]
-    half_length = size[1]
-    extent = wp.vec3f(radius, radius, half_length + radius)
-    return compute_box_bounds(transform, extent)
-
-
-@wp.func
-def compute_cylinder_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    radius = size[0]
-    half_length = size[1]
-    barrel_radius = size[2]
-    radial_extent = radius
-    if barrel_radius > 0.0:
-        radial_extent += (half_length * half_length) / (
-            barrel_radius + wp.sqrt(barrel_radius * barrel_radius - half_length * half_length)
-        )
-    extent = wp.vec3f(radial_extent, radial_extent, half_length)
-    return compute_box_bounds(transform, extent)
-
-
-@wp.func
-def compute_cone_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    extent = wp.vec3f(size[0], size[0], size[1])
-    return compute_box_bounds(transform, extent)
+def primitive_half_extents(geom_type: wp.int32, size: wp.vec3f) -> wp.vec3f:
+    """Half extents of a primitive's local bounds, which are centered at its origin."""
+    if geom_type == GeoType.SPHERE:
+        return wp.vec3f(size[0])
+    if geom_type == GeoType.CAPSULE:
+        return wp.vec3f(size[0], size[0], size[0] + size[1])
+    if geom_type == GeoType.CYLINDER or geom_type == GeoType.CONE:
+        radius = size[0]
+        if geom_type == GeoType.CYLINDER and size[2] > 0.0:
+            # Barrel cylinders bulge by the sagitta of their side arc.
+            radius += size[1] * size[1] / (size[2] + wp.sqrt(wp.max(0.0, size[2] * size[2] - size[1] * size[1])))
+        return wp.vec3f(radius, radius, size[1])
+    return size
 
 
 @wp.func
@@ -211,11 +199,11 @@ def bvh_group(world: wp.int32, world_count: wp.int32) -> wp.int32:
     return wp.where(world < 0, world_count, world)
 
 
-def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
+def create_shape_world_bounds_kernel(compute_groups: bool) -> wp.Kernel:
     """Builds also compute the BVH groups; refits keep them."""
 
     @wp.kernel(enable_backward=False)
-    def compute_shape_bvh_bounds(
+    def compute_shape_world_bounds(
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
@@ -242,29 +230,28 @@ def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
 
         if geom_type == GeoType.SPHERE:
             lower, upper = compute_sphere_bounds(wp.transform_get_translation(transform), size[0])
-        elif geom_type == GeoType.CAPSULE:
-            lower, upper = compute_capsule_bounds(transform, size)
-        elif geom_type == GeoType.CYLINDER:
-            lower, upper = compute_cylinder_bounds(transform, size)
-        elif geom_type == GeoType.CONE:
-            lower, upper = compute_cone_bounds(transform, size)
         elif geom_type == GeoType.PLANE:
             lower, upper = compute_plane_bounds(transform, size)
         elif geom_type == GeoType.ELLIPSOID:
             lower, upper = compute_ellipsoid_bounds(transform, size)
-        elif geom_type == GeoType.BOX:
-            lower, upper = compute_box_bounds(transform, size)
         elif is_mesh_backed(geom_type) or geom_type == GeoType.GAUSSIAN:
             min_bounds = shape_bounds[shape_index, 0]
             max_bounds = shape_bounds[shape_index, 1]
             lower, upper = compute_shape_bounds(transform, size, min_bounds, max_bounds)
+        elif (
+            geom_type == GeoType.BOX
+            or geom_type == GeoType.CAPSULE
+            or geom_type == GeoType.CYLINDER
+            or geom_type == GeoType.CONE
+        ):
+            lower, upper = compute_box_bounds(transform, primitive_half_extents(geom_type, size))
 
         out_bvh_lowers[entry] = lower
         out_bvh_uppers[entry] = upper
         if wp.static(compute_groups):
             out_bvh_groups[entry] = bvh_group(shape_world[shape_index], world_count)
 
-    return compute_shape_bvh_bounds
+    return compute_shape_world_bounds
 
 
 def create_particle_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
@@ -289,8 +276,8 @@ def create_particle_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
     return compute_particle_bvh_bounds
 
 
-compute_shape_bvh_bounds = create_shape_bvh_bounds_kernel(compute_groups=False)
-compute_shape_bvh_bounds_and_groups = create_shape_bvh_bounds_kernel(compute_groups=True)
+compute_shape_world_bounds = create_shape_world_bounds_kernel(compute_groups=False)
+compute_shape_world_bounds_and_groups = create_shape_world_bounds_kernel(compute_groups=True)
 compute_particle_bvh_bounds = create_particle_bvh_bounds_kernel(compute_groups=False)
 compute_particle_bvh_bounds_and_groups = create_particle_bvh_bounds_kernel(compute_groups=True)
 
@@ -325,7 +312,7 @@ def launch_shape_local_bounds(
     return bounds
 
 
-def launch_shape_bvh_bounds(
+def launch_shape_world_bounds(
     model: Model,
     state: State,
     shapes: wp.array[wp.uint32],
@@ -336,7 +323,7 @@ def launch_shape_bvh_bounds(
     groups: wp.array[wp.int32] | None = None,
 ) -> None:
     wp.launch(
-        kernel=compute_shape_bvh_bounds if groups is None else compute_shape_bvh_bounds_and_groups,
+        kernel=compute_shape_world_bounds if groups is None else compute_shape_world_bounds_and_groups,
         dim=shapes.shape[0],
         inputs=[
             shapes,

@@ -17,7 +17,12 @@ import warp as wp
 import warp_optix as wo
 
 from . import raycast
-from .bvh import compute_shape_world_transforms, launch_shape_bvh_bounds, launch_shape_local_bounds
+from .bvh import (
+    compute_shape_world_transforms,
+    launch_shape_local_bounds,
+    launch_shape_world_bounds,
+    primitive_half_extents,
+)
 from .flags import ShapeFlags
 from .types import GeoType
 
@@ -105,21 +110,6 @@ def ray_interval(origin: wp.vec3, direction: wp.vec3, extent: float, max_distanc
     return wp.vec2(near, far)
 
 
-@wp.func
-def primitive_half_extents(kind: int, size: wp.vec3) -> wp.vec3:
-    """Half extents that scale the shared unit cube to an analytic shape's bounds."""
-    if kind == GeoType.SPHERE:
-        return wp.vec3(size[0])
-    if kind == GeoType.CAPSULE:
-        return wp.vec3(size[0], size[0], size[0] + size[1])
-    if kind == GeoType.CYLINDER or kind == GeoType.CONE:
-        radius = size[0]
-        if kind == GeoType.CYLINDER and size[2] > 0.0:
-            radius += size[2] - wp.sqrt(wp.max(0.0, size[2] * size[2] - size[1] * size[1]))
-        return wp.vec3(radius, radius, size[1])
-    return size
-
-
 @wp.kernel(enable_backward=False)
 def compute_optix_shape_instances(
     grid: wp.int32,
@@ -191,7 +181,9 @@ def build_shape_geometry(
     sources = model.shape_source_ptr.numpy()
     geometry = []
     mesh_ids = {}
-    used_meshes = set(sources[shapes[shape_types[shapes] == GeoType.MESH]].tolist())
+    mesh_shapes = shapes[shape_types[shapes] == GeoType.MESH]
+    mesh_sources, mesh_index = np.unique(sources[mesh_shapes], return_inverse=True)
+    used_meshes = set(mesh_sources.tolist())
     for mesh in [*model._mesh_keep_alive, *model.heightfield_meshes]:
         if mesh.id in used_meshes and mesh.id not in mesh_ids:
             geometry.append(wo.Accel([wo.triangles(mesh.points, mesh.indices)], compact=True))
@@ -206,11 +198,10 @@ def build_shape_geometry(
     primitive = wo.Accel([wo.aabbs(bounds=bounds)], compact=True)
     geometry += [box, primitive]
     traversables = np.zeros(model.shape_count, dtype=np.uint64)
-    for si in shapes:
-        kind = shape_types[si]
-        traversables[si] = (
-            mesh_ids[int(sources[si])] if kind == GeoType.MESH else box.id if kind == GeoType.BOX else primitive.id
-        )
+    traversables[shapes] = np.where(shape_types[shapes] == GeoType.BOX, box.id, primitive.id)
+    traversables[mesh_shapes] = np.array([mesh_ids[source] for source in mesh_sources.tolist()], dtype=np.uint64)[
+        mesh_index
+    ]
     return geometry, wp.array(traversables, dtype=wp.uint64, device=model.device)
 
 
@@ -247,7 +238,7 @@ def build_shapes(model: Model, state: State, shape_flags: ShapeFlags, extent: fl
     lowers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
     uppers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
     if shape_count:
-        launch_shape_bvh_bounds(
+        launch_shape_world_bounds(
             model,
             state,
             wp.array(enabled.astype(np.uint32), dtype=wp.uint32, device=device),
@@ -478,7 +469,6 @@ def _create_ray_pipeline(
                     distance, shape, normal = nearest_plane(
                         si, shape_transforms, shape_sizes, origin, direction, distance, shape, normal
                     )
-        # Match the camera's unrolled local/global traversal (OptiX 0.3.0).
         for i in range(wp.static(traversal_count)):
             world = wp.where(i == 1 or ray_worlds[tid] < 0, wp.static(world_count), ray_worlds[tid])
             interval = ray_interval(origin, direction, wp.static(extent), distance)

@@ -2435,8 +2435,8 @@ class Model:
             raise ValueError("optix_extent requires backend='optix'")
         from ..geometry.bvh import (  # noqa: PLC0415
             launch_bvh_group_roots,
-            launch_shape_bvh_bounds,
             launch_shape_local_bounds,
+            launch_shape_world_bounds,
         )
 
         for name in shape_groups:
@@ -2487,7 +2487,7 @@ class Model:
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         groups = wp.empty(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
-        launch_shape_bvh_bounds(
+        launch_shape_world_bounds(
             self,
             state,
             self.bvh_shape_enabled,
@@ -2541,7 +2541,7 @@ class Model:
         if backend != "warp":
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
 
-        from ..geometry.bvh import launch_shape_bvh_bounds  # noqa: PLC0415
+        from ..geometry.bvh import launch_shape_world_bounds  # noqa: PLC0415
 
         if self.shape_count == 0:
             return
@@ -2550,7 +2550,7 @@ class Model:
         if self.bvh_shape_count_enabled == 0:
             return
 
-        launch_shape_bvh_bounds(
+        launch_shape_world_bounds(
             self,
             state,
             self.bvh_shape_enabled,
