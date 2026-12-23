@@ -84,6 +84,20 @@ def _rgba(rgb: wp.vec3f, alpha: wp.float32) -> wp.vec4f:
     return wp.vec4f(rgb[0], rgb[1], rgb[2], alpha)
 
 
+@wp.func
+def find_surface_slot(
+    slot_shape: wp.types.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.uint32),
+    slot_shape_sub_index: wp.types.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.int32),
+    shape: wp.uint32,
+    shape_sub_index: wp.int32,
+) -> wp.int32:
+    for slot in range(_MSAA_SURFACE_SLOTS):
+        if slot_shape[slot] == shape and slot_shape_sub_index[slot] == shape_sub_index:
+            return slot
+
+    return -1
+
+
 def create_kernel(
     config: RenderConfig, state: RenderState, clear_data: ClearData, optix: OptixShapes | None = None
 ) -> wp.Kernel:
@@ -919,7 +933,6 @@ def create_kernel(
             color_sum = wp.vec3f(0.0)
             albedo_sum = wp.vec3f(0.0)
 
-            slot_count = wp.int32(0)
             slot_shape = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.uint32)
             slot_shape_sub_index = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.int32)
             slot_color = wp.matrix(shape=(_MSAA_SURFACE_SLOTS, 3), dtype=wp.float32)
@@ -991,15 +1004,17 @@ def create_kernel(
                 if surface_id == raytrace.PARTICLES_SHAPE_ID or surface_id == raytrace.TRIANGLE_MESH_SHAPE_ID:
                     shape_sub_index = trace.closest_hit.face_idx
 
-                # Reuse the shading of a surface that an earlier sample hit.
-                found = wp.bool(False)
-                for slot in range(_MSAA_SURFACE_SLOTS):
-                    if slot_shape[slot] == surface_id and slot_shape_sub_index[slot] == shape_sub_index:
-                        color_sum += slot_color[slot]
-                        albedo_sum += slot_albedo[slot]
-                        found = wp.bool(True)
+                # Sentinel shape IDs need a particle or face index to distinguish hits.
+                reusable = surface_id < raytrace.MAX_SHAPE_ID or shape_sub_index >= 0
 
-                if found:
+                # Reuse the shading of a surface that an earlier sample hit.
+                slot = wp.int32(-1)
+                if reusable:
+                    slot = find_surface_slot(slot_shape, slot_shape_sub_index, surface_id, shape_sub_index)
+
+                if slot >= 0:
+                    color_sum += slot_color[slot]
+                    albedo_sum += slot_albedo[slot]
                     continue
 
                 shade = shade_trace(
@@ -1041,17 +1056,15 @@ def create_kernel(
                 color_sum += shade.color
                 albedo_sum += shade.albedo
 
-                # Sentinel shape IDs need a particle or face index to distinguish hits.
-                if surface_id < raytrace.MAX_SHAPE_ID or shape_sub_index >= 0:
-                    # A loop, since constant slot indices are faster with Warp than slot_count.
-                    for slot in range(_MSAA_SURFACE_SLOTS):
-                        if slot == slot_count:
-                            slot_shape[slot] = surface_id
-                            slot_shape_sub_index[slot] = shape_sub_index
-                            slot_color[slot] = shade.color
-                            slot_albedo[slot] = shade.albedo
+                # Keep the shading in a free slot, if any.
+                if reusable:
+                    slot = find_surface_slot(slot_shape, slot_shape_sub_index, raytrace.NO_HIT_SHAPE_ID, -1)
 
-                    slot_count += 1
+                if slot >= 0:
+                    slot_shape[slot] = surface_id
+                    slot_shape_sub_index[slot] = shape_sub_index
+                    slot_color[slot] = shade.color
+                    slot_albedo[slot] = shade.albedo
 
             nearest.hit = hit_count > 0
             hits = float(hit_count)
