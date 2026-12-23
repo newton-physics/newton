@@ -2270,7 +2270,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     # kernel strides those blocks over all active combinations itself.
     wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
-    @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 4), grid_stride=False, module=_module)
+    @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 3), grid_stride=False, module=_module)
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
