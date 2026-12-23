@@ -672,14 +672,14 @@ def _make_ray_intersect_mesh(compute_normal: bool):
 
         query = wp.mesh_query_ray(mesh_id, ray_origin, ray_direction, max_t, root)
 
-        if query.result:
-            if not enable_backface_culling or wp.dot(ray_direction, query.normal) < 0.0:
-                normal = wp.vec3(0.0)
-                if wp.static(compute_normal):
-                    normal = wp.normalize(safe_div_vec3(query.normal, size))
-                return query.t, normal, query.u, query.v, query.face
+        if not query.result or (enable_backface_culling and wp.dot(ray_direction, query.normal) >= 0.0):
+            return -1.0, wp.vec3(0.0), 0.0, 0.0, -1
 
-        return -1.0, wp.vec3(0.0), 0.0, 0.0, -1
+        normal = wp.vec3(0.0)
+        if wp.static(compute_normal):
+            normal = wp.normalize(safe_div_vec3(query.normal, size))
+
+        return query.t, normal, query.u, query.v, query.face
 
     return ray_intersect_mesh
 
@@ -793,9 +793,8 @@ def _make_ray_intersect_shape(compute_normal: bool):
         )
 
         normal = wp.vec3(0.0)
-        if wp.static(compute_normal):
-            if t_hit >= 0.0:
-                normal = wp.normalize(wp.transform_vector(geom_to_world, normal_local))
+        if wp.static(compute_normal) and t_hit >= 0.0:
+            normal = wp.normalize(wp.transform_vector(geom_to_world, normal_local))
 
         return t_hit, normal
 
@@ -821,16 +820,15 @@ def _make_ray_intersect_any_shape(compute_normal: bool):
         max_t: float,
     ) -> tuple[float, wp.vec3]:
         """``max_t`` limits mesh-backed shapes only."""
-        if is_mesh_backed(geomtype):
-            ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)
-            t, normal, _u, _v, _face = intersect_mesh(
-                ray_origin_local, ray_direction_local, size, source_ptr, False, max_t
-            )
-            if wp.static(compute_normal):
-                if t >= 0.0:
-                    normal = wp.normalize(wp.transform_vector(geom_to_world, normal))
-        else:
-            t, normal = intersect_primitive(geom_to_world, size, geomtype, ray_origin, ray_direction, False)
+        if not is_mesh_backed(geomtype):
+            return intersect_primitive(geom_to_world, size, geomtype, ray_origin, ray_direction, False)
+
+        ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)
+        t, normal, _u, _v, _face = intersect_mesh(ray_origin_local, ray_direction_local, size, source_ptr, False, max_t)
+
+        if wp.static(compute_normal) and t >= 0.0:
+            normal = wp.normalize(wp.transform_vector(geom_to_world, normal))
+
         return t, normal
 
     return ray_intersect_any_shape
@@ -899,9 +897,8 @@ def raycast_kernel(
     # Skip shapes from non-visible worlds
     if visible_worlds_mask and shape_world.shape[0] > 0:
         world_idx = shape_world[shape_idx]
-        if world_idx >= 0:
-            if visible_worlds_mask[world_idx] == 0:
-                return
+        if world_idx >= 0 and visible_worlds_mask[world_idx] == 0:
+            return
 
     geom_to_world = shape_world_transform(body_q, shape_body, shape_transform, shape_idx)
 
@@ -968,9 +965,8 @@ def _create_intersect_ray_kernel(
         out_normal: wp.array[wp.vec3],
     ):
         rayid = wp.tid()
-        if wp.static(has_ray_count):
-            if rayid >= ray_count[0]:
-                return
+        if wp.static(has_ray_count) and rayid >= ray_count[0]:
+            return
 
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
@@ -998,6 +994,7 @@ def _create_intersect_ray_kernel(
                             shape_id, query_flags, shape_variant_shape, shape_flags, shape_opacity
                         ):
                             continue
+
                     hit_dist, hit_normal = intersect_shape(
                         shape_transform_world[shape_id],
                         shape_scale[shape_id],
@@ -1014,8 +1011,10 @@ def _create_intersect_ray_kernel(
 
         if wp.static(write_dist):
             out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
+
         if wp.static(write_shape_id):
             out_shape_id[rayid] = min_shape_id
+
         if wp.static(write_normal):
             out_normal[rayid] = min_normal
 

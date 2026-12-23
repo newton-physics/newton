@@ -156,11 +156,10 @@ def create_sample_texture_function(config: RenderConfig) -> wp.Function:
             if face_id < 0:
                 return DEFAULT_RETURN
 
-            if mesh_data_index >= 0:
-                if mesh_data[mesh_data_index].uvs.shape[0] > 0:
-                    return sample_texture_mesh(
-                        bary_u, bary_v, face_id, mesh_id, mesh_data[mesh_data_index], texture_data[texture_index]
-                    )
+            if mesh_data_index >= 0 and mesh_data[mesh_data_index].uvs.shape[0] > 0:
+                return sample_texture_mesh(
+                    bary_u, bary_v, face_id, mesh_id, mesh_data[mesh_data_index], texture_data[texture_index]
+                )
 
             if wp.static(config.texture_projection_mode == TextureProjectionMode.TRIPLANAR):
                 return sample_texture_triplanar_shape(

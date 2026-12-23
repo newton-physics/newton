@@ -93,89 +93,90 @@ def create_closest_hit_function(
         ray_dir_world: wp.vec3f,
         camera_forward: wp.vec3f,
     ) -> ClosestHit:
-        if bvh_shapes_size:
-            # int() makes the bound dynamic in Warp, preventing loop unrolling
-            # that duplicates BVH traversal state and increases register pressure.
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
-                if group_root < 0:
-                    continue
+        if not bvh_shapes_size:
+            return closest_hit
 
-                gaussians_hit = wp.vector(length=wp.static(state.num_gaussians), dtype=wp.uint32)
-                num_gaussians_hit = wp.int32(0)
+        # int() makes the bound dynamic in Warp, preventing loop unrolling
+        # that duplicates BVH traversal state and increases register pressure.
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
+            if group_root < 0:
+                continue
 
-                query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
-                shape_index = wp.int32(0)
+            gaussians_hit = wp.vector(length=wp.static(state.num_gaussians), dtype=wp.uint32)
+            num_gaussians_hit = wp.int32(0)
 
-                while wp.bvh_query_next(query, shape_index, closest_hit.distance):
-                    si = shape_enabled[shape_index]
-                    if si != BVH_SHAPE_INACTIVE:
-                        hit_distance = wp.float32(-1.0)
-                        hit_normal = wp.vec3f(0.0)
-                        hit_u = wp.float32(0.0)
-                        hit_v = wp.float32(0.0)
-                        hit_face_id = wp.int32(-1)
+            query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
+            shape_index = wp.int32(0)
 
-                        shape_type = shape_types[si]
-                        # Heightfields are triangulated meshes; RenderContext remaps
-                        # HFIELD -> MESH, so this branch renders them too.
-                        if shape_type == GeoType.MESH:
-                            ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
-                                shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
-                            )
-                            hit_distance, hit_normal, hit_u, hit_v, hit_face_id = intersect_mesh(
-                                ray_origin_local,
-                                ray_direction_local,
-                                shape_sizes[si],
-                                shape_source_ptr[si],
-                                wp.static(config.enable_backface_culling),
-                                closest_hit.distance,
-                            )
-                        elif shape_type == GeoType.GAUSSIAN:
-                            if num_gaussians_hit < wp.static(state.num_gaussians):
-                                gaussians_hit[num_gaussians_hit] = si
-                                num_gaussians_hit += 1
-                        else:
-                            hit_distance, hit_normal = intersect_shape(
-                                shape_transforms[si],
-                                shape_sizes[si],
-                                shape_type,
-                                ray_origin_world,
-                                ray_dir_world,
-                                wp.static(config.enable_backface_culling),
-                            )
+            while wp.bvh_query_next(query, shape_index, closest_hit.distance):
+                si = shape_enabled[shape_index]
+                if si != BVH_SHAPE_INACTIVE:
+                    hit_distance = wp.float32(-1.0)
+                    hit_normal = wp.vec3f(0.0)
+                    hit_u = wp.float32(0.0)
+                    hit_v = wp.float32(0.0)
+                    hit_face_id = wp.int32(-1)
 
-                        if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
-                            closest_hit.distance = hit_distance
-                            closest_hit.shape_index = si
-                            closest_hit.normal = hit_normal
-                            closest_hit.bary_u = hit_u
-                            closest_hit.bary_v = hit_v
-                            closest_hit.face_idx = hit_face_id
-                            closest_hit.color = wp.vec3f(0.0)
-
-                # Gaussians are shaded after the traversal: nested Warp BVH queries share
-                # stack data, and this also skips Gaussians hidden behind other shapes.
-                if num_gaussians_hit > 0:
-                    for gi in range(num_gaussians_hit):
-                        si = gaussians_hit[gi]
-
-                        gaussian_id = int(shape_source_ptr[si])
-                        hit_distance, hit_normal, hit_color = shade_gaussians(
-                            shape_transforms[si],
+                    shape_type = shape_types[si]
+                    # Heightfields are triangulated meshes; RenderContext remaps
+                    # HFIELD -> MESH, so this branch renders them too.
+                    if shape_type == GeoType.MESH:
+                        ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
+                            shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
+                        )
+                        hit_distance, hit_normal, hit_u, hit_v, hit_face_id = intersect_mesh(
+                            ray_origin_local,
+                            ray_direction_local,
                             shape_sizes[si],
-                            ray_origin_world,
-                            ray_dir_world,
-                            camera_forward,
-                            gaussians_data[gaussian_id],
+                            shape_source_ptr[si],
+                            wp.static(config.enable_backface_culling),
                             closest_hit.distance,
                         )
+                    elif shape_type == GeoType.GAUSSIAN:
+                        if num_gaussians_hit < wp.static(state.num_gaussians):
+                            gaussians_hit[num_gaussians_hit] = si
+                            num_gaussians_hit += 1
+                    else:
+                        hit_distance, hit_normal = intersect_shape(
+                            shape_transforms[si],
+                            shape_sizes[si],
+                            shape_type,
+                            ray_origin_world,
+                            ray_dir_world,
+                            wp.static(config.enable_backface_culling),
+                        )
 
-                        if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
-                            closest_hit.distance = hit_distance
-                            closest_hit.shape_index = si
-                            closest_hit.normal = hit_normal
-                            closest_hit.color = hit_color
+                    if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
+                        closest_hit.distance = hit_distance
+                        closest_hit.shape_index = si
+                        closest_hit.normal = hit_normal
+                        closest_hit.bary_u = hit_u
+                        closest_hit.bary_v = hit_v
+                        closest_hit.face_idx = hit_face_id
+                        closest_hit.color = wp.vec3f(0.0)
+
+            # Gaussians are shaded after the traversal: nested Warp BVH queries share
+            # stack data, and this also skips Gaussians hidden behind other shapes.
+            for gi in range(num_gaussians_hit):
+                si = gaussians_hit[gi]
+
+                gaussian_id = int(shape_source_ptr[si])
+                hit_distance, hit_normal, hit_color = shade_gaussians(
+                    shape_transforms[si],
+                    shape_sizes[si],
+                    ray_origin_world,
+                    ray_dir_world,
+                    camera_forward,
+                    gaussians_data[gaussian_id],
+                    closest_hit.distance,
+                )
+
+                if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
+                    closest_hit.distance = hit_distance
+                    closest_hit.shape_index = si
+                    closest_hit.normal = hit_normal
+                    closest_hit.color = hit_color
 
         # Mesh hits keep their local face normal until here, so only the final hit is interpolated.
         if wp.static(with_normal) and closest_hit.shape_index < MAX_SHAPE_ID:
@@ -208,31 +209,33 @@ def create_closest_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
     ) -> ClosestHit:
-        if bvh_particles_size:
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(bvh_particles_group_roots, world_index, i)
-                if group_root < 0:
+        if not bvh_particles_size:
+            return closest_hit
+
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(bvh_particles_group_roots, world_index, i)
+            if group_root < 0:
+                continue
+
+            query = wp.bvh_query_ray(bvh_particles_id, ray_origin_world, ray_dir_world, group_root)
+            si = wp.int32(0)
+
+            while wp.bvh_query_next(query, si, closest_hit.distance):
+                if topology_particle_mask[si]:
                     continue
 
-                query = wp.bvh_query_ray(bvh_particles_id, ray_origin_world, ray_dir_world, group_root)
-                si = wp.int32(0)
+                hit_distance, hit_normal = raycast.ray_intersect_particle_sphere(
+                    ray_origin_world,
+                    ray_dir_world,
+                    particles_position[si],
+                    particles_radius[si],
+                )
 
-                while wp.bvh_query_next(query, si, closest_hit.distance):
-                    if topology_particle_mask[si]:
-                        continue
-
-                    hit_distance, hit_normal = raycast.ray_intersect_particle_sphere(
-                        ray_origin_world,
-                        ray_dir_world,
-                        particles_position[si],
-                        particles_radius[si],
-                    )
-
-                    if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
-                        closest_hit.distance = hit_distance
-                        closest_hit.shape_index = PARTICLES_SHAPE_ID
-                        closest_hit.normal = hit_normal
-                        closest_hit.face_idx = si
+                if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
+                    closest_hit.distance = hit_distance
+                    closest_hit.shape_index = PARTICLES_SHAPE_ID
+                    closest_hit.normal = hit_normal
+                    closest_hit.face_idx = si
 
         return closest_hit
 
@@ -245,32 +248,34 @@ def create_closest_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
     ) -> ClosestHit:
-        if triangle_mesh_id:
-            # The triangle mesh is in world space.
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(triangle_mesh_group_roots, world_index, i)
-                if group_root < 0:
-                    continue
+        if not triangle_mesh_id:
+            return closest_hit
 
-                hit_distance, hit_normal, bary_u, bary_v, face_idx = intersect_mesh(
-                    ray_origin_world,
-                    ray_dir_world,
-                    wp.vec3f(1.0),
-                    triangle_mesh_id,
-                    wp.static(config.enable_backface_culling),
-                    closest_hit.distance,
-                    group_root,
-                )
-                if hit_distance >= 0.0:
-                    # Shade the visible side when backface culling is disabled.
-                    if wp.dot(hit_normal, ray_dir_world) > 0.0:
-                        hit_normal = -hit_normal
-                    closest_hit.distance = hit_distance
-                    closest_hit.shape_index = TRIANGLE_MESH_SHAPE_ID
-                    closest_hit.normal = hit_normal
-                    closest_hit.bary_u = bary_u
-                    closest_hit.bary_v = bary_v
-                    closest_hit.face_idx = face_idx
+        # The triangle mesh is in world space.
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(triangle_mesh_group_roots, world_index, i)
+            if group_root < 0:
+                continue
+
+            hit_distance, hit_normal, bary_u, bary_v, face_idx = intersect_mesh(
+                ray_origin_world,
+                ray_dir_world,
+                wp.vec3f(1.0),
+                triangle_mesh_id,
+                wp.static(config.enable_backface_culling),
+                closest_hit.distance,
+                group_root,
+            )
+            if hit_distance >= 0.0:
+                # Shade the visible side when backface culling is disabled.
+                if wp.dot(hit_normal, ray_dir_world) > 0.0:
+                    hit_normal = -hit_normal
+                closest_hit.distance = hit_distance
+                closest_hit.shape_index = TRIANGLE_MESH_SHAPE_ID
+                closest_hit.normal = hit_normal
+                closest_hit.bary_u = bary_u
+                closest_hit.bary_v = bary_v
+                closest_hit.face_idx = face_idx
 
         return closest_hit
 
@@ -370,41 +375,43 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
     ) -> wp.bool:
-        if bvh_shapes_size:
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
-                if group_root < 0:
-                    continue
+        if not bvh_shapes_size:
+            return False
 
-                query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
-                shape_index = wp.int32(0)
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
+            if group_root < 0:
+                continue
 
-                while wp.bvh_query_next(query, shape_index, max_dist):
-                    si = shape_enabled[shape_index]
-                    if si != BVH_SHAPE_INACTIVE:
-                        # Heightfields are triangulated meshes; RenderContext remaps
-                        # HFIELD -> MESH, so this branch renders them too.
-                        if shape_types[si] == GeoType.MESH:
-                            ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
-                                shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
-                            )
-                            hit_dist = raycast.ray_intersect_mesh_anyhit(
-                                ray_origin_local,
-                                ray_direction_local,
-                                shape_source_ptr[si],
-                                max_dist,
-                            )
-                        else:
-                            hit_dist, _normal = raycast.ray_intersect_shape_no_normal(
-                                shape_transforms[si],
-                                shape_sizes[si],
-                                shape_types[si],
-                                ray_origin_world,
-                                ray_dir_world,
-                                wp.static(config.enable_backface_culling),
-                            )
-                        if hit_dist > -1 and hit_dist < max_dist:
-                            return True
+            query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
+            shape_index = wp.int32(0)
+
+            while wp.bvh_query_next(query, shape_index, max_dist):
+                si = shape_enabled[shape_index]
+                if si != BVH_SHAPE_INACTIVE:
+                    # Heightfields are triangulated meshes; RenderContext remaps
+                    # HFIELD -> MESH, so this branch renders them too.
+                    if shape_types[si] == GeoType.MESH:
+                        ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
+                            shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
+                        )
+                        hit_dist = raycast.ray_intersect_mesh_anyhit(
+                            ray_origin_local,
+                            ray_direction_local,
+                            shape_source_ptr[si],
+                            max_dist,
+                        )
+                    else:
+                        hit_dist, _normal = raycast.ray_intersect_shape_no_normal(
+                            shape_transforms[si],
+                            shape_sizes[si],
+                            shape_types[si],
+                            ray_origin_world,
+                            ray_dir_world,
+                            wp.static(config.enable_backface_culling),
+                        )
+                    if hit_dist > -1 and hit_dist < max_dist:
+                        return True
 
         return False
 
@@ -421,28 +428,30 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
     ) -> wp.bool:
-        if bvh_particles_size:
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(bvh_particles_group_roots, world_index, i)
-                if group_root < 0:
+        if not bvh_particles_size:
+            return False
+
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(bvh_particles_group_roots, world_index, i)
+            if group_root < 0:
+                continue
+
+            query = wp.bvh_query_ray(bvh_particles_id, ray_origin_world, ray_dir_world, group_root)
+            si = wp.int32(0)
+
+            while wp.bvh_query_next(query, si, max_dist):
+                if topology_particle_mask[si]:
                     continue
 
-                query = wp.bvh_query_ray(bvh_particles_id, ray_origin_world, ray_dir_world, group_root)
-                si = wp.int32(0)
+                hit_dist, _normal = raycast.ray_intersect_particle_sphere(
+                    ray_origin_world,
+                    ray_dir_world,
+                    particles_position[si],
+                    particles_radius[si],
+                )
 
-                while wp.bvh_query_next(query, si, max_dist):
-                    if topology_particle_mask[si]:
-                        continue
-
-                    hit_dist, _normal = raycast.ray_intersect_particle_sphere(
-                        ray_origin_world,
-                        ray_dir_world,
-                        particles_position[si],
-                        particles_radius[si],
-                    )
-
-                    if hit_dist > -1.0 and hit_dist < max_dist:
-                        return True
+                if hit_dist > -1.0 and hit_dist < max_dist:
+                    return True
 
         return False
 
@@ -455,23 +464,25 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
     ) -> wp.bool:
-        if triangle_mesh_id:
-            # Triangle mesh is in world space; its local frame is the world frame (see
-            # closest_hit_triangle_mesh). Shadow rays only need any hit within ``max_dist``.
-            for i in range(int(wp.static(2 if config.enable_global_world else 1))):
-                group_root = get_group_roots(triangle_mesh_group_roots, world_index, i)
-                if group_root < 0:
-                    continue
+        if not triangle_mesh_id:
+            return False
 
-                hit_dist = raycast.ray_intersect_mesh_anyhit(
-                    ray_origin_world,
-                    ray_dir_world,
-                    triangle_mesh_id,
-                    max_dist,
-                    group_root,
-                )
-                if hit_dist >= 0.0:
-                    return True
+        # Triangle mesh is in world space; its local frame is the world frame (see
+        # closest_hit_triangle_mesh). Shadow rays only need any hit within ``max_dist``.
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            group_root = get_group_roots(triangle_mesh_group_roots, world_index, i)
+            if group_root < 0:
+                continue
+
+            hit_dist = raycast.ray_intersect_mesh_anyhit(
+                ray_origin_world,
+                ray_dir_world,
+                triangle_mesh_id,
+                max_dist,
+                group_root,
+            )
+            if hit_dist >= 0.0:
+                return True
         return False
 
     if optix is not None:

@@ -395,6 +395,28 @@ def intersect_rays(
     )
 
 
+@wp.func
+def _hit_normal(
+    shape: int,
+    face: int,
+    shape_transforms: wp.array[wp.transform],
+    shape_types: wp.array[wp.int32],
+    shape_sizes: wp.array[wp.vec3],
+    shape_source_ptr: wp.array[wp.handle],
+    origin: wp.vec3,
+    direction: wp.vec3,
+) -> wp.vec3:
+    transform = shape_transforms[shape]
+    size = shape_sizes[shape]
+
+    if shape_types[shape] == GeoType.MESH:
+        face_normal = wp.mesh_eval_face_normal(shape_source_ptr[shape], face)
+        return wp.normalize(wp.transform_vector(transform, raycast.safe_div_vec3(face_normal, size)))
+
+    _distance, normal = raycast.ray_intersect_shape(transform, size, shape_types[shape], origin, direction, False)
+    return normal
+
+
 def _create_ray_pipeline(
     shapes: OptixShapes,
     enable_global_world: bool,
@@ -403,12 +425,14 @@ def _create_ray_pipeline(
     write_normal: bool,
     fast_math: bool,
 ) -> wo.Pipeline:
-    grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
     # Warp retains kernel closures. Capture only the constants needed for traversal.
+    grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
     global_planes = shapes.planes
     planes_per_world = shapes.world_planes.shape[1]
-    has_instances = shapes.has_instances
-    traversal_count = 2 if enable_global_world and shapes.has_global_instances else 1
+
+    traversal_count = 0
+    if shapes.has_instances:
+        traversal_count = 2 if enable_global_world and shapes.has_global_instances else 1
 
     @wp.func
     def nearest_plane(
@@ -419,14 +443,14 @@ def _create_ray_pipeline(
         direction: wp.vec3,
         distance: float,
         shape: int,
-        normal: wp.vec3,
-    ) -> tuple[float, int, wp.vec3]:
-        plane_distance, plane_normal = raycast.ray_intersect_shape(
+    ) -> tuple[float, int]:
+        plane_distance, _normal = raycast.ray_intersect_shape_no_normal(
             shape_transforms[si], shape_sizes[si], GeoType.PLANE, origin, direction, False
         )
         if plane_distance >= 0.0 and plane_distance < distance:
-            return plane_distance, si, plane_normal
-        return distance, shape, normal
+            return plane_distance, si
+
+        return distance, shape
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def intersect(
@@ -443,62 +467,56 @@ def _create_ray_pipeline(
         out_shape_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
-        tid = wp.tid()
-        origin = ray_origins[tid]
-        direction = ray_directions[tid]
+        ray = wp.tid()
+        origin = ray_origins[ray]
+        direction = ray_directions[ray]
+        world = ray_worlds[ray]
+
         distance = float(wp.static(raycast.MAXVAL))
         shape = int(-1)
-        normal = wp.vec3(0.0)
+        face = int(-1)
+
         # Planes first: a nearer hit shortens the traversals.
-        if wp.static(enable_global_world) or ray_worlds[tid] < 0:
+        if wp.static(enable_global_world) or world < 0:
             for p in range(wp.static(len(global_planes))):
-                distance, shape, normal = nearest_plane(
-                    wp.static(global_planes[p]),
-                    shape_transforms,
-                    shape_sizes,
-                    origin,
-                    direction,
-                    distance,
-                    shape,
-                    normal,
-                )
-        if ray_worlds[tid] >= 0:
+                si = wp.static(global_planes[p])
+                distance, shape = nearest_plane(si, shape_transforms, shape_sizes, origin, direction, distance, shape)
+
+        if world >= 0:
             for p in range(wp.static(planes_per_world)):
-                si = world_planes[ray_worlds[tid], p]
+                si = world_planes[world, p]
                 if si >= 0:
-                    distance, shape, normal = nearest_plane(
-                        si, shape_transforms, shape_sizes, origin, direction, distance, shape, normal
+                    distance, shape = nearest_plane(
+                        si, shape_transforms, shape_sizes, origin, direction, distance, shape
                     )
+
+        # Then the cell of the ray's own world, and the cell of the global world.
         for i in range(wp.static(traversal_count)):
-            world = wp.where(i == 1 or ray_worlds[tid] < 0, wp.static(world_count), ray_worlds[tid])
             interval = ray_interval(origin, direction, wp.static(extent), distance)
-            if wp.static(has_instances) and interval[1] >= interval[0]:
-                packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
-                query = wo.accel_query_ray(handle, packed_origin, direction, interval[1], interval[0])
-                if query.result and query.t < distance:
-                    shape = int(query.instance_id)
-                    distance = query.t
-                    if wp.static(write_normal):
-                        if shape_types[shape] == GeoType.MESH:
-                            local_normal = raycast.safe_div_vec3(
-                                wp.mesh_eval_face_normal(shape_source_ptr[shape], int(query.primitive_index)),
-                                shape_sizes[shape],
-                            )
-                            normal = wp.normalize(wp.transform_vector(shape_transforms[shape], local_normal))
-                        else:
-                            _t, normal = raycast.ray_intersect_shape(
-                                shape_transforms[shape],
-                                shape_sizes[shape],
-                                shape_types[shape],
-                                origin,
-                                direction,
-                                False,
-                            )
+            if interval[1] < interval[0]:
+                continue
+
+            cell = wp.where(i == 1 or world < 0, wp.static(world_count), world)
+            cell_origin = origin + world_offset(cell, wp.static(grid), wp.static(extent))
+
+            query = wo.accel_query_ray(handle, cell_origin, direction, interval[1], interval[0])
+            if query.result and query.t < distance:
+                distance = query.t
+                shape = int(query.instance_id)
+                face = int(query.primitive_index)
+
         if wp.static(write_dist):
-            out_dist[tid] = wp.where(shape < 0, -1.0, distance)
+            out_dist[ray] = wp.where(shape < 0, -1.0, distance)
+
         if wp.static(write_shape_id):
-            out_shape_id[tid] = shape
+            out_shape_id[ray] = shape
+
         if wp.static(write_normal):
-            out_normal[tid] = normal
+            normal = wp.vec3(0.0)
+            if shape >= 0:
+                normal = _hit_normal(
+                    shape, face, shape_transforms, shape_types, shape_sizes, shape_source_ptr, origin, direction
+                )
+            out_normal[ray] = normal
 
     return create_pipeline(shapes, intersect)

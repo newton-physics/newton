@@ -28,8 +28,12 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
     # Warp retains kernel closures. Capture only the constants needed for traversal.
     global_planes = shapes.planes
     planes_per_world = shapes.world_planes.shape[1]
-    has_instances = shapes.has_instances
-    traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
+
+    traversal_count = 0
+    if shapes.has_instances:
+        traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
+
+    ray_flags = int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES) if config.enable_backface_culling else 0
 
     @wp.func
     def plane_hit(
@@ -58,6 +62,40 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
         return hit
 
     @wp.func
+    def mesh_normal(
+        hit: raytrace.ClosestHit,
+        si: int,
+        shape_sizes: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_source_ptr: wp.array[wp.handle],
+        shape_mesh_data_ids: wp.array[wp.int32],
+        mesh_data: wp.array[MeshData],
+    ) -> wp.vec3f:
+        mesh = shape_source_ptr[si]
+        mesh_data_id = shape_mesh_data_ids[si]
+
+        smooth = False
+        if mesh_data_id > -1:
+            smooth = mesh_data[mesh_data_id].normals.shape[0] > 0
+
+        # Vertex normals replace the face normal, so only compute it without them.
+        normal = wp.vec3f(0.0)
+        if not smooth:
+            normal = raycast.safe_div_vec3(wp.mesh_eval_face_normal(mesh, hit.face_idx), shape_sizes[si])
+
+        return raytrace._mesh_hit_normal(
+            shape_transforms[si],
+            shape_sizes[si],
+            mesh,
+            mesh_data_id,
+            mesh_data,
+            normal,
+            hit.face_idx,
+            hit.bary_u,
+            hit.bary_v,
+        )
+
+    @wp.func
     def closest_hit_shape(
         hit: raytrace.ClosestHit,
         bvh_shapes_size: wp.int32,
@@ -80,56 +118,52 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
         if wp.static(config.enable_global_world):
             for p in range(wp.static(len(global_planes))):
                 hit = plane_hit(hit, wp.static(global_planes[p]), shape_sizes, shape_transforms, origin, direction)
+
         for p in range(wp.static(planes_per_world)):
             si = world_planes[world_index * wp.static(planes_per_world) + p]
             if si >= 0:
                 hit = plane_hit(hit, si, shape_sizes, shape_transforms, origin, direction)
+
+        # Then the cell of the ray's own world, and the cell of the global world.
         for i in range(wp.static(traversal_count)):
-            world = wp.where(i == 1, wp.static(world_count), world_index)
             interval = ray_interval(origin, direction, wp.static(extent), hit.distance)
-            if wp.static(has_instances) and interval[1] >= interval[0]:
-                packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
-                flags = wp.uint32(0)
-                if wp.static(config.enable_backface_culling):
-                    flags = wp.uint32(wp.static(int(wo.RayFlags.CULL_BACK_FACING_TRIANGLES)))
-                query = wo.accel_query_ray(shapes_id, packed_origin, direction, interval[1], interval[0], 255, flags)
-                if query.result:
-                    if query.t < hit.distance:
-                        si = int(query.instance_id)
-                        hit.distance = query.t
-                        hit.shape_index = wp.uint32(si)
-                        if shape_types[si] == GeoType.MESH:
-                            mesh = shape_source_ptr[si]
-                            face = int(query.primitive_index)
-                            u = 1.0 - query.u - query.v
-                            v = query.u
-                            mesh_data_id = shape_mesh_data_ids[si]
-                            smooth = False
-                            if mesh_data_id > -1:
-                                smooth = mesh_data[mesh_data_id].normals.shape[0] > 0
-                            # Vertex normals replace the face normal, so only compute it without them.
-                            normal = wp.vec3f(0.0)
-                            if not smooth:
-                                normal = raycast.safe_div_vec3(wp.mesh_eval_face_normal(mesh, face), shape_sizes[si])
-                            hit.normal = raytrace._mesh_hit_normal(
-                                shape_transforms[si], shape_sizes[si], mesh, mesh_data_id, mesh_data, normal, face, u, v
-                            )
-                            hit.bary_u = u
-                            hit.bary_v = v
-                            hit.face_idx = face
-                        else:
-                            _distance, normal = raycast.ray_intersect_shape(
-                                shape_transforms[si],
-                                shape_sizes[si],
-                                shape_types[si],
-                                origin,
-                                direction,
-                                wp.static(config.enable_backface_culling),
-                            )
-                            hit.normal = normal
-                            hit.bary_u = 0.0
-                            hit.bary_v = 0.0
-                            hit.face_idx = -1
+            if interval[1] < interval[0]:
+                continue
+
+            cell = wp.where(i == 1, wp.static(world_count), world_index)
+            cell_origin = origin + world_offset(cell, wp.static(grid), wp.static(extent))
+
+            query = wo.accel_query_ray(
+                shapes_id, cell_origin, direction, interval[1], interval[0], 255, wp.uint32(wp.static(ray_flags))
+            )
+            if not query.result or query.t >= hit.distance:
+                continue
+
+            si = int(query.instance_id)
+            hit.distance = query.t
+            hit.shape_index = wp.uint32(si)
+
+            if shape_types[si] == GeoType.MESH:
+                hit.bary_u = 1.0 - query.u - query.v
+                hit.bary_v = query.u
+                hit.face_idx = int(query.primitive_index)
+                hit.normal = mesh_normal(
+                    hit, si, shape_sizes, shape_transforms, shape_source_ptr, shape_mesh_data_ids, mesh_data
+                )
+            else:
+                hit.bary_u = 0.0
+                hit.bary_v = 0.0
+                hit.face_idx = -1
+                _distance, normal = raycast.ray_intersect_shape(
+                    shape_transforms[si],
+                    shape_sizes[si],
+                    shape_types[si],
+                    origin,
+                    direction,
+                    wp.static(config.enable_backface_culling),
+                )
+                hit.normal = normal
+
         return hit
 
     return closest_hit_shape
@@ -141,8 +175,10 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
     grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
     global_planes = shapes.planes
     planes_per_world = shapes.world_planes.shape[1]
-    has_instances = shapes.has_instances
-    traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
+
+    traversal_count = 0
+    if shapes.has_instances:
+        traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
 
     @wp.func
     def plane_blocks(
@@ -180,22 +216,26 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
     ) -> wp.bool:
         if wp.static(config.enable_global_world):
             for p in range(wp.static(len(global_planes))):
-                if plane_blocks(
-                    wp.static(global_planes[p]), shape_sizes, shape_transforms, origin, direction, max_dist
-                ):
-                    return True
-        for p in range(wp.static(planes_per_world)):
-            si = world_planes[world_index * wp.static(planes_per_world) + p]
-            if si >= 0:
+                si = wp.static(global_planes[p])
                 if plane_blocks(si, shape_sizes, shape_transforms, origin, direction, max_dist):
                     return True
+
+        for p in range(wp.static(planes_per_world)):
+            si = world_planes[world_index * wp.static(planes_per_world) + p]
+            if si >= 0 and plane_blocks(si, shape_sizes, shape_transforms, origin, direction, max_dist):
+                return True
+
         for i in range(wp.static(traversal_count)):
-            world = wp.where(i == 1, wp.static(world_count), world_index)
             interval = ray_interval(origin, direction, wp.static(extent), max_dist)
-            if wp.static(has_instances) and interval[1] >= interval[0]:
-                packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
-                if wo.accel_query_ray_anyhit(shapes_id, packed_origin, direction, interval[1], interval[0], 255):
-                    return True
+            if interval[1] < interval[0]:
+                continue
+
+            cell = wp.where(i == 1, wp.static(world_count), world_index)
+            cell_origin = origin + world_offset(cell, wp.static(grid), wp.static(extent))
+
+            if wo.accel_query_ray_anyhit(shapes_id, cell_origin, direction, interval[1], interval[0], 255):
+                return True
+
         return False
 
     return first_hit_shape

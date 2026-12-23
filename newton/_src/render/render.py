@@ -371,106 +371,105 @@ def create_kernel(
         result.color = wp.vec3f(0.0)
 
         closest_hit = trace.closest_hit
-        is_gaussian = wp.bool(False)
-        if wp.static(state.num_gaussians > 0):
-            if closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
-                if shape_types[closest_hit.shape_index] == GeoType.GAUSSIAN:
-                    is_gaussian = wp.bool(True)
 
-        albedo_color = wp.vec3f(0.0)
+        # Gaussians bring their own color.
+        if wp.static(state.num_gaussians > 0) and closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
+            if shape_types[closest_hit.shape_index] == GeoType.GAUSSIAN:
+                result.color = closest_hit.color
+                return result
+
         hit_point = trace.ray_origin_world + trace.ray_dir_world * closest_hit.distance
-        if not is_gaussian:
-            albedo_color = wp.vec3f(1.0)
-            if closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
-                albedo_color = srgb_to_linear_wp(shape_colors[closest_hit.shape_index])
-            elif closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID:
-                if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_colors.shape[0]:
-                    albedo_color = srgb_to_linear_wp(triangle_colors[closest_hit.face_idx])
 
-            if (
-                wp.static(config.enable_textures and state.has_shape_textures)
-                and closest_hit.shape_index < raytrace.MAX_SHAPE_ID
-            ):
-                texture_index = shape_texture_ids[closest_hit.shape_index]
-                if texture_index > -1:
-                    tex_color = sample_texture(
-                        shape_types[closest_hit.shape_index],
-                        shape_transforms[closest_hit.shape_index],
-                        texture_data,
-                        texture_index,
-                        shape_source_ptr[closest_hit.shape_index],
-                        mesh_data,
-                        shape_mesh_data_ids[closest_hit.shape_index],
-                        hit_point,
-                        closest_hit.normal,
+        albedo_color = wp.vec3f(1.0)
+        if closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
+            albedo_color = srgb_to_linear_wp(shape_colors[closest_hit.shape_index])
+        elif closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID:
+            if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_colors.shape[0]:
+                albedo_color = srgb_to_linear_wp(triangle_colors[closest_hit.face_idx])
+
+        if (
+            wp.static(config.enable_textures and state.has_shape_textures)
+            and closest_hit.shape_index < raytrace.MAX_SHAPE_ID
+        ):
+            texture_index = shape_texture_ids[closest_hit.shape_index]
+            if texture_index > -1:
+                tex_color = sample_texture(
+                    shape_types[closest_hit.shape_index],
+                    shape_transforms[closest_hit.shape_index],
+                    texture_data,
+                    texture_index,
+                    shape_source_ptr[closest_hit.shape_index],
+                    mesh_data,
+                    shape_mesh_data_ids[closest_hit.shape_index],
+                    hit_point,
+                    closest_hit.normal,
+                    closest_hit.bary_u,
+                    closest_hit.bary_v,
+                    closest_hit.face_idx,
+                )
+                albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
+        elif (
+            wp.static(config.enable_textures and state.has_triangle_mesh_textures)
+            and closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID
+        ):
+            if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_mesh_texture_ids.shape[0]:
+                texture_index = triangle_mesh_texture_ids[closest_hit.face_idx]
+                if texture_index >= 0 and texture_index < texture_data.shape[0] and triangle_mesh_uvs.shape[0] > 0:
+                    tex_color = textures.sample_texture_mesh_uvs(
                         closest_hit.bary_u,
                         closest_hit.bary_v,
                         closest_hit.face_idx,
+                        triangle_mesh_id,
+                        triangle_mesh_uvs,
+                        texture_data[texture_index],
                     )
                     albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
-            elif (
-                wp.static(config.enable_textures and state.has_triangle_mesh_textures)
-                and closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID
-            ):
-                if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_mesh_texture_ids.shape[0]:
-                    texture_index = triangle_mesh_texture_ids[closest_hit.face_idx]
-                    if texture_index >= 0 and texture_index < texture_data.shape[0] and triangle_mesh_uvs.shape[0] > 0:
-                        tex_color = textures.sample_texture_mesh_uvs(
-                            closest_hit.bary_u,
-                            closest_hit.bary_v,
-                            closest_hit.face_idx,
-                            triangle_mesh_id,
-                            triangle_mesh_uvs,
-                            texture_data[texture_index],
-                        )
-                        albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
 
         result.albedo = albedo_color
         if not wp.static(state.render_color) and not wp.static(state.render_hdr_color):
             return result
 
         shaded_color = closest_hit.color
-        if not is_gaussian:
-            if wp.static(config.enable_ambient_lighting):
-                # ambient_lighting holds (sky radiance, ground radiance, up vector).
-                sky = ambient_lighting[0]
-                ground = ambient_lighting[1]
-                up = ambient_lighting[2]
-                len_n = wp.length(closest_hit.normal)
-                n = closest_hit.normal if len_n > 0.0 else up
-                n = wp.normalize(n)
-                hemispheric = 0.5 * (wp.dot(n, up) + 1.0)
-                ambient_color = sky * hemispheric + ground * (1.0 - hemispheric)
-                shaded_color = wp.cw_mul(albedo_color, ambient_color)
+        if wp.static(config.enable_ambient_lighting):
+            # ambient_lighting holds (sky radiance, ground radiance, up vector).
+            sky = ambient_lighting[0]
+            ground = ambient_lighting[1]
+            up = ambient_lighting[2]
+            len_n = wp.length(closest_hit.normal)
+            n = closest_hit.normal if len_n > 0.0 else up
+            n = wp.normalize(n)
+            hemispheric = 0.5 * (wp.dot(n, up) + 1.0)
+            ambient_color = sky * hemispheric + ground * (1.0 - hemispheric)
+            shaded_color = wp.cw_mul(albedo_color, ambient_color)
 
-            for light_index in range(light_count):
-                light_contribution = compute_lighting(
-                    world_index,
-                    bvh_shapes_size,
-                    bvh_shapes_id,
-                    bvh_shapes_group_roots,
-                    bvh_particles_size,
-                    bvh_particles_id,
-                    bvh_particles_group_roots,
-                    shape_enabled,
-                    shape_types,
-                    shape_sizes,
-                    shape_transforms,
-                    shape_source_ptr,
-                    light_active[light_index],
-                    light_type[light_index],
-                    light_cast_shadow[light_index],
-                    light_positions[light_index],
-                    light_orientations[light_index],
-                    particles_position,
-                    particles_radius,
-                    topology_particle_mask,
-                    triangle_mesh_id,
-                    triangle_mesh_group_roots,
-                    closest_hit.normal,
-                    hit_point,
-                )
-                shaded_color = shaded_color + wp.cw_mul(albedo_color, light_colors[light_index]) * light_contribution
+        for light_index in range(light_count):
+            light_contribution = compute_lighting(
+                world_index,
+                bvh_shapes_size,
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                bvh_particles_size,
+                bvh_particles_id,
+                bvh_particles_group_roots,
+                shape_enabled,
+                shape_types,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                light_active[light_index],
+                light_type[light_index],
+                light_cast_shadow[light_index],
+                light_positions[light_index],
+                light_orientations[light_index],
+                particles_position,
+                particles_radius,
+                topology_particle_mask,
+                triangle_mesh_id,
+                triangle_mesh_group_roots,
+                closest_hit.normal,
+                hit_point,
+            )
+            shaded_color = shaded_color + wp.cw_mul(albedo_color, light_colors[light_index]) * light_contribution
 
         result.color = shaded_color
         return result
@@ -920,6 +919,7 @@ def create_kernel(
             color_sum = wp.vec3f(0.0)
             albedo_sum = wp.vec3f(0.0)
 
+            slot_count = wp.int32(0)
             slot_shape = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.uint32)
             slot_shape_sub_index = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.int32)
             slot_color = wp.matrix(shape=(_MSAA_SURFACE_SLOTS, 3), dtype=wp.float32)
@@ -983,83 +983,75 @@ def create_kernel(
                     nearest.normal = trace.closest_hit.normal
                     nearest.shape_index = trace.closest_hit.shape_index
 
-                if wp.static(state.render_color or state.render_albedo or state.render_hdr_color):
-                    surface_id = trace.closest_hit.shape_index
-                    shape_sub_index = wp.int32(-1)
-                    if surface_id == raytrace.PARTICLES_SHAPE_ID or surface_id == raytrace.TRIANGLE_MESH_SHAPE_ID:
-                        shape_sub_index = trace.closest_hit.face_idx
-                    sample_color = wp.vec3f(0.0)
-                    sample_albedo = wp.vec3f(0.0)
-                    found = wp.bool(False)
-                    # Sentinel shape IDs need a particle or face index to distinguish hits.
-                    if surface_id < raytrace.MAX_SHAPE_ID or shape_sub_index >= 0:
-                        for slot in range(_MSAA_SURFACE_SLOTS):
-                            if (
-                                not found
-                                and slot_shape[slot] == surface_id
-                                and slot_shape_sub_index[slot] == shape_sub_index
-                            ):
-                                sample_color = wp.vec3f(slot_color[slot, 0], slot_color[slot, 1], slot_color[slot, 2])
-                                sample_albedo = wp.vec3f(
-                                    slot_albedo[slot, 0], slot_albedo[slot, 1], slot_albedo[slot, 2]
-                                )
-                                found = wp.bool(True)
+                if not wp.static(state.render_color or state.render_albedo or state.render_hdr_color):
+                    continue
 
-                    if not found:
-                        shade = shade_trace(
-                            trace,
-                            world_index,
-                            light_count,
-                            bvh_shapes_size,
-                            bvh_shapes_id,
-                            bvh_shapes_group_roots,
-                            shape_enabled,
-                            shape_types,
-                            shape_sizes,
-                            shape_colors,
-                            shape_transforms,
-                            shape_source_ptr,
-                            shape_texture_ids,
-                            shape_mesh_data_ids,
-                            bvh_particles_size,
-                            bvh_particles_id,
-                            bvh_particles_group_roots,
-                            particles_position,
-                            particles_radius,
-                            topology_particle_mask,
-                            triangle_mesh_id,
-                            triangle_mesh_group_roots,
-                            triangle_colors,
-                            triangle_mesh_uvs,
-                            triangle_mesh_texture_ids,
-                            mesh_data,
-                            texture_data,
-                            light_active,
-                            light_type,
-                            light_cast_shadow,
-                            light_positions,
-                            light_orientations,
-                            light_colors,
-                            ambient_lighting,
-                        )
-                        sample_color = shade.color
-                        sample_albedo = shade.albedo
-                        if surface_id < raytrace.MAX_SHAPE_ID or shape_sub_index >= 0:
-                            inserted = wp.bool(False)
-                            for slot in range(_MSAA_SURFACE_SLOTS):
-                                if not inserted and slot_shape[slot] == raytrace.NO_HIT_SHAPE_ID:
-                                    slot_shape[slot] = surface_id
-                                    slot_shape_sub_index[slot] = shape_sub_index
-                                    slot_color[slot, 0] = sample_color[0]
-                                    slot_color[slot, 1] = sample_color[1]
-                                    slot_color[slot, 2] = sample_color[2]
-                                    slot_albedo[slot, 0] = sample_albedo[0]
-                                    slot_albedo[slot, 1] = sample_albedo[1]
-                                    slot_albedo[slot, 2] = sample_albedo[2]
-                                    inserted = wp.bool(True)
+                surface_id = trace.closest_hit.shape_index
+                shape_sub_index = wp.int32(-1)
+                if surface_id == raytrace.PARTICLES_SHAPE_ID or surface_id == raytrace.TRIANGLE_MESH_SHAPE_ID:
+                    shape_sub_index = trace.closest_hit.face_idx
 
-                    color_sum += sample_color
-                    albedo_sum += sample_albedo
+                # Reuse the shading of a surface that an earlier sample hit.
+                found = wp.bool(False)
+                for slot in range(_MSAA_SURFACE_SLOTS):
+                    if slot_shape[slot] == surface_id and slot_shape_sub_index[slot] == shape_sub_index:
+                        color_sum += slot_color[slot]
+                        albedo_sum += slot_albedo[slot]
+                        found = wp.bool(True)
+
+                if found:
+                    continue
+
+                shade = shade_trace(
+                    trace,
+                    world_index,
+                    light_count,
+                    bvh_shapes_size,
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    shape_enabled,
+                    shape_types,
+                    shape_sizes,
+                    shape_colors,
+                    shape_transforms,
+                    shape_source_ptr,
+                    shape_texture_ids,
+                    shape_mesh_data_ids,
+                    bvh_particles_size,
+                    bvh_particles_id,
+                    bvh_particles_group_roots,
+                    particles_position,
+                    particles_radius,
+                    topology_particle_mask,
+                    triangle_mesh_id,
+                    triangle_mesh_group_roots,
+                    triangle_colors,
+                    triangle_mesh_uvs,
+                    triangle_mesh_texture_ids,
+                    mesh_data,
+                    texture_data,
+                    light_active,
+                    light_type,
+                    light_cast_shadow,
+                    light_positions,
+                    light_orientations,
+                    light_colors,
+                    ambient_lighting,
+                )
+                color_sum += shade.color
+                albedo_sum += shade.albedo
+
+                # Sentinel shape IDs need a particle or face index to distinguish hits.
+                if surface_id < raytrace.MAX_SHAPE_ID or shape_sub_index >= 0:
+                    # A loop, since constant slot indices are faster with Warp than slot_count.
+                    for slot in range(_MSAA_SURFACE_SLOTS):
+                        if slot == slot_count:
+                            slot_shape[slot] = surface_id
+                            slot_shape_sub_index[slot] = shape_sub_index
+                            slot_color[slot] = shade.color
+                            slot_albedo[slot] = shade.albedo
+
+                    slot_count += 1
 
             nearest.hit = hit_count > 0
             hits = float(hit_count)
