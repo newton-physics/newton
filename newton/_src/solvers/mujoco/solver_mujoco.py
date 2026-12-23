@@ -46,6 +46,7 @@ from ...utils import topological_sort
 from ...utils.benchmark import event_scope
 from ...utils.deprecation import warn_deprecation
 from ...utils.import_utils import string_to_warp
+from ...utils.mesh import _scale_mirrors
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
 from ..solver import SolverBase
 from . import dcmotor, flex, kernels, speculative
@@ -9155,6 +9156,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if mesh_export is None:
                 vertices = mesh_src.vertices * size
                 indices = mesh_src.indices.flatten()
+                if _scale_mirrors(size) and indices.size >= 3:
+                    indices = indices.reshape(-1, 3)[:, [0, 2, 1]].flatten()
                 maxhullvert = mesh_src.maxhullvert
                 extent_axis = vertices.max(axis=0) - vertices.min(axis=0)
                 is_planar = _mujoco_mesh_vertices_are_planar(vertices, extent_axis)
@@ -9267,10 +9270,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         "quat": quat_to_mjc(st[3:]),
                     }
 
-                    size = shape_size[shape]
+                    size = (
+                        np.abs(shape_size[shape]) if stype in (GeoType.MESH, GeoType.CONVEX_MESH) else shape_size[shape]
+                    )
                     # Ensure size is valid for the site type
                     if np.any(size > 0.0):
                         nonzero = size[size > 0.0][0]
+                        size = size.copy()
                         size[size == 0.0] = nonzero
                         site_params["size"] = size
                     else:
@@ -9323,10 +9329,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     geom_params["meshname"] = add_mesh_asset(shape)
                 geom_params["pos"] = pos
                 geom_params["quat"] = quat
-                size = shape_size[shape]
+                size = np.abs(shape_size[shape]) if stype in (GeoType.MESH, GeoType.CONVEX_MESH) else shape_size[shape]
                 if np.any(size > 0.0):
                     # duplicate nonzero entries at places where size is 0
                     nonzero = size[size > 0.0][0]
+                    size = size.copy()
                     size[size == 0.0] = nonzero
                     geom_params["size"] = size
                 else:
