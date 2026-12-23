@@ -165,6 +165,7 @@ def _compute_edge_bending_data(
         )
         / 2.0
     )
+    edge_area[edge_area == 0.0] = 1.0  # Collapsed edges have zero weights but still need a nonzero divisor.
 
     def cot2d(a, b, c):
         ba = b - a
@@ -172,7 +173,7 @@ def _compute_edge_bending_data(
         dot_a = dot(ba, ca)
         scale_a = np.sqrt(dot(ba, ba) * dot(ca, ca))
         cross_a = np.maximum(np.abs(cross2d(ba, ca)), eps * scale_a)
-        return dot_a / cross_a
+        return np.divide(dot_a, cross_a, out=np.zeros_like(cross_a), where=cross_a > 0.0)
 
     cot1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0)
     cot2 = cot2d(panel_x3_f1, panel_x4_f1, panel_x2_f1)
