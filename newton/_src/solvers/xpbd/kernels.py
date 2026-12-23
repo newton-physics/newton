@@ -980,13 +980,18 @@ def _implicit_joint_damping(
 _DAMPING_WEIGHT_SCALE = 0.01
 # Bounds the inverse-mass scale of nearly undamped joints.
 _DAMPING_WEIGHT_MIN = 1.0e-6
+# Cap on damping coefficients, far above where the damped rates saturate, so that products with the inverse inertia of
+# a tiny body cannot overflow float32.
+_DAMPING_MAX = 1.0e20
 
 
 @wp.func
 def _damping_weight(d_lin: float, d_ang: float, inv_mass: float, inv_inertia: wp.mat33, r: wp.vec3, dt: float) -> float:
     """Weight in [0, 1) of a joint's damping on one body, going smoothly to zero with the damping."""
     inv_i = wp.trace(inv_inertia)
-    x = dt * (d_lin * (inv_mass + wp.length_sq(r) * inv_i) + d_ang * inv_i)
+    d_l = wp.min(d_lin, _DAMPING_MAX)
+    d_a = wp.min(d_ang, _DAMPING_MAX)
+    x = dt * (d_l * (inv_mass + wp.length_sq(r) * inv_i) + d_a * inv_i)
     return x / (x + _DAMPING_WEIGHT_SCALE)
 
 
@@ -1250,8 +1255,8 @@ def apply_joint_damping(
         G,
         L * (v_c - v_p + dv_c - dv_p),
         G * (w_c - w_p + dw_c - dw_p),
-        d_lin,
-        d_ang,
+        wp.min(d_lin, wp.vec3(_DAMPING_MAX)),
+        wp.min(d_ang, wp.vec3(_DAMPING_MAX)),
         n_c * inv_m_c + n_p * inv_m_p,
         n_c * inv_inertia_c,
         r_c,

@@ -588,6 +588,37 @@ def test_xpbd_undamped_joint_does_not_change_damping(test: TestJointDamping, dev
     np.testing.assert_allclose(simulate(True), simulate(False), rtol=1.0e-3, atol=1.0e-6)
 
 
+def test_xpbd_huge_joint_damping_stays_finite(test: TestJointDamping, device):
+    """Damping whose product with a tiny body's inverse inertia overflows float32 acts like merely stiff damping."""
+    results = {}
+    for damping in (1.0e10, 1.0e29, 1.0e35):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        bodies = [
+            builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+            for inertia in (1.0e-9, 1.0e-9, 1.0)
+        ]
+        joints = [
+            builder.add_joint_ball(parent=-1, child=bodies[0]),
+            builder.add_joint_ball(parent=bodies[0], child=bodies[1], damping=damping),
+            builder.add_joint_ball(parent=bodies[0], child=bodies[2], damping=3.0),
+        ]
+        builder.add_articulation(joints)
+        builder.joint_qd[:] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverXPBD(model, angular_damping=0.0)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        for _ in range(2):
+            solver.step(state_0, state_1, control, None, 0.01)
+            state_0, state_1 = state_1, state_0
+        results[damping] = state_0.body_qd.numpy()
+
+    test.assertTrue(np.isfinite(results[1.0e10]).all())
+    for damping in (1.0e29, 1.0e35):
+        with test.subTest(damping=damping):
+            np.testing.assert_allclose(results[damping], results[1.0e10], atol=1.0e-4)
+
+
 def test_xpbd_tiny_neighbor_damping_is_continuous(test: TestJointDamping, device):
     """Raising a neighboring joint's damping from zero to a tiny value barely changes a damped hinge."""
 
@@ -848,6 +879,14 @@ for device in devices:
         TestJointDamping,
         "test_add_joint_ball_sets_passive_damping",
         test_add_joint_ball_sets_passive_damping,
+        devices=[device],
+    )
+
+for device in devices:
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_huge_joint_damping_stays_finite",
+        test_xpbd_huge_joint_damping_stays_finite,
         devices=[device],
     )
 
