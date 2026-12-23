@@ -400,11 +400,14 @@ The first release deliberately supports a narrow, predictable set of inputs:
   authored on either endpoint. An articulation endpoint is the prim carrying
   ``PhysicsArticulationRootAPI``, whether that is the root joint, an ancestor or the root body;
   when that prim is also a collider or body, the whole articulation is filtered. To filter only
-  the root link, author the relationship on its collider instead. Plain ``Xform`` containers are
-  not expanded; use a ``UsdPhysicsCollisionGroup`` to filter a subtree. Pairs naming a cloth or
-  volume deformable warn and are not lowered (they are particles, not shapes), as do pairs
-  whose endpoint is missing, outside the imported ``root_path``, or produced no collision
-  participant; one warning per source prim names its skipped targets.
+  the root link, author the relationship on a root-link collider that does not carry
+  ``PhysicsArticulationRootAPI``. When the root link's collider is the articulation root prim
+  itself, first move ``PhysicsArticulationRootAPI`` to an ancestor or move the collision geometry
+  to a child prim. Plain ``Xform`` containers are not expanded; use a ``UsdPhysicsCollisionGroup``
+  to filter a subtree. Pairs naming a cloth or volume deformable warn and are not lowered (they
+  are particles, not shapes), as do pairs whose endpoint is missing, outside the imported
+  ``root_path``, or produced no collision participant; one warning per source prim names its
+  skipped targets.
 * ``UsdPhysicsCollisionGroup`` membership is **not** applied to deformables; deformable
   collision filtering is per-pair only (the standard ``physics:filteredPairs`` and
   ``PhysicsElementCollisionFilter`` support above).

@@ -563,6 +563,31 @@ class TestImportUsdFilteredPairs(unittest.TestCase):
                 pairs = builder.shape_collision_filter_pairs
                 self.assertEqual(len(pairs), len(set(pairs)))
 
+    def test_collocated_root_migration_keeps_one_shape(self):
+        """The documented migrations for a root that is also a collider filter only the root link."""
+
+        def move_root_api_to_ancestor(stage):
+            from pxr import UsdPhysics
+
+            stage.GetPrimAtPath("/World/A").RemoveAPI(UsdPhysics.ArticulationRootAPI)
+            UsdPhysics.ArticulationRootAPI.Apply(stage.GetPrimAtPath("/World"))
+            return "/World/A"
+
+        def move_collider_to_child(stage):
+            from pxr import UsdPhysics
+
+            stage.GetPrimAtPath("/World/A").RemoveAPI(UsdPhysics.CollisionAPI)
+            _cube(stage, "/World/A/collider", (0.0, 0.0, 0.0))
+            return "/World/A/collider"
+
+        for migrate in (move_root_api_to_ancestor, move_collider_to_child):
+            with self.subTest(migrate.__name__):
+                stage = _floating_stage()
+                collider = migrate(stage)
+                baseline = _label_pairs(_import(stage))
+                _filter(stage.GetPrimAtPath(collider), "/World/C")
+                self.assertEqual(_label_pairs(_import(stage)) - baseline, {(collider, "/World/C")})
+
     def test_collider_endpoint_stays_one_shape(self):
         """A collider that is not an articulation root filters only itself."""
         baseline = _label_pairs(_import(_floating_stage()))
