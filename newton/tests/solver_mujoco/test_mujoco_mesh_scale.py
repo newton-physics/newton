@@ -43,6 +43,7 @@ def _wedge_mesh_data() -> tuple[np.ndarray, np.ndarray]:
 @requires(*MUJOCO_MODULES)
 class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
     def test_mirrored_mesh_scales_preserve_outward_winding(self):
+        """Preserve outward face winding when exporting mirrored or negatively scaled meshes."""
         vertices, faces = _wedge_mesh_data()
         base_volume = _signed_volume(vertices, faces)
         self.assertGreater(base_volume, 0.0)
@@ -83,6 +84,7 @@ class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
                     np.testing.assert_array_equal(mesh.indices, orig_indices)
 
     def test_zero_mesh_scale_still_raises(self):
+        """Reject meshes with a zero scale factor instead of exporting degenerate geometry."""
         vertices, faces = _wedge_mesh_data()
         mesh = newton.Mesh(vertices=vertices, indices=faces, compute_inertia=False)
 
@@ -102,6 +104,7 @@ class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
             SolverMuJoCo(model, use_mujoco_cpu=True)
 
     def test_mirrored_mesh_site_compiles(self):
+        """Compile mesh sites with negative scale factors to positive site extents."""
         vertices, faces = _wedge_mesh_data()
         for scale in ((-1.0, 1.0, 1.0), (-1.0, -1.0, -1.0)):
             with self.subTest(scale=scale):
@@ -129,8 +132,9 @@ class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
                 self.assertEqual(solver.mj_model.nsite, 1)
                 self.assertGreater(float(solver.mj_model.site_size[0][0]), 0.0)
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_negative_scale_mesh_exports_outward(self):
+        """Export negatively scaled USD collision meshes with outward winding and step them."""
         usd_source = """#usda 1.0
 (
     defaultPrim = "World"
