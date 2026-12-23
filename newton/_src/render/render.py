@@ -980,7 +980,6 @@ def create_kernel(
 
                 hit_count += 1
                 if trace.closest_hit.distance < nearest.distance:
-                    nearest.hit = wp.bool(True)
                     nearest.distance = trace.closest_hit.distance
                     nearest.forward_depth = trace.forward_depth
                     nearest.normal = trace.closest_hit.normal
@@ -1064,6 +1063,7 @@ def create_kernel(
                     color_sum += sample_color
                     albedo_sum += sample_albedo
 
+            nearest.hit = hit_count > 0
             hits = float(hit_count)
             misses = float(miss_count)
             write_outputs(

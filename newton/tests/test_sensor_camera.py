@@ -791,6 +791,36 @@ class TestSensorCamera(unittest.TestCase):
         self.assertNotIn(helper, np.unique(shape_index.numpy()))
         self.assertAlmostEqual(float(depth.numpy()[0, 4, 4]), 2.5, delta=0.05)
 
+    def test_msaa_clears_background_pixels(self, device: str = "cpu", backend: str = "warp") -> None:
+        """Pixels whose samples all miss get the clear values."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.begin_world()
+        ball = builder.add_shape_sphere(body=-1, xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0)), radius=0.5)
+        builder.end_world()
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        camera = SensorCamera(model, backend=backend)
+        rays = np.repeat(self._rays(8, 8, fov=math.radians(40.0), device=device).numpy(), 4, axis=2)
+        color = camera.allocate_image_color(1, 8, 8)
+        depth = camera.allocate_image_depth(1, 8, 8)
+        shape_index = camera.allocate_image_shape_index(1, 8, 8)
+        camera.update(
+            model.state(),
+            self._identity_transforms(1, device),
+            wp.array(rays, dtype=wp.vec3f, device=device),
+            color_image=color,
+            depth_image=depth,
+            shape_index_image=shape_index,
+            render_config=camera.RenderConfig(anti_aliasing=camera.AntiAliasing.MSAA),
+            clear_data=camera.ClearData(clear_color=0x80402010, clear_depth=-1.0),
+        )
+
+        self.assertEqual(int(shape_index.numpy()[0, 4, 4]), ball)
+        self.assertEqual(int(shape_index.numpy()[0, 0, 0]), 0xFFFFFFFF)
+        self.assertEqual(int(color.numpy()[0, 0, 0]), 0x80402010)
+        self.assertEqual(float(depth.numpy()[0, 0, 0]), -1.0)
+
     def test_camera_inside_box_sees_its_walls(self, device: str = "cpu", backend: str = "warp") -> None:
         """See the box's walls from inside and release old OptiX shapes after rebuilding."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -2544,6 +2574,7 @@ for _name in (
     "test_fully_transparent_shape_does_not_occlude",
     "test_convex_hull_renders_like_its_mesh",
     "test_camera_inside_box_sees_its_walls",
+    "test_msaa_clears_background_pixels",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))
 
