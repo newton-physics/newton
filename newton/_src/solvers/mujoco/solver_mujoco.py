@@ -1203,8 +1203,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     @staticmethod
     def _parse_solver(value: str | int, context: dict[str, Any] | None = None) -> int:
-        """Parse solver option: CG=1, Newton=2. PGS (0) is not supported."""
-        return SolverMuJoCo._parse_named_int(value, {"cg": 1, "newton": 2})
+        """Parse solver option: PGS=0, CG=1, Newton=2. PGS is parsed but unsupported by the solver."""
+        return SolverMuJoCo._parse_named_int(value, {"pgs": 0, "cg": 1, "newton": 2})
 
     @staticmethod
     def _parse_cone(value: str | int, context: dict[str, Any] | None = None) -> int:
