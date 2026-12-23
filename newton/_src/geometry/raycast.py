@@ -1004,8 +1004,8 @@ def intersect_ray(
         )
         return
 
-    if model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0:
-        # The shape BVH was built but no shape was selected, so every active ray misses.
+    if model.shape_count == 0 or (model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0):
+        # Empty models and empty shape selections miss every active ray.
         if ray_count is None:
             if out_dist is not None:
                 out_dist.fill_(-1.0)

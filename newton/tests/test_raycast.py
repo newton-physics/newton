@@ -1358,6 +1358,12 @@ def test_intersect_ray_skips_transparent_shapes_but_keeps_requested_colliders(te
     np.testing.assert_array_equal(out_shape_id.numpy(), np.array([solid, transparent]))
 
 
+def test_intersect_ray_misses_on_empty_model(test: TestRaycast, device: str):
+    """A finalized model with no shapes reports misses for all active rays."""
+    model = newton.ModelBuilder().finalize(device=device)
+    _assert_empty_raycast(test, device, model)
+
+
 def test_intersect_ray_misses_when_no_shape_is_selected(test: TestRaycast, device: str):
     """An empty shape selection is a valid BVH, so every ray reports the documented miss."""
     builder = newton.ModelBuilder()
@@ -1365,6 +1371,10 @@ def test_intersect_ray_misses_when_no_shape_is_selected(test: TestRaycast, devic
     builder.add_shape_sphere(body=-1, xform=wp.transform_identity(), cfg=cfg, opacity=0.0)
     model = builder.finalize(device=device)
 
+    _assert_empty_raycast(test, device, model)
+
+
+def _assert_empty_raycast(test: TestRaycast, device: str, model: newton.Model):
     test.assertEqual(model.bvh_shape_count_enabled, 0)
 
     origins = wp.array(np.array([[0.0, 0.0, 2.0]], dtype=np.float32), dtype=wp.vec3, device=device)
@@ -1413,6 +1423,11 @@ add_function_test(
     "test_intersect_ray_misses_when_no_shape_is_selected",
     test_intersect_ray_misses_when_no_shape_is_selected,
     devices=devices,
+)
+
+
+add_function_test(
+    TestRaycast, "test_intersect_ray_misses_on_empty_model", test_intersect_ray_misses_on_empty_model, devices=devices
 )
 
 
