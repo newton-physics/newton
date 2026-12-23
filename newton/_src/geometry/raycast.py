@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING, Literal
 
 import warp as wp
@@ -920,151 +921,18 @@ def raycast_kernel(
         _spinlock_release(lock)
 
 
-def intersect_ray(
-    model: Model,
+@cache
+def _create_intersect_ray_kernel(
     *,
-    ray_origins: wp.array[wp.vec3],
-    ray_directions: wp.array[wp.vec3],
-    ray_worlds: wp.array[wp.int32],
-    ray_count: wp.array[wp.int32] | None = None,
-    enable_global_world: bool = True,
-    shape_group: str | None = None,
-    out_dist: wp.array[float] | None = None,
-    out_shape_id: wp.array[wp.int32] | None = None,
-    out_normal: wp.array[wp.vec3] | None = None,
-    fast_math: bool = True,
-    backend: Literal["warp", "optix"] = "warp",
-):
-    """Intersect rays with model shapes.
-
-    :meth:`~newton.ModelBuilder.finalize` builds the model shape BVH for the
-    initial model state. If the queried state changes shape transforms, refit
-    the BVH with :meth:`~newton.Model.bvh_refit_shapes` before raycasting
-    again. Manually populated models must build the BVH with
-    :meth:`~newton.Model.bvh_build_shapes` before first use. With
-    ``backend="optix"``, build and refit :attr:`~newton.Model.optix_shapes` with
-    ``bvh_build_shapes(state, backend="optix")`` and ``bvh_refit_shapes(state, backend="optix")``
-    instead.
-
-    Each ray is cast against the shapes of its own world (given by
-    ``ray_worlds``) and against the shapes of the global world (index ``-1``),
-    which are accessible from every world. A ray whose world is ``-1`` is cast
-    against the global world only.
-
-    ``out_dist``, ``out_shape_id`` and ``out_normal`` are optional outputs.
-    Pass ``None`` to skip writing a channel.
-
-    Args:
-        model: Model containing the shapes to query.
-        ray_origins: Ray origins in world space [m], shape [num_rays, 3].
-        ray_directions: Ray directions in world space, shape [num_rays, 3].
-            Values must be normalized and nonzero.
-        ray_worlds: Per-ray world index, shape [num_rays]. Use ``-1`` for the
-            global world.
-        ray_count: Optional single-element device array containing the number of leading rays to cast. Its value
-            must be between zero and ``num_rays`` inclusive and must not exceed the capacity of any supplied ray
-            or output array. Rays outside the active prefix are not read, and their outputs are left unchanged.
-            The array must be on the model device and is read on every launch or graph replay. Omit it to cast
-            all ``num_rays = ray_origins.shape[0]`` rays.
-        enable_global_world: Whether to enable global world raycasting.
-        shape_group: Shape group to intersect, which must be in the shape BVH (see
-            :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
-            ``None`` for the shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`; see :ref:`shape-groups`.
-        out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
-        out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
-        out_normal: Optional output hit normals, shape [num_rays, 3].
-        fast_math: Whether to compile the intersection kernel with fast math enabled.
-        backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
-            (experimental) traverses :attr:`~newton.Model.optix_shapes` and cannot be recorded
-            in CUDA graphs. OptiX does not trace shapes that have left the region set when
-            the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
-
-    Raises:
-        ValueError: If ``backend`` is unknown, ``ray_count`` or ``shape_group`` is supplied with the OptiX
-            backend, or ``shape_group`` is not in the shape BVH.
-        RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
-            :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
-    """
-
-    if backend not in ("warp", "optix"):
-        raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
-    if backend == "optix":
-        if ray_count is not None:
-            raise ValueError("The OptiX backend does not support ray_count")
-        if shape_group is not None:
-            raise ValueError("The OptiX backend does not support shape_group")
-        try:
-            from .optix import intersect_rays  # noqa: PLC0415
-        except ImportError as exc:
-            raise RuntimeError("OptiX raycasting requires the newton[optix] extra") from exc
-
-        intersect_rays(
-            model,
-            ray_origins,
-            ray_directions,
-            ray_worlds,
-            enable_global_world=enable_global_world,
-            out_dist=out_dist,
-            out_shape_id=out_shape_id,
-            out_normal=out_normal,
-            fast_math=fast_math,
-        )
-        return
-
-    query_shapes = model._get_bvh_query_shapes(shape_group)
-    if model.bvh_shape_count_enabled == 0:
-        # The shape BVH was built but no shape was selected, so every active ray misses.
-        if ray_count is None:
-            if out_dist is not None:
-                out_dist.fill_(-1.0)
-            if out_shape_id is not None:
-                out_shape_id.fill_(-1)
-            if out_normal is not None:
-                out_normal.zero_()
-        elif out_dist is not None or out_shape_id is not None or out_normal is not None:
-            write_dist = out_dist is not None
-            write_shape_id = out_shape_id is not None
-            write_normal = out_normal is not None
-
-            @wp.kernel(enable_backward=False, module="unique")
-            def _empty_intersect_ray_kernel(
-                ray_count: wp.array[wp.int32],
-                out_dist: wp.array[float],
-                out_shape_id: wp.array[wp.int32],
-                out_normal: wp.array[wp.vec3],
-            ):
-                rayid = wp.tid()
-                if rayid >= ray_count[0]:
-                    return
-                if wp.static(write_dist):
-                    out_dist[rayid] = -1.0
-                if wp.static(write_shape_id):
-                    out_shape_id[rayid] = -1
-                if wp.static(write_normal):
-                    out_normal[rayid] = wp.vec3(0.0)
-
-            wp.launch(
-                kernel=_empty_intersect_ray_kernel,
-                dim=ray_origins.shape[0],
-                inputs=[ray_count],
-                outputs=[out_dist, out_shape_id, out_normal],
-                device=model.device,
-            )
-        return
-
-    if model.bvh_shapes is None:
-        raise RuntimeError(
-            "BVH raycasting requires a shape BVH built for the queried state. "
-            "ModelBuilder.finalize() builds one for the initial state; call "
-            "model.bvh_build_shapes(state) for manually populated models and "
-            "model.bvh_refit_shapes(state) after state changes."
-        )
-
-    write_dist = out_dist is not None
-    write_shape_id = out_shape_id is not None
-    write_normal = out_normal is not None
-    has_ray_count = ray_count is not None
-    has_variant_rows = model._has_variant_rows
+    enable_global_world: bool,
+    has_ray_count: bool,
+    has_variant_rows: bool,
+    write_dist: bool,
+    write_shape_id: bool,
+    write_normal: bool,
+    fast_math: bool,
+) -> wp.Kernel:
+    """Create the kernel of :func:`intersect_ray`."""
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1158,11 +1026,116 @@ def intersect_ray(
         if wp.static(write_normal):
             out_normal[rayid] = min_normal
 
+    return _intersect_ray_kernel
+
+
+def intersect_ray(
+    model: Model,
+    *,
+    ray_origins: wp.array[wp.vec3],
+    ray_directions: wp.array[wp.vec3],
+    ray_worlds: wp.array[wp.int32],
+    ray_count: wp.array[wp.int32] | None = None,
+    enable_global_world: bool = True,
+    shape_group: str | None = None,
+    out_dist: wp.array[float] | None = None,
+    out_shape_id: wp.array[wp.int32] | None = None,
+    out_normal: wp.array[wp.vec3] | None = None,
+    fast_math: bool = True,
+    backend: Literal["warp", "optix"] = "warp",
+):
+    """Intersect rays with model shapes.
+
+    :meth:`~newton.ModelBuilder.finalize` builds the model shape BVH for the
+    initial model state. If the queried state changes shape transforms, refit
+    the BVH with :meth:`~newton.Model.bvh_refit_shapes` before raycasting
+    again. Manually populated models must build the BVH with
+    :meth:`~newton.Model.bvh_build_shapes` before first use. With
+    ``backend="optix"``, build and refit :attr:`~newton.Model.optix_shapes` with
+    ``bvh_build_shapes(state, backend="optix")`` and ``bvh_refit_shapes(state, backend="optix")``
+    instead.
+
+    Each ray is cast against the shapes of its own world (given by
+    ``ray_worlds``) and against the shapes of the global world (index ``-1``),
+    which are accessible from every world. A ray whose world is ``-1`` is cast
+    against the global world only.
+
+    ``out_dist``, ``out_shape_id`` and ``out_normal`` are optional outputs.
+    Pass ``None`` to skip writing a channel.
+
+    Args:
+        model: Model containing the shapes to query.
+        ray_origins: Ray origins in world space [m], shape [num_rays, 3].
+        ray_directions: Ray directions in world space, shape [num_rays, 3].
+            Values must be normalized and nonzero.
+        ray_worlds: Per-ray world index, shape [num_rays]. Use ``-1`` for the
+            global world.
+        ray_count: Optional single-element device array containing the number of leading rays to cast. Its value
+            must be between zero and ``num_rays`` inclusive and must not exceed the capacity of any supplied ray
+            or output array. Rays outside the active prefix are not read, and their outputs are left unchanged.
+            The array must be on the model device and is read on every launch or graph replay. Omit it to cast
+            all ``num_rays = ray_origins.shape[0]`` rays.
+        enable_global_world: Whether to enable global world raycasting.
+        shape_group: Shape group to intersect, which must be in the shape BVH (see
+            :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
+            ``None`` for the shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`; see :ref:`shape-groups`.
+        out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
+        out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
+        out_normal: Optional output hit normals, shape [num_rays, 3].
+        fast_math: Whether to compile the intersection kernel with fast math enabled.
+        backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
+            (experimental) traverses :attr:`~newton.Model.optix_shapes` and cannot be recorded
+            in CUDA graphs. OptiX does not trace shapes that have left the region set when
+            the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
+
+    Raises:
+        ValueError: If ``backend`` is unknown, ``ray_count`` or ``shape_group`` is supplied with the OptiX
+            backend, or ``shape_group`` is not in the shape BVH.
+        RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
+            :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
+    """
+
+    if backend not in ("warp", "optix"):
+        raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+    if backend == "optix":
+        if ray_count is not None:
+            raise ValueError("The OptiX backend does not support ray_count")
+        if shape_group is not None:
+            raise ValueError("The OptiX backend does not support shape_group")
+        try:
+            from .optix import intersect_rays  # noqa: PLC0415
+        except ImportError as exc:
+            raise RuntimeError("OptiX raycasting requires the newton[optix] extra") from exc
+
+        intersect_rays(
+            model,
+            ray_origins,
+            ray_directions,
+            ray_worlds,
+            enable_global_world=enable_global_world,
+            out_dist=out_dist,
+            out_shape_id=out_shape_id,
+            out_normal=out_normal,
+            fast_math=fast_math,
+        )
+        return
+
+    query_shapes = model._get_bvh_query_shapes(shape_group)
+    kernel = _create_intersect_ray_kernel(
+        enable_global_world=enable_global_world,
+        has_ray_count=ray_count is not None,
+        has_variant_rows=model._has_variant_rows,
+        write_dist=out_dist is not None,
+        write_shape_id=out_shape_id is not None,
+        write_normal=out_normal is not None,
+        fast_math=fast_math,
+    )
     wp.launch(
-        kernel=_intersect_ray_kernel,
+        kernel=kernel,
         dim=ray_origins.shape[0],
         inputs=[
-            model.bvh_shapes.id,
+            # Without a BVH every group root is -1, so all rays miss.
+            model.bvh_shapes.id if model.bvh_shapes is not None else 0,
             model.bvh_shapes_group_roots,
             query_shapes,
             model._bvh_query_flags[shape_group],

@@ -1254,7 +1254,7 @@ class Model:
         self.bvh_shapes: wp.Bvh | None = None
         """BVH over selected shapes, indexed by ``bvh_shape_enabled``. Built by :meth:`ModelBuilder.finalize`."""
         self.bvh_shapes_group_roots: wp.array[wp.int32] | None = None
-        """Per-world BVH group roots for shapes, shape ``[world_count + 1]`` (last slot is global)."""
+        """Per-world BVH group roots for shapes, or ``-1`` for a world without any, shape ``[world_count + 1]`` (last slot is global)."""
         self.bvh_shape_enabled: wp.array[wp.uint32] | None = None
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
         self.bvh_shape_count_enabled: int = 0
@@ -2498,7 +2498,7 @@ class Model:
         if self.bvh_shape_count_enabled == 0:
             # drop any BVH from a previous build, it would index stale shapes
             self.bvh_shapes = None
-            self.bvh_shapes_group_roots = None
+            self.bvh_shapes_group_roots = wp.full(world_count_total, -1, dtype=wp.int32, device=device)
             return
 
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
