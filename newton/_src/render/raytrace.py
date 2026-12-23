@@ -35,40 +35,6 @@ class ClosestHit:
 
 
 @wp.func
-def _ray_intersect_mesh_smooth(
-    transform: wp.transformf,
-    scale: wp.vec3f,
-    ray_origin: wp.vec3f,
-    ray_direction: wp.vec3f,
-    mesh_id: wp.handle,
-    shape_mesh_data_id: wp.int32,
-    mesh_data: wp.array[MeshData],
-    enable_backface_culling: wp.bool,
-    max_t: wp.float32,
-) -> tuple[wp.float32, wp.vec3f, wp.float32, wp.float32, wp.int32]:
-    """Ray-mesh intersection (world-space normal) with optional per-vertex normal interpolation.
-
-    Wraps :func:`~newton._src.geometry.raycast.ray_intersect_mesh`, then when ``shape_mesh_data_id``
-    is non-negative and the referenced ``mesh_data`` entry supplies per-vertex normals, replaces the
-    triangle face normal with the barycentric interpolation of those vertex normals (smooth shading).
-    """
-    ray_origin_local, ray_direction_local = raycast.map_ray_to_local(transform, ray_origin, ray_direction, scale)
-    t, normal_local, u, v, face = raycast.ray_intersect_mesh(
-        ray_origin_local, ray_direction_local, scale, mesh_id, enable_backface_culling, max_t
-    )
-    if t < 0.0:
-        return t, normal_local, u, v, face
-
-    return (
-        t,
-        _mesh_hit_normal(transform, scale, mesh_id, shape_mesh_data_id, mesh_data, normal_local, face, u, v),
-        u,
-        v,
-        face,
-    )
-
-
-@wp.func
 def _mesh_hit_normal(
     transform: wp.transformf,
     scale: wp.vec3f,
@@ -80,6 +46,7 @@ def _mesh_hit_normal(
     u: wp.float32,
     v: wp.float32,
 ) -> wp.vec3f:
+    """World-space normal of a mesh hit, interpolated from the vertex normals if the mesh has any."""
     if shape_mesh_data_id > -1:
         normals = mesh_data[shape_mesh_data_id].normals
         if normals.shape[0] > 0:
@@ -104,6 +71,8 @@ def create_closest_hit_function(
 ) -> wp.Function:
     """Closest hit of a camera ray; without ``with_normal``, only the distance, shape and face are found."""
     shade_gaussians = gaussians.create_shade_function(config, state)
+    intersect_shape = raycast.ray_intersect_shape if with_normal else raycast.ray_intersect_shape_no_normal
+    intersect_mesh = raycast.ray_intersect_mesh if with_normal else raycast.ray_intersect_mesh_no_normal
 
     @wp.func
     def closest_hit_shape(
@@ -151,45 +120,23 @@ def create_closest_hit_function(
                         # Heightfields are triangulated meshes; RenderContext remaps
                         # HFIELD -> MESH, so this branch renders them too.
                         if shape_type == GeoType.MESH:
-                            if wp.static(with_normal):
-                                hit_distance, hit_normal, hit_u, hit_v, hit_face_id = _ray_intersect_mesh_smooth(
-                                    shape_transforms[si],
-                                    shape_sizes[si],
-                                    ray_origin_world,
-                                    ray_dir_world,
-                                    shape_source_ptr[si],
-                                    shape_mesh_data_ids[si],
-                                    mesh_data,
-                                    wp.static(config.enable_backface_culling),
-                                    closest_hit.distance,
-                                )
-                            else:
-                                ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
-                                    shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
-                                )
-                                hit_distance, _normal, _u, _v, _face = raycast.ray_intersect_mesh_no_normal(
-                                    ray_origin_local,
-                                    ray_direction_local,
-                                    shape_sizes[si],
-                                    shape_source_ptr[si],
-                                    wp.static(config.enable_backface_culling),
-                                    closest_hit.distance,
-                                )
+                            ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
+                                shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
+                            )
+                            hit_distance, hit_normal, hit_u, hit_v, hit_face_id = intersect_mesh(
+                                ray_origin_local,
+                                ray_direction_local,
+                                shape_sizes[si],
+                                shape_source_ptr[si],
+                                wp.static(config.enable_backface_culling),
+                                closest_hit.distance,
+                            )
                         elif shape_type == GeoType.GAUSSIAN:
                             if num_gaussians_hit < wp.static(state.num_gaussians):
                                 gaussians_hit[num_gaussians_hit] = si
                                 num_gaussians_hit += 1
-                        elif wp.static(with_normal):
-                            hit_distance, hit_normal = raycast.ray_intersect_shape(
-                                shape_transforms[si],
-                                shape_sizes[si],
-                                shape_type,
-                                ray_origin_world,
-                                ray_dir_world,
-                                wp.static(config.enable_backface_culling),
-                            )
                         else:
-                            hit_distance, _normal = raycast.ray_intersect_shape_no_normal(
+                            hit_distance, hit_normal = intersect_shape(
                                 shape_transforms[si],
                                 shape_sizes[si],
                                 shape_type,
@@ -201,12 +148,11 @@ def create_closest_hit_function(
                         if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
                             closest_hit.distance = hit_distance
                             closest_hit.shape_index = si
-                            if wp.static(with_normal):
-                                closest_hit.normal = hit_normal
-                                closest_hit.bary_u = hit_u
-                                closest_hit.bary_v = hit_v
-                                closest_hit.face_idx = hit_face_id
-                                closest_hit.color = wp.vec3f(0.0)
+                            closest_hit.normal = hit_normal
+                            closest_hit.bary_u = hit_u
+                            closest_hit.bary_v = hit_v
+                            closest_hit.face_idx = hit_face_id
+                            closest_hit.color = wp.vec3f(0.0)
 
                 # Gaussians are shaded after the traversal: nested Warp BVH queries share
                 # stack data, and this also skips Gaussians hidden behind other shapes.
@@ -228,9 +174,24 @@ def create_closest_hit_function(
                         if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
                             closest_hit.distance = hit_distance
                             closest_hit.shape_index = si
-                            if wp.static(with_normal):
-                                closest_hit.normal = hit_normal
-                                closest_hit.color = hit_color
+                            closest_hit.normal = hit_normal
+                            closest_hit.color = hit_color
+
+        # Mesh hits keep their local face normal until here, so only the final hit is interpolated.
+        if wp.static(with_normal) and closest_hit.shape_index < MAX_SHAPE_ID:
+            si = closest_hit.shape_index
+            if shape_types[si] == GeoType.MESH:
+                closest_hit.normal = _mesh_hit_normal(
+                    shape_transforms[si],
+                    shape_sizes[si],
+                    shape_source_ptr[si],
+                    shape_mesh_data_ids[si],
+                    mesh_data,
+                    closest_hit.normal,
+                    closest_hit.face_idx,
+                    closest_hit.bary_u,
+                    closest_hit.bary_v,
+                )
 
         return closest_hit
 
@@ -270,9 +231,8 @@ def create_closest_hit_function(
                     if hit_distance >= 0.0 and hit_distance < closest_hit.distance:
                         closest_hit.distance = hit_distance
                         closest_hit.shape_index = PARTICLES_SHAPE_ID
-                        if wp.static(with_normal):
-                            closest_hit.normal = hit_normal
-                            closest_hit.face_idx = si
+                        closest_hit.normal = hit_normal
+                        closest_hit.face_idx = si
 
         return closest_hit
 
@@ -292,38 +252,25 @@ def create_closest_hit_function(
                 if group_root < 0:
                     continue
 
-                if wp.static(with_normal):
-                    hit_distance, hit_normal, bary_u, bary_v, face_idx = raycast.ray_intersect_mesh(
-                        ray_origin_world,
-                        ray_dir_world,
-                        wp.vec3f(1.0),
-                        triangle_mesh_id,
-                        wp.static(config.enable_backface_culling),
-                        closest_hit.distance,
-                        group_root,
-                    )
-                else:
-                    hit_distance, hit_normal, bary_u, bary_v, face_idx = raycast.ray_intersect_mesh_no_normal(
-                        ray_origin_world,
-                        ray_dir_world,
-                        wp.vec3f(1.0),
-                        triangle_mesh_id,
-                        wp.static(config.enable_backface_culling),
-                        closest_hit.distance,
-                        group_root,
-                    )
+                hit_distance, hit_normal, bary_u, bary_v, face_idx = intersect_mesh(
+                    ray_origin_world,
+                    ray_dir_world,
+                    wp.vec3f(1.0),
+                    triangle_mesh_id,
+                    wp.static(config.enable_backface_culling),
+                    closest_hit.distance,
+                    group_root,
+                )
                 if hit_distance >= 0.0:
+                    # Shade the visible side when backface culling is disabled.
+                    if wp.dot(hit_normal, ray_dir_world) > 0.0:
+                        hit_normal = -hit_normal
                     closest_hit.distance = hit_distance
                     closest_hit.shape_index = TRIANGLE_MESH_SHAPE_ID
-                    # Albedo-only renders also need the face when textures are disabled.
+                    closest_hit.normal = hit_normal
+                    closest_hit.bary_u = bary_u
+                    closest_hit.bary_v = bary_v
                     closest_hit.face_idx = face_idx
-                    if wp.static(with_normal):
-                        # Shade the visible side when backface culling is disabled.
-                        if wp.dot(hit_normal, ray_dir_world) > 0.0:
-                            hit_normal = -hit_normal
-                        closest_hit.normal = hit_normal
-                        closest_hit.bary_u = bary_u
-                        closest_hit.bary_v = bary_v
 
         return closest_hit
 
@@ -435,12 +382,9 @@ def create_first_hit_function(
                 while wp.bvh_query_next(query, shape_index, max_dist):
                     si = shape_enabled[shape_index]
                     if si != BVH_SHAPE_INACTIVE:
-                        hit_dist = wp.float32(-1)
-
-                        shape_type = shape_types[si]
                         # Heightfields are triangulated meshes; RenderContext remaps
                         # HFIELD -> MESH, so this branch renders them too.
-                        if shape_type == GeoType.MESH:
+                        if shape_types[si] == GeoType.MESH:
                             ray_origin_local, ray_direction_local = raycast.map_ray_to_local(
                                 shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
                             )
@@ -454,7 +398,7 @@ def create_first_hit_function(
                             hit_dist, _normal = raycast.ray_intersect_shape_no_normal(
                                 shape_transforms[si],
                                 shape_sizes[si],
-                                shape_type,
+                                shape_types[si],
                                 ray_origin_world,
                                 ray_dir_world,
                                 wp.static(config.enable_backface_culling),

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import warp as wp
 
+from ..core import MAXVAL
 from ..geometry import Gaussian, GeoType
 from ..utils.color import ColorSpace, color_srgb_to_linear, linear_to_srgb_wp, srgb_to_linear_wp
 from . import lighting, raytrace, textures, tiling
@@ -79,14 +80,8 @@ def _srgb_packed_rgba_to_linear(packed: int) -> int:
 
 
 @wp.func
-def _unpack_rgba(packed: wp.uint32):
-    scale = 1.0 / 255.0
-    return wp.vec4f(
-        wp.float32(packed & wp.uint32(0xFF)) * scale,
-        wp.float32((packed >> wp.uint32(8)) & wp.uint32(0xFF)) * scale,
-        wp.float32((packed >> wp.uint32(16)) & wp.uint32(0xFF)) * scale,
-        wp.float32((packed >> wp.uint32(24)) & wp.uint32(0xFF)) * scale,
-    )
+def _rgba(rgb: wp.vec3f, alpha: wp.float32) -> wp.vec4f:
+    return wp.vec4f(rgb[0], rgb[1], rgb[2], alpha)
 
 
 def create_kernel(
@@ -169,6 +164,71 @@ def create_kernel(
             )
         if wp.static(state.render_shape_index):
             out_shape_index[out_index] = wp.static(wp.uint32(clear_data.clear_shape_index))
+
+    @wp.func
+    def unpack_clear_color(packed: wp.uint32) -> wp.vec4f:
+        """Linear RGBA of a packed clear value."""
+        scale = 1.0 / 255.0
+        rgb = wp.vec3f(
+            wp.float32(packed & wp.uint32(0xFF)) * scale,
+            wp.float32((packed >> wp.uint32(8)) & wp.uint32(0xFF)) * scale,
+            wp.float32((packed >> wp.uint32(16)) & wp.uint32(0xFF)) * scale,
+        )
+        if wp.static(config.output_color_space == ColorSpace.SRGB):
+            rgb = srgb_to_linear_wp(rgb)
+        return _rgba(rgb, wp.float32((packed >> wp.uint32(24)) & wp.uint32(0xFF)) * scale)
+
+    @wp.func
+    def pack_linear_color(rgba: wp.vec4f) -> wp.uint32:
+        """Pack a linear color in the output color space."""
+        rgb = wp.vec3f(rgba[0], rgba[1], rgba[2])
+        if wp.static(config.output_color_space == ColorSpace.SRGB):
+            rgb = linear_to_srgb_wp(rgb)
+        return tiling.pack_rgba_to_uint32(rgb, rgba[3])
+
+    @wp.func
+    def write_outputs(
+        out_index: wp.int32,
+        nearest: RenderSample,
+        albedo: wp.vec4f,
+        color: wp.vec4f,
+        hdr_color: wp.vec3f,
+        out_color: wp.array[wp.uint32],
+        out_depth: wp.array[wp.float32],
+        out_forward_depth: wp.array[wp.float32],
+        out_shape_index: wp.array[wp.uint32],
+        out_normal: wp.array[wp.vec3f],
+        out_albedo: wp.array[wp.uint32],
+        out_hdr_color: wp.array[wp.vec3f],
+    ):
+        """Write a pixel: the geometry of its nearest hit and its resolved linear colors, or the clear values
+        without a hit."""
+        if not nearest.hit:
+            write_clear_outputs(
+                out_index,
+                out_color,
+                out_depth,
+                out_forward_depth,
+                out_shape_index,
+                out_normal,
+                out_albedo,
+                out_hdr_color,
+            )
+            return
+        if wp.static(state.render_depth):
+            out_depth[out_index] = nearest.distance
+        if wp.static(state.render_forward_depth):
+            out_forward_depth[out_index] = nearest.forward_depth
+        if wp.static(state.render_normal):
+            out_normal[out_index] = nearest.normal
+        if wp.static(state.render_shape_index):
+            out_shape_index[out_index] = nearest.shape_index
+        if wp.static(state.render_hdr_color):
+            out_hdr_color[out_index] = hdr_color
+        if wp.static(state.render_albedo):
+            out_albedo[out_index] = pack_linear_color(albedo)
+        if wp.static(state.render_color):
+            out_color[out_index] = pack_linear_color(color)
 
     @wp.func
     def trace_sample(
@@ -744,64 +804,32 @@ def create_kernel(
                 light_colors,
                 ambient_lighting,
             )
-            if not sample.hit:
-                write_clear_outputs(
-                    out_index,
-                    out_color,
-                    out_depth,
-                    out_forward_depth,
-                    out_shape_index,
-                    out_normal,
-                    out_albedo,
-                    out_hdr_color,
-                )
-                return
-
-            if wp.static(state.render_depth):
-                out_depth[out_index] = sample.distance
-            if wp.static(state.render_forward_depth):
-                out_forward_depth[out_index] = sample.forward_depth
-            if wp.static(state.render_normal):
-                out_normal[out_index] = sample.normal
-            if wp.static(state.render_shape_index):
-                out_shape_index[out_index] = sample.shape_index
-            if wp.static(state.render_hdr_color):
-                out_hdr_color[out_index] = sample.color
-            if wp.static(state.render_albedo):
-                albedo = sample.albedo
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    albedo = linear_to_srgb_wp(albedo)
-                out_albedo[out_index] = tiling.pack_rgba_to_uint32(albedo, 1.0)
-            if wp.static(state.render_color):
-                color = sample.color
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color = linear_to_srgb_wp(color)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color, 1.0)
+            write_outputs(
+                out_index,
+                sample,
+                _rgba(sample.albedo, 1.0),
+                _rgba(sample.color, 1.0),
+                sample.color,
+                out_color,
+                out_depth,
+                out_forward_depth,
+                out_shape_index,
+                out_normal,
+                out_albedo,
+                out_hdr_color,
+            )
             return
 
-        clear_color = wp.vec4f(0.0)
-        if wp.static(state.render_color):
-            clear_color = _unpack_rgba(wp.uint32(wp.static(clear_data.clear_color)))
-            if wp.static(config.output_color_space == ColorSpace.SRGB):
-                clear_color_rgb = srgb_to_linear_wp(wp.vec3f(clear_color[0], clear_color[1], clear_color[2]))
-                clear_color = wp.vec4f(clear_color_rgb[0], clear_color_rgb[1], clear_color_rgb[2], clear_color[3])
-
-        clear_albedo = wp.vec4f(0.0)
-        if wp.static(state.render_albedo):
-            clear_albedo = _unpack_rgba(wp.uint32(wp.static(clear_data.clear_albedo)))
-            if wp.static(config.output_color_space == ColorSpace.SRGB):
-                clear_albedo_rgb = srgb_to_linear_wp(wp.vec3f(clear_albedo[0], clear_albedo[1], clear_albedo[2]))
-                clear_albedo = wp.vec4f(clear_albedo_rgb[0], clear_albedo_rgb[1], clear_albedo_rgb[2], clear_albedo[3])
+        clear_color = unpack_clear_color(wp.uint32(wp.static(clear_data.clear_color)))
+        clear_albedo = unpack_clear_color(wp.uint32(wp.static(clear_data.clear_albedo)))
+        sample_scale = 1.0 / float(sample_count)
+        nearest = RenderSample()
+        nearest.distance = wp.float32(MAXVAL)
 
         if wp.static(config.anti_aliasing == AntiAliasing.SSAA):
             color_sum = wp.vec4f(0.0)
             albedo_sum = wp.vec4f(0.0)
             hdr_color_sum = wp.vec3f(0.0)
-            nearest_distance = wp.float32(3.4e38)
-            nearest_forward_depth = wp.float32(0.0)
-            nearest_normal = wp.vec3f(0.0)
-            nearest_shape_index = wp.uint32(raytrace.NO_HIT_SHAPE_ID)
-            has_hit = wp.bool(False)
 
             for sample_index in range(sample_count):
                 ray_origin, ray_direction = generate_ray(
@@ -861,78 +889,38 @@ def create_kernel(
                     ambient_lighting,
                 )
                 if not sample.hit:
-                    if wp.static(state.render_color):
-                        color_sum += clear_color
-                    if wp.static(state.render_albedo):
-                        albedo_sum += clear_albedo
+                    color_sum += clear_color
+                    albedo_sum += clear_albedo
                     continue
 
-                has_hit = wp.bool(True)
-                if sample.distance < nearest_distance:
-                    nearest_distance = sample.distance
-                    if wp.static(state.render_forward_depth):
-                        nearest_forward_depth = sample.forward_depth
-                    if wp.static(state.render_normal):
-                        nearest_normal = sample.normal
-                    if wp.static(state.render_shape_index):
-                        nearest_shape_index = sample.shape_index
+                if sample.distance < nearest.distance:
+                    nearest = sample
+                color_sum += _rgba(sample.color, 1.0)
+                albedo_sum += _rgba(sample.albedo, 1.0)
+                hdr_color_sum += sample.color
 
-                if wp.static(state.render_albedo):
-                    albedo_sum += wp.vec4f(sample.albedo[0], sample.albedo[1], sample.albedo[2], 1.0)
-                if wp.static(state.render_color):
-                    color_sum += wp.vec4f(sample.color[0], sample.color[1], sample.color[2], 1.0)
-                if wp.static(state.render_hdr_color):
-                    hdr_color_sum += sample.color
-
-            if not has_hit:
-                write_clear_outputs(
-                    out_index,
-                    out_color,
-                    out_depth,
-                    out_forward_depth,
-                    out_shape_index,
-                    out_normal,
-                    out_albedo,
-                    out_hdr_color,
-                )
-                return
-
-            if wp.static(state.render_depth):
-                out_depth[out_index] = nearest_distance
-            if wp.static(state.render_forward_depth):
-                out_forward_depth[out_index] = nearest_forward_depth
-            if wp.static(state.render_normal):
-                out_normal[out_index] = nearest_normal
-            if wp.static(state.render_shape_index):
-                out_shape_index[out_index] = nearest_shape_index
-
-            sample_scale = 1.0 / float(sample_count)
-            if wp.static(state.render_hdr_color):
-                out_hdr_color[out_index] = hdr_color_sum * sample_scale
-            if wp.static(state.render_albedo):
-                averaged_albedo = albedo_sum * sample_scale
-                albedo_rgb = wp.vec3f(averaged_albedo[0], averaged_albedo[1], averaged_albedo[2])
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    albedo_rgb = linear_to_srgb_wp(albedo_rgb)
-                out_albedo[out_index] = tiling.pack_rgba_to_uint32(albedo_rgb, averaged_albedo[3])
-            if wp.static(state.render_color):
-                averaged_color = color_sum * sample_scale
-                color_rgb = wp.vec3f(averaged_color[0], averaged_color[1], averaged_color[2])
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color_rgb = linear_to_srgb_wp(color_rgb)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color_rgb, averaged_color[3])
+            write_outputs(
+                out_index,
+                nearest,
+                albedo_sum * sample_scale,
+                color_sum * sample_scale,
+                hdr_color_sum * sample_scale,
+                out_color,
+                out_depth,
+                out_forward_depth,
+                out_shape_index,
+                out_normal,
+                out_albedo,
+                out_hdr_color,
+            )
             return
 
         if wp.static(config.anti_aliasing == AntiAliasing.MSAA):
-            nearest_distance = wp.float32(3.4e38)
-            nearest_forward_depth = wp.float32(0.0)
-            nearest_normal = wp.vec3f(0.0)
-            nearest_shape_index = wp.uint32(raytrace.NO_HIT_SHAPE_ID)
             hit_count = wp.int32(0)
             miss_count = wp.int32(0)
 
-            shaded_sum = wp.vec3f(0.0)
-            albedo_accum = wp.vec3f(0.0)
+            color_sum = wp.vec3f(0.0)
+            albedo_sum = wp.vec3f(0.0)
 
             slot_shape = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.uint32)
             slot_shape_sub_index = wp.vector(length=_MSAA_SURFACE_SLOTS, dtype=wp.int32)
@@ -991,14 +979,12 @@ def create_kernel(
                     continue
 
                 hit_count += 1
-                if trace.closest_hit.distance < nearest_distance:
-                    nearest_distance = trace.closest_hit.distance
-                    if wp.static(state.render_forward_depth):
-                        nearest_forward_depth = trace.forward_depth
-                    if wp.static(state.render_normal):
-                        nearest_normal = trace.closest_hit.normal
-                    if wp.static(state.render_shape_index):
-                        nearest_shape_index = trace.closest_hit.shape_index
+                if trace.closest_hit.distance < nearest.distance:
+                    nearest.hit = wp.bool(True)
+                    nearest.distance = trace.closest_hit.distance
+                    nearest.forward_depth = trace.forward_depth
+                    nearest.normal = trace.closest_hit.normal
+                    nearest.shape_index = trace.closest_hit.shape_index
 
                 if wp.static(state.render_color or state.render_albedo or state.render_hdr_color):
                     surface_id = trace.closest_hit.shape_index
@@ -1075,52 +1061,24 @@ def create_kernel(
                                     slot_albedo[slot, 2] = sample_albedo[2]
                                     inserted = wp.bool(True)
 
-                    if wp.static(state.render_color or state.render_hdr_color):
-                        shaded_sum += sample_color
-                    if wp.static(state.render_albedo):
-                        albedo_accum += sample_albedo
+                    color_sum += sample_color
+                    albedo_sum += sample_albedo
 
-            if hit_count == 0:
-                write_clear_outputs(
-                    out_index,
-                    out_color,
-                    out_depth,
-                    out_forward_depth,
-                    out_shape_index,
-                    out_normal,
-                    out_albedo,
-                    out_hdr_color,
-                )
-                return
-
-            if wp.static(state.render_depth):
-                out_depth[out_index] = nearest_distance
-            if wp.static(state.render_forward_depth):
-                out_forward_depth[out_index] = nearest_forward_depth
-            if wp.static(state.render_normal):
-                out_normal[out_index] = nearest_normal
-            if wp.static(state.render_shape_index):
-                out_shape_index[out_index] = nearest_shape_index
-
-            sample_scale = 1.0 / float(sample_count)
-            miss_weight = float(miss_count)
-            if wp.static(state.render_hdr_color):
-                out_hdr_color[out_index] = shaded_sum * sample_scale
-            if wp.static(state.render_albedo):
-                albedo_rgb = (
-                    albedo_accum + wp.vec3f(clear_albedo[0], clear_albedo[1], clear_albedo[2]) * miss_weight
-                ) * sample_scale
-                albedo_alpha = (float(hit_count) + clear_albedo[3] * miss_weight) * sample_scale
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    albedo_rgb = linear_to_srgb_wp(albedo_rgb)
-                out_albedo[out_index] = tiling.pack_rgba_to_uint32(albedo_rgb, albedo_alpha)
-            if wp.static(state.render_color):
-                color_rgb = (
-                    shaded_sum + wp.vec3f(clear_color[0], clear_color[1], clear_color[2]) * miss_weight
-                ) * sample_scale
-                color_alpha = (float(hit_count) + clear_color[3] * miss_weight) * sample_scale
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color_rgb = linear_to_srgb_wp(color_rgb)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color_rgb, color_alpha)
+            hits = float(hit_count)
+            misses = float(miss_count)
+            write_outputs(
+                out_index,
+                nearest,
+                (_rgba(albedo_sum, hits) + clear_albedo * misses) * sample_scale,
+                (_rgba(color_sum, hits) + clear_color * misses) * sample_scale,
+                color_sum * sample_scale,
+                out_color,
+                out_depth,
+                out_forward_depth,
+                out_shape_index,
+                out_normal,
+                out_albedo,
+                out_hdr_color,
+            )
 
     return render_megakernel

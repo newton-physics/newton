@@ -9,7 +9,7 @@ import warp as wp
 
 from ..core import MAXVAL
 from . import raytrace
-from .types import RenderConfig, RenderState
+from .types import LightType, RenderConfig, RenderState
 
 if TYPE_CHECKING:
     from ..geometry.optix import OptixShapes
@@ -56,14 +56,14 @@ def create_compute_lighting_function(
         dist_to_light = wp.float32(MAXVAL)
         attenuation = wp.float32(1.0)
 
-        if light_type == 1:  # directional light
+        if light_type == LightType.DIRECTIONAL:
             L = wp.normalize(-light_orientation)
         else:
             to_light = light_position - hit_point
             dist_to_light = wp.length(to_light)
             L = wp.normalize(to_light)
             attenuation = 1.0 / (1.0 + 0.02 * dist_to_light * dist_to_light)
-            if light_type == 0:  # spot light
+            if light_type == LightType.SPOTLIGHT:
                 spot_dir = wp.normalize(light_orientation)
                 cos_theta = wp.dot(-L, spot_dir)
                 inner = 0.95
@@ -86,7 +86,7 @@ def create_compute_lighting_function(
             shadow_origin = hit_point + normal * eps
             # Distance-limited shadows: cap by dist_to_light (for non-directional)
             max_t = wp.max(wp.float32(1.0e-4), wp.float32(dist_to_light - 1.0e-3))
-            if light_type == 1:  # directional light
+            if light_type == LightType.DIRECTIONAL:
                 max_t = wp.float32(1.0e8)
 
             shadow_hit = raytrace_first_hit(
