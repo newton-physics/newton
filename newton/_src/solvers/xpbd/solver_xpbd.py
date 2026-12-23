@@ -104,6 +104,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a joint with one angular axis is measured within pi of the middle of a limit range narrower
+          than ``2*pi``, so such ranges may extend beyond +-pi. If both limits are at least pi from zero, or absent,
+          it is measured within pi of the position target, kept at least pi inside the limits, so an unlimited
+          drive turns toward its target the shorter way; other wider ranges are measured within pi of zero. Limits
+          are not enforced outside the measured window.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -150,7 +155,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_contact_con_weighting: bool = True,
         angular_damping: float = 0.0,
         enable_restitution: bool = False,
-        tendon_max_sweeps: int = 256,
+        tendon_max_sweeps: int | None = None,
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
@@ -186,7 +191,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             enable_restitution: Whether to apply restitution to rigid and particle-shape contacts after the
                 positional solve. Deep thin-wall recovery contacts suppress restitution while they
                 guide the shapes apart. Defaults to ``False``.
-            tendon_max_sweeps: Maximum capstan material-relaxation sweeps per solver iteration.
+            tendon_max_sweeps: Maximum capstan material sweeps per solve. By default, up to 256,
+                or eight for provisional elastic-wrap solves with early-out. An explicit limit applies at every pose.
             tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
                 Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
@@ -198,7 +204,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 .. experimental::
                     The direct material solver option may change.
 
-                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                Inextensible tendons and rigid-wrap routes with more than 32 segments between anchors use sweeps.
+                Elastic wraps use an extended direct workspace. If direct projection cannot
                 settle a valid tendon, it retries with the configured sweep budget and tolerances.
                 The direct solve is not differentiable.
 

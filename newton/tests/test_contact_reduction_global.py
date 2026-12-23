@@ -17,7 +17,6 @@ from newton._src.geometry.contact_data import (
 from newton._src.geometry.contact_reduction import float_flip
 from newton._src.geometry.contact_reduction_global import (
     CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD,
-    EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     MAX_CONTACT_ID_BITS,
     MAX_DETERMINISTIC_CONTACTS,
     SCORE_SHIFT,
@@ -753,13 +752,15 @@ def test_export_reduced_contacts_kernel(test, device):
     writer_data.contact_penetration = contact_penetration_out
     writer_data.contact_tangent = contact_tangent_out
 
-    # One block must reuse its shared duplicate-bit tile for every active entry.
-    total_blocks = 1
+    # Fewer threads than slots, so each thread walks several entries.
+    total_threads = 5
+    # The marked-contact scan walks every reserved ID, up to about 1 << 20.
+    marked_threads = 128
 
     def launch_export(reducer, packing):
-        wp.launch_tiled(
+        wp.launch(
             export_kernel,
-            dim=total_blocks,
+            dim=total_threads,
             inputs=[
                 reducer.hashtable.keys,
                 reducer.ht_values,  # Values are now managed by GlobalContactReducer
@@ -773,19 +774,16 @@ def test_export_reduced_contacts_kernel(test, device):
                 shape_data,
                 shape_gap,
                 writer_data,
-                total_blocks,
-                int(not device.is_cpu),
+                total_threads,
                 packing,
             ],
             device=device,
-            block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
         )
         if packing:
-            total_threads = 128
             wp.launch(
                 export_marked_kernel,
-                dim=total_threads,
-                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
+                dim=marked_threads,
+                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, marked_threads],
                 device=device,
             )
 

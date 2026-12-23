@@ -175,9 +175,10 @@ class ParticleStreaming:
         particles. Apply new forces after moving the pool.
 
     Call :meth:`pre_step` before sleeping classification, then notify the solver
-    with ``ModelFlags.PARTICLE_PROPERTIES`` once before stepping. Call
-    :meth:`post_step` after any sleeping support has been restored. Check
-    :meth:`check_status` outside capture before accepting a rollout.
+    with ``ModelFlags.PARTICLE_PROPERTIES`` before stepping. When using sleeping,
+    restore its support particles and notify the solver again before calling
+    the pool's :meth:`post_step`. Capture both notifications with the step.
+    Check :meth:`check_status` outside capture before accepting a rollout.
 
     Args:
         model: Model holding the particle template and anchor bodies.
@@ -189,7 +190,7 @@ class ParticleStreaming:
         surface_mesh: Static world-space surface for downward ray casts.
         world_origins: Initial centers [m], shape (world_count, 3).
         spawn_heights: Initial surface elevations [m], one per world.
-        sleeping: Optional owner of the model flags and masses.
+        sleeping: Optional sleeping helper whose timers reset at recycled sites.
     """
 
     def __init__(
@@ -292,8 +293,8 @@ class ParticleStreaming:
         self._template_positions = wp.array(template, dtype=wp.vec3, device=device)
         self._reset_positions = wp.clone(model.particle_q)
         self._particle_is_dynamic = wp.ones(model.particle_count, dtype=int, device=device)
-        self._mass = model.particle_mass if sleeping is None else sleeping._mass
-        self._inv_mass = model.particle_inv_mass if sleeping is None else sleeping._inv_mass
+        self._mass = model.particle_mass
+        self._inv_mass = model.particle_inv_mass
         self._dynamic_mass = wp.clone(self._mass)
         mass = self._dynamic_mass.numpy()
         if np.any(mass <= 0.0) or not np.isfinite(mass).all():

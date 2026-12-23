@@ -1,0 +1,1 @@
+Fix `SolverSteel`'s `reuse_kinematics` publishing a body from its parent's previous pose when a joint is listed before its parent body's joint; such a model now reports `reuse_kinematics` as `False` and publishes through `newton.eval_fk`, which places parents first.

@@ -292,7 +292,8 @@ def _get_crba_sparse_factor_kernel(dof_count: int, nonzero_count: int, *, warps_
         for (int k = 0; k < 6; ++k) value += motion.c[k] * force[physical_col * 6 + k];
         if (row == col) {{
             value += R_group.data[group * {n} + physical_row];
-            value += drive_dof_K.data[start + physical_row];
+            const float stiffness = drive_dof_K.data[start + physical_row];
+            if (stiffness > 0.0f) value += stiffness;
         }}
         factor[entry] = value;
     }}

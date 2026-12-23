@@ -26,6 +26,9 @@ from newton.solvers import SolverBase, SolverSteel
 CONTACT_MAX = 8192
 
 
+IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
+
+
 def printf_capture_is_reliable() -> bool:
     """Whether a test may assert on stdout captured around a kernel's ``wp.printf``.
 
@@ -137,15 +140,15 @@ def _build_four_bar():
     return b
 
 
-def _loop_anchor_gap(model, state) -> float:
-    """World-space distance between the loop joint's parent and child anchors [m]."""
+def _loop_anchor_gap(model, state, joint_type=newton.JointType.BALL) -> float:
+    """World-space distance between the parent and child anchors of the last loop joint of ``joint_type`` [m]."""
     bq = state.body_q.numpy().reshape(-1, 7).astype(np.float64)
     jt = model.joint_type.numpy()
     jp = model.joint_parent.numpy()
     jc = model.joint_child.numpy()
     Xp = model.joint_X_p.numpy()
     Xc = model.joint_X_c.numpy()
-    j = int(np.nonzero(jt == int(newton.JointType.BALL))[0][-1])
+    j = int(np.nonzero(jt == int(joint_type))[0][-1])
 
     def anchor(body, X):
         t = wp.transform(wp.vec3(*bq[body, :3]), wp.quat(*bq[body, 3:]))
@@ -546,6 +549,7 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box", device=None):
 # Few iterations and a soft normal law leave the velocity-only point friction rows
 # under-converged, so the tilted pinch leaks drift unless anchors correct it.
 _SQUEEZE_SOLVER = {
+    "enable_joint_limits": False,
     "iterations": 8,
     "velocity_iterations": 0,
     "baumgarte": 0.05,
@@ -611,8 +615,11 @@ def _patch_fixture(
     return model, state, contacts, patches
 
 
-def _tree(device, links, *, branched=False, worlds=2, loop=False):
-    """Driven revolute chains (or a two-branch tree) hanging above the ground."""
+def _tree(device, links, *, branched=False, worlds=2, loop=False, loop_hinge=False, loop_anchor=(0.0, 0.0, -0.1)):
+    """Driven revolute chains (or a two-branch tree) hanging above the ground.
+
+    ``loop`` closes the first and last links with a BALL, or with a REVOLUTE about z when ``loop_hinge`` is set.
+    """
     template = newton.ModelBuilder()
     joints = []
     bodies = []
@@ -638,9 +645,11 @@ def _tree(device, links, *, branched=False, worlds=2, loop=False):
         bodies.append(link)
     template.add_articulation(joints)
     if loop:
-        template.add_joint_ball(
-            bodies[0], bodies[-1], child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
-        )
+        child_xform = wp.transform(wp.vec3(*loop_anchor), wp.quat_identity())
+        if loop_hinge:
+            template.add_joint_revolute(bodies[0], bodies[-1], axis=wp.vec3(0.0, 0.0, 1.0), child_xform=child_xform)
+        else:
+            template.add_joint_ball(bodies[0], bodies[-1], child_xform=child_xform)
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds)
     return builder.finalize(device=device)
@@ -932,7 +941,7 @@ def _solver(model, *, enabled, velocity_limits=False, **options):
         assert solver._tree_plan is not None
     else:
         assert solver._tree_plan is None
-        assert solver._tree_net_wrenches == ()
+        assert solver._tree_net_wrench is None
     solver._prepare_augmented_state(model.state())
     return solver
 
@@ -1479,3 +1488,19 @@ def synthetic_fixture(*, worlds=3, witnesses=5, patches=True, seed=4, device="cp
     for name in ("_phi", "_target_velocity", "_row_rebound_velocity"):
         setattr(solver, name, zero((worlds, dense)))
     return solver, state, augmented, contacts
+
+
+def split_platforms(height, *, fixed=False):
+    """Build independent moving platforms with sixteen boxes on each."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    if fixed:
+        # The split tail indexes global IDs, including holes left by fixed articulations.
+        b.add_articulation([b.add_joint_fixed(-1, b.add_link())])
+    for j in range(64):
+        x = float(j * 3)
+        base = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+        b.add_shape_box(base, hx=1.0, hy=1.0, hz=0.1)
+        for i in range(16):
+            p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, height)
+            b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
+    return b.finalize(device="cuda:0")

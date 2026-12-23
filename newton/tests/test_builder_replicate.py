@@ -282,7 +282,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
             np.testing.assert_allclose(aabb_hi[base + s_mesh], [0.0, 0.2, 0.2])
 
             np.testing.assert_allclose(interior[base + s_sphere_small], [0.0, 0.0, 0.0])
-            np.testing.assert_allclose(interior[base + s_hull], [0.075, 0.05, 0.025], atol=1e-6)
+            np.testing.assert_allclose(interior[base + s_hull], [0.05, 0.05, 0.05], atol=1e-6)
             np.testing.assert_allclose(interior[base + s_mesh], [0.0, 0.0, 0.0])
 
             np.testing.assert_array_equal(vox[base + s_sphere_small], expected_sphere_vox)
@@ -688,7 +688,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
         source = ModelBuilder()
         root = source.add_link()
-        source.add_joint_fixed(-1, root)
+        source.add_articulation([source.add_joint_fixed(-1, root)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_ground_plane()
         source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
@@ -731,7 +731,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         source.end_world()
         source.begin_world()
         root = source.add_link()
-        source.add_joint_revolute(-1, root, collision_filter_parent=True)
+        source.add_articulation([source.add_joint_revolute(-1, root, collision_filter_parent=True)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
         source.end_world()
@@ -1770,8 +1770,9 @@ class TestModelBuilderReplicateLabelPrefixes(unittest.TestCase):
                     dtype=wp.int32,
                     frequency=Model.AttributeFrequency.SHAPE,
                     namespace="mujoco",
+                    references="shape",
                     default=-1,
-                    values={s0: 7, 1: -1},
+                    values={s0: s0, 1: -1},
                 )
             )
             src.add_custom_values(

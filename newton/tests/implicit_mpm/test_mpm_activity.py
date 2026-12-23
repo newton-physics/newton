@@ -32,12 +32,17 @@ def test_sleeping(test, device):
     dt = 0.001
     sleeping = ParticleSleeping(model, cfg, sleep_time=2 * dt)
     wake = wp.ones(3, dtype=wp.bool, device=device)
+    step_flags = wp.empty_like(model.particle_flags)
+    step_mass = wp.empty_like(model.particle_mass)
 
     def step():
         sleeping.pre_step(state, dt, wake=wake)
         solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        step_flags.assign(solver._mpm_model.particle_flags)
+        step_mass.assign(model.particle_mass)
         solver.step(state, state, None, None, dt)
         sleeping.post_step(state)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
 
     solver.step(reference, reference, None, None, dt)
     solver.reset(state)
@@ -57,7 +62,7 @@ def test_sleeping(test, device):
 
     wake.assign(np.array([True, False, False]))
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 1])
     sleeping.reset()
     state.mpm.particle_qd_grad.fill_(wp.mat33(np.eye(3)))
     state.mpm.particle_stress.fill_(wp.mat33(np.eye(3)))
@@ -71,8 +76,12 @@ def test_sleeping(test, device):
     )
     before = [a.numpy().copy() for a in fields]
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 0])
-    np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 0, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 0])
+    np.testing.assert_array_equal(step_mass.numpy(), [1, 0, 1])
+    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(solver._mpm_model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
     for a, values in zip(fields, before, strict=True):
         np.testing.assert_array_equal(a.numpy()[1:], values[1:])
 
@@ -85,13 +94,10 @@ def test_sleeping(test, device):
     replay()
     test.assertGreater(state.particle_q.numpy()[2, 0], before[0][2, 0])
     state.particle_f.zero_()
-    sleeping.restore()
-    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
     sleeping.reset()
     state.particle_qd.fill_(wp.vec3(1.0, 0.0, 0.0))
     replay()
-    np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
+    np.testing.assert_array_equal(step_flags.numpy(), [1, 1, 1])
     solver.check_sparse_grid_rebuild_status()
 
     # A direct request keeps the other occupants awake even after the requester leaves.
@@ -107,9 +113,31 @@ def test_sleeping(test, device):
     state.particle_q.assign(positions)
     for expected in (1, 1, 0):
         sleeping.pre_step(state, dt, wake=wake)
-        sleeping.post_step(state)
         test.assertEqual(model.particle_flags.numpy()[1], expected)
-    sleeping.restore()
+        sleeping.post_step(state)
+
+
+def test_wake_column(test, device):
+    """Wake material above a disturbed patch without spreading across the bed or jumping a gap."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for x, z in ((0, 0), (0, 1), (0, 2), (0, 4), (1, 2), (2, 2)):
+        builder.add_particle((x + 0.5, 0.5, z + 0.5), (0.0, 0.0, 0.0), mass=1.0, radius=0.1)
+    model = builder.finalize(device=device)
+    state = model.state()
+    cfg = SolverImplicitMPM.Config(voxel_size=0.5, velocity_basis="Q1", collider_basis="Q1")
+    sleeping = ParticleSleeping(model, cfg, sleep_time=0.0)
+    wake = wp.array([True, False, False, False, False, False], dtype=wp.bool, device=device)
+    for mass in (1.0, 2.0):
+        # Density edits between steps must survive temporary support pinning.
+        model.particle_mass.fill_(mass)
+        model.particle_inv_mass.fill_(1.0 / mass)
+        sleeping.pre_step(state, 0.002, wake=wake)
+        np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1, 0, 1, 0])
+        np.testing.assert_array_equal(model.particle_mass.numpy(), [mass, mass, mass, mass, 0, mass])
+        sleeping.post_step(state)
+        np.testing.assert_array_equal(model.particle_mass.numpy(), mass)
+        np.testing.assert_array_equal(model.particle_inv_mass.numpy(), 1.0 / mass)
 
 
 def test_streaming_recycles_only_leaving_sites(test, device):
@@ -164,6 +192,7 @@ def test_streaming_recycles_only_leaving_sites(test, device):
         solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
         solver.step(state, state, None, None, 0.001)
         sleeping.post_step(state)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
         pool.post_step(state)
 
     step()
@@ -498,6 +527,9 @@ class TestMPMActivity(unittest.TestCase):
     """Exercise standalone activity helpers with real implicit MPM steps."""
 
 
+add_function_test(
+    TestMPMActivity, "test_wake_column", test_wake_column, devices=get_test_devices(mode="basic"), check_output=False
+)
 add_function_test(
     TestMPMActivity, "test_sleeping", test_sleeping, devices=get_test_devices(mode="basic"), check_output=False
 )

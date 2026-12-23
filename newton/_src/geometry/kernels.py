@@ -1369,7 +1369,7 @@ def edge_colliding_edges_detection_kernel(
     edge_indices: vertex index buffer for each edge
     edge_colliding_edges_offsets: where each edge's collision buffer starts
     edge_colliding_edges_buffer_sizes: size of each edge's collision buffer, will be modified if resizing is needed
-    edge_edge_parallel_epsilon: threshold for treating edge directions as parallel
+    edge_edge_parallel_epsilon: squared length threshold [m²] for treating an edge as a point
     edge_filtering_list: edge indices to exclude from collision checks
     edge_filtering_list_offsets: offsets into the edge filtering list
     min_distance_filtering_ref_pos: reference positions used for minimum-distance filtering
@@ -1482,6 +1482,149 @@ def edge_colliding_edges_detection_kernel(
     edge_colliding_edges_min_dist[e_index] = min_dis_to_edges
 
 
+@wp.func
+def _edge_separates(a: wp.vec3, b: wp.vec3, normal: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, guard: float):
+    axis = wp.cross(b - a, normal)
+    return wp.min(wp.dot(axis, p - a), wp.min(wp.dot(axis, q - a), wp.dot(axis, r - a))) > guard
+
+
+@wp.func
+def _triangle_separates(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, span: float):
+    # Reject only clear separation along the face normal or across an
+    # edge. Account for FP32 roundoff in the cubic and quartic products.
+    normal = wp.cross(b - a, c - a)
+    guard = 32.0 * 1.1920929e-7 * span * span * span
+    x = wp.dot(normal, p - a)
+    y = wp.dot(normal, q - a)
+    z = wp.dot(normal, r - a)
+    if wp.min(x, wp.min(y, z)) > guard or wp.max(x, wp.max(y, z)) < -guard:
+        return True
+    edge_guard = 2.0 * guard * span
+    return (
+        _edge_separates(a, b, normal, p, q, r, edge_guard)
+        or _edge_separates(b, c, normal, p, q, r, edge_guard)
+        or _edge_separates(c, a, normal, p, q, r, edge_guard)
+    )
+
+
+@wp.func
+def _triangle_plane_sides(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d):
+    n = wp.cross(b - a, c - a)
+    return wp.vec3d(wp.dot(n, p - a), wp.dot(n, q - a), wp.dot(n, r - a))
+
+
+@wp.func_native("""
+    // Compute the sign of det(b-a, p-a, q-a) without rounding the
+    // differences. Expand (a x b) . (q - p) + (p x q) . (b - a).
+    // The 24 triple products each contribute at most two components.
+    double parts[48];
+    int count = 0;
+    auto add = [&](double x) {
+        // Grow a nonoverlapping expansion with TwoSum, low parts first.
+        int n = 0;
+        for (int i = 0; i < count; ++i) {
+            double y = parts[i], s = x + y, t = s - x;
+            double lo = (x - (s - t)) + (y - t);
+            if (lo != 0.0) parts[n++] = lo;
+            x = s;
+        }
+        if (x != 0.0) parts[n++] = x;
+        count = n;
+    };
+    auto product = [&](double xy, double z) {
+        // Each coordinate has at most 24 significant bits, so xy is
+        // exact in binary64. FMA recovers the low part of xy * z.
+        double hi = xy * z;
+        add(::fma(xy, z, -hi));
+        add(hi);
+    };
+    for (int i = 0; i < 3; ++i) {
+        int j = (i + 1) % 3, k = (i + 2) % 3;
+        product(a[j] * b[k], q[i]);
+        product(a[j] * b[k], -p[i]);
+        product(a[k] * b[j], p[i]);
+        product(a[k] * b[j], -q[i]);
+        product(p[j] * q[k], b[i]);
+        product(p[j] * q[k], -a[i]);
+        product(p[k] * q[j], a[i]);
+        product(p[k] * q[j], -b[i]);
+    }
+    // The most significant nonzero component determines the sign.
+    return count ? parts[count - 1] : 0.0;
+""")
+def _edge_volume_sign(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d) -> wp.float64: ...
+
+
+# Keep the expansion's local storage out of the common path.
+@wp.func(inline=False)
+def _exact_edge_separation(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d, side: wp.float64):
+    return _edge_volume_sign(a, b, p, q) * side > wp.float64(0.0)
+
+
+@wp.func
+def _same_edge_projection(u: wp.vec3d, v: wp.vec3d):
+    # Both endpoint differences vanish along the same two axes.
+    extent = wp.max(wp.abs(u), wp.abs(v))
+    x = extent[0] == wp.float64(0.0)
+    y = extent[1] == wp.float64(0.0)
+    z = extent[2] == wp.float64(0.0)
+    return (x and y) or (x and z) or (y and z)
+
+
+@wp.func
+def _edges_separated(a: wp.vec3d, b: wp.vec3d, p: wp.vec3d, q: wp.vec3d, side: wp.float64, bound: wp.float64):
+    volume = wp.dot(wp.cross(b - a, p - a), q - a)
+    if wp.abs(volume) <= bound:
+        # Matching projections imply coplanarity and are common on
+        # layered grids. Otherwise even a rounded zero can hide a gap.
+        if _same_edge_projection(a - p, b - q) or _same_edge_projection(a - q, b - p):
+            return False
+        return _exact_edge_separation(a, b, p, q, side)
+    return volume * side > wp.float64(0.0)
+
+
+@wp.func
+def _lone_vertex_first(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, sides: wp.vec3d):
+    # Preserve winding while rotating the triangle to start at the
+    # vertex on its own side of the opposite plane.
+    if sides[0] * sides[1] > wp.float64(0.0):
+        return c, a, b, sides[2]
+    if sides[0] * sides[2] > wp.float64(0.0):
+        return b, c, a, sides[1]
+    return a, b, c, sides[0]
+
+
+@wp.func
+def _triangles_intersect(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, p: wp.vec3d, q: wp.vec3d, r: wp.vec3d, span: wp.float64
+):
+    abc = _triangle_plane_sides(p, q, r, a, b, c)
+    pqr = _triangle_plane_sides(a, b, c, p, q, r)
+    # Only use strict signs clear of both Warp's plane tolerance and the
+    # cubic roundoff bound from _triangle_separates, here in FP64.
+    bound = wp.float64(32.0 * 2.220446049250313e-16) * span * span * span
+    guard = wp.max(wp.float64(1.0e-6), bound)
+    if wp.min(wp.min(wp.abs(abc)), wp.min(wp.abs(pqr))) <= guard:
+        # Distinct indices can share a position even after adjacency filtering.
+        if a == p or a == q or a == r or b == p or b == q or b == r or c == p or c == q or c == r:
+            return True
+        # Translate only for Warp. The exact edge test needs the original significands.
+        origin = wp.min(wp.min(a, wp.min(b, c)), wp.min(p, wp.min(q, r)))
+        return wp.intersect_tri_tri(a - origin, b - origin, c - origin, p - origin, q - origin, r - origin) != 0
+    if wp.min(abc) * wp.max(abc) > wp.float64(0.0) or wp.min(pqr) * wp.max(pqr) > wp.float64(0.0):
+        return False
+
+    # Both triangles straddle the opposite plane. Their intervals along
+    # the planes' intersection line have endpoints on AB, AC and PQ, PR.
+    a, b, c, side = _lone_vertex_first(a, b, c, abc)
+    p, q, r, other = _lone_vertex_first(p, q, r, pqr)
+    # Match the signs so AB and PQ give opposite ends of the intervals.
+    # The intervals are disjoint only if AB lies beyond PQ or AC beyond PR.
+    if side * other < wp.float64(0.0):
+        b, c = c, b
+    return not (_edges_separated(a, b, p, q, side, bound) or _edges_separated(a, c, p, r, -side, bound))
+
+
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
     bvh_id: wp.handle,
@@ -1535,7 +1678,36 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        if wp.intersect_tri_tri(v1, v2, v3, u1, u2, u3):
+        other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
+        origin = wp.min(lower, other_lower)
+        extent = wp.max(upper, other_upper) - origin
+        span = wp.max(extent[0], wp.max(extent[1], extent[2]))
+        if span == 0.0:
+            continue
+
+        # Plane tests alone cannot rule out small gaps at edge crossings.
+        # Use FP32 only to reject clear misses, including coplanar ones.
+        if _triangle_separates(v1, v2, v3, u1, u2, u3, span) or _triangle_separates(u1, u2, u3, v1, v2, v3, span):
+            continue
+
+        # Warp zeros plane evaluations below 1e-6. A span of at least 64
+        # keeps this below 4e-12 of the cubed span. Doubling preserves
+        # exact touches that rounding by an arbitrary scale can separate.
+        scale = wp.float64(1.0)
+        while span < 64.0:
+            span *= 2.0
+            scale *= wp.float64(2.0)
+
+        # Keep binary32 significands intact for the edge sign test.
+        if _triangles_intersect(
+            wp.vec3d(v1) * scale,
+            wp.vec3d(v2) * scale,
+            wp.vec3d(v3) * scale,
+            wp.vec3d(u1) * scale,
+            wp.vec3d(u2) * scale,
+            wp.vec3d(u3) * scale,
+            wp.float64(span),
+        ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:

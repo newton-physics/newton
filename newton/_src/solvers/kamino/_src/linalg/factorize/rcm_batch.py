@@ -116,7 +116,9 @@ def _make_rcm_batch_kernels(dtype):
     """
     module_name = f"rcm_batch_kernels_{getattr(dtype, '__name__', str(dtype))}"
     module = wp.get_module(module_name)
-    module.options.update({"enable_backward": False, "default_grid_stride": False})
+    module.options.update(
+        {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+    )
 
     @wp.kernel(module=module)
     def prepare_reorder_kernel(
@@ -517,6 +519,8 @@ def create_rcm_batch_launch(
     """
     if perm_flat.dtype != wp.int32:
         raise TypeError(f"perm_flat must be wp.int32; got {perm_flat.dtype}")
+    if max_dim == 0:
+        return lambda: None
     dtype = A_flat.dtype
 
     if device is None:
@@ -687,8 +691,8 @@ def create_rcm_batch_launch(
     def callback():
         prepare_reorder_launch.launch()
 
-        # Skip the staged traversal on CPU when all permutations are cached
-        if not device.is_cuda and not scratch["reorder_active"].numpy().any():
+        # Only eager CPU execution has written reorder_active at this point.
+        if device.is_cpu and not device.is_capturing and not scratch["reorder_active"].numpy().any():
             return
         init_and_degree_launch.launch()
         if complete_cuda_launch is not None:
