@@ -16,13 +16,11 @@ if TYPE_CHECKING:
 
 
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-SHAPE_BOUNDS_BLOCK_DIM = 256
 _SHAPE_FLAG_VISIBLE = wp.constant(wp.int32(int(ShapeFlags.VISIBLE)))
 
 
 @wp.func
 def compute_box_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[wp.vec3f, wp.vec3f]:
-    """World-space bounds of a box centered at the origin of ``transform`` with half extents ``size``."""
     center = wp.transform_get_translation(transform)
     rotation = wp.quat_to_matrix(wp.transform_get_rotation(transform))
     half = wp.abs(size)
@@ -145,6 +143,11 @@ def compute_gaussian_bvh_bounds(
     uppers[tid] = upper
 
 
+@wp.func
+def is_mesh_backed(geom_type: wp.int32) -> wp.bool:
+    return geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD
+
+
 @wp.kernel(enable_backward=False)
 def compute_shape_local_bounds(
     in_shape_type: wp.array[wp.int32],
@@ -157,12 +160,7 @@ def compute_shape_local_bounds(
     min_point = wp.vec3(MAXVAL)
     max_point = wp.vec3(-MAXVAL)
 
-    if (
-        in_shape_type[shape_index] == GeoType.MESH
-        or in_shape_type[shape_index] == GeoType.CONVEX_MESH
-        or in_shape_type[shape_index] == GeoType.HFIELD
-    ):
-        # Heightfields and convex meshes store mesh-backed geometry in shape_source_ptr.
+    if is_mesh_backed(in_shape_type[shape_index]):
         mesh = wp.mesh_get(in_shape_ptr[shape_index])
         for i in range(lane, mesh.points.shape[0], wp.block_dim()):
             min_point = wp.min(min_point, mesh.points[i])
@@ -214,10 +212,7 @@ def bvh_group(world: wp.int32, world_count: wp.int32) -> wp.int32:
 
 
 def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
-    """Create the kernel that computes the world transform and bounds of each shape in the BVH.
-
-    Builds also compute the BVH groups; refits keep them.
-    """
+    """Builds also compute the BVH groups; refits keep them."""
 
     @wp.kernel(enable_backward=False)
     def compute_shape_bvh_bounds(
@@ -259,12 +254,7 @@ def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
             lower, upper = compute_ellipsoid_bounds(transform, size)
         elif geom_type == GeoType.BOX:
             lower, upper = compute_box_bounds(transform, size)
-        elif (
-            geom_type == GeoType.MESH
-            or geom_type == GeoType.CONVEX_MESH
-            or geom_type == GeoType.HFIELD
-            or geom_type == GeoType.GAUSSIAN
-        ):
+        elif is_mesh_backed(geom_type) or geom_type == GeoType.GAUSSIAN:
             min_bounds = shape_bounds[shape_index, 0]
             max_bounds = shape_bounds[shape_index, 1]
             lower, upper = compute_shape_bounds(transform, size, min_bounds, max_bounds)
@@ -278,7 +268,6 @@ def create_shape_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
 
 
 def create_particle_bvh_bounds_kernel(compute_groups: bool) -> wp.Kernel:
-    """Create the particle BVH bounds kernel. Builds also compute the BVH groups; refits keep them."""
 
     @wp.kernel(enable_backward=False)
     def compute_particle_bvh_bounds(
@@ -312,26 +301,52 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
 
+def launch_bvh_group_roots(bvh: wp.Bvh, group_roots: wp.array[wp.int32]) -> None:
+    wp.launch(
+        kernel=compute_bvh_group_roots,
+        dim=group_roots.shape[0],
+        inputs=[bvh.id, group_roots],
+        device=group_roots.device,
+    )
+
+
+def launch_shape_local_bounds(
+    model: Model, shape_types: wp.array[wp.int32], shape_source_ptr: wp.array[wp.handle]
+) -> wp.array2d[wp.vec3f]:
+    """Local bounds of each mesh-backed or Gaussian shape, before its scale, shape ``[shape_count, 2]``."""
+    bounds = wp.empty((shape_types.shape[0], 2), dtype=wp.vec3f, device=model.device)
+    wp.launch_tiled(
+        kernel=compute_shape_local_bounds,
+        dim=shape_types.shape[0],
+        block_dim=256,
+        inputs=[shape_types, shape_source_ptr, model.gaussians_data, bounds],
+        device=model.device,
+    )
+    return bounds
+
+
 def launch_shape_bvh_bounds(
     model: Model,
     state: State,
+    shapes: wp.array[wp.uint32],
+    local_bounds: wp.array2d[wp.vec3f],
+    world_transforms: wp.array[wp.transformf],
     lowers: wp.array[wp.vec3f],
     uppers: wp.array[wp.vec3f],
     groups: wp.array[wp.int32] | None = None,
 ) -> None:
-    """Compute ``model.bvh_shape_world_transforms`` and the shape BVH bounds, and the BVH groups if ``groups`` is given."""
     wp.launch(
         kernel=compute_shape_bvh_bounds if groups is None else compute_shape_bvh_bounds_and_groups,
-        dim=model.bvh_shape_count_enabled,
+        dim=shapes.shape[0],
         inputs=[
-            model.bvh_shape_enabled,
+            shapes,
             model.shape_type,
             model.shape_scale,
             state.body_q,
             model.shape_body,
             model.shape_transform,
-            model.bvh_shape_bounds,
-            model.bvh_shape_world_transforms,
+            local_bounds,
+            world_transforms,
             lowers,
             uppers,
             model.shape_world,
@@ -349,7 +364,6 @@ def launch_particle_bvh_bounds(
     uppers: wp.array[wp.vec3f],
     groups: wp.array[wp.int32] | None = None,
 ) -> None:
-    """Compute the particle BVH bounds into ``lowers``/``uppers``, and the BVH groups if ``groups`` is given."""
     wp.launch(
         kernel=compute_particle_bvh_bounds if groups is None else compute_particle_bvh_bounds_and_groups,
         dim=state.particle_count,

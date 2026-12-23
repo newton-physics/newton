@@ -17,10 +17,12 @@ import warp as wp
 import warp_optix as wo
 
 from . import raycast
+from .bvh import compute_shape_world_transforms, launch_shape_bvh_bounds, launch_shape_local_bounds
+from .flags import ShapeFlags
 from .types import GeoType
 
 if TYPE_CHECKING:
-    from ..sim import Model
+    from ..sim import Model, State
 
 # Raygen register cap: the occupancy gain outweighs the extra spills.
 _MAX_REGISTERS = 80
@@ -233,6 +235,96 @@ def launch_optix_shape_instances(model: Model, shapes: OptixShapes) -> None:
         ],
         device=model.device,
     )
+
+
+def build_shapes(model: Model, state: State, shape_flags: ShapeFlags, extent: float | None) -> OptixShapes:
+    check_supported(model)
+    device = model.device
+    shape_count = model.shape_count
+
+    enabled = np.flatnonzero(model._query_shape_flags() & int(shape_flags)).astype(np.int32)
+    transforms = wp.zeros(shape_count, dtype=wp.transformf, device=device)
+    lowers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
+    uppers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
+    if shape_count:
+        launch_shape_bvh_bounds(
+            model,
+            state,
+            wp.array(enabled.astype(np.uint32), dtype=wp.uint32, device=device),
+            launch_shape_local_bounds(model, model.shape_type, model.shape_source_ptr),
+            transforms,
+            lowers,
+            uppers,
+        )
+
+    types = model.shape_type.numpy() if shape_count else np.empty(0, dtype=np.int32)
+    # Convex hulls and heightfields are traced as their triangle meshes.
+    types = np.where(np.isin(types, (GeoType.CONVEX_MESH, GeoType.HFIELD)), GeoType.MESH, types).astype(np.int32)
+    # Bounding spheres about the shape origins.
+    origins = transforms.numpy()[enabled, :3]
+    radii = np.zeros(shape_count, dtype=np.float32)
+    radii[enabled] = np.linalg.norm(
+        np.maximum(np.abs(lowers.numpy() - origins), np.abs(uppers.numpy() - origins)), axis=1
+    )
+    reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
+    # Planes are intersected analytically, outside the cells.
+    plane = types[enabled] == GeoType.PLANE
+    shape_world = model.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
+    instance_shapes = enabled[~plane]
+    world_plane_shapes = enabled[plane & (shape_world[enabled] >= 0)]
+    world_plane_shapes = world_plane_shapes[np.argsort(shape_world[world_plane_shapes], kind="stable")]
+    plane_worlds = shape_world[world_plane_shapes]
+    world_planes = np.full((model.world_count, np.bincount(plane_worlds).max(initial=0)), -1, dtype=np.int32)
+    world_planes[plane_worlds, np.arange(len(plane_worlds)) - np.searchsorted(plane_worlds, plane_worlds)] = (
+        world_plane_shapes
+    )
+    grid = int(np.ceil((model.world_count + 1) ** (1.0 / 3.0)))
+    while grid**3 < model.world_count + 1:
+        grid += 1
+    geometry, traversables = build_shape_geometry(model, enabled, types)
+    shapes = OptixShapes(
+        id=0,
+        accel=None,
+        geometry=geometry,
+        shape_types=wp.array(types, dtype=wp.int32, device=device),
+        shape_world_transforms=transforms,
+        shape_traversables=traversables,
+        instance_shapes=wp.array(instance_shapes, dtype=wp.int32, device=device),
+        instances=wp.empty(len(instance_shapes), dtype=wo.Instance, device=device),
+        shape_radii=wp.array(radii, dtype=wp.float32, device=device),
+        planes=tuple(int(si) for si in enabled[plane & (shape_world[enabled] < 0)]),
+        world_planes=wp.array(world_planes, dtype=wp.int32, device=device),
+        # Room for shapes to move.
+        extent=extent or max(2.0 * float(reach[~plane].max(initial=0.0)), 1.0),
+        out_of_cell=wp.zeros(1, dtype=wp.int32, device=device),
+        grid=grid,
+        world_count=model.world_count,
+        has_global_instances=bool(np.any(shape_world[instance_shapes] < 0)),
+    )
+    launch_optix_shape_instances(model, shapes)
+    if shapes.has_instances:
+        shapes.accel = wo.Accel(
+            [wo.instances(shapes.instances, shapes.geometry)],
+            flags=wo.BuildFlags.ALLOW_UPDATE | wo.BuildFlags.PREFER_FAST_BUILD,
+        )
+        shapes.id = shapes.accel.id
+    return shapes
+
+
+def refit_shapes(model: Model, state: State) -> None:
+    if model.device.stream.is_capturing:
+        raise RuntimeError("Model.bvh_refit_shapes(backend='optix') does not support CUDA graph capture")
+    shapes = model.optix_shapes
+    if model.shape_count:
+        wp.launch(
+            kernel=compute_shape_world_transforms,
+            dim=model.shape_count,
+            inputs=[state.body_q, model.shape_body, model.shape_transform, shapes.shape_world_transforms],
+            device=model.device,
+        )
+    launch_optix_shape_instances(model, shapes)
+    if shapes.accel is not None:
+        shapes.accel.refit()
 
 
 def create_pipeline(shapes: OptixShapes, kernel: wp.Kernel, *, enable_backface_culling: bool = False) -> wo.Pipeline:

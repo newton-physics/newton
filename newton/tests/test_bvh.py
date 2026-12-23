@@ -10,18 +10,19 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.geometry.bvh import SHAPE_BOUNDS_BLOCK_DIM, compute_shape_local_bounds
+from newton._src.geometry.bvh import compute_shape_local_bounds
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
+BLOCK_DIM = 256
 # Straddle the reduction block size: fewer points than lanes (idle lanes reduce only the
 # sentinel), one lane short of full, exactly one iteration per lane, a single strided tail
 # element, and several iterations per lane.
 POINT_COUNTS = (
     3,
-    SHAPE_BOUNDS_BLOCK_DIM - 1,
-    SHAPE_BOUNDS_BLOCK_DIM,
-    SHAPE_BOUNDS_BLOCK_DIM + 1,
-    4 * SHAPE_BOUNDS_BLOCK_DIM + 1,
+    BLOCK_DIM - 1,
+    BLOCK_DIM,
+    BLOCK_DIM + 1,
+    4 * BLOCK_DIM + 1,
 )
 
 
@@ -169,7 +170,7 @@ def test_tiled_local_bounds_rebuild(test: TestShapeBvhBounds, device: str):
         call for call in launch_tiled.call_args_list if call.kwargs.get("kernel") is compute_shape_local_bounds
     ]
     test.assertEqual(len(local_bounds_launches), 1)
-    test.assertEqual(local_bounds_launches[0].kwargs["block_dim"], SHAPE_BOUNDS_BLOCK_DIM)
+    test.assertEqual(local_bounds_launches[0].kwargs["block_dim"], BLOCK_DIM)
 
     changed_vertices = vertices.copy()
     changed_vertices[num_points // 3] = (-8.0, 9.0, -10.0)

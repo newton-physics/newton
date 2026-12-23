@@ -12,7 +12,7 @@ import numpy as np
 import warp as wp
 
 from ..utils.mesh import MeshAdjacency
-from .bvh import compute_bvh_group_roots
+from .bvh import launch_bvh_group_roots
 from .kernels import (
     compute_edge_aabbs,
     compute_edge_groups,
@@ -674,12 +674,7 @@ class TriMeshCollisionDetector:
 
         self.bvh_tris = wp.Bvh(self.lower_bounds_tris, self.upper_bounds_tris, groups=self.tri_groups)
         self.bvh_tris_group_roots = wp.zeros(model.world_count + 1, dtype=wp.int32, device=model.device)
-        wp.launch(
-            kernel=compute_bvh_group_roots,
-            dim=model.world_count + 1,
-            inputs=[self.bvh_tris.id, self.bvh_tris_group_roots],
-            device=model.device,
-        )
+        launch_bvh_group_roots(self.bvh_tris, self.bvh_tris_group_roots)
 
         # Collision detection results live in a TriMeshCollisionInfo owned outside
         # the detector. Explicitly one of: injected (collision_info=...), self-built
@@ -726,12 +721,7 @@ class TriMeshCollisionDetector:
         )
         self.bvh_edges_group_roots = wp.full(model.world_count + 1, -1, dtype=wp.int32, device=model.device)
         if self.bvh_edges is not None:
-            wp.launch(
-                kernel=compute_bvh_group_roots,
-                dim=model.world_count + 1,
-                inputs=[self.bvh_edges.id, self.bvh_edges_group_roots],
-                device=model.device,
-            )
+            launch_bvh_group_roots(self.bvh_edges, self.bvh_edges_group_roots)
 
         self.resize_flags = wp.zeros(shape=(4,), dtype=wp.int32, device=self.device)
 
@@ -1197,12 +1187,7 @@ class TriMeshCollisionDetector:
             device=self.model.device,
         )
         self.bvh_tris.rebuild()
-        wp.launch(
-            kernel=compute_bvh_group_roots,
-            dim=self.model.world_count + 1,
-            inputs=[self.bvh_tris.id, self.bvh_tris_group_roots],
-            device=self.model.device,
-        )
+        launch_bvh_group_roots(self.bvh_tris, self.bvh_tris_group_roots)
 
         wp.launch(
             kernel=compute_edge_aabbs,
@@ -1214,12 +1199,7 @@ class TriMeshCollisionDetector:
         if self.bvh_edges is None:
             return
         self.bvh_edges.rebuild()
-        wp.launch(
-            kernel=compute_bvh_group_roots,
-            dim=self.model.world_count + 1,
-            inputs=[self.bvh_edges.id, self.bvh_edges_group_roots],
-            device=self.model.device,
-        )
+        launch_bvh_group_roots(self.bvh_edges, self.bvh_edges_group_roots)
 
     def refit(self, new_pos=None):
         if new_pos is not None:

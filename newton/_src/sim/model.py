@@ -2422,17 +2422,21 @@ class Model:
                 raise ValueError("shape_groups requires backend='warp'")
             if optix_extent is not None and not optix_extent > 0.0:
                 raise ValueError(f"optix_extent must be positive, got {optix_extent}")
-            self._optix_build_shapes(state, shape_flags, optix_extent)
+            try:
+                from ..geometry.optix import build_shapes  # noqa: PLC0415
+            except ImportError as exc:
+                raise RuntimeError("Building OptiX shapes requires the newton[optix] extra") from exc
+            self.optix_shapes = None
+            self.optix_shapes = build_shapes(self, state, shape_flags, optix_extent)
             return
         if backend != "warp":
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
         if optix_extent is not None:
             raise ValueError("optix_extent requires backend='optix'")
         from ..geometry.bvh import (  # noqa: PLC0415
-            SHAPE_BOUNDS_BLOCK_DIM,
-            compute_bvh_group_roots,
-            compute_shape_local_bounds,
+            launch_bvh_group_roots,
             launch_shape_bvh_bounds,
+            launch_shape_local_bounds,
         )
 
         for name in shape_groups:
@@ -2444,32 +2448,11 @@ class Model:
         shape_count = self.shape_count
         world_count_total = self.world_count + 1
 
-        self.bvh_shape_bounds = wp.empty((shape_count, 2), dtype=wp.vec3f, ndim=2, device=device)
-        wp.launch_tiled(
-            kernel=compute_shape_local_bounds,
-            dim=shape_count,
-            block_dim=SHAPE_BOUNDS_BLOCK_DIM,
-            inputs=[
-                self.shape_type,
-                self.shape_source_ptr,
-                self.gaussians_data,
-                self.bvh_shape_bounds,
-            ],
-            device=device,
-        )
+        self.bvh_shape_bounds = launch_shape_local_bounds(self, self.shape_type, self.shape_source_ptr)
         if self._has_variant_rows:
-            self._bvh_variant_bounds = wp.empty((self._variant_shape_count, 2), dtype=wp.vec3f, ndim=2, device=device)
-            wp.launch_tiled(
-                kernel=compute_shape_local_bounds,
-                dim=self._variant_shape_count,
-                block_dim=SHAPE_BOUNDS_BLOCK_DIM,
-                inputs=[
-                    self._variant_shape_geometry["shape_type"],
-                    self._variant_shape_geometry["shape_source_ptr"],
-                    self.gaussians_data,
-                    self._bvh_variant_bounds,
-                ],
-                device=device,
+            geometry = self._variant_shape_geometry
+            self._bvh_variant_bounds = launch_shape_local_bounds(
+                self, geometry["shape_type"], geometry["shape_source_ptr"]
             )
 
         # Variant rows get a BVH entry if any variant shape they can hold would, whatever the opacity of the
@@ -2504,17 +2487,21 @@ class Model:
         lowers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         uppers = wp.zeros(self.bvh_shape_count_enabled, dtype=wp.vec3f, device=device)
         groups = wp.empty(self.bvh_shape_count_enabled, dtype=wp.int32, device=device)
-        launch_shape_bvh_bounds(self, state, lowers, uppers, groups)
+        launch_shape_bvh_bounds(
+            self,
+            state,
+            self.bvh_shape_enabled,
+            self.bvh_shape_bounds,
+            self.bvh_shape_world_transforms,
+            lowers,
+            uppers,
+            groups,
+        )
 
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
-        wp.launch(
-            kernel=compute_bvh_group_roots,
-            dim=world_count_total,
-            inputs=[self.bvh_shapes.id, self.bvh_shapes_group_roots],
-            device=device,
-        )
+        launch_bvh_group_roots(self.bvh_shapes, self.bvh_shapes_group_roots)
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
         """Refit the shape BVH stored on this model for the current state.
@@ -2522,8 +2509,7 @@ class Model:
         The shape BVH is built automatically by :meth:`ModelBuilder.finalize`.
         Manually populated models must call :meth:`bvh_build_shapes` first.
         Updates world-space shape transforms from ``state.body_q`` and refits
-        the BVH in place, and marks the leaves of empty variant rows (see
-        :meth:`select_body_variants`) so that ray queries skip them.
+        the BVH in place.
 
         With ``backend="optix"``, refits :attr:`optix_shapes` instead, which must have been built
         with ``bvh_build_shapes(state, backend="optix")``. The OptiX refit cannot be recorded in a
@@ -2543,14 +2529,19 @@ class Model:
             The ``backend`` argument and the OptiX backend may change without prior notice.
         """
         if backend == "optix":
-            self._optix_refit_shapes(state)
+            if self.optix_shapes is None:
+                raise RuntimeError(
+                    "Model.bvh_refit_shapes(backend='optix') requires "
+                    "Model.bvh_build_shapes(backend='optix') to have been called first."
+                )
+            from ..geometry.optix import refit_shapes  # noqa: PLC0415
+
+            refit_shapes(self, state)
             return
         if backend != "warp":
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
 
-        from ..geometry.bvh import (  # noqa: PLC0415
-            launch_shape_bvh_bounds,
-        )
+        from ..geometry.bvh import launch_shape_bvh_bounds  # noqa: PLC0415
 
         if self.shape_count == 0:
             return
@@ -2559,7 +2550,15 @@ class Model:
         if self.bvh_shape_count_enabled == 0:
             return
 
-        launch_shape_bvh_bounds(self, state, self.bvh_shapes.lowers, self.bvh_shapes.uppers)
+        launch_shape_bvh_bounds(
+            self,
+            state,
+            self.bvh_shape_enabled,
+            self.bvh_shape_bounds,
+            self.bvh_shape_world_transforms,
+            self.bvh_shapes.lowers,
+            self.bvh_shapes.uppers,
+        )
         self.bvh_shapes.refit()
 
     def _shape_group(self, name: str) -> ShapeGroup:
@@ -2585,137 +2584,6 @@ class Model:
             f"Shape group {shape_group!r} is not in the shape BVH; add it to ModelBuilder.default_bvh_cfg.shape_groups "
             "or pass it to Model.bvh_build_shapes(shape_groups=...)."
         )
-
-    def _optix_build_shapes(self, state: State, shape_flags: ShapeFlags, extent: float | None) -> None:
-        """Build :attr:`optix_shapes`; see :meth:`bvh_build_shapes`."""
-        try:
-            from ..geometry import optix  # noqa: PLC0415
-        except ImportError as exc:
-            raise RuntimeError("Building OptiX shapes requires the newton[optix] extra") from exc
-        from ..geometry.bvh import (  # noqa: PLC0415
-            SHAPE_BOUNDS_BLOCK_DIM,
-            compute_shape_bvh_bounds,
-            compute_shape_local_bounds,
-        )
-        from ..geometry.types import GeoType  # noqa: PLC0415
-
-        optix.check_supported(self)
-        self.optix_shapes = None
-        device = self.device
-        shape_count = self.shape_count
-
-        enabled = np.flatnonzero(self._query_shape_flags() & int(shape_flags)).astype(np.int32)
-        transforms = wp.zeros(shape_count, dtype=wp.transformf, device=device)
-
-        # World-space bounds size the cell that holds each world.
-        local_bounds = wp.empty((shape_count, 2), dtype=wp.vec3f, device=device)
-        wp.launch_tiled(
-            kernel=compute_shape_local_bounds,
-            dim=shape_count,
-            block_dim=SHAPE_BOUNDS_BLOCK_DIM,
-            inputs=[self.shape_type, self.shape_source_ptr, self.gaussians_data, local_bounds],
-            device=device,
-        )
-        lowers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
-        uppers = wp.zeros(enabled.shape[0], dtype=wp.vec3f, device=device)
-        wp.launch(
-            kernel=compute_shape_bvh_bounds,
-            dim=enabled.shape[0],
-            inputs=[
-                wp.array(enabled.astype(np.uint32), dtype=wp.uint32, device=device),
-                self.shape_type,
-                self.shape_scale,
-                state.body_q,
-                self.shape_body,
-                self.shape_transform,
-                local_bounds,
-                transforms,
-                lowers,
-                uppers,
-                None,
-                0,
-                None,
-            ],
-            device=device,
-        )
-
-        types = self.shape_type.numpy() if shape_count else np.empty(0, dtype=np.int32)
-        # Convex hulls and heightfields are traced as their triangle meshes.
-        types = np.where(np.isin(types, (GeoType.CONVEX_MESH, GeoType.HFIELD)), GeoType.MESH, types).astype(np.int32)
-        # Bounding spheres about the shape origins.
-        origins = transforms.numpy()[enabled, :3]
-        radii = np.zeros(shape_count, dtype=np.float32)
-        radii[enabled] = np.linalg.norm(
-            np.maximum(np.abs(lowers.numpy() - origins), np.abs(uppers.numpy() - origins)), axis=1
-        )
-        # Planes are intersected analytically, outside the cells.
-        bounded = types[enabled] != GeoType.PLANE
-        reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
-        shape_world = self.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
-        plane = types[enabled] == GeoType.PLANE
-        instance_shapes = enabled[~plane]
-        world_plane_shapes = enabled[plane & (shape_world[enabled] >= 0)]
-        world_plane_shapes = world_plane_shapes[np.argsort(shape_world[world_plane_shapes], kind="stable")]
-        plane_worlds = shape_world[world_plane_shapes]
-        world_planes = np.full((self.world_count, np.bincount(plane_worlds).max(initial=0)), -1, dtype=np.int32)
-        world_planes[plane_worlds, np.arange(len(plane_worlds)) - np.searchsorted(plane_worlds, plane_worlds)] = (
-            world_plane_shapes
-        )
-        grid = int(np.ceil((self.world_count + 1) ** (1.0 / 3.0)))
-        while grid**3 < self.world_count + 1:
-            grid += 1
-        geometry, traversables = optix.build_shape_geometry(self, enabled, types)
-        shapes = optix.OptixShapes(
-            id=0,
-            accel=None,
-            geometry=geometry,
-            shape_types=wp.array(types, dtype=wp.int32, device=device),
-            shape_world_transforms=transforms,
-            shape_traversables=traversables,
-            instance_shapes=wp.array(instance_shapes, dtype=wp.int32, device=device),
-            instances=wp.empty(len(instance_shapes), dtype=optix.wo.Instance, device=device),
-            shape_radii=wp.array(radii, dtype=wp.float32, device=device),
-            planes=tuple(int(si) for si in enabled[plane & (shape_world[enabled] < 0)]),
-            world_planes=wp.array(world_planes, dtype=wp.int32, device=device),
-            # Room for shapes to move.
-            extent=extent or max(2.0 * float(reach[bounded].max(initial=0.0)), 1.0),
-            out_of_cell=wp.zeros(1, dtype=wp.int32, device=device),
-            grid=grid,
-            world_count=self.world_count,
-            has_global_instances=bool(np.any(shape_world[instance_shapes] < 0)),
-        )
-        optix.launch_optix_shape_instances(self, shapes)
-        if shapes.has_instances:
-            shapes.accel = optix.wo.Accel(
-                [optix.wo.instances(shapes.instances, shapes.geometry)],
-                flags=optix.wo.BuildFlags.ALLOW_UPDATE | optix.wo.BuildFlags.PREFER_FAST_BUILD,
-            )
-            shapes.id = shapes.accel.id
-        self.optix_shapes = shapes
-
-    def _optix_refit_shapes(self, state: State) -> None:
-        """Refit :attr:`optix_shapes`; see :meth:`bvh_refit_shapes`."""
-        from ..geometry.bvh import compute_shape_world_transforms  # noqa: PLC0415
-        from ..geometry.optix import launch_optix_shape_instances  # noqa: PLC0415
-
-        shapes = self.optix_shapes
-        if shapes is None:
-            raise RuntimeError(
-                "Model.bvh_refit_shapes(backend='optix') requires "
-                "Model.bvh_build_shapes(backend='optix') to have been called first."
-            )
-        if self.device.stream.is_capturing:
-            raise RuntimeError("Model.bvh_refit_shapes(backend='optix') does not support CUDA graph capture")
-        if self.shape_count:
-            wp.launch(
-                kernel=compute_shape_world_transforms,
-                dim=self.shape_count,
-                inputs=[state.body_q, self.shape_body, self.shape_transform, shapes.shape_world_transforms],
-                device=self.device,
-            )
-        launch_optix_shape_instances(self, shapes)
-        if shapes.accel is not None:
-            shapes.accel.refit()
 
     def _variant_set_options(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Per variant set: its bodies' first rows, and each option's row offset and variant shape, on the host.
@@ -2784,7 +2652,7 @@ class Model:
                 are ``"sah"``, ``"median"``, ``"lbvh"``, or ``None`` to use
                 Warp's device-dependent default.
         """
-        from ..geometry.bvh import compute_bvh_group_roots, launch_particle_bvh_bounds  # noqa: PLC0415
+        from ..geometry.bvh import launch_bvh_group_roots, launch_particle_bvh_bounds  # noqa: PLC0415
 
         if state.particle_q is None or state.particle_count == 0:
             return
@@ -2801,12 +2669,7 @@ class Model:
         self.bvh_particles = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
         self.bvh_particles_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
-        wp.launch(
-            kernel=compute_bvh_group_roots,
-            dim=world_count_total,
-            inputs=[self.bvh_particles.id, self.bvh_particles_group_roots],
-            device=device,
-        )
+        launch_bvh_group_roots(self.bvh_particles, self.bvh_particles_group_roots)
 
     def bvh_refit_particles(self, state: State) -> None:
         """Refit the particle BVH stored on this model for the current state.

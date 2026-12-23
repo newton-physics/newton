@@ -180,7 +180,6 @@ def create_kernel(
 
     @wp.func
     def pack_linear_color(rgba: wp.vec4f) -> wp.uint32:
-        """Pack a linear color in the output color space."""
         rgb = wp.vec3f(rgba[0], rgba[1], rgba[2])
         if wp.static(config.output_color_space == ColorSpace.SRGB):
             rgb = linear_to_srgb_wp(rgb)
@@ -201,8 +200,7 @@ def create_kernel(
         out_albedo: wp.array[wp.uint32],
         out_hdr_color: wp.array[wp.vec3f],
     ):
-        """Write a pixel: the geometry of its nearest hit and its resolved linear colors, or the clear values
-        without a hit."""
+        """Write a pixel, or the clear values if ``nearest`` is not a hit."""
         if not nearest.hit:
             write_clear_outputs(
                 out_index,

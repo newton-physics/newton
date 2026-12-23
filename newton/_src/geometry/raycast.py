@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import warp as wp
 
 from ..core import MAXVAL
-from .bvh import BVH_SHAPE_INACTIVE, query_sees_variant_row
+from .bvh import BVH_SHAPE_INACTIVE, is_mesh_backed, query_sees_variant_row, shape_world_transform
 from .types import GeoType
 
 if TYPE_CHECKING:
@@ -806,6 +806,40 @@ ray_intersect_shape = _make_ray_intersect_shape(True)
 ray_intersect_shape_no_normal = _make_ray_intersect_shape(False)
 
 
+def _make_ray_intersect_any_shape(compute_normal: bool):
+    intersect_mesh = ray_intersect_mesh if compute_normal else ray_intersect_mesh_no_normal
+    intersect_primitive = ray_intersect_shape if compute_normal else ray_intersect_shape_no_normal
+
+    @wp.func
+    def ray_intersect_any_shape(
+        geom_to_world: wp.transform,
+        size: wp.vec3,
+        geomtype: int,
+        source_ptr: wp.handle,
+        ray_origin: wp.vec3,
+        ray_direction: wp.vec3,
+        max_t: float,
+    ) -> tuple[float, wp.vec3]:
+        """``max_t`` limits mesh-backed shapes only."""
+        if is_mesh_backed(geomtype):
+            ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)
+            t, normal, _u, _v, _face = intersect_mesh(
+                ray_origin_local, ray_direction_local, size, source_ptr, False, max_t
+            )
+            if wp.static(compute_normal):
+                if t >= 0.0:
+                    normal = wp.normalize(wp.transform_vector(geom_to_world, normal))
+        else:
+            t, normal = intersect_primitive(geom_to_world, size, geomtype, ray_origin, ray_direction, False)
+        return t, normal
+
+    return ray_intersect_any_shape
+
+
+ray_intersect_any_shape = _make_ray_intersect_any_shape(True)
+ray_intersect_any_shape_no_normal = _make_ray_intersect_any_shape(False)
+
+
 @wp.kernel
 def raycast_kernel(
     # Model
@@ -869,16 +903,7 @@ def raycast_kernel(
             if visible_worlds_mask[world_idx] == 0:
                 return
 
-    # compute shape transform
-    b = shape_body[shape_idx]
-
-    X_wb = wp.transform_identity()
-    if b >= 0:
-        X_wb = body_q[b]
-
-    X_bs = shape_transform[shape_idx]
-
-    geom_to_world = wp.mul(X_wb, X_bs)
+    geom_to_world = shape_world_transform(body_q, shape_body, shape_transform, shape_idx)
 
     # Apply world offset if available (for multi-world picking)
     if shape_world.shape[0] > 0 and world_offsets.shape[0] > 0:
@@ -887,29 +912,15 @@ def raycast_kernel(
             offset = world_offsets[world_idx]
             geom_to_world = wp.transform(geom_to_world.p + offset, geom_to_world.q)
 
-    geomtype = geom_type[shape_idx]
-
-    if geomtype == GeoType.MESH or geomtype == GeoType.CONVEX_MESH or geomtype == GeoType.HFIELD:
-        ray_origin_local, ray_direction_local = map_ray_to_local(
-            geom_to_world, ray_origin, ray_direction, geom_size[shape_idx]
-        )
-        t, _normal, _u, _v, _face = ray_intersect_mesh(
-            ray_origin_local,
-            ray_direction_local,
-            geom_size[shape_idx],
-            shape_source_ptr[shape_idx],
-            False,
-            _DEFAULT_MESH_MAX_T,
-        )
-    else:
-        t, _normal = ray_intersect_shape(
-            geom_to_world,
-            geom_size[shape_idx],
-            geomtype,
-            ray_origin,
-            ray_direction,
-            False,
-        )
+    t, _normal = ray_intersect_any_shape_no_normal(
+        geom_to_world,
+        geom_size[shape_idx],
+        geom_type[shape_idx],
+        shape_source_ptr[shape_idx],
+        ray_origin,
+        ray_direction,
+        _DEFAULT_MESH_MAX_T,
+    )
 
     if t >= 0.0 and t < min_dist[0]:
         _spinlock_acquire(lock)
@@ -917,7 +928,7 @@ def raycast_kernel(
         old_min = wp.atomic_min(min_dist, 0, t)
         if t <= old_min:
             min_index[0] = shape_idx
-            min_body_index[0] = b
+            min_body_index[0] = shape_body[shape_idx]
         _spinlock_release(lock)
 
 
@@ -932,7 +943,7 @@ def _create_intersect_ray_kernel(
     write_normal: bool,
     fast_math: bool,
 ) -> wp.Kernel:
-    """Create the kernel of :func:`intersect_ray`."""
+    intersect_shape = ray_intersect_any_shape if write_normal else ray_intersect_any_shape_no_normal
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -987,33 +998,15 @@ def _create_intersect_ray_kernel(
                             shape_id, query_flags, shape_variant_shape, shape_flags, shape_opacity
                         ):
                             continue
-                    geom_type = shape_type[shape_id]
-
-                    if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
-                        geom_to_world = shape_transform_world[shape_id]
-                        ray_origin_local, ray_direction_local = map_ray_to_local(
-                            geom_to_world, origin, direction, shape_scale[shape_id]
-                        )
-                        hit_dist, hit_normal_local, _u, _v, _face = ray_intersect_mesh(
-                            ray_origin_local,
-                            ray_direction_local,
-                            shape_scale[shape_id],
-                            shape_source_ptr[shape_id],
-                            False,
-                            min_dist,
-                        )
-                        hit_normal = wp.vec3(0.0)
-                        if hit_dist >= 0.0:
-                            hit_normal = wp.normalize(wp.transform_vector(geom_to_world, hit_normal_local))
-                    else:
-                        hit_dist, hit_normal = ray_intersect_shape(
-                            shape_transform_world[shape_id],
-                            shape_scale[shape_id],
-                            geom_type,
-                            origin,
-                            direction,
-                            False,
-                        )
+                    hit_dist, hit_normal = intersect_shape(
+                        shape_transform_world[shape_id],
+                        shape_scale[shape_id],
+                        shape_type[shape_id],
+                        shape_source_ptr[shape_id],
+                        origin,
+                        direction,
+                        min_dist,
+                    )
                     if hit_dist >= 0.0 and hit_dist < min_dist:
                         min_dist = hit_dist
                         min_shape_id = shape_id
