@@ -995,6 +995,7 @@ class TestSCCSolver(NewtonTestCase):
                     0,  # world_start
                     # No decoupled joint rows
                     *SparseDecoupledRows(self.device).disabled_inputs(float_array([1.0])),
+                    False,  # reconstruct body_space in the kernel
                 ],
                 device=self.device,
                 block_dim=threads_per_world,
@@ -2454,6 +2455,7 @@ class TestSCCSolver(NewtonTestCase):
                 inequality_sweeps_per_iteration=1,
             ),
             warmstart=WarmStartMode.NONE,
+            deterministic=True,
         )
         solver.reset()
 
@@ -2464,6 +2466,7 @@ class TestSCCSolver(NewtonTestCase):
         problem.delassus.matvec(solver.data.solution.lambdas, full, solver.all_worlds_mask)
         full_np = full.numpy()
 
+        solver.data.state.v_aug.fill_(123.0)
         _sparse_bilateral_matvec(solver._sparse_path, problem)
         joint_np = solver.data.state.v_aug.numpy()
 
@@ -2472,7 +2475,7 @@ class TestSCCSolver(NewtonTestCase):
         self.assertGreater(njc, 0)
         self.assertGreater(dim, njc)
         np.testing.assert_allclose(joint_np[:njc], full_np[:njc], rtol=1e-5, atol=1e-5)
-        np.testing.assert_array_equal(joint_np[njc:dim], 0.0)
+        np.testing.assert_array_equal(joint_np[njc:], 0.0)
 
     def test_05_scc_solve_multi_world_contacts(self):
         builder = newton.ModelBuilder()
@@ -3609,6 +3612,33 @@ class TestSCCSolver(NewtonTestCase):
         reference, _, _ = self._step_articulated_bar_on_ground(False, 300)
         schur, _, _ = self._step_articulated_bar_on_ground(True, 30, sparse=True)
         np.testing.assert_allclose(schur, reference, rtol=0.0, atol=1.0e-4)
+
+    def test_sparse_schur_sweeps_multipoint_contacts_in_group_order(self):
+        """Recover the prescribed separation velocity in one deterministic PGS sweep."""
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        # The four corner normals of each box act on the same DoF after Schur elimination.
+        penetrations = np.array([0.001, 0.002])
+        for i, penetration in enumerate(penetrations):
+            pose = wp.transformf((0.6 * i, 0.0, 0.04 - penetration), wp.quat_identity())
+            body = builder.add_link(xform=pose)
+            builder.add_shape_box(body, hx=0.12, hy=0.08, hz=0.04)
+            builder.add_articulation([builder.add_joint_prismatic(-1, body, axis=newton.Axis.Z, parent_xform=pose)])
+        model = builder.finalize(device=self.device)
+        mode = wp.DeterministicMode.RUN_TO_RUN
+        config = make_scc_sparse_config(deterministic=mode)
+        config.scc.use_schur_complement = True
+        config.scc.max_alternating_iterations = 1
+        config.scc.inequality_sweeps_per_iteration = 1
+        solver = SolverKamino(model, config, collision_pipeline=newton.CollisionPipeline(model, deterministic=mode))
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        dt = 0.005
+        solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+
+        expected = config.constraints.gamma * (penetrations - config.constraints.delta) / dt
+        np.testing.assert_allclose(state_out.body_qd.numpy()[:, 2], expected, rtol=0.0, atol=1.0e-5)
 
     def test_08d3d_dense_schur_keeps_arms_on_kinematic_base_apart(self):
         """Color two arms on one kinematic base as separate nodes.
@@ -5366,6 +5396,13 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
             with self.subTest(use_schur_complement=use_schur_complement, unilateral_solver=unilateral_solver):
                 (_, dense), (solver, sparse) = rollout(configs[0]), rollout(configs[1])
                 np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
+                if not use_schur_complement and unilateral_solver == "pgs":
+                    # Force the matrix-free budget fallback on this small decoupled chain.
+                    configs[1].deterministic = wp.DeterministicMode.RUN_TO_RUN
+                    budget = "newton._src.solvers.kamino._src.solvers.scc.solver._MAX_CACHED_BILATERAL_COUPLING_ENTRIES"
+                    with mock.patch(budget, 0):
+                        _, matrix_free = rollout(configs[1])
+                    np.testing.assert_allclose(matrix_free, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
                 if use_schur_complement and wp.get_device(test_context.device).is_cuda:
                     # The chain must keep taking the paths that form row products and matrix
                     # entries from the Jacobian blocks themselves.

@@ -132,7 +132,9 @@ def _add_joint_row_compliance_velocity(
         # The velocity holds ``J u - dq_b`` before the compliance is added
         lambda_row = wp.clamp(-constraint_velocity[vio_row] / inv_m, -bound, bound)
         constraint_impulse[vio_row] = lambda_row
-    constraint_velocity[vio_row] += inv_m * lambda_row
+    # One joint owns this row. Warp lowers indexed += to an atomic, incompatible
+    # with the direct read above when deterministic updates are deferred.
+    constraint_velocity[vio_row] = constraint_velocity[vio_row] + inv_m * lambda_row
 
 
 @wp.kernel

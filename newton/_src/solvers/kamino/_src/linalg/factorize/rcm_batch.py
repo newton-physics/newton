@@ -691,8 +691,8 @@ def create_rcm_batch_launch(
     def callback():
         prepare_reorder_launch.launch()
 
-        # Skip the staged traversal on CPU when all permutations are cached
-        if not device.is_cuda and not scratch["reorder_active"].numpy().any():
+        # Only eager CPU execution has written reorder_active at this point.
+        if device.is_cpu and not device.is_capturing and not scratch["reorder_active"].numpy().any():
             return
         init_and_degree_launch.launch()
         if complete_cuda_launch is not None:

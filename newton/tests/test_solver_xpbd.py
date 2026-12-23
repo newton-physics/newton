@@ -431,6 +431,369 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
             np.testing.assert_allclose(last_q, body_q[1][0], atol=1.0e-4, err_msg="Arm moved unlike the X-axis arm")
 
 
+def test_revolute_joint_holds_its_plane_under_load(test, device):
+    """Hold a driven two-link arm in its hinge plane against gravity along the hinge axes."""
+    half_length = 0.1
+    mass = 0.1
+    # box links with a 0.04 m square section turn most easily about their long axis
+    side = 0.04
+    inertia = mass * ((2.0 * half_length) ** 2 + side**2) / 12.0
+    axes = {
+        "X": (1.0, 0.0, 0.0),
+        "-X": (-1.0, 0.0, 0.0),
+        "Y": (0.0, 1.0, 0.0),
+        "Z": (0.0, 0.0, 1.0),
+        "oblique": (-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0),
+    }
+    # the Z arm again with mass, inertia and gains scaled alike, so it moves the same on tiny and huge inertias
+    arms = [(name, axis, 1.0) for name, axis in axes.items()]
+    arms += [("tiny Z", axes["Z"], 1.0e-20), ("huge Z", axes["Z"], 1.0e20)]
+
+    # the default gravity along world Z pulls along every hinge
+    builder = newton.ModelBuilder()
+    # let validation keep the tiny arm's inertias
+    builder.inertia_absolute_tolerance = 1.0e-30
+    for _, axis, scale in arms:
+        # every arm lies along world X and hinges about world Z
+        frame = wp.quat_between_vectors(wp.vec3(*axis), wp.vec3(0.0, 0.0, 1.0))
+        parent = -1
+        parent_anchor = wp.vec3(0.0)
+        joints = []
+        for link in range(2):
+            body = builder.add_link(
+                xform=wp.transform(wp.vec3((2.0 * link + 1.0) * half_length, 0.0, 0.0)),
+                mass=scale * mass,
+                inertia=wp.mat33(scale * np.diag((mass * side**2 / 6.0, inertia, inertia))),
+            )
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    body,
+                    parent_xform=wp.transform(parent_anchor, frame),
+                    child_xform=wp.transform(wp.vec3(-half_length, 0.0, 0.0), frame),
+                    axis=axis,
+                    target_ke=scale * 20.0,
+                    target_kd=scale * 0.05,
+                )
+            )
+            parent = body
+            parent_anchor = wp.vec3(half_length, 0.0, 0.0)
+        builder.add_articulation(joints)
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    control.joint_target_q.assign(np.tile(np.array((-0.8, 0.6), dtype=np.float32), len(arms)))
+
+    solver = newton.solvers.SolverXPBD(model)
+    sag = np.zeros((len(arms), 2))
+    for _ in range(100):
+        solver.step(state0, state1, control, None, 0.002)
+        state0, state1 = state1, state0
+        body_q = state0.body_q.numpy().reshape(len(arms), 2, 7)
+        qx, qy, qz, qw = (body_q[..., i] for i in range(3, 7))
+        # height of each link's far end, which starts in the hinge plane z = 0
+        sag = np.maximum(sag, np.abs(body_q[..., 2] + 2.0 * half_length * (qx * qz - qw * qy)))
+
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+    newton.eval_ik(model, state0, joint_q, joint_qd)
+    for (name, _, _), link_sag, q in zip(arms, sag, joint_q.numpy().reshape(len(arms), 2), strict=True):
+        with test.subTest(axis=name):
+            test.assertLess(link_sag.max(), 0.01, msg="Arm sagged out of its hinge plane")
+            np.testing.assert_allclose(q, (-0.8, 0.6), atol=0.1, err_msg="Arm did not turn to its targets")
+
+
+def test_angular_rows_hold_a_slender_link(test, device):
+    """Hold a slender link on welds, D6 joints and hinges, whose angular rows couple through its inertia."""
+    half_length = 0.1
+    mass = 0.1
+    inertia = mass * (2.0 * half_length) ** 2 / 12.0
+    # a link that turns easily about its long axis, which couples a joint's angular rows
+    link_inertia = wp.mat33(np.diag((0.01 * inertia, inertia, inertia)))
+    tip = wp.vec3(half_length, 0.0, 0.0)
+    axis = newton.ModelBuilder.JointDofConfig
+
+    builder = newton.ModelBuilder()
+    # a weld whose joint frame is turned about the vertical, so its locked twist and swing rows mix
+    frame = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi)
+    weld = builder.add_link(xform=wp.transform(tip), mass=mass, inertia=link_inertia)
+    builder.add_articulation(
+        [
+            builder.add_joint_fixed(
+                -1, weld, parent_xform=wp.transform(wp.vec3(0.0), frame), child_xform=wp.transform(-tip, frame)
+            )
+        ]
+    )
+    # D6 joints that yaw and pitch the link and lock its roll: as the third coordinate of two axes, and between
+    # three axes by equal limits
+    yaw = axis(axis=newton.Axis.Z, target_ke=20.0, target_kd=0.05)
+    pitch = axis(axis=newton.Axis.Y, target_ke=20.0, target_kd=0.05)
+    roll = axis(axis=newton.Axis.X, limit_lower=0.0, limit_upper=0.0)
+    d6 = []
+    for y, angular_axes in ((1.0, [yaw, pitch]), (3.0, [yaw, roll, pitch])):
+        body = builder.add_link(xform=wp.transform(wp.vec3(half_length, y, 0.0)), mass=mass, inertia=link_inertia)
+        builder.add_articulation(
+            [
+                builder.add_joint_d6(
+                    -1,
+                    body,
+                    angular_axes=angular_axes,
+                    parent_xform=wp.transform(wp.vec3(0.0, y, 0.0)),
+                    child_xform=wp.transform(-tip),
+                )
+            ]
+        )
+        d6.append(body)
+    # a hinge about the vertical whose link is lifted out of the hinge plane, so its drive couples with its swing rows
+    lift = wp.quat_from_axis_angle(wp.vec3(0.0, -1.0, 0.0), 0.3)
+    hinge = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 2.0, 0.0) + wp.quat_rotate(lift, tip), lift), mass=mass, inertia=link_inertia
+    )
+    # and one driven far round, whose drive corrections, made alone, spin the link out of the hinge plane
+    far = builder.add_link(xform=wp.transform(wp.vec3(half_length, 4.0, 0.0)), mass=mass, inertia=link_inertia)
+    for body, y, rotation in ((hinge, 2.0, wp.quat_inverse(lift)), (far, 4.0, wp.quat_identity())):
+        builder.add_articulation(
+            [
+                builder.add_joint_revolute(
+                    -1,
+                    body,
+                    parent_xform=wp.transform(wp.vec3(0.0, y, 0.0)),
+                    child_xform=wp.transform(-tip, rotation),
+                    axis=newton.Axis.Z,
+                    target_ke=20.0,
+                )
+            ]
+        )
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    # two-axis D6, three-axis D6, lifted hinge, far hinge
+    targets = np.array((-0.8, 0.4, -0.8, 0.0, 0.4, -0.8, 2.5), dtype=np.float32)
+    control.joint_target_q.assign(targets)
+
+    def far_end_height(body_q, body):
+        return body_q[body][2] + wp.quat_rotate(wp.quat(*body_q[body][3:]), tip)[2]
+
+    sagging = (weld, hinge, far)
+    body_q = state0.body_q.numpy()
+    rest = np.array([far_end_height(body_q, body) for body in sagging])
+    solver = newton.solvers.SolverXPBD(model)
+    sag = np.zeros(len(sagging))
+    d6_roll = np.zeros(len(d6))
+    for _ in range(100):
+        solver.step(state0, state1, control, None, 0.002)
+        state0, state1 = state1, state0
+        body_q = state0.body_q.numpy()
+        sag = np.maximum(sag, np.abs([far_end_height(body_q, body) for body in sagging] - rest))
+        # yaw then pitch keeps the link's Y axis level: its height is the locked roll
+        d6_roll = np.maximum(
+            d6_roll, [abs(wp.quat_rotate(wp.quat(*body_q[body][3:]), wp.vec3(0.0, 1.0, 0.0))[2]) for body in d6]
+        )
+
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+    newton.eval_ik(model, state0, joint_q, joint_qd)
+    q = joint_q.numpy()
+    with test.subTest(joint="fixed"):
+        test.assertLess(sag[0], 0.002, msg="Weld sagged")
+    for name, roll_max, coordinates in (
+        ("D6 two axes", d6_roll[0], slice(0, 2)),
+        ("D6 three axes", d6_roll[1], slice(2, 5)),
+    ):
+        with test.subTest(joint=name):
+            test.assertLess(roll_max, 0.1, msg="D6 joint rolled about its locked axis")
+            np.testing.assert_allclose(
+                q[coordinates], targets[coordinates], atol=0.1, err_msg="D6 joint did not reach its targets"
+            )
+    with test.subTest(joint="lifted revolute"):
+        test.assertLess(sag[1], 0.015, msg="Lifted hinge sagged out of its plane")
+        np.testing.assert_allclose(q[5], targets[5], atol=0.1, err_msg="Hinge did not reach its target")
+    with test.subTest(joint="far revolute"):
+        test.assertLess(sag[2], 0.002, msg="Hinge driven far round left its plane")
+
+
+def test_revolute_limit_lets_go_of_a_slender_link(test, device):
+    """Let a hinge leave its lower limit when straightening its swing turns it into range."""
+    half_length = 0.1
+    mass = 0.1
+    inertia = mass * (2.0 * half_length) ** 2 / 12.0
+    tip = wp.vec3(half_length, 0.0, 0.0)
+    # a slender link lifted out of the hinge plane, so straightening its swing also turns the hinge
+    lift = wp.quat_from_axis_angle(wp.vec3(0.0, -1.0, 0.0), 0.3)
+    builder = newton.ModelBuilder()
+    body = builder.add_link(
+        xform=wp.transform(wp.quat_rotate(lift, tip), lift),
+        mass=mass,
+        inertia=wp.mat33(np.diag((0.01 * inertia, inertia, inertia))),
+    )
+    builder.add_articulation(
+        [
+            builder.add_joint_revolute(
+                -1,
+                body,
+                child_xform=wp.transform(-tip, wp.quat_inverse(lift)),
+                axis=newton.Axis.Z,
+                limit_lower=0.0,
+                limit_upper=1.0,
+            )
+        ]
+    )
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    # start just past the lower limit and swung about world X, which straightening turns into range
+    pose = (
+        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.2)
+        * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -1.0e-4)
+        * lift
+    )
+    state0.body_q.assign(np.array([[*wp.quat_rotate(pose, tip), *pose]], dtype=np.float32))
+
+    solver = newton.solvers.SolverXPBD(model)
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+    lowest = np.inf
+    for _ in range(10):
+        solver.step(state0, state1, None, None, 0.002)
+        state0, state1 = state1, state0
+        newton.eval_ik(model, state0, joint_q, joint_qd)
+        lowest = np.minimum(lowest, joint_q.numpy()[0])
+    test.assertGreater(lowest, 0.01, msg="Hinge stuck at its limit")
+
+
+@wp.kernel
+def _solve_angular_rows(
+    rows: wp.mat33,
+    inv_inertia: wp.mat33,
+    rhs: wp.vec3,
+    diag: wp.array[wp.vec3],
+    limit: wp.array[wp.vec3],
+    torque: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    q = wp.quat_identity()
+    # an unturned child on the world, so the rows' matrix is rows * inv_inertia * rows^T + diag
+    torque[tid] = xpbd_kernels.solve_angular_rows(
+        rows, rhs, diag[tid], limit[tid], True, q, q, wp.mat33(0.0), inv_inertia
+    )
+
+
+def test_angular_limits_let_go_only_of_rows_that_would_pull(test, device):
+    """Hold two or three angular limits of one joint at once, letting go only of the limit rows that would pull."""
+    # a link whose principal moments are 1 : 0.1 : 0.01, turned off the joint axes, under rows of different lengths
+    turn = wp.quat_to_matrix(wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 3.0, -2.0)), 0.6))
+    turn = np.array(turn).reshape(3, 3)
+    inv_inertia = turn @ np.diag((1.0, 10.0, 100.0)) @ turn.T
+    rows = np.diag((1.0, 2.0, 1.0))
+    # the first row is 0.05 rad past its upper limit and the second 0.02 rad past its lower one; the third is 0.1 rad
+    # off and locked, past its upper limit, or driven so softly (target_ke = 1e-37) that its compliance term overflows
+    rhs = np.array((-0.05, 0.02, -0.1))
+    limits = np.array(((-1.0, 1.0, 0.0), (-1.0, 1.0, -1.0), (-1.0, 1.0, 0.0)))
+    diags = np.array(((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, np.inf)))
+    k = rows @ inv_inertia @ rows.T
+    # at 1e-30 and 1e22 times these errors the rows' energies, about rhs^2 / k, underflow and overflow float32: the pick
+    # must not change
+    for scale in (1.0e-30, 1.0, 1.0e22):
+        torque = wp.zeros(len(limits), dtype=wp.vec3, device=device)
+        wp.launch(
+            _solve_angular_rows,
+            dim=len(limits),
+            inputs=[
+                wp.mat33(*rows.flatten()),
+                wp.mat33(*inv_inertia.flatten()),
+                wp.vec3(*(scale * rhs)),
+                wp.array(diags, dtype=wp.vec3, device=device),
+                wp.array(limits, dtype=wp.vec3, device=device),
+            ],
+            outputs=[torque],
+            device=device,
+        )
+        tolerance = 1.0e-4 * scale * np.abs(rhs).max()
+        for limit, diag, joint_torque in zip(limits, diags, torque.numpy(), strict=True):
+            with test.subTest(scale=scale, limits=int(np.abs(limit).sum()), soft_drive=bool(np.isinf(diag).any())):
+                d_lambda = np.linalg.solve(rows.T, joint_torque)
+                residual = k @ d_lambda - scale * rhs
+                held = d_lambda != 0.0
+                # a held limit row pushes, a let-go one ends within its range, and every other row is solved whatever
+                # its multiplier, but the soft drive's, which drops out
+                solved = held | ((limit == 0.0) & np.isfinite(diag))
+                test.assertTrue(np.all(limit * d_lambda >= 0.0), msg="A limit row pulls")
+                test.assertTrue(
+                    np.all(limit[~held] * residual[~held] >= -tolerance), msg="A let-go limit row stays past its limit"
+                )
+                np.testing.assert_allclose(residual[solved], 0.0, atol=tolerance, err_msg="A row is not solved")
+
+
+def test_angular_rows_stay_finite_on_ill_conditioned_inertia(test, device):
+    """Keep a weld and a hinge finite on links whose principal moments of inertia differ by eight orders."""
+    principal = wp.quat_to_matrix(wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.3, -0.5, 0.8)), 0.9))
+    principal = np.array(principal).reshape(3, 3)
+    # principal axes off the joint frames make the angular rows' effective mass nearly singular
+    inertia = principal @ np.diag((1.0e-3, 1.0e5, 1.0e5)) @ principal.T
+    builder = newton.ModelBuilder()
+    # let validation keep the inertia
+    builder.inertia_relative_tolerance = 0.0
+    # each link starts turned 0.5 rad off its joint, which sits on the link's center of mass
+    start = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.5)
+    for y, add_joint in ((0.0, builder.add_joint_fixed), (1.0, builder.add_joint_revolute)):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, y, 1.0), start), mass=1.0, inertia=wp.mat33(*inertia.flatten())
+        )
+        builder.add_articulation([add_joint(-1, body, parent_xform=wp.transform(wp.vec3(0.0, y, 1.0)))])
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    solver = newton.solvers.SolverXPBD(model)
+    for _ in range(30):
+        solver.step(state0, state1, None, None, 0.002)
+        state0, state1 = state1, state0
+    test.assertTrue(np.all(np.isfinite(state0.body_q.numpy())), msg="Link pose blew up")
+    # both links settle, each turning about the one axis its inertia lets it
+    test.assertLess(np.abs(state0.body_qd.numpy()).max(), 1.0, msg="Link kept spinning")
+
+
+def test_angular_rows_stay_finite_under_huge_damping(test, device):
+    """Damp a D6 and a revolute drive whose damping term is near the top of float32's range."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    # target_ke = 1 and target_kd = 2e38: the damping term, compliance * damping * rate, is about 2e38
+    drive = {"target_ke": 1.0, "target_kd": 2.0e38}
+    for y in (0.0, 1.0):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, y, 1.0)), mass=10.0, inertia=wp.mat33(*(10.0 * np.eye(3)).flatten())
+        )
+        parent_xform = wp.transform(wp.vec3(0.0, y, 1.0))
+        if y == 0.0:
+            axes = [newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Z, **drive)]
+            axes.append(newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y))
+            joint = builder.add_joint_d6(-1, body, angular_axes=axes, parent_xform=parent_xform)
+        else:
+            joint = builder.add_joint_revolute(-1, body, axis=newton.Axis.Z, parent_xform=parent_xform, **drive)
+        builder.add_articulation([joint])
+
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model)
+    # at a 2 s step dt times the damping term overflows float32, and at 0.1 us dt over it underflows
+    for dt in (2.0, 1.0e-7):
+        state0 = model.state()
+        state1 = model.state()
+        # both links spin 1 rad/s about their drive axis
+        state0.body_qd.assign(np.tile((0.0, 0.0, 0.0, 0.0, 0.0, 1.0), (2, 1)))
+        solver.step(state0, state1, None, None, dt)
+        body_qd = state1.body_qd.numpy()
+        with test.subTest(dt=dt):
+            test.assertTrue(np.all(np.isfinite(body_qd)), msg="Link velocity blew up")
+            # the damping takes effect: both links slow down
+            test.assertTrue(np.all(np.abs(body_qd[:, 5]) < 1.0), msg="Damping did not take effect")
+
+
 def test_hinge_angles_beyond_pi(test, device):
     """Measure hinge angles within the limit range instead of within (-pi, pi]."""
     # name: (joint type, axis, limits, initial angle, initial speed, drive target or None,
@@ -3043,6 +3406,54 @@ add_function_test(
     TestSolverXPBD,
     "test_hinge_angles_beyond_pi",
     test_hinge_angles_beyond_pi,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_revolute_joint_holds_its_plane_under_load",
+    test_revolute_joint_holds_its_plane_under_load,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_rows_hold_a_slender_link",
+    test_angular_rows_hold_a_slender_link,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_revolute_limit_lets_go_of_a_slender_link",
+    test_revolute_limit_lets_go_of_a_slender_link,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_limits_let_go_only_of_rows_that_would_pull",
+    test_angular_limits_let_go_only_of_rows_that_would_pull,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_rows_stay_finite_on_ill_conditioned_inertia",
+    test_angular_rows_stay_finite_on_ill_conditioned_inertia,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_rows_stay_finite_under_huge_damping",
+    test_angular_rows_stay_finite_under_huge_damping,
     devices=devices,
     check_output=False,
 )

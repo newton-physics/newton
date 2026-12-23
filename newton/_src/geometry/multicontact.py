@@ -204,6 +204,46 @@ def contact_feature_supports_anchor(tracker: IncrementalPlaneTracker, anchor: wp
 
 
 @wp.func
+def _recover_support_edge(
+    tracker: IncrementalPlaneTracker,
+    polygon: wp.array[wp.vec2],
+    points: _SamplePoints,
+    count: int,
+    anchor: wp.vec3,
+    normal: wp.vec3,
+) -> tuple[IncrementalPlaneTracker, int]:
+    """Recover a supporting segment when perturbed samples pick up a steep adjacent face."""
+    if tracker.largest_area_sq == 0.0 or not excess_normal_deviation(normal, wp.normalize(tracker.normal)):
+        return tracker, count
+
+    # The tilted queries can reach vertices behind the witness plane. Only
+    # recover an unambiguous edge, leaving projection and support checks to
+    # the same path as a directly sampled segment.
+    first = int(-1)
+    second = int(-1)
+    for i in range(count):
+        offset = wp.dot(points[i] - anchor, normal)
+        if offset > EPS:
+            return tracker, count
+        if offset >= -EPS:
+            if second >= 0:
+                return tracker, count
+            if first < 0:
+                first = i
+            else:
+                second = i
+    if second < 0:
+        return tracker, count
+
+    polygon[0] = polygon[first]
+    polygon[1] = polygon[second]
+    edge = IncrementalPlaneTracker()
+    edge.reference_point = points[first]
+    edge.previous_point = points[second]
+    return edge, 2
+
+
+@wp.func
 def compute_line_segment_projector_normal(
     segment_dir: wp.vec3,
     reference_normal: wp.vec3,
@@ -251,12 +291,13 @@ def create_body_projectors(
 
         return projector_a, projector_b
 
+    # The angle checks require unit normals even for small faces. Zero-area features use the segment path.
     if plane_tracker_a.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_a.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_a.largest_area_sq)
         projector_a.normal = plane_tracker_a.normal * inv_len_n
         projector_a.plane_d = -wp.dot(anchor_point_a, projector_a.normal)
     if plane_tracker_b.largest_area_sq > 0.0:
-        inv_len_n = 1.0 / wp.sqrt(wp.max(1.0e-12, plane_tracker_b.largest_area_sq))
+        inv_len_n = 1.0 / wp.sqrt(plane_tracker_b.largest_area_sq)
         projector_b.normal = plane_tracker_b.normal * inv_len_n
         projector_b.plane_d = -wp.dot(anchor_point_b, projector_b.normal)
 
@@ -1000,6 +1041,12 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
             else:
                 result = wp.vec4i(0, 1, 2, 3)
 
+            check_witness = (
+                should_include_deepest_contact(normal_dot)
+                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
+                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
+            )
+
             # Store which clipped endpoints penetrate without keeping projected points
             # live across the contact writer. Each bit corresponds to a polygon vertex.
             penetrating_mask = int(0)
@@ -1013,6 +1060,27 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 b = body_projector_project(projector_b, p_local, normal_local)
                 contact_point_local = 0.5 * (a + b)
                 signed_distance = wp.dot(b - a, normal_local)
+
+                # Match both surface points at the same tolerance used to sample
+                # support vertices. Outside the static gap, distinct points can
+                # have different approach velocities and need separate checks.
+                if check_witness and not redundant:
+                    delta = contact_point_local - center_local
+                    offset = 0.5 * (signed_distance - deepest_depth) * normal_local
+                    separation = wp.min(signed_distance, deepest_depth) - (
+                        contact_template.margin_a + contact_template.margin_b
+                    )
+                    if (
+                        wp.length_sq(delta - offset) <= EPS * EPS
+                        and wp.length_sq(delta + offset) <= EPS * EPS
+                        and separation <= contact_template.gap_sum
+                    ):
+                        # Rounding can put the two depths on opposite sides of
+                        # the gap. Write the deeper one in the clipped slot.
+                        if deepest_depth < signed_distance:
+                            contact_point_local = center_local
+                            signed_distance = deepest_depth
+                        redundant = True
 
                 # Transform from A-local to world space
                 contact_point_world = wp.quat_rotate(orientation_a, contact_point_local) + position_a_world
@@ -1030,12 +1098,7 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                 writer_func(contact_data, writer_data, -1)
 
             # Two penetrating endpoints are required to support the deepest point.
-            if (
-                (penetrating_mask & (penetrating_mask - 1)) != 0
-                and should_include_deepest_contact(normal_dot)
-                and (geom_a.shape_type == int(GeoType.BOX) or geom_a.shape_type == int(GeoType.CONVEX_MESH))
-                and (geom_b.shape_type == int(GeoType.BOX) or geom_b.shape_type == int(GeoType.CONVEX_MESH))
-            ):
+            if check_witness and not redundant and (penetrating_mask & (penetrating_mask - 1)) != 0:
                 for i in range(loop_count):
                     j = (i + 1) % loop_count
                     if (penetrating_mask & (1 << i)) != 0 and (penetrating_mask & (1 << j)) != 0:
@@ -1405,6 +1468,14 @@ def create_build_manifold(support_func: Any, writer_func: Any, post_process_cont
                             quaternion_b_ws,
                         )
         else:
+            if geom_a.shape_type == int(GeoType.CONVEX_MESH) and a_count > 2:
+                plane_tracker_a, a_count = _recover_support_edge(
+                    plane_tracker_a, a_buffer, points_a, a_count, p_a, normal
+                )
+            if geom_b.shape_type == int(GeoType.CONVEX_MESH) and b_count > 2:
+                plane_tracker_b, b_count = _recover_support_edge(
+                    plane_tracker_b, b_buffer, points_b, b_count, p_b, -normal
+                )
             projector_a, projector_b = create_body_projectors(plane_tracker_a, p_a, plane_tracker_b, p_b, normal)
 
             valid_planes = not excess_normal_deviation(normal, projector_a.normal) and not excess_normal_deviation(

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import os
 import unittest
 
@@ -30,6 +31,8 @@ class TestEqualityConstraints(unittest.TestCase):
     def test_raw_equality_rows_infer_world_ownership(self):
         """Infer omitted equality world owners from the active world."""
         builder = newton.ModelBuilder()
+        # Raw rows need the MuJoCo attributes; the typed helpers and importers register them.
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
 
         for expected_world in range(2):
             builder.begin_world()
@@ -43,6 +46,24 @@ class TestEqualityConstraints(unittest.TestCase):
 
         model = builder.finalize()
         np.testing.assert_array_equal(model.mujoco.equality_constraint_world.numpy(), [0, 1])
+
+    @requires(*MUJOCO_MODULES)
+    def test_negative_body_sentinels_attach_to_world(self):
+        """Treat every negative equality body index as the world, like the pose kernels do."""
+        builder = newton.ModelBuilder()
+        bodies = [builder.add_body(label=label, mass=1.0, inertia=wp.mat33(np.eye(3))) for label in ("a", "b", "c")]
+        for body1 in (-1, -2):
+            _add_equality_constraint(
+                builder,
+                constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT,
+                body1=bodies[0],
+                body2=bodies[1],
+            )
+            builder.custom_attributes["mujoco:equality_constraint_body1"].values[-1] = body1
+        model = builder.finalize()
+        solver = newton.solvers.SolverMuJoCo(model)
+        # MuJoCo's world body has id 0; ``-2`` must not wrap to body "b" through negative indexing.
+        np.testing.assert_array_equal(solver.mj_model.eq_obj1id[:2], [0, 0])
 
     def test_equality_constraint_references_use_namespaced_frequency(self):
         def make_builder(references):
@@ -371,11 +392,21 @@ class TestEqualityConstraints(unittest.TestCase):
         """A constraint-free finalized model still exposes the equality namespace arrays.
 
         The canonical ``model.mujoco.equality_constraint_*`` fields stay shape-stable (empty
-        arrays) even when no constraints are present.
+        arrays) even when no constraints are present, and the count and world starts are
+        published from the frequency's world attribute.
         """
-        model = newton.ModelBuilder().finalize()
+        # A plain builder registers no MuJoCo attributes, so its model has no ``mujoco`` namespace.
+        self.assertFalse(hasattr(newton.ModelBuilder().finalize(), "mujoco"))
+
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.begin_world()
+        builder.add_body()
+        builder.end_world()
+        model = builder.finalize()
 
         self.assertEqual(model.mujoco.equality_constraint_count, 0)
+        np.testing.assert_array_equal(model.mujoco.equality_constraint_world_start.numpy(), [0, 0, 0])
 
         # Each per-row field must be present and read back as an empty (zero-row) array rather
         # than being absent. Vector-typed fields additionally keep their per-row width.
@@ -394,6 +425,22 @@ class TestEqualityConstraints(unittest.TestCase):
             arr = getattr(model.mujoco, name).numpy()
             self.assertEqual(arr.shape[0], 0, f"model.mujoco.{name} should be empty at zero rows")
             self.assertEqual(arr.shape[1:], row_shape, f"model.mujoco.{name} per-row shape should be stable")
+
+    def test_label_prefix_applies_once_to_equality_labels(self):
+        """Prefix merged equality labels exactly once and keep unlabeled rows empty."""
+        robot = newton.ModelBuilder()
+        body = robot.add_body()
+        _add_equality_constraint(
+            robot, constraint_type=newton.solvers.SolverMuJoCo.EqType.WELD, body1=body, label="weld"
+        )
+        _add_equality_constraint(robot, constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT, body1=body)
+
+        main = newton.ModelBuilder()
+        main.add_builder(robot, label_prefix="left")
+        main.add_builder(robot, label_prefix="right")
+
+        labels = [_eq_value(main, "equality_constraint_label", i) for i in range(4)]
+        self.assertEqual(labels, ["left/weld", "", "right/weld", ""])
 
     def test_default_equality_constraint_torquescale_is_numeric(self):
         builder = newton.ModelBuilder()
@@ -537,7 +584,7 @@ class TestEqualityConstraints(unittest.TestCase):
         # Verify initial state
         self.assertEqual(builder.body_count, 4)
         self.assertEqual(builder.joint_count, 4)
-        self.assertEqual(builder._equality_constraint_count, 5)
+        self.assertEqual(builder._custom_frequency_counts["mujoco:equality_constraint"], 5)
 
         # Collapse fixed joints
         result = builder.collapse_fixed_joints(verbose=False)
@@ -813,7 +860,13 @@ class TestEqualityConstraints(unittest.TestCase):
 
         def simulate(mjcf: str, *, up_axis: str, xform: wp.transform | None, convert: bool, use_cpu: bool):
             builder = newton.ModelBuilder(up_axis=up_axis)
-            builder.add_mjcf(mjcf, xform=xform, convert_mjc_equality_constraints=convert)
+            # The converted loop joint runs parallel to the body's free joint.
+            with (
+                self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects")
+                if convert
+                else contextlib.nullcontext()
+            ):
+                builder.add_mjcf(mjcf, xform=xform, convert_mjc_equality_constraints=convert)
             model = builder.finalize(device="cpu")
             state_0, state_1, control = model.state(), model.state(), model.control()
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -855,13 +908,10 @@ class TestEqualityConstraints(unittest.TestCase):
                                     atol=1.0e-5,
                                 )
 
-    @requires(*MUJOCO_MODULES)
+    @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_usd_world_equality_respects_import_xform(self):
         """World-anchored USD MjcEqualityWeldAPI and MjcEqualityConnectAPI must map world-side frames through xform."""
-        try:
-            from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
-        except ImportError:
-            self.skipTest("pxr not available")
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         def make_stage(kind: str):
             stage = Usd.Stage.CreateInMemory()
@@ -906,12 +956,17 @@ class TestEqualityConstraints(unittest.TestCase):
         def simulate(kind: str, xform: wp.transform | None, convert: bool):
             builder = newton.ModelBuilder()
             newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
-            builder.add_usd(
-                make_stage(kind),
-                xform=xform,
-                schema_resolvers=[newton.usd.SchemaResolverMjc()],
-                convert_mjc_equality_constraints=convert,
-            )
+            with (
+                self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects")
+                if convert
+                else contextlib.nullcontext()
+            ):
+                builder.add_usd(
+                    make_stage(kind),
+                    xform=xform,
+                    schema_resolvers=[newton.usd.SchemaResolverMjc()],
+                    convert_mjc_equality_constraints=convert,
+                )
             model = builder.finalize(device="cpu")
             state_0, state_1, control = model.state(), model.state(), model.control()
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -931,6 +986,34 @@ class TestEqualityConstraints(unittest.TestCase):
                     np.testing.assert_allclose(actual_q[:, :3], expected_pos, atol=1.0e-4)
                     qdot = np.abs(np.sum(actual_q[:, 3:7] * expected_quat, axis=1))
                     np.testing.assert_allclose(qdot, np.ones_like(qdot), atol=1.0e-4)
+
+    def test_collapse_fixed_joints_keeps_negative_joint_sentinels_active(self):
+        """Keep joint equalities active when an endpoint is any negative "no joint" sentinel."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+
+        root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        root_joint = builder.add_joint_revolute(parent=-1, child=root, axis=wp.vec3(0.0, 1.0, 0.0))
+        merged = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        fixed_joint = builder.add_joint_fixed(parent=root, child=merged)
+        target = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        target_joint = builder.add_joint_revolute(parent=root, child=target, axis=wp.vec3(0.0, 0.0, 1.0))
+        builder.add_articulation([root_joint, fixed_joint, target_joint])
+
+        for joint2 in (-1, -2):
+            builder.add_custom_values(
+                **{
+                    "mujoco:equality_constraint_type": int(newton.solvers.SolverMuJoCo.EqType.JOINT),
+                    "mujoco:equality_constraint_joint1": target_joint,
+                    "mujoco:equality_constraint_joint2": joint2,
+                    "mujoco:equality_constraint_enabled": True,
+                    "mujoco:equality_constraint_world": 0,
+                }
+            )
+
+        builder.collapse_fixed_joints(verbose=False)
+
+        self.assertEqual([_eq_value(builder, "equality_constraint_enabled", row) for row in range(2)], [True, True])
 
 
 if __name__ == "__main__":

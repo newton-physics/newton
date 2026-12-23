@@ -75,6 +75,7 @@ def _extract_speculative_plane_proxy_scale(
     shape_aabb_upper: wp.array[wp.vec3],
     shape_collision_aabb_lower: wp.array[wp.vec3],
     shape_collision_aabb_upper: wp.array[wp.vec3],
+    shape_interior_point: wp.array[wp.vec3],
     proxy_scale: wp.array[wp.vec3],
     valid_result: wp.array[wp.int32],
 ):
@@ -90,6 +91,7 @@ def _extract_speculative_plane_proxy_scale(
         shape_aabb_upper,
         shape_collision_aabb_lower,
         shape_collision_aabb_upper,
+        shape_interior_point,
     )
     valid_result[0] = int(valid)
     proxy_scale[0] = query.geom_a.scale
@@ -882,6 +884,7 @@ def test_speculative_plane_proxy_adds_gap_once(test, device):
             shape_aabb_upper,
             shape_collision_aabb_lower,
             shape_collision_aabb_upper,
+            wp.zeros(2, dtype=wp.vec3, device=device),
         ],
         outputs=[proxy_scale, valid_result],
         device=device,

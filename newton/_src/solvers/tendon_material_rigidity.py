@@ -7,7 +7,7 @@ from typing import Any
 
 import warp as wp
 
-from .tendon_material import TendonMaterialStatus, _redistribute_slack, _scratch
+from .tendon_material import TendonMaterialStatus, _redistribute_slack
 
 
 @wp.struct
@@ -256,9 +256,9 @@ def _try_blocks(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]
     one = wp.float64(1.0)
     ea = wp.float64(law.ea)
     inv_ea = one / ea
-    coeff = _scratch(shape=32, dtype=wp.vec3d)
-    damp = _scratch(shape=32, dtype=wp.vec4d)
-    flows = _scratch(shape=32, dtype=wp.float64)
+    coeff = wp.empty(shape=32, dtype=wp.vec3d)
+    damp = wp.empty(shape=32, dtype=wp.vec4d)
+    flows = wp.empty(shape=32, dtype=wp.float64)
     first = int(0)
     weight = one
     target = zero
@@ -363,8 +363,8 @@ def _try_blocks(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]
 @wp.func
 def _predict_sliding_faces(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]):
     """Estimate the active faces using segment tangents; the nonlinear solve verifies this guess."""
-    prefix = _scratch(shape=32, dtype=wp.float64)
-    line = _scratch(shape=32, dtype=wp.vec3d)
+    prefix = wp.empty(shape=32, dtype=wp.float64)
+    line = wp.empty(shape=32, dtype=wp.vec3d)
     zero = wp.float64(0.0)
     for i in range(n):
         idx = row + i
@@ -410,7 +410,7 @@ def _predict_sliding_faces(w: Any, law: RigidityLaw, row: int, n: int, faces: wp
 
 @wp.func
 def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
-    faces = _scratch(shape=32, dtype=int)
+    faces = wp.empty(shape=32, dtype=int)
     faces[n - 1] = 0
     if w.valid[row] != 0:
         for i in range(n - 1):
@@ -450,8 +450,8 @@ def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
         )
         return
 
-    t = _scratch(shape=32, dtype=wp.float64)
-    m = _scratch(shape=32, dtype=wp.float64)
+    t = wp.empty(shape=32, dtype=wp.float64)
+    m = wp.empty(shape=32, dtype=wp.float64)
     faces[n - 1] = 0
     if w.valid[row] != 0:
         first = int(0)

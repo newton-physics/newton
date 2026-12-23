@@ -1724,6 +1724,7 @@ def eval_rigid_jacobian(
 @wp.func
 def spatial_mass(
     body_I_s: wp.array[wp.spatial_matrix],
+    joint_child: wp.array[int],
     joint_start: int,
     joint_count: int,
     M_start: int,
@@ -1732,7 +1733,7 @@ def spatial_mass(
 ):
     stride = joint_count * 6
     for l in range(joint_count):
-        I = body_I_s[joint_start + l]
+        I = body_I_s[joint_child[joint_start + l]]
         for i in range(6):
             for j in range(6):
                 M[M_start + dense_index(stride, l * 6 + i, l * 6 + j)] = I[i, j]
@@ -1743,6 +1744,7 @@ def eval_rigid_mass(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
     articulation_M_start: wp.array[int],
+    joint_child: wp.array[int],
     body_I_s: wp.array[wp.spatial_matrix],
     # outputs
     M: wp.array[float],
@@ -1756,7 +1758,7 @@ def eval_rigid_mass(
 
     M_offset = articulation_M_start[index]
 
-    spatial_mass(body_I_s, joint_start, joint_count, M_offset, M)
+    spatial_mass(body_I_s, joint_child, joint_start, joint_count, M_offset, M)
 
 
 @wp.func

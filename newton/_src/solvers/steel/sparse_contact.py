@@ -14,6 +14,8 @@ from .kernels import (
     ROW_SLOTS_ATOMIC,
     ROW_SLOTS_COUNT,
     WARP_DETERMINISM_OFF,
+    _contact_bodies,
+    _contact_points_world,
     contact_base_rows,
     contact_row_points,
 )
@@ -347,12 +349,7 @@ def _get_sparse_contact_response_kernel(
             row_count = contact_base_rows(contact_slots_needed[c])
             if contact_path[c] != 0 or contact_slot[c] < 0 or row_count <= 0:
                 continue
-            body_a = int(-1)
-            body_b = int(-1)
-            if contact_shape0[c] >= 0:
-                body_a = shape_body[contact_shape0[c]]
-            if contact_shape1[c] >= 0:
-                body_b = shape_body[contact_shape1[c]]
+            body_a, body_b = _contact_bodies(contact_shape0[c], contact_shape1[c], shape_body)
             art_a = contact_art_a[c]
             art_b = contact_art_b[c]
             angular_a = wp.mat33(0.0)
@@ -360,12 +357,17 @@ def _get_sparse_contact_response_kernel(
             directions = wp.mat33(0.0)
             if tid % lanes == 0:
                 normal = -contact_normal[c]
-                point_a = contact_point0[c] - contact_thickness0[c] * normal
-                point_b = contact_point1[c] + contact_thickness1[c] * normal
-                if body_a >= 0:
-                    point_a = wp.transform_point(body_q[body_a], contact_point0[c]) - contact_thickness0[c] * normal
-                if body_b >= 0:
-                    point_b = wp.transform_point(body_q[body_b], contact_point1[c]) + contact_thickness1[c] * normal
+                point_a, point_b = _contact_points_world(
+                    c,
+                    body_a,
+                    body_b,
+                    normal,
+                    contact_point0,
+                    contact_point1,
+                    contact_thickness0,
+                    contact_thickness1,
+                    body_q,
+                )
                 tangent0 = wp.vec3(0.0)
                 tangent1 = wp.vec3(0.0)
                 if row_count > 1:

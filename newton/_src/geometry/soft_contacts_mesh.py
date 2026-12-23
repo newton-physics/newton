@@ -358,13 +358,15 @@ def _build_feature_adjacency(model: Model, meshes: dict[int, Mesh], edge_table: 
 
     # Shape instances share immutable local topology. Only the feature rows
     # carry a shape id; constructing full adjacency per world is unnecessary.
+    # One contiguous int64 copy: searchsorted otherwise copies and promotes the column on every call.
+    edge_shapes = et[:, 0].astype(np.int64)
     for shape, mesh in meshes.items():
         key = _geometry_key(mesh)
         if key not in cache:
             cache[key] = build(mesh)
         offset, canon, edge_keys, edge_data = cache[key]
         offsets[shape] = offset
-        start, end = np.searchsorted(et[:, 0], (shape, shape + 1))
+        start, end = np.searchsorted(edge_shapes, (shape, shape + 1))
         edge_canon = np.sort(canon[et[start:end, 1:]].astype(np.int64), axis=1)
         keys = (edge_canon[:, 0] << 32) | edge_canon[:, 1]
         ee[start:end] = edge_data[_edge_rows(edge_keys, keys, "Rigid edge table")]
