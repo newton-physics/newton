@@ -10,10 +10,10 @@ import warp as wp
 from ..geometry.contact_data import SHAPE_PAIR_HFIELD_BIT, SHAPE_PAIR_INDEX_MASK, ContactData, mesh_search_envelope
 from ..geometry.sdf_texture import (
     TextureSDFData,
+    _texture_sample_sdf_contact,
     _texture_sample_sdf_hw_clamped,
     _texture_sample_sdf_hw_pair,
     _texture_sdf_cell_radius,
-    texture_sample_sdf,
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
@@ -1683,8 +1683,14 @@ def _create_contact_geometry_func(
             # Hardware interpolation quantizes the search depth in steps of
             # 1/256 of a cell. Recompute only the accepted witness in float32
             # so small pose changes also change the solver's contact gap.
-            dist_unscaled = texture_sample_sdf(texture_sdf, point_unscaled)
-            direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
+            dist_unscaled, direction_unscaled = _texture_sample_sdf_contact(
+                texture_sdf, point_unscaled, texture_sdf.paired_samples
+            )
+            # At a medial plane a one-sided cell derivative can hide a flat
+            # sample. Nonuniform scaling needs the recovered mesh witness
+            # because the minimum scale only gives a conservative depth.
+            if sdf_scale[0] != sdf_scale[1] or sdf_scale[1] != sdf_scale[2]:
+                direction_unscaled = texture_sample_sdf_grad_only_hw(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):
             dist = dist_unscaled
             direction = direction_unscaled

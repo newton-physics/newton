@@ -22,6 +22,7 @@ from newton._src.geometry.sdf_texture import (
     QuantizationMode,
     TextureSDFData,
     _texture_read_voxel_corners_paired,
+    _texture_sample_sdf_contact,
     _texture_sample_sdf_grad_hw_impl,
     build_sparse_sdf_from_primitive,
     compute_isomesh_from_texture_sdf,
@@ -209,6 +210,19 @@ def _read_voxel_corners_kernel(
     values = _texture_read_voxel_corners_paired(sdf, coord[0], coord[1], coord[2])
     for corner_idx in range(8):
         corners[voxel_idx, corner_idx] = values[corner_idx]
+
+
+@wp.kernel
+def _sample_contact_geometry(
+    sdf: TextureSDFData,
+    points: wp.array[wp.vec3],
+    distances: wp.array[float],
+    gradients: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    distance, gradient = _texture_sample_sdf_contact(sdf, points[tid], sdf.paired_samples)
+    distances[tid] = distance
+    gradients[tid] = gradient
 
 
 @wp.kernel
@@ -775,6 +789,23 @@ def test_texture_sdf_gradient_accuracy(test, device):
             values = samples.numpy().reshape(len(points), 3, 2)
             numerical = (values[:, :, 0] - values[:, :, 1]) / (2.0 * h)
             np.testing.assert_allclose(analytical.numpy(), numerical, rtol=3e-3, atol=2e-3)
+
+            contact_distances = wp.empty_like(distances)
+            contact_gradients = wp.empty_like(analytical)
+            wp.launch(
+                _sample_contact_geometry,
+                dim=len(points),
+                inputs=[tex_sdf, queries],
+                outputs=[contact_distances, contact_gradients],
+                device=device,
+            )
+            np.testing.assert_allclose(contact_distances.numpy(), distances.numpy(), atol=1e-6)
+            expected = numerical
+            if label == "extrapolated":
+                # Contact normals outside the box omit tangential derivatives.
+                delta = points - np.clip(points, lower, upper)
+                expected = delta / np.linalg.norm(delta, axis=1, keepdims=True)
+            np.testing.assert_allclose(contact_gradients.numpy(), expected, rtol=3e-3, atol=2e-3)
 
 
 def test_texture_sdf_paired_hw_gradient_matches_scalar(test, device):
