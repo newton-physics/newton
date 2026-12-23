@@ -8,6 +8,7 @@ simulating constrained multi-body systems for arbitrary mechanical assemblies.
 
 from __future__ import annotations
 
+import copy
 import logging
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -580,6 +581,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             }
 
             # Split the sub-configurations into replacements of a whole group and partial field overrides.
+            # Copy them with their nested values, so that editing the result does not change the caller's objects.
             values = dict(kwargs)
             replacements: dict[str, Any] = {}
             overrides: dict[str, Mapping[str, Any]] = {}
@@ -588,10 +590,9 @@ class SolverKamino(SolverBase, CouplingInterface):
                 if value is None:
                     overrides[name] = {}
                 elif isinstance(value, Mapping):
-                    overrides[name] = value
+                    overrides[name] = copy.deepcopy(value)
                 elif isinstance(value, config_cls):
-                    # Copy it, so that editing the result does not change the caller's config.
-                    replacements[name] = replace(value)
+                    replacements[name] = copy.deepcopy(value)
                     overrides[name] = config._config_fields(value)
                 else:
                     raise TypeError(
@@ -629,7 +630,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             if use_scc:
                 # SCC cannot use the authored preconditioning.
                 preconditioning = scene.pop("dynamics").get("preconditioning", False)
-                if preconditioning and "preconditioning" not in overrides["dynamics"]:
+                if preconditioning and overrides["dynamics"].get("preconditioning", True):
                     warnings.warn(
                         "Ignoring the authored newton:kamino:constraints:usePreconditioning = true, "
                         "since the SCC solver requires preconditioning to be disabled.",

@@ -125,6 +125,12 @@ class TestKaminoUsdConfig(unittest.TestCase):
         self.assertEqual(config.scc.unilateral_solver, "pgs")
         self.assertEqual(config.scc.apgd.max_iterations, 41)
 
+        # Editing the result leaves the caller's config unchanged, including its nested values.
+        config.scc.apgd.max_iterations = 5
+        config.scc.bilateral_solver_kwargs["block_size"] = 16
+        self.assertEqual(replacement.apgd.max_iterations, 41)
+        self.assertEqual(replacement.bilateral_solver_kwargs, {})
+
     def test_recovery_values_and_pgs_tuning(self):
         """Preserve explicit zero, false, and recovery sentinels across config merging."""
         stage = self._stage("""
@@ -280,6 +286,7 @@ class TestKaminoUsdConfig(unittest.TestCase):
         stage = self._stage("""
     uniform int newton:maxSolverIterations = 11
     uniform float newton:kamino:constraints:alpha = 0.25
+    uniform float newton:kamino:padmm:primalTolerance = 0.001
     uniform token newton:kamino:padmm:warmstarting = "internal"
 """)
         model = self._model(stage)
@@ -288,7 +295,7 @@ class TestKaminoUsdConfig(unittest.TestCase):
             config = SolverKamino.Config.from_model(
                 model,
                 constraints={"alpha": 0.25, "beta": 0.5},
-                padmm={"warmstart_mode": "internal"},
+                padmm={"warmstart_mode": "internal", "primal_tolerance": 1.0e-3},
                 scc=SCCSolverConfig(max_alternating_iterations=5),  # not used by PADMM
             )
         self.assertEqual(config.constraints.beta, 0.5)
@@ -315,6 +322,38 @@ class TestKaminoUsdConfig(unittest.TestCase):
         self.assertNotIn("bilateral_solver_type", message)
         self.assertNotIn("max_backtracks", message)
         self.assertEqual(caught[0].filename, __file__)
+
+    def test_keyword_overrides_invalid_authored_apgd(self):
+        """Validate nested APGD settings only after the keyword values are applied."""
+        stage = self._stage(
+            """
+    uniform token newton:kamino:scc:unilateral:numericalSolver = "apgd"
+    uniform int newton:kamino:scc:unilateral:apgd:maxIterations = 0
+    uniform int newton:kamino:scc:unilateral:apgd:maxNonlinearCorrections = 3
+""",
+            schemas='(prepend apiSchemas = ["NewtonKaminoSccSceneAPI"])',
+        )
+        model = self._model(stage)
+        apgd = SCCAPGDConfig(max_iterations=5)
+        # A mapping keeps the other authored APGD settings; an instance replaces them.
+        for name, keyword, corrections in (("mapping", {"max_iterations": 5}, 3), ("instance", apgd, 1)):
+            with self.subTest(keyword=name):
+                with self.assertWarnsRegex(newton.NewtonWarning, "scc.apgd.max_iterations"):
+                    config = SolverKamino.Config.from_model(model, scc={"apgd": keyword})
+                self.assertEqual(config.scc.apgd.max_iterations, 5)
+                self.assertEqual(config.scc.apgd.max_nonlinear_corrections, corrections)
+        config.scc.apgd.max_iterations = 7
+        self.assertEqual(apgd.max_iterations, 5)
+
+        for overrides in ({}, {"scc": {"apgd": {"max_backtracks": 3}}}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "max_iterations"):
+                SolverKamino.Config.from_model(model, **overrides)
+
+    def test_override_warning_compares_integers_exactly(self):
+        """Report integer overrides that lie within the float32 tolerance of the authored value."""
+        model = self._model(self._stage("uniform int newton:maxSolverIterations = 1000000"))
+        with self.assertWarnsRegex(newton.NewtonWarning, r"authored 1000000, keyword 1000001"):
+            SolverKamino.Config.from_model(model, padmm={"max_iterations": 1000001})
 
     def test_keyword_overrides_authored_bilateral_solver(self):
         """Report an overridden factorization, and reject an unsupported one only when it applies."""
@@ -348,3 +387,11 @@ class TestKaminoUsdConfig(unittest.TestCase):
         with self.assertWarnsRegex(newton.NewtonWarning, "usePreconditioning") as warning:
             SolverKamino(model)
         self.assertEqual(warning.filename, __file__)
+
+        # A config instance is adjusted for SCC as well, unless it already disables preconditioning.
+        with self.assertWarnsRegex(newton.NewtonWarning, "usePreconditioning"):
+            config = SolverKamino.Config.from_model(model, dynamics=ConstrainedDynamicsConfig())
+        self.assertFalse(config.dynamics.preconditioning)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverKamino.Config.from_model(model, dynamics=ConstrainedDynamicsConfig(preconditioning=False))

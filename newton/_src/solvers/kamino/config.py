@@ -153,24 +153,27 @@ def _config_fields(cfg: Any) -> dict[str, Any]:
 def _layer_settings(config_cls: type, *layers: Mapping[str, Any]) -> Any:
     """Construct a config from layers of field values, in increasing precedence.
 
-    A mapping given for a nested config overrides its fields one by one.
+    A mapping given for a nested config overrides its fields one by one. Nested configs
+    are constructed, and thus validated, only after all layers have been applied.
     """
     values: dict[str, Any] = {}
+    nested: dict[str, dict[str, Any]] = {}
     for layer in layers:
         for name, value in layer.items():
-            current = values.get(name)
-            nested = isinstance(value, Mapping) and is_dataclass(current)
-            values[name] = replace(current, **value) if nested else value
+            if isinstance(value, Mapping) and is_dataclass(values.get(name)):
+                nested.setdefault(name, {}).update(value)
+            else:
+                values[name] = value
+                nested.pop(name, None)
+    for name, overrides in nested.items():
+        values[name] = replace(values[name], **overrides)
     return config_cls(**values)
 
 
 def _same_setting(authored: Any, keyword: Any) -> bool:
-    """Compare an authored setting with a keyword value, allowing for the float32 storage of USD."""
-    numbers = (int, float, np.number)
-    if isinstance(authored, numbers) and isinstance(keyword, numbers):
-        if isinstance(authored, bool) or isinstance(keyword, bool):
-            return bool(authored) == bool(keyword)
-        return authored == keyword or math.isclose(authored, keyword, rel_tol=1.0e-6)
+    """Compare an authored setting with a keyword value, allowing for the float32 storage of USD floats."""
+    if isinstance(authored, float) and isinstance(keyword, (int, float, np.number)):
+        return math.isclose(authored, keyword, rel_tol=1.0e-6)
     return authored == keyword
 
 
