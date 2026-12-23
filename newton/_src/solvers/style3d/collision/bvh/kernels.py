@@ -209,8 +209,7 @@ def edge_vs_edge_kernel(
             continue
 
         x2, x3 = edge_pos[v2], edge_pos[v3]
-        edge_edge_parallel_epsilon = wp.float32(1e-5)
-        st = wp.closest_point_edge_edge(x0, x1, x2, x3, edge_edge_parallel_epsilon)
+        st = wp.closest_point_edge_edge(x0, x1, x2, x3, wp.float32(0.0))
         s = st[0]
         t = st[1]
         c1 = wp.lerp(x0, x1, s)

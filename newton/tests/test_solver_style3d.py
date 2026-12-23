@@ -1995,6 +1995,68 @@ def test_affine_body_state_conversion(test, device):
         np.testing.assert_array_equal(storage.numpy()[[0, 1, -3, -2, -1]], np.full((5, 3), 17.0))
 
 
+def test_millimeter_edge_edge_self_contact(test, device):
+    """Style3D edge-edge broadphase and narrowphase must detect millimeter-scale cloth edges."""
+    L = 0.003
+    z = 0.0001
+    vertices = [
+        (-L / 2.0, 0.0, 0.0),
+        (L / 2.0, 0.0, 0.0),
+        (-L / 2.0, -L, 0.0),
+        (0.0, -L / 2.0, z),
+        (0.0, L / 2.0, z),
+        (L, L / 2.0, z),
+    ]
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    builder.add_cloth_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=vertices,
+        indices=[0, 1, 2, 3, 4, 5],
+        density=0.2,
+    )
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    edge_map = {tuple(e): i for i, e in enumerate(np.sort(model.edge_indices.numpy()[:, 2:4], axis=1))}
+    edge_a, edge_b = edge_map[(0, 1)], edge_map[(3, 4)]
+
+    collision = Collision(model)
+    collision.radius = 0.0002
+    collision.stiff_vf = 0.0
+    collision.stiff_ef = 0.0
+    collision.stiff_ee = 0.1
+    collision.frame_begin(state.particle_q, state.particle_qd, 1.0 / 60.0)
+
+    bp_ee = collision.broad_phase_ee.numpy()
+    lo, hi = min(edge_a, edge_b), max(edge_a, edge_b)
+    count_lo = int(bp_ee[0, lo])
+    test.assertIn(hi, bp_ee[1 : 1 + count_lo, lo], "broadphase missed crossing 3 mm edges")
+
+    forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
+    stiff = wp.full(model.particle_count, 1.0, dtype=float, device=device)
+    collision.accumulate_contact_force(
+        1.0 / 60.0,
+        0,
+        None,
+        state.body_q,
+        state.body_q,
+        state.body_qd,
+        state.particle_q,
+        forces,
+        state.particle_q,
+        stiff,
+        include_body_contacts=False,
+    )
+    forces_np = forces.numpy()
+    test.assertLess(float(forces_np[0, 2]), -1.0e-6)
+    test.assertLess(float(forces_np[1, 2]), -1.0e-6)
+    test.assertGreater(float(forces_np[3, 2]), 1.0e-6)
+    test.assertGreater(float(forces_np[4, 2]), 1.0e-6)
+
+
 devices = get_test_devices()
 
 
@@ -2144,6 +2206,14 @@ add_function_test(
     "test_add_cloth_mesh_accepts_tuple_rotation",
     test_add_cloth_mesh_accepts_tuple_rotation,
     devices=None,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_millimeter_edge_edge_self_contact",
+    test_millimeter_edge_edge_self_contact,
+    devices=devices,
     check_output=False,
 )
 
