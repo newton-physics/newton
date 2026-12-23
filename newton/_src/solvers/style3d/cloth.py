@@ -156,17 +156,22 @@ def _compute_edge_bending_data(
         aniso_ke = np.array(edge_aniso_values, dtype=float).reshape(-1, 3)
         edge_ke = aniso_ke[:, 0] * sin12 + aniso_ke[:, 1] * cos12 + aniso_ke[:, 2] * 4.0 * sin2 * cos2
 
+    eps = 1.0e-8
     edge_area = (
-        np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
-        + np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1))
-        + 1.0e-8
-    ) / 2.0
+        np.maximum(
+            np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
+            + np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1)),
+            eps * dot(panel_x43_f0, panel_x43_f0),
+        )
+        / 2.0
+    )
 
     def cot2d(a, b, c):
         ba = b - a
         ca = c - a
         dot_a = dot(ba, ca)
-        cross_a = np.abs(cross2d(ba, ca)) + 1.0e-8
+        scale_a = np.sqrt(dot(ba, ba) * dot(ca, ca))
+        cross_a = np.maximum(np.abs(cross2d(ba, ca)), eps * scale_a)
         return dot_a / cross_a
 
     cot1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0)
