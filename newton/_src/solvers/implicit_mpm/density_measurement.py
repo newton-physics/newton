@@ -163,11 +163,14 @@ def make_free_box_mask_kernel(grid):
     return free_box_masks
 
 
-def make_grid_volume_kernel(grid):
+def make_grid_volume_kernel(grid, deterministic: wp.DeterministicMode):
     """Scatter particle volumes to cell centers with quadratic B-spline weights, as cell volume fractions."""
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
-    @cache.dynamic_kernel(suffix=grid.name)
+    # A particle can contribute to all 27 cells of its quadratic stencil.
+    kernel_options = {"deterministic": deterministic, "deterministic_max_records": 27}
+
+    @cache.dynamic_kernel(suffix=grid.name, kernel_options=kernel_options)
     def grid_volume(
         geo: grid.CellArg,
         positions: wp.array[wp.vec3],

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from ..sim.builder import ModelBuilder
     from ..usd._resolution_policy import _PhysicsMaterial
+    from .import_usd_deformable_cable import _CableRodMaterial
 
 # AOUSD SI fallbacks: density [kg/m^3], thickness [m], Young's modulus [Pa],
 # and dimensionless Poisson's ratio.
@@ -42,6 +43,9 @@ _AOUSD_DEFAULT_THICKNESS = 1.0e-3
 _AOUSD_DEFAULT_YOUNGS_MODULUS = 1.0e6
 _AOUSD_DEFAULT_POISSONS_RATIO = 0.3
 _USD_FLOAT_MAX = float(np.finfo(np.float32).max)
+# ModelBuilder's stock default_particle_radius (newton/_src/sim/builder.py). Only a
+# comparison reference to detect a user override; never a fallback value.
+_BUILDER_STOCK_PARTICLE_RADIUS = 0.1
 
 
 def _is_usd_float_representable(value: float) -> bool:
@@ -1488,3 +1492,4 @@ class _DeformableImportContext:
     cable_visual_sim_paths: set[str] = field(default_factory=set)
     cable_visual_bind_points: dict[str, np.ndarray | None] = field(default_factory=dict)
     path_deformable_visual_map: dict[str, int] = field(default_factory=dict)
+    rod_materials: dict[str, _CableRodMaterial] = field(default_factory=dict)

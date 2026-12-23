@@ -4,7 +4,7 @@
 """Example Basic Heightfield
 
 Demonstrates heightfield terrain with objects dropped onto it.
-Supports XPBD, MuJoCo, and Kamino SCC solvers.
+Supports XPBD, MuJoCo, Kamino SCC, and Style3D solvers.
 
 Success criteria:
 - Five spheres start above a wavy heightfield and drop onto its surface.
@@ -17,6 +17,7 @@ Runs:
 - `python -m newton.examples basic_heightfield`
 - `python -m newton.examples basic_heightfield --solver mujoco`
 - `python -m newton.examples basic_heightfield --solver kamino`
+- `python -m newton.examples basic_heightfield --solver style3d`
 """
 
 import numpy as np
@@ -24,6 +25,13 @@ import warp as wp
 
 import newton
 import newton.examples
+
+SUBSTEPS = {
+    "xpbd": 10,
+    "mujoco": 10,
+    "kamino": 3,
+    "style3d": 4,
+}
 
 
 class Example:
@@ -34,12 +42,16 @@ class Example:
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 3 if self.solver_type == "kamino" else 10
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder()
         if self.solver_type == "kamino":
             newton.solvers.SolverKamino.register_custom_attributes(builder)
+        elif self.solver_type == "style3d":
+            # Penalty contacts need stiff materials to support the spheres without visible sinking.
+            builder.default_shape_cfg.ke = 1.0e8
+            builder.default_shape_cfg.kd = 5.0e5
 
         # Create a wave-like heightfield terrain
         nrow, ncol = 50, 50
@@ -93,6 +105,11 @@ class Example:
                 config=solver_config,
                 collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
             )
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=10)
         if self.solver_type == "kamino":
@@ -134,6 +151,8 @@ class Example:
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
+            if self.solver_type == "style3d":
+                self.collision_pipeline.collide(self.state_0, self.contacts)
             last_substep = substep == self.sim_substeps - 1
             if last_substep:
                 # Preserve contact input poses across odd-substep state copies.
@@ -179,8 +198,8 @@ if __name__ == "__main__":
         "--solver",
         type=str,
         default="xpbd",
-        choices=["xpbd", "mujoco", "kamino"],
-        help="Solver type: xpbd (default), mujoco, or kamino",
+        choices=["xpbd", "mujoco", "kamino", "style3d"],
+        help="Solver type: xpbd (default), mujoco, kamino, or style3d",
     )
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)

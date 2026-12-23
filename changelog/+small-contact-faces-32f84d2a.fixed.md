@@ -1,0 +1,1 @@
+Fix small convex contact faces collapsing to a single point by normalizing the face normals used for angle checks. Small support patches, including cylinder and cone bases, can now produce multiple contacts.

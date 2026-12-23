@@ -445,6 +445,9 @@ class Model:
         POINT_SET = 28
         """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
+        ROD_MATERIAL = 29
+        """Experimental frequency for rod material rows (see :attr:`~newton.Model.rod_material_count`)."""
+
     @dataclass(frozen=True)
     class AttributeSpec:
         """Semantic metadata for an indexed model attribute.
@@ -785,6 +788,12 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_rod_material": AttributeSpec(
+            AttributeFrequency.JOINT,
+            references=AttributeFrequency.ROD_MATERIAL,
+            default=-1,
+            notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -862,6 +871,8 @@ class Model:
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
+        # rod materials
+        "rod_material_label": AttributeSpec(AttributeFrequency.ROD_MATERIAL),
         # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
@@ -954,6 +965,7 @@ class Model:
         AttributeFrequency.TRIANGLE: "tri_count",
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
+        AttributeFrequency.ROD_MATERIAL: "rod_material_count",
         AttributeFrequency.TENDON: "tendon_count",
         AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
@@ -1189,6 +1201,8 @@ class Model:
 
         The final entry packs the LUT resolution in its low 16 bits and the
         strict hull-validity flag in bit 16. Zero resolution disables acceleration.
+        For triangle meshes, bit 17 marks a block of per-triangle coplanar-edge
+        masks at the neighbor-block start (AB, BC, and CA in bits 0, 1, and 2).
         """
         self._convex_support_lut: wp.array[wp.int32] | None = None
         """Packed octahedral directional seed tables shared by convex geometries."""
@@ -1203,6 +1217,7 @@ class Model:
         A verified hull's block starts with its edge count and one ``(a, b, c1, c2)``
         record per edge (vertex indices of the edge and of its two outward faces),
         followed by the CSR vertex neighbors of accelerated hulls.
+        Triangle meshes share this storage for their coplanar-edge mask blocks.
         """
         self.shape_scale: wp.array[wp.vec3] | None = None
         """Shape 3D scale, shape [shape_count], vec3."""
@@ -1354,8 +1369,9 @@ class Model:
         Includes shape scale but excludes margin and gap (those are applied at runtime).
         Used for broadphase AABB computation and voxel-based contact reduction."""
         self._shape_interior_point: wp.array[wp.vec3] | None = None
-        """Scaled local-space point [m] inside each shape, shape [shape_count, 3], float.
-        Convex meshes use their volume centroid; other shapes use their origin."""
+        """Unscaled local-space point inside each shape, shape [shape_count, 3], float.
+        Convex meshes use their volume centroid, multiplied by the current scale during collision preparation.
+        Other shapes use their origin."""
         self._shape_voxel_resolution: wp.array[wp.vec3i] | None = None
         """Voxel grid resolution (nx, ny, nz) for each shape, shape [shape_count, 3], int. Used for voxel-based contact reduction."""
 
@@ -1686,6 +1702,9 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
+        self.joint_rod_material: wp.array[wp.int32] | None = None
+        """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
+        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1831,6 +1850,16 @@ class Model:
 
             num_global_joint_constraints = joint_constraint_world_start[-1] - joint_constraint_world_start[-2] + joint_constraint_world_start[0]
         """
+
+        # rod materials
+        self.rod_material_count: int = 0
+        """Number of experimental rod material rows.
+
+        :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
+        Rows carry no world index.
+        """
+        self.rod_material_label: list[str] = []
+        """Experimental material labels, shape [rod_material_count], str."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.
@@ -2390,9 +2419,9 @@ class Model:
         With ``backend="optix"``, builds :attr:`optix_shapes` instead, which ``backend="optix"``
         cameras and raycasts trace. It is independent of the shape BVH and is not built by
         :meth:`ModelBuilder.finalize`. Each world's shapes must stay within the cube of half-width
-        ``optix_extent`` about the origin, measured by the bounding sphere of each shape's
-        build-time bounds; a refit hides shapes that leave it and sets ``optix_shapes.out_of_cell``
-        on the device. Changing shape scales requires a rebuild. Building is several times slower than the
+        ``optix_extent`` about the centre of the world's build-time bounds, measured by the bounding
+        sphere of each shape's build-time bounds; a refit hides shapes that leave it and sets
+        ``optix_shapes.out_of_cell`` on the device. Changing shape scales requires a rebuild. Building is several times slower than the
         Warp BVH build and refitting is somewhat slower, so build once and refit each frame.
 
         Args:
@@ -2406,8 +2435,9 @@ class Model:
                 :attr:`optix_shapes` (experimental).
             optix_extent: Half-width [m] of the region each world's shapes may occupy with
                 ``backend="optix"``. Defaults to twice the farthest reach of any non-plane shape
-                from the origin at build time, and at least 1 m. Larger values leave room for
+                from its world's centre at build time, and at least 1 m. Larger values leave room for
                 motion but lower precision, since worlds are packed further apart in float32.
+                Global shapes are not limited.
 
         Raises:
             ValueError: If ``backend`` is unknown, ``bvh_constructor`` is given with ``backend="optix"``,
@@ -2638,7 +2668,8 @@ class Model:
             device=device,
         )
         enabled = enabled[: int(num_enabled.numpy()[0])]
-        transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
+        # Each world's centre follows the shape transforms.
+        transforms = wp.empty(shape_count + self.world_count, dtype=wp.transformf, device=device)
         if shape_count:
             wp.launch(
                 kernel=compute_shape_world_transforms,
@@ -2688,11 +2719,23 @@ class Model:
         radii[enabled] = np.linalg.norm(
             np.maximum(np.abs(lowers.numpy() - origins), np.abs(uppers.numpy() - origins)), axis=1
         )
-        # Planes are intersected analytically, outside the cells.
-        bounded = types[enabled] != GeoType.PLANE
-        reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
-        enabled = np.sort(enabled)
         shape_world = self.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
+        # Each world is packed about the centre of its bounds. Planes are intersected analytically,
+        # outside the cells, and global shapes keep their own coordinates.
+        packed = (types[enabled] != GeoType.PLANE) & (shape_world[enabled] >= 0)
+        packed_worlds = shape_world[enabled[packed]]
+        world_lowers = np.full((self.world_count, 3), np.inf, dtype=np.float32)
+        world_uppers = np.full((self.world_count, 3), -np.inf, dtype=np.float32)
+        np.minimum.at(world_lowers, packed_worlds, lowers.numpy()[packed])
+        np.maximum.at(world_uppers, packed_worlds, uppers.numpy()[packed])
+        occupied = world_lowers[:, 0] <= world_uppers[:, 0]
+        world_centers = np.zeros((self.world_count, 3), dtype=np.float32)
+        world_centers[occupied] = 0.5 * (world_lowers[occupied] + world_uppers[occupied])
+        transforms[shape_count:].assign(
+            np.concatenate([world_centers, np.tile([0.0, 0.0, 0.0, 1.0], (self.world_count, 1))], axis=1)
+        )
+        reach = np.abs(origins[packed] - world_centers[packed_worlds]).max(axis=1, initial=0.0) + radii[enabled[packed]]
+        enabled = np.sort(enabled)
         plane = types[enabled] == GeoType.PLANE
         instance_shapes = enabled[~plane]
         world_plane_shapes = enabled[plane & (shape_world[enabled] >= 0)]
@@ -2702,8 +2745,8 @@ class Model:
         world_planes[plane_worlds, np.arange(len(plane_worlds)) - np.searchsorted(plane_worlds, plane_worlds)] = (
             world_plane_shapes
         )
-        grid = int(np.ceil((self.world_count + 1) ** (1.0 / 3.0)))
-        while grid**3 < self.world_count + 1:
+        grid = int(np.ceil(self.world_count ** (1.0 / 3.0)))
+        while grid**3 < self.world_count:
             grid += 1
         geometry, traversables = optix.build_shape_geometry(self, enabled, types)
         shapes = optix.OptixShapes(
@@ -2719,7 +2762,7 @@ class Model:
             planes=tuple(int(si) for si in enabled[plane & (shape_world[enabled] < 0)]),
             world_planes=wp.array(world_planes, dtype=wp.int32, device=device),
             # Room for shapes to move.
-            extent=extent or max(2.0 * float(reach[bounded].max(initial=0.0)), 1.0),
+            extent=extent or max(2.0 * float(reach.max(initial=0.0)), 1.0),
             out_of_cell=wp.zeros(1, dtype=wp.int32, device=device),
             grid=grid,
             world_count=self.world_count,

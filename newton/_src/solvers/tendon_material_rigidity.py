@@ -8,7 +8,7 @@ from typing import Any
 import warp as wp
 
 from .tendon_kernels import _segment_floor
-from .tendon_material import TendonMaterialStatus, _redistribute_slack, _redistribute_slack_sized, _scratch
+from .tendon_material import TendonMaterialStatus, _redistribute_slack, _redistribute_slack_sized
 
 
 @wp.struct
@@ -272,9 +272,9 @@ def _try_blocks(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]
     one = wp.float64(1.0)
     ea = wp.float64(law.ea)
     inv_ea = one / ea
-    coeff = _scratch(shape=32, dtype=wp.vec3d)
-    damp = _scratch(shape=32, dtype=wp.vec4d)
-    flows = _scratch(shape=32, dtype=wp.float64)
+    coeff = wp.empty(shape=32, dtype=wp.vec3d)
+    damp = wp.empty(shape=32, dtype=wp.vec4d)
+    flows = wp.empty(shape=32, dtype=wp.float64)
     first = int(0)
     weight = one
     target = zero
@@ -379,8 +379,8 @@ def _try_blocks(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]
 @wp.func
 def _predict_sliding_faces(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]):
     """Estimate the active faces using segment tangents; the nonlinear solve verifies this guess."""
-    prefix = _scratch(shape=32, dtype=wp.float64)
-    line = _scratch(shape=32, dtype=wp.vec3d)
+    prefix = wp.empty(shape=32, dtype=wp.float64)
+    line = wp.empty(shape=32, dtype=wp.vec3d)
     zero = wp.float64(0.0)
     for i in range(n):
         idx = row + i
@@ -562,7 +562,7 @@ def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
     if n > 32:
         _project_rigidity_sized(w, law, row, n, row, w.long_t, w.long_m, w.long_faces, True)
     else:
-        t = _scratch(shape=32, dtype=wp.float64)
-        m = _scratch(shape=32, dtype=wp.float64)
-        faces = _scratch(shape=32, dtype=int)
+        t = wp.empty(shape=32, dtype=wp.float64)
+        m = wp.empty(shape=32, dtype=wp.float64)
+        faces = wp.empty(shape=32, dtype=int)
         _project_rigidity_sized(w, law, row, n, 0, t, m, faces, False)

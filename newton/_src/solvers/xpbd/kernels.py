@@ -4,8 +4,10 @@
 import warp as wp
 
 from ...geometry import ParticleFlags
+from ...geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_SPEED
 from ...geometry.materials import MaterialPairProperties, material_pair_value
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
+from ...geometry.types import GeoType
 from ...math import (
     vec_abs,
     vec_max,
@@ -445,8 +447,9 @@ def bending_constraint(
     n2_length = wp.length(n2)
     e_length = wp.length(e)
 
-    # Check for degenerate cases
-    if n1_length < eps or n2_length < eps or e_length < eps:
+    # Compare triangle heights to the shared edge, independently of mesh scale.
+    area_eps = eps * e_length * e_length
+    if n1_length < area_eps or n2_length < area_eps or e_length < eps:
         return
 
     n1_hat = n1 / n1_length
@@ -459,10 +462,13 @@ def bending_constraint(
 
     c = theta - rest_angle
 
-    grad_x1 = -n1_hat * e_length
-    grad_x2 = -n2_hat * e_length
-    grad_x3 = -n1_hat * wp.dot(x1 - x4, e_hat) - n2_hat * wp.dot(x2 - x4, e_hat)
-    grad_x4 = -n1_hat * wp.dot(x3 - x1, e_hat) - n2_hat * wp.dot(x3 - x2, e_hat)
+    # Angle derivatives use inverse-area normals.
+    n1_grad = n1_hat / n1_length
+    n2_grad = n2_hat / n2_length
+    grad_x1 = -n1_grad * e_length
+    grad_x2 = -n2_grad * e_length
+    grad_x3 = -n1_grad * wp.dot(x1 - x4, e_hat) - n2_grad * wp.dot(x2 - x4, e_hat)
+    grad_x4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
     denominator = (
         w1 * wp.length_sq(grad_x1)
@@ -1281,6 +1287,13 @@ def solve_body_joints(
                 lin_delta_c += linear_c * (d_lambda * linear_relaxation)
                 ang_delta_c += angular_c * (d_lambda * angular_relaxation)
 
+    # the joint's angular rows, collected below and solved together; a row left at zero takes no correction
+    ang_rows = wp.mat33(0.0)
+    ang_rhs = wp.vec3(0.0)
+    ang_diag = wp.vec3(0.0)
+    ang_limit = wp.vec3(0.0)
+    ang_coupled = True
+
     if type == JointType.D6 and ang_axis_count >= 2:
         # constrain the intrinsic-Euler coordinates used by eval_fk, one per angular DOF
         ang_start = axis_start + lin_axis_count
@@ -1293,7 +1306,6 @@ def solve_body_joints(
         for dim in range(3):
             e = angles[dim]
             angular_c = covectors[dim]
-            angular_p = -angular_c
             derr = wp.dot(angular_c, omega_rel)
 
             # the third coordinate of a 2-axis joint is locked
@@ -1326,29 +1338,47 @@ def solve_body_joints(
                 compliance = 1.0 / kd
                 damping = kd
 
-            d_lambda = (
-                compute_angular_correction(
-                    err,
-                    derr - target_vel,
-                    pose_p,
-                    pose_c,
-                    I_inv_p,
-                    I_inv_c,
-                    angular_p,
-                    angular_c,
-                    0.0,
-                    compliance,
-                    damping,
-                    dt,
-                )
-                * angular_relaxation
-            )
+            # a free coordinate takes no correction
+            if e < lower or e > upper or lower == upper or ke > 0.0 or kd > 0.0:
+                gamma = compliance * damping
+                ang_rows[dim] = angular_c
+                # (err + gamma * derr) * dt / (dt + gamma), with both fractions at most 1 to stay in float32 range
+                ang_rhs[dim] = -(err * (dt / (dt + gamma)) + (derr - target_vel) * (dt * (gamma / (dt + gamma))))
+                ang_diag[dim] = compliance / (dt + gamma)
+                if lower < upper and (e < lower or e > upper):
+                    ang_limit[dim] = -wp.sign(err)
 
-            ang_delta_p += angular_p * d_lambda
-            ang_delta_c += angular_c * d_lambda
+        # near gimbal lock the coordinate rows turn parallel, where solving them together would turn the joint far
+        # about the axis they share: there they keep the per-row solve
+        inv_length = wp.vec3(0.0)
+        for i in range(3):
+            if wp.length_sq(ang_rows[i]) > 0.0:
+                inv_length[i] = 1.0 / wp.length(ang_rows[i])
+        g01 = wp.dot(ang_rows[0], ang_rows[1]) * inv_length[0] * inv_length[1]
+        g02 = wp.dot(ang_rows[0], ang_rows[2]) * inv_length[0] * inv_length[2]
+        g12 = wp.dot(ang_rows[1], ang_rows[2]) * inv_length[1] * inv_length[2]
+        ang_coupled = 1.0 + 2.0 * g01 * g02 * g12 - g01 * g01 - g02 * g02 - g12 * g12 > 1.0e-4
 
     elif type == JointType.FIXED or type == JointType.PRISMATIC or type == JointType.REVOLUTE or type == JointType.D6:
         # handle angular constraints
+
+        # The relative rotation fixes a hinge angle only modulo 2 pi, so measure it within pi of a reference instead
+        # of within pi of zero; turning the child frame about the twist axis shifts only the twist error.
+        angle_ref = 0.0
+        if ang_axis_count == 1:
+            ref_idx = axis_start + lin_axis_count
+            lower = joint_limit_lower[ref_idx]
+            upper = joint_limit_upper[ref_idx]
+            if upper - lower < 2.0 * wp.pi:
+                # every angle in the range reads correctly
+                angle_ref = 0.5 * (lower + upper)
+            elif lower <= -wp.pi and upper >= wp.pi:
+                # follow the drive target, keeping the limits out of reach as they are from zero
+                if joint_target_ke[ref_idx] > 0.0:
+                    angle_ref = joint_target_q[target_axis_start + lin_axis_count]
+                angle_ref = wp.clamp(angle_ref, lower + wp.pi, upper - wp.pi)
+            # otherwise a limit within pi of zero stays enforceable near zero
+            q_c = q_c * wp.quat_from_axis_angle(twist_axis, -angle_ref)
 
         # make quats lie in same hemisphere
         if wp.dot(q_p, q_c) < 0.0:
@@ -1402,7 +1432,7 @@ def solve_body_joints(
             grad_1 *= scale
             grad_2 *= scale
 
-        errs = wp.vec3(err_0, err_1, err_2)
+        errs = wp.vec3(err_0 + twist_axis[0] * angle_ref, err_1, err_2)
         grad_x = wp.vec3(grad_0[0], grad_1[0], grad_2[0])
         grad_y = wp.vec3(grad_0[1], grad_1[1], grad_2[1])
         grad_z = wp.vec3(grad_0[2], grad_1[2], grad_2[2])
@@ -1514,16 +1544,26 @@ def solve_body_joints(
                     damping = axis_damping[dim]
                     compliance = 1.0 / axis_damping[dim]
 
-            d_lambda = (
-                compute_angular_correction(
-                    err, derr_rel, pose_p, pose_c, I_inv_p, I_inv_c, angular_p, angular_c, 0.0, compliance, damping, dt
-                )
-                * angular_relaxation
-            )
+            # a free row takes no correction
+            if e < lower or e > upper or lower == upper or axis_stiffness[dim] > 0.0 or axis_damping[dim] > 0.0:
+                gamma = compliance * damping
+                ang_rows[dim] = angular_c
+                # (err + gamma * derr) * dt / (dt + gamma), with both fractions at most 1 to stay in float32 range
+                ang_rhs[dim] = -(err * (dt / (dt + gamma)) + derr_rel * (dt * (gamma / (dt + gamma))))
+                ang_diag[dim] = compliance / (dt + gamma)
+                if lower < upper and (e < lower or e > upper):
+                    ang_limit[dim] = -wp.sign(err)
 
-            # update deltas
-            ang_delta_p += angular_p * d_lambda
-            ang_delta_c += angular_c * d_lambda
+    # the angular rows move the same two bodies and couple through their inertia: solved one at a time, their
+    # corrections mostly turn a slender link about its long axis, and the joint sags or drifts under load
+    if wp.ddot(ang_rows, ang_rows) > 0.0:
+        q_body_p = wp.transform_get_rotation(pose_p)
+        q_body_c = wp.transform_get_rotation(pose_c)
+        torque = solve_angular_rows(
+            ang_rows, ang_rhs, ang_diag, ang_limit, ang_coupled, q_body_p, q_body_c, I_inv_p * dt, I_inv_c * dt
+        )
+        ang_delta_p -= torque * angular_relaxation
+        ang_delta_c += torque * angular_relaxation
 
     if id_p >= 0:
         wp.atomic_add(deltas, id_p, wp.spatial_vector(lin_delta_p, ang_delta_p))
@@ -1783,40 +1823,126 @@ def compute_positional_correction(
 
 
 @wp.func
-def compute_angular_correction(
-    err: float,
-    derr: float,
-    tf_a: wp.transform,
-    tf_b: wp.transform,
-    I_inv_a: wp.mat33,
-    I_inv_b: wp.mat33,
-    angular_a: wp.vec3,
-    angular_b: wp.vec3,
-    lambda_in: float,
-    compliance: float,
-    damping: float,
-    dt: float,
-) -> float:
-    denom = 0.0
+def rows_inverse_inertia(rows: wp.mat33, q: wp.quat, I_inv: wp.mat33):
+    """Return ``rows * W * rows^T`` for a body of orientation ``q`` whose world inverse inertia is ``W``."""
+    # in the body's frame, where its inverse inertia is I_inv
+    v0 = wp.quat_rotate_inv(q, rows[0])
+    v1 = wp.quat_rotate_inv(q, rows[1])
+    v2 = wp.quat_rotate_inv(q, rows[2])
+    w0 = I_inv * v0
+    w1 = I_inv * v1
+    w2 = I_inv * v2
+    k01 = wp.dot(v0, w1)
+    k02 = wp.dot(v0, w2)
+    k12 = wp.dot(v1, w2)
+    return wp.mat33(wp.dot(v0, w0), k01, k02, k01, wp.dot(v1, w1), k12, k02, k12, wp.dot(v2, w2))
 
-    q1 = wp.transform_get_rotation(tf_a)
-    q2 = wp.transform_get_rotation(tf_b)
 
-    # Eq. 2-3 (make sure to project into the frame of the body)
-    rot_angular_a = wp.quat_rotate_inv(q1, angular_a)
-    rot_angular_b = wp.quat_rotate_inv(q2, angular_b)
+@wp.func
+def solve_unit_diagonal(k: wp.mat33, s: wp.vec3, rhs: wp.vec3, coupled: bool):
+    """Solve ``k * x = rhs`` on the rows whose scale ``s`` is nonzero, where ``s`` gives ``k`` a unit diagonal.
 
-    denom += wp.dot(rot_angular_a, I_inv_a * rot_angular_a)
-    denom += wp.dot(rot_angular_b, I_inv_b * rot_angular_b)
+    Rows with a zero scale get zero. An uncoupled system keeps the per-row solution ``s * s * rhs``, and a nearly
+    singular one moves to it.
+    """
+    a = k[0, 1] * s[0] * s[1]
+    b = k[0, 2] * s[0] * s[2]
+    c = k[1, 2] * s[1] * s[2]
+    x = wp.cw_mul(s, rhs)
+    # LDL^T of the scaled system [[1, a, b], [a, 1, c], [b, c, 1]], whose first pivot is 1; its smallest eigenvalue is
+    # at most pivot_2
+    pivot_2 = 1.0 - a * a
+    if coupled and pivot_2 > 4.0e-5:
+        l = (c - a * b) / pivot_2
+        pivot_3 = 1.0 - b * b - l * (c - a * b)
+        # float32 cannot solve a nearly singular system, so as its smallest eigenvalue falls from 1.5e-4 to 4e-5 the
+        # solve blends into the per-row one, without the jump of a cutoff; the determinant over the sum of the 2x2
+        # principal minors bounds that eigenvalue from below within a factor of 3
+        eig_min = pivot_2 * pivot_3 / (3.0 - a * a - b * b - c * c)
+        blend = wp.clamp((eig_min - 4.0e-5) / (1.5e-4 - 4.0e-5), 0.0, 1.0)
+        if blend > 0.0:
+            y_2 = x[1] - a * x[0]
+            x_3 = (x[2] - b * x[0] - l * y_2) / pivot_3
+            x_2 = y_2 / pivot_2 - l * x_3
+            x += blend * (wp.vec3(x[0] - a * x_2 - b * x_3, x_2, x_3) - x)
+    return wp.cw_mul(s, x)
 
-    alpha = compliance
-    gamma = compliance * damping
 
-    delta_lambda = -(err + alpha * lambda_in + gamma * derr)
-    if denom + alpha > 0.0:
-        delta_lambda /= (dt + gamma) * denom + alpha / dt
+@wp.func
+def limit_rows_held(k: wp.mat33, s: wp.vec3, rhs: wp.vec3, limit: wp.vec3, coupled: bool):
+    """Pick the limit rows to let go when one would pull: return 0 for each of them and 1 for every other row.
 
-    return delta_lambda
+    Of the sets of limit rows let go whose solution pulls on no limit row, it takes the one whose solution has the
+    lowest energy ``0.5 * x.k.x - rhs.x``: where the solve is exact, the minimum of the rows' quadratic program under
+    the limits.
+    """
+    # a row that drops out takes no correction, and its diagonal can be infinite
+    for i in range(3):
+        if s[i] == 0.0:
+            k[i, i] = 0.0
+            rhs[i] = 0.0
+    # the pick is the same for any positive multiple of rhs: scale it so the energies stay in float32 range
+    rhs = rhs / wp.max(wp.abs(wp.cw_mul(s, rhs)))
+    # letting go of every limit row pulls on none
+    best = wp.vec3(1.0) - wp.abs(limit)
+    lowest = float(wp.inf)
+    drop = int(1)
+    while drop < 8:
+        held = wp.vec3(1.0)
+        for i in range(3):
+            if limit[i] != 0.0 and (drop >> i) & 1 == 1:
+                held[i] = 0.0
+        x = solve_unit_diagonal(k, wp.cw_mul(s, held), rhs, coupled)
+        energy = 0.5 * wp.dot(x, k * x) - wp.dot(rhs, x)
+        if wp.min(wp.cw_mul(limit, x)) >= 0.0 and energy < lowest:
+            lowest = energy
+            best = held
+        drop += 1
+    return best
+
+
+@wp.func_grad(limit_rows_held)
+def adj_limit_rows_held(k: wp.mat33, s: wp.vec3, rhs: wp.vec3, limit: wp.vec3, coupled: bool, adj_held: wp.vec3):
+    # the rows held change only where the solution jumps, so they have no gradient
+    pass
+
+
+@wp.func
+def solve_angular_rows(
+    rows: wp.mat33,
+    rhs: wp.vec3,
+    diag: wp.vec3,
+    limit: wp.vec3,
+    coupled: bool,
+    q_p: wp.quat,
+    q_c: wp.quat,
+    I_inv_p: wp.mat33,
+    I_inv_c: wp.mat33,
+):
+    """Solve a joint's angular rows as one system and return the angular correction they apply to the child body.
+
+    Each row of ``rows`` is a row's angular gradient for the child body (the parent's is its negative); a zero row
+    takes no correction. ``rhs`` and ``diag`` hold each row's right-hand side and compliance term times
+    ``dt / (dt + compliance * damping)``, and ``I_inv_p`` and ``I_inv_c`` are the bodies' inverse inertia times ``dt``,
+    which keeps a compliance term in float32 range wherever ``compliance / dt`` is. ``limit`` is 1 for a row past its
+    lower limit and -1 past its upper limit. Rows that are not ``coupled`` keep the per-row solve.
+    """
+    k = rows_inverse_inertia(rows, q_c, I_inv_c) + wp.diag(diag)
+    # the world and static or kinematic parents do not turn
+    if wp.trace(I_inv_p) > 0.0:
+        k += rows_inverse_inertia(rows, q_p, I_inv_p)
+    # scale each row by its diagonal, so the system has a unit diagonal whatever the inertia and compliance;
+    # a row that neither body can turn about drops out
+    s = wp.vec3(0.0)
+    for i in range(3):
+        if k[i, i] > 0.0 and not wp.isinf(k[i, i]):
+            s[i] = 1.0 / wp.sqrt(k[i, i])
+    d_lambda = solve_unit_diagonal(k, s, rhs, coupled)
+    # a limit only pushes the joint back into its range: when a limit row would pull, the rows are solved again with
+    # the limit rows let go that limit_rows_held picks, so gradients flow through this one solve
+    if wp.min(wp.cw_mul(limit, d_lambda)) < 0.0:
+        d_lambda = solve_unit_diagonal(k, wp.cw_mul(s, limit_rows_held(k, s, rhs, limit, coupled)), rhs, coupled)
+    return wp.transpose(rows) * d_lambda
 
 
 @wp.func
@@ -1843,6 +1969,7 @@ def _solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -1986,14 +2113,19 @@ def _solve_body_contact_positions(
     angular_b = wp.cross(r_b, n)
 
     correction = d
-    if recovery_slot >= 0:
+    heightfield = (shape_a >= 0 and shape_type[shape_a] == GeoType.HFIELD) or (
+        shape_b >= 0 and shape_type[shape_b] == GeoType.HFIELD
+    )
+    if recovery_slot >= 0 or heightfield:
         va = wp.vec3(0.0)
         vb = wp.vec3(0.0)
         if body_a >= 0:
             va = velocity_at_point(body_qd[body_a], r_a)
         if body_b >= 0:
             vb = velocity_at_point(body_qd[body_b], r_b)
-        target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
+        target = wp.min(-d, HEIGHTFIELD_RECOVERY_SPEED * dt)
+        if recovery_slot >= 0:
+            target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
         correction = wp.max(d, wp.min(0.0, wp.dot(n, vb - va) * dt - target))
         if correction == 0.0:
             return wp.spatial_vector(), wp.spatial_vector(), 0
@@ -2112,6 +2244,7 @@ def solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2149,6 +2282,7 @@ def solve_body_contact_positions(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,
@@ -2199,6 +2333,7 @@ def solve_body_contact_positions_per_contact(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2241,6 +2376,7 @@ def solve_body_contact_positions_per_contact(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,
@@ -2418,7 +2554,7 @@ def convert_joint_impulse_to_parent_f(
     * The XPBD constraint correction accumulated by ``solve_body_joints`` over
       every iteration.  The lambda convention used there already absorbs one
       power of ``dt`` (see ``compute_positional_correction`` /
-      ``compute_angular_correction``), so dividing by the substep ``dt``
+      ``solve_angular_rows``), so dividing by the substep ``dt``
       yields the constraint reaction wrench.
     * The body-frame contribution from ``Control.joint_f`` recorded by
       ``apply_joint_forces``, pre-multiplied by ``dt`` for the same

@@ -154,7 +154,7 @@ repository examples spend tuning effort, not a shared solver API.
      - ``iterations``, ``ls_iterations``, ``solver``, ``integrator``, ``cone``,
        ``jacobian``, ``impratio``, ``tolerance``, ``ls_tolerance``,
        ``ccd_iterations``, ``ccd_tolerance``, ``sdf_iterations``,
-       ``sdf_initpoints``, ``noslip_iterations``, ``noslip_tolerance``,
+       ``noslip_iterations``, ``noslip_tolerance``,
        ``nconmax``, ``njmax``, ``use_mujoco_contacts``,
        ``enable_multiccd``, ``disable_contacts``, ``use_mujoco_cpu``.
      - Uses MuJoCo or MuJoCo Warp semantics. Newton's constructor supports the
@@ -180,6 +180,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
+       ``particle_contact_initialization``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
        ``particle_self_contact_gap``,
        ``particle_vertex_contact_buffer_size``,
@@ -194,13 +195,7 @@ repository examples spend tuning effort, not a shared solver API.
      - Rigid contacts, structural joints, drives, and limits use the unified
        finite-material compliant ALM formulation. Authored stiffness determines
        physical compliance; :class:`~newton.solvers.SolverVBD` selects the
-       numerical ALM conditioning parameters internally. The legacy AVBD path
-       (``rigid_compliant_alm=False``) and its penalty-ramping and hard/soft
-       controls were removed after their 1.6 deprecation; rigid simulations
-       that relied on them may require stiffness retuning. The
-       ``rigid_avbd_alpha``, ``rigid_avbd_joint_alpha``,
-       ``rigid_avbd_contact_alpha``, and ``rigid_avbd_gamma`` arguments are
-       deprecated; omit them.
+       numerical ALM conditioning parameters internally.
 
        Optional numeric contact warm-starting with
        ``rigid_contact_history=True`` requires
@@ -235,8 +230,7 @@ repository examples spend tuning effort, not a shared solver API.
        derivative bound. See
        :ref:`Tuning VBD` for the VBD-specific tuning page.
    * - :class:`~newton.solvers.SolverFeatherstone`
-     - ``angular_damping``,
-       ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
+     - ``update_mass_matrix_interval``, ``use_tile_gemm``, ``fuse_cholesky``.
      - This semi-implicit articulated solver is tuned mainly through ``dt``,
        contact materials, drive gains, joint limits, and armature. Large stiffness
        generally requires smaller ``dt``. Examples use
@@ -249,7 +243,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
        ``propagation_constraint_max``, ``warn_constraint_overflow``,
-       ``drive_mode``,
+       ``drive_mode``, ``drive_stiffness_theta``,
        ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
        ``reuse_kinematics``,
@@ -261,7 +255,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_torsion_device``,
        ``contact_compliance``, ``parallel_tree``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
-       ``sleep_quiet_time``, ``sleep_skip_constraints``,
+       ``sleep_motion_threshold``, ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
        ``propagation_cached_response``, ``propagation_cached_response_body_max``,
        ``propagation_color_order``,
@@ -274,12 +268,10 @@ repository examples spend tuning effort, not a shared solver API.
        batches (see below). On CPU both modes run world-serial portable kernels;
        contact torsion, contact compliance, joint friction, the non-default
        ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
-       ``solve_mode="colored"`` require CUDA. The spellings
-       ``solve_mode="matrix_free"`` and ``"split"`` (whose dense
-       Delassus solve was removed) and ``articulated_contact_response="propagation_colored"``
-       are deprecated and map to the new options with a warning.
+       ``solve_mode="colored"`` require CUDA.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
-       default). Joint friction (:attr:`~newton.Model.joint_friction`, for
+       default; the default warns at construction when a simulated DOF has a
+       finite limit, and ``enable_joint_limits=False`` silences it). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
        ``enable_joint_friction=True`` (off by default). A positive per-DOF
        ``steel:joint_friction_load_coefficient`` adds the joint friction law of
@@ -341,7 +333,23 @@ repository examples spend tuning effort, not a shared solver API.
        step can be captured, and ``check_constraint_capacity()`` reports input
        a captured step rejected.
        Joint drives are integrated implicitly by default, which keeps large
-       drive gains stable at ordinary ``dt``; ``drive_mode="rows"`` solves
+       drive gains stable at ordinary ``dt`` but removes a share of the
+       energy a drive stores every step, so a mechanism that flexes on impact
+       and springs back rebounds low at large ``dt``.
+       ``drive_stiffness_theta=0`` integrates the drive stiffness
+       symplectically instead (damping stays implicit), as MuJoCo integrates
+       position actuators, which removes that numerical damping of the
+       stiffness and can improve rebound. For an undamped, unsaturated drive
+       mode of constant ``w = sqrt(ke / m_eff)`` at fixed ``dt``, ``0``
+       conserves a modified energy and needs ``w * dt < 2``. Intermediate
+       values are stable for any ``dt`` at ``0.5`` or more and need
+       ``w * dt < 2 / sqrt(1 - 2 * theta)`` below ``0.5``; while
+       ``w * dt < 2 / (1 - theta)`` they decay the mode's oscillation envelope
+       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step; above that bound two
+       real eigenvalues set the response, which decays more slowly inside
+       the stability bound and grows outside it. Damping, contacts and effort limits still change the
+       energy, and these bounds do not cover a whole constrained mechanism.
+       ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
        driven DOF then uses one row of ``articulation_constraint_max``. By default
        ``articulation_constraint_max`` is sized from the model: the joint rows of the
@@ -400,12 +408,15 @@ repository examples spend tuning effort, not a shared solver API.
        and a world count whose sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
-       worth measuring on broad trees such as hands. The opt-in
+       worth measuring on broad trees such as hands and on articulations with
+       many loop closures, whose spanning tree it traverses. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
-       the parallel tree, a FREE or DISTANCE joint that is not its
-       articulation's first joint); the attribute reports whether it runs, and a
+       the parallel tree, a joint whose parent body belongs to another
+       articulation, a joint listed before its parent body's joint;
+       world-parented joints still carry); the attribute reports whether it
+       runs, and a
        caller that writes joint or body state in place between steps then calls
        ``notify_state_changed`` or ``reset`` with a world mask. The
        experimental ``enable_sleeping`` freezes settled, supported islands of
@@ -413,7 +424,7 @@ repository examples spend tuning effort, not a shared solver API.
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       step when nothing sleeps. By default an island sleeps once its bodies' speeds, checked
        at the end of each step, stay within both thresholds for
        ``sleep_quiet_time``. Articulations with nonzero drive gains or passive
        springs (nonzero ``joint_stiffness`` on a PRISMATIC, REVOLUTE or D6 tree
@@ -426,7 +437,19 @@ repository examples spend tuning effort, not a shared solver API.
        more residual motion. It also puts to sleep bodies that genuinely turn
        slower than the threshold, such as a slowly spinning ball or a box
        turning on a slippery floor, so raise it only where such motion does not
-       matter. ``articulated_contact_response``
+       matter.
+
+       For vibrating stacks, try ``enable_sleeping=True``, ``sleep_motion_threshold=0.0002`` and
+       ``sleep_quiet_time=0.2``. For bodies with positive inverse mass this
+       replaces the speed test with a displacement test. At each step the
+       solver measures how far the material of each body has moved from its
+       pose at the start of the quiet interval. Translation and rotation
+       contribute to a single mass-weighted root-mean-square distance.
+       A displacement of at least 0.2 mm at a step end restarts the island's timer.
+       Smaller oscillations can settle while a slow, steady drift that covers
+       0.2 mm at a sampled step end keeps the island awake.
+
+       ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each
@@ -446,7 +469,22 @@ repository examples spend tuning effort, not a shared solver API.
        shortens the colored sweep when one body carries contacts with
        different row counts. The saving shrinks as the world count grows, and the changed
        order can converge more slowly on stacks at a fixed iteration count, so measure the
-       full step at the target world count before switching. Both solve modes of
+       full step at the target world count before switching.
+       In large single CUDA worlds that group body pairs with
+       ``propagation_grouped_pairs=True``, experimental
+       ``propagation_color_order="compact"`` fills earlier colors with independent
+       pairs to shorten the sweep. Check stack drift at the intended iteration
+       count because this can reorder dependent contacts. Other schedules
+       use the default contact order for this setting.
+       For dense free-body stacks, experimental ``propagation_color_order="split"``
+       processes nine compact colors in sequence, then solves all remaining pairs
+       concurrently. Each body divides its mass among those pairs. Check drift and
+       settling at the target iteration count, especially on high stacks. The
+       parallel tail uses atomic velocity updates. With grouped CUDA scheduling,
+       deterministic solves, articulated response, standalone joints, island
+       scheduling, compliance and temporal iterations fall back to compact ordering.
+       Without grouped CUDA scheduling, both orders use contact order.
+       Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
        ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which
@@ -489,10 +527,7 @@ repository examples spend tuning effort, not a shared solver API.
        use shape material coefficients, while particle-rigid contacts use
        ``Model.soft_contact_ke``, ``soft_contact_kd``, ``soft_contact_kf``, and
        ``soft_contact_mu``. See :doc:`/solvers/style3d` for formulas and mixing
-       rules. The original constructor keyword
-       options and solver attribute aliases are deprecated as of Newton 1.8;
-       use ``Config`` and ``solver.config`` instead. Deprecated constructor
-       options cannot be combined with an explicit ``config``.
+       rules.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
        ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),

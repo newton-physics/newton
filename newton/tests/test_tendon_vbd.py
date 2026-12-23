@@ -238,8 +238,8 @@ def test_vbd_no_tendon_specialization(test, device):
         builder.color()
         model = builder.finalize()
         solvers = [newton.solvers.SolverVBD(model, iterations=5) for _ in range(2)]
-        test.assertIs(solvers[0]._solve_rigid_body_kernel, create_solve_rigid_body(False, True))
-        solvers[1]._solve_rigid_body_kernel = create_solve_rigid_body(True, True)
+        test.assertIs(solvers[0]._solve_rigid_body_kernel, create_solve_rigid_body(False, True, False))
+        solvers[1]._solve_rigid_body_kernel = create_solve_rigid_body(True, True, False)
         states = [(model.state(), model.state()) for _ in solvers]
         control = model.control()
 
@@ -569,7 +569,9 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
         tension = solver.tendon_segment_material_tension.numpy()
         # Rounding the stored metre-long material length costs up to one ulp.
         reconstructed = np.maximum(lengths - rest, 0.0) / compliance
-        test.assertTrue(np.all(np.abs(tension - reconstructed) <= np.spacing(rest) / compliance))
+        test.assertTrue(
+            np.all(np.abs(tension - reconstructed) <= np.spacing(rest) / compliance), (tension, reconstructed)
+        )
         test.assertGreater(np.min(tension), 1.0, f"Every rolling-chain span should carry load: {tension}")
         test.assertLess(np.ptp(tension), 5.0e-3, f"Frictionless rolling-chain tensions did not converge: {tension}")
         test.assertGreater(

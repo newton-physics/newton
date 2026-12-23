@@ -48,6 +48,7 @@ def _nxn_broadphase_precomputed_pairs(
     nxn_shape_pair: wp.array[wp.vec2i],
     shape_body: wp.array[int],
     body_flags: wp.array[int],
+    body_active: wp.array[int],
     include_static_kinematic_pairs: bool,
     # Output arrays
     candidate_pair: wp.array[wp.vec2i],
@@ -59,6 +60,12 @@ def _nxn_broadphase_precomputed_pairs(
     pair = nxn_shape_pair[elementid]
     shape1 = pair[0]
     shape2 = pair[1]
+
+    if body_active:
+        a = shape_body[shape1]
+        b = shape_body[shape2]
+        if (a >= 0 and body_active[a] == 0) or (b >= 0 and body_active[b] == 0):
+            return
 
     if is_shape_pair_same_body_filtered(shape1, shape2, shape_body):
         return
@@ -496,6 +503,7 @@ class BroadPhaseExplicit:
         *,
         shape_body: wp.array[int] | None = None,
         body_flags: wp.array[int] | None = None,
+        body_active: wp.array[int] | None = None,
         include_static_kinematic_pairs: bool = True,
         shape_displacement: wp.array[wp.vec3] | None = None,
     ) -> None:
@@ -523,6 +531,12 @@ class BroadPhaseExplicit:
                 Omitting this array disables same-body and immovable-pair filtering for expert callers.
             body_flags: Optional body flag array used to identify kinematic bodies. An empty array is valid for
                 an all-static model when ``shape_body`` is provided.
+            body_active: Optional per-body membership mask. Zero excludes the body's shapes.
+                Requires shape_body and one entry per body in body_flags.
+
+                .. experimental::
+
+                    The ``body_active`` option may change without prior notice.
             include_static_kinematic_pairs: Whether to include static-kinematic and kinematic-kinematic pairs.
                 Set to ``False`` to filter those pairs. Static-static pairs are always filtered.
             shape_displacement: Optional world-space displacement of each shape over the collision-update interval
@@ -544,6 +558,17 @@ class BroadPhaseExplicit:
         if device is None:
             device = shape_lower.device
 
+        if body_active is not None and (
+            shape_body is None
+            or body_flags is None
+            or body_active.shape != body_flags.shape
+            or body_active.dtype != wp.int32
+            or body_active.device != shape_lower.device
+        ):
+            raise ValueError(
+                "body_active requires an int32 mask on the shape device, shape_body and a matching body_flags array"
+            )
+
         # Warp passes None arrays as zero-sized descriptors to the kernels.
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:
             raise ValueError(
@@ -562,6 +587,7 @@ class BroadPhaseExplicit:
                 shape_pairs,
                 shape_body,
                 body_flags,
+                body_active,
                 include_static_kinematic_pairs,
                 candidate_pair,
                 candidate_pair_count,
