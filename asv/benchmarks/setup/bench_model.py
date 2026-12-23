@@ -295,6 +295,21 @@ class KpiInitializeModelSensorCamera(_InitializeModelSensorCamera):
     timeout = 3600
 
 
+class FastInitializeMesh:
+    """Measure host mesh construction from precomputed vertices and int32 triangles."""
+
+    params = [16, 64, 256]
+    param_names = ["resolution"]
+
+    def setup(self, resolution):
+        mesh = newton.Mesh.create_sphere(num_latitudes=resolution, num_longitudes=resolution, compute_inertia=False)
+        self.vertices = mesh.vertices
+        self.indices = mesh.indices
+
+    def time_initialize_mesh(self, resolution):
+        newton.Mesh(self.vertices, self.indices, compute_inertia=False)
+
+
 class FastInitializeModel:
     params = (["humanoid", "g1", "cartpole"], [256])
     param_names = ["robot", "world_count"]
