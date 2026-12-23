@@ -10,15 +10,12 @@ import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
-from ..core.types import override
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..usd.schema_resolver import PrimType, SchemaResolver
 from . import utils as usd
 
 if TYPE_CHECKING:
     from pxr import Usd
-
-    from ..sim.builder import ModelBuilder
 
 
 SchemaAttribute = SchemaResolver.SchemaAttribute
@@ -543,15 +540,18 @@ class SchemaResolverMjc(SchemaResolver):
         PrimType.SHAPE: {
             # Mesh
             "max_hull_vertices": SchemaAttribute("mjc:maxhullvert", -1),
+            "mesh_inertia": SchemaAttribute("mjc:inertia", None, str),
             # Collision margin/gap: identity mapping to shape_margin/shape_gap
             # under MuJoCo 3.9 (parse_usd handles legacy_margin_gap).
             "margin": SchemaAttribute("mjc:margin", 0.0),
             "gap": SchemaAttribute("mjc:gap", 0.0),
             # Mass model: mjc:shellinertia (bool) → "shell" / "solid"
             "mass_model": SchemaAttribute("mjc:shellinertia", False, lambda v: "shell" if v else "solid"),
-            # mjc:solref also fills shape_material_ke/kd via the legacy lossy
-            # conversion for back-compat with the convert_solref(ke, kd, 1, 1)
-            # round-trip; raw solref is preserved in mujoco.solref. See
+            # Without mujoco.solref_mode, mjc:solref fills shape_material_ke/kd
+            # via the legacy lossy conversion for back-compat with the
+            # convert_solref(ke, kd, 1, 1) round-trip. In SOLREF_MODE_RAW the
+            # importer ignores these per-unit-mass values and SolverMuJoCo
+            # uses the raw solref preserved in mujoco.solref. See
             # docs/solvers/mujoco.rst > "Shape-material contact stiffness
             # and damping".
             "ke": SchemaAttribute("mjc:solref", None, solref_to_stiffness),
@@ -597,22 +597,3 @@ class SchemaResolverMjc(SchemaResolver):
             "gear": SchemaAttribute("mjc:gear", [1, 0, 0, 0, 0, 0]),
         },
     }
-
-    @override
-    def validate_custom_attributes(self, builder: ModelBuilder) -> None:
-        """
-        Validate that MuJoCo custom attributes have been registered on the builder.
-
-        Users must call :meth:`newton.solvers.SolverMuJoCo.register_custom_attributes` before parsing
-        USD files with this resolver.
-
-        Raises:
-            RuntimeError: If required MuJoCo custom attributes are not registered.
-        """
-        has_mujoco_attrs = any(attr.namespace == "mujoco" for attr in builder.custom_attributes.values())
-        if not has_mujoco_attrs:
-            raise RuntimeError(
-                "MuJoCo custom attributes not registered. Call "
-                + "SolverMuJoCo.register_custom_attributes(builder) before parsing "
-                + "USD with SchemaResolverMjc."
-            )

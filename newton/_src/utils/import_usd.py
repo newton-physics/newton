@@ -30,7 +30,7 @@ import warp as wp
 from ..core import quat_between_axes
 from ..core._warnings import _external_warning_stacklevel
 from ..core.types import Axis, Transform
-from ..geometry import Mesh, ShapeFlags, compute_inertia_sphere
+from ..geometry import Mesh, ShapeFlags
 from ..sim.builder import ModelBuilder
 from ..sim.enums import JointTargetMode, JointType
 from ..sim.model import Model
@@ -484,7 +484,9 @@ def parse_usd(
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
             welds" in the articulation docs). If False, they are preserved only in the
             ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+            ``model.mujoco.equality_constraint_*``, and an explicit ``physics:collisionEnabled=false`` between two
+            bodies becomes :meth:`~newton.ModelBuilder.add_body_collision_filter_pair`. Joint equalities are
+            always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -505,10 +507,14 @@ def parse_usd(
             (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
             A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
             the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
-        legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
-            where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
-            Use for USD files authored against MuJoCo <= 3.8. Defaults to
-            False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_margin_gap: Temporary migration option for USD files authored against MuJoCo <= 3.8. If True,
+            ``shape_margin`` is computed as ``mjc_margin - mjc_gap`` instead of matching the authored margin.
+            Defaults to False.
+
+            .. deprecated:: 1.10
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Instead, subtract
+                ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and
+                unauthored margins are unaffected.
         legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
             articulation is handled as in earlier releases: a joint to a body ignored by
             a path without ``.*`` is attached to the world instead of being dropped, and with
@@ -623,7 +629,7 @@ def parse_usd(
             * - ``"path_deformable_visual_map"``
               - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
             * - ``"path_cable_attrs"``
-              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+              - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. Registered rod material properties use their USD names, dropping ``newton:`` when unambiguous. Structural keys take precedence. Wildcard attributes use their registered keys. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
             * - ``"path_cloth_attrs"``
               - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
             * - ``"path_soft_attrs"``
@@ -668,6 +674,13 @@ def parse_usd(
             "use floating=False or base_joint to attach the remaining bodies to the world."
         )
 
+    if legacy_margin_gap:
+        warn_deprecation(
+            "legacy_margin_gap=True is deprecated. In USD files authored against MuJoCo 3.8 or earlier, subtract "
+            "mjc:gap from each mjc:margin that sets the shape margin instead; newton:contactMargin and unauthored "
+            "margins are unaffected."
+        )
+
     # Early validation of base joint parameters
     builder._validate_base_joint_params(floating, base_joint, parent_body)
     first_imported_joint = builder.joint_count
@@ -688,6 +701,11 @@ def parse_usd(
 
     from ..usd import _joints  # noqa: PLC0415
     from ..usd._articulations import _parse_articulations  # noqa: PLC0415
+    from ..usd._body_mass import (  # noqa: PLC0415
+        MassInputBody,
+        MassInputCollider,
+        resolve_mass_properties,
+    )
     from ..usd._colliders import _parse_colliders  # noqa: PLC0415
     from ..usd._collision_filters import (  # noqa: PLC0415
         _apply_collision_groups,
@@ -697,7 +715,7 @@ def parse_usd(
     from ..usd._mass_properties import (  # noqa: PLC0415
         _is_enabled_collider,
         _owns_descendants,
-        _UsdMassProperties,
+        _read_mass_api,
     )
     from ..usd._visuals import _UsdVisuals  # noqa: PLC0415
 
@@ -727,9 +745,6 @@ def parse_usd(
     )
     default_joint_armature = builder.default_joint_cfg.armature
     default_joint_velocity_limit = builder.default_joint_cfg.velocity_limit
-
-    # load shape defaults
-    default_shape_density = builder.default_shape_cfg.density
 
     if ignore_paths is None:
         ignore_paths = []
@@ -763,6 +778,11 @@ def parse_usd(
     except Exception as e:
         if verbose:
             logger.warning("Failed to get linear unit: %s", e)
+    # Authored densities already use stage units. Convert only the builder's SI default,
+    # just as the no-collider sphere radius is converted from meters to stage lengths.
+    if not math.isfinite(mass_unit) or mass_unit <= 0.0:
+        raise ValueError(f"kilogramsPerUnit must be finite and positive (got {mass_unit}).")
+    default_shape_density = builder.default_shape_cfg.density * linear_unit**3 / mass_unit
     has_nonunit_linear_units = not math.isclose(linear_unit, 1.0)
     has_nonunit_mass_units = not math.isclose(mass_unit, 1.0)
     non_regex_ignore_paths = [path for path in ignore_paths if ".*" not in path]
@@ -965,7 +985,8 @@ def parse_usd(
     def _has_api_schema(prim: Usd.Prim, schema_name: str) -> bool:
         return bool(prim and prim.IsValid() and usd.has_applied_api_schema(prim, schema_name))
 
-    mass_properties = _UsdMassProperties(stage, usd_axis_to_axis, visuals.get_mesh_cached)
+    # Enabled colliders whose mass is resolved after all colliders are added.
+    collider_masses: list[MassInputCollider] = []
 
     def _should_write_solreflimit_mode() -> bool:
         return mjc_resolver is not None and solreflimit_mode_key in builder.custom_attributes
@@ -1016,10 +1037,14 @@ def parse_usd(
             return (body_idx, wp.vec3())
 
         body_prim = stage.GetPrimAtPath(body_path)
-        body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
-        target_world = usd.get_transform(target_prim, local=False, xform_cache=xform_cache)
-        local_tf = wp.transform_inverse(body_world) * target_world
-        return (body_idx, local_tf.p)
+        # Subtract in double precision: float32 world poses lose small offsets far from the origin.
+        # usd.get_transform's rotation matches the imported body frame, also under shear and tiny scales.
+        body_rot = usd.get_transform(body_prim, local=False, xform_cache=xform_cache).q
+        body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
+        body_pos = xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation()
+        target_pos = xform_cache.GetLocalToWorldTransform(target_prim).ExtractTranslation()
+        local_pos = body_quat.GetNormalized().GetInverse().Transform(target_pos - body_pos)
+        return (body_idx, wp.vec3(*local_pos))
 
     def _get_first_target(prim: Usd.Prim, rel_name: str) -> str:
         """Return the first target path of *rel_name* on *prim*, or ``""`` for world."""
@@ -1201,7 +1226,22 @@ def parse_usd(
         else:
             rel_mat = prim_world_mat
 
+        # wp.transform_decompose() expects a proper rotation: from a mirrored transform it
+        # returns an unrelated rotation and drops the reflection. Flip one local axis first,
+        # chosen perpendicular to the axis of a gprim that has one so that the flip leaves
+        # axisymmetric gprims unchanged, and give it back to meshes as the sign of that scale
+        # component.
+        # Sites keep their frame until their mirrored convention is settled, and Gaussian splats
+        # theirs because the builder drops the sign of their scale: the flip alone would turn
+        # the cloud about its origin.
+        mirror = wp.vec3(1.0)
+        if not is_site and type_name != "particlefield3dgaussiansplat" and wp.determinant(rel_mat) < 0.0:
+            has_axis = type_name in {"capsule", "cone", "cylinder", "plane"}
+            mirror[1 if has_axis and usd.get_gprim_axis(prim) == Axis.X else 0] = -1.0
+            rel_mat = rel_mat @ wp.transform_compose(wp.vec3(), wp.quat_identity(), mirror)
         xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
+        if type_name == "mesh":
+            scale = wp.cw_mul(scale, mirror)
         if is_site and body_xform is not None:
             # Subtracting the float32 world positions above loses small site offsets
             # far from the origin. Redo the subtraction in USD double precision and
@@ -1498,6 +1538,15 @@ def parse_usd(
     # PhysicsScene ``mjc:flag:filterparent``; resolved below once the scene prim is known.
     scene_filter_parent = True
 
+    articulation_paths, articulation_descs = ret_dict.get(UsdPhysics.ObjectType.Articulation, ((), ()))
+    articulation_entries = list(zip(articulation_paths, articulation_descs, strict=False))
+    articulation_root_prims = {
+        root
+        for path, desc in articulation_entries
+        if desc.isValid and not any(re.match(pattern, str(path)) for pattern in ignore_paths)
+        for root in desc.rootPrims
+    }
+
     def parse_joint(
         joint_desc: UsdPhysics.JointDesc,
         incoming_xform: wp.transform | None = None,
@@ -1532,6 +1581,7 @@ def parse_usd(
             _should_write_solreflimit_gain_baseline=_should_write_solreflimit_gain_baseline,
             resolve_joint_parent_child=resolve_joint_parent_child,
             scene_filter_parent=scene_filter_parent,
+            articulation_root=joint_desc.primPath in articulation_root_prims,
         )
 
     def parse_merged_joints(
@@ -1650,8 +1700,8 @@ def parse_usd(
             gravity_direction /= direction_length
         else:
             gravity_direction = -stage_up_axis.to_vec3()
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        gravity_direction = wp.transform_vector(gravity_xform, gravity_direction)
+        # Gravity is world-scoped, so the placement xform must not tilt it.
+        gravity_direction = wp.transform_vector(axis_xform, gravity_direction)
         gravity_vector = gravity_direction * scene_gravity_magnitude if gravity_enabled else wp.vec3()
         if builder.current_world >= 0:
             builder.world_gravity[builder.current_world] = gravity_vector
@@ -1703,8 +1753,7 @@ def parse_usd(
         mpm_gravity_enabled = R.get_value(
             scene_prim, prim_type=PrimType.SCENE, key="gravity_enabled", default=True, verbose=verbose
         )
-        gravity_xform = axis_xform if override_root_xform else incoming_world_xform
-        direction = wp.transform_vector(gravity_xform, wp.vec3(*direction_array))
+        direction = wp.transform_vector(axis_xform, wp.vec3(*direction_array))
         gravity = direction * magnitude_si if mpm_gravity_enabled else wp.vec3()
         if not np.isfinite(np.asarray(gravity, dtype=float)).all():
             raise ValueError(f"{scene_path}: transformed gravity must contain only finite SI values.")
@@ -1837,38 +1886,6 @@ def parse_usd(
                 continue
             body_specs[body_path] = rigid_body_desc
             prim = stage.GetPrimAtPath(prim_path)
-
-    # Bodies that need ComputeMassProperties fallback (no MassAPI, or missing mass, inertia, or CoM).
-    bodies_requiring_mass_properties_fallback = mass_properties.bodies_requiring_mass_properties_fallback
-    if UsdPhysics.ObjectType.RigidBody in ret_dict:
-        prim_paths, rigid_body_descs = ret_dict[UsdPhysics.ObjectType.RigidBody]
-        for prim_path, rigid_body_desc in zip(prim_paths, rigid_body_descs, strict=False):
-            if warn_invalid_desc(prim_path, rigid_body_desc):
-                continue
-            body_path = str(prim_path)
-            if body_path in ignored_body_paths:
-                continue
-
-            prim = stage.GetPrimAtPath(prim_path)
-            mass_api = UsdPhysics.MassAPI(prim)
-            if not mass_api:
-                # Shape insertion already accumulates material/default density.
-                # This fallback is only needed for enabled descendant MassAPI overrides.
-                descendants = iter(Usd.PrimRange(prim, Usd.TraverseInstanceProxies()))
-                for descendant in descendants:
-                    if descendant != prim and _owns_descendants(descendant):
-                        descendants.PruneChildren()
-                        continue
-                    if _is_enabled_collider(descendant) and descendant.HasAPI(UsdPhysics.MassAPI):
-                        bodies_requiring_mass_properties_fallback.add(body_path)
-                        break
-                continue
-
-            has_effective_mass = mass_properties.effective_mass(mass_api) is not None
-            has_effective_inertia = mass_properties.effective_diag_inertia(mass_api) is not None
-            has_effective_com = mass_properties.effective_com(mass_api) is not None
-            if not (has_effective_mass and has_effective_inertia and has_effective_com):
-                bodies_requiring_mass_properties_fallback.add(body_path)
 
     # Collect joint descriptions regardless of whether articulations are authored.
     for key, value in ret_dict.items():
@@ -2056,11 +2073,7 @@ def parse_usd(
     ]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
-    if UsdPhysics.ObjectType.Articulation in ret_dict:
-        paths, articulation_descs = ret_dict[UsdPhysics.ObjectType.Articulation]
-
-        articulation_entries = list(zip(paths, articulation_descs, strict=False))
-
+    if articulation_entries:
         _parse_articulations(
             builder,
             stage,
@@ -2157,6 +2170,7 @@ def parse_usd(
             # Normalize non-mergeable joints to singleton groups for the parsing pass below.
             orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
 
+    orphan_joint_ids: list[int] = []
     for joint_group in orphan_joint_groups:
         # All members of a merged group share these endpoints, so the first is representative.
         joint_path = joint_group[0]
@@ -2192,12 +2206,49 @@ def parse_usd(
                     world_body_xform_o = child_world_xform_o * child_tf_o * wp.transform_inverse(parent_tf_o)
                     orphan_incoming_xform = incoming_world_xform * world_body_xform_o
             if len(joint_group) > 1:
-                parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
+                joint_id = parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
             else:
-                parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+                joint_id = parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+            if joint_id is not None:
+                orphan_joint_ids.append(joint_id)
         except ValueError as exc:
             if verbose:
                 logger.info("Skipping joint group %s: %s", joint_group, exc)
+
+    # Joints to the world that no authored articulation claims must not stay loose:
+    # model validation rejects them. Wrap the first one of each child in a single-joint
+    # articulation, which makes further world joints on that child loop closures. Chains
+    # of loose joints (e.g. world->A->B) stay unwrapped so validation rejects them
+    # instead of silently splitting the chain.
+    articulated_bodies = set()
+    for j, a in enumerate(builder.joint_articulation):
+        if a != -1:
+            articulated_bodies.add(int(builder.joint_child[j]))
+            articulated_bodies.add(int(builder.joint_parent[j]))
+    world_children = {int(builder.joint_child[j]) for j in orphan_joint_ids if int(builder.joint_parent[j]) == -1}
+    chain_bodies = set()
+    for joint_id in orphan_joint_ids:
+        parent, child = int(builder.joint_parent[joint_id]), int(builder.joint_child[joint_id])
+        if parent == -1:
+            continue
+        # A loose joint leads into a chain when its far body has no other way to be articulated.
+        for body, other in ((parent, child), (child, parent)):
+            if other not in articulated_bodies and other not in world_children:
+                chain_bodies.add(body)
+    for joint_id in orphan_joint_ids:
+        if int(builder.joint_parent[joint_id]) != -1:
+            continue
+        child = int(builder.joint_child[joint_id])
+        if child in articulated_bodies:
+            # Loop joint to the world on an articulated body; stays a loop closure.
+            # Match _validate_joints, which counts both parents and children of
+            # articulated joints: a floating articulation's root body only shows
+            # up as a parent here because its free joint is added later.
+            continue
+        if child in chain_bodies:
+            continue
+        builder.add_articulation([joint_id], label=builder.body_label[child])
+        articulated_bodies.add(child)
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
@@ -2241,7 +2292,7 @@ def parse_usd(
         ret_dict=ret_dict,
         R=R,
         visuals=visuals,
-        mass_properties=mass_properties,
+        collider_masses=collider_masses,
         material_specs=material_specs,
         default_shape_density=default_shape_density,
         path_body_map=path_body_map,
@@ -2270,233 +2321,30 @@ def parse_usd(
     # Filtered pairs are applied after the deformable passes below, once every endpoint's
     # Newton shapes exist.
 
-    mass_properties.zero_mass_information = mass_properties._create_zero_mass_information()
-
     # Resolve body inertial properties from authored values and collider aggregation.
+    body_masses: list[MassInputBody] = []
     if UsdPhysics.ObjectType.RigidBody in ret_dict:
         paths, rigid_body_descs = ret_dict[UsdPhysics.ObjectType.RigidBody]
         for path, rigid_body_desc in zip(paths, rigid_body_descs, strict=False):
-            prim = stage.GetPrimAtPath(path)
-            mass_api = UsdPhysics.MassAPI(prim)
             body_path = str(path)
-            if not mass_api and body_path not in bodies_requiring_mass_properties_fallback:
-                continue
             body_id = path_body_map.get(body_path, -1)
             if body_id == -1:
                 continue
-            effective_mass = mass_properties.effective_mass(mass_api) if mass_api else None
-            effective_density = mass_properties.effective_density(mass_api, warn_invalid=True) if mass_api else None
-            effective_diag_inertia = mass_properties.effective_diag_inertia(mass_api) if mass_api else None
-            effective_com = mass_properties.effective_com(mass_api) if mass_api else None
-            has_effective_mass = effective_mass is not None
-            has_effective_inertia = effective_diag_inertia is not None
-            has_effective_com = effective_com is not None
-
-            # newton:inertia (compact 6-element tensor) overrides physics:diagonalInertia + physics:principalAxes.
-            inertia_tensor_val = (
-                usd.get_attribute(prim, "newton:inertia") if usd.has_applied_api_schema(prim, "NewtonMassAPI") else None
+            body_masses.append(
+                MassInputBody(
+                    body=body_id,
+                    label=body_path,
+                    mass_api=_read_mass_api(stage.GetPrimAtPath(path)),
+                    scale=tuple(rigid_body_desc.scale),
+                )
             )
-            has_inertia_tensor = inertia_tensor_val is not None and len(inertia_tensor_val) > 0
-            if has_inertia_tensor:
-                # Same tolerance as newton-usd-schemas' InertiaValidator: 1e-9 relative to the largest
-                # element, so rounding noise on a rank-deficient tensor is not rejected as negative.
-                inertia_tolerance = 1e-9 * max((abs(v) for v in inertia_tensor_val), default=0.0)
-                if len(inertia_tensor_val) != 6:
-                    warnings.warn(
-                        f"Body {body_path}: newton:inertia has {len(inertia_tensor_val)} elements, expected 6. Ignoring.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
-                    has_inertia_tensor = False
-                elif not all(math.isfinite(v) for v in inertia_tensor_val):
-                    warnings.warn(
-                        f"Body {body_path}: newton:inertia contains non-finite values. Ignoring.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
-                    has_inertia_tensor = False
-                elif any(v < -inertia_tolerance for v in inertia_tensor_val[:3]):
-                    warnings.warn(
-                        f"Body {body_path}: newton:inertia has negative diagonal elements. Ignoring.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
-                    has_inertia_tensor = False
-                else:
-                    ixx, iyy, izz, ixy, ixz, iyz = inertia_tensor_val
-                    inertia_np = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
-                    if np.any(np.linalg.eigvalsh(inertia_np) < -inertia_tolerance):
-                        warnings.warn(
-                            f"Body {body_path}: newton:inertia is not positive semidefinite. Ignoring.",
-                            NewtonWarning,
-                            stacklevel=2,
-                        )
-                        has_inertia_tensor = False
-                    else:
-                        has_effective_inertia = True
-                        inertia_tensor = wp.mat33(ixx, ixy, ixz, ixy, iyy, iyz, ixz, iyz, izz)
-
-            # Mass that the body's current inertia corresponds to.
-            inertia_mass_basis = builder.body_mass[body_id]
-            # Compute baseline mass properties via mass computer when at least one property needs resolving.
-            if not (has_effective_mass and has_effective_inertia and has_effective_com):
-                rigid_body_api = UsdPhysics.RigidBodyAPI(prim)
-                if mass_properties.requires_recorded_fallback(prim):
-                    # Use recorded enabled colliders when OpenUSD cannot aggregate safely.
-                    cmp_mass = -1.0
-                else:
-                    cmp_mass, cmp_i_diag, cmp_com, cmp_principal_axes = rigid_body_api.ComputeMassProperties(
-                        mass_properties.get_collision_mass_information
-                    )
-                if cmp_mass < 0.0 or not math.isfinite(cmp_mass):
-                    # ComputeMassProperties failed to discover colliders (e.g. shapes
-                    # created by schema resolvers are not real USD prims) or aggregated
-                    # non-finite authored values. Prefer the recorded callback payloads,
-                    # which also cover colliders below instance proxies. Schema-resolved
-                    # shapes without real prims fall back to builder-accumulated values.
-                    recorded_properties = mass_properties.aggregate_recorded(
-                        body_path, effective_density if not has_effective_mass else None
-                    )
-                    if recorded_properties is not None:
-                        cmp_mass, recorded_inertia, cmp_com = recorded_properties
-                        inertia_mass_basis = cmp_mass
-                        builder.body_inertia[body_id] = recorded_inertia
-                        if np.array(recorded_inertia).any():
-                            builder.body_inv_inertia[body_id] = wp.inverse(recorded_inertia)
-                        else:
-                            builder.body_inv_inertia[body_id] = wp.mat33(0.0)
-                    else:
-                        cmp_mass = builder.body_mass[body_id]
-                        if not has_effective_com:
-                            cmp_com = builder.body_com[body_id]
-                        # When the body has an effective density, rescale accumulated mass
-                        # and inertia from the builder's default shape density to the
-                        # body-level density.
-                        body_density = effective_density
-                        if body_density is not None and not has_effective_mass and default_shape_density > 0.0:
-                            density_scale = body_density / default_shape_density
-                            cmp_mass *= density_scale
-                            scaled_inertia = np.array(builder.body_inertia[body_id]) * density_scale
-                            builder.body_inertia[body_id] = wp.mat33(scaled_inertia)
-                            if scaled_inertia.any():
-                                builder.body_inv_inertia[body_id] = wp.inverse(builder.body_inertia[body_id])
-                            else:
-                                builder.body_inv_inertia[body_id] = wp.mat33(0.0)
-                    cmp_i_diag = Gf.Vec3f(0.0, 0.0, 0.0)
-                    cmp_principal_axes = Gf.Quatf(1.0, 0.0, 0.0, 0.0)
-
-            if has_effective_com:
-                # Match the scale/frame convention used by OpenUSD's collider and joint descriptors.
-                cmp_com = Gf.CompMult(effective_com, rigid_body_desc.scale)
-
-            # Inertia: newton:inertia > physics:diagonalInertia + physics:principalAxes > mass computer.
-            # When mass is authored but inertia is not, keep accumulated inertia
-            # (scaled to match authored mass below) instead of using mass computer
-            # inertia, which may already reflect the authored mass.
-            if has_inertia_tensor:
-                i_diag_np = None  # skip diagonal path; full matrix set below
-            elif has_effective_inertia:
-                i_diag_np = np.array(effective_diag_inertia, dtype=np.float32)
-                principal_axes = mass_properties.effective_principal_axes(mass_api)
-                if principal_axes is None:
-                    principal_axes = Gf.Quatf(1.0, 0.0, 0.0, 0.0)
-            elif not has_effective_mass:
-                i_diag_np = np.array(cmp_i_diag, dtype=np.float32)
-                principal_axes = cmp_principal_axes
-            elif builder.body_mass[body_id] == 0.0 and np.all(np.isfinite(cmp_i_diag)) and min(cmp_i_diag) > 0.0:
-                # No collider mass: use OpenUSD's small-sphere inertia, as PhysX does; its principal axes are undefined.
-                i_diag_np = np.array(cmp_i_diag, dtype=np.float32)
-                principal_axes = Gf.Quatf(1.0, 0.0, 0.0, 0.0)
-            else:
-                # Mass authored, inertia not: keep accumulated inertia and scale
-                # to match authored mass in the mass block below.
-                i_diag_np = None
-            if has_inertia_tensor:
-                builder.body_inertia[body_id] = inertia_tensor
-                det = np.linalg.det(np.array(inertia_tensor).reshape(3, 3))
-                if det > 0.0:
-                    builder.body_inv_inertia[body_id] = wp.inverse(inertia_tensor)
-                else:
-                    builder.body_inv_inertia[body_id] = wp.mat33(0.0)
-            elif i_diag_np is not None and np.linalg.norm(i_diag_np) > 0.0:
-                i_rot = usd.value_to_warp(principal_axes)
-                rot = np.array(wp.quat_to_matrix(i_rot), dtype=np.float32).reshape(3, 3)
-                inertia = rot @ np.diag(i_diag_np) @ rot.T
-                builder.body_inertia[body_id] = wp.mat33(inertia)
-                if inertia.any():
-                    builder.body_inv_inertia[body_id] = wp.inverse(wp.mat33(*inertia))
-                else:
-                    builder.body_inv_inertia[body_id] = wp.mat33(0.0)
-
-            # Mass: effective authored value takes precedence over mass computer.
-            if has_effective_mass:
-                mass = effective_mass
-                if not has_effective_inertia and effective_density is not None:
-                    warnings.warn(
-                        f"Body {body_path}: authored mass and density without authored diagonalInertia. "
-                        f"Ignoring body-level density.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
-                # When mass is authored but inertia is not, scale the accumulated
-                # inertia to be consistent with the authored mass.
-                if not has_effective_inertia and inertia_mass_basis > 0.0 and mass > 0.0:
-                    scale = mass / inertia_mass_basis
-                    builder.body_inertia[body_id] = wp.mat33(np.array(builder.body_inertia[body_id]) * scale)
-                    builder.body_inv_inertia[body_id] = wp.inverse(builder.body_inertia[body_id])
-            else:
-                raw_mass = mass_api.GetMassAttr().Get() if mass_api else None
-                if raw_mass is not None and raw_mass != 0.0:
-                    warnings.warn(
-                        f"Body {body_path}: authored mass is not positive and finite. "
-                        "Falling back to mass-computer result.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
-                mass = cmp_mass
-            builder.body_mass[body_id] = mass
-            builder.body_inv_mass[body_id] = 1.0 / mass if mass > 0.0 else 0.0
-
-            builder.body_com[body_id] = wp.vec3(*cmp_com)
-
-            # Assign nonzero inertia if mass is nonzero to make sure the body can be simulated.
-            I_m = np.array(builder.body_inertia[body_id])
-            mass = builder.body_mass[body_id]
-            if I_m.max() == 0.0:
-                if mass > 0.0:
-                    # Heuristic: assume a uniform density sphere with the given mass
-                    # For a sphere: I = (2/5) * m * r^2
-                    # Estimate radius from mass assuming reasonable density (e.g., water density ~1000 kg/m³)
-                    # This gives r = (3*m/(4*π*p))^(1/3)
-                    density = default_shape_density  # kg/m^3
-                    volume = mass / density
-                    radius = (3.0 * volume / (4.0 * np.pi)) ** (1.0 / 3.0)
-                    _, _, I_default = compute_inertia_sphere(density, radius)
-
-                    # Apply parallel axis theorem if center of mass is offset
-                    com = np.array(builder.body_com[body_id], dtype=np.float32)
-                    if np.linalg.norm(com) > 1e-6:
-                        # I = I_cm + m * d² where d is distance from COM to body origin
-                        d_squared = np.sum(com**2)
-                        I_default += wp.mat33(mass * d_squared * np.eye(3, dtype=np.float32))
-
-                    builder.body_inertia[body_id] = I_default
-                    builder.body_inv_inertia[body_id] = wp.inverse(I_default)
-
-                    if verbose:
-                        logger.info(
-                            "Applied default inertia matrix for body %s: diagonal elements = [%s, %s, %s]",
-                            body_path,
-                            I_default[0, 0],
-                            I_default[1, 1],
-                            I_default[2, 2],
-                        )
-                elif mass_api:
-                    warnings.warn(
-                        f"Body {body_path} has zero mass and zero inertia despite having the MassAPI USD schema applied.",
-                        NewtonWarning,
-                        stacklevel=2,
-                    )
+    resolve_mass_properties(
+        builder,
+        body_masses,
+        collider_masses,
+        default_density=default_shape_density,
+        meters_per_unit=linear_unit,
+    )
 
     # add joints to floating bodies (bodies not connected as children to any joint)
     new_bodies = list(path_body_map.values())
@@ -2761,6 +2609,8 @@ def parse_usd(
             joint_path: str,
             enabled: bool,
             custom_attrs: dict[str, Any],
+            joint_prim: Usd.Prim,
+            joint_desc: UsdPhysics.JointDesc,
         ) -> None:
             try:
                 # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
@@ -2776,6 +2626,11 @@ def parse_usd(
                     enabled,
                     custom_attrs,
                     world_xform=incoming_world_xform,
+                    collision_filter_parent=body1 != -1
+                    and body2 != -1
+                    and _joints._joint_filters_parent(
+                        joint_prim, joint_desc, eq_type == EqType.WELD and torquescale != 0.0, scene_filter_parent
+                    ),
                 )
             except ValueError:
                 warnings.warn(
@@ -2842,6 +2697,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(
@@ -2886,6 +2743,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(
@@ -2900,6 +2759,14 @@ def parse_usd(
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
                         )
+                if (
+                    not convert_mjc_equality_constraints
+                    and -1 not in (body0_idx, body1_idx)
+                    and body0_idx != body1_idx
+                    and _joints._collision_enabled_authored(joint_prim)
+                    and not joint_desc.collisionEnabled
+                ):
+                    builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                 continue
 
             if is_eq_joint:

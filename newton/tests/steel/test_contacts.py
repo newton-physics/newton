@@ -4,6 +4,7 @@
 """Contact controls, contact forces, restitution and paired responses of SolverSteel."""
 
 import itertools
+import math
 import unittest
 import warnings
 
@@ -32,6 +33,7 @@ from newton._src.solvers.steel.kernels import (
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
     RADIUS,
+    _build_four_bar,
     _build_mixed_response_model,
     _build_plane_model,
     _build_sparse_contact_friction_model,
@@ -253,8 +255,9 @@ def _dense_speculative_rhs(device, scale: float) -> float:
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
         compute_world_contact_bias,
-        dim=1,
+        dim=(1, 1),
         inputs=[
+            1,
             wp.array([1], dtype=wp.int32, device=device),
             wp.array([[1.0]], dtype=wp.float32, device=device),
             wp.array([[PGS_CONSTRAINT_TYPE_CONTACT]], dtype=wp.int32, device=device),
@@ -325,8 +328,8 @@ def _dense_restitution_rhs(device, scale: float) -> float:
     row_w = wp.ones((1, 1), dtype=wp.float32, device=device)
     wp.launch(
         compute_world_contact_bias,
-        dim=1,
-        inputs=[wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
+        dim=(1, 1),
+        inputs=[1, wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
         outputs=[rhs, row_w],
         device=device,
     )
@@ -505,6 +508,7 @@ def _launch_dense_contact_builders(
                 device=device,
             ),
             None,
+            False,  # contact_surface_normal_velocity
             wp.zeros((1,), dtype=wp.int32, device=device),
             articulation_origin,
             wp.array([0.6, 0.8], dtype=wp.float32, device=device),
@@ -729,6 +733,9 @@ def test_friction_gap_max_applies_to_every_route(test, device):
             near = _launch_contact_allocator(device, route=route, gap=0.001, enable_friction=True, friction_gap=0.002)
             far = _launch_contact_allocator(device, route=route, gap=0.004, enable_friction=True, friction_gap=0.002)
             test.assertEqual((near["slots_needed"], far["slots_needed"]), (3, 1))
+            # An unbounded friction gap selects fixed triples even during a divergent step.
+            invalid = _launch_contact_allocator(device, route=route, gap=np.nan, enable_friction=True)
+            test.assertEqual(invalid["slots_needed"], 3)
     shallow = _launch_articulation_pair_contact_allocator(
         device, gap=-0.0005, enable_friction=True, friction_gap=-0.001
     )
@@ -1481,6 +1488,49 @@ def _check_rows(test, contacts, contact_f):
     np.testing.assert_array_equal(contact_f[count:], 0.0)
 
 
+def test_pyramid_layer_loads(test, device):
+    """Each horizontal cut carries the weight above it, independent of how patches share the load."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(density=125.0, mu=0.6, gap=0.001)
+    builder.add_ground_plane(cfg=cfg)
+    layers = []
+    for level in range(5):
+        centers = (np.arange(5 - level) - (4 - level) / 2) * 0.22
+        for x in centers:
+            for y in centers:
+                body = builder.add_body(xform=wp.transform((x, y, 0.1 + 0.2 * level), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+                layers.append(level)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="tree", contact_matching="sticky", rigid_contact_max=2048)
+    contacts = pipeline.contacts()
+    solver = SolverSteel(
+        model,
+        iterations=10,
+        substeps=4,
+        velocity_iterations=1,
+        contact_hertz=240.0,
+        contact_warmstart=True,
+        articulated_contact_response="propagation",
+        solve_mode="colored",
+        propagation_constraint_max=8192,
+    )
+    obs = solver.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+    a, z = model.state(), model.state()
+    with wp.ScopedCapture(device=device) as capture:
+        for src, dst in ((a, z), (z, a)):
+            pipeline.collide(src, contacts, dt=DT)
+            solver.step(src, dst, None, contacts, DT, observables=obs)
+    for _ in range(60):
+        wp.capture_launch(capture.graph)
+    solver.check_constraint_capacity()
+    _check_rows(test, contacts, obs.contact_f.numpy())
+    net = _net_body_forces(model, contacts, obs.contact_f.numpy())
+    loads = np.cumsum(np.bincount(layers, weights=net[:, 2])[::-1])
+    weights = -model.gravity.numpy()[0, 2] * np.cumsum(np.bincount(layers, weights=model.body_mass.numpy())[::-1])
+    np.testing.assert_allclose(loads, weights, rtol=0.01)
+
+
 def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radius=None, **options):
     """Report linear-only per-contact forces that sum to each box's weight at rest."""
     model, pipeline = _stacked_boxes(device)
@@ -1601,7 +1651,7 @@ SLEEP_SETTLE_STEPS = 12
 class _SleepingContactForces:
     """Stacked boxes in ``worlds`` worlds under a sleeping solver that skips rows, with contact matching."""
 
-    def __init__(self, device, worlds=1, contact_matching="latest", skip_constraints=True):
+    def __init__(self, device, worlds=1, contact_matching="latest", skip_constraints=True, **options):
         self.model, self.pipeline = _stacked_boxes(device, worlds, contact_matching)
         self.solver = SolverSteel(
             self.model,
@@ -1609,6 +1659,7 @@ class _SleepingContactForces:
             enable_sleeping=True,
             sleep_quiet_time=0.05,
             sleep_skip_constraints=skip_constraints,
+            **options,
             friction_anchor_beta=0.0,
         )
         self.contacts = self.pipeline.contacts()
@@ -1687,6 +1738,17 @@ def test_sleeping_contact_f_keeps_the_last_force(test, device):
         if asleep_steps == 10:
             break
     test.assertEqual(asleep_steps, 10)
+
+
+def test_sleeping_contact_f_rebuilt_substeps(test, device):
+    """Rebuilding rows each substep must not advance the outer contact history multiple times."""
+    scene = _SleepingContactForces(device, substeps=4, contact_friction_gap_max=0.002)
+    scene.settle()
+    test.assertFalse(scene.awake().any())
+    scene.assert_resting(scene.net())
+    scene.step(observables=False)
+    scene.step()
+    np.testing.assert_array_equal(scene.net(), 0.0)
 
 
 def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
@@ -2005,7 +2067,13 @@ add_function_test(
 )
 
 
+add_function_test(
+    TestSteelContactObservable, "test_pyramid_layer_loads", test_pyramid_layer_loads, devices=cuda_devices
+)
+
+
 for _name in (
+    "test_sleeping_contact_f_rebuilt_substeps",
     "test_sleeping_contact_f_keeps_the_last_force",
     "test_sleeping_contact_f_wakes_to_the_solved_force",
     "test_sleeping_contact_f_across_reset",
@@ -2819,6 +2887,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -4216,7 +4285,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         builder.add_joint_fixed(parent=-1, child=root)
         body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.69)), is_kinematic=True)
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         pipeline = newton.CollisionPipeline(model)
@@ -4244,7 +4313,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         body = builder.add_link()
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         builder.add_joint_revolute(parent=-1, child=body, axis=(0.0, 1.0, 0.0))
-        model = builder.finalize(device="cpu")
+        model = builder.finalize(device="cpu", skip_validation_joints=True)
         self.assertEqual((model.joint_dof_count, model.articulation_count), (1, 0))
         solver = SolverSteel(model)
         state_in, state_out = model.state(), model.state()
@@ -4364,8 +4433,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     model = builder.finalize(device=device)
 
     # The specialized owners have no momentum sweep, so the option must route around them.
-    test.assertTrue(SolverSteel(model)._local_internal_fast_path)
-    general = SolverSteel(model, nesterov_momentum=True)
+    test.assertTrue(SolverSteel(model, enable_joint_limits=False)._local_internal_fast_path)
+    general = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     for name in ("_local_internal_fast_path", "_paired_factor_coordinates", "_sparse_diagonal_contact_solve"):
         test.assertFalse(getattr(general, name), name)
     test.assertIsNone(general._sparse_mass_matrix_size)
@@ -4487,6 +4556,137 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
         np.testing.assert_array_equal(mf_e[mf_limits], 0.0)
 
 
+def test_nesterov_momentum_velocity_matches_impulses_on_a_closure(test, device):
+    """Keep the velocity equal to the one the impulses imply on two redundant bearings of a hinge pin."""
+    builder = _build_four_bar()
+    closure = builder.joint_count - 1
+    along_pin = wp.transform(wp.vec3(0.0, 0.04, 0.0), wp.quat_identity())
+    with test.assertWarnsRegex(newton.NewtonWarning, "another joint already connects these bodies"):
+        builder.add_joint_ball(
+            parent=builder.joint_parent[closure],
+            child=builder.joint_child[closure],
+            parent_xform=wp.transform_multiply(builder.joint_X_p[closure], along_pin),
+            child_xform=wp.transform_multiply(builder.joint_X_c[closure], along_pin),
+        )
+    model = builder.finalize(device=device)
+    state, control = model.state(), model.control()
+    q = state.joint_q.numpy()
+    q[:3] = (0.41, -0.7, 0.23)
+    state.joint_q.assign(q)
+    qd = state.joint_qd.numpy()
+    qd[:3] = (0.3, 0.2, 0.1)
+    state.joint_qd.assign(qd)
+    target = control.joint_target_q.numpy()
+    target[0] = 0.6
+    control.joint_target_q.assign(target)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    for iterations in (16, 512):
+        with test.subTest(iterations=iterations):
+            solver = SolverSteel(model, iterations=iterations, nesterov_momentum=True)
+            solver.step(state, model.state(), control, None, 0.01)
+            count = int(solver._constraint_count.numpy()[0])
+            test.assertEqual(count, 6)
+            dofs = solver._world_dof_indices.numpy()[0]
+            response = solver._Y_world.numpy()[0, :count].astype(np.float64)
+            impulses = solver._impulses.numpy()[0, :count].astype(np.float64)
+            initial = solver._v_hat.numpy()[dofs].astype(np.float64)
+            # The redundant rows can carry opposing impulses. Scale the roundoff bound before cancellation.
+            scale = np.max(np.abs(initial) + np.abs(impulses) @ np.abs(response))
+            np.testing.assert_allclose(
+                solver._v_out.numpy()[dofs],
+                initial + impulses @ response,
+                atol=32 * np.finfo(np.float32).eps * scale,
+                rtol=0,
+            )
+
+
+def test_nesterov_momentum_keeps_warm_patch_traction_in_a_card_house(test, device):
+    """Hold two inclined cards on a bridge supported by two other pairs for two seconds at four sweeps."""
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    material = newton.ModelBuilder.ShapeConfig(mu=0.7, density=0.002 / (0.094 * 0.064 * 0.0007))
+    builder.add_ground_plane(cfg=material)
+
+    def card(y, z, pitch, yaw):
+        rotation = wp.quat_from_axis_angle(wp.vec3(1, 0, 0), math.radians(pitch)) * wp.quat_from_axis_angle(
+            wp.vec3(0, 0, 1), math.radians(yaw)
+        )
+        body = builder.add_body(xform=wp.transform(wp.vec3(0, y, z), rotation))
+        builder.add_shape_box(body, hx=0.047, hy=0.032, hz=0.00035, cfg=material)
+
+    def pair(y, z, skew=0):
+        for side in (1, -1):
+            card(y - side * 0.01375, z, side * 65, side * skew)
+
+    pair(-0.035, 0.029)
+    pair(0.035, 0.029)
+    card(0, 0.05848, 0, 90)
+    pair(0, 0.08775, 0.5)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(
+        model,
+        iterations=4,
+        contact_warmstart=True,
+        nesterov_momentum=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    state, output = model.state(), model.state()
+    control, contacts = model.control(), pipeline.contacts()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    start = state.body_q.numpy()[:, :3]
+    dt = 1 / 480
+    pipeline.collide(state, contacts, dt=dt)
+    with wp.ScopedCapture(device=model.device) as capture:
+        for _ in range(8):
+            pipeline.collide(state, contacts, dt=dt)
+            solver.step(state, output, control, contacts, dt)
+            state, output = output, state
+    for _ in range(120):
+        wp.capture_launch(capture.graph)
+    solver.check_constraint_capacity()
+    shift = np.linalg.norm(state.body_q.numpy()[:, :3] - start, axis=1)
+    test.assertLess(shift.max(), 0.005)
+
+
+def test_nesterov_momentum_fingertips_hold_an_off_center_bar(test, device):
+    """Hold a bar against gravity's 0.094 N m torque with two 1 cm torsional patches."""
+    builder = newton.ModelBuilder()
+    for side in (-1, 1):
+        pose = wp.transform(wp.vec3(0, side * 0.022, 0.5), wp.quat_identity())
+        finger = builder.add_link(xform=pose)
+        builder.add_shape_sphere(finger, radius=0.012, cfg=newton.ModelBuilder.ShapeConfig(density=2700, mu=0.8))
+        joint = builder.add_joint_prismatic(
+            -1, finger, parent_xform=pose, axis=(0, side, 0), target_q=-0.004, target_ke=3000, target_kd=50
+        )
+        builder.add_articulation([joint])
+    bar = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0, 0.5), wp.quat_identity()))
+    builder.add_shape_box(bar, hx=0.12, hy=0.01, hz=0.025, cfg=newton.ModelBuilder.ShapeConfig(density=500, mu=0.8))
+    model = builder.finalize(device=device)
+    for radius in (0.01, 0.0):
+        with test.subTest(radius=radius):
+            set_torsion_radius(model, radius)
+            solver = SolverSteel(
+                model, iterations=8, nesterov_momentum=True, contact_gap_gate=0.005, contact_torsion_device=True
+            )
+            pipeline = newton.CollisionPipeline(model)
+            contacts, control = pipeline.contacts(), model.control()
+            state, output = model.state(), model.state()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            tilt = []
+            for _ in range(21):
+                for _substep in range(4):
+                    pipeline.collide(state, contacts, dt=1 / 240)
+                    solver.step(state, output, control, contacts, 1 / 240)
+                    state, output = output, state
+                x, y, z, w = state.body_q.numpy()[bar, 3:]
+                tilt.append(np.degrees(np.arcsin(np.clip(2 * (x * z - w * y), -1.0, 1.0))))
+            if radius:
+                test.assertLess(np.max(np.abs(tilt)), 5.0)
+            else:
+                test.assertLess(np.min(tilt), -45.0)
+
+
 class TestSteelNesterovMomentum(unittest.TestCase):
     pass
 
@@ -4497,6 +4697,9 @@ for _name in (
     "test_nesterov_momentum_restarts_on_an_opposing_correction",
     "test_nesterov_momentum_restarts_when_friction_starts",
     "test_nesterov_momentum_skips_velocity_limit_rows",
+    "test_nesterov_momentum_velocity_matches_impulses_on_a_closure",
+    "test_nesterov_momentum_keeps_warm_patch_traction_in_a_card_house",
+    "test_nesterov_momentum_fingertips_hold_an_off_center_bar",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 

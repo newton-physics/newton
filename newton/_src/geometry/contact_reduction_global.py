@@ -97,6 +97,10 @@ from .support_function import (
     create_triangle_prism_penetration_refiner,
     extract_shape_data,
     support_map_accelerated,
+    triangle_contains_projection,
+    triangle_seam_normal,
+    triangle_smooth_edges,
+    triangle_witness_tolerance,
 )
 from .types import GeoType
 from .utils import WARP_DETERMINISM_OFF
@@ -117,8 +121,6 @@ VALUES_PER_KEY = NUM_SPATIAL_DIRECTIONS + 1
 PREDICTIVE_BIN_ID = NUM_NORMAL_BINS + (NUM_VOXEL_DEPTH_SLOTS + VALUES_PER_KEY - 1) // VALUES_PER_KEY
 _GLOBAL_TOTAL_SLOTS = NUM_NORMAL_BINS * VALUES_PER_KEY + NUM_VOXEL_DEPTH_SLOTS + VALUES_PER_KEY
 assert _GLOBAL_TOTAL_SLOTS <= MAX_CONTACTS_PER_PAIR
-PAIRS_PER_KEY = VALUES_PER_KEY * (VALUES_PER_KEY - 1) // 2
-EXPORT_REDUCED_CONTACTS_BLOCK_DIM = 32
 EXPORT_REDUCED_CONTACTS_THREAD_BUDGET_MULTIPLIER = 4
 
 # Preserve slot-level parallelism below one full clear launch; larger active
@@ -169,29 +171,16 @@ def _floats_are_near_ulps(a: float, b: float) -> bool:
 
 
 @wp.func
-def _contacts_are_numerically_equivalent(
-    contact_a: int,
-    contact_b: int,
-    position_depth: wp.array[wp.vec4],
-    normal: wp.array[wp.vec2],
-) -> bool:
+def _contacts_are_numerically_equivalent(pd_a: wp.vec4, n_a: wp.vec2, pd_b: wp.vec4, n_b: wp.vec2) -> bool:
     """Return whether two buffered contacts differ only by float rounding."""
-    pd_a = position_depth[contact_a]
-    pd_b = position_depth[contact_b]
-    if not _floats_are_near_ulps(pd_a[0], pd_b[0]):
-        return False
-    if not _floats_are_near_ulps(pd_a[1], pd_b[1]):
-        return False
-    if not _floats_are_near_ulps(pd_a[2], pd_b[2]):
-        return False
-    if not _floats_are_near_ulps(pd_a[3], pd_b[3]):
-        return False
-
-    n_a = normal[contact_a]
-    n_b = normal[contact_b]
-    if not _floats_are_near_ulps(n_a[0], n_b[0]):
-        return False
-    return _floats_are_near_ulps(n_a[1], n_b[1])
+    return (
+        _floats_are_near_ulps(pd_a[0], pd_b[0])
+        and _floats_are_near_ulps(pd_a[1], pd_b[1])
+        and _floats_are_near_ulps(pd_a[2], pd_b[2])
+        and _floats_are_near_ulps(pd_a[3], pd_b[3])
+        and _floats_are_near_ulps(n_a[0], n_b[0])
+        and _floats_are_near_ulps(n_a[1], n_b[1])
+    )
 
 
 @wp.func
@@ -2918,51 +2907,46 @@ def finish_group_frame_kernel(
         frame[i] = 0
 
 
+_KeyValues = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.uint64)
+
+
 @wp.func
-def _roundoff_duplicate_bit_for_slot_pair(
-    pair_idx: int,
-    entry_idx: int,
-    ht_capacity: int,
-    ht_values: wp.array[wp.uint64],
+def _slot_is_roundoff_duplicate(
+    slot: int,
+    contact_id: int,
+    values: _KeyValues,
     position_depth: wp.array[wp.vec4],
     normal: wp.array[wp.vec2],
     contact_fingerprints: wp.array[wp.int32],
     deterministic: int,
-) -> int:
-    """Return the slot bit to suppress for one pair, or zero."""
-    slot_b = int(1)
-    while pair_idx >= slot_b:
-        pair_idx = pair_idx - slot_b
-        slot_b = slot_b + 1
-    slot_a = pair_idx
+) -> bool:
+    """Return whether a sibling slot of the entry holds a roundoff-equivalent winner that is kept instead.
 
-    value_a = ht_values[slot_a * ht_capacity + entry_idx]
-    value_b = ht_values[slot_b * ht_capacity + entry_idx]
-    if value_a == wp.uint64(0) or value_b == wp.uint64(0):
-        return 0
-
-    contact_a = unpack_contact_id(value_a, deterministic)
-    contact_b = unpack_contact_id(value_b, deterministic)
-    if contact_a == contact_b:
-        return 0
-    if not _contacts_are_numerically_equivalent(contact_a, contact_b, position_depth, normal):
-        return 0
-
-    if contact_fingerprints[contact_b] < contact_fingerprints[contact_a]:
-        return 1 << slot_a
-    return 1 << slot_b
+    Of two equivalent winners, the higher fingerprint is dropped; on a tie, the higher slot.
+    """
+    pd = position_depth[contact_id]
+    n = normal[contact_id]
+    fingerprint = contact_fingerprints[contact_id]
+    duplicate = False
+    for other in range(wp.static(VALUES_PER_KEY)):
+        value = values[other]
+        if other != slot and value != wp.uint64(0):
+            other_id = unpack_contact_id(value, deterministic)
+            if other_id != contact_id and _contacts_are_numerically_equivalent(
+                pd, n, position_depth[other_id], normal[other_id]
+            ):
+                other_fingerprint = contact_fingerprints[other_id]
+                if other_fingerprint < fingerprint or (other_fingerprint == fingerprint and other < slot):
+                    duplicate = True
+    return duplicate
 
 
 @lru_cache
 def create_export_reduced_contacts_kernel(writer_func: Any):
-    """Create a tiled kernel that exports globally reduced contacts.
+    """Create the kernel that exports globally reduced contacts, one thread per hashtable value slot.
 
-    One thread block processes each active hashtable entry. Its first 21 lanes
-    compare the seven possible winner pairs in parallel, preserving the
-    lower-fingerprint representative for roundoff-equivalent geometry. CUDA
-    lanes export the seven surviving slots concurrently in fast mode and the
-    CPU streams them serially from lane zero. Deterministic mode only marks them
-    in ``exported_flags`` for :func:`create_export_marked_contacts_kernel`.
+    Deterministic mode only marks the contacts in ``exported_flags`` for
+    :func:`create_export_marked_contacts_kernel`.
     """
     _module = f"export_reduced_contacts_{writer_func.__name__}"
 
@@ -3023,98 +3007,57 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
         shape_data: wp.array[wp.vec4],
         shape_gap: wp.array[float],
         writer_data: Any,
-        total_num_blocks: int,
-        parallel_pairs: int,
+        total_num_threads: int,
         deterministic: int,
     ):
-        block_id, lane = wp.tid()
+        tid = wp.tid()
         ht_capacity = ht_keys.shape[0]
         num_active = ht_active_slots[ht_capacity]
-        duplicate_bits = wp.tile_zeros(shape=wp.static(EXPORT_REDUCED_CONTACTS_BLOCK_DIM), dtype=int, storage="shared")
-
-        for active_idx in range(block_id, num_active, total_num_blocks):
-            entry_idx = ht_active_slots[active_idx]
-            duplicate_bit = int(0)
-
-            if parallel_pairs != 0:
-                if lane < wp.static(PAIRS_PER_KEY):
-                    duplicate_bit = _roundoff_duplicate_bit_for_slot_pair(
-                        lane,
-                        entry_idx,
-                        ht_capacity,
-                        ht_values,
-                        position_depth,
-                        normal,
-                        contact_fingerprints,
-                        deterministic,
-                    )
-            elif lane == 0:
-                for pair_idx in range(wp.static(PAIRS_PER_KEY)):
-                    duplicate_bit = duplicate_bit | _roundoff_duplicate_bit_for_slot_pair(
-                        pair_idx,
-                        entry_idx,
-                        ht_capacity,
-                        ht_values,
-                        position_depth,
-                        normal,
-                        contact_fingerprints,
-                        deterministic,
-                    )
-
-            wp.tile_scatter_masked(duplicate_bits, lane, duplicate_bit, True)
-            duplicate_mask = wp.tile_reduce(wp.bit_or, duplicate_bits)[0]
-
-            if parallel_pairs != 0 and deterministic == 0:
-                if lane < wp.static(VALUES_PER_KEY) and duplicate_mask & (1 << lane) == 0:
-                    value = ht_values[lane * ht_capacity + entry_idx]
-                    if value != wp.uint64(0):
-                        contact_id = unpack_contact_id(value, deterministic)
-                        if contact_id != 0:
-                            export_contact_id(
-                                contact_id,
-                                position_depth,
-                                normal,
-                                shape_pairs,
-                                contact_fingerprints,
-                                exported_flags,
-                                shape_types,
-                                shape_data,
-                                shape_gap,
-                                writer_data,
-                            )
-            elif lane == 0:
-                for slot in range(wp.static(VALUES_PER_KEY)):
-                    if duplicate_mask & (1 << slot) != 0:
-                        continue
-                    value = ht_values[slot * ht_capacity + entry_idx]
-                    if value == wp.uint64(0):
-                        continue
-
-                    contact_id = unpack_contact_id(value, deterministic)
-                    if contact_id == 0:
-                        continue
-                    if deterministic != 0:
-                        # Slots race for a contact and their inlined writers may round differently.
-                        wp.atomic_max(exported_flags, contact_id, 1)
-                        continue
-                    # The global flag also suppresses repeated winners within
-                    # this entry, so no per-entry ID list is needed.
-                    export_contact_id(
-                        contact_id,
-                        position_depth,
-                        normal,
-                        shape_pairs,
-                        contact_fingerprints,
-                        exported_flags,
-                        shape_types,
-                        shape_data,
-                        shape_gap,
-                        writer_data,
-                    )
-
-            # Clear cooperatively so lane 0 finishes exporting before any warp
-            # can reuse the shared tile for the next active entry.
-            wp.tile_scatter_masked(duplicate_bits, lane, int(0), True)
+        # Eight lanes per entry keep an entry's slots in one warp, so their sibling loads share cache lines.
+        for item in range(tid, num_active * 8, total_num_threads):
+            slot = item & 7
+            if slot >= wp.static(VALUES_PER_KEY):
+                continue
+            entry_idx = ht_active_slots[item >> 3]
+            # Load every slot of the entry at once; the duplicate check compares against them.
+            values = _KeyValues()
+            value = wp.uint64(0)
+            for other in range(wp.static(VALUES_PER_KEY)):
+                values[other] = ht_values[other * ht_capacity + entry_idx]
+                if other == slot:
+                    value = values[other]
+            if value == wp.uint64(0):
+                continue
+            contact_id = unpack_contact_id(value, deterministic)
+            if contact_id == 0:
+                continue
+            if _slot_is_roundoff_duplicate(
+                slot,
+                contact_id,
+                values,
+                position_depth,
+                normal,
+                contact_fingerprints,
+                deterministic,
+            ):
+                continue
+            if deterministic != 0:
+                # Slots race for a contact and their inlined writers may round differently.
+                wp.atomic_max(exported_flags, contact_id, 1)
+                continue
+            # The global flag also suppresses a contact that wins in several slots or entries.
+            export_contact_id(
+                contact_id,
+                position_depth,
+                normal,
+                shape_pairs,
+                contact_fingerprints,
+                exported_flags,
+                shape_types,
+                shape_data,
+                shape_gap,
+                writer_data,
+            )
 
     return export_reduced_contacts_kernel
 
@@ -3145,178 +3088,219 @@ def create_export_marked_contacts_kernel(writer_func: Any):
     return export_marked_contacts_kernel
 
 
-@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
-def mesh_triangle_contacts_to_reducer_kernel(
-    shape_types: wp.array[int],
-    shape_data: wp.array[wp.vec4],
-    shape_transform: wp.array[wp.transform],
-    shape_source: wp.array[wp.handle],
-    shape_support_data: wp.array[wp.vec4i],
-    support_lut: wp.array[int],
-    support_vertex_offsets: wp.array[int],
-    support_neighbors: wp.array[int],
-    shape_interior_point: wp.array[wp.vec3],
-    shape_gap: wp.array[float],
-    shape_heightfield_index: wp.array[wp.int32],
-    heightfield_data: wp.array[HeightfieldData],
-    heightfield_elevations: wp.array[wp.float32],
-    triangle_pairs: wp.array[wp.vec3i],
-    triangle_pairs_count: wp.array[int],
-    triangle_pair_indices: wp.array[int],
-    heightfield_recovery: wp.array[HeightfieldRecovery],
-    reducer_data: GlobalContactReducerData,
-    total_num_threads: int,
-):
-    """Process mesh/heightfield-triangle contacts and store them in GlobalContactReducer.
+@lru_cache
+def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool):
+    """Create a triangle contact kernel with heightfield recovery only when needed."""
+    penetration_refiner = (
+        create_triangle_prism_penetration_refiner(support_map_accelerated) if enable_heightfields else None
+    )
 
-    This kernel processes triangle pairs (mesh-or-hfield shape, convex-shape, triangle_index)
-    and computes contacts using exact sphere-triangle geometry or GJK/MPR, storing results
-    in the GlobalContactReducer for subsequent reduction and export.
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
+    def mesh_triangle_contacts_to_reducer_kernel(
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        shape_support_data: wp.array[wp.vec4i],
+        support_lut: wp.array[int],
+        support_vertex_offsets: wp.array[int],
+        support_neighbors: wp.array[int],
+        shape_interior_point: wp.array[wp.vec3],
+        shape_gap: wp.array[float],
+        shape_heightfield_index: wp.array[wp.int32],
+        heightfield_data: wp.array[HeightfieldData],
+        heightfield_elevations: wp.array[wp.float32],
+        triangle_pairs: wp.array[wp.vec3i],
+        triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
+        heightfield_recovery: wp.array[HeightfieldRecovery],
+        reducer_data: GlobalContactReducerData,
+        total_num_threads: int,
+    ):
+        """Process mesh/heightfield-triangle contacts and store them in GlobalContactReducer.
 
-    Uses grid stride loop over triangle pairs.
-    """
-    tid = wp.tid()
+        This kernel processes triangle pairs (mesh-or-hfield shape, convex-shape, triangle_index)
+        and computes contacts using exact sphere-triangle geometry or GJK/MPR, storing results
+        in the GlobalContactReducer for subsequent reduction and export.
 
-    num_triangle_pairs = triangle_pairs_count[0]
+        Uses grid stride loop over triangle pairs.
+        """
+        tid = wp.tid()
 
-    for i in range(tid, num_triangle_pairs, total_num_threads):
-        if i >= triangle_pairs.shape[0]:
-            break
+        num_triangle_pairs = triangle_pairs_count[0]
 
-        triple = triangle_pairs[i]
-        shape_a = triple[0]  # Mesh or heightfield shape
-        shape_b = triple[1]  # Convex shape
-        tri_idx = triple[2]
+        for i in range(tid, num_triangle_pairs, total_num_threads):
+            if i >= triangle_pairs.shape[0]:
+                break
 
-        type_a = shape_types[shape_a]
+            triple = triangle_pairs[i]
+            shape_a = triple[0]  # Mesh or heightfield shape
+            shape_b = triple[1]  # Convex shape
+            tri_idx = triple[2]
 
-        if type_a == GeoType.HFIELD:
-            # Heightfield triangle
-            hfd = heightfield_data[shape_heightfield_index[shape_a]]
-            X_ws_a = shape_transform[shape_a]
-            shape_data_a, v0_world = get_triangle_shape_from_heightfield(hfd, heightfield_elevations, X_ws_a, tri_idx)
-        else:
-            # Mesh triangle (mesh_id already validated by midphase)
-            mesh_id_a = shape_source[shape_a]
-            scale_data_a = shape_data[shape_a]
-            mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
-            X_ws_a = shape_transform[shape_a]
-            shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+            type_a = shape_types[shape_a]
 
-        # Extract shape B data
-        pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
-            shape_b,
-            shape_transform,
-            shape_types,
-            shape_data,
-            shape_source,
-        )
-        if shape_data_b.shape_type == GeoType.CONVEX_MESH:
-            # MPR/GJK need an interior seed. A hull's AABB center can lie
-            # outside it and flip the contact against thin triangles.
-            shape_data_b.center = shape_interior_point[shape_b]
+            if wp.static(enable_heightfields):
+                if type_a == GeoType.HFIELD:
+                    # Heightfield triangle
+                    hfd = heightfield_data[shape_heightfield_index[shape_a]]
+                    X_ws_a = shape_transform[shape_a]
+                    shape_data_a, v0_world = get_triangle_shape_from_heightfield(
+                        hfd, heightfield_elevations, X_ws_a, tri_idx
+                    )
+                else:
+                    # Mesh triangle (mesh_id already validated by midphase)
+                    mesh_id_a = shape_source[shape_a]
+                    scale_data_a = shape_data[shape_a]
+                    mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
+                    X_ws_a = shape_transform[shape_a]
+                    shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+                    shape_data_a.smooth_edges = triangle_smooth_edges(
+                        shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
+                    )
 
-        # Triangle position is vertex A in world space.
-        # For heightfield prisms, edges are in heightfield-local space
-        # so we pass the heightfield rotation to let MPR/GJK work in
-        # that frame (where -Z is always the down axis).
-        pos_a = v0_world
-        if type_a == GeoType.HFIELD:
-            quat_a = wp.transform_get_rotation(shape_transform[shape_a])
-        else:
+            else:
+                # Mesh triangle (mesh_id already validated by midphase)
+                mesh_id_a = shape_source[shape_a]
+                scale_data_a = shape_data[shape_a]
+                mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
+                X_ws_a = shape_transform[shape_a]
+                shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+                shape_data_a.smooth_edges = triangle_smooth_edges(
+                    shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
+                )
+
+            # Extract shape B data
+            pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
+                shape_b,
+                shape_transform,
+                shape_types,
+                shape_data,
+                shape_source,
+            )
+            if shape_data_b.shape_type == GeoType.CONVEX_MESH:
+                # MPR/GJK need an interior seed. A hull's AABB center can lie
+                # outside it and flip the contact against thin triangles.
+                shape_data_b.center = shape_interior_point[shape_b]
+
+            # Triangle position is vertex A in world space.
+            # For heightfield prisms, edges are in heightfield-local space
+            # so we pass the heightfield rotation to let MPR/GJK work in
+            # that frame (where -Z is always the down axis).
+            pos_a = v0_world
             quat_a = wp.quat_identity()
+            is_heightfield = False
+            if wp.static(enable_heightfields):
+                is_heightfield = type_a == GeoType.HFIELD
+                if is_heightfield:
+                    quat_a = wp.transform_get_rotation(shape_transform[shape_a])
 
-        # Mesh triangles were back-face culled in the midphase against an
-        # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
-        # stays one-sided through its extruded support function.
+            # Mesh triangles were back-face culled in the midphase against an
+            # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
+            # stays one-sided through its extruded support function.
 
-        # Extract margin offset for shape A (signed distance padding)
-        margin_offset_a = shape_data[shape_a][3]
+            # Extract margin offset for shape A (signed distance padding)
+            margin_offset_a = shape_data[shape_a][3]
 
-        # Use additive per-shape contact gap for detection threshold
-        gap_a = shape_gap[shape_a]
-        gap_b = shape_gap[shape_b]
-        gap_sum = gap_a + gap_b
+            # Use additive per-shape contact gap for detection threshold
+            gap_a = shape_gap[shape_a]
+            gap_b = shape_gap[shape_b]
+            gap_sum = gap_a + gap_b
 
-        # Heightfields use extruded triangle prisms to keep contacts one-sided near
-        # cell boundaries, so their sphere contacts must retain the generic path.
-        if shape_data_b.shape_type == GeoType.SPHERE and type_a != GeoType.HFIELD:
-            tri_a = pos_a
-            tri_b = pos_a + shape_data_a.scale
-            tri_c = pos_a + shape_data_a.auxiliary
-            surface_normal = wp.cross(tri_b - tri_a, tri_c - tri_a)
-            normal_length_sq = wp.length_sq(surface_normal)
-            closest = closest_point_on_triangle(pos_b, tri_a, tri_b, tri_c)
-            sphere_radius = shape_data_b.scale[0]
+            # Heightfields use extruded triangle prisms to keep contacts one-sided near
+            # cell boundaries, so their sphere contacts must retain the generic path.
+            if shape_data_b.shape_type == GeoType.SPHERE and not is_heightfield:
+                tri_a = pos_a
+                tri_b = pos_a + shape_data_a.scale
+                tri_c = pos_a + shape_data_a.auxiliary
+                surface_normal = wp.cross(tri_b - tri_a, tri_c - tri_a)
+                normal_length_sq = wp.length_sq(surface_normal)
+                closest = closest_point_on_triangle(pos_b, tri_a, tri_b, tri_c)
+                sphere_radius = shape_data_b.scale[0]
 
-            contact_distance, contact_position, contact_normal = collide_sphere_sphere(
-                closest, 0.0, pos_b, sphere_radius
+                contact_distance, contact_position, contact_normal = collide_sphere_sphere(
+                    closest, 0.0, pos_b, sphere_radius
+                )
+                if wp.length_sq(pos_b - closest) < 1.0e-24 and normal_length_sq > 1.0e-24:
+                    contact_normal = surface_normal / wp.sqrt(normal_length_sq)
+                    contact_position = pos_b - 0.5 * sphere_radius * contact_normal
+
+                on_seam, face = triangle_seam_normal(shape_data_a, closest - pos_a, contact_normal, pos_b - pos_a)
+                if on_seam:
+                    # Only the triangle under the center owns a sphere's face
+                    # contact. Depth alone cannot detect a small overhang.
+                    if not triangle_contains_projection(
+                        shape_data_a, pos_b - pos_a, triangle_witness_tolerance(closest - pos_a)
+                    ):
+                        continue
+                    contact_normal = face
+                    contact_distance = wp.dot(pos_b - closest, face) - sphere_radius
+                    contact_position = pos_b - (sphere_radius + 0.5 * contact_distance) * contact_normal
+                if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
+                    contact_data = ContactData()
+                    contact_data.contact_point_center = contact_position
+                    contact_data.contact_normal_a_to_b = contact_normal
+                    contact_data.contact_distance = contact_distance
+                    contact_data.radius_eff_a = 0.0
+                    contact_data.radius_eff_b = sphere_radius
+                    contact_data.margin_a = margin_offset_a
+                    contact_data.margin_b = margin_offset_b
+                    contact_data.shape_a = shape_a
+                    contact_data.shape_b = shape_b
+                    contact_data.gap_sum = gap_sum
+                    contact_data.sort_sub_key = (tri_idx << 1) | 1
+                    write_contact_to_reducer(contact_data, reducer_data, -1)
+                continue
+
+            data_provider = AcceleratedSupportMapDataProvider()
+            data_provider.shape_support_data = shape_support_data
+            data_provider.support_neighbors = support_neighbors
+            data_provider.support_lut = support_lut
+            data_provider.support_vertex_offsets = support_vertex_offsets
+            if wp.static(enable_heightfields):
+                if type_a == GeoType.HFIELD and wp.static(
+                    create_heightfield_recovery(support_map_accelerated, write_contact_to_reducer)
+                )(
+                    shape_data_a,
+                    shape_data_b,
+                    hfd,
+                    heightfield_elevations,
+                    X_ws_a,
+                    pos_a,
+                    pos_b,
+                    quat_b,
+                    triple,
+                    heightfield_recovery[triangle_pair_indices[i]],
+                    margin_offset_a,
+                    margin_offset_b,
+                    gap_sum,
+                    data_provider,
+                    reducer_data,
+                ):
+                    continue
+            wp.static(
+                create_compute_gjk_mpr_contacts(
+                    write_contact_to_reducer,
+                    support_func=support_map_accelerated,
+                    use_precomputed_center=True,
+                    penetration_refiner=penetration_refiner,
+                    resolve_triangle_seams=True,
+                )
+            )(
+                shape_data_a,
+                shape_data_b,
+                quat_a,
+                quat_b,
+                pos_a,
+                pos_b,
+                gap_sum,
+                shape_a,
+                shape_b,
+                margin_offset_a,
+                margin_offset_b,
+                data_provider,
+                reducer_data,
+                (tri_idx << 1) | 1,
             )
-            if wp.length_sq(pos_b - closest) < 1.0e-24 and normal_length_sq > 1.0e-24:
-                contact_normal = surface_normal / wp.sqrt(normal_length_sq)
-                contact_position = pos_b - 0.5 * sphere_radius * contact_normal
 
-            if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
-                contact_data = ContactData()
-                contact_data.contact_point_center = contact_position
-                contact_data.contact_normal_a_to_b = contact_normal
-                contact_data.contact_distance = contact_distance
-                contact_data.radius_eff_a = 0.0
-                contact_data.radius_eff_b = sphere_radius
-                contact_data.margin_a = margin_offset_a
-                contact_data.margin_b = margin_offset_b
-                contact_data.shape_a = shape_a
-                contact_data.shape_b = shape_b
-                contact_data.gap_sum = gap_sum
-                contact_data.sort_sub_key = (tri_idx << 1) | 1
-                write_contact_to_reducer(contact_data, reducer_data, -1)
-            continue
-
-        data_provider = AcceleratedSupportMapDataProvider()
-        data_provider.shape_support_data = shape_support_data
-        data_provider.support_neighbors = support_neighbors
-        data_provider.support_lut = support_lut
-        data_provider.support_vertex_offsets = support_vertex_offsets
-        if type_a == GeoType.HFIELD and wp.static(
-            create_heightfield_recovery(support_map_accelerated, write_contact_to_reducer)
-        )(
-            shape_data_a,
-            shape_data_b,
-            hfd,
-            heightfield_elevations,
-            X_ws_a,
-            pos_a,
-            pos_b,
-            quat_b,
-            triple,
-            heightfield_recovery[triangle_pair_indices[i]],
-            margin_offset_a,
-            margin_offset_b,
-            gap_sum,
-            data_provider,
-            reducer_data,
-        ):
-            continue
-        wp.static(
-            create_compute_gjk_mpr_contacts(
-                write_contact_to_reducer,
-                support_func=support_map_accelerated,
-                use_precomputed_center=True,
-                penetration_refiner=create_triangle_prism_penetration_refiner(support_map_accelerated),
-            )
-        )(
-            shape_data_a,
-            shape_data_b,
-            quat_a,
-            quat_b,
-            pos_a,
-            pos_b,
-            gap_sum,
-            shape_a,
-            shape_b,
-            margin_offset_a,
-            margin_offset_b,
-            data_provider,
-            reducer_data,
-            (tri_idx << 1) | 1,
-        )
+    return mesh_triangle_contacts_to_reducer_kernel

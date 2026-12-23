@@ -5,6 +5,24 @@
 
 from __future__ import annotations
 
+_MJCF_ACTUATOR_DEFAULT_TAGS = frozenset(
+    {
+        "adhesion",
+        "cylinder",
+        "damper",
+        "dcmotor",
+        "general",
+        "intvelocity",
+        "motor",
+        "muscle",
+        "orientation",
+        "pid",
+        "position",
+        "velocity",
+    }
+)
+"""Actuator elements recognized in MJCF default classes."""
+
 DEFAULT_LIMIT_SOLREF = (0.02, 1.0)
 """MuJoCo's implicit default joint-limit solref pair."""
 

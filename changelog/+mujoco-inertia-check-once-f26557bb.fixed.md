@@ -1,0 +1,1 @@
+Raise a `ValueError` naming the bodies when `SolverMuJoCo` is constructed for a model with non-finite body inertias. Non-finite off-diagonal entries previously reached the MuJoCo Warp model, and other non-finite inertias raised NumPy's `LinAlgError`, a `ValueError` subclass.

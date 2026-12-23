@@ -904,8 +904,12 @@ solvers = {
     "steel_colored": lambda model: newton.solvers.SolverSteel(
         model, solve_mode="colored", articulated_contact_response="propagation"
     ),
-    "mujoco_cpu": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)),
-    "mujoco_warp": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False)),
+    "mujoco_cpu": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_root_mode="weld")
+    ),
+    "mujoco_warp": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False, kinematic_root_mode="weld")
+    ),
     "mujoco_warp_mocap": requires(*MUJOCO_MODULES)(
         lambda model: newton.solvers.SolverMuJoCo(model, kinematic_root_mode="mocap")
     ),

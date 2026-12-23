@@ -1321,6 +1321,7 @@ class TestSparseMassMatrix(unittest.TestCase):
         drive_map = np.arange(2 * n, dtype=np.int32)
         drive_map[::3] = -1
         stiffness = rng.uniform(-0.1, 0.5, size=2 * n).astype(np.float32)
+        stiffness[1] = -0.1
         regularizer = np.full((2, n), armature, dtype=np.float32)
         mapping = np.array([1, 0], dtype=np.int32)
         for group, art in enumerate(mapping):
@@ -1334,7 +1335,7 @@ class TestSparseMassMatrix(unittest.TestCase):
         # Implicit drive term per DOF; DOFs without a drive or with a nonpositive term add nothing.
         drive_dof_K = np.zeros(2 * n, dtype=np.float32)
         if fused_drive:
-            drive_dof_K = np.where(drive_map >= 0, np.maximum(stiffness, 0.0), 0.0).astype(np.float32)
+            drive_dof_K = np.where(drive_map >= 0, stiffness, 0.0).astype(np.float32)
 
         def array(value, dtype):
             return wp.array(value, dtype=dtype, device=device)
@@ -2653,11 +2654,15 @@ class TestSteelSparseSolver(unittest.TestCase):
     def test_default_selects_sparse_factors_for_branched_articulations(self):
         """Select sparse factors for branched trees with point friction and keep dense factors for chains."""
         point = {"friction_anchor_beta": 0.0}
-        self.assertEqual(SolverSteel(_build_model(), **point)._sparse_mass_matrix_size, 9)
-        self.assertEqual(SolverSteel(_build_model(free_count=1), **point)._sparse_mass_matrix_size, 9)
-        self.assertIsNone(SolverSteel(_build_chain("cuda:0"), **point)._sparse_mass_matrix_size)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9)
+        self.assertEqual(
+            SolverSteel(_build_model(free_count=1), enable_joint_limits=False, **point)._sparse_mass_matrix_size, 9
+        )
+        self.assertIsNone(
+            SolverSteel(_build_chain("cuda:0"), enable_joint_limits=False, **point)._sparse_mass_matrix_size
+        )
         # Persistent friction patches, the default friction, take the sparse factors too.
-        self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
+        self.assertEqual(SolverSteel(_build_model(), enable_joint_limits=False)._sparse_mass_matrix_size, 9)
 
     def test_sparse_rows_past_the_32_bit_index_range_keep_dense_factors(self):
         """Keep dense factors when the sparse contact rows of all worlds would pass their 32-bit indices."""
@@ -2845,7 +2850,7 @@ class TestSteelSparseSelectionGuard(unittest.TestCase):
         builder.add_articulation([builder.add_joint_revolute(-1, link)])
         standalone = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         builder.add_joint_revolute(-1, standalone)
-        self.assertFalse(_model_has_bilateral_constraints(builder.finalize(device="cpu")))
+        self.assertFalse(_model_has_bilateral_constraints(builder.finalize(device="cpu", skip_validation_joints=True)))
 
     @unittest.skipUnless(wp.is_cuda_available(), "Sparse integrated solve requires CUDA")
     def test_y_tree_selects_sparse_factors(self):
