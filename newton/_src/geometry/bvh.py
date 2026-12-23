@@ -101,28 +101,23 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
     return center - extent, center + extent
 
 
-@wp.kernel(enable_backward=False)
-def mark_inactive_bvh_shapes(
-    variant_entries: wp.array[wp.int32],
-    flags_mask: wp.int32,
-    bvh_shape_enabled: wp.array[wp.uint32],
+@wp.func
+def query_sees_variant_row(
+    row: wp.int32,
+    query_flags: wp.int32,
     shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_opacity: wp.array[wp.float32],
-    query_shapes: wp.array[wp.uint32],
-):
-    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape with none of ``flags_mask``
-    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
-    entry = variant_entries[wp.tid()]
-    shape = bvh_shape_enabled[entry]
-    s = wp.int32(shape)
-    active = shape_variant_shape[s] >= 0
-    if active and flags_mask != 0:
-        flags = shape_flags[s]
-        if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
-            flags = flags & ~_SHAPE_FLAG_VISIBLE
-        active = (flags & flags_mask) != 0
-    query_shapes[entry] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+) -> wp.bool:
+    """Whether variant row ``row`` holds a shape with any of ``query_flags``, or any shape if they are zero."""
+    if shape_variant_shape[row] < 0:
+        return False
+    if query_flags == 0:
+        return True
+    flags = shape_flags[row]
+    if shape_opacity.shape[0] > 0 and shape_opacity[row] <= 0.0:
+        flags = flags & ~_SHAPE_FLAG_VISIBLE
+    return (flags & query_flags) != 0
 
 
 @wp.func
@@ -345,30 +340,6 @@ def launch_shape_bvh_bounds(
         ],
         device=model.device,
     )
-
-
-def launch_mark_inactive_bvh_shapes(model: Model) -> None:
-    """Mark the BVH entries of variant rows that each query skips now in ``model._bvh_query_shapes``."""
-    if not model._bvh_query_variants:
-        return
-    opacity = model.shape_opacity
-    if opacity is None:
-        opacity = wp.empty(0, dtype=wp.float32, device=model.device)
-    for name, (entries, flags) in model._bvh_query_variants.items():
-        wp.launch(
-            kernel=mark_inactive_bvh_shapes,
-            dim=len(entries),
-            inputs=[
-                entries,
-                flags,
-                model.bvh_shape_enabled,
-                model._shape_variant_shape,
-                model.shape_flags,
-                opacity,
-            ],
-            outputs=[model._bvh_query_shapes[name]],
-            device=model.device,
-        )
 
 
 def launch_particle_bvh_bounds(

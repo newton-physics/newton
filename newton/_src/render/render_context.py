@@ -12,6 +12,7 @@ import warp as wp
 
 from ..core import Axis
 from ..geometry import GeoType, Mesh
+from ..geometry.bvh import query_sees_variant_row
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
@@ -36,7 +37,10 @@ DEFAULT_AMBIENT_GROUND_COLOR = (0.05, 0.05, 0.06)
 @wp.kernel(enable_backward=False)
 def _gather_variant_render_data(
     row_shapes: wp.array[wp.int32],
+    query_flags: wp.int32,
     shape_variant_shape: wp.array[wp.int32],
+    shape_flags: wp.array[wp.int32],
+    shape_opacity: wp.array[wp.float32],
     variant_render_type: wp.array[wp.int32],
     variant_texture_ids: wp.array[wp.int32],
     variant_mesh_data_ids: wp.array[wp.int32],
@@ -48,7 +52,10 @@ def _gather_variant_render_data(
 ):
     shape = row_shapes[wp.tid()]
     variant_shape = shape_variant_shape[shape]
-    if variant_shape >= 0:
+    if not query_sees_variant_row(shape, query_flags, shape_variant_shape, shape_flags, shape_opacity):
+        # Rays miss shapes without a type.
+        shape_render_type[shape] = GeoType.NONE
+    else:
         shape_render_type[shape] = variant_render_type[variant_shape]
         shape_mesh_data_ids[shape] = variant_mesh_data_ids[variant_shape]
         if shape_texture_override.shape[0] > 0:
@@ -254,7 +261,8 @@ class RenderContext:
         return self._empty_triangle_colors
 
     def _gather_variant_render_data(self) -> None:
-        """Copy the render type, texture, and mesh data of the variant shape each variant row holds."""
+        """Copy the render type, texture, and mesh data of the variant shape each variant row holds, or clear the
+        type of rows that the camera does not see."""
         if self._variant_rows is None:
             return
         override = self._shape_texture_override
@@ -263,7 +271,10 @@ class RenderContext:
             dim=self._variant_rows.shape[0],
             inputs=[
                 self._variant_rows,
+                self.model._bvh_query_flags.get(self._shape_group, 0),
                 self.model._shape_variant_shape,
+                self.model.shape_flags,
+                self.model.shape_opacity,
                 self._variant_render_type,
                 self._variant_texture_ids,
                 self._variant_mesh_data_ids,

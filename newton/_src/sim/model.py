@@ -1261,10 +1261,9 @@ class Model:
         """Number of shapes included in the shape BVH."""
         self._bvh_query_shapes: dict[str | None, wp.array[wp.uint32]] = {}
         """Shape index of each :attr:`bvh_shapes` entry, or ``0xFFFFFFFF`` to skip it, by the shape group a query is
-        limited to, or ``None``: a copy of :attr:`bvh_shape_enabled` that skips the shapes outside the group and the
-        variant rows inactive at the last refit."""
-        self._bvh_query_variants: dict[str | None, tuple[wp.array[wp.int32], int]] = {}
-        """BVH entries of the variant rows of each query that has any, and the shape flags, if nonzero, a row needs any of."""
+        limited to, or ``None``: a copy of :attr:`bvh_shape_enabled` that skips the shapes outside the group."""
+        self._bvh_query_flags: dict[str | None, int] = {}
+        """Shape flags, if nonzero, that the shape a variant row holds needs any of, by query as in :attr:`_bvh_query_shapes`."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
@@ -2433,7 +2432,6 @@ class Model:
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_bvh_group_roots,
             compute_shape_local_bounds,
-            launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
         )
 
@@ -2475,8 +2473,7 @@ class Model:
             )
 
         # Variant rows get a BVH entry if any variant shape they can hold would, whatever the opacity of the
-        # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
-        variant_rows = self._variant_row_shapes.numpy() if self._has_variant_rows else np.zeros(0, dtype=np.int32)
+        # one they hold now; ray queries check that one with query_sees_variant_row().
         flags = self._query_shape_flags()
         # The BVH holds the shapes of every query.
         queries = {None: ((flags & int(shape_flags)) != 0, int(shape_flags))}
@@ -2490,17 +2487,13 @@ class Model:
         self.bvh_shape_count_enabled = len(shapes)
         self.bvh_shape_world_transforms = wp.zeros(shape_count, dtype=wp.transformf, device=device)
 
-        # Each query skips the BVH entries of other shapes; refits update those of its variant rows, by its flags.
-        is_variant = np.isin(shapes, variant_rows)
+        # Each query skips the BVH entries of other shapes.
         self._bvh_query_shapes = {}
-        self._bvh_query_variants = {}
+        self._bvh_query_flags = {}
         for name, (members, query_flags) in queries.items():
-            is_member = members[shapes]
-            query_shapes = np.where(is_member, shapes, 0xFFFFFFFF).astype(np.uint32)
+            query_shapes = np.where(members[shapes], shapes, 0xFFFFFFFF).astype(np.uint32)
             self._bvh_query_shapes[name] = wp.array(query_shapes, dtype=wp.uint32, device=device)
-            entries = np.flatnonzero(is_member & is_variant).astype(np.int32)
-            if len(entries):
-                self._bvh_query_variants[name] = (wp.array(entries, dtype=wp.int32, device=device), query_flags)
+            self._bvh_query_flags[name] = query_flags
 
         if self.bvh_shape_count_enabled == 0:
             # drop any BVH from a previous build, it would index stale shapes
@@ -2522,7 +2515,6 @@ class Model:
             inputs=[self.bvh_shapes.id, self.bvh_shapes_group_roots],
             device=device,
         )
-        launch_mark_inactive_bvh_shapes(self)
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
         """Refit the shape BVH stored on this model for the current state.
@@ -2557,7 +2549,6 @@ class Model:
             raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
 
         from ..geometry.bvh import (  # noqa: PLC0415
-            launch_mark_inactive_bvh_shapes,
             launch_shape_bvh_bounds,
         )
 
@@ -2570,7 +2561,6 @@ class Model:
 
         launch_shape_bvh_bounds(self, state, self.bvh_shapes.lowers, self.bvh_shapes.uppers)
         self.bvh_shapes.refit()
-        launch_mark_inactive_bvh_shapes(self)
 
     def _shape_group(self, name: str) -> ShapeGroup:
         """Shape group ``name``."""
@@ -3073,7 +3063,8 @@ class Model:
         derived from it in :meth:`ModelBuilder.finalize`, flags, color, materials, and shape custom
         attributes. Rows the variant does not use are emptied: their collision and visibility flags
         are cleared, so they neither collide in :class:`~newton.CollisionPipeline` nor render, and
-        sensors and ray casts skip them after the next :meth:`bvh_refit_shapes`. The body's mass,
+        sensors and ray casts skip them. Call :meth:`bvh_refit_shapes` before sensors and ray casts
+        query the new geometry. The body's mass,
         center of mass, and inertia, including their inverses, become those of the body as built
         plus the variant. Edits to the copied arrays, such as :attr:`shape_scale` or materials,
         last until the next selection, so apply randomization after selecting.

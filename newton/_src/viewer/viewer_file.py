@@ -575,7 +575,7 @@ _MODEL_BVH_RECORDING_DEFAULTS = {
     "bvh_shape_bounds": None,
     "bvh_shape_world_transforms": None,
     "_bvh_query_shapes": {},
-    "_bvh_query_variants": {},
+    "_bvh_query_flags": {},
     "bvh_particles": None,
     "bvh_particles_group_roots": None,
 }

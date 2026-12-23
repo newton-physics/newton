@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 import warp as wp
 
 from ..core import MAXVAL
-from .bvh import BVH_SHAPE_INACTIVE
+from .bvh import BVH_SHAPE_INACTIVE, query_sees_variant_row
 from .types import GeoType
 
 if TYPE_CHECKING:
@@ -1064,12 +1064,18 @@ def intersect_ray(
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
     has_ray_count = ray_count is not None
+    has_variant_rows = model._has_variant_rows
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
         bvh_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         bvh_shape_enabled: wp.array[wp.uint32],
+        query_flags: wp.int32,
+        shape_variant_row: wp.array[wp.bool],
+        shape_variant_shape: wp.array[wp.int32],
+        shape_flags: wp.array[wp.int32],
+        shape_opacity: wp.array[wp.float32],
         shape_transform_world: wp.array[wp.transform],
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
@@ -1108,6 +1114,11 @@ def intersect_ray(
             while wp.bvh_query_next(query, bvh_shape_id, min_dist):
                 if bvh_shape_enabled[bvh_shape_id] != BVH_SHAPE_INACTIVE:
                     shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
+                    if wp.static(has_variant_rows):
+                        if shape_variant_row[shape_id] and not query_sees_variant_row(
+                            shape_id, query_flags, shape_variant_shape, shape_flags, shape_opacity
+                        ):
+                            continue
                     geom_type = shape_type[shape_id]
 
                     if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
@@ -1154,6 +1165,11 @@ def intersect_ray(
             model.bvh_shapes.id,
             model.bvh_shapes_group_roots,
             query_shapes,
+            model._bvh_query_flags[shape_group],
+            model._shape_variant_row,
+            model._shape_variant_shape,
+            model.shape_flags,
+            model.shape_opacity,
             model.bvh_shape_world_transforms,
             model.shape_type,
             model.shape_scale,
