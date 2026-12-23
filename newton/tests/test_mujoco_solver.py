@@ -18610,6 +18610,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
         np.testing.assert_allclose(imu.accelerometer.numpy()[0], (0.0, 0.0, 9.81), atol=1.0e-4)
 
 
+@requires(*MUJOCO_MODULES)
 class TestMJCFPGSSolverOption(unittest.TestCase):
     def test_add_mjcf_accepts_pgs_solver(self):
         xml = """<mujoco>
