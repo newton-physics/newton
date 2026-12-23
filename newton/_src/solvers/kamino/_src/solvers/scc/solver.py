@@ -112,6 +112,7 @@ class SCCSolver:
         config: list[SCCSolver.Config] | SCCSolver.Config | None = None,
         warmstart: WarmStartMode = WarmStartMode.NONE,
         collect_info: bool = False,
+        deterministic: bool = False,
     ):
         """Initialize an SCC solver and optionally allocate it for a model.
 
@@ -130,6 +131,7 @@ class SCCSolver:
         self._config: list[SCCSolver.Config] = []
         self._warmstart: WarmStartMode = WarmStartMode.NONE
         self._collect_info: bool = False
+        self._deterministic: bool = False
         self._size: SizeKamino | None = None
         self._data: SCCData | None = None
         self._bilateral_solver: LLTBlockedSolver | LLTBlockedRCMSolver | LDLBlockSparseSolver | None = None
@@ -164,6 +166,7 @@ class SCCSolver:
                 config=config,
                 warmstart=warmstart,
                 collect_info=collect_info,
+                deterministic=deterministic,
             )
 
     @property
@@ -231,6 +234,7 @@ class SCCSolver:
         config: list[SCCSolver.Config] | SCCSolver.Config | None = None,
         warmstart: WarmStartMode = WarmStartMode.NONE,
         collect_info: bool = False,
+        deterministic: bool = False,
     ):
         """Allocate solver data and precompute model-dependent topology.
 
@@ -250,6 +254,7 @@ class SCCSolver:
 
         self._size = model.size
         self._device = model.device
+        self._deterministic = bool(deterministic)
         self._num_joints = model.size.sum_of_num_joints
         self._bounded_topology_inputs = [
             model.joints.wid,
@@ -315,6 +320,7 @@ class SCCSolver:
             all_worlds_mask=self._all_worlds_mask,
             should_solve_bilateral_after_block=self._should_solve_bilateral_after_block,
             set_bilateral_active_dim=self._set_bilateral_active_dim,
+            deterministic=self._deterministic,
         )
         self._limits = limits
         self.set_contacts(contacts)
@@ -683,6 +689,7 @@ class SCCSolver:
                 state.inequality_color_starts,
                 self._data.config,
                 wp.bool(enable_adaptive),
+                self._deterministic,
                 self._data.status,
                 state.scratch,
                 state.v_aug,

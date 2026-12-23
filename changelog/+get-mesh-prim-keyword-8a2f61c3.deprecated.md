@@ -1,0 +1,1 @@
+Deprecate the `prim` keyword of `newton.usd.get_mesh()` and `Mesh.create_from_usd()`, an alias of `source` kept since `source` replaced it. Replace `prim=` with `source=` or pass the prim positionally; the old keyword still works and emits a `NewtonDeprecationWarning`.

@@ -3362,6 +3362,24 @@ def update_joint_transforms_kernel(
 
 
 @wp.kernel
+def update_jointless_body_transforms_kernel(
+    mjc_body_ids: wp.array[wp.int32],
+    body_to_newton_jnt: wp.array2d[wp.int32],
+    newton_joint_X_p: wp.array[wp.transform],
+    newton_joint_X_c: wp.array[wp.transform],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+):
+    """Update relative poses of bodies that have no MuJoCo joint."""
+    world, idx = wp.tid()
+    joint = body_to_newton_jnt[world, idx]
+    tf = newton_joint_X_p[joint] * wp.transform_inverse(newton_joint_X_c[joint])
+    mjc_body = mjc_body_ids[idx]
+    body_pos[world, mjc_body] = tf.p
+    body_quat[world, mjc_body] = quat_xyzw_to_wxyz(tf.q)
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],
@@ -3518,7 +3536,7 @@ def update_site_properties_kernel(
     site_to_shape: wp.array2d[wp.int32],
     site_pos: wp.array2d[wp.vec3],
     site_quat: wp.array2d[wp.quat],
-    site_size: wp.array[wp.vec3],
+    site_size: wp.array2d[wp.vec3],
 ):
     """Update MuJoCo site poses and sizes from Newton shape properties."""
     world, site = wp.tid()
@@ -3530,26 +3548,23 @@ def update_site_properties_kernel(
     site_pos[world, site] = tf.p
     site_quat[world, site] = quat_xyzw_to_wxyz(tf.q)
 
-    # site_size has no world dimension in mujoco_warp, so world 0 is the
-    # source of truth; per-world site sizes are not representable.
-    if world == 0:
-        scale = shape_scale[shape]
-        # Mirror export: fill zero components with the first positive one.
-        nonzero = 0.0
-        if scale[0] > 0.0:
-            nonzero = scale[0]
-        elif scale[1] > 0.0:
-            nonzero = scale[1]
-        elif scale[2] > 0.0:
-            nonzero = scale[2]
-        if nonzero > 0.0:
-            site_size[site] = wp.vec3(
-                wp.where(scale[0] == 0.0, nonzero, scale[0]),
-                wp.where(scale[1] == 0.0, nonzero, scale[1]),
-                wp.where(scale[2] == 0.0, nonzero, scale[2]),
-            )
-        else:
-            site_size[site] = wp.vec3(0.01, 0.01, 0.01)
+    scale = shape_scale[shape]
+    # Mirror export: fill zero components with the first positive one.
+    nonzero = 0.0
+    if scale[0] > 0.0:
+        nonzero = scale[0]
+    elif scale[1] > 0.0:
+        nonzero = scale[1]
+    elif scale[2] > 0.0:
+        nonzero = scale[2]
+    if nonzero > 0.0:
+        site_size[world, site] = wp.vec3(
+            wp.where(scale[0] == 0.0, nonzero, scale[0]),
+            wp.where(scale[1] == 0.0, nonzero, scale[1]),
+            wp.where(scale[2] == 0.0, nonzero, scale[2]),
+        )
+    else:
+        site_size[world, site] = wp.vec3(0.01, 0.01, 0.01)
 
 
 @wp.kernel
@@ -4765,6 +4780,37 @@ def convert_warp_particles_to_mj_func(
     for k in range(3):
         qpos[world, qa + k] = x[k]
         qvel[world, va + k] = v[k]
+
+
+@wp.kernel(enable_backward=False)
+def solver_residual_kernel(
+    nv: int,
+    M_rowadr: wp.array[wp.int32],  # [nv]
+    M_rownnz: wp.array[wp.int32],  # [nv]
+    M: wp.array2d[wp.float32],  # [nworld, nC], MuJoCo Warp sparse mass matrix
+    M_qacc: wp.array2d[wp.float32],  # [nworld, nv], M qacc
+    qfrc_smooth: wp.array2d[wp.float32],  # [nworld, nv]
+    qfrc_constraint: wp.array2d[wp.float32],  # [nworld, nv]
+    # Output
+    residual_out: wp.array[wp.float32],  # [nworld]
+):
+    """Write ``|M qacc - qfrc_smooth - qfrc_constraint| / trace(M)`` per world.
+
+    This is the gradient norm of MuJoCo's constraint-solver cost at the returned ``qacc``, scaled as MuJoCo's own
+    termination test does. ``qfrc_smooth`` is used instead of ``M qacc_smooth`` because MuJoCo Warp does not compute
+    ``qacc_smooth`` when it solves with a warm start. Non-finite values report infinity.
+    """
+    worldid = wp.tid()
+    sum_sq = float(0.0)
+    trace = float(0.0)
+    for i in range(nv):
+        r = M_qacc[worldid, i] - qfrc_smooth[worldid, i] - qfrc_constraint[worldid, i]
+        sum_sq += r * r
+        trace += M[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    value = wp.sqrt(sum_sq) / wp.max(1.0e-15, trace)
+    if not wp.isfinite(value):
+        value = wp.inf
+    residual_out[worldid] = value
 
 
 @wp.kernel(enable_backward=False)

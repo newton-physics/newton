@@ -287,6 +287,15 @@ The first release deliberately supports a narrow, predictable set of inputs:
   units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
   density volume, collision radius, and any stiffness derived from the isotropic material.
 
+  Volumes author no contact radius, so simulation TetMeshes use a
+  Newton-specific 0.5 mm radius fallback (``0.0005 / metersPerUnit`` in stage units) when
+  ``ModelBuilder.default_particle_radius`` has its stock value. This is Newton's fallback,
+  not a volume-radius default from the proposal. To use a different radius, set
+  :attr:`newton.ModelBuilder.default_particle_radius` to a non-stock value before ``add_usd()``
+  (the stock 0.1 always selects the fallback) or overwrite
+  :attr:`newton.ModelBuilder.particle_radius` over the soft body's particle range afterward.
+  Bare TetMeshes without the simulation API continue to use the builder default directly.
+
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
   compatibility extension outside the proposal range. Values at or outside ``[-1, 1]`` and
@@ -1083,7 +1092,7 @@ The table below shows MuJoCo attribute remapping examples, including both direct
      - Revolute and prismatic joints: larger magnitude of the range. Ignored when ``mjc:actuatorfrclimited`` is ``"false"``, or ``"auto"`` with an empty range. A smaller drive ``maxForce`` takes precedence.
    * - ``mjc:margin``
      - ``margin``
-     - Direct mapping (identity under MuJoCo 3.9+). Pass ``legacy_margin_gap=True`` to :meth:`~newton.ModelBuilder.add_usd` for the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation.
+     - Direct mapping (identity under MuJoCo 3.9+). The deprecated ``legacy_margin_gap=True`` of :meth:`~newton.ModelBuilder.add_usd` restores the pre-3.9 ``margin = mjc:margin - mjc:gap`` translation. Instead, subtract ``mjc:gap`` from each ``mjc:margin`` that sets the shape margin; ``newton:contactMargin`` and unauthored margins are unaffected.
    * - ``mjc:gap``
      - ``gap``
      - Direct mapping

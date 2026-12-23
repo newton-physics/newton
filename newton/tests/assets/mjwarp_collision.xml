@@ -1,0 +1,126 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Adapted from MuJoCo Warp at revision d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a.
+     Upstream copyright (c) 2025 The Newton Developers.
+     https://github.com/google-deepmind/mujoco_warp/tree/d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a/mujoco_warp/_src
+     Case-level source attributes override the test named on the suite. GJK case names omit the test_ prefix.
+     A count is specified where the Newton manifold size is part of the assertion.
+     A hull attribute selects Newton convex-mesh dispatch. A depth check allows different witness normals. -->
+<collision_cases>
+  <suite name="driver" source="collision_driver_test.py::CollisionTest.test_collision">
+    <case name="hfield_mesh" check="depth" source="test_hfield_collision">
+      <mujoco>
+        <asset>
+          <hfield name="terrain" nrow="3" ncol="3" size="1 1 0.1 0.1" />
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="terrain" pos="0 0 0" />
+          <body pos=".0 .0 .15">
+            <freejoint />
+            <geom type="mesh" mesh="box" size=".1 .1 .1" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="tilted_box_mesh_margin_multiccd" count="2" source="test_tilted_box_mesh_margin_multiccd">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="floor" vertex="-1 -1 -0.1 1 -1 -0.1 1 1 -0.1 -1 1 -0.1 -1 -1 0.0 1 -1 0.0 1 1 0.0 -1 1 0.0" />
+        </asset>
+        <worldbody>
+          <geom name="floor" type="mesh" mesh="floor" margin="0.05" />
+          <body pos="0 0 0.13" euler="5 0 0">
+            <freejoint />
+            <geom name="box" type="box" size="0.1 0.1 0.1" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_multiccd_margin_2.05" count="4" source="test_mesh_mesh_multiccd_margin" hull="true" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="m1" type="mesh" mesh="box" margin="0.05" />
+          </body>
+          <body pos="0 0 2.05">
+            <freejoint />
+            <geom name="m2" type="mesh" mesh="box" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_multiccd_margin_1.95" count="4" source="test_mesh_mesh_multiccd_margin" hull="true" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="m1" type="mesh" mesh="box" margin="0.05" />
+          </body>
+          <body pos="0 0 1.95">
+            <freejoint />
+            <geom name="m2" type="mesh" mesh="box" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_mesh_multiccd_clipped" count="2" source="test_capsule_mesh_multiccd" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 1.4">
+            <freejoint />
+            <geom type="capsule" size=".5 2" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+  </suite>
+  <suite name="gjk" source="collision_gjk_test.py::GJKTest">
+    <!-- Keep triangle-mesh dispatch here. Newton's convex path selects an axial witness for this symmetric overlap. -->
+    <case name="mesh_mesh_initial_guess" check="depth">
+      <mujoco>
+        <asset>
+          <mesh name="octahedron" vertex=".125 0 0 -.125 0 0 0 .25 0 0 -.25 0 0 0 .375 0 0 -.375" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="octahedron" />
+          <body>
+            <freejoint />
+            <geom type="mesh" mesh="octahedron" pos=".125 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_box_side_witness" count="2" check="side_witness">
+      <mujoco>
+        <worldbody>
+          <geom type="cylinder" size=".05 .12" />
+          <body>
+            <freejoint />
+            <geom type="box" size=".5 .5 .5" pos="-0.5415780544281006 -0.02145402319729328 0.49598589539527893" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+  </suite>
+</collision_cases>

@@ -1,0 +1,1 @@
+Add `ModelBuilder.CustomAttribute` callbacks `merge_handler`, `collapse_fixed_joints_handler`, and `loop_joint_resolver`, plus the `preserve_referenced_bodies` flag, so code that owns an attribute can fix up its rows when builders are merged or fixed joints are collapsed.

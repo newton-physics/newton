@@ -973,22 +973,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     sparse-grid capacity failures.
 
     [1] https://doi.org/10.1145/2897824.2925877
-
-    Args:
-        model: The model to simulate.
-        config: Solver configuration. See :class:`SolverImplicitMPM.Config`.
-        temporary_store: Optional Warp FEM temporary store for reusing scratch
-            allocations across steps.
-        verbose: If True, enable verbose solver output. If False, suppress details. If None, enable verbose output when
-            ``wp.config.log_level`` is configured for debug logging.
-        enable_timers: Enable per-section wall-clock timings. This must be
-            ``False`` when :meth:`step` is recorded in an outer graph
-            because section timers synchronize the device.
-
-    Raises:
-        ValueError: If an isolated multi-world model contains global MPM
-            particles, particle world IDs outside ``[-1, model.world_count)``,
-            or particles that are not stored contiguously by world.
     """
 
     @_deprecate_config_positional_arguments
@@ -1849,15 +1833,46 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         model: newton.Model,
         config: Config,
         *,
+        deterministic: wp.DeterministicMode | None = None,
         temporary_store: fem.TemporaryStore | None = None,
         verbose: bool | None = None,
         enable_timers: bool = False,
     ):
+        """Initialize the implicit MPM solver.
+
+        Args:
+            model: The model to simulate.
+            config: Solver configuration. See :class:`SolverImplicitMPM.Config`.
+            deterministic: Use :attr:`warp.DeterministicMode.RUN_TO_RUN` for
+                repeatable GIMP transfers, grid volume and proxy forces on the
+                same GPU architecture. Defaults to ``wp.config.deterministic``.
+                Q1 strain with B2 or B3 velocity needs more Gauss-Seidel colors
+                in deterministic mode, which can increase step time.
+            temporary_store: Optional Warp FEM temporary store for reusing
+                scratch allocations across steps.
+            verbose: If True, enable verbose solver output. If False, suppress
+                details. If None, enable verbose output when
+                ``wp.config.log_level`` is configured for debug logging.
+            enable_timers: Enable per-section wall-clock timings. This must be
+                ``False`` when :meth:`step` is recorded in an outer graph
+                because section timers synchronize the device.
+
+        Raises:
+            ValueError: If an isolated multi-world model contains global MPM
+                particles, particle world IDs outside ``[-1, model.world_count)``,
+                or particles that are not stored contiguously by world.
+        """
         super().__init__(model)
         self._raise_if_kinematic_particles()
         if model._has_body_variants:
             # The collider merges every particle-colliding shape of a body at setup.
             raise NotImplementedError("SolverImplicitMPM does not support body variants.")
+
+        self._deterministic = wp.config.deterministic if deterministic is None else deterministic
+        # Specialize only the proxy scatters, without changing shared Warp module options.
+        self._proxy_kernel = fem.cache.dynamic_kernel(
+            suffix="", kernel_options={"enable_backward": False, "deterministic": self._deterministic}
+        )
 
         self._initial_particle_count = int(model.particle_count)
         self._initial_world_count = int(model.world_count)
@@ -2284,7 +2299,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 "Construct a new solver for a model with a different particle count."
             )
 
-    def _validate_reset_inputs(self, state: newton.State) -> None:
+    def _validate_reset_inputs(self, state: newton.State, masked: bool) -> None:
         if state is None:
             raise ValueError("'state' argument is required.")
 
@@ -2329,11 +2344,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 device=device,
             )
 
-        if self.model.body_count > 0:
+        collider_body_world = self._mpm_model.collider_body_world
+        collider_body_count = 0 if collider_body_world is None else collider_body_world.shape[0]
+        # Without poses, reset drops all collider history, which only a full reset may do.
+        requires_body_q = self.model.body_count > 0 or (masked and collider_body_count > 0)
+        if requires_body_q or state.body_q is not None:
             self._validate_reset_array(
                 state.body_q,
                 name="body_q",
-                shape=(self.model.body_count,),
+                shape=(collider_body_count,),
                 dtype=wp.transform,
                 device=device,
             )
@@ -2499,10 +2518,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         When present, the final mask entry selects
         global particle-backed history and collider poses whose world index is
-        ``-1``.
+        ``-1``. External collider models on shared grids use this global entry
+        because their world indices need not match the solver model.
 
         Args:
-            state: Simulation state whose MPM history is modified in place.
+            state: Simulation state whose MPM history is modified in place. Its
+                body poses must match the body array of the configured collider model.
             world_mask: Optional one-dimensional Warp boolean mask on the
                 model device with shape ``(model.world_count + 1,)``. The final
                 entry selects global objects whose world index is ``-1``. If
@@ -2514,7 +2535,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             flags: Optional state bitmask. If ``None``, reset all particle
                 history.
         """
-        self._validate_reset_inputs(state)
+        self._validate_reset_inputs(state, masked=world_mask is not None)
         world_mask = self._normalize_reset_world_mask(world_mask)
 
         reset_partitions = self._validate_reset_warmstart_fields(world_mask)
@@ -2565,7 +2586,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             self._last_step_data.save_collider_current_position(
                 state.body_q,
-                body_world=self.model.body_world,
+                body_world=self._mpm_model.collider_body_world,
                 world_mask=world_mask,
                 world_count=self._initial_world_count,
             )
@@ -2840,7 +2861,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             return
 
         wp.launch(
-            _harvest_mpm_proxy_wrenches_kernel,
+            self._proxy_kernel(_harvest_mpm_proxy_wrenches_kernel),
             dim=min(body_local_to_proxy_global.shape[0], self._proxy_body_impulse.shape[0]),
             inputs=[
                 float(dt),
@@ -2924,7 +2945,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         step_impulse = self._proxy_body_step_impulse
         step_impulse.zero_()
         wp.launch(
-            _sum_mpm_proxy_body_impulses_kernel,
+            self._proxy_kernel(_sum_mpm_proxy_body_impulses_kernel),
             dim=state_out.collider_ids.shape[0],
             inputs=[
                 -(self._mpm_model.voxel_size**3),
@@ -3042,7 +3063,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             return
 
         wp.launch(
-            _harvest_mpm_proxy_particle_forces_kernel,
+            self._proxy_kernel(_harvest_mpm_proxy_particle_forces_kernel),
             dim=collider_ids.shape[0],
             inputs=[
                 float(dt),
@@ -4725,7 +4746,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     )
                     cell_values.zero_()
                     wp.launch(
-                        make_grid_volume_kernel(grid),
+                        make_grid_volume_kernel(grid, self._deterministic),
                         dim=particle_count,
                         inputs=[
                             grid.cell_arg_value(device),
@@ -5151,6 +5172,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             fem.interpolate(
                 update_particle_strains,
                 at=pic,
+                kernel_options={"deterministic": self._deterministic} if self.gimp else None,
                 values={
                     "dt": dt,
                     "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
@@ -5195,6 +5217,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             fem.interpolate(
                 advect_particles,
                 at=pic,
+                kernel_options={"deterministic": self._deterministic} if self.gimp else None,
                 values={
                     "particle_density": mpm_model.particle_density,
                     "particle_flags": mpm_model.particle_flags,
@@ -5550,10 +5573,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     dest=last_step_data.ws_stress_field,
                 )
 
+    def _q1_color_spacing(self) -> int:
+        if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED:
+            return 3
+        # Continuous Q1 strain spans two cells. Separate same-color velocity
+        # stencils so the order of GS updates cannot affect the result.
+        return int(np.round(np.cbrt(self._scratchpad.velocity_nodes_per_element))) + 1
+
     def _max_colors(self):
         if not self.coloring:
             return 0
-        return 27 if self.strain_basis == "Q1" else self._scratchpad.velocity_nodes_per_element
+        if self.strain_basis == "Q1":
+            return self._q1_color_spacing() ** 3
+        return self._scratchpad.velocity_nodes_per_element
 
     def _compute_coloring(
         self,
@@ -5614,7 +5646,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         elif self.strain_basis == "Q1":
             nodes_per_color_element = 1
-            stencil_size = 3
+            stencil_size = self._q1_color_spacing()
             node_env_offsets = None
             env_offsets = None
             if isinstance(grid, fem.Nanogrid):
@@ -5771,7 +5803,6 @@ def _rewind_mpm_proxy_particles_kernel(
     particle_qd[local_particle] = particle_qd[local_particle] - delta_v
 
 
-@wp.kernel(enable_backward=False)
 def _harvest_mpm_proxy_particle_forces_kernel(
     dt: float,
     collider_ids: wp.array[int],
@@ -5955,7 +5986,6 @@ def _select_mpm_backward_collider_motion_kernel(
             out_body_q_prev[body] = body_q[body]
 
 
-@wp.kernel(enable_backward=False)
 def _sum_mpm_proxy_body_impulses_kernel(
     impulse_scale: float,
     collider_ids: wp.array[int],
@@ -6012,7 +6042,6 @@ def _apply_mpm_proxy_body_impulses_kernel(
     body_qd_out[body] = qd
 
 
-@wp.kernel(enable_backward=False)
 def _harvest_mpm_proxy_wrenches_kernel(
     dt: float,
     body_local_to_proxy_global: wp.array[int],
