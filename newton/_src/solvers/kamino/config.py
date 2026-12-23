@@ -7,6 +7,7 @@ Defines configurations for :class:`SolverKamino`.
 
 from __future__ import annotations
 
+import copy
 import math
 import warnings
 from collections.abc import Callable, Mapping
@@ -148,6 +149,15 @@ def _model_max_solver_iterations(model: Model) -> int | None:
 def _config_fields(cfg: Any) -> dict[str, Any]:
     """Return the constructor arguments that reproduce a config dataclass."""
     return {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.init}
+
+
+def _copy_settings(value: Any) -> Any:
+    """Copy a config or a mapping of field values with its nested values, turning any mapping into a ``dict``."""
+    if isinstance(value, Mapping):
+        return {name: _copy_settings(item) for name, item in value.items()}
+    if is_dataclass(value):
+        return replace(value, **_copy_settings(_config_fields(value)))
+    return copy.deepcopy(value)
 
 
 def _layer_settings(config_cls: type, *layers: Mapping[str, Any]) -> Any:

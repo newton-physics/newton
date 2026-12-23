@@ -6,6 +6,7 @@
 import math
 import unittest
 import warnings
+from types import MappingProxyType
 
 import newton
 from newton._src.solvers.kamino.config import (
@@ -348,6 +349,32 @@ class TestKaminoUsdConfig(unittest.TestCase):
         for overrides in ({}, {"scc": {"apgd": {"max_backtracks": 3}}}):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "max_iterations"):
                 SolverKamino.Config.from_model(model, **overrides)
+
+    def test_accepts_read_only_mappings(self):
+        """Accept any mapping of fields, including nested ones and those held by a config instance."""
+        model = self._model(self._stage(schemas='(prepend apiSchemas = ["NewtonKaminoSccSceneAPI"])'))
+        scc = MappingProxyType({"apgd": MappingProxyType({"max_iterations": 5})})
+        self.assertEqual(SolverKamino.Config.from_model(model, scc=scc).scc.apgd.max_iterations, 5)
+
+        replacement = SCCSolverConfig(bilateral_solver_kwargs=MappingProxyType({"block_size": 16}))
+        config = SolverKamino.Config.from_model(model, scc=replacement)
+        self.assertEqual(config.scc.bilateral_solver_kwargs, {"block_size": 16})
+
+    def test_keyword_overrides_invalid_authored_iteration_budget(self):
+        """Apply the shared iteration budget to every solver, but reject it only for the selected one."""
+        fields = {"padmm": "max_iterations", "scc": "max_alternating_iterations", "lox": "max_iterations"}
+        config = SolverKamino.Config.from_model(self._model(self._stage("uniform int newton:maxSolverIterations = 7")))
+        for solver, name in fields.items():
+            self.assertEqual(getattr(getattr(config, solver), name), 7)
+
+        model = self._model(self._stage("uniform int newton:maxSolverIterations = 0"))
+        for solver, name in fields.items():
+            with self.subTest(solver=solver):
+                with self.assertWarnsRegex(newton.NewtonWarning, rf"{solver}.{name} \(authored 0, keyword 5\)"):
+                    config = SolverKamino.Config.from_model(model, dynamics_solver=solver, **{solver: {name: 5}})
+                self.assertEqual(getattr(getattr(config, solver), name), 5)
+                with self.assertRaisesRegex(ValueError, "iterations: 0"):
+                    SolverKamino.Config.from_model(model, dynamics_solver=solver)
 
     def test_override_warning_compares_integers_exactly(self):
         """Report integer overrides that lie within the float32 tolerance of the authored value."""

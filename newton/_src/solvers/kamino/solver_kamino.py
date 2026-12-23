@@ -8,7 +8,6 @@ simulating constrained multi-body systems for arbitrary mechanical assemblies.
 
 from __future__ import annotations
 
-import copy
 import logging
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -590,9 +589,9 @@ class SolverKamino(SolverBase, CouplingInterface):
                 if value is None:
                     overrides[name] = {}
                 elif isinstance(value, Mapping):
-                    overrides[name] = copy.deepcopy(value)
+                    overrides[name] = config._copy_settings(value)
                 elif isinstance(value, config_cls):
-                    replacements[name] = copy.deepcopy(value)
+                    replacements[name] = config._copy_settings(value)
                     overrides[name] = config._config_fields(value)
                 else:
                     raise TypeError(
@@ -638,9 +637,16 @@ class SolverKamino(SolverBase, CouplingInterface):
                         stacklevel=external_stacklevel(),
                     )
 
+            # All solvers share the authored iteration budget. An invalid one counts only for the selected solver,
+            # so that overriding it there is enough.
+            inactive = {"padmm", "scc", "lox"} - {cfg.dynamics_solver}
+            for name in inactive:
+                budget = "max_alternating_iterations" if name == "scc" else "max_iterations"
+                if scene[name].get(budget) == 0:
+                    del scene[name][budget]
+
             # Report the overridden settings, except those of the dynamics solvers that are not used.
             # TODO: Remove in Newton 1.11.
-            inactive = {"padmm", "scc", "lox"} - {cfg.dynamics_solver}
             authored = {name: group for name, group in scene.items() if name not in inactive}
             if solver_requested:
                 authored["dynamics_solver"] = config._model_scene_setting(model, "dynamics_solver")
