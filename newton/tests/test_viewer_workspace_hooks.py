@@ -329,7 +329,7 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         ws._example_stats = (0, 0, 0)
         ws._example_query = None
         ws._example_last_current = None
-        ws._example_current_revealed = False
+        ws._example_revealed_key = None
 
         ws._rebuild_example_rows({"basic": [("pendulum", "newton.examples.basic.example_basic_pendulum")]})
         self.assertNotIn("robot", ws._example_expanded)
@@ -343,6 +343,38 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         ws._example_expanded.discard("robot")
         ws._rebuild_example_rows(catalog)
         self.assertNotIn("robot", ws._example_expanded)
+
+    def test_example_browser_reveals_current_program_when_its_category_changes(self):
+        """Reveal the current program's folders again when a new catalog moves it to another category."""
+        viewer = _make_stub_viewer()
+        gui = _make_stub_gui(viewer, workspace_enabled=True)
+        path = "custom.programs.arm"
+        viewer.configure_example_browser({"Robots/Arms": [("arm", path)]}, lambda _m: None, current=path)
+
+        ws = ViewerWorkspace.__new__(ViewerWorkspace)
+        ws.gui = gui
+        ws.example_search = ""
+        ws._example_expanded = set()
+        ws._example_rows = []
+        ws._example_all_folders = ()
+        ws._example_stats = (0, 0, 0)
+        ws._example_query = None
+        ws._example_last_current = None
+        ws._example_revealed_key = None
+
+        ws._rebuild_example_rows({"Robots/Arms": [("arm", path)]})
+        self.assertIn("Robots/Arms", ws._example_expanded)
+
+        moved = {"Tools/Arms": [("arm", path)]}
+        viewer.configure_example_browser(moved, lambda _m: None)
+        ws._rebuild_example_rows(moved)
+        self.assertIn("Tools", ws._example_expanded)
+        self.assertIn("Tools/Arms", ws._example_expanded)
+
+        # A collapsed folder stays collapsed while the ancestors are unchanged.
+        ws._example_expanded.discard("Tools/Arms")
+        ws._rebuild_example_rows(moved)
+        self.assertNotIn("Tools/Arms", ws._example_expanded)
 
 
 if __name__ == "__main__":

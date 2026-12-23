@@ -178,7 +178,7 @@ class ViewerWorkspace:
         self._example_query = None
         self._example_expanded: set[str] = set()
         self._example_last_current: str | None = None
-        self._example_current_revealed = False
+        self._example_revealed_key: tuple[str | None, tuple[str, ...]] | None = None
         self._example_all_folders: tuple[str, ...] = ()
         self._example_stats: tuple[int, int, int] = (0, 0, 0)
         self.left_width = 280.0
@@ -1378,12 +1378,15 @@ class ViewerWorkspace:
 
         if current != self._example_last_current:
             self._example_last_current = current
-            self._example_current_revealed = False
+            self._example_revealed_key = None
         # Reveal the current program once it is in the catalog, including when a
         # later catalog first lists it; do not reopen folders the user collapsed.
-        if current_ancestors and not self._example_current_revealed:
+        # Keyed by the current program and its ancestor folders, so a replacement
+        # catalog that lists the same current under another category reveals it again.
+        reveal_key = (current, tuple(current_ancestors))
+        if current_ancestors and reveal_key != self._example_revealed_key:
             self._example_expanded.update(current_ancestors)
-            self._example_current_revealed = True
+            self._example_revealed_key = reveal_key
 
         all_folders: list[str] = []
 
