@@ -801,6 +801,9 @@ def parse_mjcf(
     Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
     empty unless an authored free joint remains free under ``floating=True``.
 
+    ``<attach>``, ``<replicate>`` and ``<flexcomp>`` elements are not expanded. The bodies and joints
+    they would add are skipped, and a warning naming the elements is logged.
+
     Args:
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
         source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
