@@ -3820,145 +3820,147 @@ def test_sparse_grid_node_planes_align_with_dense(test, device):
         )
         return builder.finalize(device=device)
 
-    for label, multiworld, active, padding in (
-        ("single_pad0", False, True, 0),
-        ("single_pad1", False, True, 1),
-        ("multiworld_pad1", True, True, 1),
-        ("single_empty", False, False, 0),
-        ("multiworld_empty", True, False, 0),
-    ):
-        with test.subTest(case=label):
-            model = build_model(multiworld=multiworld, active=active)
-            state = model.state()
-            sparse_solver = SolverImplicitMPM(
-                model,
-                SolverImplicitMPM.Config(
-                    voxel_size=voxel_size,
-                    grid_type="sparse",
-                    grid_padding=padding,
-                    separate_worlds=multiworld,
-                ),
-            )
-            dense_solver = SolverImplicitMPM(
-                model,
-                SolverImplicitMPM.Config(
-                    voxel_size=voxel_size,
-                    grid_type="dense",
-                    grid_padding=padding,
-                    separate_worlds=multiworld,
-                ),
-            )
-            sparse_grid = sparse_solver._allocate_grid(
-                state.particle_q,
-                model.particle_flags,
-                voxel_size,
-                sparse_solver.temporary_store,
-                padding_voxels=padding,
-            )
-            dense_grid = dense_solver._allocate_grid(
-                state.particle_q,
-                model.particle_flags,
-                voxel_size,
-                dense_solver.temporary_store,
-                padding_voxels=padding,
-            )
-            sparse_nodes = fem.make_polynomial_space(sparse_grid, degree=1).node_positions().numpy() / voxel_size
-            dense_nodes = fem.make_polynomial_space(dense_grid, degree=1).node_positions().numpy() / voxel_size
-            np.testing.assert_allclose(sparse_nodes, np.round(sparse_nodes), atol=1.0e-5)
-            np.testing.assert_allclose(dense_nodes, np.round(dense_nodes), atol=1.0e-5)
-            sparse_unique = {tuple(np.round(p).astype(int)) for p in sparse_nodes}
-            dense_unique = {tuple(np.round(p).astype(int)) for p in dense_nodes}
-            test.assertTrue(sparse_unique.issubset(dense_unique))
+    with wp.ScopedDevice(device):
+        for label, multiworld, active, padding in (
+            ("single_pad0", False, True, 0),
+            ("single_pad1", False, True, 1),
+            ("multiworld_pad1", True, True, 1),
+            ("single_empty", False, False, 0),
+            ("multiworld_empty", True, False, 0),
+        ):
+            with test.subTest(case=label):
+                model = build_model(multiworld=multiworld, active=active)
+                state = model.state()
+                sparse_solver = SolverImplicitMPM(
+                    model,
+                    SolverImplicitMPM.Config(
+                        voxel_size=voxel_size,
+                        grid_type="sparse",
+                        grid_padding=padding,
+                        separate_worlds=multiworld,
+                    ),
+                )
+                dense_solver = SolverImplicitMPM(
+                    model,
+                    SolverImplicitMPM.Config(
+                        voxel_size=voxel_size,
+                        grid_type="dense",
+                        grid_padding=padding,
+                        separate_worlds=multiworld,
+                    ),
+                )
+                sparse_grid = sparse_solver._allocate_grid(
+                    state.particle_q,
+                    model.particle_flags,
+                    voxel_size,
+                    sparse_solver.temporary_store,
+                    padding_voxels=padding,
+                )
+                dense_grid = dense_solver._allocate_grid(
+                    state.particle_q,
+                    model.particle_flags,
+                    voxel_size,
+                    dense_solver.temporary_store,
+                    padding_voxels=padding,
+                )
+                sparse_nodes = fem.make_polynomial_space(sparse_grid, degree=1).node_positions().numpy() / voxel_size
+                dense_nodes = fem.make_polynomial_space(dense_grid, degree=1).node_positions().numpy() / voxel_size
+                np.testing.assert_allclose(sparse_nodes, np.round(sparse_nodes), atol=1.0e-5)
+                np.testing.assert_allclose(dense_nodes, np.round(dense_nodes), atol=1.0e-5)
+                sparse_unique = {tuple(np.round(p).astype(int)) for p in sparse_nodes}
+                dense_unique = {tuple(np.round(p).astype(int)) for p in dense_nodes}
+                test.assertTrue(sparse_unique.issubset(dense_unique))
 
-    # GIMP overlap across a whole-voxel cell face (x = 1.0) should match dense and sparse.
-    with test.subTest(case="gimp_whole_voxel_face"):
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        SolverImplicitMPM.register_custom_attributes(builder)
-        builder.add_particle(pos=(0.9, 0.4, 0.4), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.2)
-        model = builder.finalize(device=device)
-        state = model.state()
-        for grid_type in ("sparse", "dense"):
-            solver = SolverImplicitMPM(
-                model,
-                SolverImplicitMPM.Config(
-                    voxel_size=1.0,
-                    grid_type=grid_type,
-                    grid_padding=0,
-                    integration_scheme="gimp",
-                ),
-            )
-            pic = solver._particles_to_cells(state.particle_q)
-            test.assertEqual(pic.active_cell_count(), 2)
-            nodes = fem.make_polynomial_space(pic.domain.geometry, degree=1).node_positions().numpy()
-            np.testing.assert_allclose(nodes, np.round(nodes), atol=1.0e-5)
+        # GIMP overlap across a whole-voxel cell face (x = 1.0) should match dense and sparse.
+        with test.subTest(case="gimp_whole_voxel_face"):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverImplicitMPM.register_custom_attributes(builder)
+            builder.add_particle(pos=(0.9, 0.4, 0.4), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.2)
+            model = builder.finalize(device=device)
+            state = model.state()
+            for grid_type in ("sparse", "dense"):
+                solver = SolverImplicitMPM(
+                    model,
+                    SolverImplicitMPM.Config(
+                        voxel_size=1.0,
+                        grid_type=grid_type,
+                        grid_padding=0,
+                        integration_scheme="gimp",
+                    ),
+                )
+                pic = solver._particles_to_cells(state.particle_q)
+                test.assertEqual(pic.active_cell_count(), 2)
+                nodes = fem.make_polynomial_space(pic.domain.geometry, degree=1).node_positions().numpy()
+                np.testing.assert_allclose(nodes, np.round(nodes), atol=1.0e-5)
 
 
 def test_sparse_and_dense_viscous_film_speed_match(test, device):
     """Match inclined viscous film speed on z=0 between sparse and dense grids."""
     rho, eta, theta_deg = 1100.0, 20.0, 10.0
-    h_film, length, width = 0.02, 0.16, 0.02
-    voxel_size, dt = 0.005, 1.25e-3
+    h_film, length, width = 0.02, 0.04, 0.01
+    voxel_size, dt = 0.005, 5.0e-3
     spacing = 0.5 * voxel_size
-    steps = 160
+    steps = 12
 
     def run_film(grid_type: str) -> float:
-        builder = newton.ModelBuilder()
-        SolverImplicitMPM.register_custom_attributes(builder)
-        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=1.0))
-        for side in (1.0, -1.0):
-            builder.add_shape_box(
-                -1,
-                xform=wp.transform(
-                    (0.0, side * (0.5 * width + 0.005 + 0.25 * voxel_size), 1.5 * h_film),
-                    wp.quat_identity(),
-                ),
-                hx=0.5 * (length + 0.2),
-                hy=0.005,
-                hz=1.5 * h_film,
-                cfg=newton.ModelBuilder.ShapeConfig(mu=1.0e-3),
+        with wp.ScopedDevice(device):
+            builder = newton.ModelBuilder()
+            SolverImplicitMPM.register_custom_attributes(builder)
+            builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=1.0))
+            for side in (1.0, -1.0):
+                builder.add_shape_box(
+                    -1,
+                    xform=wp.transform(
+                        (0.0, side * (0.5 * width + 0.005 + 0.25 * voxel_size), 1.5 * h_film),
+                        wp.quat_identity(),
+                    ),
+                    hx=0.5 * (length + 0.2),
+                    hy=0.005,
+                    hz=1.5 * h_film,
+                    cfg=newton.ModelBuilder.ShapeConfig(mu=1.0e-3),
+                )
+            dims = [int(round(length / spacing)), int(round(width / spacing)), int(round(h_film / spacing))]
+            builder.add_particle_grid(
+                pos=wp.vec3(-0.5 * length + 0.5 * spacing, -0.5 * width + 0.5 * spacing, 0.5 * spacing),
+                rot=wp.quat_identity(),
+                vel=wp.vec3(0.0),
+                dim_x=dims[0],
+                dim_y=dims[1],
+                dim_z=dims[2],
+                cell_x=spacing,
+                cell_y=spacing,
+                cell_z=spacing,
+                mass=rho * spacing**3,
+                jitter=0.0,
+                radius_mean=0.5 * spacing,
             )
-        dims = [int(round(length / spacing)), int(round(width / spacing)), int(round(h_film / spacing))]
-        builder.add_particle_grid(
-            pos=wp.vec3(-0.5 * length + 0.5 * spacing, -0.5 * width + 0.5 * spacing, 0.5 * spacing),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0),
-            dim_x=dims[0],
-            dim_y=dims[1],
-            dim_z=dims[2],
-            cell_x=spacing,
-            cell_y=spacing,
-            cell_z=spacing,
-            mass=rho * spacing**3,
-            jitter=0.0,
-            radius_mean=0.5 * spacing,
-        )
-        model = builder.finalize(device=device)
-        model.mpm.viscosity.fill_(eta)
-        model.mpm.friction.fill_(0.0)
-        theta = np.radians(theta_deg)
-        gravity = np.array([9.81 * np.sin(theta), 0.0, -9.81 * np.cos(theta)], dtype=np.float32)
-        model.gravity.assign(np.tile(gravity, (model.gravity.shape[0], 1)))
+            model = builder.finalize(device=device)
+            model.mpm.viscosity.fill_(eta)
+            model.mpm.friction.fill_(0.0)
+            theta = np.radians(theta_deg)
+            gravity = np.array([9.81 * np.sin(theta), 0.0, -9.81 * np.cos(theta)], dtype=np.float32)
+            model.gravity.assign(np.tile(gravity, (model.gravity.shape[0], 1)))
 
-        solver = SolverImplicitMPM(
-            model,
-            SolverImplicitMPM.Config(voxel_size=voxel_size, grid_type=grid_type),
-        )
-        s0, s1 = model.state(), model.state()
-        p0 = s0.particle_q.numpy().copy()
-        mid = np.abs(p0[:, 0]) < length / 4.0
-        q_mid = None
-        for step_idx in range(1, steps + 1):
-            solver.step(s0, s1, None, None, dt)
-            s0, s1 = s1, s0
-            if step_idx == steps // 2:
-                q_mid = s0.particle_q.numpy().copy()
-        q_end = s0.particle_q.numpy().copy()
-        return float((q_end[mid, 0] - q_mid[mid, 0]).mean() / ((steps - steps // 2) * dt))
+            solver = SolverImplicitMPM(
+                model,
+                SolverImplicitMPM.Config(voxel_size=voxel_size, grid_type=grid_type),
+            )
+            s0, s1 = model.state(), model.state()
+            p0 = s0.particle_q.numpy().copy()
+            mid = np.abs(p0[:, 0]) < length / 4.0
+            q_mid = None
+            for step_idx in range(1, steps + 1):
+                solver.step(s0, s1, None, None, dt)
+                s0, s1 = s1, s0
+                if step_idx == steps // 2:
+                    q_mid = s0.particle_q.numpy().copy()
+            q_end = s0.particle_q.numpy().copy()
+            return float((q_end[mid, 0] - q_mid[mid, 0]).mean() / ((steps - steps // 2) * dt))
 
     sparse_speed = run_film("sparse")
     dense_speed = run_film("dense")
     test.assertGreater(dense_speed, 0.0)
-    test.assertAlmostEqual(sparse_speed / dense_speed, 1.0, delta=0.05)
+    test.assertAlmostEqual(sparse_speed / dense_speed, 1.0, delta=0.02)
 
 
 class TestImplicitMPM(unittest.TestCase):
