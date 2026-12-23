@@ -565,6 +565,10 @@ def test_material_sweep_tolerances_are_validated(test, device):
                     with test.assertRaisesRegex(ValueError, name):
                         solver_type(model, **{name: value})
         test.assertEqual(solver_type(model, tendon_max_sweeps=4096).tendon_max_sweeps, 4096)
+        solver = solver_type(model)
+        test.assertIsNone(solver.tendon_max_sweeps)
+        solver.tendon_max_sweeps = solver.tendon_max_sweeps
+        test.assertIsNone(solver._tendon_sweep_limit)
         for value in (0, -1, 1.5, 2**31):
             with test.subTest(solver=solver_type.__name__, budget=value):
                 with test.assertRaisesRegex(ValueError, "tendon_max_sweeps"):
@@ -811,7 +815,7 @@ def test_short_segments_transmit_slip(test, device):
             np.testing.assert_allclose(tensions, [target, target[::-1]], rtol=1.0e-4, atol=2.0e-4)
             total = solver.tendon_segment_material_length.numpy().reshape(2, -1).sum(axis=1)
             np.testing.assert_allclose(total, initial.sum(), rtol=0.0, atol=1.0e-7)
-            test.assertTrue(np.all(solver.tendon_cone_sweep_count.numpy() < solver.tendon_max_sweeps))
+            test.assertTrue(np.all(solver.tendon_cone_sweep_count.numpy() < solver._tendon_sweep_budget))
 
 
 add_function_test(

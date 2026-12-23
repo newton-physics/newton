@@ -213,8 +213,13 @@ class TendonStateMixin:
     _tendon_sweep_limit: int | None = None
 
     @property
-    def tendon_max_sweeps(self) -> int:
-        """Sweep limit at the accepted pose; assign None to restore automatic budgets."""
+    def tendon_max_sweeps(self) -> int | None:
+        """Explicit capstan material sweep limit, or ``None`` for automatic budgets."""
+        return self._tendon_sweep_limit
+
+    @property
+    def _tendon_sweep_budget(self) -> int:
+        """Sweep limit passed to kernels; automatic budgets allow up to 256 sweeps."""
         return 256 if self._tendon_sweep_limit is None else self._tendon_sweep_limit
 
     @tendon_max_sweeps.setter
@@ -298,7 +303,7 @@ class TendonStateMixin:
                     self._tendon_material_workspace,
                     self._tendon_material_failure,
                     int(accepted_pose),
-                    self.tendon_max_sweeps,
+                    self._tendon_sweep_budget,
                     self.tendon_settle_tol,
                     self.tendon_settle_atol,
                     self._tendon_elasticity,
@@ -310,7 +315,7 @@ class TendonStateMixin:
             inputs.extend(
                 [
                     1,
-                    self.tendon_max_sweeps,
+                    self._tendon_sweep_budget,
                     self.tendon_settle_tol,
                     self.tendon_settle_atol,
                     int(accepted_pose),
@@ -393,7 +398,6 @@ class TendonStateMixin:
         failure remains in the State through subsequent steps and State.assign().
         Discard the affected trajectory; correct its input and reset its tendon
         history before trying again. A successful sweep fallback does not latch a failure.
-        Ordinary sweeps on rigid wraps log material exhaustion without latching it.
 
         Args:
             state: Trajectory to inspect, belonging to this solver's model.
@@ -1162,7 +1166,7 @@ class TendonStateMixin:
                 0,
                 0,
                 0,
-                self.tendon_max_sweeps,
+                self._tendon_sweep_budget,
                 self.tendon_settle_tol,
                 self.tendon_settle_atol,
                 0,

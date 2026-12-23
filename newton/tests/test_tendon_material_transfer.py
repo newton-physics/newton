@@ -1110,7 +1110,7 @@ def test_oversized_tendon_keeps_sweep_progress(test, device):
             for step in range(2):
                 solver.step(a, b, control, None, 1 / 2400)
                 solver.check_tendon_material(b)
-                test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), solver.tendon_max_sweeps)
+                test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), solver._tendon_sweep_budget)
                 rest = b.tendon_segment_material_length.numpy()
                 tension = solver.tendon_segment_material_tension.numpy()
                 if direct:
