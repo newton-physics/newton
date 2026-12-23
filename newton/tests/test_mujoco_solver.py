@@ -18377,6 +18377,48 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
                 solver.coupling_eval_gravity_acceleration(hook, None)
                 np.testing.assert_allclose(hook.numpy(), np.zeros((3, 3)), atol=1.0e-6)
 
+    def test_steps_without_force_flags_follow_scale_changes(self):
+        """Keep the scale correction current on steps that omit the force flags, and keep the reused body force."""
+        no_forces = int(newton.StateFlags.ALL) & ~int(
+            newton.StateFlags.BODY_F | newton.StateFlags.JOINT_F | newton.StateFlags.PARTICLE_F
+        )
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = self._builder((0.0, 0.0, -10.0))
+                self._add_free_body(builder, 0.0, 0.0)
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                states, control = [model.state(), model.state()], model.control()
+
+                def step(flags, states=states, solver=solver, control=control):
+                    before = states[0].joint_qd.numpy()[2]
+                    solver.step(states[0], states[1], control, None, self.DT, state_in_flags=flags)
+                    states.reverse()
+                    return (states[0].joint_qd.numpy()[2] - before) / self.DT
+
+                # The first step, which writes no forces, already applies scale 0.
+                self.assertAlmostEqual(step(no_forces), 0.0, delta=1.0e-3)
+                model.body_gravity_scale.fill_(1.0)
+                solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                self.assertAlmostEqual(step(no_forces), -10.0, delta=1.0e-3)
+                # A 3 N body force written once acts with each later scale, mass and gravity.
+                states[0].body_f.assign([[0.0, 0.0, 3.0, 0.0, 0.0, 0.0]])
+                self.assertAlmostEqual(step(newton.StateFlags.ALL), -7.0, delta=1.0e-3)
+                model.body_gravity_scale.fill_(0.0)
+                solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                self.assertAlmostEqual(step(no_forces), 3.0, delta=1.0e-3)
+                model.body_gravity_scale.fill_(0.5)
+                model.body_mass.fill_(2.0)
+                model.body_inv_mass.fill_(0.5)
+                solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES)
+                self.assertAlmostEqual(step(no_forces), (-10.0 + 3.0) / 2.0, delta=1.0e-3)
+                model.set_gravity((0.0, 0.0, -20.0))
+                solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                self.assertAlmostEqual(step(no_forces), (-20.0 + 3.0) / 2.0, delta=1.0e-3)
+                # A reset clears the body force and keeps the scale.
+                solver.reset(states[0])
+                self.assertAlmostEqual(step(no_forces), -10.0, delta=1.0e-3)
+
     def test_scale_changes_refresh_native_gravcomp(self):
         """Write s * gravcomp on scale changes without an inertial refresh."""
         for use_mujoco_cpu in (False, True):
@@ -18525,26 +18567,32 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
 
     @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
     def test_graph_capture_notify_and_step(self):
-        """Replay a graph that captured a scale notification and a step, with mujoco:gravcomp."""
-        builder = self._builder((0.0, 0.0, -10.0))
-        self._add_free_body(builder, 1.0, 0.5)
-        self._add_free_body(builder, 1.0, 0.0, x=2.0)
-        model = builder.finalize(device="cuda:0")
-        solver = SolverMuJoCo(model)
-        states, control = [model.state(), model.state()], model.control()
-        for _ in range(2):
-            solver.step(states[0], states[1], control, None, self.DT)
-            states.reverse()
-        with wp.ScopedCapture(device=model.device) as capture:
-            solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
-            solver.step(states[0], states[1], control, None, self.DT)
-            solver.step(states[1], states[0], control, None, self.DT)
-        for scale in (0.0, 2.0, 0.5, 1.0):
-            model.body_gravity_scale.fill_(scale)
-            before = states[0].body_qd.numpy()[:, 2]
-            wp.capture_launch(capture.graph)
-            dv = states[0].body_qd.numpy()[:, 2] - before
-            np.testing.assert_allclose(dv, -10.0 * scale * np.array([0.5, 1.0]) * 2 * self.DT, atol=1.0e-5)
+        """Replay a graph that captured a scale notification and two steps, with mujoco:gravcomp, also with steps
+        that omit the force flags."""
+        no_forces = int(newton.StateFlags.ALL) & ~int(
+            newton.StateFlags.BODY_F | newton.StateFlags.JOINT_F | newton.StateFlags.PARTICLE_F
+        )
+        for flags in (int(newton.StateFlags.ALL), no_forces):
+            with self.subTest(state_in_flags=flags):
+                builder = self._builder((0.0, 0.0, -10.0))
+                self._add_free_body(builder, 1.0, 0.5)
+                self._add_free_body(builder, 1.0, 0.0, x=2.0)
+                model = builder.finalize(device="cuda:0")
+                solver = SolverMuJoCo(model)
+                states, control = [model.state(), model.state()], model.control()
+                for _ in range(2):
+                    solver.step(states[0], states[1], control, None, self.DT)
+                    states.reverse()
+                with wp.ScopedCapture(device=model.device) as capture:
+                    solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                    solver.step(states[0], states[1], control, None, self.DT, state_in_flags=flags)
+                    solver.step(states[1], states[0], control, None, self.DT, state_in_flags=flags)
+                for scale in (0.0, 2.0, 0.5, 1.0):
+                    model.body_gravity_scale.fill_(scale)
+                    before = states[0].body_qd.numpy()[:, 2]
+                    wp.capture_launch(capture.graph)
+                    dv = states[0].body_qd.numpy()[:, 2] - before
+                    np.testing.assert_allclose(dv, -10.0 * scale * np.array([0.5, 1.0]) * 2 * self.DT, atol=1.0e-5)
 
     def test_imu_at_rest_reads_world_gravity(self):
         """Read the world-gravity specific force from a body at rest with no gravity."""
