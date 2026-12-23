@@ -156,29 +156,29 @@ def _compute_edge_bending_data(
         aniso_ke = np.array(edge_aniso_values, dtype=float).reshape(-1, 3)
         edge_ke = aniso_ke[:, 0] * sin12 + aniso_ke[:, 1] * cos12 + aniso_ke[:, 2] * 4.0 * sin2 * cos2
 
-    eps = 1.0e-8
     edge_area = (
-        np.maximum(
-            np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
-            + np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1)),
-            eps * dot(panel_x43_f0, panel_x43_f0),
-        )
-        / 2.0
-    )
-    edge_area[edge_area == 0.0] = 1.0  # Collapsed edges have zero weights but still need a nonzero divisor.
+        np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
+        + np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1))
+    ) / 2.0
+    max_cot = 1.0 / np.tan(np.deg2rad(0.5))
 
     def cot2d(a, b, c):
         ba = b - a
         ca = c - a
         dot_a = dot(ba, ca)
-        scale_a = np.sqrt(dot(ba, ba) * dot(ca, ca))
-        cross_a = np.maximum(np.abs(cross2d(ba, ca)), eps * scale_a)
-        return np.divide(dot_a, cross_a, out=np.zeros_like(cross_a), where=cross_a > 0.0)
+        cross_a = np.abs(cross2d(ba, ca))
+        valid = (cross_a > 0.0) & (np.abs(dot_a) <= max_cot * cross_a)
+        return np.divide(dot_a, cross_a, out=np.zeros_like(cross_a), where=valid), valid
 
-    cot1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0)
-    cot2 = cot2d(panel_x3_f1, panel_x4_f1, panel_x2_f1)
-    cot3 = cot2d(panel_x4_f0, panel_x3_f0, panel_x1_f0)
-    cot4 = cot2d(panel_x4_f1, panel_x3_f1, panel_x2_f1)
+    cot1, valid1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0)
+    cot2, valid2 = cot2d(panel_x3_f1, panel_x4_f1, panel_x2_f1)
+    cot3, valid3 = cot2d(panel_x4_f0, panel_x3_f0, panel_x1_f0)
+    cot4, valid4 = cot2d(panel_x4_f1, panel_x3_f1, panel_x2_f1)
+
+    # Zero all four cotangents together and keep the area divisor safe for both bending computations.
+    skip = (f0 < 0) | (f1 < 0) | ~(valid1 & valid2 & valid3 & valid4)
+    edge_area[skip] = 1.0
+    cot1[skip] = cot2[skip] = cot3[skip] = cot4[skip] = 0.0
     edge_bending_cot = list(zip(cot1, cot2, cot3, cot4, strict=False))
 
     edge_ke_values = edge_ke.tolist() if edge_ke is not None else None
@@ -225,6 +225,10 @@ def add_cloth_mesh(
     - ``style3d:edge_rest_area``
     - ``style3d:edge_bending_cot``
     - ``style3d:aniso_ke``
+
+    Bending is disabled across an edge if either adjacent panel triangle has
+    zero rest area or any of the four rest angles at the edge endpoints is
+    below 0.5 degrees or above 179.5 degrees.
 
     It overwrites :attr:`newton.ModelBuilder.tri_poses` and
     :attr:`newton.ModelBuilder.tri_areas` with panel rest data. Call
