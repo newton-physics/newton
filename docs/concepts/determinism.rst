@@ -154,9 +154,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        rigid contact use Warp's static record count. See the
        :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
-     - No
-     - Has no ``deterministic`` option. In our measurements the default PIC
-       transfer was repeatable; the GIMP transfer is not.
+     - Yes
+     - ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` orders GIMP particle
+       updates, grid volume accumulation and proxy collider feedback.
+       With Q1 strain and either B2 or B3 velocity, enabling determinism
+       increases the Gauss-Seidel color count from 27 to 125, which can
+       increase step time.
    * - Coupled solvers (:mod:`newton.solvers.experimental.coupled`)
      - No
      - The couplers route contacts and sum coupling forces with atomics, so
@@ -205,6 +208,11 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
+  Experimental ``propagation_color_order="split"`` uses atomic updates
+  and falls back to compact ordering for deterministic solves. With
+  multiple substeps, eligible split contacts can reuse Jacobians in a
+  conditional CUDA graph. Eager execution rebuilds them. Compare within
+  a tolerance when switching between eager and captured split solves.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its
   deterministic reductions cost far more than that sorting; see
   :ref:`mujoco-determinism`.

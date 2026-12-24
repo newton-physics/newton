@@ -399,8 +399,8 @@ def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, devi
     if family == "dense":
         wp.launch(
             compute_world_contact_bias,
-            dim=1,
-            inputs=[count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
+            dim=(1, 2),
+            inputs=[2, count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
             outputs=[rhs, zeros3()],
             device=device,
         )
@@ -1175,7 +1175,7 @@ add_function_test(
 )
 
 
-def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
+def _surface_belt(device, *, stack=False, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
     """Place a box on a static mesh belt with surface velocity; return the belt mesh and a stepping closure.
 
     The closure steps ``count`` times at ``dt`` and returns the state after the last step.
@@ -1197,6 +1197,9 @@ def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution
         )
         builder.add_articulation([joint])
     builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+    if stack:
+        top = builder.add_body(xform=wp.transform((0.0, 0.0, box_z + 0.1), wp.quat_identity()))
+        builder.add_shape_box(top, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
     model = builder.finalize(device=device)
     solver = SolverSteel(
         model,
@@ -1265,10 +1268,14 @@ def test_surface_velocity_anchor_history_follows_a_timestep_change(test, device)
 
 
 def test_surface_velocity_wakes_a_sleeping_box(test, device):
-    """Verify that a box asleep on a still mesh belt wakes and rides when the belt starts moving."""
-    belt, solver, box, step = _surface_belt(device, enable_sleeping=True, sleep_quiet_time=0.1)
+    """Wake the whole sleeping stack when the belt starts, then check that the lower box rides it."""
+    belt, solver, box, step = _surface_belt(device, stack=True, enable_sleeping=True, sleep_quiet_time=0.1)
     step(240)
-    test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 0)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+    # Only the bottom box touches the belt. A command below the sleep threshold must wake both immediately.
+    belt.mesh.velocities.fill_(wp.vec3(0.001, 0.0, 0.0))
+    step(1)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
     belt.mesh.velocities.fill_(wp.vec3(0.5, 0.0, 0.0))
     state = step(120)
     test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 1)
@@ -1289,6 +1296,50 @@ def test_surface_velocity_leaves_the_normal_response_alone(test, device):
     test.assertGreater(rebound_static, 0.2)
     test.assertAlmostEqual(rebound, rebound_static, delta=1.0e-3)
     test.assertAlmostEqual(vx, 0.5, delta=5.0e-3)
+
+
+def test_surface_velocity_normal_target(test, device):
+    """Include the belt's normal motion in the impact speed and the separating velocity."""
+    for articulated, response in ((False, "immediate"), (True, "immediate"), (True, "propagation")):
+        with test.subTest(articulated=articulated, response=response):
+            belt, _, box, step = _surface_belt(
+                device,
+                articulated=articulated,
+                gap=0.005,
+                contact_surface_normal_velocity=True,
+                restitution=0.5,
+                restitution_velocity_threshold=0.1,
+                **_response_options(response),
+            )
+            belt.mesh.velocities.fill_(wp.vec3(0.0, 0.0, 0.5))
+            test.assertAlmostEqual(step(1).body_qd.numpy()[box, 2], 0.75, delta=0.02)
+
+
+def test_caller_surface_velocity_normal_target(test, device):
+    """Use a caller-filled normal surface velocity as the contact target on both articulated routes."""
+    for restitution, vz0, expected in ((0.0, 0.0, (0.5, 0.0, 0.0)), (0.5, -2.0, (1.75, 1.0, 0.25))):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.default_shape_cfg.restitution = restitution
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        for response in ("immediate", "propagation"):
+            solver = SolverSteel(model, articulated_contact_response=response, contact_surface_normal_velocity=True)
+            for surface, target in zip((-0.5, 0.0, 0.5), expected, strict=True):
+                with test.subTest(restitution=restitution, response=response, surface=surface):
+                    state_0, state_1 = model.state(), model.state()
+                    state_0.body_qd.assign(np.array([[0.0, 0.0, vz0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                    newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+                    pipeline.collide(state_0, contacts)
+                    # The ground is shape 0, so a negative z velocity moves its surface up into the sphere.
+                    contacts.rigid_contact_surface_velocity = wp.full(
+                        contacts.rigid_contact_max, wp.vec3(0.0, 0.0, surface), device=device
+                    )
+                    solver.step(state_0, state_1, None, contacts, DT)
+                    test.assertAlmostEqual(float(state_1.body_qd.numpy()[body, 2]), target, delta=1.0e-3)
 
 
 def test_surface_velocity_of_a_body_variant_mesh_drives_the_body(test, device):
@@ -1333,6 +1384,8 @@ for _fn in (
     test_surface_velocity_anchor_history_follows_a_timestep_change,
     test_surface_velocity_wakes_a_sleeping_box,
     test_surface_velocity_leaves_the_normal_response_alone,
+    test_surface_velocity_normal_target,
+    test_caller_surface_velocity_normal_target,
     test_surface_velocity_of_a_body_variant_mesh_drives_the_body,
 ):
     add_function_test(TestSteelSurfaceVelocity, _fn.__name__, _fn, devices=cuda_devices)
@@ -1831,9 +1884,18 @@ class TestFrictionPatchHistory(unittest.TestCase):
         contacts.rigid_contact_shape0.assign([0, 1])
         contacts.rigid_contact_shape1.assign([1, 0])
         contacts.rigid_contact_normal.assign([[0, 0, -1], [0, 0, 1]])
+        # Translating the pair must not quantize its body-local support witnesses.
+        state.body_q.fill_(wp.transform((73.0, 43.0, 20.0), wp.quat(1.0, 0.0, 0.0, 0.0)))
+        contacts.rigid_contact_margin0.fill_(0.001)
         patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
         np.testing.assert_allclose(patches.view.weight.numpy()[:2], [0.5, 0.5])
+        # The margin belongs to the first input shape, which changes sides on the second contact.
+        expected = contacts.rigid_contact_point0.numpy().copy()
+        expected[0, 2] = 0.001
+        np.testing.assert_array_equal(patches.current.surface_a.numpy()[:2], expected)
+        expected[:, 2] = (0.0, -0.001)
+        np.testing.assert_array_equal(patches.current.surface_b.numpy()[:2], expected)
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip; release it under motion against friction at or just inside the cone."""

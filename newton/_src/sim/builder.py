@@ -2104,6 +2104,10 @@ class ModelBuilder:
         """Contact radius [m] for each tendon guide."""
         self.tendon_guide_orientation: list[int] = []
         """Winding direction (+1/-1) for each tendon guide."""
+        self.tendon_guide_wrap_split_count: list[int] = []
+        """Fixed arc piece count per guide; -1 selects runtime sizing."""
+        self.tendon_guide_wrap_split_ratio: list[float] = []
+        """Target tension ratio for each automatically split roller."""
         self.tendon_guide_initial_turns: list[int] = []
         """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
@@ -2208,6 +2212,8 @@ class ModelBuilder:
         """Per-body inertia-lock flags retained while composing bodies in the builder."""
         self.body_flags: list[int] = []
         """Body flags accumulated for :attr:`Model.body_flags`."""
+        self.body_gravity_scale: list[float] = []
+        """Body gravity scales accumulated for :attr:`Model.body_gravity_scale`."""
         self.body_shapes: dict[int, list[int]] = {-1: []}
         """Mapping from body index to attached shape indices, finalized into :attr:`Model.body_shapes`."""
         self._body_variants: dict[int, _BodyVariants] = {}
@@ -7069,6 +7075,7 @@ class ModelBuilder:
         label: str | None = None,
         lock_inertia: bool = False,
         is_kinematic: bool = False,
+        gravity_scale: float = 1.0,
         custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a link (rigid body) to the model within an articulation.
@@ -7090,6 +7097,8 @@ class ModelBuilder:
                 :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
             is_kinematic: If True, the body is kinematic and does not respond to forces.
                 Only root bodies (bodies whose joint parent is ``-1``) may be kinematic.
+            gravity_scale: Scale of the gravity force on the body [dimensionless], see
+                :attr:`Model.body_gravity_scale`. Must be finite.
             custom_attributes: Dictionary of custom attribute names to values.
 
         Returns:
@@ -7108,6 +7117,8 @@ class ModelBuilder:
             inertia = wp.mat33()
         else:
             inertia = self._coerce_mat33(inertia)
+        if not math.isfinite(gravity_scale):
+            raise ValueError(f"gravity_scale must be finite, got {gravity_scale}")
 
         body_id = len(self.body_mass)
 
@@ -7117,6 +7128,7 @@ class ModelBuilder:
         self.body_com.append(com)
         self.body_lock_inertia.append(lock_inertia)
         self.body_flags.append(int(BodyFlags.KINEMATIC) if is_kinematic else int(BodyFlags.DYNAMIC))
+        self.body_gravity_scale.append(float(gravity_scale))
 
         if mass > 0.0:
             self.body_inv_mass.append(1.0 / mass)
@@ -7154,6 +7166,7 @@ class ModelBuilder:
         label: str | None = None,
         lock_inertia: bool = False,
         is_kinematic: bool = False,
+        gravity_scale: float = 1.0,
         custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a stand-alone free-floating rigid body to the model.
@@ -7179,6 +7192,8 @@ class ModelBuilder:
                 center of mass, or inertia. This does not affect merging behavior in
                 :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
             is_kinematic: If True, the body is kinematic and does not respond to forces.
+            gravity_scale: Scale of the gravity force on the body [dimensionless], see
+                :attr:`Model.body_gravity_scale`. Must be finite.
             custom_attributes: Dictionary of custom attribute names to values.
 
         Returns:
@@ -7193,6 +7208,7 @@ class ModelBuilder:
             label=label,
             lock_inertia=lock_inertia,
             is_kinematic=is_kinematic,
+            gravity_scale=gravity_scale,
             custom_attributes=custom_attributes,
         )
 
@@ -8560,6 +8576,30 @@ class ModelBuilder:
                 raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
+            cells = guide.wrap_split_count
+            ratio = guide.wrap_split_ratio
+            if ratio is not None:
+                if guide_type != TendonGuideType.ROLLER:
+                    raise ValueError("wrap_split_ratio requires a roller")
+                if cells is not None:
+                    raise ValueError("Specify only one of wrap_split_count and wrap_split_ratio")
+                if not isinstance(ratio, (float, int, np.floating, np.integer)):
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one")
+                try:
+                    ratio = float(ratio)
+                except OverflowError as error:
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one") from error
+                if not np.isfinite(ratio) or ratio <= 1.0:
+                    raise ValueError("wrap_split_ratio must be a finite number greater than one")
+            if cells is not None:
+                if guide_type != TendonGuideType.ROLLER:
+                    raise ValueError("wrap_split_count requires a roller")
+                if (
+                    isinstance(cells, (bool, np.bool_))
+                    or not self._is_integer_scalar(cells)
+                    or not 0 <= cells < 2**31 - 1
+                ):
+                    raise ValueError("wrap_split_count must be a nonnegative integer")
             turns = guide.initial_turns
             if turns is not None:
                 if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
@@ -8615,6 +8655,8 @@ class ModelBuilder:
                     radius=values["radius"],
                     orientation=guide.orientation,
                     initial_turns=turns,
+                    wrap_split_count=cells,
+                    wrap_split_ratio=ratio,
                     mu=values["friction coefficient"],
                     dynamic=guide.dynamic,
                     offset=offset,
@@ -8635,6 +8677,13 @@ class ModelBuilder:
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
             self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
+            cells = guide.wrap_split_count
+            if cells is None:
+                cells = -1 if guide.guide_type == TendonGuideType.ROLLER else 0
+            self.tendon_guide_wrap_split_count.append(int(cells))
+            self.tendon_guide_wrap_split_ratio.append(
+                1.65 if guide.wrap_split_ratio is None else guide.wrap_split_ratio
+            )
             self.tendon_guide_mu.append(guide.mu)
             self.tendon_guide_flags.append(int(TendonGuideFlags.DYNAMIC) if guide.dynamic else 0)
             self.tendon_guide_offset.append(guide.offset)
@@ -9067,6 +9116,9 @@ class ModelBuilder:
             otherwise have identical endpoints or the world as its child.
             Use ``joints_to_keep`` to preserve a fixed loop closure.
 
+            Fixed joints between bodies with different :attr:`body_gravity_scale` values are kept, since
+            one merged body cannot carry two scales.
+
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
             a warning only when no segment bodies remain. Pass the relevant fixed joints
@@ -9142,6 +9194,7 @@ class ModelBuilder:
                 "com": axis_to_vec3(self.body_com[i]),
                 "lock_inertia": self.body_lock_inertia[i],
                 "flags": self.body_flags[i],
+                "gravity_scale": self.body_gravity_scale[i],
                 "label": body_lbl,
                 "original_id": i,
             }
@@ -9313,6 +9366,11 @@ class ModelBuilder:
 
             # Don't merge fixed joints listed in joints_to_keep list
             joint_in_keep_list = joint["original_id"] in kept_fixed
+            # One merged body cannot carry two gravity scales.
+            gravity_scale_differs = (
+                last_dynamic_body > -1
+                and body_data[child_body]["gravity_scale"] != body_data[last_dynamic_body]["gravity_scale"]
+            )
 
             if should_skip_merge and joint["type"] == JointType.FIXED:
                 if verbose:
@@ -9349,7 +9407,12 @@ class ModelBuilder:
                         stacklevel=3,
                     )
 
-            if joint["type"] == JointType.FIXED and not should_skip_merge and not joint_in_keep_list:
+            if (
+                joint["type"] == JointType.FIXED
+                and not should_skip_merge
+                and not joint_in_keep_list
+                and not gravity_scale_differs
+            ):
                 joint_xform = joint["parent_xform"] * wp.transform_inverse(joint["child_xform"])
                 incoming_xform = incoming_xform * joint_xform
                 parent_lbl = self.body_label[parent_body] if parent_body > -1 else "world"
@@ -9538,6 +9601,7 @@ class ModelBuilder:
         self.body_com.clear()
         self.body_lock_inertia.clear()
         self.body_flags.clear()
+        self.body_gravity_scale.clear()
         self.body_inv_mass.clear()
         self.body_inv_inertia.clear()
         self.body_world.clear()  # Clear body groups
@@ -9559,6 +9623,7 @@ class ModelBuilder:
             self.body_com.append(body["com"])
             self.body_lock_inertia.append(body["lock_inertia"])
             self.body_flags.append(body["flags"])
+            self.body_gravity_scale.append(body["gravity_scale"])
             if body["inv_mass"] is None:
                 # recompute inverse mass and inertia
                 if m > 0.0:
@@ -15309,6 +15374,15 @@ class ModelBuilder:
                     f"Invalid body flag for body {idx} ('{body_label}'): got {int(body_flags[idx])}, "
                     f"but expected exactly one of BodyFlags.DYNAMIC or BodyFlags.KINEMATIC."
                 )
+        with self._raw_array_access():
+            body_gravity_scale = np.asarray(self.body_gravity_scale, dtype=np.float32)
+        if body_gravity_scale.shape != (body_count,):
+            raise ValueError(
+                f"Invalid body_gravity_scale length: expected {body_count} entries, got {len(body_gravity_scale)}."
+            )
+        if not np.all(np.isfinite(body_gravity_scale)):
+            idx = int(np.flatnonzero(~np.isfinite(body_gravity_scale))[0])
+            raise ValueError(f"body_gravity_scale of body {idx} must be finite, got {body_gravity_scale[idx]}.")
 
         # Validate shape_body references: must be in [-1, body_count-1]
         if self.shape_count > 0:
@@ -16985,8 +17059,9 @@ class ModelBuilder:
                             aabb_lo = np.minimum(lo64, hi64)
                             aabb_hi = np.maximum(lo64, hi64)
                             if st == GeoType.CONVEX_MESH:
-                                centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
-                                group_interior_point[group] = centroid * sc_np
+                                group_interior_point[group] = _convex_hull_interior_point(
+                                    shape_src.vertices, shape_src.indices
+                                )
                     else:
                         continue
                     group_aabb_lower[group] = aabb_lo
@@ -17538,10 +17613,14 @@ class ModelBuilder:
                 m.tendon_guide_body = wp.array(self.tendon_guide_body, dtype=wp.int32)
                 m.tendon_guide_type = wp.array(self.tendon_guide_type, dtype=wp.int32)
                 m.tendon_guide_radius = wp.array(
-                    self.tendon_guide_radius, dtype=wp.float32, requires_grad=requires_grad
+                    self.tendon_guide_radius,
+                    dtype=wp.float32,
+                    requires_grad=requires_grad,
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
                 m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
+                m.tendon_guide_wrap_split_count = wp.array(self.tendon_guide_wrap_split_count, dtype=wp.int32)
+                m.tendon_guide_wrap_split_ratio = wp.array(self.tendon_guide_wrap_split_ratio, dtype=wp.float64)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
@@ -17703,6 +17782,27 @@ class ModelBuilder:
                 exclude=("body_mass", "body_inv_mass", "body_inertia", "body_inv_inertia"),
             )
             m.body_label = self.body_label
+
+            if tendon_count:
+                counts = self.tendon_guide_wrap_split_count
+                if -1 in counts:
+                    from ..solvers.tendon_wrap_layout import (  # noqa: PLC0415
+                        MAX_AUTO_WRAP_PIECES,
+                        resolve_wrap_split_count,
+                    )
+
+                    automatic = np.asarray(counts) < 0
+                    m._tendon_wrap_log_split_ratio = wp.array(
+                        np.log(self.tendon_guide_wrap_split_ratio),
+                        dtype=wp.float64,
+                        device=m.device,
+                    )
+                    counts = resolve_wrap_split_count(m, self.tendon_guide_flags)
+                    m._tendon_wrap_auto = wp.array(automatic, dtype=bool, device=m.device)
+                    counts = np.where(automatic, MAX_AUTO_WRAP_PIECES, counts)
+                counts = np.asarray(counts, dtype=np.int64)
+                m._tendon_wrap_capacity = np.add.reduceat(counts + (counts > 0), self.tendon_start)
+                m._set_tendon_wrap_layout(np.asarray(self.tendon_compliance))
 
             # body colors
             if self.body_color_groups:
@@ -18449,6 +18549,7 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "body_mass": wp.float32,
     "body_inv_mass": wp.float32,
     "body_flags": wp.int32,
+    "body_gravity_scale": wp.float32,
     "body_world": wp.int32,
     "joint_q": wp.float32,
     "joint_qd": wp.float32,
