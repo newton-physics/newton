@@ -159,7 +159,6 @@ def _compute_edge_bending_data(
     area2_f0 = np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
     area2_f1 = np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1))
     edge_area = (area2_f0 + area2_f1) / 2.0
-    aspect_eps = 1.0e-2
 
     def cot2d(a, b, c):
         ba = b - a
@@ -175,8 +174,11 @@ def _compute_edge_bending_data(
 
     edge_length_sq_f0 = dot(panel_x43_f0, panel_x43_f0)
     edge_length_sq_f1 = dot(panel_x43_f1, panel_x43_f1)
-    valid_f0 = (edge_length_sq_f0 > 0.0) & (area2_f0 >= aspect_eps * edge_length_sq_f0)
-    valid_f1 = (edge_length_sq_f1 > 0.0) & (area2_f1 >= aspect_eps * edge_length_sq_f1)
+    # Allow for roundoff when scaling triangles exactly at the 1% height limit.
+    aspect_rtol = 8.0 * np.finfo(area2_f0.dtype).eps
+    min_aspect = 1.0e-2 * (1.0 - aspect_rtol)
+    valid_f0 = (edge_length_sq_f0 > 0.0) & (area2_f0 >= min_aspect * edge_length_sq_f0)
+    valid_f1 = (edge_length_sq_f1 > 0.0) & (area2_f1 >= min_aspect * edge_length_sq_f1)
 
     # Zero all four cotangents together and keep the area divisor safe for both bending computations.
     skip = (f0 < 0) | (f1 < 0) | ~valid_f0 | ~valid_f1
