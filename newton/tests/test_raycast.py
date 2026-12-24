@@ -1024,23 +1024,37 @@ def test_intersect_ray_count(test: TestRaycast, device: str):
 
 
 def test_intersect_ray_distant_shapes(test: TestRaycast, device: str):
-    """Keep valid capsule and cylinder hits beyond 1e9 m, up to the BVH limit."""
+    """Exercise the old 1e9 cutoff, sub-ULP radii, cap misses, and a nearby cap on a long capsule."""
     builder = newton.ModelBuilder()
+    far = 2.0**31
     radius = 2.0**26
     for add_shape in (builder.add_shape_capsule, builder.add_shape_cylinder):
-        builder.begin_world()
-        add_shape(-1, radius=radius, half_height=radius)
-        builder.end_world()
+        for r in (radius, 1.0):
+            builder.begin_world()
+            add_shape(-1, radius=r, half_height=r)
+            builder.end_world()
+    builder.begin_world()
+    builder.add_shape_capsule(-1, radius=1.0, half_height=far - 256.0)
+    builder.end_world()
     model = builder.finalize(device=device)
-    dist = wp.empty(2, dtype=float, device=device)
+
+    # A unit radius is smaller than one float32 ULP at this distance. The
+    # large radius gives a representable entry distance distinct from the center.
+    origins = [(-far, 0.0, 0.0)] * 4 + [(-far, 0.875, 1.75), (0.0, 0.0, -far), (0.0, 0.0, 0.0)]
+    directions = [(1.0, 0.0, 0.0)] * 5 + [(0.0, 0.0, 1.0)] * 2
+    dist = wp.empty(len(origins), dtype=float, device=device)
+    normal = wp.empty(len(origins), dtype=wp.vec3, device=device)
     newton.intersect_ray(
         model,
-        ray_origins=wp.full(2, wp.vec3(-(2.0**31), 0.0, 0.0), dtype=wp.vec3, device=device),
-        ray_directions=wp.full(2, wp.vec3(1.0, 0.0, 0.0), dtype=wp.vec3, device=device),
-        ray_worlds=wp.array([0, 1], dtype=wp.int32, device=device),
+        ray_origins=wp.array(origins, dtype=wp.vec3, device=device),
+        ray_directions=wp.array(directions, dtype=wp.vec3, device=device),
+        ray_worlds=wp.array([0, 1, 2, 3, 1, 4, 4], dtype=wp.int32, device=device),
         out_dist=dist,
+        out_normal=normal,
     )
-    test.assertEqual(dist.numpy().tolist(), [2.0**31 - radius] * 2)
+    test.assertEqual(dist.numpy().tolist(), [far - radius, far, far - radius, far, -1.0, 255.0, far - 256.0])
+    expected = [(-1.0, 0.0, 0.0)] * 4 + [(0.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 0.0, 1.0)]
+    np.testing.assert_array_equal(normal.numpy(), expected)
 
 
 def test_intersect_ray_world_planes(test: TestRaycast, device: str, backend: str = "warp"):
