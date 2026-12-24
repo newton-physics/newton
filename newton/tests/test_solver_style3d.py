@@ -346,19 +346,19 @@ class TestSolverStyle3D(unittest.TestCase):
                 np.testing.assert_allclose(weights @ panel[edges[i]], 0.0, atol=1.0e-14)
                 self.assertAlmostEqual(areas[i] / h**2, 0.75)
 
-    def test_bending_cot_limit(self):
-        """Skip an edge only for undefined or excessive cotangents at its endpoints."""
+    def test_bending_aspect_limit(self):
+        """Skip hinges when either rest triangle is too thin relative to the shared edge."""
         triangles = np.array([[0, 1, 2], [1, 0, 3]])
-        # Keep the limit itself and ignore a tiny angle opposite the shared edge.
-        for x, y in ((1.0, np.tan(np.deg2rad(0.5))), (0.5, 1.0e8)):
+        # Keep well-shaped triangles and preserve their exact cotangent weights.
+        for x, y in ((0.3, 1.0), (1.0, 0.01), (1.0, 0.02), (0.5, 1.0e8)):
             panel = np.array([[0.0, 0.0], [1.0, 0.0], [x, y], [0.8, -0.5]])
             edges, _, areas, cots, _ = _compute_edge_bending_data(panel, triangles, triangles, None)
             (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
-            self.assertEqual(areas[i], 0.5 * (y + 0.5))
+            self.assertAlmostEqual(areas[i], 0.5 * (y + 0.5))
             np.testing.assert_allclose(cots[i], [x / y, 1.6, (1.0 - x) / y, 0.4], rtol=1.0e-14)
 
         for h in (1.0, 1.0e-3):
-            for corner in ([0.5, 0.0], [0.0, 0.008], [1.0, 0.008]):
+            for corner in ([0.5, 0.0], [0.0, 0.009], [1.0, 0.009]):
                 panel = h * np.array([[0.0, 0.0], [1.0, 0.0], corner, [0.8, -0.5]])
                 for faces in (triangles, triangles[::-1]):
                     with self.subTest(h=h, corner=corner, first_face=faces[0].tolist()):
