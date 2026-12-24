@@ -1606,6 +1606,14 @@ add_function_test(
 
 add_example_test(
     TestSteelExamples,
+    name="steel.example_steel_cube_pile",
+    devices=cuda_test_devices,
+    test_options={"num-frames": 132, "max-cubes": 1024},
+    use_viewer=True,
+)
+
+add_example_test(
+    TestSteelExamples,
     name="steel.example_steel_determinism_arms",
     devices=cuda_test_devices,
     test_options={"requires": ("git", "trimesh", "collada"), "num-frames": 20},
