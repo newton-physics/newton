@@ -1553,6 +1553,30 @@ def test_soft_contact_linear_system(test, device):
                 rtol=1e-6,
             )
 
+    # Slip below half an ULP must still affect both the solve and the exported reaction.
+    config.iterations = 3
+    dt = 1.0 / 128.0
+    contacts.soft_contact_shape.fill_(ground)
+    contacts.soft_contact_body_vel.zero_()
+    state_in.body_qd.zero_()
+    state_in.particle_qd.fill_(wp.vec3(0.005, 0.0, 0.0))
+    positions = state_in.particle_q.numpy().copy()
+    positions[:, 0] -= positions[0, 0]
+    for active_solver, obs in ((solver, observables), (cloth_solver, cloth_observables)):
+        with test.subTest(mode="slow_slip", dynamics=active_solver.dynamics):
+            samples = []
+            for x in (0.0, 2048.0):
+                state_in.particle_q.assign(positions + np.array([x, 0.0, 0.0], dtype=np.float32))
+                contacts.soft_contact_body_pos.fill_(wp.vec3(x, -0.1, 0.0))
+                active_solver.step(state_in, state_out, None, contacts, dt, observables=obs)
+                samples.append((state_out.particle_qd.numpy()[0, 0], obs.contact_f.numpy()[0, 0]))
+            vx, fx = samples[0]
+            test.assertGreater(fx, 0.0)
+            test.assertGreater(vx, 0.0)
+            test.assertLess(vx, 0.998 * 0.005)
+            test.assertEqual(state_out.particle_q.numpy()[0, 0], 2048.0)
+            np.testing.assert_allclose(samples[1], samples[0], rtol=1e-5)
+
 
 def test_deformable_contact_observables(test, device):
     """Export final prescribed-body reactions without changing cloth motion or solver buffers."""
@@ -1638,7 +1662,7 @@ def test_deformable_contact_observables(test, device):
                 state_out.body_q,
                 state_in.body_qd,
                 solver._x,
-                solver._x_prev,
+                solver._displacement,
                 particle_forces,
                 solver.collision.contact_hessian_diags,
                 contact_f=observables.contact_f[contacts.rigid_contact_max :],

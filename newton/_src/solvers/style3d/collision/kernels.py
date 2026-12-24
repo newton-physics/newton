@@ -3,9 +3,10 @@
 
 import warp as wp
 
+from newton._src.math import velocity_at_point
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
-from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
+from newton._src.solvers.vbd.rigid_vbd_kernels import _compute_body_particle_contact_force
 
 
 @wp.func
@@ -47,7 +48,7 @@ def hessian_multiply_kernel(
 def eval_body_contact_kernel(
     # inputs
     dt: float,
-    pos_prev: wp.array[wp.vec3],
+    particle_displacement: wp.array[wp.vec3],
     pos: wp.array[wp.vec3],
     # body-particle contact
     soft_contact_ke: float,
@@ -81,44 +82,52 @@ def eval_body_contact_kernel(
 
     if t_id < particle_body_contact_count:
         particle_idx = soft_contact_particle[t_id]
-        contact_mu = friction_mu
-        if contact_friction_mode(shape_material_friction_mode, contact_shape[t_id], -1) == int(ShapeFrictionMode.NONE):
+        shape = contact_shape[t_id]
+        body = shape_body[shape]
+        pose = wp.transform_identity()
+        center = wp.vec3(0.0)
+        if body >= 0:
+            pose = body_q[body]
+            center = wp.transform_point(pose, body_com[body])
+        point = wp.transform_point(pose, contact_body_pos[t_id])
+        normal = contact_normal[t_id]
+        distance = wp.dot(normal, pos[particle_idx] - point)
+        margin = shape_margin[shape] if shape_margin.shape[0] > 0 else 0.0
+        radius = particle_radius[particle_idx] + margin
+        if distance >= radius:
+            if contact_f:
+                contact_f[t_id] = wp.spatial_vector()
+            return
+
+        # Keep sub-ULP particle motion when evaluating slip and closing speed.
+        surface = wp.transform_vector(pose, contact_body_vel[t_id])
+        if body >= 0:
+            if body_q_prev:
+                previous = wp.transform_point(body_q_prev[body], contact_body_pos[t_id])
+                surface = surface + (point - previous) / dt
+            else:
+                surface = surface + velocity_at_point(body_qd[body], point - center)
+        relative_translation = particle_displacement[particle_idx] - surface * dt
+        contact_mu = wp.sqrt(friction_mu * shape_material_mu[shape])
+        if contact_friction_mode(shape_material_friction_mode, shape, -1) == int(ShapeFrictionMode.NONE):
             contact_mu = 0.0
-        body_contact_force, body_contact_hessian = evaluate_body_particle_contact(
-            particle_idx,
-            pos[particle_idx],
-            pos_prev[particle_idx],
-            t_id,
+        body_contact_force, body_contact_hessian = _compute_body_particle_contact_force(
+            distance,
+            radius,
+            normal,
+            relative_translation,
             soft_contact_ke,
             soft_contact_kd,
             contact_mu,
             friction_epsilon,
-            particle_radius,
-            shape_material_mu,
-            shape_body,
-            body_q,
-            body_q_prev,
-            body_qd,
-            body_com,
-            contact_shape,
-            contact_body_pos,
-            contact_body_vel,
-            contact_normal,
-            shape_margin,
             dt,
+            False,
         )
         if forces:
             wp.atomic_add(forces, particle_idx, body_contact_force)
         if hessians:
             wp.atomic_add(hessians, particle_idx, body_contact_hessian)
         if contact_f:
-            body = shape_body[contact_shape[t_id]]
-            pose = wp.transform_identity()
-            center = wp.vec3(0.0)
-            if body >= 0:
-                pose = body_q[body]
-                center = wp.transform_point(pose, body_com[body])
-            point = wp.transform_point(pose, contact_body_pos[t_id])
             force = -body_contact_force
             contact_f[t_id] = wp.spatial_vector(force, wp.cross(point - center, force))
 
