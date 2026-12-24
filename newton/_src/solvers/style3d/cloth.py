@@ -158,31 +158,25 @@ def _compute_edge_bending_data(
 
     area2_f0 = np.abs(cross2d(panel_x43_f0, panel_x1_f0 - panel_x3_f0))
     area2_f1 = np.abs(cross2d(panel_x43_f1, panel_x2_f1 - panel_x3_f1))
-    edge_area = (area2_f0 + area2_f1) / 2.0
-
-    def cot2d(a, b, c):
-        ba = b - a
-        ca = c - a
-        dot_a = dot(ba, ca)
-        cross_a = np.abs(cross2d(ba, ca))
-        return np.divide(dot_a, cross_a, out=np.zeros_like(cross_a), where=cross_a > 0.0)
-
-    cot1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0)
-    cot2 = cot2d(panel_x3_f1, panel_x4_f1, panel_x2_f1)
-    cot3 = cot2d(panel_x4_f0, panel_x3_f0, panel_x1_f0)
-    cot4 = cot2d(panel_x4_f1, panel_x3_f1, panel_x2_f1)
-
     edge_length_sq_f0 = dot(panel_x43_f0, panel_x43_f0)
     edge_length_sq_f1 = dot(panel_x43_f1, panel_x43_f1)
     # Cross-product terms can be of order edge length squared even at the 1% height limit.
     min_aspect = 1.0e-2 - 8.0 * np.finfo(area2_f0.dtype).eps
     valid_f0 = (edge_length_sq_f0 > 0.0) & (area2_f0 >= min_aspect * edge_length_sq_f0)
     valid_f1 = (edge_length_sq_f1 > 0.0) & (area2_f1 >= min_aspect * edge_length_sq_f1)
+    valid = (f0 >= 0) & (f1 >= 0) & valid_f0 & valid_f1
 
-    # Zero all four cotangents together and keep the area divisor safe for both bending computations.
-    skip = (f0 < 0) | (f1 < 0) | ~valid_f0 | ~valid_f1
-    edge_area[skip] = 1.0
-    cot1[skip] = cot2[skip] = cot3[skip] = cot4[skip] = 0.0
+    # Skipped hinges need a nonzero area divisor even though all four cotangents are zero.
+    edge_area = np.where(valid, (area2_f0 + area2_f1) / 2.0, 1.0)
+
+    def cot2d(a, b, c, area2):
+        dot_a = dot(b - a, c - a)
+        return np.divide(dot_a, area2, out=np.zeros_like(area2), where=valid)
+
+    cot1 = cot2d(panel_x3_f0, panel_x4_f0, panel_x1_f0, area2_f0)
+    cot2 = cot2d(panel_x3_f1, panel_x4_f1, panel_x2_f1, area2_f1)
+    cot3 = cot2d(panel_x4_f0, panel_x3_f0, panel_x1_f0, area2_f0)
+    cot4 = cot2d(panel_x4_f1, panel_x3_f1, panel_x2_f1, area2_f1)
     edge_bending_cot = list(zip(cot1, cot2, cot3, cot4, strict=False))
 
     edge_ke_values = edge_ke.tolist() if edge_ke is not None else None
