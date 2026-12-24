@@ -5056,6 +5056,11 @@ class ModelBuilder:
         # slow element-wise equality of Warp value types.
         if existing is incoming:
             return True
+        if isinstance(incoming, np.ndarray) and wp.types.type_is_scalar(type(existing)):
+            # Dispatch through NumPy so Warp scalar __eq__ does not coerce a
+            # 1-element ndarray via float()/int(), which triggers NumPy's
+            # scalar-conversion DeprecationWarning on numpy<2.5.
+            existing, incoming = incoming, existing
         try:
             matches = existing == incoming
             if hasattr(matches, "__iter__") and not isinstance(matches, (str, bytes)):
