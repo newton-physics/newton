@@ -167,9 +167,29 @@ class Example:
         centers = self.state_0.body_q.numpy()[:, :3]
         assert particles[:, 2].min() > 0.1, "The bag reached the floor"
         assert np.all(centers[:, 2] > particles[:, 2].min() + 0.04), "A ball fell through the bottom"
-        assert np.all(centers[:, 2] < 1.0), "A ball did not enter the bag"
-        assert np.all(np.abs(centers[:, 0]) < 0.35), "A ball escaped sideways"
-        assert np.all(np.abs(centers[:, 1]) < 0.25), "A ball escaped sideways"
+        mouth_height = 1.0
+        assert np.all(centers[:, 2] < mouth_height), "A ball did not enter the bag"
+
+        # Identify the rim in the rest mesh, excluding the handles. Close the
+        # deformed opening with a triangle fan only for the containment test.
+        rest = self.model.particle_q.numpy()
+        faces = self.model.tri_indices.numpy().reshape(-1, 3)
+        faces = faces[np.all(rest[faces, 2] <= mouth_height, axis=1)]
+        rim_ids = np.flatnonzero(np.isclose(rest[:, 2], mouth_height))
+        order = np.argsort(np.arctan2(rest[rim_ids, 1], rest[rim_ids, 0]))
+        rim = particles[rim_ids[order]]
+        cap = np.stack((rim, np.roll(rim, -1, axis=0), np.broadcast_to(rim.mean(axis=0), rim.shape)), axis=1)
+        surface = np.concatenate((particles[faces], cap)).astype(np.float64)
+
+        # A closed surface subtends 4 pi steradians inside and zero outside.
+        # Testing centers allows the ball surface to penetrate slightly on contact.
+        for i, center in enumerate(centers):
+            rays = surface - center
+            rays /= np.maximum(np.linalg.norm(rays, axis=2, keepdims=True), 1.0e-12)
+            a, b, c = rays.transpose(1, 0, 2)
+            denominator = 1.0 + np.sum(a * b + b * c + c * a, axis=1)
+            solid_angle = 2.0 * np.arctan2(np.linalg.det(rays), denominator).sum()
+            assert abs(solid_angle) > 2.0 * np.pi, f"Ball {i} is outside the deformed bag"
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
