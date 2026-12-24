@@ -66,7 +66,7 @@ Three kinds of GPU work make results depend on thread scheduling:
   deepest contact per bin must break ties the same way every time.
 
 Newton addresses these with Warp's
-`deterministic execution mode <https://nvidia.github.io/warp/stable/user_guide/deterministic_execution.html>`__,
+:external+warp:doc:`deterministic execution mode <user_guide/execution_and_performance/deterministic_execution>`,
 which records atomic updates and reduces them in a fixed order and assigns
 counter slots in thread order, and, where that is not enough or too slow, with
 solver-specific ordering such as fixed constraint-row reservation or sorting.
@@ -154,9 +154,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        rigid contact use Warp's static record count. See the
        :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
-     - No
-     - Has no ``deterministic`` option. In our measurements the default PIC
-       transfer was repeatable; the GIMP transfer is not.
+     - Yes
+     - ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` orders GIMP particle
+       updates, grid volume accumulation and proxy collider feedback.
+       With Q1 strain and either B2 or B3 velocity, enabling determinism
+       increases the Gauss-Seidel color count from 27 to 125, which can
+       increase step time.
    * - Coupled solvers (:mod:`newton.solvers.experimental.coupled`)
      - No
      - The couplers route contacts and sum coupling forces with atomics, so
@@ -165,11 +168,8 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        :class:`NotImplementedError`; see :doc:`coupling`.
    * - :class:`~solvers.SolverKamino`
      - Partial
-     - Set ``SolverKamino.Config.deterministic``. Supports PADMM with dense
-       dynamics and either dense or sparse Jacobians.
-       Assigns contact slots with a per-world prefix sum and uses Warp
-       deterministic mode for the order-dependent atomic kernels. ``RUN_TO_RUN``
-       only; SCC, LOX and sparse dynamics are unsupported. See :ref:`kamino-determinism`.
+     - Set ``SolverKamino.Config.deterministic``. PADMM requires dense dynamics.
+       See :ref:`kamino-determinism`.
 
 Planned work on missing solver support and on the cost of the mode is tracked
 in `#5049 <https://github.com/newton-physics/newton/issues/5049>`__.
@@ -208,6 +208,11 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
+  Experimental ``propagation_color_order="split"`` uses atomic updates
+  and falls back to compact ordering for deterministic solves. With
+  multiple substeps, eligible split contacts can reuse Jacobians in a
+  conditional CUDA graph. Eager execution rebuilds them. Compare within
+  a tolerance when switching between eager and captured split solves.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its
   deterministic reductions cost far more than that sorting; see
   :ref:`mujoco-determinism`.
@@ -232,9 +237,9 @@ Some combinations currently hit record-buffer limits:
 ``3 * (candidate_buffer_rows - 1) + 2`` records per thread per output array
 (currently 95). In :attr:`~solvers.SolverStyle3D.Dynamics.DEFORMABLE` mode,
 the particle-shape contact kernel needs one record per thread per output array
-and launches ``shape_count * particle_count``
-threads. Each record holds an 8-byte key and a value: 12 bytes for a force or
-36 bytes for a Hessian. Both output buffers together therefore require about
+and launches ``min(shape_count * particle_count, soft_contact_max)`` threads.
+Each record holds an 8-byte key and either a 12-byte force or a 36-byte
+Hessian. Both output buffers together therefore require about
 ``64 * threads * records_per_thread`` bytes per launch, plus sorting workspace
 and minimum allocation sizes.
 
@@ -258,7 +263,7 @@ In practice:
   determinism on; depending on the scene, eager stepping can be faster.
 - Size the :class:`CollisionPipeline` contact buffers (``rigid_contact_max``,
   ``soft_contact_max``) just above the peak contact count of the densest
-  expected frame, not far beyond it. Contact kernels launch over the whole
+  expected frame, not far beyond it. Contact kernels can launch over the whole
   buffer, so under graph replay their record buffers grow with it, but a frame
   that exceeds the capacity drops contacts; watch for the
   ``Contact buffer overflowed`` and ``Mesh soft-contact capacity exceeded``

@@ -287,6 +287,15 @@ The first release deliberately supports a narrow, predictable set of inputs:
   units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
   density volume, collision radius, and any stiffness derived from the isotropic material.
 
+  Volumes author no contact radius, so simulation TetMeshes use a
+  Newton-specific 0.5 mm radius fallback (``0.0005 / metersPerUnit`` in stage units) when
+  ``ModelBuilder.default_particle_radius`` has its stock value. This is Newton's fallback,
+  not a volume-radius default from the proposal. To use a different radius, set
+  :attr:`newton.ModelBuilder.default_particle_radius` to a non-stock value before ``add_usd()``
+  (the stock 0.1 always selects the fallback) or overwrite
+  :attr:`newton.ModelBuilder.particle_radius` over the soft body's particle range afterward.
+  Bare TetMeshes without the simulation API continue to use the builder default directly.
+
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
   compatibility extension outside the proposal range. Values at or outside ``[-1, 1]`` and
@@ -989,6 +998,9 @@ The table below shows PhysX attribute remapping examples:
    * - ``physxArticulation:enabledSelfCollisions``
      - ``self_collision_enabled`` (per articulation)
      - Direct mapping
+   * - ``physxRigidBody:disableGravity``
+     - ``body_gravity_scale`` (per body)
+     - Negated; ``true`` imports as ``0.0``, otherwise ``1.0``
 
 For mesh colliders with ``physics:approximation = "convexDecomposition"`` and
 ``PhysxConvexDecompositionCollisionAPI`` applied, enabling
@@ -1017,6 +1029,15 @@ On articulation root prims (with ``PhysicsArticulationRootAPI`` or ``NewtonArtic
      - Direct mapping
 
 The parser resolves ``self_collision_enabled`` from either ``newton:selfCollisionEnabled`` or ``physxArticulation:enabledSelfCollisions`` (in resolver priority order). The ``enable_self_collisions`` argument to :meth:`newton.ModelBuilder.add_usd` is used as the default when neither attribute is authored.
+
+**Body gravity:**
+
+With :class:`newton.usd.SchemaResolverPhysx` enabled, a rigid body prim with
+``physxRigidBody:disableGravity = true`` imports with :attr:`newton.Model.body_gravity_scale`
+``0.0``; every other body imports with ``1.0``. The Newton schema has no per-body gravity
+attribute yet, so fractional scales are set with the builder or on the model. Authored
+``mjc:gravcomp`` stays MuJoCo's gravity compensation in ``model.mujoco.gravcomp`` and is not
+converted to a gravity scale.
 
 **Newton Joint Attribute Remapping:**
 

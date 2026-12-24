@@ -143,7 +143,7 @@ def _closest_heightfield_feature(
     return best, best_bary, best_y, best_normal, best_cell
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def create_soft_heightfield_face_contacts(
     face_pairs: wp.array[wp.vec2i],
     particle_q: wp.array[wp.vec3],
@@ -345,6 +345,7 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )
     if workspace is None:
         return
@@ -366,4 +367,5 @@ def launch_soft_heightfield_contacts(*, model, state, contacts, margin: float, d
         outputs=outputs,
         device=device,
         block_dim=_HEIGHTFIELD_BLOCK_DIM,
+        record_tape=False,
     )

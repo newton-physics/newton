@@ -375,6 +375,35 @@ class TestBroadPhase(unittest.TestCase):
                     self.assertEqual(len(actual), len(expected))
                     self.assertEqual({tuple(pair) for pair in actual}, expected)
 
+                # Group zero disables arbitrary slots without changing world ranges.
+                for group in (0, 1):
+                    groups.assign(np.array([1, group, 1, 1, 1], dtype=np.int32))
+                    tree.launch(lower, upper, None, groups, 5, pairs, count)
+                    leaves = tree._leaf_shape.numpy()
+                    self.assertEqual(1 in leaves, bool(group))
+                    expected = {(0, 2), (3, 4)}
+                    if group:
+                        expected.update({(0, 1), (1, 2), (1, 3), (1, 4)})
+                    actual = pairs.numpy()[: int(count.numpy()[0])]
+                    self.assertEqual(sorted(map(tuple, actual)), sorted(expected))
+
+    def test_tree_skips_invalid_bounds(self):
+        """An invalid pose must not send spurious mesh pairs to the narrow phase."""
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                worlds = wp.zeros(3, dtype=wp.int32, device=device)
+                bounds = np.zeros((3, 3), dtype=np.float32)
+                bounds[1] = np.nan
+                lower = wp.array(bounds, dtype=wp.vec3, device=device)
+                upper = wp.array(bounds + 1.0, dtype=wp.vec3, device=device)
+                groups = wp.ones(3, dtype=wp.int32, device=device)
+                pairs = wp.empty(6, dtype=wp.vec2i, device=device)
+                count = wp.zeros(1, dtype=wp.int32, device=device)
+                tree = _BroadPhaseImplicitTree(worlds)
+                motion = wp.array(bounds, dtype=wp.vec3, device=device)
+                tree.launch(lower, upper, None, groups, 3, pairs, count, shape_displacement=motion)
+                np.testing.assert_array_equal(pairs.numpy()[: int(count.numpy()[0])], [[0, 2]])
+
     def test_tree_accepts_sparse_world_ids(self):
         """Keep sparse worlds isolated and pair each one with global shapes."""
         device = wp.get_device()

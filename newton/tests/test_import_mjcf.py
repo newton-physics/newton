@@ -568,7 +568,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         with self.subTest("xform"):
             xform = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi))
             option = '<option gravity="0 0 -3"/>'
-            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 3, 0], atol=1e-6)
+            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 0, -3], atol=1e-6)
             np.testing.assert_allclose(
                 imported_gravity(option, xform=xform, override_root_xform=True), [0, 0, -3], atol=1e-6
             )
@@ -14899,12 +14899,17 @@ class TestImportMjcfMocapBodies(unittest.TestCase):
         # Explicitly keeping a converted loop-closing equality FIXED joint preserves it in joint_remap.
         keep_builder = newton.ModelBuilder()
         keep_builder.add_mjcf(weld_template.format(b1="target", b2="arm"), collapse_fixed_joints=False)
-        eq_jnt_idx = int(keep_builder._eq_attr("equality_constraint_target").values[0])
+        eq_jnt_idx = int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0])
         collapse_res = keep_builder.collapse_fixed_joints(joints_to_keep=[eq_jnt_idx])
         self.assertIn(eq_jnt_idx, collapse_res["joint_remap"])
         remapped_eq_jnt = collapse_res["joint_remap"][eq_jnt_idx]
-        self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target").values[0]), remapped_eq_jnt)
-        self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target_kind").values[0]), 1)
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target"].values[0]), remapped_eq_jnt
+        )
+        self.assertEqual(
+            int(keep_builder.custom_attributes["mujoco:equality_constraint_target_kind"].values[0]),
+            int(MjcEqualityTargetKind.JOINT),
+        )
 
         # Equality weld between the roots of two separate articulations must not merge the dynamic body.
         standalone_builder = newton.ModelBuilder()

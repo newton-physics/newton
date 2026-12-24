@@ -33,6 +33,8 @@ class TestNotifyModelChangedGraphable(unittest.TestCase):
         model = _articulated_model("cpu")
         semi_implicit = newton.solvers.SolverSemiImplicit(model)
         self.assertTrue(semi_implicit.is_notify_model_changed_graphable(newton.ModelFlags.ALL))
+        style3d = newton.solvers.SolverStyle3D(model)
+        self.assertTrue(style3d.is_notify_model_changed_graphable(newton.ModelFlags.ALL))
 
         class CachingSolver(newton.solvers.SolverBase):
             def notify_model_changed(self, flags):

@@ -10,15 +10,12 @@ import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
-from ..core.types import override
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..usd.schema_resolver import PrimType, SchemaResolver
 from . import utils as usd
 
 if TYPE_CHECKING:
     from pxr import Usd
-
-    from ..sim.builder import ModelBuilder
 
 
 SchemaAttribute = SchemaResolver.SchemaAttribute
@@ -422,7 +419,9 @@ class SchemaResolverPhysx(SchemaResolver):
             "ke": SchemaAttribute("physxMaterial:compliantContactStiffness", None),
             "kd": SchemaAttribute("physxMaterial:compliantContactDamping", None),
         },
-        PrimType.BODY: {},
+        PrimType.BODY: {
+            "gravity_enabled": SchemaAttribute("physxRigidBody:disableGravity", None, lambda value: not value),
+        },
         PrimType.ARTICULATION: {
             "self_collision_enabled": SchemaAttribute("physxArticulation:enabledSelfCollisions", True),
         },
@@ -600,22 +599,3 @@ class SchemaResolverMjc(SchemaResolver):
             "gear": SchemaAttribute("mjc:gear", [1, 0, 0, 0, 0, 0]),
         },
     }
-
-    @override
-    def validate_custom_attributes(self, builder: ModelBuilder) -> None:
-        """
-        Validate that MuJoCo custom attributes have been registered on the builder.
-
-        Users must call :meth:`newton.solvers.SolverMuJoCo.register_custom_attributes` before parsing
-        USD files with this resolver.
-
-        Raises:
-            RuntimeError: If required MuJoCo custom attributes are not registered.
-        """
-        has_mujoco_attrs = any(attr.namespace == "mujoco" for attr in builder.custom_attributes.values())
-        if not has_mujoco_attrs:
-            raise RuntimeError(
-                "MuJoCo custom attributes not registered. Call "
-                + "SolverMuJoCo.register_custom_attributes(builder) before parsing "
-                + "USD with SchemaResolverMjc."
-            )

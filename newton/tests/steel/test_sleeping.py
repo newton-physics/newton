@@ -77,6 +77,35 @@ def test_disabled_allocates_no_state(test, device):
         solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
 
 
+def test_motion_sleep(test, device):
+    """Distinguish slow travel and spin from small settling motion over the quiet interval."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg.mu = 0.0
+    builder.add_ground_plane()
+    for i in range(3):
+        body = builder.add_body(xform=wp.transform((i * 0.5, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    pipe = newton.CollisionPipeline(model, rigid_contact_max=64)
+    states = [model.state(), model.state()]
+    ctrl = model.control()
+    velocities = np.zeros((3, 6), dtype=np.float32)
+    velocities[0, 0] = 0.02
+    velocities[1, 5] = 0.12
+    velocities[2, 0] = 0.001
+    states[0].body_qd.assign(velocities)
+    newton.eval_ik(model, states[0], states[0].joint_q, states[0].joint_qd)
+    solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, sleep_motion_threshold=0.0002)
+    _advance_boxes(pipe, solver, states, ctrl, 16)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 0])
+
+    force = np.zeros((3, 6), dtype=np.float32)
+    force[2, 0] = 100.0
+    states[0].body_f.assign(force)
+    _advance_boxes(pipe, solver, states, ctrl, 1, clear=False)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 1])
+
+
 def test_separated_boxes_sleep_and_force_wakes_one(test, device):
     """Sleep independent boxes, wake only the forced island, and report both through ``BODY_AWAKE``."""
     _model, pipeline, solver, states, control = _scene(device)
@@ -145,13 +174,15 @@ def test_invalid_options(test, device):
         ({"sleep_linear_threshold": float("nan")}, "finite and positive"),
         ({"sleep_angular_threshold": -1.0}, "finite and positive"),
         ({"velocity_iterations": 1}, "sleeping requires"),
-        ({"contact_warmstart": True}, "sleeping requires"),
     ):
         with test.subTest(kwargs=kwargs), test.assertRaisesRegex(ValueError, message):
             SolverSteel(model, enable_sleeping=True, friction_anchor_beta=0.0, **kwargs)
-    # The same options are valid without sleeping, so the errors above come from the sleep guard.
+    with test.assertRaisesRegex(ValueError, "requires enable_sleeping"):
+        SolverSteel(model, sleep_motion_threshold=0.001)
+    for threshold in (-1.0, np.nan, np.inf, 1e200, 1e-30):
+        with test.assertRaisesRegex(ValueError, "sleep_motion_threshold"):
+            SolverSteel(model, enable_sleeping=True, sleep_motion_threshold=threshold)
     SolverSteel(model, velocity_iterations=1, friction_anchor_beta=0.0)
-    SolverSteel(model, contact_warmstart=True, friction_anchor_beta=0.0)
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     empty = builder.finalize(device=device)
@@ -171,6 +202,61 @@ def test_default_and_explicit_disabled_match(test, device):
         np.testing.assert_array_equal(getattr(states[0], field).numpy(), getattr(reference[0], field).numpy())
 
 
+def test_owned_pipeline(test, device):
+    """Detect once per outer step and preserve the external pipeline's trajectory."""
+    model, _, _, states, control = _scene(device, stack=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
+    other = [model.state(), model.state()]
+    owned = SolverSteel(model, collision_pipeline=pipeline, substeps=2)
+    external = SolverSteel(model, substeps=2)
+    test.assertIs(owned.collision_pipeline, pipeline)
+    test.assertIsNone(external.collision_pipeline)
+    with test.assertRaises(AttributeError):
+        owned.collision_pipeline = None
+    with test.assertRaises(AttributeError):
+        external.collision_pipeline = pipeline
+    contacts = pipeline.contacts()
+    with test.assertRaisesRegex(ValueError, "must be None"):
+        owned.step(*other, control, contacts, DT)
+    with patch.object(pipeline, "collide", wraps=pipeline.collide) as collide:
+        with test.assertRaisesRegex(ValueError, "distinct"):
+            owned.step(other[0], other[0], control, None, DT)
+        frequency = SolverSteel(model, collision_pipeline=pipeline, contact_hertz=20.0, substeps=2)
+        with test.assertRaisesRegex(ValueError, "timestep"):
+            frequency.step(*other, control, None, 0.0)
+        collide.assert_not_called()
+        for _ in range(3):
+            pipeline.collide(states[0], contacts, dt=DT)
+            external.step(*states, control, contacts, DT)
+            before = collide.call_count
+            owned.step(*other, control, None, DT)
+            test.assertEqual(collide.call_count - before, 1)
+            states.reverse()
+            other.reverse()
+        test.assertGreater(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(other[0].body_q.numpy(), states[0].body_q.numpy())
+        np.testing.assert_array_equal(other[0].body_qd.numpy(), states[0].body_qd.numpy())
+        n = int(owned.contacts.rigid_contact_count.numpy()[0])
+        test.assertTrue(np.any(owned.contacts.rigid_contact_match_index.numpy()[:n] >= 0))
+        owned.reset(other[0])
+        owned.step(*other, control, None, DT)
+        n = int(owned.contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(n, 0)
+        np.testing.assert_array_equal(owned.contacts.rigid_contact_match_index.numpy()[:n], -1)
+        # Teleport the stack into free flight by editing only its joint coordinates.
+        q = other[0].joint_q.numpy().reshape(-1, 7)
+        q[:, 2] += [1.0, 2.0]
+        other[0].joint_q.assign(q.ravel())
+        owned.reset(other[0])
+        owned.step(*other, control, None, DT)
+        test.assertEqual(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
+        owned.set_collision_frequency(
+            collision_frequency_type={SolverBase.CollisionSlot.RIGID: SolverBase.CollisionFrequencyType.NONE}
+        )
+        owned.step(*other, control, None, DT)
+        test.assertEqual(collide.call_count, 8)
+
+
 def test_stack_wakes_together(test, device):
     """Wake the whole contacting stack when its top box is forced."""
     _model, pipeline, solver, states, control = _scene(device, stack=True)
@@ -183,6 +269,82 @@ def test_stack_wakes_together(test, device):
     states[0].body_f.assign(force)
     _advance_boxes(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
+
+
+def test_warmstart_sleep_and_wake(test, device):
+    """Skipped contacts lose their solver slots while awake neighbors keep matching."""
+    for response in ("immediate", "colored") if wp.get_device(device).is_cuda else ("immediate",):
+        with test.subTest(response=response):
+            _check_warmstart_sleep(test, device, response)
+
+
+def test_temporal_relaxation_sleep(test, device):
+    """Keep sleeping contacts frozen through velocity relaxation and wake on a captured force."""
+    _check_warmstart_sleep(
+        test,
+        device,
+        "colored",
+        substeps=3,
+        iterations=3,
+        velocity_iterations=1,
+        temporal_iterations=True,
+        contact_hertz=80.0,
+    )
+
+
+def _check_warmstart_sleep(test, device, response, **options):
+    model, _, _, states, control = _scene(device)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
+    solver = SolverSteel(
+        model, enable_sleeping=True, sleep_quiet_time=0.05, contact_warmstart=True, **_response(response), **options
+    )
+    contacts = pipeline.contacts()
+
+    def step():
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT)
+        states.reverse()
+
+    def owners():
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        slots = (solver._ws_prev_dense_slot, solver._ws_prev_mf_slot, solver._ws_prev_propagation_slot)
+        live = np.maximum.reduce([slot.numpy()[:count] for slot in slots]) >= 0
+        bodies = model.shape_body.numpy()
+        a = bodies[contacts.rigid_contact_shape0.numpy()[:count]]
+        b = bodies[contacts.rigid_contact_shape1.numpy()[:count]]
+        return set(np.maximum(a, b)[live])
+
+    step()
+    test.assertEqual(owners(), {0, 1})
+    step()
+
+    def pair():
+        step()
+        step()
+
+    if model.device.is_cuda:
+        with wp.ScopedCapture(device=model.device) as capture:
+            pair()
+
+        def advance():
+            wp.capture_launch(capture.graph)
+    else:
+        advance = pair
+    for _ in range(20):
+        advance()
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+    test.assertEqual(owners(), set())
+    before = states[0].body_q.numpy().copy()
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[0, 0] = 100.0
+    for state in states:
+        state.body_f.assign(forces)
+    advance()
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
+    test.assertEqual(owners(), {0})
+    test.assertGreater(states[0].body_qd.numpy()[0, 0], 0.0)
+    np.testing.assert_array_equal(states[0].body_q.numpy()[1], before[1])
 
 
 def test_cuda_graph_sleep_and_wake(test, device):
@@ -396,6 +558,15 @@ class TestSteelSleeping(unittest.TestCase):
     pass
 
 
+add_function_test(
+    TestSteelSleeping, "test_temporal_relaxation_sleep", test_temporal_relaxation_sleep, devices=get_cuda_test_devices()
+)
+add_function_test(TestSteelSleeping, "test_motion_sleep", test_motion_sleep, devices=get_test_devices())
+add_function_test(
+    TestSteelSleeping, "test_warmstart_sleep_and_wake", test_warmstart_sleep_and_wake, devices=get_test_devices()
+)
+
+
 for _name in (
     "test_disabled_allocates_no_state",
     "test_separated_boxes_sleep_and_force_wakes_one",
@@ -404,6 +575,7 @@ for _name in (
     "test_free_flight_cannot_sleep",
     "test_invalid_options",
     "test_default_and_explicit_disabled_match",
+    "test_owned_pipeline",
     "test_stack_wakes_together",
     "test_cuda_graph_sleep_and_wake",
     "test_sleeping_body_keeps_its_parent_wrench",
@@ -1043,7 +1215,8 @@ def test_world_reset_keeps_support_history_read_by_a_global_shape(test, device):
 
 
 def test_property_notification_wakes_only_changed_islands(test, device):
-    """Wake the island whose mass changed, and nothing for a notification without a change."""
+    """Wake the island whose mass changed, nothing for a notification without a change, and every island for a
+    gravity scale change, as for a gravity change."""
     model, pipeline, solver, states = _two_world_boxes(device)
     _advance(pipeline, solver, states, model.control(), 400)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
@@ -1056,6 +1229,10 @@ def test_property_notification_wakes_only_changed_islands(test, device):
     solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
     _advance(pipeline, solver, states, model.control(), 1)
     np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
+    model.body_gravity_scale.assign([1.0, 0.0])
+    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+    _advance(pipeline, solver, states, model.control(), 1)
+    np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 1])
 
 
 def test_frozen_patch_carry_matches_rebuild(test, device):
@@ -2348,8 +2525,9 @@ def test_colored_propagation_overflow_vetoes_sleep(test, device):
     launch = wp.launch
     asleep = {}
     for ignore_overflow in (False, True):
-        # The settled arm and heap need more rows than this; once they sleep they need fewer.
-        scene = _Heap(device, propagation_constraint_max=300, warn_constraint_overflow=False)
+        # Force overflow even without duplicate corner contacts, but leave
+        # enough rows for the heap to settle when the veto is disabled.
+        scene = _Heap(device, propagation_constraint_max=240, warn_constraint_overflow=False)
         clean = wp.zeros_like(scene.solver.constraint_overflow)
 
         def veto_without_overflow(kernel, dim, inputs=None, *args, scene=scene, clean=clean, **kwargs):

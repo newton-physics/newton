@@ -1109,6 +1109,7 @@ class TestMuJoCoActuators(unittest.TestCase):
                 solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
                 mj_model = solver.mj_model
                 self.assertEqual(mj_model.nu, 6)
+                self.assertEqual([mj_model.actuator(i).name for i in range(6)], ["p", "v", "p_1", "v_1", "p_2", "v_2"])
                 mjc_to_newton = solver.mjc_actuator_to_newton_idx.numpy()
                 for mj_idx in range(mj_model.nu):
                     if mjc_to_newton[mj_idx] >= 0:

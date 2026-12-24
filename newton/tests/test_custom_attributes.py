@@ -3187,6 +3187,307 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"'test:shape_pair': row 0 \('link_body'\) references shape 3"):
                 builder.finalize(device=self.device)
 
+    @staticmethod
+    def _add_link_frequency(builder, target_transformer=None, **hooks):
+        """Register a ``test:link`` frequency whose target index depends on the row's kind.
+
+        ``hooks`` are passed to the ``test:link_kind`` attribute.
+        """
+        builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="link", namespace="test"))
+        for name, dtype, default, references, extra in (
+            ("link_kind", wp.int32, 0, None, hooks),
+            ("link_target", wp.int32, -1, None, {"reference_value_transformer": target_transformer}),
+            ("link_body", wp.int32, -1, "body", {}),
+            ("link_joint", wp.int32, -1, "joint", {}),
+            ("link_point", wp.vec3, wp.vec3(), None, {}),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency="test:link",
+                    dtype=dtype,
+                    default=default,
+                    namespace="test",
+                    references=references,
+                    **extra,
+                )
+            )
+
+    def test_custom_attribute_hook_validation(self):
+        """Reject non-callable hooks, misplaced body preservation, and re-registration with other hooks."""
+        for name in ("merge_handler", "collapse_fixed_joints_handler", "loop_joint_resolver"):
+            with self.subTest(hook=name), self.assertRaisesRegex(TypeError, name):
+                ModelBuilder.CustomAttribute(name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, **{name: "x"})
+        with self.assertRaisesRegex(ValueError, "preserve_referenced_bodies requires references='body'"):
+            ModelBuilder.CustomAttribute(
+                name="a",
+                frequency=AttributeFrequency.BODY,
+                dtype=wp.int32,
+                references="joint",
+                preserve_referenced_bodies=True,
+            )
+
+        builder = ModelBuilder()
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, merge_handler=lambda *_args: None
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "incompatible spec"):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="a", frequency=AttributeFrequency.BODY, dtype=wp.int32, merge_handler=lambda *_args: None
+                )
+            )
+
+    def test_custom_attribute_kind_dependent_reference_transformer(self):
+        """Remap kind-dependent indices with a reference transformer across add_builder and replicate."""
+        contexts = []
+
+        def remap(values, context):
+            contexts.append(dict(context))
+            kinds = context["builder"].custom_attributes["test:link_kind"].values
+            offsets = {0: context["entity_offsets"]["body"], 1: context["entity_offsets"]["joint"]}
+            return [
+                target + offsets[kinds[row]] if target is not None and target >= 0 else target
+                for row, target in zip(context["row_indices"], values, strict=True)
+            ]
+
+        sub = ModelBuilder()
+        self._add_link_frequency(sub, target_transformer=remap)
+        sub.add_body(mass=1.0)
+        body1 = sub.add_body(mass=1.0)
+        sub.add_custom_values(**{"test:link_kind": 0, "test:link_target": body1})
+        sub.add_custom_values(**{"test:link_kind": 1, "test:link_target": 0})
+        # Sparse row: the target list stays shorter than the row count or holds None.
+        sub.add_custom_values(**{"test:link_kind": 1})
+        source_targets = list(sub.custom_attributes["test:link_target"].values)
+
+        # The destination does not register the frequency; the transformer comes from the source.
+        scene = ModelBuilder()
+        scene.add_body(mass=1.0)
+        scene.add_builder(sub)
+        scene.replicate(sub, 2)
+
+        self.assertEqual(len(contexts), 3)
+        self.assertEqual([context["entity_offsets"]["body"] for context in contexts], [1, 3, 5])
+        self.assertEqual([context["world"] for context in contexts], [-1, 0, 1])
+        self.assertEqual(sub.custom_attributes["test:link_target"].values, source_targets)
+        targets = list(scene.custom_attributes["test:link_target"].values)
+        targets += [None] * (9 - len(targets))
+        self.assertEqual(targets, [2, 1, None, 4, 3, None, 6, 5, None])
+
+    def test_custom_attribute_merge_handler(self):
+        """Call each distinct merge handler once per merge, after all copies are merged."""
+        calls = []
+
+        def on_merge(destination, context):
+            rows = destination.custom_attributes["test:link_kind"].values
+            calls.append((destination, dict(context), len(rows)))
+
+        sub = ModelBuilder()
+        # Declaring the same handler on two attributes still runs it once per merge.
+        self._add_link_frequency(sub, merge_handler=on_merge)
+        sub.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="link_extra", frequency="test:link", dtype=wp.float32, namespace="test", merge_handler=on_merge
+            )
+        )
+        sub.add_body(mass=1.0)
+        sub.add_shape_sphere(0, radius=0.1)
+        sub.add_custom_values(**{"test:link_kind": 0})
+
+        scene = ModelBuilder()
+        scene.add_body(mass=1.0)
+        scene.add_builder(sub, xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), label_prefix="a")
+        shift = wp.transform((0.0, 2.0, 0.0), wp.quat_identity())
+        scene.replicate(sub, 3, spacing=(0.0, 0.0, 0.0))
+        scene.add_world(sub, xform=shift)
+
+        self.assertEqual(len(calls), 3)
+        for destination, context, _ in calls:
+            self.assertIs(destination, scene)
+            self.assertIs(context["builder"], sub)
+        _, first, rows = calls[0]
+        self.assertEqual(rows, 1)
+        self.assertEqual(first["copy_count"], 1)
+        np.testing.assert_array_equal(first["worlds"], [-1])
+        self.assertEqual(list(first["label_prefixes"]), ["a"])
+        np.testing.assert_array_equal(first["entity_starts"]["body"], [1])
+        np.testing.assert_array_equal(first["entity_starts"]["shape"], [0])
+        np.testing.assert_array_equal(first["custom_frequency_starts"]["test:link"], [0])
+        self.assertEqual(first["entity_counts"]["body"], 1)
+        self.assertEqual(first["entity_counts"]["shape"], 1)
+        self.assertEqual(first["custom_frequency_counts"]["test:link"], 1)
+        np.testing.assert_array_equal(first["moved_copies"], [0])
+        np.testing.assert_allclose(first["moved_xforms"], [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+
+        _, replicated, rows = calls[1]
+        self.assertEqual(rows, 4)
+        self.assertEqual(replicated["copy_count"], 3)
+        np.testing.assert_array_equal(replicated["worlds"], [0, 1, 2])
+        np.testing.assert_array_equal(replicated["entity_starts"]["body"], [2, 3, 4])
+        np.testing.assert_array_equal(replicated["custom_frequency_starts"]["test:link"], [1, 2, 3])
+        self.assertEqual(len(replicated["moved_copies"]), 0)
+
+        _, added, _ = calls[2]
+        np.testing.assert_array_equal(added["worlds"], [3])
+        np.testing.assert_array_equal(added["custom_frequency_starts"]["test:link"], [4])
+        np.testing.assert_allclose(added["moved_xforms"], [[0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+
+    def test_custom_attribute_collapse_fixed_joints_handler(self):
+        """Pass original indices and merge transforms to the collapse handler before references are rewritten."""
+        seen = []
+
+        def collapse(builder, context):
+            bodies = builder.custom_attributes["test:link_body"].values
+            joints = builder.custom_attributes["test:link_joint"].values
+            seen.append((list(bodies), list(joints), dict(context)))
+            points = builder.custom_attributes["test:link_point"].values
+            for row, body in enumerate(bodies):
+                if body in context["body_merged_parent"]:
+                    points[row] = wp.transform_point(context["body_merged_transform"][body], points[row])
+
+        builder = ModelBuilder()
+        self._add_link_frequency(builder, collapse_fixed_joints_handler=collapse)
+        root = builder.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+        child = builder.add_link(xform=wp.transform((1.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+        hinge = builder.add_joint_revolute(parent=-1, child=root, axis=wp.vec3(0.0, 0.0, 1.0))
+        weld = builder.add_joint_fixed(
+            parent=root, child=child, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
+        )
+        builder.add_articulation([hinge, weld])
+        builder.add_custom_values(
+            **{"test:link_body": child, "test:link_joint": weld, "test:link_point": wp.vec3(0.0, 0.0, 0.5)}
+        )
+
+        builder.collapse_fixed_joints(verbose=False)
+
+        self.assertEqual(len(seen), 1)
+        bodies, joints, context = seen[0]
+        self.assertEqual((bodies, joints), ([child], [weld]))
+        self.assertEqual(context["body_merged_parent"], {child: root})
+        self.assertEqual(context["body_remap"], {-1: -1, root: 0})
+        self.assertEqual(context["joint_remap"], {hinge: 0})
+        self.assertFalse(context["verbose"])
+        self.assertIn("articulation_remap", context)
+        np.testing.assert_allclose(
+            wp.transform_get_translation(context["body_merged_transform"][child]), [1.0, 0.0, 0.0]
+        )
+
+        self.assertEqual(builder.custom_attributes["test:link_body"].values, [0])
+        self.assertEqual(builder.custom_attributes["test:link_joint"].values, [-1])
+        np.testing.assert_allclose(builder.custom_attributes["test:link_point"].values[0], [1.0, 0.0, 0.5])
+
+    def test_collapse_fixed_joints_preserves_referenced_bodies(self):
+        """Keep bodies referenced by attributes with preserve_referenced_bodies out of the world."""
+        builder = ModelBuilder()
+        for name, frequency, preserve in (
+            ("kept_body", AttributeFrequency.SHAPE, True),
+            ("plain_body", AttributeFrequency.SHAPE, False),
+            # Only the global row ``-1`` of this WORLD attribute references a body.
+            ("global_body", AttributeFrequency.WORLD, True),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=frequency,
+                    dtype=wp.int32,
+                    default=-1,
+                    namespace="test",
+                    references="body",
+                    preserve_referenced_bodies=preserve,
+                )
+            )
+        bodies = []
+        for label in ("unreferenced", "kept", "plain", "global"):
+            body = builder.add_link(mass=1.0, label=label)
+            builder.add_articulation([builder.add_joint_fixed(parent=-1, child=body)])
+            bodies.append(body)
+        builder.add_shape_sphere(
+            bodies[0], radius=0.1, custom_attributes={"test:kept_body": bodies[1], "test:plain_body": bodies[2]}
+        )
+        builder.custom_attributes["test:global_body"].values = {-1: bodies[3]}
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_label, ["kept", "global"])
+        self.assertEqual(builder.custom_attributes["test:kept_body"].values, {0: 0})
+        self.assertEqual(builder.custom_attributes["test:plain_body"].values, {0: -1})
+        self.assertEqual(builder.custom_attributes["test:global_body"].values, {-1: 1})
+
+    def test_collapse_fixed_joints_remaps_vector_and_default_references(self):
+        """Remap vector body/joint references per component and rows that use a body default."""
+        builder = ModelBuilder()
+        removed = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_articulation([builder.add_joint_fixed(parent=-1, child=removed)])
+        body_a = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body_b = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joint_a = builder.add_joint_revolute(parent=-1, child=body_a, axis=(0.0, 0.0, 1.0))
+        joint_b = builder.add_joint_revolute(parent=body_a, child=body_b, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([joint_a, joint_b])
+        for name, dtype, references, default in (
+            ("body_pair", wp.vec2i, "body", wp.vec2i(-1, -1)),
+            ("joint_pair", wp.vec2i, "joint", wp.vec2i(-1, -1)),
+            # Rows without a stored value use this default, which points at a body that moves.
+            ("default_body", wp.int32, "body", body_a),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=AttributeFrequency.SHAPE,
+                    dtype=dtype,
+                    default=default,
+                    namespace="test",
+                    references=references,
+                )
+            )
+        builder.add_shape_sphere(
+            body_a,
+            radius=0.1,
+            custom_attributes={
+                "test:body_pair": wp.vec2i(body_a, body_b),
+                "test:joint_pair": wp.vec2i(joint_b, -2),
+            },
+        )
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_count, 2)
+        self.assertEqual(tuple(builder.custom_attributes["test:body_pair"].values[0]), (0, 1))
+        self.assertEqual(tuple(builder.custom_attributes["test:joint_pair"].values[0]), (1, -2))
+        self.assertEqual(builder.custom_attributes["test:default_body"].values, {0: 0})
+        self.assertEqual(builder.custom_attributes["test:default_body"].default, body_a)
+
+    def test_custom_attribute_loop_joint_resolver(self):
+        """Declared loop joints are not reported as loops that collapsing opens."""
+
+        def build(resolver=None):
+            builder = ModelBuilder()
+            self._add_link_frequency(builder, loop_joint_resolver=resolver)
+            base = builder.add_link(mass=1.0)
+            tip = builder.add_link(mass=1.0)
+            root = builder.add_joint_revolute(parent=-1, child=base, axis=(0.0, 0.0, 1.0))
+            hinge = builder.add_joint_revolute(parent=base, child=tip, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([root, hinge])
+            # A weld outside the articulation that closes a loop onto the tip.
+            weld = builder.add_joint_fixed(parent=-1, child=tip)
+            builder.add_custom_values(**{"test:link_joint": weld})
+            return builder, weld
+
+        builder, _ = build()
+        with self.assertWarnsRegex(newton.NewtonWarning, "loop-closing joints"):
+            builder.collapse_fixed_joints()
+
+        builder, _ = build(lambda b: b.custom_attributes["test:link_joint"].values)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            builder.collapse_fixed_joints()
+
+        builder, _ = build(lambda b: [b.joint_count])
+        with self.assertRaisesRegex(ValueError, "loop_joint_resolver returned joint indices outside"):
+            builder.collapse_fixed_joints()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

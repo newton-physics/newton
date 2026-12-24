@@ -499,8 +499,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         ``RUN_TO_RUN`` makes repeated runs on one device bitwise identical, given contacts in the same
         order each run. ``NOT_GUARANTEED`` disables it. ``None`` (default) inherits
-        ``wp.config.deterministic``. Supported only with PADMM and dense dynamics; see
-        :ref:`kamino-determinism`.
+        ``wp.config.deterministic``. Supported with PADMM (dense dynamics), SCC (dense or sparse
+        dynamics), and LOX; see :ref:`kamino-determinism`.
         """
 
         @staticmethod
@@ -680,6 +680,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                     "The SCC solver currently requires `dynamics.preconditioning=False` so convergence checks and "
                     "contact cone updates stay in physical constraint units."
                 )
+            if self.dynamics_solver == "scc" and self.dynamics.linear_solver_type == "CRF":
+                raise ValueError('SCC requires assembled Jacobian products and cannot use the "CRF" linear solver.')
             if self.dynamics_solver == "padmm" and self.sparse_dynamics and self.dynamics.linear_solver_type == "LDL":
                 raise ValueError("Sparse PADMM does not support LDL; use dense PADMM or an iterative linear solver.")
             if (
@@ -736,14 +738,22 @@ class SolverKamino(SolverBase, CouplingInterface):
         def _deterministic_unsupported(self) -> str | None:
             """Return why these settings cannot run ``RUN_TO_RUN``, or ``None`` if they can."""
             unsupported = None
-            if self.dynamics_solver != "padmm":
-                unsupported = f'the "{self.dynamics_solver}" backend'
-            elif self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
-                unsupported = "PADMM with sparse dynamics"
-                if self.dynamics.linear_solver_type == "CRF":
-                    unsupported += ', which the "CRF" linear solver enables'
-            elif self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None:
-                unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            if self.dynamics_solver == "padmm":
+                if self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
+                    unsupported = "PADMM with sparse dynamics"
+                    if self.dynamics.linear_solver_type == "CRF":
+                        unsupported += ', which the "CRF" linear solver enables'
+                elif (
+                    self.dynamics.linear_solver_type == "LLTBRCM"
+                    and self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None
+                ):
+                    unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            elif (
+                self.dynamics_solver == "scc"
+                and self.scc.bilateral_solver_type == "LLTBRCM"
+                and self.scc.bilateral_solver_kwargs.get("rcm_max_bfs_iters") is not None
+            ):
+                unsupported = "the `rcm_max_bfs_iters` bilateral solver option"
             if unsupported is None:
                 return None
             return f"SolverKamino does not support deterministic=RUN_TO_RUN with {unsupported}"
@@ -1065,6 +1075,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         # Initialize the base solver
         super().__init__(model=model, collision_pipeline=collision_pipeline)
+        self._validate_body_gravity_scale(applies_scale=False)
         self._contact_observable_state: State | None = None
 
         # Import all Kamino dependencies and cache them
@@ -1164,6 +1175,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             contacts=self._contacts_kamino,
             config=self._config,
             midpoint_detection=midpoint_detection,
+            deterministic=self._deterministic == wp.DeterministicMode.RUN_TO_RUN,
         )
 
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN:
@@ -1468,6 +1480,21 @@ class SolverKamino(SolverBase, CouplingInterface):
             self._set_module_options(options, module=module)
         # The limit kernel claims one slot per DoF of a joint, in a loop; Warp reserves one per call site.
         self._set_module_options({**options, "deterministic_max_records": 6}, module=limits)
+        if self._config.dynamics_solver == "lox":
+            from ._src.solvers.lox import (  # noqa: PLC0415
+                anderson,
+                coloring,
+                metrics,
+                nesterov,
+                problem_kernels,
+                projection_kernels,
+                system_kernels,
+            )
+
+            for module in (anderson, coloring, metrics, nesterov, problem_kernels, projection_kernels):
+                self._set_module_options(options, module=module)
+            # A binary joint adds six diagonal and six cross-body entries to the same matrix per lane.
+            self._set_module_options({**options, "deterministic_max_records": 12}, module=system_kernels)
 
     @override
     def step(
@@ -1648,7 +1675,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which properties changed.
         """
+        # A notification can factor the system and reseed LOX before the next step.
+        self._apply_module_options()
         self._validate_rod_joint_properties(flags)
+        self._notify_body_gravity_scale(flags)
         self._validate_joint_friction_load(flags)
         self._validate_structural_invariants(flags)
         self._solver_kamino.validate_model_changed(flags)

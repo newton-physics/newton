@@ -901,17 +901,20 @@ then read or update finalized fields via
 
    mujoco.add_equality_connect(builder, body1, body2, anchor=(0.0, 0.0, 0.0))
 
-The helpers write rows in the MuJoCo
+The helpers register and write rows in the MuJoCo
 :ref:`custom-attribute namespace <mujoco-custom-attributes>`. The equivalent
 lower-level form uses :meth:`~newton.ModelBuilder.add_custom_values` with the
-``mujoco:equality_constraint_*`` keys; fields that do not apply to connect
-constraints retain their registered defaults.
+``mujoco:equality_constraint_*`` keys. A plain :class:`~newton.ModelBuilder`
+does not define these keys, so register them first with
+:meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`; fields that do
+not apply to connect constraints retain their registered defaults.
 
 .. code-block:: python
 
    import newton
    import warp as wp
 
+   newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
    builder.add_custom_values(
        **{
            "mujoco:equality_constraint_type": int(
@@ -1477,6 +1480,13 @@ importers store options in the global entry. :attr:`~newton.Model.gravity` follo
 a MuJoCo world has one gravity, so dynamic global bodies and flex particles that share it
 with world ``0`` bodies or flex particles must have the same gravity, or construction raises
 :class:`ValueError`.
+For global bodies that had ``s`` times world ``0``'s gravity, set both entries to
+world ``0``'s gravity and give those bodies a :attr:`~newton.Model.body_gravity_scale`
+of ``s``. A body with ``mujoco:gravcomp`` ``c`` then has the unclamped acceleration
+``s * (1 - c)`` times world ``0``'s gravity, as under its old gravity; that is ``s`` times
+world ``0``'s gravity only when ``c`` is ``0``. With ``use_mujoco_cpu=True``, a negative ``s * c`` needs a
+positive ``s * c`` on some body; otherwise construction and ``notify_model_changed`` raise
+:class:`NotImplementedError`.
 Later changes to either gravity entry or to a body's kinematic flag are not checked;
 such a MuJoCo world follows world ``0``.
 
@@ -1545,9 +1555,9 @@ with ``gravity="enable"`` does not restore the previous gravity vector.
 An authored ``<option gravity="x y z"/>`` takes precedence the same way: it
 replaces the gravity of the builder (or of the current world inside
 ``begin_world()`` / ``end_world()``) rather than being added to it. The vector
-is rotated from the MJCF up axis into the builder's up axis and then by the
-``xform`` passed to ``add_mjcf()``; with ``override_root_xform=True`` only the
-up-axis rotation applies. Pass ``parse_mujoco_options=False`` to ignore the
+is rotated from the MJCF up axis into the builder's up axis but not by the
+``xform`` passed to ``add_mjcf()``, so placing an asset does not tilt world
+gravity. Pass ``parse_mujoco_options=False`` to ignore the
 ``<option>`` gravity, or set ``ModelBuilder.gravity`` after the import, to keep
 a different value.
 
@@ -1882,7 +1892,8 @@ Kinematic root mode
 The ``kinematic_root_mode`` argument of :class:`~newton.solvers.SolverMuJoCo`
 selects how kinematic roots with non-fixed joints are exported:
 
-- ``"weld"`` (default) keeps the root's joint and holds it with a weld; see
+- ``"weld"`` (used when the argument is omitted, which is deprecated: the
+  default will change to ``"mocap"``) keeps the root's joint and holds it with a weld; see
   `Kinematic welds`_. Each such root adds its degrees of freedom and the six
   constraint rows of its weld to MuJoCo. It can become dynamic at runtime, and
   contacts, jointed dynamic descendants, and constraints all see its velocity.
@@ -1975,7 +1986,8 @@ stay kinematic.
 With ``kinematic_switchable_roots=False``, only roots that are kinematic in
 some world at solver creation get a weld, so the compiled MuJoCo model has no
 unused welds. To start such a root dynamic, mark it kinematic before creating
-the solver and switch it right after:
+the solver and switch it right after. Pass ``kinematic_root_mode="weld"``:
+under ``"mocap"`` the root would be a mocap body that cannot become dynamic.
 
 .. testcode:: mujoco-kinematic-switching
 
@@ -1985,7 +1997,7 @@ the solver and switch it right after:
    crate = builder.add_body(is_kinematic=True)
    builder.add_shape_box(crate, hx=0.1, hy=0.1, hz=0.1)
    model = builder.finalize()
-   solver = SolverMuJoCo(model, kinematic_switchable_roots=False)
+   solver = SolverMuJoCo(model, kinematic_switchable_roots=False, kinematic_root_mode="weld")
 
    model.body_flags.fill_(int(newton.BodyFlags.DYNAMIC))
    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
