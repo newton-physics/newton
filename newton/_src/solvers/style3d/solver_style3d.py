@@ -521,6 +521,7 @@ class SolverStyle3D(SolverBase):
         super().__init__(model)
         self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
+        self._validate_body_gravity_scale(applies_scale=True)
         self._style3d_attr = getattr(model, "style3d", None)
         self.dynamics = dynamics
         self.config = config
