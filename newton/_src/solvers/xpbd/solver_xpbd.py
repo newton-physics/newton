@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -19,10 +20,12 @@ from .kernels import (
     accumulate_weighted_contact_impulse,
     apply_body_delta_velocities,
     apply_body_deltas,
+    apply_joint_damping,
     apply_joint_forces,
     apply_particle_deltas,
     apply_particle_shape_restitution,
     bending_constraint,
+    compute_joint_damping_weights,
     convert_contact_impulse_to_force,
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
@@ -109,6 +112,18 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           it is measured within pi of the position target, kept at least pi inside the limits, so an unlimited
           drive turns toward its target the shorter way; other wider ranges are measured within pi of zero. Limits
           are not enforced outside the measured window.
+        - Passive :attr:`~newton.Model.joint_damping` is applied to PRISMATIC, REVOLUTE, BALL, and D6 joints,
+          implicitly over each joint's DOFs, from the joint velocities at the start of the step and
+          :attr:`~newton.Control.joint_f`, so stiff damping does not limit the time step. Combined linear and
+          angular D6 damping can lose accuracy and add energy in single precision when the child anchor is far from
+          a body's center of mass relative to that body's radius of gyration.
+          Gravity, contacts and :attr:`~newton.State.body_f` are not included, so under those loads a stiffly damped
+          joint creeps faster than ``force / damping``.
+          All damped joints are solved at once, each with a share of its bodies' mass, so on bodies with several
+          stiffly damped joints the damping is weaker than requested, also against :attr:`~newton.Control.joint_f`.
+          So is stiff damping on a light body welded to a heavier one by a FIXED joint.
+          A model without damping skips this work: after giving one its first nonzero coefficient, call
+          :meth:`notify_model_changed`, and capture graphs that contain :meth:`step` again.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -267,6 +282,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
+        # shares of each body's mass among its damped joints, recomputed each step
+        self._joint_damping_weight = wp.zeros(model.joint_count, dtype=wp.vec2, device=model.device)
+        self._body_damping_weight = wp.zeros(model.body_count, dtype=float, device=model.device)
+        self._refresh_joint_damping_enabled()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
         # helper variables to track constraint resolution vars
@@ -305,8 +324,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         """Refresh solver caches after model properties change.
 
         Effective inverse masses and inertia tensors are refreshed for body-property changes. The cached restitution
-        state is refreshed for shape-property changes. Tendon-property changes refresh
-        the authored tendon reset baseline.
+        state is refreshed for shape-property changes. Joint-DOF force-property changes refresh whether passive joint
+        damping is applied. Tendon-property changes refresh the authored tendon reset baseline.
 
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
@@ -321,6 +340,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._refresh_kinematic_state()
         if self.enable_restitution and flags & ModelFlags.SHAPE_PROPERTIES:
             self._refresh_rigid_restitution_enabled()
+        if flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            self._refresh_joint_damping_enabled()
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -330,6 +351,90 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _refresh_rigid_restitution_enabled(self) -> None:
         restitution = self.model.shape_material_restitution
         self._rigid_restitution_enabled = restitution is not None and restitution.size > 0
+
+    def _refresh_joint_damping_enabled(self) -> None:
+        joint_damping = self.model.joint_damping
+        if joint_damping is None or joint_damping.size == 0:
+            self._joint_damping_enabled = False
+        elif joint_damping.device.is_capturing:
+            # the values cannot be read back while a graph is captured, so assume there is damping
+            self._joint_damping_enabled = True
+        else:
+            self._joint_damping_enabled = bool(np.any(joint_damping.numpy()))
+
+    def _apply_joint_damping(
+        self,
+        state_in: State,
+        control: Control,
+        dt: float,
+        body_f: wp.array[wp.spatial_vector],
+        joint_impulse: wp.array[wp.spatial_vector] | None,
+        requires_grad: bool,
+    ) -> None:
+        """Add the wrenches of passive :attr:`Model.joint_damping` to ``body_f``; no launches if there is none."""
+        model = self.model
+        # a zero coefficient applies no force but still has a gradient
+        differentiate_damping = requires_grad and model.joint_damping.requires_grad
+        if not self._joint_damping_enabled and not differentiate_damping:
+            return
+
+        if requires_grad:
+            joint_damping_weight = wp.empty_like(self._joint_damping_weight, requires_grad=True)
+            body_damping_weight = wp.zeros_like(self._body_damping_weight, requires_grad=True)
+        else:
+            joint_damping_weight = self._joint_damping_weight
+            body_damping_weight = self._body_damping_weight
+            body_damping_weight.zero_()
+        wp.launch(
+            kernel=compute_joint_damping_weights,
+            dim=model.joint_count,
+            inputs=[
+                state_in.body_q,
+                model.body_com,
+                self.body_inv_mass_effective,
+                self.body_inv_inertia_effective,
+                model.joint_type,
+                model.joint_enabled,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_X_c,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_damping,
+                differentiate_damping,
+                dt,
+            ],
+            outputs=[joint_damping_weight, body_damping_weight],
+            device=model.device,
+        )
+        wp.launch(
+            kernel=apply_joint_damping,
+            dim=model.joint_count,
+            inputs=[
+                state_in.body_q,
+                state_in.body_qd,
+                model.body_com,
+                self.body_inv_mass_effective,
+                self.body_inv_inertia_effective,
+                joint_damping_weight,
+                body_damping_weight,
+                differentiate_damping,
+                model.joint_type,
+                model.joint_enabled,
+                model.joint_parent,
+                model.joint_child,
+                model.joint_X_p,
+                model.joint_X_c,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_axis,
+                model.joint_damping,
+                control.joint_f,
+                dt,
+            ],
+            outputs=[body_f, joint_impulse],
+            device=model.device,
+        )
 
     def _ensure_restitution_module_options(self) -> None:
         if self.enable_restitution and restitution_kernels not in self._module_options:
@@ -696,6 +801,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         outputs=[body_f_tmp, joint_impulse],
                         device=model.device,
                     )
+                    self._apply_joint_damping(state_in, control, dt, body_f_tmp, joint_impulse, requires_grad)
 
                 self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f_tmp)
 
