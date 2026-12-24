@@ -297,7 +297,7 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
     inv_d_len = 1.0 / wp.sqrt(d_len_sq)
     d_local_norm = ray_direction * inv_d_len
 
-    min_t = 1.0e10
+    min_t = float(MAXVAL)
 
     # Intersection with cylinder body
     a_cyl = d_local_norm[0] * d_local_norm[0] + d_local_norm[1] * d_local_norm[1]
@@ -354,7 +354,7 @@ def ray_intersect_capsule(ray_origin: wp.vec3, ray_direction: wp.vec3, r: float,
             if (ray_origin[2] + t2_bot * d_local_norm[2]) <= -h:
                 min_t = wp.min(min_t, t2_bot)
 
-    if min_t < 1.0e9:
+    if min_t < MAXVAL:
         t_hit = min_t * inv_d_len
 
     if t_hit >= 0.0:
@@ -388,7 +388,7 @@ def ray_intersect_cylinder(
     """
     t_hit = -1.0
     normal = wp.vec3(0.0)
-    min_t = 1.0e10
+    min_t = float(MAXVAL)
     axial_scale = 0.0
     equatorial_radius = r
 
@@ -465,7 +465,7 @@ def ray_intersect_cylinder(
             if x * x + y * y <= r * r:
                 min_t = wp.min(min_t, t_bot)
 
-    if min_t < 1.0e9:
+    if min_t < MAXVAL:
         t_hit = min_t
 
     if t_hit >= 0.0:

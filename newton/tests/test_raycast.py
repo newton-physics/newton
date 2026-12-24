@@ -1023,6 +1023,26 @@ def test_intersect_ray_count(test: TestRaycast, device: str):
         )
 
 
+def test_intersect_ray_distant_shapes(test: TestRaycast, device: str):
+    """Keep valid capsule and cylinder hits beyond 1e9 m, up to the BVH limit."""
+    builder = newton.ModelBuilder()
+    radius = 2.0**26
+    for add_shape in (builder.add_shape_capsule, builder.add_shape_cylinder):
+        builder.begin_world()
+        add_shape(-1, radius=radius, half_height=radius)
+        builder.end_world()
+    model = builder.finalize(device=device)
+    dist = wp.empty(2, dtype=float, device=device)
+    newton.intersect_ray(
+        model,
+        ray_origins=wp.full(2, wp.vec3(-(2.0**31), 0.0, 0.0), dtype=wp.vec3, device=device),
+        ray_directions=wp.full(2, wp.vec3(1.0, 0.0, 0.0), dtype=wp.vec3, device=device),
+        ray_worlds=wp.array([0, 1], dtype=wp.int32, device=device),
+        out_dist=dist,
+    )
+    test.assertEqual(dist.numpy().tolist(), [2.0**31 - radius] * 2)
+
+
 def test_intersect_ray_world_planes(test: TestRaycast, device: str, backend: str = "warp"):
     rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi)
 
@@ -1287,6 +1307,7 @@ add_function_test(
 )
 add_function_test(TestRaycast, "test_intersect_ray", test_intersect_ray, devices=devices)
 add_function_test(TestRaycast, "test_intersect_ray_count", test_intersect_ray_count, devices=devices)
+add_function_test(TestRaycast, "test_intersect_ray_distant_shapes", test_intersect_ray_distant_shapes, devices=devices)
 for test_func in (
     test_intersect_ray,
     test_intersect_ray_global_world,
