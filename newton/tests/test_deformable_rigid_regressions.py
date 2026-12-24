@@ -620,6 +620,62 @@ def test_cloth_settles_on_heightfield_stairs(test, device):
     test.assertGreater(float(q[:, 2].min()), 0.09)
 
 
+def test_submillimeter_soft_heightfield_edge_contact(test, device):
+    """Full-surface heightfield edge-edge contacts must not drop sub-millimeter cloth edges."""
+    heights = np.array(
+        [
+            [0.0, 0.0005, 0.0],
+            [0.0, 0.0005, 0.0],
+            [0.0, 0.0005, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    builder.add_shape_heightfield(
+        heightfield=newton.Heightfield(
+            data=heights,
+            nrow=3,
+            ncol=3,
+            hx=0.001,
+            hy=0.001,
+        ),
+        cfg=builder.ShapeConfig(margin=0.0, gap=0.0),
+    )
+    builder.add_cloth_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=[
+            (-0.0004, 0.0005, 0.00055),
+            (0.0004, 0.0005, 0.00055),
+            (0.0, 0.0013, 0.00135),
+        ],
+        indices=[0, 1, 2],
+        density=0.2,
+        particle_radius=0.0,
+    )
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="nxn",
+        enable_rigid_soft_full_surface_contact=True,
+        soft_contact_gap=0.00015,
+        soft_contact_max=64,
+    )
+    state = model.state()
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+
+    count = int(contacts.soft_contact_count.numpy()[0])
+    test.assertGreater(count, 0, "sub-millimeter cloth edge crossing heightfield ridge was missed")
+    bary = contacts.soft_contact_barycentric.numpy()[:count]
+    test.assertTrue(
+        any(np.allclose(b, (0.5, 0.5, 0.0), atol=1.0e-5) for b in bary),
+        f"expected midpoint edge-edge contact, got barycentrics {bary}",
+    )
+
+
 def test_convex_hull_edges_use_collision_numbering(test, device):
     """Convex hulls of unwelded meshes must build and match MESH ridge contacts for any vertex order."""
     box = newton.Mesh.create_box(0.2, 0.2, 0.2, compute_inertia=False)
@@ -2279,6 +2335,7 @@ for device in get_test_devices():
         test_coupled_vbd_mesh_force_mask_replay,
         test_mesh_edge_recovery_shared_triangle_boundary,
         test_mesh_filter_preserves_overflow,
+        test_submillimeter_soft_heightfield_edge_contact,
     ):
         add_function_test(
             TestDeformableRigidRegressions,
