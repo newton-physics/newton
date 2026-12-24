@@ -174,9 +174,8 @@ def _compute_edge_bending_data(
 
     edge_length_sq_f0 = dot(panel_x43_f0, panel_x43_f0)
     edge_length_sq_f1 = dot(panel_x43_f1, panel_x43_f1)
-    # Allow for roundoff when scaling triangles exactly at the 1% height limit.
-    aspect_rtol = 8.0 * np.finfo(area2_f0.dtype).eps
-    min_aspect = 1.0e-2 * (1.0 - aspect_rtol)
+    # Cross-product terms can be of order edge length squared even at the 1% height limit.
+    min_aspect = 1.0e-2 - 8.0 * np.finfo(area2_f0.dtype).eps
     valid_f0 = (edge_length_sq_f0 > 0.0) & (area2_f0 >= min_aspect * edge_length_sq_f0)
     valid_f1 = (edge_length_sq_f1 > 0.0) & (area2_f1 >= min_aspect * edge_length_sq_f1)
 

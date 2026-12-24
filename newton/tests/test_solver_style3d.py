@@ -357,16 +357,20 @@ class TestSolverStyle3D(unittest.TestCase):
             self.assertAlmostEqual(areas[i], 0.5 * (y + 0.5))
             np.testing.assert_allclose(cots[i], [x / y, 1.6, (1.0 - x) / y, 0.4], rtol=1.0e-14)
 
-        # A triangle exactly at the limit must keep its weights in either face order.
+        # Rotation makes the two products in the cross product nearly cancel.
+        angle = 0.1320789704211925
+        c, s = np.cos(angle), np.sin(angle)
+        rotation = np.array([[c, s], [-s, c]])
+        boundary = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.01], [0.8, -0.5]])
         for h in (1.0, 0.1, 1.0e-3):
-            panel = h * np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.01], [0.8, -0.5]])
             expected = [100.0, 1.6, 0.0, 0.4]
             for faces, weights in ((triangles, expected), (triangles[::-1], expected[::-1])):
-                with self.subTest(h=h, first_face=faces[0].tolist()):
-                    edges, _, areas, cots, _ = _compute_edge_bending_data(panel, faces, faces, None)
-                    (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
-                    np.testing.assert_allclose(cots[i], weights, rtol=1.0e-14)
-                    self.assertAlmostEqual(areas[i] / h**2, 0.255)
+                for rotated, panel in ((False, boundary), (True, boundary @ rotation)):
+                    with self.subTest(h=h, rotated=rotated, first_face=faces[0].tolist()):
+                        edges, _, areas, cots, _ = _compute_edge_bending_data(h * panel, faces, faces, None)
+                        (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+                        np.testing.assert_allclose(cots[i], weights, rtol=1.0e-14, atol=1.0e-14)
+                        self.assertAlmostEqual(areas[i] / h**2, 0.255)
 
             for corner in ([0.5, 0.0], [0.0, 0.009], [1.0, 0.009]):
                 panel = h * np.array([[0.0, 0.0], [1.0, 0.0], corner, [0.8, -0.5]])
