@@ -18613,6 +18613,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
 @requires(*MUJOCO_MODULES)
 class TestMJCFPGSSolverOption(unittest.TestCase):
     def test_add_mjcf_accepts_pgs_solver(self):
+        """Import an MJCF that selects the PGS solver and refuse it only when SolverMuJoCo is created."""
         xml = """<mujoco>
   <option solver="PGS"/>
   <worldbody>
