@@ -1115,6 +1115,8 @@ def parse_mjcf(
     if len(inertia_group_range) != 2:
         raise ValueError("MJCF compiler inertiagrouprange must contain exactly 2 integers.")
     bound_mass = float(compiler_attribs.get("boundmass", 0.0))
+    # Authored <body> position of each body without an explicit inertial frame.
+    unspecified_inertial_pos: dict[int, wp.vec3] = {}
     bound_inertia = float(compiler_attribs.get("boundinertia", 0.0)) * scale**2
     balance_inertia_value = compiler_attribs.get("balanceinertia", "false").lower()
     if balance_inertia_value not in {"false", "true"}:
@@ -3785,6 +3787,8 @@ def parse_mjcf(
             # don't modify the explicitly specified mass/com/inertia.  This matches
             # MuJoCo's behavior where <inertial> completely overrides geom contributions.
             builder.body_lock_inertia[link] = True
+        else:
+            unspecified_inertial_pos[link] = wp.vec3(*body_pos) * scale
 
         # -----------------
         # recurse
@@ -5083,6 +5087,10 @@ def parse_mjcf(
         inertia = 0.5 * (inertia + inertia.T)
         principal_inertia, principal_axes = np.linalg.eigh(inertia)
 
+        # Without <inertial> or geom mass, MuJoCo copies the authored body position
+        # into the inertial frame, which matters once boundmass gives the body mass.
+        if mass == 0.0 and bound_mass > 0.0 and body_idx in unspecified_inertial_pos:
+            builder.body_com[body_idx] = unspecified_inertial_pos[body_idx]
         mass = max(mass, bound_mass)
         principal_inertia = np.maximum(principal_inertia, bound_inertia)
         if mass < 0.0 or np.any(principal_inertia < 0.0):
