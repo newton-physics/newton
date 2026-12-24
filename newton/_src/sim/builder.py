@@ -14677,7 +14677,7 @@ class ModelBuilder:
         """
         groups = []
         for group in particle_color_groups:
-            indices = np.asarray(group)
+            indices = group if isinstance(group, np.ndarray) else np.array(group)
             # NumPy infers float64 for [], which cannot index particle_colors.
             groups.append(indices if indices.size else np.empty(0, dtype=np.intp))
         self.particle_color_groups = groups
