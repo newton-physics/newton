@@ -237,7 +237,10 @@ def handle_edge_edge_contacts_kernel(
 
         if 1e-6 < dist < limited_thickness:
             stiff_1 = (static_diags[edge1[0]] + static_diags[edge1[1]]) / 2.0
-            stiff = stiff_factor * (stiff_0 * stiff_1) / (stiff_0 + stiff_1)
+            stiff_sum = stiff_0 + stiff_1
+            if stiff_sum <= 0.0:
+                continue
+            stiff = stiff_factor * (stiff_0 * stiff_1) / stiff_sum
 
             dir = wp.normalize(dir)
             force = stiff * dir * (limited_thickness - dist)

@@ -2057,6 +2057,103 @@ def test_millimeter_edge_edge_self_contact(test, device):
     test.assertGreater(float(forces_np[4, 2]), 1.0e-6)
 
 
+def test_pinned_edge_edge_self_contact(test, device):
+    """Skip edge-edge collision response when all four endpoints are pinned."""
+    L = 0.003
+    z = 0.0001
+    vertices = [
+        (-L / 2.0, 0.0, 0.0),
+        (L / 2.0, 0.0, 0.0),
+        (0.0, L / 2.0, -L),
+        (0.0, -L / 2.0, z),
+        (0.0, L / 2.0, z),
+        (L / 2.0, 0.0, z + L),
+    ]
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_mesh(
+        builder,
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=vertices,
+        indices=[0, 1, 2, 3, 5, 4],
+        density=0.2,
+    )
+    pinned = [0, 1, 3, 4]
+    for idx in pinned:
+        builder.particle_flags[idx] &= ~newton.ParticleFlags.ACTIVE
+        builder.particle_mass[idx] = 0.0
+
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model, config=newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=4)
+    )
+    solver.collision.radius = 0.0002
+    state_0 = model.state()
+    state_1 = model.state()
+    initial_q = state_0.particle_q.numpy().copy()
+    contacts = newton.CollisionPipeline(model).contacts()
+    solver.step(state_0, state_1, model.control(), contacts, 1.0 / 60.0)
+
+    edge_map = {tuple(e): i for i, e in enumerate(np.sort(model.edge_indices.numpy()[:, 2:4], axis=1))}
+    edge_a, edge_b = edge_map[(0, 1)], edge_map[(3, 4)]
+    bp_ee = solver.collision.broad_phase_ee.numpy()
+    lo, hi = min(edge_a, edge_b), max(edge_a, edge_b)
+    count_lo = int(bp_ee[0, lo])
+    test.assertIn(hi, bp_ee[1 : 1 + count_lo, lo], "broadphase missed crossing pinned edges")
+
+    positions = state_1.particle_q.numpy()
+    velocities = state_1.particle_qd.numpy()
+    test.assertTrue(np.isfinite(positions).all())
+    test.assertTrue(np.isfinite(velocities).all())
+    np.testing.assert_allclose(positions[pinned], initial_q[pinned])
+    np.testing.assert_allclose(velocities[pinned], 0.0)
+    np.testing.assert_array_equal(solver.collision.contact_hessian_diagonal().numpy(), 0.0)
+
+    # Direct narrowphase check: all four pinned endpoints produce zero force/Hessian,
+    # while partially pinned edges (one free endpoint each) still repel.
+    forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
+    zero_stiff = wp.zeros(model.particle_count, dtype=float, device=device)
+    solver.collision.accumulate_contact_force(
+        1.0 / 60.0,
+        0,
+        None,
+        state_0.body_q,
+        state_0.body_q,
+        state_0.body_qd,
+        state_0.particle_q,
+        forces,
+        state_0.particle_q,
+        zero_stiff,
+        include_body_contacts=False,
+    )
+    np.testing.assert_array_equal(forces.numpy(), 0.0)
+    np.testing.assert_array_equal(solver.collision.contact_hessian_diagonal().numpy(), 0.0)
+
+    partial_stiff = wp.array([0.0, 1.0, 1.0, 0.0, 1.0, 1.0], dtype=float, device=device)
+    solver.collision.accumulate_contact_force(
+        1.0 / 60.0,
+        0,
+        None,
+        state_0.body_q,
+        state_0.body_q,
+        state_0.body_qd,
+        state_0.particle_q,
+        forces,
+        state_0.particle_q,
+        partial_stiff,
+        include_body_contacts=False,
+    )
+    forces_np = forces.numpy()
+    test.assertTrue(np.isfinite(forces_np).all())
+    test.assertLess(float(forces_np[0, 2]), -1.0e-6)
+    test.assertLess(float(forces_np[1, 2]), -1.0e-6)
+    test.assertGreater(float(forces_np[3, 2]), 1.0e-6)
+    test.assertGreater(float(forces_np[4, 2]), 1.0e-6)
+
+
 devices = get_test_devices()
 
 
@@ -2213,6 +2310,14 @@ add_function_test(
     TestSolverStyle3D,
     "test_millimeter_edge_edge_self_contact",
     test_millimeter_edge_edge_self_contact,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_pinned_edge_edge_self_contact",
+    test_pinned_edge_edge_self_contact,
     devices=devices,
     check_output=False,
 )
