@@ -11278,6 +11278,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
             <actuator>
                 <position joint="a" kp="10" forcerange="-2 2"/>
                 <velocity joint="a" kv="1"/>
+                <position joint="a" kp="10" gear="0 1 0"/>
                 <position joint="b" kp="10"/>
                 <velocity joint="b" kv="1" forcelimited="false"/>
             </actuator>
@@ -11288,9 +11289,9 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         solver = SolverMuJoCo(model, disable_contacts=True)
         model.joint_effort_limit.fill_(5.0)
         solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        # Each ball axis has a position then a velocity actuator. Only a's velocity and b's position
-        # actuators follow the new limit; b's velocity actuator keeps the default 1e6 limit.
-        expected = [[-2.0, 2.0], [-5.0, 5.0]] * 3 + [[-5.0, 5.0], [-1.0e6, 1.0e6]] * 3
+        # Actuators drive only their geared ball axis: a has X position/velocity plus Y position;
+        # b has X position/velocity. Only unauthored force-limited drives follow joint_effort_limit.
+        expected = [[-2.0, 2.0], [-5.0, 5.0], [-5.0, 5.0], [-5.0, 5.0], [-1.0e6, 1.0e6]]
         np.testing.assert_allclose(solver.mjw_model.actuator_forcerange.numpy()[0], expected)
 
     @requires(*MUJOCO_MODULES)
@@ -11319,10 +11320,10 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 solver = SolverMuJoCo(model, disable_contacts=True)
                 model.joint_effort_limit.fill_(5.0)
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-                forcerange = solver.mjw_model.actuator_forcerange.numpy()[:, :3]
+                forcerange = solver.mjw_model.actuator_forcerange.numpy()[:, :1]
                 # The authoring world keeps [-2, 2]; the other world follows the effort limit.
-                np.testing.assert_allclose(forcerange[authored_world], [[-2.0, 2.0]] * 3)
-                np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]] * 3)
+                np.testing.assert_allclose(forcerange[authored_world], [[-2.0, 2.0]])
+                np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]])
 
 
 class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
@@ -14296,12 +14297,12 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
     def test_joint_target_kinematic_initial_damping(self):
         """Resolve every ball axis using physical inertia and preserve explicit edits."""
         xml = self.MJCF.replace('type="hinge" axis="0 0 1"', 'type="ball" armature="0.3"')
-        # The imported ball drive expands into three axis actuators.
         position = '<position name="pos_dampratio" joint="j1" kp="100" dampratio="1.0"/>'
         axes = "".join(
             f'<position joint="j1" kp="100" dampratio="1" gear="{gear} 0 0 0"/>' for gear in ("1 0 0", "0 1 0", "0 0 1")
         )
-        native = self.solver._mujoco.MjModel.from_xml_string(xml.replace(position, axes))
+        xml = xml.replace(position, axes)
+        native = self.solver._mujoco.MjModel.from_xml_string(xml)
         expected = -native.actuator_biasprm[:, 2]
         for cpu in (True, False):
             with self.subTest(cpu=cpu):

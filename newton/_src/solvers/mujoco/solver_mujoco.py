@@ -9893,9 +9893,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         if mode == JointTargetMode.POSITION:
                             args["gainprm"] = [kp, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             args["biasprm"] = [0, -kp, -kd, 0, 0, 0, 0, 0, 0, 0]
-                            # A ball joint's authored range lives on a single source row
-                            # (keyed by the joint base DOF); apply it to every axis actuator.
-                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, qd_start, True))
+                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, ai, True))
                             axis_to_actuator[ai, 0] = actuator_count
                             mjc_actuator_ctrl_source_list.append(0)  # JOINT_TARGET
                             mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
@@ -9906,7 +9904,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         elif mode == JointTargetMode.POSITION_VELOCITY:
                             args["gainprm"] = [kp, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             args["biasprm"] = [0, -kp, 0, 0, 0, 0, 0, 0, 0, 0]
-                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, qd_start, True))
+                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, ai, True))
                             axis_to_actuator[ai, 0] = actuator_count
                             mjc_actuator_ctrl_source_list.append(0)  # JOINT_TARGET
                             mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
@@ -9918,7 +9916,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         if mode in (JointTargetMode.VELOCITY, JointTargetMode.POSITION_VELOCITY):
                             args["gainprm"] = [kd, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             args["biasprm"] = [0, 0, -kd, 0, 0, 0, 0, 0, 0, 0]
-                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, qd_start, False))
+                            spec.add_actuator(target=name, **joint_target_actuator_kwargs(args, ai, False))
                             axis_to_actuator[ai, 1] = actuator_count
                             mjc_actuator_ctrl_source_list.append(0)  # JOINT_TARGET
                             mjc_actuator_to_newton_idx_list.append(-(template_dof + 2))  # negative = velocity
@@ -10580,9 +10578,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if ctrl_source == int(SolverMuJoCo.CtrlSource.JOINT_TARGET):
                 is_position = newton_idx >= 0
                 dof = newton_idx if is_position else -(newton_idx + 2)
-                ball_joint = mjc_actuator_to_newton_ball_jnt_list[actuator]
-                if ball_joint >= 0:
-                    dof = int(joint_qd_start[ball_joint])
                 info = joint_target_ranges.get((dof, is_position))
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
@@ -13085,7 +13080,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         for actuator, dof in enumerate(dofs):
             if sources[actuator] != SolverMuJoCo.CtrlSource.JOINT_TARGET or dof < 0 or source_rows[actuator] < 0:
                 continue
-            # Ball axes share the imported actuator's base DOF and damping ratio.
             source_dof = int(source_dofs[source_rows[actuator]])
             # Native CPU MuJoCo only simulates the template world.
             for world in range(1 if self.use_mujoco_cpu else nworld):

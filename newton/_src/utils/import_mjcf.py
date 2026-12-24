@@ -963,11 +963,12 @@ def parse_mjcf(
             When multiple position actuators share one joint target, the last supplies both gains.
             A velocity actuator takes precedence for damping regardless of order. Use ``ctrl_direct=True``
             to keep independent actuator controls in MuJoCo.
-            A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator is folded into the
-            joint-target drive, so the targets stay in joint units: the actuator is imported with unit gear, ``kp``,
-            ``kv``, ``damping`` and ``armature`` are scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange``
-            by ``1 / gear`` (bounds swapped for a negative ``gear``). Position/velocity actuators whose gear cannot be
-            folded (a gear on a multi-DOF joint, a vector gear or a zero gear) are imported as
+            A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator, or a single-axis rotational
+            ``gear`` on a ball joint, is folded into that DOF's joint-target drive, so the targets stay in joint units:
+            the actuator is imported with unit axis gear, ``kp``, ``kv``, ``damping`` and ``armature`` are scaled by
+            ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange`` by ``1 / gear`` (bounds swapped for a negative
+            ``gear``). Position/velocity actuators whose gear cannot be folded (a multi-axis gear, a gear on a free
+            joint, a parent-frame ``jointinparent`` gear, or a zero gear) are imported as
             :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT` so that MuJoCo applies the gear.
             For position-only joint-target drives using ``dampratio``, constructing
             :class:`~newton.solvers.SolverMuJoCo` initializes zero entries in
@@ -4711,6 +4712,7 @@ def parse_mjcf(
             crank_length = None
             qd_start = -1
             total_dofs = 0
+            target_joint_is_ball = False
             target_joint_name = joint_name or joint_in_parent_name
 
             if crank_site_name or slider_site_name:
@@ -4755,11 +4757,12 @@ def parse_mjcf(
                     target_name_for_log = target_joint_name
                     trntype = 1 if joint_in_parent_name else 0
                 elif target_joint_name in joint_name_to_idx:
-                    # Fallback: combined Newton joint (applies to all DOFs)
+                    # Fallback: combined Newton joint (ball or free joint)
                     joint_idx = joint_name_to_idx[target_joint_name]
                     qd_start = builder.joint_qd_start[joint_idx]
                     lin_dofs, ang_dofs = builder.joint_dof_dim[joint_idx]
                     total_dofs = lin_dofs + ang_dofs
+                    target_joint_is_ball = builder.joint_type[joint_idx] == int(JointType.BALL)
                     target_idx = qd_start  # DOF index for joint actuators
                     target_name_for_log = target_joint_name
                     trntype = 1 if joint_in_parent_name else 0
@@ -4816,18 +4819,26 @@ def parse_mjcf(
 
             ctrl_source_val = SolverMuJoCo.CtrlSource.CTRL_DIRECT
             folded_gear = 1.0
-            if actuator_type in {"position", "velocity"} and trntype == 0 and total_dofs != 0 and not ctrl_direct:
-                # SolverMuJoCo rebuilds JOINT_TARGET actuators with unit gear. A scalar gear on a one-DOF joint is
-                # folded into the joint-target drive below; other non-unit gears (vector gear, zero gear) cannot be
-                # folded and keep the MuJoCo actuator (CTRL_DIRECT) so MuJoCo compiles the gear in.
+            folded_axis = 0
+            if (
+                actuator_type in {"position", "velocity"}
+                and trntype == 0
+                and (total_dofs == 1 or target_joint_is_ball)
+                and not ctrl_direct
+            ):
+                # SolverMuJoCo rebuilds JOINT_TARGET actuators with unit axis gear. A scalar gear on a one-DOF joint,
+                # or a single-axis rotational gear on a ball joint, is folded into that DOF's joint-target drive below;
+                # multi-axis, parent-frame, free-joint, or zero gears cannot be folded and keep the MuJoCo actuator
+                # (CTRL_DIRECT) so MuJoCo compiles the gear in.
                 gear = np.zeros(6)
                 authored_gear = np.array(merged_attrib.get("gear", "1").split(), dtype=float)
                 gear[: len(authored_gear)] = authored_gear
-                if np.allclose(gear, (1.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+                nonzero_axes = np.flatnonzero(gear[:total_dofs] != 0.0)
+                if len(nonzero_axes) == 1 and not np.any(gear[total_dofs:]):
                     ctrl_source_val = SolverMuJoCo.CtrlSource.JOINT_TARGET
-                elif total_dofs == 1 and gear[0] != 0.0 and not np.any(gear[1:]):
-                    ctrl_source_val = SolverMuJoCo.CtrlSource.JOINT_TARGET
-                    folded_gear = float(gear[0])
+                    folded_axis = int(nonzero_axes[0])
+                    folded_gear = float(gear[folded_axis])
+                    target_idx = qd_start + folded_axis
             # Folding gear g into the actuator scales stiffness/damping/armature by g**2.
             gear_sq = folded_gear**2
             ctrlrange_is_derived = False
@@ -4851,33 +4862,31 @@ def parse_mjcf(
                     biasprm = vec10(0.0, -kp, dampratio, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 ctrlrange_is_derived = inherit_actuator_range(merged_attrib, joint_name, qd_start, "ctrl")
                 if ctrl_source_val == SolverMuJoCo.CtrlSource.JOINT_TARGET:
-                    for i in range(total_dofs):
-                        dof_idx = qd_start + i
-                        builder.joint_target_ke[dof_idx] = kp
-                        current_mode = builder.joint_target_mode[dof_idx]
-                        if current_mode == int(JointTargetMode.VELOCITY):
-                            # A velocity actuator was already parsed for this DOF - upgrade to POSITION_VELOCITY.
-                            # We intentionally preserve the existing kd from the velocity actuator rather than
-                            # overwriting it with this position actuator's kv, since the velocity actuator's
-                            # kv takes precedence for velocity control.
-                            builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
-                        elif current_mode in (int(JointTargetMode.NONE), int(JointTargetMode.POSITION)):
-                            builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
-                            builder.joint_target_kd[dof_idx] = kv
+                    dof_idx = target_idx
+                    builder.joint_target_ke[dof_idx] = kp
+                    current_mode = builder.joint_target_mode[dof_idx]
+                    if current_mode == int(JointTargetMode.VELOCITY):
+                        # A velocity actuator was already parsed for this DOF - upgrade to POSITION_VELOCITY.
+                        # We intentionally preserve the existing kd from the velocity actuator rather than
+                        # overwriting it with this position actuator's kv, since the velocity actuator's
+                        # kv takes precedence for velocity control.
+                        builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
+                    elif current_mode in (int(JointTargetMode.NONE), int(JointTargetMode.POSITION)):
+                        builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
+                        builder.joint_target_kd[dof_idx] = kv
 
             elif actuator_type == "velocity":
                 kv = parse_float(merged_attrib, "kv", 1.0) * gear_sq  # MuJoCo default kv=1
                 gainprm = vec10(kv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 biasprm = vec10(0.0, 0.0, -kv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                 if ctrl_source_val == SolverMuJoCo.CtrlSource.JOINT_TARGET:
-                    for i in range(total_dofs):
-                        dof_idx = qd_start + i
-                        current_mode = builder.joint_target_mode[dof_idx]
-                        if current_mode == int(JointTargetMode.POSITION):
-                            builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
-                        elif current_mode == int(JointTargetMode.NONE):
-                            builder.joint_target_mode[dof_idx] = int(JointTargetMode.VELOCITY)
-                        builder.joint_target_kd[dof_idx] = kv
+                    dof_idx = target_idx
+                    current_mode = builder.joint_target_mode[dof_idx]
+                    if current_mode == int(JointTargetMode.POSITION):
+                        builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
+                    elif current_mode == int(JointTargetMode.NONE):
+                        builder.joint_target_mode[dof_idx] = int(JointTargetMode.VELOCITY)
+                    builder.joint_target_kd[dof_idx] = kv
 
             elif actuator_type == "intvelocity":
                 kp = parse_float(merged_attrib, "kp", 1.0)
@@ -4989,9 +4998,9 @@ def parse_mjcf(
                     parsed_attrs["mujoco:actuator_dampingpoly"] = wp.vec2(
                         float(poly[0]) * gear_sq, float(poly[1]) * gear_sq
                     )
-                parsed_attrs["mujoco:actuator_gear"] = wp.types.vector(length=6, dtype=wp.float32)(
-                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                )
+                unit_gear = [0.0] * 6
+                unit_gear[folded_axis] = 1.0
+                parsed_attrs["mujoco:actuator_gear"] = wp.types.vector(length=6, dtype=wp.float32)(*unit_gear)
             if crank_length is not None:
                 parsed_attrs["mujoco:actuator_cranklength"] = crank_length
 
