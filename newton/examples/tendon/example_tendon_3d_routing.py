@@ -164,6 +164,9 @@ class Example:
 
         axis_z = (0.0, 0.0, 1.0)
         drive_mu = 1000.0
+        # This drive demonstrates no-slip routing. Two elastic pieces resolve the two sides
+        # of each pulley without refining the wraps for the deliberately high friction.
+        wrap_split_count = 2
         builder.add_tendon(
             [
                 newton.TendonGuide(
@@ -178,6 +181,7 @@ class Example:
                     radius=self.r1,
                     orientation=1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
                 ),
@@ -187,6 +191,7 @@ class Example:
                     radius=self.r2,
                     orientation=-1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
                 ),
@@ -196,6 +201,7 @@ class Example:
                     radius=self.r3,
                     orientation=1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
                 ),
