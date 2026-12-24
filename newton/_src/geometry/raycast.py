@@ -388,10 +388,11 @@ def ray_intersect_cylinder(
                     foot = _compensated_cross(ray_direction, cross_cap)
                     root_cap = wp.sqrt(delta_cap)
                     n = foot - root_cap * ray_direction
-                    t = (-b_cap - root_cap) / a_cap
-                    if t < 0.0 or sign * n[2] < 0.0:
+                    t_num = -b_cap - root_cap
+                    if t_num < 0.0 or sign * n[2] < 0.0:
                         n = foot + root_cap * ray_direction
-                        t = (-b_cap + root_cap) / a_cap
+                        t_num = -b_cap + root_cap
+                    t = t_num / a_cap
                     if t >= 0.0 and t < min_t and sign * n[2] >= 0.0:
                         min_t = t
                         cap_normal = n
@@ -399,32 +400,27 @@ def ray_intersect_cylinder(
         inv_d_z = 1.0 / dz
         for i in range(2):
             t = wp.where(i == 0, to_top, to_bot) * inv_d_z
-            if t >= 0.0:
+            if 0.0 <= t and t < min_t:
                 x = ray_origin[0] + t * ray_direction[0]
                 y = ray_origin[1] + t * ray_direction[1]
                 if x * x + y * y <= r * r:
-                    min_t = wp.min(min_t, t)
+                    min_t = t
+                    cap_normal = wp.vec3(0.0, 0.0, wp.where(i == 0, 1.0, -1.0))
 
     if min_t < max_t:
         t_hit = min_t
         hit_local = ray_origin + t_hit * ray_direction
-        z_clamped = wp.min(h, wp.max(-h, hit_local[2]))
-        if capsule:
-            normal_local = wp.vec3(hit_local[0], hit_local[1], 0.0)
-            if t_hit < side_t:
-                normal_local = wp.vec3(cap_normal)
-        elif z_clamped >= (h - EPSILON) or z_clamped <= (-h + EPSILON):
-            normal_local = wp.vec3(0.0, 0.0, z_clamped)
+        # A side hit can round to the height of a cap. Use the winning root.
+        if t_hit < side_t:
+            normal_local = wp.vec3(cap_normal)
         elif barrel_radius > 0.0:
             radial_length = wp.sqrt(hit_local[0] * hit_local[0] + hit_local[1] * hit_local[1])
-            circle_height = wp.sqrt(barrel_radius * barrel_radius - hit_local[2] * hit_local[2])
-            normal_local = wp.vec3(
-                hit_local[0] / radial_length,
-                hit_local[1] / radial_length,
-                hit_local[2] / circle_height,
-            )
+            # Scale by the profile height instead of dividing by it: it vanishes at a tangent rim.
+            circle_sq = barrel_radius * barrel_radius - hit_local[2] * hit_local[2]
+            radial_scale = wp.sqrt(wp.max(circle_sq, 0.0)) / wp.max(radial_length, MINVAL)
+            normal_local = wp.vec3(hit_local[0] * radial_scale, hit_local[1] * radial_scale, hit_local[2])
         else:
-            normal_local = wp.vec3(hit_local[0], hit_local[1], axial_scale * hit_local[2])
+            normal_local = wp.vec3(hit_local[0], hit_local[1], 0.0)
         normal = wp.normalize(normal_local)
 
     return t_hit, normal
@@ -702,35 +698,46 @@ def ray_intersect_shape_local(
 
 
 @wp.func_native("""
-    // Evaluate the residual before subtracting the shape position: the latter
-    // can be much smaller than an ULP of the original world-space origin.
+    const double anchor = wp::dot(wp::sub(_pose.p, _origin), _direction);
     wp::vec3d residual;
-    for (int i = 0; i < 3; ++i)
-        residual[i] = ::fma(double(_anchor), double(_direction[i]), double(_origin[i])) - double(_pose.p[i]);
+    for (int i = 0; i < 3; ++i) {
+        // Subtract shared translations first, retaining any sub-ULP offset (FastTwoSum).
+        const float a = _origin[i], b = _pose.p[i];
+        const float delta = a - b;
+        const float low = ::fabsf(a) >= ::fabsf(b) ? (a - delta) - b : a - (delta + b);
+        residual[i] = ::fma(anchor, double(_direction[i]), double(delta)) + low;
+    }
 
     // Start just outside an expanded local AABB. A bounding sphere would
     // put the origin too far from the side of a long, narrow cylinder.
-    const wp::quat_t<double> q(_pose.q);
-    const wp::vec3d o = wp::quat_rotate_inv(q, residual);
-    const wp::vec3d d = wp::quat_rotate_inv(q, wp::vec3d(_direction));
+    wp::vec3d o = residual, d(_direction);
+    if (_pose.q.x != 0.0f || _pose.q.y != 0.0f || _pose.q.z != 0.0f) {
+        const wp::quat_t<double> q(_pose.q);
+        o = wp::quat_rotate_inv(q, o);
+        d = wp::quat_rotate_inv(q, d);
+    }
     const double radius = double(_size[0]) + (_size[2] > 0.0f ? _size[1] : 0.0f);
-    double shift = -double(_anchor);
+    // Compare entry parameters as ratios and divide only for the limiting slab.
+    double num = -anchor, den = 1.0;
     for (int i = 0; i < 3; ++i) {
         const double extent = 2.0 * radius + (i == 2 ? _size[1] : 0.0f);
-        if (d[i] != 0.0)
-            shift = wp::max(shift, ((d[i] > 0.0 ? -extent : extent) - o[i]) / d[i]);
+        const double entry = (d[i] > 0.0 ? -o[i] : o[i]) - extent;
+        const double speed = ::fabs(d[i]);
+        if (speed > 0.0 && entry * den > num * speed) {
+            num = entry;
+            den = speed;
+        }
     }
+    const double shift = num / den;
     const wp::vec3d p = wp::add(o, wp::mul(d, shift));
-    return wp::vec4d(p[0], p[1], p[2], double(_anchor) + shift);
+    return wp::vec4d(p[0], p[1], p[2], anchor + shift);
 """)
-def _shift_ray_precise(
-    _pose: wp.transform, _size: wp.vec3, _origin: wp.vec3, _direction: wp.vec3, _anchor: float
-) -> wp.vec4d: ...
+def _shift_ray_precise(_pose: wp.transform, _size: wp.vec3, _origin: wp.vec3, _direction: wp.vec3) -> wp.vec4d: ...
 
 
 @wp.func(inline=False)
-def _shift_ray(pose: wp.transform, size: wp.vec3, origin: wp.vec3, direction: wp.vec3, anchor: float):
-    s = _shift_ray_precise(pose, size, origin, direction, anchor)
+def _shift_ray(pose: wp.transform, size: wp.vec3, origin: wp.vec3, direction: wp.vec3):
+    s = _shift_ray_precise(pose, size, origin, direction)
     z = float(s[2])
     o = wp.vec3(float(s[0]), float(s[1]), z)
     hi = float(s[3])
@@ -775,14 +782,14 @@ def _make_ray_intersect_shape(compute_normal: bool):
         ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction)
 
         if geomtype == GeoType.CAPSULE or geomtype == GeoType.CYLINDER:
-            # Once float32 cannot resolve a unit step, translate the world ray
-            # before rotation and restore its distance only after computing the normal.
+            # The center can be behind the ray even on a distant side hit.
+            # Check the origin and half-height before float32 loses unit resolution.
             hi = float(0.0)
             lo = float(0.0)
             z_low = float(0.0)
-            anchor = -wp.dot(ray_origin_local, ray_direction_local)
-            if anchor >= wp.static(2.0**24):
-                ray_origin_local, hi, lo, z_low = _shift_ray(geom_to_world, size, ray_origin, ray_direction, anchor)
+            limit = wp.static(2.0**24)
+            if wp.dot(ray_origin_local, ray_origin_local) >= limit * limit or size[1] >= limit:
+                ray_origin_local, hi, lo, z_low = _shift_ray(geom_to_world, size, ray_origin, ray_direction)
             t_hit, normal_local = _intersect_round_shape(
                 size, geomtype, ray_origin_local, ray_direction_local, MAXVAL, z_low
             )

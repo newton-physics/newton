@@ -294,14 +294,16 @@ def test_ray_intersect_cylinder(test: TestRaycast, device: str):
     geom_to_world = wp.transform_identity()
     size = wp.vec3(0.5, 1.0, 0.0)  # r, h
 
-    # (name, origin, direction, expected)
+    # A side hit within EPSILON of a cap still has a radial normal.
     cases = [
-        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5),
-        ("hit_cap", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0),
-        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0),
+        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, (-1, 0, 0)),
+        ("near_rim", wp.vec3(-2.0, 0.0, 1.0 - 2.0**-22), wp.vec3(1.0, 0.0, 0.0), 1.5, (-1, 0, 0)),
+        ("bottom", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, (0, 0, -1)),
+        ("top", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, (0, 0, 1)),
+        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, (0, 0, 0)),
     ]
 
-    for name, origin, direction, expected in cases:
+    for name, origin, direction, expected, normal in cases:
         with test.subTest(name):
             wp.launch(
                 kernel_test_geom,
@@ -310,6 +312,7 @@ def test_ray_intersect_cylinder(test: TestRaycast, device: str):
                 device=device,
             )
             test.assertAlmostEqual(out_t.numpy()[0], expected, delta=1e-5)
+            np.testing.assert_array_equal(out_n.numpy()[0], normal)
 
 
 def test_ray_intersect_barrel_cylinder(test: TestRaycast, device: str):
@@ -358,6 +361,21 @@ def test_ray_intersect_barrel_cylinder(test: TestRaycast, device: str):
                 device=device,
             )
             test.assertAlmostEqual(out_t.numpy()[0], expected, delta=2.0e-4)
+
+    # When barrel_radius == half_height the side is tangent to the disk,
+    # including the sphere limit where the rim shrinks to a point.
+    for end_radius, origin, direction in (
+        (radius, wp.vec3(-2.0, 0.0, half_height), wp.vec3(1.0, 0.0, 0.0)),
+        (0.0, wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0)),
+    ):
+        size = wp.vec3(end_radius, half_height, half_height)
+        wp.launch(
+            kernel_test_geom,
+            dim=1,
+            inputs=[out_t, out_n, geom_to_world, size, GeoType.CYLINDER, origin, direction, 0],
+            device=device,
+        )
+        np.testing.assert_array_equal(out_n.numpy()[0], (0, 0, 1))
 
 
 def test_ray_intersect_cone(test: TestRaycast, device: str):
@@ -1057,6 +1075,52 @@ def test_intersect_ray_distant_shapes(test: TestRaycast, device: str):
     np.testing.assert_array_equal(normal.numpy(), expected)
 
 
+def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
+    """A ray can approach the side of a long shape while moving away from its center."""
+    builder = newton.ModelBuilder()
+    far = 2.0**31
+    half_height = 4.0 * far
+    for add_shape in (builder.add_shape_capsule, builder.add_shape_cylinder):
+        builder.begin_world()
+        add_shape(-1, radius=1.0, half_height=half_height)
+        builder.end_world()
+    builder.begin_world()
+    builder.add_shape_cylinder(-1, radius=2.0**-10, half_height=far - 256.0)
+    builder.end_world()
+    builder.begin_world()
+    z = 2.0**60
+    pose = wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity())
+    builder.add_shape_cylinder(-1, radius=2.0**25, half_height=1.0, xform=pose)
+    builder.end_world()
+    model = builder.finalize(device=device)
+
+    dx = np.sqrt(0.75)
+    # World, origin, direction, expected distance and normal.
+    cases = [
+        (0, (-far, 0, 2 * far), (0.5, 0, dx), 2 * far, (-1, 0, 0)),
+        (1, (-far, 0, 2 * far), (0.5, 0, dx), 2 * far, (-1, 0, 0)),
+        # The side hit is below the top, but its height rounds to the cap.
+        (1, (-dx * far, 0, half_height - 0.5 * far), (dx, 0, 0.5), far, (-1, 0, 0)),
+        # This nearly axial ray reaches the side only after passing the top disk.
+        (2, (-(2**20), 0, 16), (2.0**-11, 0, 1.0 - 2.0**-23), -1.0, (0, 0, 0)),
+        # A shared world translation must not obscure a nearby cap.
+        (3, (2**24, 0, z), (dx, 0, 0.5), 2.0, (0, 0, 1)),
+    ]
+    worlds, origins, directions, distances, normals = zip(*cases, strict=True)
+    dist = wp.empty(len(cases), dtype=float, device=device)
+    normal = wp.empty(len(cases), dtype=wp.vec3, device=device)
+    newton.intersect_ray(
+        model,
+        ray_origins=wp.array(origins, dtype=wp.vec3, device=device),
+        ray_directions=wp.array(directions, dtype=wp.vec3, device=device),
+        ray_worlds=wp.array(worlds, dtype=wp.int32, device=device),
+        out_dist=dist,
+        out_normal=normal,
+    )
+    test.assertEqual(dist.numpy().tolist(), list(distances))
+    np.testing.assert_array_equal(normal.numpy(), normals)
+
+
 def test_intersect_ray_world_planes(test: TestRaycast, device: str, backend: str = "warp"):
     rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi)
 
@@ -1322,6 +1386,9 @@ add_function_test(
 add_function_test(TestRaycast, "test_intersect_ray", test_intersect_ray, devices=devices)
 add_function_test(TestRaycast, "test_intersect_ray_count", test_intersect_ray_count, devices=devices)
 add_function_test(TestRaycast, "test_intersect_ray_distant_shapes", test_intersect_ray_distant_shapes, devices=devices)
+add_function_test(
+    TestRaycast, "test_intersect_ray_distant_side_normals", test_intersect_ray_distant_side_normals, devices=devices
+)
 for test_func in (
     test_intersect_ray,
     test_intersect_ray_global_world,
