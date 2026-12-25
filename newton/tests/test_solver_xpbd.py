@@ -323,6 +323,64 @@ def test_prismatic_joint_recovers_from_large_transverse_separation(test, device)
     )
 
 
+def test_linear_axes_off_the_joint_frame_axes(test, device):
+    """Hold, limit and drive joints along linear axes that are not joint frame axes."""
+    dof = newton.ModelBuilder.JointDofConfig
+    drive = {"target_ke": 1000.0, "target_kd": 50.0}
+    diagonal = (0.6, 0.0, 0.8)
+    across = (-0.8, 0.0, 0.6)
+    # name, linear axes, position targets, velocity targets, coordinates the joint settles at (None while it slides)
+    cases = [
+        ("position", [dof(axis=diagonal, **drive)], [0.5], [0.0], [0.5]),
+        ("negative axis", [dof(axis=(-0.6, 0.0, -0.8), **drive)], [0.5], [0.0], [0.5]),
+        ("limit", [dof(axis=diagonal, limit_lower=-0.1, limit_upper=0.3, **drive)], [0.5], [0.0], [0.3]),
+        ("velocity", [dof(axis=diagonal, target_kd=50.0)], [0.0], [0.4], None),
+        ("two axes", [dof(axis=diagonal, **drive), dof(axis=across, **drive)], [0.3, -0.2], [0.0] * 2, [0.3, -0.2]),
+        (
+            "three axes, left-handed",
+            [dof(axis=axis, **drive) for axis in (diagonal, across, (0.0, 1.0, 0.0))],
+            [0.3, -0.2, 0.1],
+            [0.0] * 3,
+            [0.3, -0.2, 0.1],
+        ),
+    ]
+    # start off the lines and the plane the joints leave free
+    offset = np.array((0.1, 0.2, -0.1), dtype=np.float32)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _, axes, *_ in cases:
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(0.01 * np.eye(3)))
+        builder.add_articulation([builder.add_joint_d6(-1, body, linear_axes=axes)])
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    body_q = state0.body_q.numpy()
+    body_q[:, :3] += offset
+    state0.body_q.assign(body_q)
+    control.joint_target_q.assign(np.concatenate([target_q for _, _, target_q, _, _ in cases]))
+    control.joint_target_qd.assign(np.concatenate([target_qd for _, _, _, target_qd, _ in cases]))
+
+    solver = newton.solvers.SolverXPBD(model)
+    for _ in range(200):
+        solver.step(state0, state1, control, None, 0.005)
+        state0, state1 = state1, state0
+
+    body_q = state0.body_q.numpy()
+    body_qd = state0.body_qd.numpy()
+    for body, (name, axes, _, target_qd, settled) in enumerate(cases):
+        directions = np.array([axis.axis for axis in axes])
+        with test.subTest(case=name):
+            np.testing.assert_allclose(body_qd[body, :3], target_qd @ directions, atol=1.0e-3)
+            position = body_q[body, :3]
+            if settled is None:
+                np.testing.assert_allclose(position, (position @ directions[0]) * directions[0], atol=1.0e-3)
+            else:
+                np.testing.assert_allclose(position, settled @ directions, atol=1.0e-3)
+
+
 def test_prismatic_joint_retains_extension_in_parent_moment_arm(test, device):
     """Retain valid prismatic extension in the parent moment arm."""
     extension = 0.5
@@ -3383,6 +3441,14 @@ add_function_test(
     TestSolverXPBD,
     "test_prismatic_joint_recovers_from_large_transverse_separation",
     test_prismatic_joint_recovers_from_large_transverse_separation,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_linear_axes_off_the_joint_frame_axes",
+    test_linear_axes_off_the_joint_frame_axes,
     devices=devices,
     check_output=False,
 )

@@ -947,6 +947,49 @@ def update_joint_axis_weighted_target(
     return wp.spatial_vector(axis_targets, axis_weights)
 
 
+# joint axis components up to this size are rounding noise: scaled by the range of an unlimited axis, one would unlock a
+# direction the joint has to hold
+LINEAR_AXIS_TOLERANCE = 1.0e-6
+
+
+@wp.func
+def linear_axes_frame(joint_axis: wp.array[wp.vec3], axis_start: int, axis_count: int):
+    """Return the rotation from the frame a joint's linear rows are solved in to its joint frame.
+
+    Axes that all lie along joint frame axes keep the joint frame. Otherwise the first axis becomes +X or -X, and a
+    second one completes the XY plane, so limits, targets and locked directions apply along the axes themselves.
+    """
+    aligned = True
+    # a fixed range unrolls, which keeps the kernel differentiable
+    for i in range(3):
+        if i < axis_count:
+            a = wp.abs(joint_axis[axis_start + i])
+            second_largest = wp.min(wp.max(a[0], a[1]), wp.min(wp.max(a[1], a[2]), wp.max(a[0], a[2])))
+            if second_largest > LINEAR_AXIS_TOLERANCE:
+                aligned = False
+    if aligned:
+        return wp.identity(n=3, dtype=float)
+
+    axis_0 = wp.normalize(joint_axis[axis_start])
+    if axis_count > 1:
+        normal = wp.cross(axis_0, joint_axis[axis_start + 1])
+        if wp.length(normal) > LINEAR_AXIS_TOLERANCE:
+            normal = wp.normalize(normal)
+            return wp.matrix_from_cols(axis_0, wp.cross(normal, axis_0), normal)
+    return wp.quat_to_matrix(wp.quat_between_vectors(wp.vec3(wp.sign(axis_0[0]), 0.0, 0.0), axis_0))
+
+
+@wp.func
+def axis_in_linear_frame(lin_frame: wp.mat33, axis: wp.vec3):
+    """Express a joint-frame axis in the frame of :func:`linear_axes_frame`."""
+    v = wp.transpose(lin_frame) * axis
+    return wp.vec3(
+        wp.where(wp.abs(v[0]) > LINEAR_AXIS_TOLERANCE, v[0], 0.0),
+        wp.where(wp.abs(v[1]) > LINEAR_AXIS_TOLERANCE, v[1], 0.0),
+        wp.where(wp.abs(v[2]) > LINEAR_AXIS_TOLERANCE, v[2], 0.0),
+    )
+
+
 @wp.kernel
 def solve_body_joints(
     body_q: wp.array[wp.transform],
@@ -1132,6 +1175,10 @@ def solve_body_joints(
             ang_delta_c += angular_c * (d_lambda * angular_relaxation)
 
     else:
+        # limits, targets and locked directions act per coordinate, so measure them along the joint's own axes
+        lin_frame = linear_axes_frame(joint_axis, axis_start, lin_axis_count)
+        rel_p = wp.transpose(lin_frame) * rel_p
+
         # compute joint target, stiffness, damping
         axis_limits = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -1139,7 +1186,7 @@ def solve_body_joints(
         axis_target_vel_kd = wp.spatial_vector()
         # avoid a for loop here since local variables would need to be modified which is not yet differentiable
         if lin_axis_count > 0:
-            axis = joint_axis[axis_start]
+            axis = axis_in_linear_frame(lin_frame, joint_axis[axis_start])
             lo_temp = axis * joint_limit_lower[axis_start]
             up_temp = axis * joint_limit_upper[axis_start]
             axis_limits = wp.spatial_vector(vec_min(lo_temp, up_temp), vec_max(lo_temp, up_temp))
@@ -1154,7 +1201,7 @@ def solve_body_joints(
         if lin_axis_count > 1:
             axis_idx = axis_start + 1
             target_axis_idx = target_axis_start + 1
-            axis = joint_axis[axis_idx]
+            axis = axis_in_linear_frame(lin_frame, joint_axis[axis_idx])
             lower = joint_limit_lower[axis_idx]
             upper = joint_limit_upper[axis_idx]
             axis_limits = update_joint_axis_limits(axis, lower, upper, axis_limits)
@@ -1169,7 +1216,7 @@ def solve_body_joints(
         if lin_axis_count > 2:
             axis_idx = axis_start + 2
             target_axis_idx = target_axis_start + 2
-            axis = joint_axis[axis_idx]
+            axis = axis_in_linear_frame(lin_frame, joint_axis[axis_idx])
             lower = joint_limit_lower[axis_idx]
             upper = joint_limit_upper[axis_idx]
             axis_limits = update_joint_axis_limits(axis, lower, upper, axis_limits)
@@ -1212,10 +1259,10 @@ def solve_body_joints(
             elif axis_stiffness[dim] > 0.0:
                 projected_rel_p[dim] = wp.clamp(axis_target_pos[dim], lower, upper)
 
-        frame_p = wp.quat_to_matrix(wp.transform_get_rotation(X_wp))
+        frame_p = wp.quat_to_matrix(wp.transform_get_rotation(X_wp)) * lin_frame
         # Use the admissible point for the parent lever arm: the parent anchor would
         # discard valid extension, while the child anchor would include separation error.
-        r_p = wp.transform_point(X_wp, projected_rel_p) - world_com_p
+        r_p = wp.transform_point(X_wp, lin_frame * projected_rel_p) - world_com_p
         r_c = x_c - world_com_c
 
         # for loop will be unrolled, so we can modify local variables
