@@ -42,6 +42,10 @@ from .linear_solver import NonZeroEntry, PcgSolver, SparseMatrixELL
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
 
+_FLOAT32_MIN_NORMAL = math.ldexp(1.0, -126)
+_FLOAT32_MAX = float.fromhex("0x1.fffffep127")
+_FLOAT32_EPS = 2.0**-23
+
 
 class _LegacyUnset:
     def __repr__(self) -> str:
@@ -253,6 +257,37 @@ class SolverStyle3D(SolverBase):
 
         enable_mouse_dragging: bool = False
         """Whether to enable the mouse-dragging kernel."""
+
+        self_contact_friction_mu: float = 0.0
+        """Coulomb coefficient for cloth self-contact. Use zero to disable friction or a positive normal float32."""
+
+        self_contact_friction_epsilon: float = 1.0e-2
+        """Positive tangential smoothing speed [m/s] for regularized sliding friction."""
+
+        self_contact_friction_suppress_during_untangling: bool = False
+        """Skip friction on faces and edges with active edge-face untangling constraints."""
+
+        def _validate_self_friction(self, dt: float | None = None, thickness: float = 0.0) -> None:
+            """Validate friction settings and their time-scaled smoothing distance."""
+            mu = self.self_contact_friction_mu
+            if mu != 0.0 and not _FLOAT32_MIN_NORMAL <= mu <= _FLOAT32_MAX:
+                raise ValueError("Config.self_contact_friction_mu must be zero or a positive normal float32 value.")
+            if not math.isfinite(self.self_contact_friction_epsilon) or self.self_contact_friction_epsilon <= 0.0:
+                raise ValueError("Config.self_contact_friction_epsilon must be finite and positive.")
+            if dt is not None and mu > 0.0:
+                smoothing_distance = self.self_contact_friction_epsilon * dt
+                if not _FLOAT32_MIN_NORMAL <= smoothing_distance <= _FLOAT32_MAX:
+                    raise ValueError(
+                        "Config.self_contact_friction_epsilon * dt must be finite and representable "
+                        "as a positive float32 value."
+                    )
+                # The secant-to-normal stiffness ratio is bounded by mu * thickness / smoothing_distance.
+                # Keep the normal contribution resolvable when the two blocks are added in float32.
+                if smoothing_distance < _FLOAT32_EPS * mu * thickness:
+                    raise ValueError(
+                        "Self-contact friction is too stiff for float32. Increase Config.self_contact_friction_epsilon "
+                        "or decrease Config.self_contact_friction_mu."
+                    )
 
     config: Config
     """Live solver options, retained by reference when supplied at construction.
@@ -558,6 +593,7 @@ class SolverStyle3D(SolverBase):
                 stacklevel=2,
             )
 
+        config._validate_self_friction()
         if int(dynamics) & ~int(SolverStyle3D.Dynamics.ALL):
             raise ValueError(f"Unsupported dynamics flags: {dynamics!r}.")
 
@@ -693,12 +729,14 @@ class SolverStyle3D(SolverBase):
                 configuration. See :ref:`style3d-contact-forces` for conventions and supported rows.
 
         Raises:
-            ValueError: If :attr:`Config.iterations` is less than one, a
+            ValueError: If self-contact friction settings or the enabled
+                smoothing distance are invalid, :attr:`Config.iterations` is less than one, a
                 stiffness ratio is non-finite or negative, or
                 ``augmented_lagrangian_rho_scale`` is non-finite or negative.
                 Neither input nor output state is modified in this case.
         """
         self._apply_module_options()
+        self.config._validate_self_friction(dt, 2.0 * self.collision.radius if self.collision is not None else 0.0)
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
         for name, ratio in (
@@ -729,6 +767,11 @@ class SolverStyle3D(SolverBase):
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
         if self.collision is not None:
+            self.collision.configure_self_friction(
+                self.config.self_contact_friction_mu,
+                self.config.self_contact_friction_epsilon,
+                self.config.self_contact_friction_suppress_during_untangling,
+            )
             self.collision.frame_begin(particle_q, particle_qd, dt)
 
         wp.launch(
@@ -1213,6 +1256,7 @@ class SolverStyle3D(SolverBase):
             collision_kernels.handle_vertex_triangle_contacts_kernel,
             collision_kernels.handle_edge_edge_contacts_kernel,
             collision_kernels.solve_untangling_kernel,
+            collision_kernels.self_friction_multiply_kernel,
         ):
             self._set_module_options(
                 {
