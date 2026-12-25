@@ -1,0 +1,6 @@
+﻿newton.geometry.MaterialPairProperties
+======================================
+
+.. currentmodule:: newton.geometry
+
+.. autodata:: MaterialPairProperties

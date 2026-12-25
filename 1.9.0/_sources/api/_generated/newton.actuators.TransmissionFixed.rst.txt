@@ -1,0 +1,8 @@
+﻿newton.actuators.TransmissionFixed
+==================================
+
+.. autoclass:: newton.actuators.TransmissionFixed
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise
