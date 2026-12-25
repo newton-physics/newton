@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import array
 import itertools
 import os
 import unittest
@@ -555,7 +556,34 @@ devices = get_test_devices()
 
 
 class TestColoring(unittest.TestCase):
-    pass
+    def test_set_coloring_copies_non_numpy_groups(self):
+        """Keep particle indices independent of later edits to a caller's buffer."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 2, [(0.0, 0.0, 0.0)] * 2, [1.0] * 2)
+        group = array.array("i", [0])
+        builder.set_coloring([group])
+        group[0] = 1
+
+        model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.particle_colors.numpy(), [0, -1])
+        np.testing.assert_array_equal(model.particle_color_groups[0].numpy(), [0])
+
+    def test_finalize_partial_particle_colors(self):
+        """Mark particles outside all color groups as unassigned."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 4, [(0.0, 0.0, 0.0)] * 4, [1.0] * 4)
+        for groups, expected in (
+            ([], [-1, -1, -1, -1]),
+            ([[]], [-1, -1, -1, -1]),
+            ([[3], [0, 2]], [1, -1, 1, 0]),
+            ([[3], [], [0, 2]], [2, -1, 2, 0]),
+        ):
+            with self.subTest(groups=groups):
+                builder.set_coloring(groups)
+                model = builder.finalize(device="cpu")
+                for actual, original in zip(model.particle_color_groups, groups, strict=True):
+                    np.testing.assert_array_equal(actual.numpy(), original)
+                np.testing.assert_array_equal(model.particle_colors.numpy(), expected)
 
 
 add_function_test(TestColoring, "test_coloring_trimesh", test_coloring_trimesh, devices=devices, check_output=False)

@@ -14697,15 +14697,19 @@ class ModelBuilder:
         """
         Sets coloring information with user-provided coloring.
 
+        Empty groups retain their color index. Particles absent from every group have
+        color index -1 in the finalized model.
+
         Args:
             particle_color_groups: A list of list or `np.array` with `dtype`=`int`. The length of the list is the number of colors
                 and each list or `np.array` contains the indices of vertices with this color.
         """
-        particle_color_groups = [
-            color_group if isinstance(color_group, np.ndarray) else np.array(color_group)
-            for color_group in particle_color_groups
-        ]
-        self.particle_color_groups = particle_color_groups
+        groups = []
+        for group in particle_color_groups:
+            indices = group if isinstance(group, np.ndarray) else np.array(group)
+            # NumPy infers float64 for [], which cannot index particle_colors.
+            groups.append(indices if indices.size else np.empty(0, dtype=np.intp))
+        self.particle_color_groups = groups
 
     def color(
         self,
@@ -16630,7 +16634,7 @@ class ModelBuilder:
             m.particle_max_radius = np.max(self.particle_radius) if len(self.particle_radius) > 0 else 0.0
             m.particle_max_velocity = self.particle_max_velocity
 
-            particle_colors = np.empty(self.particle_count, dtype=int)
+            particle_colors = np.full(self.particle_count, -1, dtype=np.int32)
             for color in range(len(self.particle_color_groups)):
                 particle_colors[self.particle_color_groups[color]] = color
             m.particle_colors = wp.array(particle_colors, dtype=int)
