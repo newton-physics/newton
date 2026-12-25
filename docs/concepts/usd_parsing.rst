@@ -610,10 +610,12 @@ each of its curves keeps its own body range but shares that articulation. The im
 ready for :meth:`~newton.ModelBuilder.finalize` with no extra steps.
 
 A cable-owned articulation resolves self-collision from the curve prim (see the articulation
-remapping below), falling back to the ``enable_self_collisions`` argument. The attribute is read
-directly from the curve; no articulation API schema needs to be applied to it. In a welded graph,
-any member curve authoring self-collision off disables it for the whole graph. A cable joined to
-a rigid body's articulation follows that articulation's setting.
+remapping below). To preserve an existing ``newton:selfCollisionEnabled`` value, apply
+``NewtonArticulationRootAPI`` to each ``BasisCurves`` prim that authors it. Newton logs and
+ignores values without that API. In a welded graph, any curve whose resolved setting is
+``false`` disables self-collision for the whole graph. The ``enable_self_collisions``
+argument supplies the default when no member curve provides an applicable setting.
+A cable joined to a rigid body's articulation follows that articulation's setting.
 
 .. code-block:: python
 
@@ -1028,7 +1030,11 @@ On articulation root prims (with ``PhysicsArticulationRootAPI`` or ``NewtonArtic
      - ``self_collision_enabled``
      - Direct mapping
 
-The parser resolves ``self_collision_enabled`` from either ``newton:selfCollisionEnabled`` or ``physxArticulation:enabledSelfCollisions`` (in resolver priority order). The ``enable_self_collisions`` argument to :meth:`newton.ModelBuilder.add_usd` is used as the default when neither attribute is authored.
+The parser resolves ``self_collision_enabled`` from either ``newton:selfCollisionEnabled`` or
+``physxArticulation:enabledSelfCollisions`` in resolver priority order. The Newton attribute
+requires ``NewtonArticulationRootAPI`` on the prim that authors it. The
+``enable_self_collisions`` argument to :meth:`newton.ModelBuilder.add_usd` supplies the
+default when no applicable authored value is resolved.
 
 **Body gravity:**
 
@@ -1145,7 +1151,7 @@ When multiple physics solvers define conflicting attributes for the same propert
 
 The attribute resolution process follows a three-layer fallback hierarchy to determine which value to use:
 
-1. **Authored Values**: Resolvers are queried in priority order; the first resolver that finds an authored value on the prim returns it and remaining resolvers are not consulted.
+1. **Authored Values**: Resolvers are queried in priority order; the first resolver that finds an authored value on the prim returns it and remaining resolvers are not consulted. Newton schema attributes are considered only when their owning API schema is applied to the prim.
 2. **Importer Defaults**: If no authored value is found, Newton's importer uses a property-specific fallback (e.g. ``builder.default_joint_cfg.armature`` for joint armature). This takes precedence over schema-level defaults.
 3. **Approximated Schema Defaults**: If neither an authored value nor an importer default is available, Newton falls back to a hardcoded approximation of each solver's schema default, defined in Newton's resolver mapping. These approximations will be replaced by actual USD schema defaults in a future release.
 
@@ -1155,7 +1161,9 @@ The order of resolvers in the ``schema_resolvers`` list determines priority, wit
 
 .. code-block:: usda
 
-   def RevoluteJoint "shoulder_joint" {
+   def RevoluteJoint "shoulder_joint" (
+       prepend apiSchemas = ["NewtonJointAPI"]
+   ) {
        float newton:armature = 0.01
        float physxJoint:armature = 0.02
        float mjc:armature = 0.03
