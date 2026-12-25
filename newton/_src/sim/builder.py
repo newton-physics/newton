@@ -13923,6 +13923,18 @@ class ModelBuilder:
         to create beams and sheets. Each hexahedral cell is decomposed into 5
         tetrahedral elements.
 
+        Each free particle, including those on the boundary, has mass
+        ``density * cell_x * cell_y * cell_z`` [kg]. Particles fixed by the
+        ``fix_*`` options have zero mass. With no fixed particles, the grid has
+        ``(dim_x + 1) * (dim_y + 1) * (dim_z + 1)`` free particles. For example,
+        a grid with two cells along each axis has 8 cells and 27 particles.
+
+        Even at the same physical size and density, total mass can vary with
+        grid resolution. To obtain a target ``total_mass`` [kg] when the number
+        of free particles ``num_free`` is positive, set
+        ``density = total_mass / (num_free * cell_x * cell_y * cell_z)``.
+        Use :meth:`add_soft_mesh` to distribute mass by tetrahedron rest volume.
+
         Args:
             pos: The position of the solid in world space
             rot: The orientation of the solid in world space
@@ -13933,7 +13945,7 @@ class ModelBuilder:
             cell_x: The width of each cell in the x-direction
             cell_y: The width of each cell in the y-direction
             cell_z: The width of each cell in the z-direction
-            density: The density of each particle
+            density: Density [kg/m^3] used to compute each free particle's mass.
             k_mu: The first elastic Lame parameter
             k_lambda: The second elastic Lame parameter
             k_damp: The viscous damping coefficient [Pa·s].
