@@ -16,12 +16,96 @@ from newton._src.geometry.inertia import (
     compute_inertia_mesh,
     compute_inertia_shape,
     compute_inertia_sphere,
+    transform_inertia,
 )
 from newton._src.geometry.types import GeoType
 from newton.tests.unittest_utils import assert_np_equal
 
 
 class TestInertia(unittest.TestCase):
+    def test_compound_body_rotated_offset_inertia(self):
+        """Accumulate asymmetric shapes about their shared center of mass."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        masses, centers, inertias = [], [], []
+        shapes = (
+            ((0.1, 0.2, 0.3), 200.0, (0.4, -0.2, 0.8), (0.3, -0.4, 0.7)),
+            ((0.4, 0.1, 0.2), 700.0, (-0.3, 0.6, 0.1), (-0.8, 0.2, -0.5)),
+            ((0.2, 0.3, 0.1), 1500.0, (0.7, 0.3, -0.2), (0.1, 0.9, 0.4)),
+        )
+        for half, density, center, angles in shapes:
+            quat = wp.quat_rpy(*angles)
+            builder.add_shape_box(
+                body,
+                xform=wp.transform(center, quat),
+                hx=half[0],
+                hy=half[1],
+                hz=half[2],
+                cfg=newton.ModelBuilder.ShapeConfig(density=density),
+            )
+            mass = 8.0 * np.prod(half) * density
+            diagonal = mass / 3.0 * (np.sum(np.square(half)) - np.square(half))
+            # Independent float64 quaternion rotation and parallel-axis oracle.
+            x, y, z, w = np.asarray(quat, dtype=np.float64)
+            rotation = np.array(
+                [
+                    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                ]
+            )
+            masses.append(mass)
+            centers.append(center)
+            inertias.append(rotation @ np.diag(diagonal) @ rotation.T)
+            total = sum(masses)
+            com = np.average(centers, axis=0, weights=masses)
+            expected = np.zeros((3, 3))
+            for shape_mass, shape_com, shape_inertia in zip(masses, centers, inertias, strict=True):
+                offset = np.asarray(shape_com) - com
+                expected += shape_inertia + shape_mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
+            self.assertAlmostEqual(builder.body_mass[body], total, delta=total * 1e-6)
+            np.testing.assert_allclose(builder.body_com[body], com, atol=1e-7, rtol=1e-6)
+            np.testing.assert_allclose(
+                np.asarray(builder.body_inertia[body]).reshape(3, 3), expected, atol=1e-6, rtol=3e-6
+            )
+            np.testing.assert_allclose(
+                np.asarray(builder.body_inv_inertia[body]).reshape(3, 3), np.linalg.inv(expected), atol=1e-6, rtol=3e-6
+            )
+
+    def test_compound_body_accumulation_matches_warp(self):
+        """Compare host mass accumulation with the original Warp arithmetic."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        rng = np.random.default_rng(7)
+        mass, com, inertia = 0.0, wp.vec3(0.0), wp.mat33(0.0)
+        for _ in range(8):
+            half = rng.uniform(0.05, 0.5, size=3)
+            xform = wp.transform(wp.vec3(*rng.uniform(-1.0, 1.0, size=3)), wp.quat_rpy(*rng.uniform(-3.0, 3.0, size=3)))
+            builder.add_shape_box(body, xform=xform, hx=half[0], hy=half[1], hz=half[2])
+            # Reference: the accumulation through Warp's Python-scope builtins.
+            shape_mass, shape_com, shape_inertia = compute_inertia_shape(
+                GeoType.BOX, tuple(float(h) for h in wp.vec3(*half)), None, builder.default_shape_cfg.density
+            )
+            shape_com = wp.transform_point(xform, shape_com)
+            new_mass = mass + shape_mass
+            new_com = (com * mass + shape_com * shape_mass) / new_mass
+            inertia = transform_inertia(mass, inertia, new_com - com, wp.quat_identity()) + transform_inertia(
+                shape_mass, shape_inertia, new_com - shape_com, xform.q
+            )
+            mass, com = new_mass, new_com
+            np.testing.assert_array_equal(builder.body_mass[body], mass)
+            expected_inertia = np.asarray(inertia).reshape(3, 3)
+            expected_inverse = np.linalg.inv(expected_inertia.astype(np.float64))
+            for actual, expected in (
+                (builder.body_com[body], np.asarray(com)),
+                (builder.body_inertia[body], expected_inertia),
+                (builder.body_inv_inertia[body], expected_inverse),
+            ):
+                # The float32 dot products and matrix products can round differently.
+                # Scale the tolerance by the whole value to allow cancellation near zero.
+                atol = 8 * np.finfo(np.float32).eps * np.max(np.abs(expected))
+                np.testing.assert_allclose(np.asarray(actual).reshape(expected.shape), expected, rtol=0.0, atol=atol)
+
     def test_cube_mesh_inertia(self):
         # Unit cube
         vertices = [
@@ -467,6 +551,64 @@ class TestInertia(unittest.TestCase):
         assert_np_equal(np.array(com), np.array(com_ref), tol=1e-6)
         assert_np_equal(np.array(I), np.array(I_ref), tol=1e-2)
         assert_np_equal(np.array(I), np.array(I_box), tol=1e-2)
+
+    @staticmethod
+    def _unit_density_body_mass_and_inertia(mesh):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_mesh(body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(density=1.0))
+        model = builder.finalize(device="cpu")
+        return model.body_mass.numpy()[body], np.diag(model.body_inertia.numpy()[body])
+
+    def test_compute_mass_properties_after_vertex_assignment(self):
+        """Assigning vertices keeps the cached mass properties until they are recomputed explicitly."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.vertices = mesh.vertices * 2.0
+        self.assertAlmostEqual(mesh.mass, 1.0, places=4)
+
+        mesh.compute_mass_properties()
+        # a 2 m cube at unit density weighs 8 kg like a freshly built one
+        mass, inertia = self._unit_density_body_mass_and_inertia(mesh)
+        self.assertAlmostEqual(mass, 8.0, places=4)
+        np.testing.assert_allclose(inertia, [16.0 / 3.0] * 3, rtol=1e-4)
+
+    def test_compute_mass_properties_moves_center_of_mass(self):
+        """Recomputing after translating the vertices moves the center of mass with them."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        offset = np.array([0.3, -0.2, 0.7], dtype=np.float32)
+        mesh.vertices = mesh.vertices + offset
+        np.testing.assert_allclose(np.array(mesh.com), [0.0, 0.0, 0.0], atol=1e-6)
+
+        mesh.compute_mass_properties()
+        np.testing.assert_allclose(np.array(mesh.com), offset, atol=1e-5)
+        self.assertAlmostEqual(mesh.mass, 1.0, places=4)
+
+    def test_compute_mass_properties_after_index_assignment(self):
+        """Recomputing after assigning new indices matches a mesh built from the new geometry."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.indices = mesh.indices[: len(mesh.indices) // 2]
+        mesh.compute_mass_properties()
+        expected = newton.Mesh(mesh.vertices, mesh.indices)
+        self.assertAlmostEqual(mesh.mass, expected.mass, places=6)
+        np.testing.assert_allclose(np.array(mesh.com), np.array(expected.com), atol=1e-6)
+        np.testing.assert_allclose(np.array(mesh.inertia), np.array(expected.inertia), rtol=1e-6)
+
+    def test_compute_mass_properties_rejects_invalid_connectivity(self):
+        """An in-place edit leaving an out-of-range index is rejected and keeps the cached values."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mass = mesh.mass
+        mesh.indices[-1] = len(mesh.vertices)
+        with self.assertRaises(ValueError):
+            mesh.compute_mass_properties()
+        self.assertEqual(mesh.mass, mass)
+
+    def test_compute_mass_properties_sets_has_inertia(self):
+        """A mesh created without inertia gets it from compute_mass_properties."""
+        mesh = newton.Mesh.create_box(1.0, duplicate_vertices=False, compute_inertia=False)
+        self.assertFalse(mesh.has_inertia)
+        mesh.compute_mass_properties()
+        self.assertTrue(mesh.has_inertia)
+        self.assertAlmostEqual(mesh.mass, 8.0, places=4)
 
     def test_hollow_mesh_inertia_uses_requested_thickness(self):
         """Verify hollow mesh inertia uses the requested shell thickness and scale, not the cached shell."""

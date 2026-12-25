@@ -290,7 +290,7 @@ class _InitializeModelSensorCamera:
 
 
 class KpiInitializeModelSensorCamera(_InitializeModelSensorCamera):
-    version = "2"  # The ground plane is added before replicate().
+    version = "3"  # The scenes come from #5576: the kitchen franka_cabinet and an ANYmal C quadruped.
     params = (["franka_cabinet", "quadruped"], [4096])
     timeout = 3600
 
@@ -371,8 +371,9 @@ class FastInitializeViewerGL:
     params = (["g1"], [256])
     param_names = ["robot", "world_count"]
 
-    rounds = 1
-    repeat = 3
+    # Viewer timings vary more between processes than between samples in one process.
+    rounds = 2
+    repeat = 2
     number = 1
     min_run_count = 1
 
@@ -399,6 +400,7 @@ class FastInitializeViewerGL:
 
 
 class FastInitializeModelSensorCamera(_InitializeModelSensorCamera):
+    version = "1"  # The scenes come from #5576: the kitchen franka_cabinet and an ANYmal C quadruped.
     params = (["franka_cabinet", "quadruped"], [256])
     # The time differs more between processes than between samples, so sample two processes.
     rounds = 2

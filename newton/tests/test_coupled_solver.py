@@ -358,6 +358,22 @@ class _StepCountingCopySolver(SolverBase, CouplingInterface):
             wp.copy(state_out.particle_qd, state_in.particle_qd)
 
 
+class _ProxyHeightRecordingSolver(SolverBase, CouplingInterface):
+    """Test destination that records the proxy body height each step sees and writes no proxy rows."""
+
+    instances: ClassVar[dict[str, "_ProxyHeightRecordingSolver"]] = {}
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.proxy_row = int(np.flatnonzero(model.body_flags.numpy() & int(newton.BodyFlags.PROXY))[0])
+        self.heights = []
+        self.instances[model.name] = self
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        del state_out, control, contacts, dt
+        self.heights.append(float(state_in.body_q.numpy()[self.proxy_row][2]))
+
+
 class _EffectiveMassCountingSolver(_StepCountingCopySolver):
     """Copy solver that counts effective-mass evaluations and keeps the default refresh flags."""
 
@@ -2182,6 +2198,72 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertIs(filtered._soft_contact_mesh_data, contacts._soft_contact_mesh_data)
         np.testing.assert_array_equal(filtered.soft_contact_tids.numpy()[:count], -1)
 
+    @unittest.skipUnless(wp.is_cuda_available(), "Volume SDFs require CUDA")
+    def test_full_surface_sdf_mesh_contacts_survive_the_entry_filter(self):
+        """Keep SDF mesh vertex, edge, and face rows of a capable entry."""
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joint = builder.add_joint_free(child=body)
+        builder.add_articulation([joint])
+        cfg = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=True)
+        cfg.configure_sdf(force_sdf=True)
+        builder.add_shape_mesh(body=body, mesh=newton.Mesh.create_box(0.5, 0.5, 0.1), cfg=cfg)
+        builder.add_cloth_grid(
+            pos=wp.vec3(-0.3, -0.3, 0.105),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=4,
+            dim_y=4,
+            cell_x=0.15,
+            cell_y=0.15,
+            mass=0.1,
+            particle_radius=0.01,
+        )
+        model = builder.finalize(device="cuda")
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="nxn",
+            soft_contact_gap=0.02,
+            enable_rigid_soft_full_surface_contact=True,
+            rigid_soft_full_surface_mesh_backend="sdf",
+        )
+        np.testing.assert_array_equal(pipeline._soft_sdf_mesh_shapes, [0])
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        count = int(contacts.soft_contact_count.numpy()[0])
+        indices = contacts.soft_contact_indices.numpy()[:count]
+        for kind, mask in (
+            ("vertex", indices[:, 1] < 0),
+            ("edge", (indices[:, 1] >= 0) & (indices[:, 2] < 0)),
+            ("face", indices[:, 2] >= 0),
+        ):
+            self.assertTrue(np.any(mask), f"expected at least one {kind} row")
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="A",
+                    solver=_FullSurfaceControlRecordingSolver,
+                    bodies=[body],
+                    joints=[joint],
+                    particles=list(range(model.particle_count)),
+                )
+            ],
+        )
+        coupled.step(state, model.state(), None, contacts, dt=1.0 / 60.0)
+
+        filtered = coupled._entry_contact_buffers["A"]
+        self.assertEqual(int(filtered.soft_contact_count.numpy()[0]), count)
+        mapping = coupled._entry_soft_contact_src_to_dst["A"].numpy()[:count]
+        self.assertTrue(np.all(mapping >= 0))
+        np.testing.assert_array_equal(filtered.soft_contact_indices.numpy()[mapping], indices)
+        np.testing.assert_array_equal(
+            filtered.soft_contact_body_pos.numpy()[mapping], contacts.soft_contact_body_pos.numpy()[:count]
+        )
+        self.assertTrue(filtered._enable_rigid_soft_full_surface_contact)
+
     def test_entry_control_arrays_are_mapped_to_local_dofs(self):
         """Entry solvers should receive control arrays in their local DOF namespace."""
         _ControlRecordingSolver.instances.clear()
@@ -2844,6 +2926,50 @@ class TestSolverCoupledBasic(unittest.TestCase):
         np.testing.assert_allclose(solver.dt_values, [0.1, 0.1, 0.1])
         np.testing.assert_allclose(state.particle_qd.numpy()[0], np.array([0.0, 6.0, 0.0]))
 
+    def test_entry_scratch_substeps_see_synchronized_proxy_pose(self):
+        """Every substep of a non-in-place entry sees the proxy pose synchronized for the coupled step."""
+        _ProxyHeightRecordingSolver.instances.clear()
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        source_body = builder.add_body(mass=1.0)
+        recorder_body = builder.add_body(mass=1.0)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupledProxy(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="source", solver=SolverSemiImplicit, bodies=[source_body]),
+                SolverCoupled.Entry(
+                    name="recorder",
+                    solver=_ProxyHeightRecordingSolver,
+                    bodies=[recorder_body],
+                    substeps=2,
+                    in_place=False,
+                ),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[
+                    SolverCoupledProxy.Proxy(
+                        source="source",
+                        destination="recorder",
+                        bodies=[source_body],
+                        mode="staggered",
+                        collision_pipeline=lambda _view: None,
+                    )
+                ]
+            ),
+        )
+
+        state_0, state_1 = model.state(), model.state()
+        synced_heights = []
+        for _ in range(2):
+            coupled.step(state_0, state_1, control=None, contacts=None, dt=0.1)
+            # Staggered proxies see the source's end-of-step pose.
+            synced_heights.append(float(state_1.body_q.numpy()[source_body][2]))
+            state_0, state_1 = state_1, state_0
+
+        heights = _ProxyHeightRecordingSolver.instances["recorder"].heights
+        np.testing.assert_allclose(heights, np.repeat(synced_heights, 2), atol=1.0e-6)
+
     def test_particle_views_deactivate_non_owned_particles(self):
         """Each particle owner view should expose only its owned particles as active."""
         builder = newton.ModelBuilder()
@@ -3157,6 +3283,7 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
                     device=device,
                 )
                 body_world = wp.array((-1, 0, 1), dtype=wp.int32, device=device)
+                body_gravity_scale = wp.ones(3, dtype=wp.float32, device=device)
                 mjc_body_to_newton = wp.array(((1,), (2,)), dtype=wp.int32, device=device)
                 body_gravcomp = wp.array(((0.0,), (0.5,)), dtype=float, device=device)
                 acceleration = wp.empty(3, dtype=wp.vec3, device=device)
@@ -3164,7 +3291,7 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
                 wp.launch(
                     eval_mujoco_coupling_gravity_acceleration_kernel,
                     dim=3,
-                    inputs=[gravity, body_world, mjc_body_to_newton, body_gravcomp, 0],
+                    inputs=[gravity, body_world, body_gravity_scale, mjc_body_to_newton, body_gravcomp, 0, 1, 1],
                     outputs=[acceleration],
                     device=device,
                 )
@@ -3461,8 +3588,7 @@ def _harvest_comoving_proxy_contact(
 
     Without gravity, the particle slightly penetrates the box top and moves up at
     ``particle_speed``, which defaults to ``speed`` (no relative motion). The VBD entry uses
-    closing-only contact damping: the penalty pushes the particle out of the box over the step, and
-    the default two-sided damping would damp that separation. With ``proxy="body"``
+    closing-only contact damping, so the penalty can push the particle out freely. With ``proxy="body"``
     the box is the proxy and the VBD destination entry simulates the particle; the harvested
     proxy-body force is returned. With ``proxy="particle"`` the roles are swapped and the
     harvested proxy-particle force is returned.
@@ -3501,7 +3627,7 @@ def _harvest_comoving_proxy_contact(
             ),
             SolverCoupled.Entry(
                 name="vbd",
-                solver=lambda view: _RecordingVBD(view, iterations=4, soft_contact_damping_bidirectional=False),
+                solver=lambda view: _RecordingVBD(view, iterations=4),
                 bodies=[] if proxy_bodies else [body],
                 particles=[] if proxy_particles else [0],
                 substeps=vbd_substeps,
@@ -4812,6 +4938,118 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         self.assertEqual(int(view.mujoco.equality_constraint_world_start.numpy()[-1]), 1)
         self.assertNotIn("equality_constraint_count", view.overrides)
         self.assertNotIn("equality_constraint_body1", view.overrides)
+
+    def test_compacted_world_frequency_count_matches_rows(self):
+        """Compact the count and world starts of world frequencies with and without a namespace."""
+        for namespace in (None, "test"):
+            with self.subTest(namespace=namespace):
+                prefix = f"{namespace}:" if namespace else ""
+                builder = newton.ModelBuilder()
+                builder.add_custom_frequency(
+                    newton.ModelBuilder.CustomFrequency(
+                        name="item", namespace=namespace, world_attribute=f"{prefix}item_world"
+                    )
+                )
+                for name, references in (("item_body", "body"), ("item_world", "world")):
+                    builder.add_custom_attribute(
+                        newton.ModelBuilder.CustomAttribute(
+                            name=name,
+                            frequency=f"{prefix}item",
+                            dtype=wp.int32,
+                            namespace=namespace,
+                            references=references,
+                        )
+                    )
+                for body in range(2):
+                    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                    builder.add_custom_values(**{f"{prefix}item_body": body, f"{prefix}item_world": 0})
+                model = builder.finalize(device="cpu")
+
+                coupled = SolverCoupled(
+                    model=model,
+                    entries=[
+                        SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0]),
+                        SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1]),
+                    ],
+                )
+
+                view = coupled.view("dst")
+                target = getattr(view, namespace) if namespace else view
+                self.assertEqual(view.custom_frequency_counts[f"{prefix}item"], 1)
+                self.assertEqual(target.item_count, 1)
+                self.assertEqual(target.item_body.shape[0], 1)
+                self.assertEqual(int(target.item_world_start.numpy()[-1]), 1)
+                parent = getattr(model, namespace) if namespace else model
+                self.assertEqual(parent.item_count, 2)
+
+        with self.subTest("custom array named like a count"):
+            # A frequency without world metadata may coexist with a custom array named ``item_count``.
+            builder = newton.ModelBuilder()
+            builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name="item"))
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name="item_body", frequency="item", dtype=wp.int32, references="body"
+                )
+            )
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name="item_count", frequency=newton.Model.AttributeFrequency.BODY, dtype=wp.float32
+                )
+            )
+            for body in range(2):
+                builder.add_body(
+                    mass=1.0, inertia=wp.mat33(np.eye(3)), custom_attributes={"item_count": float(10 + body)}
+                )
+                builder.add_custom_values(item_body=body)
+            model = builder.finalize(device="cpu")
+
+            coupled = SolverCoupled(
+                model=model,
+                entries=[
+                    SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0]),
+                    SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1]),
+                ],
+            )
+
+            view = coupled.view("dst")
+            np.testing.assert_array_equal(view.item_count.numpy(), np.array([11.0], dtype=np.float32))
+
+    def test_compacted_world_frequency_orders_by_declared_world_attribute(self):
+        """Order compacted rows by the declared world attribute, not the first world reference."""
+        builder = newton.ModelBuilder()
+        builder.add_custom_frequency(
+            newton.ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+        )
+        # Register a secondary world reference before the declared owner.
+        for name, references in (("item_peer_world", "world"), ("item_body", "body"), ("item_world", "world")):
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name=name, frequency="test:item", dtype=wp.int32, namespace="test", references=references
+                )
+            )
+        for world in range(2):
+            builder.begin_world()
+            for _ in range(2):
+                body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                builder.add_custom_values(
+                    **{"test:item_body": body, "test:item_world": world, "test:item_peer_world": 1 - world}
+                )
+            builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="src", solver=SolverSemiImplicit, bodies=[0, 2]),
+                SolverCoupled.Entry(name="dst", solver=SolverSemiImplicit, bodies=[1, 3]),
+            ],
+        )
+
+        view = coupled.view("dst")
+        self.assertEqual(view.test.item_count, 2)
+        np.testing.assert_array_equal(view.test.item_body.numpy(), [0, 1])
+        np.testing.assert_array_equal(view.test.item_world.numpy(), [0, 1])
+        np.testing.assert_array_equal(view.test.item_world_start.numpy(), [0, 1, 2, 2])
 
     def test_metadata_projects_nonprefix_custom_references(self):
         """Project custom-frequency metadata without claiming reset ownership."""

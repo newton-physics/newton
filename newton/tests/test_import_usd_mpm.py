@@ -57,8 +57,64 @@ class TestMpmConfigUsdEntryGuards(unittest.TestCase):
             SolverImplicitMPM.Config.create_from_usd(scene)
 
 
+# Per-shape MPM collider attributes and their registered defaults.
+_COLLIDER_ATTRIBUTES = {"margin": -1.0, "friction": -1.0, "adhesion": 0.0, "projection_threshold": -1.0}
+# The MPM attributes authored on each collider.
+_COLLIDER_CASES = {
+    "unset": {},
+    "negative": {"margin": -2.0, "friction": -2.0, "projection_threshold": -2.0},
+    "zero": {"margin": 0.0, "friction": 0.0, "projection_threshold": 0.0},
+    "explicit": {"margin": 0.03, "friction": 0.4, "adhesion": 250.0, "projection_threshold": 0.02},
+}
+_EXPECTED_COLLIDER_ATTRIBUTES = [
+    [authored.get(name, default) for name, default in _COLLIDER_ATTRIBUTES.items()]
+    for authored in _COLLIDER_CASES.values()
+]
+
+
+def _collider_attributes(from_usd: bool, world_count: int = 1) -> np.ndarray:
+    """Return the MPM collider attributes of one collider shape per case, authored through USD or the builder."""
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    for index, authored in enumerate(_COLLIDER_CASES.values()):
+        attributes = {f"mpm:collider_{name}": value for name, value in authored.items()}
+        if not from_usd:
+            builder.add_shape_box(builder.add_body(), hx=1.0, hy=1.0, hz=1.0, custom_attributes=attributes)
+            continue
+        UsdPhysics.RigidBodyAPI.Apply(UsdGeom.Xform.Define(stage, f"/Body{index}").GetPrim())
+        collider = UsdGeom.Cube.Define(stage, f"/Body{index}/Collider").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(collider)
+        for name, value in attributes.items():
+            collider.CreateAttribute(f"newton:{name}", Sdf.ValueTypeNames.Float).Set(value)
+    if from_usd:
+        builder.add_usd(stage, load_visual_shapes=False)
+
+    scene = newton.ModelBuilder()
+    scene.replicate(builder, world_count)
+    model = scene.finalize(device="cpu")
+    return np.stack([getattr(model.mpm, f"collider_{name}").numpy() for name in _COLLIDER_ATTRIBUTES], axis=1)
+
+
 @requires("pxr.Usd")
 class TestImportUsdMPMFixtures(unittest.TestCase):
+    def test_collider_attributes_match_builder(self):
+        """Import USD-authored collider attributes like the same attributes authored through the builder."""
+        for from_usd in (False, True):
+            actual = _collider_attributes(from_usd)
+            for case, expected, attributes in zip(_COLLIDER_CASES, _EXPECTED_COLLIDER_ATTRIBUTES, actual, strict=True):
+                with self.subTest(source="usd" if from_usd else "builder", case=case):
+                    np.testing.assert_allclose(attributes, expected, rtol=1.0e-6)
+
+    def test_replicated_worlds_keep_usd_collider_attributes(self):
+        """Give each replicated world the collider attributes authored in USD."""
+        expected = _EXPECTED_COLLIDER_ATTRIBUTES * 2
+        np.testing.assert_allclose(_collider_attributes(from_usd=True, world_count=2), expected, rtol=1.0e-6)
+
     def test_imports_checked_in_two_prim_fixture(self):
         """Parse the checked-in transformed, unit-scaled, two-material USDA fixture."""
         from pxr import Usd
@@ -650,6 +706,14 @@ class TestImportUsdMPM(unittest.TestCase):
                     [0.0, 0.0, -expected_magnitude],
                     rtol=1.0e-6,
                 )
+
+        with self.subTest("xform"):
+            stage, _scene = self._stage()
+            self._points(stage, "/World/Sand", [Gf.Vec3f()], widths=[0.1])
+            builder = newton.ModelBuilder()
+            pitch = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * wp.pi)
+            builder.add_usd(stage, xform=wp.transform(wp.vec3(), pitch), load_visual_shapes=False)
+            np.testing.assert_allclose(np.asarray(builder.gravity), [0.0, 0.0, -9.81], rtol=1.0e-6, atol=1.0e-6)
 
     def test_rejects_invalid_gravity_before_particle_mutation(self):
         """Validate MPM scene gravity before appending imported particles."""

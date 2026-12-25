@@ -206,12 +206,6 @@ class ViewerGui:
             return False
         return bool(self.ui.io.want_capture_mouse)
 
-    def is_keyboard_capturing(self) -> bool:
-        """Return the backend keyboard-capture request before viewer shortcut exceptions are considered."""
-        if not self.is_available:
-            return False
-        return bool(self.ui.io.want_capture_keyboard)
-
     def on_rendering_paused(self) -> None:
         """Cancel interactions, keeping the current pose when the image freezes."""
         self._cancel_mouse_interaction()
@@ -368,15 +362,6 @@ class ViewerGui:
         camera.yaw -= dx * sensitivity
         camera.pitch += dy * sensitivity
         camera.pitch = max(-89.0, min(89.0, camera.pitch))
-        if hasattr(self._viewer, "_camera_dirty"):
-            self._viewer._camera_dirty = True
-
-    def adjust_camera_fov_from_scroll(self, scroll_y: float, scale: float = 2.0):
-        """Change field of view in degrees from scroll input, clamped to 15 through 90 degrees."""
-        camera = getattr(self._viewer, "camera", None)
-        if camera is None:
-            return
-        camera.fov = max(15.0, min(90.0, camera.fov - scroll_y * scale))
         if hasattr(self._viewer, "_camera_dirty"):
             self._viewer._camera_dirty = True
 
@@ -579,21 +564,6 @@ class ViewerGui:
         self._cam_vel[:] = 0.0
         if hasattr(viewer, "_camera_dirty"):
             viewer._camera_dirty = True
-
-    def map_window_to_target_coords(self, x: float, y: float, window, target_size: tuple[int, int] | None = None):
-        """Scale window coordinates to a target size or framebuffer, leaving coordinates unchanged for unavailable dimensions."""
-        if window is None:
-            return float(x), float(y)
-        win_w, win_h = window.get_size()
-        if win_w <= 0 or win_h <= 0:
-            return float(x), float(y)
-        if target_size is None:
-            tgt_w, tgt_h = window.get_framebuffer_size()
-        else:
-            tgt_w, tgt_h = target_size
-        scale_x = tgt_w / win_w
-        scale_y = tgt_h / win_h
-        return float(x) * scale_x, float(y) * scale_y
 
     def start_picking_from_screen(self, x: float, y: float, to_framebuffer_coords) -> bool:
         """Attempt physics picking against the last displayed State using a viewport-local ray.
@@ -866,11 +836,6 @@ class ViewerGui:
             self._last_fps_time = current_time
             self._fps_frame_count = 0
 
-    def render_frame(self, update_fps: bool = True):
-        """Render GUI into the active OpenGL framebuffer."""
-        self.prepare_frame(update_fps=update_fps)
-        self.render_prepared_frame()
-
     def prepare_frame(self, update_fps: bool = True):
         """Process UI actions before the viewer chooses its next scene image."""
         self._frame_prepared = False
@@ -1107,10 +1072,7 @@ class ViewerGui:
         giz.set_gizmo_size_clip_space(0.07)
         giz.set_axis_limit(0.0)
         giz.set_plane_limit(0.0)
-        try:
-            giz.allow_axis_flip(False)
-        except AttributeError:
-            pass
+        giz.allow_axis_flip(False)
 
         # Camera matrices
         view = viewer.camera.get_view_matrix().reshape(4, 4).transpose()
@@ -1611,18 +1573,7 @@ class ViewerGui:
             | imgui.WindowFlags_.no_move.value
         )
 
-        pushed_window_bg = False
-        try:
-            imgui.set_next_window_bg_alpha(0.7)
-        except AttributeError:
-            try:
-                style = imgui.get_style()
-                bg = style.color_(imgui.Col_.window_bg)
-                r, g, b = bg.x, bg.y, bg.z
-            except Exception:
-                r, g, b = 0.094, 0.094, 0.094
-            imgui.push_style_color(imgui.Col_.window_bg, imgui.ImVec4(r, g, b, 0.7))
-            pushed_window_bg = True
+        imgui.set_next_window_bg_alpha(0.7)
 
         expanded, _ = imgui.begin("Performance Stats", flags=flags)
         if expanded and not custom_only:
@@ -1659,8 +1610,6 @@ class ViewerGui:
                 self.ui.draw_section(f"Example statistics {name}", lambda cb=callback: cb(imgui))
 
         imgui.end()
-        if pushed_window_bg:
-            imgui.pop_style_color()
 
     def _render_scalar_plots(self):
         """Render live scalar plots and array heatmaps."""

@@ -3,6 +3,7 @@
 
 """Unit tests for the :class:`SolverKaminoImpl` class"""
 
+import dataclasses
 import logging
 import time
 import unittest
@@ -17,17 +18,16 @@ import warp as wp
 
 import newton
 import newton._src.solvers.kamino.config as kamino_config
+from newton._src.geometry.types import GeoType
 from newton._src.sim.shape_contact_pairs import _ShapeContactPairs
 from newton._src.solvers.kamino._src.core.control import ControlKamino
 from newton._src.solvers.kamino._src.core.data import DataKamino
 from newton._src.solvers.kamino._src.core.joints import JointActuationType
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.core.shapes import GeoType
 from newton._src.solvers.kamino._src.core.state import StateKamino
 from newton._src.solvers.kamino._src.dynamics import DualProblem
 from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
-from newton._src.solvers.kamino._src.geometry.detector import CollisionDetector
-from newton._src.solvers.kamino._src.integrators import IntegratorEuler, IntegratorMoreauJean
+from newton._src.solvers.kamino._src.integrators import ContactDetector, IntegratorMoreauJean
 from newton._src.solvers.kamino._src.kinematics.jacobians import DenseSystemJacobians, SparseSystemJacobians
 from newton._src.solvers.kamino._src.kinematics.joints import JointCorrectionMode, compute_joints_data
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
@@ -35,9 +35,11 @@ from newton._src.solvers.kamino._src.linalg import LDLBlockSparseSolver, LLTBloc
 from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
 from newton._src.solvers.kamino._src.solvers import PADMMSolver
 from newton._src.solvers.kamino._src.solvers.common import tolerance_scaled_residual
+from newton._src.solvers.kamino._src.utils.sim.simulator import Simulator
 from newton._src.solvers.kamino.examples import print_progress_bar
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
+from newton.tests.kamino.utils.make import NewtonContactDetector
 from newton.tests.kamino.utils.sampling import sample_world_mask
 from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils import basics
@@ -349,7 +351,7 @@ def step_solver(
     state_n: StateKamino,
     control: ControlKamino,
     contacts: ContactsKamino | None = None,
-    detector: CollisionDetector | None = None,
+    detector: ContactDetector | None = None,
     dt: float = 0.001,
     show_progress: bool = False,
 ):
@@ -404,6 +406,14 @@ class TestSolverKaminoConfig(NewtonTestCase):
         for scale in (-0.1, 1.1):
             with self.assertRaises(ValueError):
                 kamino_config.PADMMSolverConfig(warmstart_scale=scale)
+
+    def test_02_validate_angular_velocity_damping(self):
+        """Accept any finite non-negative angular velocity damping rate and reject the rest."""
+        for damping in (0.0, 1.1, 1000.0):
+            self.assertEqual(SolverKamino.Config(angular_velocity_damping=damping).angular_velocity_damping, damping)
+        for damping in (-0.1, float("nan"), float("inf")):
+            with self.subTest(damping=damping), self.assertRaisesRegex(ValueError, "angular velocity damping"):
+                SolverKamino.Config(angular_velocity_damping=damping)
 
     def test_02_reject_dense_adaptive_padmm_penalty(self):
         """Reject adaptive PADMM penalties with dense dynamics."""
@@ -572,116 +582,337 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
 
-    def _make_three_world_model(self) -> newton.Model:
+    def _make_three_world_model(self, z_offset: float = 0.5) -> newton.Model:
         source_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(source_builder)
-        basics.build_sphere_on_plane(builder=source_builder, z_offset=0.5)
+        basics.build_sphere_on_plane(builder=source_builder, z_offset=z_offset)
 
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
         builder.replicate(source_builder, copy_count=3)
         return builder.finalize(device=self.default_device, skip_validation_joints=True)
 
-    def test_pair_tables_match_collision_mode(self):
-        """Retain pair identities only for collision modes that consume them."""
-        for mode, use_detector, pipeline, broadphase, needs_pairs in (
-            ("external", False, "unified", "explicit", False),
-            ("unified_sap", True, "unified", "sap", False),
-            ("unified_nxn", True, "unified", "nxn", False),
-            ("default", True, None, None, True),
-            ("unified_explicit", True, "unified", "explicit", True),
-            ("primitive_sap", True, "primitive", "sap", True),
+    def test_construction_skips_pair_tables(self):
+        """Construct and step on Newton contacts without enumerating shape contact pairs."""
+        model = self._make_three_world_model()
+        self.assertIsNone(model._shape_contact_pairs)
+        with mock.patch.object(
+            _ShapeContactPairs, "build_pairs", autospec=True, side_effect=AssertionError("Enumerated pairs")
         ):
-            with self.subTest(mode=mode):
-                if pipeline == "primitive":
-                    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                    SolverKamino.register_custom_attributes(builder)
-                    builder.begin_world()
-                    for height in (0.0, 0.15):
-                        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, height)))
-                        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-                    builder.end_world()
-                    model = builder.finalize(device=self.default_device)
-                else:
-                    model = self._make_three_world_model()
-                self.assertIsNone(model._shape_contact_pairs)
-                detector_config = (
-                    None
-                    if pipeline is None
-                    else kamino_config.CollisionDetectorConfig(pipeline=pipeline, broadphase=broadphase)
-                )
-                config = SolverKamino.Config(use_collision_detector=use_detector, collision_detector=detector_config)
-                with mock.patch.object(
-                    _ShapeContactPairs,
-                    "build_pairs",
-                    autospec=True,
-                    side_effect=_ShapeContactPairs.build_pairs if needs_pairs else AssertionError("Enumerated pairs"),
-                ) as build:
-                    solver = SolverKamino(model, config=config)
-                    self.assertEqual(solver._model_kamino.geoms.collidable_pairs is not None, needs_pairs)
-                    self.assertEqual(model._shape_contact_pairs is not None, needs_pairs)
-                    if needs_pairs:
-                        build.assert_called_once()
-                        np.testing.assert_array_equal(
-                            solver._model_kamino.geoms.collidable_pairs.numpy(), model.shape_contact_pairs.numpy()
-                        )
-                    if use_detector:
-                        solver._collision_detector_kamino.collide(
-                            data=solver._solver_kamino._data, contacts=solver._contacts_kamino
-                        )
-                    else:
-                        collision_pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=64)
-                        contacts = collision_pipeline.contacts()
-                        state = model.state()
-                        collision_pipeline.collide(state, contacts)
-                        solver.update_contacts(contacts, state)
-                    self.assertEqual(model._shape_contact_pairs is not None, needs_pairs)
+            solver = SolverKamino(model)
+            collision_pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=64)
+            contacts = collision_pipeline.contacts()
+            state = model.state()
+            collision_pipeline.collide(state, contacts)
+            solver.step(state, model.state(), None, contacts, 0.001)
+        self.assertIsNone(model._shape_contact_pairs)
 
-    def test_capacity_allocation_for_pipeline_allocated_after_kamino(self):
-        """Verify capacity allocation for a pipeline allocated after Kamino."""
+    def _make_heterogeneous_model(self) -> newton.Model:
+        """Two worlds on a shared ground plane: four boxes, and one box with a box mesh."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        for box_count, with_mesh in ((4, False), (1, True)):
+            builder.begin_world()
+            for i in range(box_count):
+                body = builder.add_body(xform=wp.transform((0.3 * i, 0.0, 0.2), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            if with_mesh:
+                body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1))
+            builder.end_world()
+        return builder.finalize(device=self.default_device)
+
+    def test_capacity_is_independent_of_pipeline_allocation_order(self):
+        """Size each world from the estimate whether the pipeline is allocated before or after Kamino."""
+        for pipeline_first in (False, True):
+            with self.subTest(pipeline_first=pipeline_first):
+                model = self._make_three_world_model()
+                pipeline = newton.CollisionPipeline(model) if pipeline_first else None
+                solver = SolverKamino(model, config=SolverKamino.Config())
+                if pipeline is None:
+                    pipeline = newton.CollisionPipeline(model)
+                # One sphere-plane pair per world
+                self.assertEqual(solver.world_contact_capacity, [5, 5, 5])
+                self.assertLessEqual(solver._model_kamino.size.sum_of_max_contacts, pipeline.rigid_contact_max)
+
+    def test_capacity_settings(self):
+        """Resolve each capacity setting per world, capped by the pipeline capacity."""
+        model = self._make_heterogeneous_model()
+        rigid_contact_max = newton.CollisionPipeline(model).rigid_contact_max
+        capacities = {}
+        for setting in ("estimate", "upper_bound", 7, [3, 9], 10**9, 2**80, [2**80, 7]):
+            with self.subTest(setting=setting):
+                solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
+                capacities[str(setting)] = solver.world_contact_capacity
+                self.assertEqual(solver._model_kamino.size.sum_of_max_contacts, sum(solver.world_contact_capacity))
+
+        # World 0 has 10 convex pairs; world 1 has a box-plane pair and two mesh pairs
+        self.assertEqual(capacities["estimate"], [50, 5 + 2 * 40])
+        self.assertEqual(capacities["upper_bound"][0], 50)
+        self.assertGreater(capacities["upper_bound"][1], capacities["estimate"][1])
+        self.assertLessEqual(sum(capacities["upper_bound"]), rigid_contact_max)
+        self.assertEqual(capacities["7"], [7, 7])
+        self.assertEqual(capacities["[3, 9]"], [3, 9])
+        self.assertEqual(capacities[str(10**9)], [rigid_contact_max] * 2)
+        self.assertEqual(capacities[str(2**80)], [rigid_contact_max] * 2)
+        self.assertEqual(capacities[str([2**80, 7])], [rigid_contact_max, 7])
+
+        # Reject invalid settings
+        for setting in ("bound", -1, [1, -1], False, [True, 1], {0: 8, 1: 16}, {8, 16}):
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                SolverKamino.Config(max_contacts_per_world=setting)
+        with self.assertRaisesRegex(ValueError, "3 entries"):
+            SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 2, 3]))
+        fields = {f.name: f for f in dataclasses.fields(SolverKamino.Config)}
+        self.assertTrue(fields["max_contacts_per_world"].kw_only)
+
+    def test_capacity_increase_warning(self):
+        """Warn if the estimated capacities exceed the even split of a lowered pipeline capacity."""
         model = self._make_three_world_model()
 
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        # The automatic pipeline capacity bounds the estimate
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            newton.CollisionPipeline(model)
+            SolverKamino(model, config=SolverKamino.Config())
 
-        pipeline = newton.CollisionPipeline(model)
+        # A lowered capacity warns for the estimate only
+        model.rigid_contact_max = 6
+        with self.assertWarnsRegex(newton.NewtonWarning, r"reserves 15 contacts in 3 worlds"):
+            solver = SolverKamino(model, config=SolverKamino.Config())
+        self.assertEqual(solver.world_contact_capacity, [5, 5, 5])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            for setting in ("upper_bound", 5):
+                SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
 
-        # Kamino's capacity should be equal to the pipeline's capacity.
-        self.assertEqual(solver._contacts_kamino.model_max_contacts_host, pipeline.rigid_contact_max)
+    def test_capacity_increase_warning_with_global_mesh(self):
+        """Do not warn for the automatic pipeline capacity when a global mesh counts toward every world."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_shape_mesh(-1, mesh=newton.Mesh.create_box(2.0, 2.0, 0.1))
+        for _ in range(4):
+            builder.begin_world()
+            for i in range(20):
+                body = builder.add_body(xform=wp.transform((0.3 * i, 0.0, 0.3), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
 
-    def test_capacity_allocation_for_pipeline_allocated_before_kamino(self):
-        """Verify capacity allocation for a pipeline allocated before Kamino."""
-        model = self._make_three_world_model()
+        # The estimates exceed the split of the automatic capacity in every broad phase
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            for broad_phase in ("nxn", "sap", "explicit"):
+                with self.subTest(broad_phase=broad_phase):
+                    pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
+                    solver = SolverKamino(model, collision_pipeline=pipeline)
+                    self.assertGreater(sum(solver.world_contact_capacity), pipeline.rigid_contact_max)
 
-        pipeline = newton.CollisionPipeline(model)
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        # The same capacity published to the model does not warn either, unlike a lowered one
+        model.rigid_contact_max = pipeline.rigid_contact_max
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverKamino(model)
+        model.rigid_contact_max -= 1
+        with self.assertWarnsRegex(newton.NewtonWarning, r"lowered from"):
+            SolverKamino(model)
 
-        # Kamino's capacity should be at least as large as the pipeline's capacity. Due to rounding up to the nearest multiple of the world count.
-        self.assertGreaterEqual(solver._contacts_kamino.model_max_contacts_host, pipeline.rigid_contact_max)
+    def test_capacity_follows_pipeline_pairs(self):
+        """Size each world from the pairs that the collision pipeline emits."""
+        estimate = [50, 5 + 2 * 40]
 
-    def test_internal_collision_capacity_updates_model(self):
-        """Verify internal collision capacity updates the Newton model."""
-        model = self._make_three_world_model()
-
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=True))
-        pipeline = newton.CollisionPipeline(model)
-
-        self.assertEqual(model.rigid_contact_max, solver._contacts_kamino.model_max_contacts_host)
-        self.assertEqual(pipeline.rigid_contact_max, solver._contacts_kamino.model_max_contacts_host)
-
-    def test_moreau_uses_internal_detection(self):
-        """Verify Moreau-Jean is selected with internal collision detection."""
-        model = self._make_three_world_model()
-        solver = SolverKamino(
-            model,
-            config=SolverKamino.Config(integrator="moreau", use_collision_detector=True),
+        # An explicit pipeline emits its own pairs
+        model = self._make_heterogeneous_model()
+        pairs = model.shape_contact_pairs.numpy()
+        world1_pairs = pairs[model.shape_world.numpy()[pairs].max(axis=1) == 1]
+        pipeline = newton.CollisionPipeline(
+            model, shape_pairs_filtered=wp.array(world1_pairs, dtype=wp.vec2i, device=self.default_device)
         )
+        solver = SolverKamino(model, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [0, estimate[1]])
 
-        self.assertIsInstance(solver._solver_kamino._integrator, IntegratorMoreauJean)
+        # Without building the model's default pairs
+        model = self._make_heterogeneous_model()
+        pipeline = newton.CollisionPipeline(
+            model, shape_pairs_filtered=wp.array(world1_pairs, dtype=wp.vec2i, device=self.default_device)
+        )
+        solver = SolverKamino(model, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [0, estimate[1]])
+        self.assertIsNone(model._shape_contact_pairs)
+
+        # SAP enumerates the model topology without the assigned pairs
+        model = self._make_heterogeneous_model()
+        model.shape_contact_pairs = None
+        pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=16)
+        with self.assertWarns(newton.NewtonWarning):
+            solver = SolverKamino(model, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [16, 16])
+
+        # External contacts fall back to the topology without assigned pairs
+        model = self._make_heterogeneous_model()
+        model.shape_contact_pairs = None
+        solver = SolverKamino(model)
+        self.assertEqual(solver.world_contact_capacity, estimate)
+
+    def test_explicit_capacity_skips_pair_enumeration(self):
+        """Resolve explicit capacities without enumerating the pairs that the collision pipeline emits."""
+        model = self._make_heterogeneous_model()
+        model.shape_contact_pairs = None
+        pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=16)
+        config = SolverKamino.Config(max_contacts_per_world=8)
+        with mock.patch.object(
+            _ShapeContactPairs, "build_pairs", autospec=True, side_effect=AssertionError("Enumerated pairs")
+        ):
+            solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [8, 8])
+
+    def test_cross_world_pairs_are_skipped(self):
+        """Skip the contacts of an explicit pair between two worlds, which no world can solve."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+        SolverKamino.register_custom_attributes(builder)
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+
+        # The pair lists the world-0 sphere first, but sizing credits it to world 1
+        pairs = wp.array([[0, 1]], dtype=wp.vec2i, device=self.default_device)
+        solver = SolverKamino(model, collision_pipeline=newton.CollisionPipeline(model, shape_pairs_filtered=pairs))
+        self.assertEqual(solver.world_contact_capacity[0], 0)
+        state_in, state_out = model.state(), model.state()
+        solver.step(state_in, state_out, None, None, SIM_DT)
+        self.assertGreater(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(solver._contacts_kamino.world_active_contacts.numpy(), [0, 0])
+        np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
+
+    def test_zero_capacity_world(self):
+        """Step worlds without any constraint next to worlds with contacts."""
+        self.allowOutputRegex(r"[^\n]*Sparse dynamics requires an iterative solver[^\n]*\n", stream="stderr")
+        expect_contact_capacity_warning(self)
+        model = self._make_three_world_model(z_offset=-0.01)
+        for dynamics_solver, sparse in (("padmm", False), ("padmm", True), ("scc", True), ("lox", False)):
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse):
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse or dynamics_solver == "lox",
+                    max_contacts_per_world=[0, 5, 0],
+                )
+                solver = SolverKamino(model, config=config)
+                self.assertEqual(solver.world_contact_capacity, [0, 5, 0])
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                state_in, state_out = model.state(), model.state()
+                for _ in range(3):
+                    pipeline.collide(state_in, contacts)
+                    solver.step(state_in, state_out, None, contacts, SIM_DT)
+                    state_in, state_out = state_out, state_in
+                self.assertTrue(np.isfinite(state_in.body_q.numpy()).all())
+
+                # Only the world with a capacity solves its contacts; the others drop them
+                active = solver._contacts_kamino.world_active_contacts.numpy()
+                self.assertGreater(active[1], 0)
+                self.assertEqual(active[[0, 2]].tolist(), [0, 0])
+                dropped = solver.contacts_dropped.numpy()
+                self.assertEqual(dropped[1], 0)
+                self.assertTrue(np.all(dropped[[0, 2]] > 0))
+
+    def _make_two_box_model(self) -> newton.Model:
+        """Two worlds, each with a box touching a shared ground plane."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        return builder.finalize(device=self.default_device)
+
+    def test_dropped_contacts_are_counted_and_reported(self):
+        """Latch the contacts dropped by full worlds, report them on the host, and clear them on reset."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
+        solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 8]))
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out = model.state(), model.state()
+
+        # Step from the same input so that every step drops the same contacts
+        def simulate():
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, None, contacts, SIM_DT)
+
+        # Count the contacts beyond the capacity of world 0, including in graph replays
+        solver.check_contact_capacity()
+        simulate()
+        dropped = solver.contacts_dropped.numpy()
+        self.assertGreater(dropped[0], 0)
+        self.assertEqual(dropped[1], 0)
+        if self.default_device.is_cuda and not wp.config.verify_cuda:
+            with wp.ScopedCapture(device=self.default_device) as capture:
+                simulate()
+            wp.capture_launch(capture.graph)
+            wp.capture_launch(capture.graph)
+            self.assertEqual(solver.contacts_dropped.numpy()[0], 3 * dropped[0])
+        with self.assertRaisesRegex(RuntimeError, r"world 0: \d+ dropped, capacity 1"):
+            solver.check_contact_capacity()
+
+        # Keep the counters when the reset is rejected
+        reset_config = SolverKamino.ResetConfig(body_poses=SolverKamino.ResetConfig.FromJointQ(model.joint_q[:1]))
+        with self.assertRaises(ValueError):
+            solver.reset(state_in, config=reset_config)
+        self.assertGreater(solver.contacts_dropped.numpy()[0], 0)
+
+        # Clear the counters of the reset worlds only
+        solver.reset(state_in, world_mask=wp.array([False, True, False], dtype=wp.bool, device=self.default_device))
+        self.assertGreater(solver.contacts_dropped.numpy()[0], 0)
+        solver.reset(state_in, world_mask=wp.array([True, False, False], dtype=wp.bool, device=self.default_device))
+        np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
+        solver.check_contact_capacity()
+
+    def test_dropped_contacts_are_counted_without_capacity(self):
+        """Count the dropped contacts when no world has a contact capacity."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
+        solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=0))
+        self.assertIsNone(solver._contacts_kamino)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out = model.state(), model.state()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, SIM_DT)
+        self.assertTrue(np.all(solver.contacts_dropped.numpy() > 0))
+        with self.assertRaisesRegex(RuntimeError, "capacity 0"):
+            solver.check_contact_capacity()
+        solver.reset(state_in)
+        solver.check_contact_capacity()
+
+    def test_simulator_reset_clears_dropped_contacts(self):
+        """Clear the dropped-contact counters of the worlds that the Simulator resets."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
+        config = Simulator.Config(dt=SIM_DT, solver=SolverKamino.Config(max_contacts_per_world=[1, 8]))
+        sim = Simulator(model, config=config)
+        np.testing.assert_array_equal(sim.contacts.world_max_contacts_host, [1, 8])
+        sim.step()
+        dropped = sim.contacts.world_contacts_dropped.numpy()
+        self.assertGreater(dropped[0], 0)
+        self.assertEqual(dropped[1], 0)
+
+        # Clear the counters of the reset worlds only
+        sim.reset(world_mask=wp.array([False, True], dtype=wp.bool, device=self.default_device))
+        self.assertGreater(sim.contacts.world_contacts_dropped.numpy()[0], 0)
+        sim.reset(world_mask=wp.array([True, False], dtype=wp.bool, device=self.default_device))
+        np.testing.assert_array_equal(sim.contacts.world_contacts_dropped.numpy(), [0, 0])
 
     def test_contact_observables_bind_at_allocation(self):
-        """Allocate from the supplied contacts and populate them with native geometry."""
+        """Allocate from the supplied contacts and populate them with Kamino geometry."""
         model = self._make_three_world_model()
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=True))
+        solver = SolverKamino(model)
         flags = {newton.solvers.SolverBase.ObservableKind.CONTACT_F}
         with self.assertRaisesRegex(ValueError, "Contacts"):
             solver.observables(solver.supported_observables)
@@ -719,145 +950,144 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         basics.build_sphere_on_plane(builder=builder, z_offset=0.3)
         model = builder.finalize(device=self.default_device, skip_validation_joints=True)
 
-        config = SolverKamino.Config(integrator="moreau", use_collision_detector=True)
-        solver = SolverKamino(model, config=config)
-
-        detector = solver._collision_detector_kamino
-        contacts = solver._contacts_kamino
-        assert detector is not None
-        assert contacts is not None
-        assert contacts.model_active_contacts is not None
-
-        # Establish that the step-start configuration has no contacts.
-        detector.collide(data=solver._solver_kamino._data, contacts=contacts)
-        self.assertEqual(int(contacts.model_active_contacts.numpy()[0]), 0)
+        pipeline = newton.CollisionPipeline(model)
+        solver = SolverKamino(model, config=SolverKamino.Config(integrator="moreau"), collision_pipeline=pipeline)
+        self.assertIsInstance(solver._solver_kamino._integrator, IntegratorMoreauJean)
 
         state_in = model.state()
         state_out = model.state()
         assert state_in.body_qd is not None
+
+        # Establish that the step-start configuration has no contacts.
+        pipeline.collide(state_in, solver.contacts)
+        self.assertEqual(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+
         # Over the first half-step, the sphere moves 0.35 m down and penetrates the plane.
         state_in.body_qd.assign(np.array([[0.0, 0.0, -7.0, 0.0, 0.0, 0.0]], dtype=np.float32))
 
         solver.step(state_in, state_out, control=None, contacts=None, dt=0.1)
 
         # This contact exists only if detection uses the midpoint rather than state_in.
-        self.assertGreater(int(contacts.model_active_contacts.numpy()[0]), 0)
+        self.assertGreater(int(solver._contacts_kamino.model_active_contacts.numpy()[0]), 0)
+
+    def test_moreau_speculative_horizon_covers_next_half_step(self):
+        """Verify midpoint speculative contacts stop a ball that crosses a plate within a half-step."""
+        radius, plate_hz, speed, dt = 0.05, 0.01, 60.0, 0.005
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+        builder.rigid_gap = 1e-3
+        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=plate_hz)
+        ball = builder.add_body(xform=wp.transform((0.0, 0.0, 0.4), wp.quat_identity()))
+        builder.add_shape_sphere(ball, radius=radius)
+        model = builder.finalize(device=self.default_device)
+
+        # Out of speculative range at one midpoint, through the plate before the next one.
+        config = SolverKamino.Config(integrator="moreau")
+        pipeline = newton.CollisionPipeline(model, speculative_contact_gap_max=1.0)
+        solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+        state_in, state_out = model.state(), model.state()
+        assert state_in.body_qd is not None
+        state_in.body_qd.assign(np.array([[0.0, 0.0, -speed, 0.0, 0.0, 0.0]], dtype=np.float32))
+        for _ in range(10):
+            solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+            state_in, state_out = state_out, state_in
+
+        self.assertAlmostEqual(float(state_in.body_q.numpy()[0, 2]), plate_hz + radius, delta=1e-3)
 
     def test_contact_observables_use_input_pose(self):
         """Export wrenches and local geometry in the input frame, even for in-place steps."""
-        for native in (False, True):
-            expected_state_out = None
-            for in_place in (False, True):
-                with self.subTest(native=native, in_place=in_place):
-                    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
-                    SolverKamino.register_custom_attributes(builder)
-                    for x in (-0.095, 0.095):
-                        body = builder.add_body(
-                            xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
-                            mass=1.0,
-                            com=wp.vec3(0.01, 0.0, 0.0),
-                            inertia=UNIT_INERTIA,
-                            lock_inertia=True,
-                        )
-                        builder.add_shape_sphere(body, radius=0.1)
-                    model = builder.finalize(device=self.default_device, skip_validation_joints=True)
-                    solver = SolverKamino(
-                        model, config=SolverKamino.Config(integrator="euler", use_collision_detector=native)
+        expected_state_out = None
+        for in_place in (False, True):
+            with self.subTest(in_place=in_place):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+                SolverKamino.register_custom_attributes(builder)
+                for x in (-0.095, 0.095):
+                    body = builder.add_body(
+                        xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                        mass=1.0,
+                        com=wp.vec3(0.01, 0.0, 0.0),
+                        inertia=UNIT_INERTIA,
+                        lock_inertia=True,
                     )
-                    pipeline = newton.CollisionPipeline(model)
-                    contacts = pipeline.contacts()
-                    observables = solver.observables(
-                        contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
-                    )
-                    state_in = model.state()
-                    state_in.body_qd.assign(
-                        np.array([[1.0, 0.0, -0.2, 0.0, 3.0, 0.0], [-1.0, 0.0, 0.2, 0.0, -3.0, 0.0]], dtype=np.float32)
-                    )
-                    reference_state = model.state()
-                    wp.copy(reference_state.body_q, state_in.body_q)
-                    state_out = state_in if in_place else model.state()
-                    if not native:
-                        pipeline.collide(state_in, contacts)
-                    solver.step(state_in, state_out, None, contacts, 0.02, observables=observables)
-                    count = int(contacts.rigid_contact_count.numpy()[0])
-                    self.assertGreater(count, 0)
-                    actual_forces = observables.contact_f.numpy().copy()
-                    actual_points = contacts.rigid_contact_point0.numpy()[:count].copy()
-                    actual_points1 = contacts.rigid_contact_point1.numpy()[:count].copy()
-                    self.assertGreater(np.linalg.norm(actual_forces[:count, :3]), 0.0)
-                    self.assertFalse(np.allclose(state_out.body_q.numpy(), reference_state.body_q.numpy()))
-                    if in_place:
-                        np.testing.assert_allclose(state_out.body_q.numpy(), expected_state_out, atol=1e-6)
-                    else:
-                        expected_state_out = state_out.body_q.numpy().copy()
-                        np.testing.assert_allclose(state_in.body_q.numpy(), reference_state.body_q.numpy(), atol=1e-6)
-                    expected_forces = wp.zeros_like(observables.contact_f)
-                    solver._populate_contact_observables(contacts, reference_state, expected_forces)
-                    np.testing.assert_allclose(actual_forces, expected_forces.numpy(), atol=1e-5)
-                    np.testing.assert_allclose(actual_points, contacts.rigid_contact_point0.numpy()[:count], atol=1e-5)
-                    np.testing.assert_allclose(actual_points1, contacts.rigid_contact_point1.numpy()[:count], atol=1e-5)
+                    builder.add_shape_sphere(body, radius=0.1)
+                model = builder.finalize(device=self.default_device, skip_validation_joints=True)
+                solver = SolverKamino(model, config=SolverKamino.Config(integrator="euler"))
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                observables = solver.observables(
+                    contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
+                )
+                state_in = model.state()
+                state_in.body_qd.assign(
+                    np.array([[1.0, 0.0, -0.2, 0.0, 3.0, 0.0], [-1.0, 0.0, 0.2, 0.0, -3.0, 0.0]], dtype=np.float32)
+                )
+                reference_state = model.state()
+                wp.copy(reference_state.body_q, state_in.body_q)
+                state_out = state_in if in_place else model.state()
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, 0.02, observables=observables)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                actual_forces = observables.contact_f.numpy().copy()
+                actual_points = contacts.rigid_contact_point0.numpy()[:count].copy()
+                actual_points1 = contacts.rigid_contact_point1.numpy()[:count].copy()
+                self.assertGreater(np.linalg.norm(actual_forces[:count, :3]), 0.0)
+                self.assertFalse(np.allclose(state_out.body_q.numpy(), reference_state.body_q.numpy()))
+                if in_place:
+                    np.testing.assert_allclose(state_out.body_q.numpy(), expected_state_out, atol=1e-6)
+                else:
+                    expected_state_out = state_out.body_q.numpy().copy()
+                    np.testing.assert_allclose(state_in.body_q.numpy(), reference_state.body_q.numpy(), atol=1e-6)
+                expected_forces = wp.zeros_like(observables.contact_f)
+                solver._populate_contact_observables(contacts, reference_state, expected_forces)
+                np.testing.assert_allclose(actual_forces, expected_forces.numpy(), atol=1e-5)
+                np.testing.assert_allclose(actual_points, contacts.rigid_contact_point0.numpy()[:count], atol=1e-5)
+                np.testing.assert_allclose(actual_points1, contacts.rigid_contact_point1.numpy()[:count], atol=1e-5)
 
-    def test_external_contacts_use_euler(self):
-        """Verify external-contact configurations warn and pick Euler."""
+    def test_moreau_requires_owned_pipeline(self):
+        """Reject the Moreau-Jean integrator without a solver-owned collision pipeline."""
         model = self._make_three_world_model()
-        with self.assertLogs(level="WARNING") as logs:
-            solver = SolverKamino(
-                model,
-                config=SolverKamino.Config(integrator="moreau", use_collision_detector=False),
-            )
-
-        self.assertIsInstance(solver._solver_kamino._integrator, IntegratorEuler)
-        self.assertTrue(any("Falling back to the 'euler' integrator" in message for message in logs.output))
+        with self.assertRaisesRegex(ValueError, "collision_pipeline=newton.CollisionPipeline"):
+            SolverKamino(model, config=SolverKamino.Config(integrator="moreau"))
 
     def test_external_collisions_preserve_explicit_rigid_contact_max(self):
-        """Verify external collisions preserve an explicit contact capacity."""
+        """Cap each world by an explicit contact capacity without changing it."""
         model = self._make_three_world_model()
-        model.rigid_contact_max = 1000
-
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
-
-        self.assertEqual(model.rigid_contact_max, 1000)
-        self.assertEqual(solver._contacts_kamino.world_max_contacts_host, [334, 334, 334])
-        self.assertEqual(solver._contacts_kamino.model_max_contacts_host, 1002)
+        for rigid_contact_max, capacity in ((0, [0, 0, 0]), (1000, [5, 5, 5]), (2, [2, 2, 2])):
+            with self.subTest(rigid_contact_max=rigid_contact_max):
+                model.rigid_contact_max = rigid_contact_max
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", newton.NewtonWarning)
+                    solver = SolverKamino(model, config=SolverKamino.Config())
+                self.assertEqual(model.rigid_contact_max, rigid_contact_max)
+                self.assertEqual(solver.world_contact_capacity, capacity)
 
         contacts = newton.CollisionPipeline(model).contacts()
         with warnings.catch_warnings(), self.assertNoLogs(level="WARNING"):
             warnings.simplefilter("error", DeprecationWarning)
             solver.update_contacts(contacts, model.state())
 
-    def test_update_contacts_exports_geometry(self):
-        """Export contact geometry without a deprecation warning."""
-        for native in (False, True):
-            with self.subTest(native=native):
-                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                SolverKamino.register_custom_attributes(builder)
-                basics.build_sphere_on_plane(builder=builder, z_offset=-0.01)
-                model = builder.finalize(device=self.default_device, skip_validation_joints=True)
-                solver = SolverKamino(
-                    model, config=SolverKamino.Config(integrator="euler", use_collision_detector=native)
-                )
-                pipeline = newton.CollisionPipeline(model)
-                contacts = newton.Contacts(
-                    pipeline.rigid_contact_max,
-                    pipeline.soft_contact_max,
-                    device=self.default_device,
-                )
-                state_in, state_out = model.state(), model.state()
-                if not native:
-                    pipeline.collide(state_in, contacts)
-                solver.step(state_in, state_out, None, None if native else contacts, SIM_DT)
+    def test_update_contacts_leaves_newton_contacts_unchanged(self):
+        """Leave the solved Newton contacts unchanged, without a deprecation warning."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        basics.build_sphere_on_plane(builder=builder, z_offset=-0.01)
+        model = builder.finalize(device=self.default_device, skip_validation_joints=True)
+        solver = SolverKamino(model, config=SolverKamino.Config(integrator="euler"))
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out = model.state(), model.state()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, SIM_DT)
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        fields = ("rigid_contact_count", "rigid_contact_shape0", "rigid_contact_point0", "rigid_contact_normal")
+        before = {name: getattr(contacts, name).numpy().copy() for name in fields}
 
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", DeprecationWarning)
-                    solver.update_contacts(contacts, state_in)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            solver.update_contacts(contacts, state_out)
 
-                count = int(contacts.rigid_contact_count.numpy()[0])
-                self.assertGreater(count, 0)
-                self.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
-                self.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point1.numpy()[:count])))
-                np.testing.assert_allclose(
-                    np.linalg.norm(contacts.rigid_contact_normal.numpy()[:count], axis=1), 1.0, atol=1e-6
-                )
+        for name in fields:
+            np.testing.assert_array_equal(getattr(contacts, name).numpy(), before[name], err_msg=name)
 
     def test_step_with_zero_max_contacts(self):
         """Verify SolverKamino.step() succeeds when the model admits no possible contacts."""
@@ -866,19 +1096,103 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         build_binary_revolute_joint_test(builder=builder, ground=False)
         model = builder.finalize(device=self.default_device)
 
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=True))
-
-        # Check that collision detector was initialized, but no collision pipeline or contacts were
-        # assigned.
-        self.assertIsNotNone(solver._collision_detector_kamino)
-        self.assertEqual(solver._collision_detector_kamino._model_max_contacts, 0)
-        self.assertIsNone(solver._collision_detector_kamino._unified_pipeline)
-        self.assertIsNone(solver._collision_detector_kamino._primitive_pipeline)
-        self.assertIsNone(solver._contacts_kamino)
+        solver = SolverKamino(model)
 
         state_in = model.state()
         state_out = model.state()
         solver.step(state_in, state_out, None, None, dt=1.0 / 60.0)
+
+        # An owned pipeline without capacity reserves no contact constraints
+        for integrator, integrator_class in (("euler", "IntegratorEuler"), ("moreau", "IntegratorMoreauJean")):
+            with self.subTest(integrator=integrator):
+                pipeline = newton.CollisionPipeline(model, rigid_contact_max=0)
+                config = SolverKamino.Config(integrator=integrator)
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+                self.assertIsNone(solver._contacts_kamino)
+                self.assertEqual(solver._model_kamino.size.sum_of_max_contacts, 0)
+                self.assertEqual(type(solver._solver_kamino._integrator).__name__, integrator_class)
+                kinds = {SolverKamino.ObservableKind.CONTACT_F}
+                observables = solver.observables(kinds=kinds, contacts=solver.contacts)
+                solver.step(state_in, state_out, None, None, dt=1.0 / 60.0, observables=observables)
+
+    def test_moreau_detects_without_kamino_capacity(self):
+        """Keep the mid-point detection of an owned pipeline when no world has a contact capacity."""
+        expect_contact_capacity_warning(self)
+        # Start the sphere surface 0.3 m above the zero-gap ground plane.
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        basics.build_sphere_on_plane(builder=builder, z_offset=0.3)
+        model = builder.finalize(device=self.default_device, skip_validation_joints=True)
+        config = SolverKamino.Config(integrator="moreau", max_contacts_per_world=0)
+        pipeline = newton.CollisionPipeline(model)
+        solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+        self.assertIsNone(solver._contacts_kamino)
+        self.assertEqual(type(solver._solver_kamino._integrator).__name__, "IntegratorMoreauJean")
+        state_in, state_out = model.state(), model.state()
+        assert state_in.body_qd is not None
+        pipeline.collide(state_in, solver.contacts)
+        self.assertEqual(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+
+        # Detect the Newton contacts at the mid-point, count them as dropped, and report zero forces
+        observables = solver.observables(kinds={SolverKamino.ObservableKind.CONTACT_F}, contacts=solver.contacts)
+        observables.contact_f.fill_(1.0)
+        state_in.body_qd.assign(np.array([[0.0, 0.0, -7.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        solver.step(state_in, state_out, None, None, dt=0.1, observables=observables)
+        self.assertGreater(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
+        with self.assertRaisesRegex(RuntimeError, r"world 0: \d+ dropped, capacity 0"):
+            solver.check_contact_capacity()
+
+        # Mid-point detection cannot be skipped
+        solver_base = newton.solvers.SolverBase
+        solver.set_collision_frequency(
+            collision_frequency_type={solver_base.CollisionSlot.RIGID: solver_base.CollisionFrequencyType.NONE}
+        )
+        with self.assertRaisesRegex(NotImplementedError, "collision_frequency_type NONE"):
+            solver.step(state_in, state_out, None, None, SIM_DT)
+
+    def test_step_without_constraints(self):
+        """Free-fall bodies of a model without any constraint, on every dynamics backend."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1, cfg=no_collision)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+
+        num_steps, dt = 10, 0.01
+        backends = (
+            ("padmm", False, "LLTB"),
+            ("padmm", False, "LLTBRCM"),
+            ("padmm", True, "CR"),
+            ("padmm", True, "CRF"),
+            ("scc", False, None),
+            ("scc", True, None),
+            ("lox", False, None),
+        )
+        for dynamics_solver, sparse, linear_solver_type in backends:
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse, linear_solver=linear_solver_type):
+                dynamics = None
+                if linear_solver_type is not None:
+                    dynamics = kamino_config.ConstrainedDynamicsConfig(linear_solver_type=linear_solver_type)
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse or dynamics_solver == "lox",
+                    dynamics=dynamics,
+                )
+                solver = SolverKamino(model, config=config)
+                self.assertIsNone(solver._contacts_kamino)
+                self.assertEqual(solver._model_kamino.size.sum_of_max_total_cts, 0)
+                state_in, state_out = model.state(), model.state()
+                for _ in range(num_steps):
+                    solver.step(state_in, state_out, None, None, dt)
+                    state_in, state_out = state_out, state_in
+                speed = np.linalg.norm(state_in.body_qd.numpy(), axis=1)
+                np.testing.assert_allclose(speed, 9.81 * num_steps * dt, rtol=1e-4)
 
 
 def _tolerance_scaled(residual: np.ndarray, tolerance: np.ndarray) -> np.ndarray:
@@ -897,6 +1211,257 @@ def _eval_tolerance_scaled_residual(
 ):
     i = wp.tid()
     out[i] = tolerance_scaled_residual(residual[i], tolerance[i])
+
+
+class TestSolverKaminoOwnedPipeline(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+
+    def _make_model(self) -> newton.Model:
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.rigid_gap = 1e-2
+        builder.begin_world()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.3), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        body = builder.add_body(xform=wp.transform((0.3, 0.0, 0.25), wp.quat_rpy(0.3, 0.2, 0.1)))
+        builder.add_shape_box(body, hx=0.1, hy=0.05, hz=0.05)
+        builder.end_world()
+        builder.add_ground_plane()
+        return builder.finalize(device=self.default_device)
+
+    def _make_solver(self, model, integrator, pipeline=None) -> SolverKamino:
+        config = SolverKamino.Config(integrator=integrator)
+        return SolverKamino(model, config=config, collision_pipeline=pipeline)
+
+    def test_euler_matches_external_pipeline(self):
+        """Match external detection when Euler owns the pipeline."""
+        trajectories = []
+        for owned in (False, True):
+            model = self._make_model()
+            pipeline = newton.CollisionPipeline(model)
+            solver = self._make_solver(model, "euler", pipeline if owned else None)
+            contacts = None if owned else pipeline.contacts()
+            state_in, state_out = model.state(), model.state()
+            for _ in range(60):
+                if not owned:
+                    pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, None, contacts, 0.005)
+                state_in, state_out = state_out, state_in
+            trajectories.append(state_in.body_q.numpy())
+        np.testing.assert_allclose(trajectories[1], trajectories[0], atol=1e-5)
+
+    def test_moreau_settles_with_owned_pipeline(self):
+        """Settle the sphere on the ground when Moreau-Jean owns the pipeline."""
+        model = self._make_model()
+        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model))
+        self.assertIsInstance(solver._solver_kamino._integrator, IntegratorMoreauJean)
+        state_in, state_out = model.state(), model.state()
+        for _ in range(200):
+            solver.step(state_in, state_out, None, None, 0.005)
+            state_in, state_out = state_out, state_in
+        self.assertAlmostEqual(float(state_in.body_q.numpy()[0, 2]), 0.1, delta=1e-4)
+
+    def test_collision_schedules(self):
+        """Support user-driven detection and reject unsupported schedules and inputs."""
+        Frequency = newton.solvers.SolverBase.CollisionFrequencyType
+        rigid = newton.solvers.SolverBase.CollisionSlot.RIGID
+        for integrator in ("euler", "moreau"):
+            with self.subTest(integrator=integrator):
+                model = self._make_model()
+                pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+                solver = self._make_solver(model, integrator, pipeline)
+                state_in, state_out = model.state(), model.state()
+
+                # Detect into the solver's buffer from outside the step; Moreau-Jean must detect at the mid-point.
+                solver.set_collision_frequency(collision_frequency_type={rigid: Frequency.NONE})
+                if integrator == "euler":
+                    for _ in range(200):
+                        pipeline.collide(state_in, solver.contacts)
+                        solver.step(state_in, state_out, None, None, 0.005)
+                        state_in, state_out = state_out, state_in
+                    self.assertAlmostEqual(float(state_in.body_q.numpy()[0, 2]), 0.1, delta=1e-4)
+                else:
+                    with self.assertRaisesRegex(NotImplementedError, "PRE_INIT"):
+                        solver.step(state_in, state_out, None, None, 0.005)
+
+                solver.set_collision_frequency(collision_frequency_type={rigid: Frequency.PRE_INIT})
+                with self.assertRaisesRegex(ValueError, "must be None"):
+                    solver.step(state_in, state_out, None, solver.contacts, 0.005)
+                for ftype in (Frequency.PRE_POST_INIT, Frequency.ITERATIONS):
+                    solver.set_collision_frequency(collision_frequency_type={rigid: ftype})
+                    with self.assertRaises(NotImplementedError):
+                        solver.step(state_in, state_out, None, None, 0.005)
+
+    def test_graph_capture_with_toggled_detection(self):
+        """Match uncaptured steps when replaying graphs, alternating ones that do and do not detect under Euler."""
+        if not self.default_device.is_cuda or wp.config.verify_cuda:
+            self.skipTest("Requires CUDA graph capture")
+        Frequency = newton.solvers.SolverBase.CollisionFrequencyType
+        rigid = newton.solvers.SolverBase.CollisionSlot.RIGID
+        for integrator, schedule in (
+            ("euler", (Frequency.PRE_INIT, Frequency.NONE)),
+            ("moreau", (Frequency.PRE_INIT,)),
+        ):
+            results = {}
+            for captured in (False, True):
+                model = self._make_model()
+                solver = self._make_solver(model, integrator, newton.CollisionPipeline(model))
+                state_in, state_out = model.state(), model.state()
+
+                def step(ftype, solver=solver, state_in=state_in, state_out=state_out):
+                    solver.set_collision_frequency(collision_frequency_type={rigid: ftype})
+                    solver.step(state_in, state_out, None, None, 0.005)
+                    wp.copy(state_in.body_q, state_out.body_q)
+                    wp.copy(state_in.body_qd, state_out.body_qd)
+
+                # Load kernels with one step per schedule, then restart from the initial poses.
+                q0, qd0 = state_in.body_q.numpy(), state_in.body_qd.numpy()
+                graphs = {}
+                for ftype in schedule:
+                    step(ftype)
+                    if captured:
+                        with wp.ScopedCapture() as capture:
+                            step(ftype)
+                        graphs[ftype] = capture.graph
+                state_in.body_q.assign(q0)
+                state_in.body_qd.assign(qd0)
+                for i in range(100):
+                    ftype = schedule[i % len(schedule)]
+                    if captured:
+                        wp.capture_launch(graphs[ftype])
+                    else:
+                        step(ftype)
+                results[captured] = state_in.body_q.numpy()
+            with self.subTest(integrator=integrator):
+                np.testing.assert_allclose(results[True], results[False], atol=1e-6)
+
+    def test_contact_observables(self):
+        """Report contact forces that match the momentum change when the solver owns the pipeline."""
+        for integrator in ("euler", "moreau"):
+            with self.subTest(integrator=integrator):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+                for x in (-0.095, 0.095):
+                    body = builder.add_body(
+                        xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                        mass=1.0,
+                        inertia=UNIT_INERTIA,
+                        lock_inertia=True,
+                    )
+                    builder.add_shape_sphere(body, radius=0.1)
+                model = builder.finalize(device=self.default_device, skip_validation_joints=True)
+                solver = self._make_solver(model, integrator, newton.CollisionPipeline(model))
+                observables = solver.observables(
+                    contacts=solver.contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
+                )
+                state_in, state_out = model.state(), model.state()
+                qd_in = np.array([[1.0, 0.0, -0.2, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.2, 0.0, 0.0, 0.0]], dtype=np.float32)
+                state_in.body_qd.assign(qd_in)
+                solver.step(state_in, state_out, None, None, 0.02, observables=observables)
+
+                # Sum the forces on body 0, which may be either shape of a contact.
+                count = int(solver.contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                shape_body = model.shape_body.numpy()
+                shape0 = solver.contacts.rigid_contact_shape0.numpy()[:count]
+                forces = observables.contact_f.numpy()[:count, :3]
+                force = sum(f if shape_body[s] == 0 else -f for s, f in zip(shape0, forces, strict=True))
+                expected = (state_out.body_qd.numpy()[0, :3] - qd_in[0, :3]) / 0.02
+                self.assertGreater(np.linalg.norm(expected), 1.0)
+                np.testing.assert_allclose(force, expected, atol=1e-3)
+
+    def test_moreau_contact_export_uses_input_frames(self):
+        """Export midpoint contacts of rotating bodies on their surfaces in the input frames."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+        SolverKamino.register_custom_attributes(builder)
+        for x in (-0.095, 0.095):
+            body = builder.add_body(
+                xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                mass=1.0,
+                com=wp.vec3(0.01, 0.0, 0.0),
+                inertia=UNIT_INERTIA,
+                lock_inertia=True,
+            )
+            builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device=self.default_device, skip_validation_joints=True)
+        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model))
+        contacts = solver.contacts
+        observables = solver.observables(contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F})
+        state_in, state_out = model.state(), model.state()
+        state_in.body_qd.assign(
+            np.array([[1.0, 0.0, -0.2, 0.0, 30.0, 0.0], [-1.0, 0.0, 0.2, 0.0, -30.0, 0.0]], dtype=np.float32)
+        )
+        solver.step(state_in, state_out, None, None, 0.02, observables=observables)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        self.assertEqual(count, 1)
+        actual = observables.contact_f.numpy()
+        self.assertGreater(np.linalg.norm(actual[0][3:]), 0.1)
+
+        # Detect independently at the midpoint poses
+        state_mid = model.state()
+        wp.copy(state_mid.body_q, solver._pipeline_detector._state.body_q)
+        self.assertFalse(np.allclose(state_mid.body_q.numpy(), state_in.body_q.numpy(), atol=1e-3))
+        pipeline = newton.CollisionPipeline(model)
+        contacts_mid = pipeline.contacts()
+        pipeline.collide(state_mid, contacts_mid)
+        self.assertEqual(int(contacts_mid.rigid_contact_count.numpy()[0]), 1)
+
+        # Compare the world-space witnesses of the exported and midpoint contacts
+        def world_witnesses(contacts, body_q):
+            shape_body = model.shape_body.numpy()
+            points = []
+            for shape, point in (
+                (contacts.rigid_contact_shape0, contacts.rigid_contact_point0),
+                (contacts.rigid_contact_shape1, contacts.rigid_contact_point1),
+            ):
+                q = body_q[shape_body[int(shape.numpy()[0])]]
+                pose = wp.transform(wp.vec3(*q[:3]), wp.quat(*q[3:]))
+                points.append(np.array(wp.transform_point(pose, wp.vec3(*point.numpy()[0]))))
+            return np.array(points)
+
+        np.testing.assert_allclose(
+            world_witnesses(contacts, state_in.body_q.numpy()),
+            world_witnesses(contacts_mid, state_mid.body_q.numpy()),
+            atol=1e-6,
+        )
+
+    def test_failed_midpoint_detection_preserves_input_poses(self):
+        """Restore the input body-frame poses when the owned pipeline raises during a Moreau-Jean step."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        body = builder.add_body(
+            xform=wp.transform((0.0, 0.0, 0.3), wp.quat_rpy(0.3, 0.2, 0.1)),
+            mass=1.0,
+            com=wp.vec3(0.02, 0.01, 0.0),
+            inertia=UNIT_INERTIA,
+            lock_inertia=True,
+        )
+        builder.add_shape_sphere(body, radius=0.1)
+        builder.add_ground_plane()
+        model = builder.finalize(device=self.default_device)
+        self.assertGreater(np.linalg.norm(model.body_com.numpy()), 0.0)
+        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model))
+        state_in, state_out = model.state(), model.state()
+        body_q = state_in.body_q.numpy()
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("detection failed")
+
+        solver._run_rigid_collision = fail
+        with self.assertRaisesRegex(RuntimeError, "detection failed"):
+            solver.step(state_in, state_out, None, None, 0.005)
+        np.testing.assert_allclose(state_in.body_q.numpy(), body_q, atol=1e-6)
+
+    def test_contact_capacity_follows_owned_pipeline(self):
+        """Size Kamino's contacts from an owned pipeline that does not publish its capacity."""
+        model = self._make_model()
+        model.rigid_contact_max = 1
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, publish_capacity=False)
+        config = SolverKamino.Config(integrator="moreau", max_contacts_per_world=100)
+        solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+        self.assertEqual(model.rigid_contact_max, 1)
+        self.assertEqual(solver.world_contact_capacity, [64])
 
 
 class TestSolverKaminoStatus(NewtonTestCase):
@@ -1004,7 +1569,7 @@ class TestSolverKaminoStatus(NewtonTestCase):
         """Report residuals above one for worlds that exhaust their iteration budget.
 
         The contact-free status fixture converges trivially, so this uses a jointed
-        four-bar that starts in ground contact with Kamino's collision detector.
+        four-bar that starts in ground contact.
         """
         source_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         newton.solvers.SolverKamino.register_custom_attributes(source_builder)
@@ -1023,9 +1588,8 @@ class TestSolverKaminoStatus(NewtonTestCase):
             with self.subTest(dynamics_solver=dynamics_solver):
                 solver = newton.solvers.SolverKamino(
                     model,
-                    config=newton.solvers.SolverKamino.Config(
-                        dynamics_solver=dynamics_solver, use_collision_detector=True, **budget
-                    ),
+                    config=newton.solvers.SolverKamino.Config(dynamics_solver=dynamics_solver, **budget),
+                    collision_pipeline=newton.CollisionPipeline(model),
                 )
                 observables = solver.observables({solver.ObservableKind.SOLVER_RESIDUAL})
                 solver.step(model.state(), model.state(), None, None, SIM_DT, observables=observables)
@@ -1187,6 +1751,71 @@ class TestSolverKaminoScratchStateReset(NewtonTestCase):
                 self._assert_step_resets_scratch_state("scc", warmstart_mode)
 
 
+class TestSolverKaminoStepCallbacks(NewtonTestCase):
+    """Check that joint forces written by the step callbacks are applied and exported consistently."""
+
+    def setUp(self):
+        """Configure the default Warp device for step-callback tests."""
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+
+    def _step_with_callback(
+        self, stage: Literal["pre", "post"] | None, armature: float, tau_control: float, tau_callback: float = 0.0
+    ) -> tuple[float, float]:
+        """Step a unit-inertia body on a revolute joint once, with an optional callback overwriting the joint force.
+
+        Returns the angular acceleration of the body and the exported torque of its parent joint.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, body, axis=newton.Axis.Y, armature=armature)
+        builder.add_articulation([joint])
+        model = builder.finalize(device=self.default_device)
+        solver = SolverKamino(model)
+
+        def callback(solver_impl, state_in, state_out, control, contacts):
+            control.tau_j.fill_(tau_callback)
+
+        if stage is not None:
+            getattr(solver._solver_kamino, f"set_{stage}_step_callback")(callback)
+
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        control.joint_f.fill_(tau_control)
+        observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+        solver.step(state_in, state_out, control, None, SIM_DT, observables=observables)
+
+        alpha = (state_out.body_qd.numpy()[0, 4] - state_in.body_qd.numpy()[0, 4]) / SIM_DT
+        return alpha, observables.body_parent_f.numpy()[0, 4]
+
+    def test_step_without_callback_applies_joint_force(self):
+        """Verify that a joint force drives the step and its export when the joint dynamics are not deferred."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                with mock.patch.object(SolverKaminoImpl, "_update_joint_dynamics") as deferred_dynamics:
+                    alpha, torque = self._step_with_callback(None, armature, tau_control=1.0)
+                deferred_dynamics.assert_not_called()
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+    def test_prestep_callback_applies_joint_force_in_same_step(self):
+        """Verify that a joint force written by the pre-step callback drives the same step and its export."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                alpha, torque = self._step_with_callback("pre", armature, tau_control=0.0, tau_callback=1.0)
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+    def test_poststep_callback_does_not_alter_exported_parent_wrench(self):
+        """Verify that a joint force written by the post-step callback is not mixed into the export."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                alpha, torque = self._step_with_callback("post", armature, tau_control=1.0, tau_callback=2.0)
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+
 class TestSolverKaminoImpl(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
@@ -1225,7 +1854,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         """
         builder = build_boxes_fourbar()
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
-        contacts = ContactsKamino(model=model)
+        contacts = ContactsKamino(capacity=[64] * model.size.num_worlds, device=model.device)
         solver = SolverKaminoImpl(model=model, contacts=contacts)
         self.assertIsInstance(solver, SolverKaminoImpl)
         assert_solver_components(self, solver)
@@ -1247,7 +1876,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         """
         builder = build_boxes_fourbar(limits=False)
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
-        contacts = ContactsKamino(model=model)
+        contacts = ContactsKamino(capacity=[64] * model.size.num_worlds, device=model.device)
         solver = SolverKaminoImpl(model=model, contacts=contacts)
         self.assertIsInstance(solver, SolverKaminoImpl)
         assert_solver_components(self, solver)
@@ -1798,14 +2427,14 @@ class TestSolverKaminoImpl(NewtonTestCase):
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
 
         # Initialize the solver and step it a few times
-        contacts = ContactsKamino(model=model)
+        detector = NewtonContactDetector(model)
+        contacts = detector.contacts
         config = SolverKamino.Config()
         config.padmm.warmstart_mode = "containers"
         solver = SolverKaminoImpl(model=model, contacts=contacts, config=config)
         state_p = model.state()
         state_n = model.state()
         control = model.control()
-        detector = CollisionDetector(model)
         step_solver(
             num_steps=10,
             solver=solver,
@@ -2104,7 +2733,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
             logger.debug("[single]: [init]: single_state_p.lambda_f_j:\n%s\n\n", single_state_p.lambda_f_j)
             logger.debug("[single]: [init]: single_state_p.lambda_tau_j:\n%s\n\n", single_state_p.lambda_tau_j)
         # Create a contacts container for the single-instance system
-        single_contacts = ContactsKamino(model=single_model)
+        single_contacts = ContactsKamino(capacity=[64] * single_model.size.num_worlds, device=single_model.device)
 
         # Create simulator and check if the initial state is consistent with the contents of the builder
         single_solver = SolverKaminoImpl(model=single_model, contacts=single_contacts)
@@ -2216,7 +2845,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         multi_control = multi_model.control()
 
         # Create a contacts container for the multi-instance system
-        multi_contacts = ContactsKamino(model=multi_model)
+        multi_contacts = ContactsKamino(capacity=[64] * multi_model.size.num_worlds, device=multi_model.device)
 
         # Create simulator and check if the initial state is consistent with the contents of the builder
         multi_solver = SolverKaminoImpl(model=multi_model, contacts=multi_contacts)
@@ -2279,6 +2908,43 @@ class TestSolverKaminoImpl(NewtonTestCase):
         np.testing.assert_allclose(multi_state_n.u_i.numpy(), multi_final_u_i, rtol=rtol, atol=atol)
         np.testing.assert_allclose(multi_state_n.q_j.numpy(), multi_final_q_j, rtol=rtol, atol=atol)
         np.testing.assert_allclose(multi_state_n.dq_j.numpy(), multi_final_dq_j, rtol=rtol, atol=atol)
+
+
+class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
+    """Angular velocity damping scales body spin in every integrator."""
+
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def test_angular_velocity_damping_scales_spin_each_step(self):
+        """Verify torque-free spin of an isotropic body decays by ``max(1 - damping * dt, 0)`` per step."""
+        # At damping 0.5 each step changes the spin by 0.5%, far above the tolerance; a second step checks that
+        # damping repeats. At damping 150, ``damping * dt = 1.5``, so an unclamped factor would reverse the spin.
+        omega0, dt, num_steps = 5.0, 0.01, 2
+        for integrator, damping in (("euler", 0.5), ("moreau", 0.5), ("euler", 150.0)):
+            with self.subTest(integrator=integrator, damping=damping):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+                SolverKamino.register_custom_attributes(builder)
+                body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 10.0)), mass=1.0)
+                builder.add_shape_sphere(body, radius=0.1)
+                builder.add_ground_plane()
+                model = builder.finalize(device=self.default_device)
+                config = SolverKamino.Config(integrator=integrator, angular_velocity_damping=damping)
+                # Moreau-Jean requires a solver-owned pipeline to detect contacts at the mid-point.
+                pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                state_0.body_qd.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, omega0]], dtype=np.float32))
+                for _ in range(num_steps):
+                    solver.step(state_0, state_1, control, None, dt)
+                    state_0, state_1 = state_1, state_0
+
+                expected = omega0 * max(1.0 - damping * dt, 0.0) ** num_steps
+                np.testing.assert_allclose(state_0.body_qd.numpy()[0, 3:], [0.0, 0.0, expected], rtol=1e-4, atol=1e-6)
 
 
 class TestSolverKaminoMasslessBodies(NewtonTestCase):

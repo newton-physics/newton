@@ -532,6 +532,65 @@ class TestImportUrdfBasic(unittest.TestCase):
             (mesh,) = load_meshes_from_file(str(mesh_path), maxhullvert=64)
         np.testing.assert_allclose(mesh.color, (0.2, 0.4, 0.6), atol=1e-3)
 
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_transforms_winding_and_normals(self):
+        """Keep faces outward and normals exact under mirroring and nonuniform mesh scales."""
+        import trimesh
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sphere.obj"
+            trimesh.creation.icosphere(subdivisions=2).export(path)
+            for scale in ((1.0, 1.0, 1.0), (-1.0, 1.0, 1.0), (-1.0, -1.0, 1.0), (1.0, 1.0, 3.0), (-2.0, 1.0, 0.5)):
+                with self.subTest(scale=scale):
+                    (mesh,) = load_meshes_from_file(str(path), scale=scale, maxhullvert=64)
+                    points = np.asarray(mesh.vertices, dtype=np.float64)
+                    triangles = points[mesh.indices.reshape(-1, 3)]
+                    signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                    self.assertGreater(signed_volume.sum(), 0.0)
+                    # the scaled unit sphere is an ellipsoid with outward normal p / scale**2
+                    expected = points / np.square(scale)
+                    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                    cosines = np.einsum("ij,ij->i", np.asarray(mesh.normals, dtype=np.float64), expected)
+                    self.assertGreater(cosines.min(), np.cos(np.radians(2.0)))
+
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_extreme_magnitudes_keep_winding_and_normals(self):
+        """Detect mirroring and normalize normals without float32 underflow or overflow at extreme scales."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        for values in ((-1e-16, 1e-16, 1e-16), (1e-20, 1.0, 1.0), (-1e-20, 1.0, 1.0)):
+            scale = np.array(values, dtype=np.float32)
+            # stretch the source by 1 / |scale| so the scaled mesh is the unit sphere again; the authored
+            # normals stay those of the unit sphere, so near-axis rows reach ~1e20 before normalization
+            magnitude = np.abs(scale.astype(np.float64))
+            authored = np.array(sphere.vertex_normals)
+            loaded = trimesh.Trimesh(sphere.vertices / magnitude, sphere.faces, vertex_normals=authored, process=False)
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=0)
+                points = np.asarray(mesh.vertices, dtype=np.float64)
+                triangles = points[mesh.indices.reshape(-1, 3)]
+                signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                self.assertGreater(signed_volume.sum(), 0.0)
+                expected = authored / scale.astype(np.float64)
+                expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                np.testing.assert_allclose(np.asarray(mesh.normals, dtype=np.float64), expected, atol=1e-5)
+
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_recomputes_partially_invalid_normals(self):
+        """Recompute normals when a loaded normal is non-finite instead of zeroing that row."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        normals = np.array(sphere.vertex_normals)
+        normals[0] = np.nan
+        loaded = trimesh.Trimesh(sphere.vertices, sphere.faces, vertex_normals=normals, process=False)
+        for scale in ((1.0, 1.0, 1.0), (2.0, 1.0, 1.0)):
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=64)
+                lengths = np.linalg.norm(np.asarray(mesh.normals, dtype=np.float64), axis=1)
+                np.testing.assert_allclose(lengths, 1.0, atol=1e-5)
+
     @requires("trimesh", "collada")
     def test_empty_mesh_reports_filename(self):
         """Reject empty geometry before processing colors or material overrides."""
@@ -728,6 +787,44 @@ class TestImportUrdfBasic(unittest.TestCase):
         shape_scale = builder.shape_scale[0]
         self.assertAlmostEqual(shape_scale[0], 0.5)  # radius
         self.assertAlmostEqual(shape_scale[1], 1.0)  # half_height (length/2)
+
+    def test_capsule_length_attribute(self):
+        """Capsules use URDF `length` (cylindrical section, excluding caps), falling back to `height`."""
+        urdf_content = """
+<robot name="capsule_length_test" version="1.1">
+    <link name="length_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="height_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="length_precedence">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_urdf(urdf_content)
+
+        self.assertEqual(builder.shape_type[0], GeoType.CAPSULE)
+        self.assertAlmostEqual(builder.shape_scale[0][0], 0.05)
+        self.assertAlmostEqual(builder.shape_scale[0][1], 0.125)
+        # height fallback
+        self.assertAlmostEqual(builder.shape_scale[1][1], 1.0)
+        # length takes precedence over height
+        self.assertAlmostEqual(builder.shape_scale[2][1], 0.125)
 
     def test_self_collision_filtering_parameterized(self):
         for self_collisions in [False, True]:
@@ -1158,8 +1255,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
     </link>
 </robot>
 """
+        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
         builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, up_axis="Z")
+        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
         model = builder.finalize()
 
         # Verify the model has a free joint
@@ -1167,6 +1265,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
         joint_type = model.joint_type.numpy()[0]
         self.assertEqual(joint_type, newton.JointType.FREE)
         self.assertEqual(builder.joint_label[0], "test_floating/floating_base")
+
+        assert_np_equal(model.joint_q.numpy(), np.array(xform), tol=1.0e-6)
+        assert_np_equal(model.control().joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
 
     def test_floating_false_creates_fixed_joint(self):
         """Test that floating=False creates a fixed joint for the root body."""
@@ -2329,8 +2430,9 @@ class TestMimicConstraints(unittest.TestCase):
         """Scale a flattened chain for its follower and reference coordinates."""
         cases = (
             ("prismatic", "prismatic", (1.0, 6.0)),
-            ("revolute", "prismatic", (1.0, 12.0)),
+            ("continuous", "prismatic", (1.0, 12.0)),
             ("prismatic", "revolute", (0.5, 3.0)),
+            ("planar", "planar", (1.0, 6.0)),
         )
         for reference_type, follower_type, expected in cases:
             with self.subTest(reference_type=reference_type, follower_type=follower_type):

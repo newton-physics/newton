@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from newton import Mesh
+from newton import Mesh, NewtonDeprecationWarning
 from newton._src.geometry.terrain_generator import (
     _box_terrain,
     _flat_terrain,
@@ -32,22 +32,15 @@ def create_mesh_heightfield(*args, **kwargs):
     return mesh.vertices, mesh.indices
 
 
-def create_mesh_terrain(*args, **kwargs):
-    """Create terrain mesh vertices and indices via Mesh factory.
-
-    Args:
-        *args: Positional arguments forwarded to Mesh.create_terrain.
-        **kwargs: Keyword arguments forwarded to Mesh.create_terrain.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: Vertices and flattened triangle indices.
-    """
-    mesh = Mesh.create_terrain(*args, compute_inertia=False, **kwargs)
-    return mesh.vertices, mesh.indices
-
-
 class TestTerrainGenerator(unittest.TestCase):
     """Test suite for terrain generation functions."""
+
+    def create_mesh_terrain(self, *args, **kwargs):
+        """Create terrain mesh vertices and indices via the deprecated Mesh factory."""
+        with self.assertWarnsRegex(NewtonDeprecationWarning, r"Mesh\.create_terrain\(\) is deprecated") as warning:
+            mesh = Mesh.create_terrain(*args, compute_inertia=False, **kwargs)
+        self.assertEqual(warning.filename, __file__)
+        return mesh.vertices, mesh.indices
 
     # =========================================================================
     # Tests for heightfield_to_mesh function
@@ -406,7 +399,7 @@ class TestTerrainGenerator(unittest.TestCase):
 
     def test_generate_terrain_grid_single_block(self):
         """Test terrain grid generation with a single block."""
-        vertices, indices = create_mesh_terrain(grid_size=(1, 1), block_size=(5.0, 5.0), terrain_types="flat")
+        vertices, indices = self.create_mesh_terrain(grid_size=(1, 1), block_size=(5.0, 5.0), terrain_types="flat")
 
         # Check output types
         self.assertEqual(vertices.dtype, np.float32)
@@ -418,7 +411,9 @@ class TestTerrainGenerator(unittest.TestCase):
 
     def test_generate_terrain_grid_multiple_blocks(self):
         """Test terrain grid generation with multiple blocks."""
-        vertices, indices = create_mesh_terrain(grid_size=(2, 2), block_size=(5.0, 5.0), terrain_types=["flat", "wave"])
+        vertices, indices = self.create_mesh_terrain(
+            grid_size=(2, 2), block_size=(5.0, 5.0), terrain_types=["flat", "wave"]
+        )
 
         # Should have more vertices than a single block
         self.assertGreater(len(vertices), 4)
@@ -426,11 +421,11 @@ class TestTerrainGenerator(unittest.TestCase):
 
     def test_generate_terrain_grid_with_seed(self):
         """Test that terrain grid generation is deterministic with seed."""
-        vertices1, indices1 = create_mesh_terrain(
+        vertices1, indices1 = self.create_mesh_terrain(
             grid_size=(2, 2), block_size=(5.0, 5.0), terrain_types="random_grid", seed=42
         )
 
-        vertices2, indices2 = create_mesh_terrain(
+        vertices2, indices2 = self.create_mesh_terrain(
             grid_size=(2, 2), block_size=(5.0, 5.0), terrain_types="random_grid", seed=42
         )
 
@@ -444,7 +439,7 @@ class TestTerrainGenerator(unittest.TestCase):
         heightfield = np.array([[0.0, 0.5], [0.5, 1.0]], dtype=np.float32)
 
         # Generate terrain grid with heightfield type
-        vertices, indices = create_mesh_terrain(
+        vertices, indices = self.create_mesh_terrain(
             grid_size=(1, 1),
             block_size=(5.0, 5.0),
             terrain_types="heightfield",

@@ -263,11 +263,22 @@ def test_viewer_file_playback(test: TestRecorder, device):
     builder = newton.ModelBuilder()
     body = builder.add_body()
     builder.add_shape_capsule(body)
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=body, offset=(-0.4, 0.0, 0.1)),
+            newton.TendonGuide(body=body, guide_type=newton.TendonGuideType.ROLLER, axis=(0, 1, 0), radius=0.1, mu=0.2),
+            newton.TendonGuide(body=body, offset=(0.1, 0.0, -0.4)),
+        ],
+        compliance=0.01,
+    )
     model = builder.finalize(device=device)
 
     states = []
     for i in range(3):
         state = model.state()
+        history = state._tendon_wrap_material_prefix
+        pieces = int(state._tendon_wrap_split_count.numpy()[1])
+        history.assign((0.1 + 0.01 * i) * np.minimum(np.arange(len(history)) / pieces, 1))
         state.body_q.fill_(wp.transform([1.0 + i, 2.0 + i, 3.0 + i], wp.quat_identity()))
         state.body_qd.fill_(wp.spatial_vector([0.1 * i, 0.2 * i, 0.3 * i, 0.4 * i, 0.5 * i, 0.6 * i]))
         states.append(state)
@@ -306,6 +317,14 @@ def test_viewer_file_playback(test: TestRecorder, device):
         for frame_id in range(3):
             restored_state = restored_model.state()
             viewer_file_play.load_state(restored_state, frame_id)
+            copied = model.state()
+            copied.assign(restored_state)
+            np.testing.assert_array_equal(
+                copied._tendon_wrap_split_count.numpy(), states[frame_id]._tendon_wrap_split_count.numpy()
+            )
+            np.testing.assert_array_equal(
+                copied._tendon_wrap_material_prefix.numpy(), states[frame_id]._tendon_wrap_material_prefix.numpy()
+            )
             np.testing.assert_allclose(
                 restored_state.body_q.numpy(),
                 states[frame_id].body_q.numpy(),
@@ -353,9 +372,17 @@ def _compare_serialized_data(test, data1, data2):
 def _test_model_and_state_recorder_with_format(test: TestRecorder, device, file_extension: str):
     """Helper function to test model and state recorder with a specific file format."""
     builder = newton.ModelBuilder()
+    builder.add_material("unused")
+    surface = builder.add_material("surface")
+    builder.set_material_pair(surface, surface, mu=0.25, restitution=0.5)
     body = builder.add_body()
-    builder.add_shape_capsule(body)
-    model = builder.finalize(device=device)
+    builder.add_shape_capsule(body, cfg=builder.ShapeConfig(material_id=surface))
+    scene = newton.ModelBuilder()
+    scene.replicate(builder, 2)
+    model = scene.finalize(device=device, material_pairs_per_world=True)
+    values = model.material_pair_values.numpy().copy()
+    values["mu"][1, 0] = 0.0
+    model.material_pair_values.assign(values)
 
     states = []
     for i in range(3):
@@ -392,13 +419,31 @@ def _test_model_and_state_recorder_with_format(test: TestRecorder, device, file_
         test.assertIsNotNone(new_recorder.deserialized_model)
 
         # Test that we can create a new model and restore it
-        restored_model = newton.Model(device=device)
+        destination = newton.ModelBuilder()
+        default = destination.add_material("destination")
+        body = destination.add_body()
+        destination.add_shape_capsule(body, cfg=destination.ShapeConfig(material_id=default))
+        playback_scene = newton.ModelBuilder()
+        playback_scene.replicate(destination, 2)
+        restored_model = playback_scene.finalize(device=device)
         new_recorder.playback_model(restored_model)
+        test.assertEqual(restored_model.material_names, model.material_names)
 
         # Basic model validation - check that key properties match
         test.assertEqual(restored_model.body_count, model.body_count)
         test.assertEqual(restored_model.joint_count, model.joint_count)
         test.assertEqual(restored_model.shape_count, model.shape_count)
+        test.assertIs(restored_model.shape_source_ptr.dtype, wp.handle)
+        new_recorder.deserialized_model["shape_source_ptr"] = restored_model.shape_source_ptr.view(wp.uint64)
+        new_recorder.playback_model(restored_model)
+        test.assertIs(restored_model.shape_source_ptr.dtype, wp.handle)
+        np.testing.assert_array_equal(restored_model.shape_source_ptr.numpy(), model.shape_source_ptr.numpy())
+
+        test.assertEqual(restored_model.get_material_pair_index(surface, surface), 0)
+        test.assertEqual(restored_model.get_material_pair_index(surface, surface + (1 << 32)), -1)
+        test.assertEqual(restored_model.material_pair_values.device, model.device)
+        np.testing.assert_array_equal(restored_model.material_pair_values.numpy(), values)
+        np.testing.assert_array_equal(restored_model.shape_material_id.numpy(), model.shape_material_id.numpy())
 
         # Test state history
         test.assertEqual(len(recorder.history), len(new_recorder.history))
@@ -503,7 +548,8 @@ def test_warp_dtype_roundtrip(test: TestRecorder, device):
         (wp.int32, (8,), "int32 scalar array"),
         (wp.int64, (4,), "int64 scalar array"),
         (wp.uint32, (6,), "uint32 scalar array"),
-        (wp.uint64, (3,), "uint64 scalar array"),  # Used by shape_source_ptr
+        (wp.uint64, (3,), "uint64 scalar array"),
+        (wp.handle, (3,), "handle scalar array"),
         # Boolean type (used by shape_is_solid, joint_enabled, jnt_actgravcomp)
         (wp.bool, (7,), "bool array"),
         # Smaller integer types (for completeness)

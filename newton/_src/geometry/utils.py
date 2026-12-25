@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import contextlib
+import io
+import math
 import os
+import re
 import warnings
 from collections import defaultdict
 from typing import Any, Literal
@@ -22,56 +25,8 @@ from .types import (
     Mesh,
 )
 
-
-# Warp kernel for inertia-based OBB computation
-@wp.kernel(enable_backward=False)
-def compute_obb_candidates(
-    vertices: wp.array[wp.vec3],
-    base_quat: wp.quat,
-    volumes: wp.array2d[float],
-    transforms: wp.array2d[wp.transform],
-    extents: wp.array2d[wp.vec3],
-):
-    """Compute OBB candidates for different rotations around principal axes."""
-    angle_idx, axis_idx = wp.tid()
-    num_angles_per_axis = volumes.shape[0]
-
-    # Compute rotation angle around one of the principal axes (X=0, Y=1, Z=2)
-    angle = float(angle_idx) * (2.0 * wp.pi) / float(num_angles_per_axis)
-
-    # Select the standard basis vector for the current axis
-    local_axis = wp.vec3(0.0, 0.0, 0.0)
-    local_axis[axis_idx] = 1.0
-
-    # Create incremental rotation around principal axis
-    incremental_quat = wp.quat_from_axis_angle(local_axis, angle)
-
-    # Compose rotations: first rotate into principal frame, then apply incremental rotation
-    quat = base_quat * incremental_quat
-
-    # Initialize bounds
-    min_bounds = wp.vec3(1e10, 1e10, 1e10)
-    max_bounds = wp.vec3(-1e10, -1e10, -1e10)
-
-    # Compute bounds for all vertices
-    num_verts = vertices.shape[0]
-    for i in range(num_verts):
-        rotated = wp.quat_rotate(quat, vertices[i])
-        min_bounds = wp.min(min_bounds, rotated)
-        max_bounds = wp.max(max_bounds, rotated)
-
-    # Compute extents and volume
-    box_extents = (max_bounds - min_bounds) * 0.5
-    volume = box_extents[0] * box_extents[1] * box_extents[2]
-
-    # Compute center in rotated space and transform back
-    center = (max_bounds + min_bounds) * 0.5
-    world_center = wp.quat_rotate_inv(quat, center)
-
-    # Store results
-    volumes[angle_idx, axis_idx] = volume
-    extents[angle_idx, axis_idx] = box_extents
-    transforms[angle_idx, axis_idx] = wp.transform(world_center, wp.quat_inverse(quat))
+# Finite reach used for unbounded plane collision bounds [m].
+_INFINITE_PLANE_EXTENT = wp.constant(1.0e6)
 
 
 def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | None) -> float:
@@ -103,7 +58,8 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
             vertices = np.asarray(src.vertices, dtype=np.float64)
             aabb_lo, aabb_hi = vertices.min(axis=0), vertices.max(axis=0)
         extent = (aabb_hi - aabb_lo) * np.abs(np.asarray(scale, dtype=np.float64))
-        return float(0.5 * np.linalg.norm(extent))
+        # np.linalg.norm of a float64 vector, without its dispatch overhead.
+        return 0.5 * math.sqrt(extent.dot(extent))
     elif geo_type == GeoType.PLANE:
         # Use magnitudes for the finite-vs-infinite check so that legacy callers that
         # pass negative components still classify correctly. The infinite-plane sentinel
@@ -111,7 +67,7 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
         if abs(scale[0]) > 0.0 and abs(scale[1]) > 0.0:
             return float(np.linalg.norm(np.abs(np.asarray(scale)))) * 0.5
         else:
-            return 1.0e6
+            return _INFINITE_PLANE_EXTENT
     elif geo_type == GeoType.HFIELD:
         # Heightfield bounding sphere centered at the shape origin.
         # X/Y are symmetric ([-hx, +hx], [-hy, +hy]), but Z spans [min_z, max_z]
@@ -228,97 +184,6 @@ def compute_inertia_box(
     return wp.vec3(*np.array(com)), wp.vec3(*half_extents), rotation
 
 
-def compute_inertia_obb(
-    vertices: np.ndarray,
-    num_angle_steps: int = 360,
-) -> tuple[wp.transform, wp.vec3]:
-    """
-    Compute oriented bounding box using inertia-based principal axes.
-
-    This method provides more stable results than PCA for symmetric objects:
-    1. Computes convex hull of the input vertices
-    2. Computes inertia tensor of the hull and extracts principal axes
-    3. Uses Warp kernels to test rotations around each principal axis
-    4. Returns the OBB with minimum volume
-
-    Args:
-        vertices: Array of shape (N, 3) containing the vertex positions
-        num_angle_steps: Number of angle steps to test per axis (default: 360)
-
-    Returns:
-        Tuple of (transform, extents)
-    """
-    if len(vertices) == 0:
-        return wp.transform_identity(), wp.vec3(0.0, 0.0, 0.0)
-
-    if len(vertices) == 1:
-        return wp.transform(wp.vec3(vertices[0]), wp.quat_identity()), wp.vec3(0.0, 0.0, 0.0)
-
-    # Step 1: Compute convex hull
-    hull_vertices, hull_faces = remesh_convex_hull(vertices, maxhullvert=0)  # 0 = no limit
-    hull_indices = hull_faces.flatten()
-
-    # Step 2: Compute mesh inertia
-    _mass, com, inertia_tensor, _volume = compute_inertia_mesh(
-        density=1.0,  # Unit density
-        vertices=hull_vertices.tolist(),
-        indices=hull_indices.tolist(),
-        is_solid=True,
-    )
-
-    # Adjust vertices to be centered at COM
-    center = np.array(com)
-    centered_vertices = hull_vertices - center
-
-    # Convert inertia tensor to numpy array for diagonalization
-    inertia = np.array(inertia_tensor).reshape(3, 3)
-
-    # Get principal axes by diagonalizing inertia tensor
-    eigenvalues, eigenvectors = np.linalg.eigh(inertia)
-
-    # Sort by eigenvalues in ascending order (largest inertia = smallest dimension)
-    # This helps with consistent ordering
-    sorted_indices = np.argsort(eigenvalues)
-    eigenvectors = eigenvectors[:, sorted_indices]
-
-    # Ensure no reflection in the transformation
-    if np.linalg.det(eigenvectors) < 0:
-        eigenvectors[:, 2] *= -1
-
-    principal_axes = eigenvectors
-
-    # Convert principal axes rotation matrix to quaternion
-    # The principal_axes matrix transforms from world to principal frame
-    base_quat = wp.quat_from_matrix(wp.mat33(principal_axes.T.flatten()))
-
-    # Step 3: Warp kernel search
-    # Allocate 2D arrays: (num_angle_steps, 3 axes)
-    vertices_wp = wp.array(centered_vertices, dtype=wp.vec3)
-    volumes = wp.zeros((num_angle_steps, 3), dtype=float)
-    transforms = wp.zeros((num_angle_steps, 3), dtype=wp.transform)
-    extents = wp.zeros((num_angle_steps, 3), dtype=wp.vec3)
-
-    # Launch kernel with 2D dimensions
-    wp.launch(
-        compute_obb_candidates,
-        dim=(num_angle_steps, 3),
-        inputs=[vertices_wp, base_quat, volumes, transforms, extents],
-    )
-
-    # Find minimum volume
-    volumes_host = volumes.numpy()
-    best_idx = np.unravel_index(np.argmin(volumes_host), volumes_host.shape)
-
-    # Get results
-    best_transform = transforms.numpy()[best_idx]
-    best_extents = extents.numpy()[best_idx]
-
-    # Adjust transform to account for original center
-    best_transform[0:3] += center
-
-    return wp.transform(*best_transform), wp.vec3(*best_extents)
-
-
 def _read_meshio(filename: str):
     """Read a mesh file with meshio, which exits the process when no reader accepts the file."""
     import meshio
@@ -357,8 +222,165 @@ def _reads_with_meshio(filename: str) -> bool:
     return extension in meshio.extension_to_filetypes
 
 
-def _load_trimesh(filename: str, **kwargs):
-    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default."""
+# An OBJ face line with more than three vertices.
+_OBJ_POLYGON_FACE = re.compile(rb"^[ \t]*+f(?:[ \t]++[^# \t\r\n][^ \t\r\n]*+){4}", re.MULTILINE)
+
+
+def _point_in_triangle_2d(xs: list, ys: list, x, y) -> bool:
+    """Return whether a point is inside a triangle by the crossing test tinyobjloader's ``pnpoly`` uses."""
+    inside = False
+    j = 2
+    for i in range(3):
+        if ((ys[i] > y) != (ys[j] > y)) and (x < (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i]) + xs[i]):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _ear_clip_like_tinyobjloader(points: np.ndarray) -> list[tuple[int, int, int]]:
+    """Return the triangles that tinyobjloader splits an OBJ face with five or more vertices into.
+
+    MuJoCo reads OBJ files with tinyobjloader, which splits such a polygon by ear clipping in the
+    coordinate plane that a corner of the polygon faces most. A polygon that is not planar has a
+    different volume, and so different mass properties, for each triangulation, so Newton follows the
+    same one. This ports ``exportGroupsToShape`` (in single precision, like the loader) at the revision
+    MuJoCo uses.
+
+    Args:
+        points: Polygon vertices in face order, shape (N, 3), N >= 5.
+
+    Returns:
+        Triangles as indices into ``points``. Like tinyobjloader, ear clipping that finds no ear stops
+        and drops the rest of the polygon.
+    """
+    p = np.asarray(points, dtype=np.float32)
+    n = len(p)
+
+    # Project onto the coordinate plane facing the first corner with a nonzero cross product.
+    axes = [1, 2]
+    epsilon = np.finfo(np.float32).eps
+    for k in range(n):
+        e0 = p[(k + 1) % n] - p[k]
+        e1 = p[(k + 2) % n] - p[(k + 1) % n]
+        cx = abs(e0[1] * e1[2] - e0[2] * e1[1])
+        cy = abs(e0[2] * e1[0] - e0[0] * e1[2])
+        cz = abs(e0[0] * e1[1] - e0[1] * e1[0])
+        if cx > epsilon or cy > epsilon or cz > epsilon:
+            if not (cx > cy and cx > cz):
+                axes[0] = 0
+                if cz > cx and cz > cy:
+                    axes[1] = 1
+            break
+
+    remaining = list(range(n))
+    triangles = []
+    guess = 0
+    iterations = n
+    previous_count = n
+    while len(remaining) > 3 and iterations > 0:
+        count = len(remaining)
+        if guess >= count:
+            guess -= count
+        if previous_count != count:
+            previous_count = count
+            iterations = count
+        else:
+            iterations -= 1
+
+        corner = [remaining[(guess + k) % count] for k in range(3)]
+        xs = [p[i, axes[0]] for i in corner]
+        ys = [p[i, axes[1]] for i in corner]
+        cross = (xs[1] - xs[0]) * (ys[2] - ys[1]) - (ys[1] - ys[0]) * (xs[2] - xs[1])
+        # tinyobjloader's orientation test, which compares with the signed area of the origin and the first edge.
+        area = (xs[0] * ys[1] - ys[0] * xs[1]) * np.float32(0.5)
+        if cross * area < 0.0:
+            guess += 1
+            continue
+        if any(
+            _point_in_triangle_2d(xs, ys, p[i, axes[0]], p[i, axes[1]])
+            for i in (remaining[(guess + other) % count] for other in range(3, count))
+        ):
+            guess += 1
+            continue
+        triangles.append(tuple(corner))
+        del remaining[(guess + 1) % count]
+    if len(remaining) == 3:
+        triangles.append(tuple(remaining))
+    return triangles
+
+
+def _triangulate_obj_polygons(data: bytes) -> bytes | None:
+    """Return OBJ data whose polygon faces are split into triangles like MuJoCo's OBJ loader does.
+
+    trimesh splits every polygon into a fan from its first vertex. tinyobjloader, which MuJoCo uses,
+    splits a quad along its shorter diagonal and larger polygons by ear clipping (see
+    :func:`_ear_clip_like_tinyobjloader`), which gives a polygon that is not planar a different
+    volume. Other lines, including materials and groups, are kept.
+
+    Args:
+        data: Contents of an OBJ file.
+
+    Returns:
+        The OBJ data with only triangle faces, or ``None`` if it has no polygon faces or faces this
+        function cannot read, which trimesh then loads as before.
+    """
+    if _OBJ_POLYGON_FACE.search(data) is None:
+        return None
+    lines = data.splitlines()
+    try:
+        positions = []
+        polygons = []  # (line number, corner tokens, vertex indices)
+        for number, line in enumerate(lines):
+            tokens = line.split(b"#", 1)[0].split()
+            if not tokens:
+                continue
+            if tokens[0] == b"v":
+                positions.append([float(x) for x in tokens[1:4]])
+            elif tokens[0] == b"f" and len(tokens) > 4:
+                corners = tokens[1:]
+                # OBJ indices are 1-based, and negative ones count back from the last vertex read.
+                indices = [int(corner.split(b"/", 1)[0]) for corner in corners]
+                indices = [len(positions) + i if i < 0 else i - 1 for i in indices]
+                if min(indices) < 0:
+                    return None
+                polygons.append((number, corners, indices))
+        positions = np.array(positions, dtype=np.float32).reshape(-1, 3)
+        if not polygons or max(max(indices) for _, _, indices in polygons) >= len(positions):
+            return None
+    except ValueError:
+        return None
+
+    # tinyobjloader splits a quad [0, 1, 2, 3] along 0-2 if that diagonal is shorter in single precision.
+    quads = [polygon for polygon in polygons if len(polygon[2]) == 4]
+    if quads:
+        corners = positions[np.array([indices for _, _, indices in quads])]
+        d02 = corners[:, 2] - corners[:, 0]
+        d13 = corners[:, 3] - corners[:, 1]
+        sqr02 = d02[:, 0] * d02[:, 0] + d02[:, 1] * d02[:, 1] + d02[:, 2] * d02[:, 2]
+        sqr13 = d13[:, 0] * d13[:, 0] + d13[:, 1] * d13[:, 1] + d13[:, 2] * d13[:, 2]
+        split_02 = (sqr02 < sqr13).tolist()
+
+    replacements = {}
+    quad = 0
+    for number, corners, indices in polygons:
+        if len(indices) == 4:
+            triangles = ((0, 1, 2), (0, 2, 3)) if split_02[quad] else ((0, 1, 3), (1, 2, 3))
+            quad += 1
+        else:
+            triangles = _ear_clip_like_tinyobjloader(positions[indices])
+        replacements[number] = b"\n".join(b"f " + b" ".join(corners[k] for k in triangle) for triangle in triangles)
+    return b"\n".join(replacements.get(number, line) for number, line in enumerate(lines)) + b"\n"
+
+
+def _load_trimesh(filename: str, *, triangulate_obj_like_mujoco: bool = False, **kwargs):
+    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default.
+
+    Args:
+        filename: Path to the mesh file.
+        triangulate_obj_like_mujoco: Split OBJ polygon faces like MuJoCo does instead of into fans;
+            see :func:`_triangulate_obj_polygons`.
+        **kwargs: Passed to ``trimesh.load``.
+    """
     import trimesh
 
     if _reads_with_meshio(filename):
@@ -369,6 +391,14 @@ def _load_trimesh(filename: str, **kwargs):
         resolver = trimesh.resolvers.FilePathResolver(filename, allow_anywhere=True)
     except TypeError:  # trimesh 4 has no such restriction
         resolver = None
+    if triangulate_obj_like_mujoco and os.path.splitext(filename)[1].lower() == ".obj":
+        with open(filename, "rb") as file:
+            triangulated = _triangulate_obj_polygons(file.read())
+        if triangulated is not None:
+            # Loading from memory, trimesh finds materials and textures only through a resolver.
+            if resolver is None:
+                resolver = trimesh.resolvers.FilePathResolver(filename)
+            return trimesh.load(io.BytesIO(triangulated), file_type="obj", resolver=resolver, **kwargs)
     return trimesh.load(filename, resolver=resolver, **kwargs)
 
 
@@ -1007,10 +1037,7 @@ def remesh_mesh(
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
     if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
-        if recompute_inertia:
-            mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
+        mesh._replace_geometry(vertices, indices, recompute_inertia=recompute_inertia)
     else:
         return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
     return mesh

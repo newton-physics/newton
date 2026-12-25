@@ -164,6 +164,9 @@ class Example:
 
         axis_z = (0.0, 0.0, 1.0)
         drive_mu = 1000.0
+        # This drive demonstrates no-slip routing. Two elastic pieces resolve the two sides
+        # of each pulley without refining the wraps for the deliberately high friction.
+        wrap_split_count = 2
         builder.add_tendon(
             [
                 newton.TendonGuide(
@@ -178,11 +181,9 @@ class Example:
                     radius=self.r1,
                     orientation=1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=p2,
@@ -190,11 +191,9 @@ class Example:
                     radius=self.r2,
                     orientation=-1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=p3,
@@ -202,22 +201,20 @@ class Example:
                     radius=self.r3,
                     orientation=1,
                     mu=drive_mu,
+                    wrap_split_count=wrap_split_count,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=right,
                     guide_type=TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, 0.12),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            # Match the original segment parameters at the mean initial free length (1.846 m).
+            compliance=1.0e-5 / 1.846,
+            damping=0.1 * 1.846,
         )
 
         builder.add_ground_plane()
@@ -230,6 +227,7 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
         self.collision_pipeline = newton.CollisionPipeline(self.model)

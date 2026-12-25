@@ -5,6 +5,24 @@
 
 from __future__ import annotations
 
+_MJCF_ACTUATOR_DEFAULT_TAGS = frozenset(
+    {
+        "adhesion",
+        "cylinder",
+        "damper",
+        "dcmotor",
+        "general",
+        "intvelocity",
+        "motor",
+        "muscle",
+        "orientation",
+        "pid",
+        "position",
+        "velocity",
+    }
+)
+"""Actuator elements recognized in MJCF default classes."""
+
 DEFAULT_LIMIT_SOLREF = (0.02, 1.0)
 """MuJoCo's implicit default joint-limit solref pair."""
 
@@ -23,6 +41,12 @@ constants.
 
 Larger ratios make kinematic roots more rigid but slow the convergence of iterative solvers on their weld and
 contact rows."""
+
+MJ_MINIMP = 0.0001
+"""MuJoCo's minimum constraint impedance."""
+
+MJ_MAXIMP = 0.9999
+"""MuJoCo's maximum constraint impedance."""
 
 MJ_MINMU = 1.0e-5
 """MuJoCo's minimum friction coefficient clamp."""
