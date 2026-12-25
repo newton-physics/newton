@@ -10,7 +10,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverMuJoCo
-from newton.tests.unittest_utils import MUJOCO_MODULES, requires
+from newton.tests.unittest_utils import MUJOCO_MODULES, missing_modules, requires
 
 
 def _signed_volume(vertices: np.ndarray, faces: np.ndarray) -> float:
@@ -132,9 +132,12 @@ class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
                 self.assertEqual(solver.mj_model.nsite, 1)
                 self.assertGreater(float(solver.mj_model.site_size[0][0]), 0.0)
 
-    @requires("pxr.Usd", "newton_usd_schemas")
+    @requires("pxr.Usd")
     def test_usd_negative_scale_mesh_exports_outward(self):
         """Export negatively scaled USD collision meshes with outward winding and step them."""
+        # Checked after USD, so a schema package that cannot import without pxr still skips.
+        if missing_modules(["newton_usd_schemas"]):
+            self.skipTest("Requires newton_usd_schemas")
         usd_source = """#usda 1.0
 (
     defaultPrim = "World"
