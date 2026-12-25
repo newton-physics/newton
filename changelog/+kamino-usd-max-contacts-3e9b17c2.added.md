@@ -1,0 +1,1 @@
+Add `newton:kamino:maxContactsPerWorld` and `newton:kamino:contactCapacityMethod` on `NewtonKaminoSceneAPI` to set `SolverKamino.Config.max_contacts_per_world` from USD, where `-1` selects the `"estimate"` or `"upperBound"` method.
