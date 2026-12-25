@@ -39,7 +39,7 @@ def _set_world_dynamic_mass(
     world = particle_world[i]
     if selected[world]:
         value = density[world] * (8.0 * radius * radius * radius)
-        if wp.isfinite(value) and value > 0.0:
+        if value > 0.0 and wp.isfinite(value) and wp.isfinite(1.0 / value):
             dynamic_mass[i] = value
 
 

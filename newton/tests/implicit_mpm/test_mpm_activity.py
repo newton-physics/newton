@@ -412,7 +412,8 @@ def test_cached_streaming_restores_left_sand(test, device):
         np.testing.assert_allclose(state.particle_q.numpy()[loaded()][:, 0].mean(), 6.0 * tile, atol=1.0e-3)
         mask = wp.ones(1, dtype=wp.bool, device=device)
         pool.set_dynamic_particle_density(wp.array([2000.0], dtype=float, device=device), mask)
-        pool.set_dynamic_particle_density(wp.array([np.nan], dtype=float, device=device), mask)
+        for invalid in (np.nan, 1.0e-36):
+            pool.set_dynamic_particle_density(wp.array([invalid], dtype=float, device=device), mask)
         move(0.0)
         np.testing.assert_allclose(model.particle_mass.numpy()[window()], 2000.0 * (2.0 * radius) ** 3)
         np.testing.assert_array_equal(np.isclose(state.mpm.particle_Jp.numpy(), 0.7) & loaded(), window())
