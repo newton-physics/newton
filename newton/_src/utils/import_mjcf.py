@@ -1187,8 +1187,6 @@ def parse_mjcf(
 
     joint_filter_parent = None if filter_parent else False
 
-    class_parent = {}
-    class_children = {}
     class_defaults = {"__all__": {}}
 
     def material_attrib(element: ET.Element) -> dict:
@@ -1224,63 +1222,44 @@ def parse_mjcf(
         return {}
 
     def parse_default(node, parent):
-        nonlocal class_parent
-        nonlocal class_children
-        nonlocal class_defaults
-        class_name = "__all__"
-        if "class" in node.attrib:
-            class_name = node.attrib["class"]
-            class_parent[class_name] = parent
-            parent = parent or "__all__"
-            if parent not in class_children:
-                class_children[parent] = []
-            class_children[parent].append(class_name)
-
-        if class_name not in class_defaults:
-            class_defaults[class_name] = {}
+        """Add a ``<default>`` section and its nested classes, each starting from what its parent holds so far."""
+        class_name = node.get("class", "__all__")
+        if parent is None and class_name == "main":
+            # MuJoCo's name for the root class.
+            class_name = "__all__"
+        # Root sections add up, for example those of included files.
+        defaults = dict(class_defaults.get(class_name) or class_defaults[parent or "__all__"])
+        class_defaults[class_name] = defaults
         for child in node:
             if child.tag == "default":
-                parse_default(child, node.get("class"))
-            elif child.tag in _MJCF_ACTUATOR_DEFAULT_TAGS:
-                defaults = class_defaults[class_name]
+                continue
+            attrib = child.attrib
+            if child.tag in _MJCF_ACTUATOR_DEFAULT_TAGS:
                 attrib = actuator_attrib(child)
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
-                defaults[child.tag] = {
-                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
-                }
-            else:
-                class_defaults[class_name][child.tag] = (
-                    material_attrib(child) if child.tag == "material" else child.attrib
-                )
+                attrib = {key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS}
+            elif child.tag == "material":
+                attrib = material_attrib(child)
+            defaults[child.tag] = merge_attrib(defaults.get(child.tag, {}), attrib, tag=child.tag)
+        for child in node.findall("default"):
+            parse_default(child, class_name)
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:
         attrib = default_attrib.copy()
         for key, value in incoming_attrib.items():
-            if key in attrib:
-                if isinstance(attrib[key], dict):
-                    attrib[key] = merge_attrib(attrib[key], value, tag=key)
-                elif key in _MJCF_PARTIAL_VECTORS.get(tag, ()):
-                    # MuJoCo overrides only the supplied prefix of these vectors.
-                    values = value.split()
-                    attrib[key] = " ".join(values + attrib[key].split()[len(values) :])
-                else:
-                    attrib[key] = value
+            if key in attrib and key in _MJCF_PARTIAL_VECTORS.get(tag, ()):
+                # MuJoCo overrides only the supplied prefix of these vectors.
+                values = value.split()
+                attrib[key] = " ".join(values + attrib[key].split()[len(values) :])
             else:
                 attrib[key] = value
         return attrib
 
-    def resolve_defaults(class_name):
-        if class_name in class_children:
-            for child_name in class_children[class_name]:
-                if class_name in class_defaults and child_name in class_defaults:
-                    class_defaults[child_name] = merge_attrib(class_defaults[class_name], class_defaults[child_name])
-                resolve_defaults(child_name)
-
     for default in root.findall("default"):
         parse_default(default, None)
-    resolve_defaults("__all__")
+    class_defaults.setdefault("main", class_defaults["__all__"])
 
     def is_ignored_class(name: str) -> bool:
         return any(re.match(pattern, name) for pattern in ignore_classes)
