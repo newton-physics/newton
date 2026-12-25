@@ -3941,12 +3941,20 @@ def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, dev
     k = newton.solvers.SolverXPBD.ObservableKind
 
     def same_body(builder):
-        # Both guides sit on one dynamic body, so the endpoint Jacobians cancel.
+        # Anchor -> pinhole -> anchor on one dynamic body. The offsets are not axis-aligned,
+        # so the endpoint Jacobians cancel only up to rounding when summed numerically.
         body = builder.add_body(mass=1.0, inertia=wp.diag(wp.vec3(0.1)))
         builder.add_tendon(
             [
-                newton.TendonGuide(body=body, offset=(-0.5, 0.0, 0.0)),
-                newton.TendonGuide(body=body, offset=(0.5, 0.0, 0.0), compliance=0.0, rest_length=0.9),
+                newton.TendonGuide(body=body, offset=(-0.31, 0.17, -0.23)),
+                newton.TendonGuide(
+                    body=body,
+                    guide_type=int(TendonGuideType.PINHOLE),
+                    offset=(0.43, -0.29, 0.37),
+                    compliance=0.0,
+                    rest_length=0.9,
+                ),
+                newton.TendonGuide(body=body, offset=(-0.17, 0.53, 0.11), compliance=0.0, rest_length=0.9),
             ]
         )
         return body
@@ -3983,6 +3991,11 @@ def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, dev
                     if name == "routed":
                         # The span to the hanging body still carries its load.
                         test.assertGreater(float(seg_tension[1]), 1.0)
+                    else:
+                        # Internal spans must neither report a reaction nor move their body.
+                        np.testing.assert_array_equal(seg_tension, 0.0)
+                        np.testing.assert_array_equal(output.body_q.numpy(), state.body_q.numpy())
+                        np.testing.assert_array_equal(output.body_qd.numpy(), 0.0)
             # The first span has zero effective mass, so extra iterations must not add impulse.
             np.testing.assert_allclose(tensions, tensions[0], atol=1.0e-6)
 
