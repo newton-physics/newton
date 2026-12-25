@@ -14,7 +14,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointCorrectionMode, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import (
+    JointActuationType,
+    JointCorrectionMode,
+    JointDoFType,
+    d6_layout_counts,
+)
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import compute_joints_data
 from newton._src.solvers.kamino._src.solvers.fk import ForwardKinematicsSolver
@@ -74,7 +79,7 @@ def compute_actuated_coords_and_dofs_data(model: ModelKamino):
     coordinates/DoFs, along with the corresponding DoF types.
 
     Returns ``(actuated_coords_offsets, actuated_coords_sizes, actuated_dofs_offsets,
-    actuated_dofs_sizes, actuator_dof_types)``.
+    actuated_dofs_sizes, actuator_dof_types, actuator_angular_counts)``.
     """
     # Retrieve data for all joints (offset arrays include a trailing total)
     coord_offsets = model.joints.coords_offset.numpy()[:-1]
@@ -96,11 +101,25 @@ def compute_actuated_coords_and_dofs_data(model: ModelKamino):
     actuated_dofs_sizes = joint_num_dofs[joint_is_actuator]
     actuator_dof_types = joint_dof_types[joint_is_actuator]
 
-    return actuated_coord_offsets, actuated_coords_sizes, actuated_dof_offsets, actuated_dofs_sizes, actuator_dof_types
+    angular_counts = np.zeros_like(joint_num_dofs)
+    if model.joints.d6_layout.size:
+        is_d6 = joint_dof_types == JointDoFType.D6
+        _, angular_counts[is_d6] = d6_layout_counts(model.joints.d6_layout.numpy()[is_d6])
+    return (
+        actuated_coord_offsets,
+        actuated_coords_sizes,
+        actuated_dof_offsets,
+        actuated_dofs_sizes,
+        actuator_dof_types,
+        angular_counts[joint_is_actuator],
+    )
 
 
 def standardize_actuated_coords(
-    actuator_q: np.ndarray, actuated_coords_sizes: np.ndarray, actuator_dof_types: np.ndarray
+    actuator_q: np.ndarray,
+    actuated_coords_sizes: np.ndarray,
+    actuator_dof_types: np.ndarray,
+    actuator_angular_counts: np.ndarray,
 ) -> np.ndarray:
     """
     Convert actuator coordinates to their canonical, comparable form: angles are mapped to the
@@ -116,18 +135,15 @@ def standardize_actuated_coords(
     res = actuator_q.copy()
     coord_id = 0
     for i, dof_type in enumerate(actuator_dof_types):
-        if dof_type == JointDoFType.CYLINDRICAL:
-            res[coord_id + 1] = standardize_angle(res[coord_id + 1])
+        coord_end = coord_id + actuated_coords_sizes[i]
+        if dof_type == JointDoFType.D6:
+            angular = slice(coord_end - actuator_angular_counts[i], coord_end)
+            res[angular] = standardize_angle(res[angular])
         elif dof_type == JointDoFType.FREE:
             res[coord_id + 3 : coord_id + 7] = standardize_quat(res[coord_id + 3 : coord_id + 7])
-        if dof_type == JointDoFType.REVOLUTE:
-            res[coord_id] = standardize_angle(res[coord_id])
         elif dof_type == JointDoFType.SPHERICAL:
             res[coord_id : coord_id + 4] = standardize_quat(res[coord_id : coord_id + 4])
-        if dof_type == JointDoFType.UNIVERSAL:
-            res[coord_id] = standardize_angle(res[coord_id])
-            res[coord_id + 1] = standardize_angle(res[coord_id + 1])
-        coord_id += actuated_coords_sizes[i]
+        coord_id = coord_end
     return res
 
 
@@ -176,6 +192,7 @@ def solve_and_check_fk_random_poses(
         actuated_dof_offsets,
         actuated_dofs_sizes,
         actuator_dof_types,
+        actuator_angular_counts,
     ) = compute_actuated_coords_and_dofs_data(model)
 
     # Precompute cumulative offsets into the flat reference actuator vectors
@@ -272,6 +289,7 @@ def solve_and_check_fk_random_poses(
         active_dof_offsets = actuated_dof_offsets[actuator_joint_is_active]
         active_dof_sizes = actuated_dofs_sizes[actuator_joint_is_active]
         active_dof_types = actuator_dof_types[actuator_joint_is_active]
+        active_angular_counts = actuator_angular_counts[actuator_joint_is_active]
         active_ref_coord_offsets = ref_coord_offsets[actuator_joint_is_active]
         active_ref_dof_offsets = ref_dof_offsets[actuator_joint_is_active]
 
@@ -287,9 +305,13 @@ def solve_and_check_fk_random_poses(
             logger.error("Large constraint residual (%s) for pose %s", residual_ct_pos, pose_id)
             success_flags[-1] = False
         actuator_q_check = extract_segments(data.joints.q_j.numpy(), active_coord_offsets, active_coord_sizes)
-        actuator_q_check = standardize_actuated_coords(actuator_q_check, active_coord_sizes, active_dof_types)
+        actuator_q_check = standardize_actuated_coords(
+            actuator_q_check, active_coord_sizes, active_dof_types, active_angular_counts
+        )
         actuator_q_ref = extract_segments(actuator_q_np[pose_id], active_ref_coord_offsets, active_coord_sizes)
-        actuator_q_ref = standardize_actuated_coords(actuator_q_ref, active_coord_sizes, active_dof_types)
+        actuator_q_ref = standardize_actuated_coords(
+            actuator_q_ref, active_coord_sizes, active_dof_types, active_angular_counts
+        )
         residual_actuator_q = float(np.max(np.abs(actuator_q_check - actuator_q_ref))) if actuator_q_check.size else 0.0
         if residual_actuator_q > epsilon:
             logger.error(
@@ -505,10 +527,9 @@ class TestPassiveUniversalJointFrame(NewtonTestCase):
     def test_follower_joint_frame(self):
         """Test kinematic constraints and jacobian for a passive universal joint.
 
-        The follower joint frame is rotated relative to the base joint frame,
-        while the follower body is counter-rotated so both joint frames coincide
-        in world coordinates. The base-frame X axis and follower-frame Y axis
-        are therefore orthogonal, as required by a universal joint.
+        Rotate about both free axes with nonmatching body-local joint frames.
+        The transported hinge axes must remain orthogonal even when the
+        relative rotation vector leaves the plane of the authored axes.
         """
         # Build a single body attached to the world and make both rotational
         # degrees of freedom passive.
@@ -519,21 +540,25 @@ class TestPassiveUniversalJointFrame(NewtonTestCase):
 
         # Rotate the follower-local joint frame by 90 degrees about Z without
         # changing the base-local joint frame.
-        q_X_F = wp.quat_from_axis_angle(wp.vec3f(0.0, 0.0, 1.0), 0.5 * wp.pi)
+        offset = wp.quat_from_axis_angle(wp.vec3f(0.0, 0.0, 1.0), 0.5 * wp.pi)
+        X_Bj = model.joints.X_Bj.numpy()[0]
         X_Fj = model.joints.X_Fj.numpy()
-        X_Fj[0] = np.asarray(wp.quat_to_matrix(q_X_F), dtype=np.float32).reshape(3, 3)
+        X_Fj[0] = np.asarray(wp.quat_to_matrix(offset), dtype=np.float32).reshape(3, 3) @ X_Bj
         model.joints.X_Fj.assign(X_Fj)
 
-        # Counter-rotate and translate the follower body so its joint frame has
-        # the same world-space pose as the base joint frame.
-        q_F = wp.quat_inverse(q_X_F)
+        # The folded chart has free X and Z rotations and a locked middle angle.
+        chart_q = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.4) * wp.quat_from_axis_angle(
+            wp.vec3f(0.0, 0.0, 1.0), -0.6
+        )
+        q_X_B = wp.quat_from_matrix(wp.mat33f(X_Bj))
+        q_X_F = offset * q_X_B
+        q_F = q_X_B * chart_q * wp.quat_inverse(q_X_F)
         B_r_Bj = wp.vec3f(model.joints.B_r_Bj.numpy()[0])
         F_r_Fj = wp.vec3f(model.joints.F_r_Fj.numpy()[0])
         r_F = B_r_Bj - wp.quat_rotate(q_F, F_r_Fj)
         body_q = wp.array([wp.transformf(r_F, q_F)], dtype=wp.transformf, device=self.default_device)
 
-        # Coincident joint frames satisfy all three anchor constraints and the
-        # universal joint's rotational orthogonality constraint.
+        # Coincident anchors and perpendicular hinge axes satisfy every constraint.
         solver = ForwardKinematicsSolver(model)
         actuator_q = wp.empty(0, dtype=wp.float32, device=self.default_device)
         target_transforms = solver.eval_target_relative_transforms(actuator_q, None)
