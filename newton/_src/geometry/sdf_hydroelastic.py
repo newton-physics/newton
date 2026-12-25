@@ -960,6 +960,11 @@ class HydroelasticSDF:
         shape_pairs_sdf_sdf_count: wp.array[wp.int32],
         writer_data: Any,
         shape_sdf_data_prepared: bool = False,
+        *,
+        failure_flags: wp.array[wp.uint32] | None = None,
+        shape_world: wp.array[wp.int32] | None = None,
+        world_count: int = 0,
+        rigid_contact_overflow_flag: int = 0,
     ) -> None:
         """Run the full hydroelastic collision pipeline.
 
@@ -1027,6 +1032,10 @@ class HydroelasticSDF:
                 shape_transform,
                 shape_gap,
                 writer_data,
+                failure_flags=failure_flags,
+                shape_world=shape_world,
+                world_count=world_count,
+                rigid_contact_overflow_flag=rigid_contact_overflow_flag,
             )
 
         wp.launch(
@@ -1338,6 +1347,11 @@ class HydroelasticSDF:
         shape_transform: wp.array[wp.transform],
         shape_gap: wp.array[wp.float32],
         writer_data: Any,
+        *,
+        failure_flags: wp.array[wp.uint32] | None = None,
+        shape_world: wp.array[wp.int32] | None = None,
+        world_count: int = 0,
+        rigid_contact_overflow_flag: int = 0,
     ) -> None:
         """Decode hydroelastic contacts without reduction.
 
@@ -1362,8 +1376,11 @@ class HydroelasticSDF:
                 self.contact_reduction.reducer.contact_area,
                 self.contact_reduction.reducer.contact_pressure,
                 self.max_num_face_contacts,
+                shape_world,
+                world_count,
+                wp.uint32(int(rigid_contact_overflow_flag)),
             ],
-            outputs=[writer_data],
+            outputs=[writer_data, failure_flags if shape_world is not None else None],
             device=self.device,
             record_tape=False,
         )
@@ -1963,8 +1980,12 @@ def get_decode_contacts_kernel(writer_func: Any = None):
         contact_area: wp.array[wp.float32],
         contact_pressure: wp.array[wp.float32],
         max_num_face_contacts: int,
+        shape_world: wp.array[int],
+        world_count: int,
+        rigid_contact_overflow_flag: wp.uint32,
         # outputs
         writer_data: Any,
+        failure_flags: wp.array[wp.uint32],
     ):
         """Decode all hydroelastic contacts without reduction.
 
@@ -1991,6 +2012,20 @@ def get_decode_contacts_kernel(writer_func: Any = None):
             local_idx += 1
 
             if output_index >= writer_data.contact_max:
+                if failure_flags and rigid_contact_overflow_flag != wp.uint32(0):
+                    pair = shape_pairs[tid + 1]
+                    world_a = shape_world[pair[0]]
+                    world_b = shape_world[pair[1]]
+                    if world_a >= 0 and world_b >= 0:
+                        wp.atomic_or(failure_flags, world_a, rigid_contact_overflow_flag)
+                        if world_b != world_a:
+                            wp.atomic_or(failure_flags, world_b, rigid_contact_overflow_flag)
+                    elif world_a >= 0:
+                        wp.atomic_or(failure_flags, world_a, rigid_contact_overflow_flag)
+                    elif world_b >= 0:
+                        wp.atomic_or(failure_flags, world_b, rigid_contact_overflow_flag)
+                    else:
+                        wp.atomic_or(failure_flags, world_count, rigid_contact_overflow_flag)
                 continue
 
             contact_id = tid + 1

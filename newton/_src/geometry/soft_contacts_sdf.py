@@ -18,7 +18,9 @@ import warp as wp
 
 from .flags import ParticleFlags, ShapeFlags
 from .kernels import (
+    SoftContactOverflow,
     counter_increment,
+    record_soft_contact_overflow,
     sdf_box,
     sdf_box_grad,
     sdf_capsule,
@@ -535,6 +537,7 @@ def _emit_soft_ef_contact(
     tid: wp.int32,
     tid_base: wp.int32,
     soft_contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     soft_contact_count: wp.array[wp.int32],
     soft_contact_tids: wp.array[wp.int32],
     soft_contact_particle: wp.array[wp.int32],
@@ -573,6 +576,8 @@ def _emit_soft_ef_contact(
         soft_contact_body_pos[idx] = body_pos
         soft_contact_body_vel[idx] = body_vel
         soft_contact_normal[idx] = normal
+    else:
+        record_soft_contact_overflow(corners[0], shape_index, soft_contact_overflow)
 
 
 def _create_soft_face_contact_kernel(compact_sdf: bool):
@@ -600,6 +605,7 @@ def _create_soft_face_contact_kernel(compact_sdf: bool):
         margin: float,
         tid_base: wp.int32,
         soft_contact_max: wp.int32,
+        soft_contact_overflow: SoftContactOverflow,
         fallback_tids: wp.array[wp.int32],
         fallback_count: wp.array[wp.int32],
         soft_contact_count: wp.array[wp.int32],
@@ -717,6 +723,7 @@ def _create_soft_face_contact_kernel(compact_sdf: bool):
                 tid,
                 tid_base,
                 soft_contact_max,
+                soft_contact_overflow,
                 soft_contact_count,
                 soft_contact_tids,
                 soft_contact_particle,
@@ -767,6 +774,7 @@ def _create_soft_sdf_contact_kernel(geo_filter: int, *, edge: bool = False):
         margin: float,
         tid_base: wp.int32,
         soft_contact_max: wp.int32,
+        soft_contact_overflow: SoftContactOverflow,
         soft_contact_count: wp.array[wp.int32],
         soft_contact_tids: wp.array[wp.int32],
         soft_contact_particle: wp.array[wp.int32],
@@ -827,6 +835,7 @@ def _create_soft_sdf_contact_kernel(geo_filter: int, *, edge: bool = False):
                     source_tid,
                     tid_base,
                     soft_contact_max,
+                    soft_contact_overflow,
                     soft_contact_count,
                     soft_contact_tids,
                     soft_contact_particle,
@@ -891,6 +900,7 @@ def _create_soft_edge_contact_kernel(compact_sdf: bool):
         margin: float,
         tid_base: wp.int32,
         soft_contact_max: wp.int32,
+        soft_contact_overflow: SoftContactOverflow,
         fallback_tids: wp.array[wp.int32],
         fallback_count: wp.array[wp.int32],
         soft_contact_count: wp.array[wp.int32],
@@ -989,6 +999,7 @@ def _create_soft_edge_contact_kernel(compact_sdf: bool):
                 tid,
                 tid_base,
                 soft_contact_max,
+                soft_contact_overflow,
                 soft_contact_count,
                 soft_contact_tids,
                 soft_contact_particle,
@@ -1041,6 +1052,7 @@ def create_soft_vertex_sdf_contacts(
     margin: float,
     tid_base: wp.int32,
     soft_contact_max: wp.int32,
+    soft_contact_overflow: SoftContactOverflow,
     soft_contact_count: wp.array[wp.int32],
     soft_contact_tids: wp.array[wp.int32],
     soft_contact_particle: wp.array[wp.int32],
@@ -1095,6 +1107,8 @@ def create_soft_vertex_sdf_contacts(
             soft_contact_body_pos[idx] = wp.transform_point(X_bs, x_s - phi * grad)
             soft_contact_body_vel[idx] = wp.vec3(0.0, 0.0, 0.0)
             soft_contact_normal[idx] = wp.transform_vector(X_ws, grad)
+        else:
+            record_soft_contact_overflow(particle_index, shape_index, soft_contact_overflow)
 
 
 def launch_soft_vertex_sdf_contacts(
@@ -1108,6 +1122,7 @@ def launch_soft_vertex_sdf_contacts(
     tid_base: int,
     shape_aabb_lower: wp.array[wp.vec3] | None = None,
     shape_aabb_upper: wp.array[wp.vec3] | None = None,
+    soft_contact_overflow: SoftContactOverflow | None = None,
 ):
     """Launch the soft-vertex pass for shapes on the SDF path.
 
@@ -1117,6 +1132,8 @@ def launch_soft_vertex_sdf_contacts(
     n_pairs = int(vertex_pairs.shape[0])
     if n_pairs == 0:
         return
+    if soft_contact_overflow is None:
+        soft_contact_overflow = SoftContactOverflow()
     if shape_aabb_lower is None:
         shape_aabb_lower = wp.empty(0, dtype=wp.vec3, device=device)
         shape_aabb_upper = wp.empty(0, dtype=wp.vec3, device=device)
@@ -1143,6 +1160,7 @@ def launch_soft_vertex_sdf_contacts(
             margin,
             tid_base,
             contacts.soft_contact_max,
+            soft_contact_overflow,
         ],
         outputs=[
             contacts.soft_contact_count,
@@ -1176,6 +1194,7 @@ def launch_soft_ef_contacts(
     shape_aabb_lower: wp.array[wp.vec3] | None = None,
     shape_aabb_upper: wp.array[wp.vec3] | None = None,
     has_volume_sdf_shapes: bool = False,
+    soft_contact_overflow: SoftContactOverflow | None = None,
 ):
     """Launch the soft EDGE and FACE passes (the soft-particle pass is the legacy kernel).
 
@@ -1198,6 +1217,8 @@ def launch_soft_ef_contacts(
     n_face_pairs = int(face_pairs.shape[0])
     if n_edge_pairs == 0 and n_face_pairs == 0:
         return
+    if soft_contact_overflow is None:
+        soft_contact_overflow = SoftContactOverflow()
 
     # The iterative SDF kernels are register-heavy on CUDA; smaller blocks improve occupancy.
     device_is_cuda = wp.get_device(device).is_cuda
@@ -1268,6 +1289,7 @@ def launch_soft_ef_contacts(
                 margin,
                 tid_base,
                 contacts.soft_contact_max,
+                soft_contact_overflow,
             ],
             outputs=[sdf_fallback_tids, sdf_fallback_count, *outputs],
             device=device,
@@ -1309,6 +1331,7 @@ def launch_soft_ef_contacts(
                     margin,
                     tid_base,
                     contacts.soft_contact_max,
+                    soft_contact_overflow,
                 ],
                 outputs=outputs,
                 device=device,

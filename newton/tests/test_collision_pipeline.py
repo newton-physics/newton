@@ -20,6 +20,7 @@ from newton import GeoType
 from newton._src.geometry import broad_phase_nxn, create_mesh_terrain
 from newton._src.geometry.flags import MeshProperties, MeshSignMethod, ParticleFlags, ShapeFlags
 from newton._src.geometry.kernels import (
+    SoftContactOverflow,
     create_soft_contacts,
     mesh_sdf,
     resolve_mesh_sign_method,
@@ -1468,6 +1469,7 @@ def test_mixed_winding_convex_pile_contact_normal(test, device):
             wp.empty(0, dtype=HeightfieldData, device=device),
             wp.empty(0, dtype=wp.float32, device=device),
             False,
+            SoftContactOverflow(),
         ],
         outputs=[
             soft_contact_count,
@@ -1695,6 +1697,7 @@ def _launch_open_box_soft_contact(test, device, mesh_id, points, mesh_properties
             wp.empty(0, dtype=HeightfieldData, device=device),
             wp.empty(0, dtype=wp.float32, device=device),
             False,
+            SoftContactOverflow(),
         ],
         outputs=[
             count,
@@ -9488,6 +9491,300 @@ add_function_test(
     "test_tetrahedron_local_bounds_routing",
     test_tetrahedron_local_bounds_routing,
     devices=get_cuda_test_devices(),
+)
+
+
+def test_collision_pipeline_failure_flags(test, device):
+    """Verify per-world failure_flags attribution, exact-capacity convex/speculative controls, and check_failures."""
+    # Two worlds: world 0 has a box contacting 3 static spheres + ground plane; world 1 has zero contacts.
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    w0 = newton.ModelBuilder()
+    b0 = w0.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.25), wp.quat_identity()))
+    w0.add_shape_box(b0, hx=0.5, hy=0.5, hz=0.25)
+    for x in (-0.3, 0.0, 0.3):
+        w0.add_shape_sphere(-1, xform=wp.transform(wp.vec3(x, 0.0, 0.15), wp.quat_identity()), radius=0.18)
+    builder.add_world(w0)
+    w1 = newton.ModelBuilder()
+    b1 = w1.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 5.0), wp.quat_identity()))
+    w1.add_shape_box(b1, hx=0.25, hy=0.25, hz=0.25)
+    builder.add_world(w1)
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    with test.subTest("per_world_rigid_contact_and_check_failures"):
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=1, verify_buffers=False)
+        test.assertEqual(pipeline.failure_flags.shape, (model.world_count + 1,))
+        test.assertEqual(pipeline.failure_flags.dtype, wp.uint32)
+        pipeline.check_failures(strict=True)
+        pipeline.collide(state, pipeline.contacts())
+
+        expected_bit = int(newton.CollisionPipeline.FailureFlags.RIGID_CONTACT_CAPACITY)
+        np.testing.assert_array_equal(pipeline.failure_flags.numpy(), np.array([expected_bit, 0, 0], dtype=np.uint32))
+        with test.assertWarns(newton.NewtonWarning) as ctx:
+            pipeline.check_failures()
+        test.assertIn("RIGID_CONTACT_CAPACITY", str(ctx.warning))
+        test.assertIn("rigid_contact_max", str(ctx.warning))
+        # Warning does not clear flags unless clear=True.
+        with test.assertRaises(RuntimeError) as exc:
+            pipeline.check_failures(strict=True, clear=True)
+        test.assertIn("RIGID_CONTACT_CAPACITY", str(exc.exception))
+        np.testing.assert_array_equal(pipeline.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+        pipeline.check_failures(strict=True)
+
+        with wp.ScopedCapture(device) as capture:
+            pipeline.collide(state, pipeline.contacts())
+            with test.assertRaises(RuntimeError):
+                pipeline.check_failures()
+        wp.capture_launch(capture.graph)
+        test.assertEqual(int(pipeline.failure_flags.numpy()[0]), expected_bit)
+
+    with test.subTest("convex_contact_lost_after_last_slot_fills"):
+        hull = newton.Mesh.create_box(0.25, 0.25, 0.25, duplicate_vertices=False, compute_inertia=False)
+        lb = newton.ModelBuilder()
+        lb.add_ground_plane()
+        # World 0: primitive sphere-plane contact fills slot 0 in stage 1 (primitive kernel).
+        lw0 = newton.ModelBuilder()
+        sb = lw0.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        lw0.add_shape_sphere(sb, radius=0.25)
+        lb.add_world(lw0)
+        # World 1: real touching convex-hull pair runs in stage 2 (GJK/MPR) after slot 0 is full.
+        lw1 = newton.ModelBuilder()
+        for z in (1.0, 1.45):
+            hb = lw1.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+            lw1.add_shape_convex_hull(hb, mesh=hull)
+        lb.add_world(lw1)
+        # World 2: separated convex-hull pair whose AABBs overlap via gap but do not collide (must stay 0).
+        lw2 = newton.ModelBuilder()
+        for z in (1.0, 1.75):
+            hb = lw2.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+            lw2.add_shape_convex_hull(hb, mesh=hull)
+        lb.add_world(lw2)
+        lmodel = lb.finalize(device=device)
+        lstate = lmodel.state()
+
+        ample = newton.CollisionPipeline(lmodel, rigid_contact_max=64, verify_buffers=False)
+        ample_contacts = ample.contacts()
+        ample.collide(lstate, ample_contacts)
+        exact_count = int(ample_contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(exact_count, 1)
+        np.testing.assert_array_equal(ample.failure_flags.numpy(), np.zeros(4, dtype=np.uint32))
+
+        exact = newton.CollisionPipeline(lmodel, rigid_contact_max=exact_count, verify_buffers=False)
+        exact.collide(lstate, exact.contacts())
+        np.testing.assert_array_equal(exact.failure_flags.numpy(), np.zeros(4, dtype=np.uint32))
+
+        tight = newton.CollisionPipeline(lmodel, rigid_contact_max=1, verify_buffers=False)
+        tight.collide(lstate, tight.contacts())
+        rigid_bit = int(newton.CollisionPipeline.FailureFlags.RIGID_CONTACT_CAPACITY)
+        np.testing.assert_array_equal(tight.failure_flags.numpy(), np.array([0, rigid_bit, 0, 0], dtype=np.uint32))
+
+    with test.subTest("speculative_mesh_plane_candidate_rejected_at_exact_capacity"):
+        box_mesh = newton.Mesh.create_box(0.25, 0.25, 0.25, duplicate_vertices=False, compute_inertia=False)
+        sb = newton.ModelBuilder()
+        sb.add_ground_plane()
+        # World 0: primitive sphere touching ground fills the single rigid contact slot.
+        sw0 = newton.ModelBuilder()
+        b0 = sw0.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        sw0.add_shape_sphere(b0, radius=0.25)
+        sb.add_world(sw0)
+        # World 1: mesh above the ground moving upward — within expanded speculative search gap,
+        # but rejected by exact speculative admission.
+        sw1 = newton.ModelBuilder()
+        b1 = sw1.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.50), wp.quat_identity()))
+        sw1.add_shape_mesh(b1, mesh=box_mesh)
+        sb.add_world(sw1)
+        smodel = sb.finalize(device=device)
+        sstate = smodel.state()
+        qd = sstate.body_qd.numpy().copy()
+        qd[1, 2] = 10.0  # moving away from plane so speculative admission rejects it
+        sstate.body_qd.assign(qd)
+
+        spec_kwargs = {
+            "reduce_contacts": False,
+            "speculative_contact_gap_max": 0.2,
+            "verify_buffers": False,
+        }
+        ample_spec = newton.CollisionPipeline(smodel, rigid_contact_max=64, **spec_kwargs)
+        ample_spec_contacts = ample_spec.contacts()
+        ample_spec.collide(sstate, ample_spec_contacts, dt=0.02)
+        test.assertEqual(int(ample_spec_contacts.rigid_contact_count.numpy()[0]), 1)
+        np.testing.assert_array_equal(ample_spec.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+
+        exact_spec = newton.CollisionPipeline(smodel, rigid_contact_max=1, **spec_kwargs)
+        exact_spec_contacts = exact_spec.contacts()
+        exact_spec.collide(sstate, exact_spec_contacts, dt=0.02)
+        test.assertEqual(int(exact_spec_contacts.rigid_contact_count.numpy()[0]), 1)
+        np.testing.assert_array_equal(exact_spec.failure_flags.numpy(), np.zeros(3, dtype=np.uint32))
+        exact_spec.check_failures(strict=True)
+
+    with test.subTest("per_world_triangle_pair_and_self_contact"):
+        # Two worlds: world 0 has a box on a static mesh; world 1 has a separated box (zero contacts).
+        mesh = newton.Mesh.create_box(0.5, 0.5, 0.1, duplicate_vertices=False, compute_inertia=False)
+        tb = newton.ModelBuilder()
+        tw0 = newton.ModelBuilder()
+        tw0.add_shape_mesh(-1, mesh=mesh)
+        tb0 = tw0.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()))
+        tw0.add_shape_box(tb0, hx=0.2, hy=0.2, hz=0.1)
+        tb.add_world(tw0)
+        tw1 = newton.ModelBuilder()
+        tw1.add_shape_mesh(-1, mesh=mesh)
+        tb1 = tw1.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 5.0), wp.quat_identity()))
+        tw1.add_shape_box(tb1, hx=0.2, hy=0.2, hz=0.1)
+        tb.add_world(tw1)
+        tmodel = tb.finalize(device=device)
+        tri_pipeline = newton.CollisionPipeline(
+            tmodel, reduce_contacts=False, max_triangle_pairs=1, verify_buffers=False
+        )
+        tri_pipeline.collide(tmodel.state(), tri_pipeline.contacts())
+        tri_bit = int(newton.CollisionPipeline.FailureFlags.TRIANGLE_PAIR_CAPACITY)
+        np.testing.assert_array_equal(tri_pipeline.failure_flags.numpy(), np.array([tri_bit, 0, 0], dtype=np.uint32))
+        with test.assertRaises(RuntimeError) as exc:
+            tri_pipeline.check_failures(strict=True, clear=True)
+        test.assertIn("TRIANGLE_PAIR_CAPACITY", str(exc.exception))
+        tri_pipeline.check_failures(strict=True)
+
+        # Two-world cloth self-contact: world 0 has two overlapping sheets; world 1 has one sheet (no overflow).
+        cb = newton.ModelBuilder()
+        cw0 = newton.ModelBuilder()
+        for z in (0.5, 0.505):
+            cw0.add_cloth_grid(
+                pos=wp.vec3(0.0, 0.0, z),
+                rot=wp.quat_identity(),
+                vel=wp.vec3(0.0, 0.0, 0.0),
+                dim_x=4,
+                dim_y=4,
+                cell_x=0.05,
+                cell_y=0.05,
+                mass=0.1,
+            )
+        cb.add_world(cw0)
+        cw1 = newton.ModelBuilder()
+        cw1.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 2.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.5,
+            cell_y=0.5,
+            mass=0.1,
+        )
+        cb.add_world(cw1)
+        cloth_model = cb.finalize(device=device)
+        self_pipeline = newton.CollisionPipeline(cloth_model, broad_phase="nxn", verify_buffers=False)
+        self_pipeline.init_soft_self_contact(vertex_buffer_pre_alloc=1, edge_buffer_pre_alloc=1, margin=0.05, gap=0.05)
+        self_pipeline.collide(cloth_model.state(), self_pipeline.contacts(), soft_self_contact=True)
+        self_bit = int(newton.CollisionPipeline.FailureFlags.SOFT_SELF_CONTACT_CAPACITY)
+        np.testing.assert_array_equal(self_pipeline.failure_flags.numpy(), np.array([self_bit, 0, 0], dtype=np.uint32))
+        with test.assertRaises(RuntimeError) as exc:
+            self_pipeline.check_failures(strict=True, clear=True)
+        test.assertIn("SOFT_SELF_CONTACT_CAPACITY", str(exc.exception))
+        self_pipeline.check_failures(strict=True)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_collision_pipeline_failure_flags",
+    test_collision_pipeline_failure_flags,
+    devices=get_test_devices(),
+)
+
+
+def _soft_contact_overflow_model(device, shape):
+    """Global rigid shape with top at z=0; world 0's cloth touches it, world 1's cloth does not."""
+    builder = newton.ModelBuilder()
+    if shape == "box":
+        builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.1
+        )
+    elif shape in ("mesh", "mesh_sdf"):
+        cfg = newton.ModelBuilder.ShapeConfig()
+        if shape == "mesh_sdf":
+            cfg.configure_sdf(force_sdf=True)
+        mesh = newton.Mesh.create_box(0.5, 0.5, 0.1, duplicate_vertices=False, compute_inertia=False)
+        builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()), mesh=mesh, cfg=cfg)
+    else:
+        heightfield = newton.Heightfield(data=np.zeros((3, 3), dtype=np.float32), nrow=3, ncol=3, hx=0.5, hy=0.5)
+        builder.add_shape_heightfield(heightfield=heightfield)
+    for z in (0.01, 5.0):
+        world = newton.ModelBuilder()
+        world.add_cloth_grid(
+            pos=wp.vec3(-0.1, -0.1, z),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+            particle_radius=0.02,
+        )
+        builder.add_world(world)
+    return builder.finalize(device=device)
+
+
+def test_collision_pipeline_soft_contact_failure_flag(test, device):
+    """Verify every soft-contact producer attributes capacity overflow to the affected world."""
+    bit = int(newton.CollisionPipeline.FailureFlags.SOFT_CONTACT_CAPACITY)
+    cases = (("box", False), ("box", True), ("mesh", True), ("mesh_sdf", True), ("heightfield", True))
+    for shape, full_surface in cases:
+        model = _soft_contact_overflow_model(device, shape)
+        state = model.state()
+
+        def collide(capacity, *, model=model, state=state, **kwargs):
+            pipeline = newton.CollisionPipeline(model, soft_contact_max=capacity, verify_buffers=False, **kwargs)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            return pipeline, int(contacts.soft_contact_count.numpy()[0])
+
+        for deterministic in (False, True):
+            with test.subTest(shape=shape, full_surface=full_surface, deterministic=deterministic):
+                kwargs = {
+                    "enable_rigid_soft_full_surface_contact": full_surface,
+                    "deterministic": deterministic,
+                    "rigid_soft_full_surface_mesh_backend": "sdf" if shape == "mesh_sdf" else "bvh",
+                }
+                pipeline, required = collide(4096, **kwargs)
+                test.assertGreater(required, 1)
+                np.testing.assert_array_equal(pipeline.failure_flags.numpy(), [0, 0, 0])
+
+                pipeline, _ = collide(required, **kwargs)
+                np.testing.assert_array_equal(pipeline.failure_flags.numpy(), [0, 0, 0])
+
+                # Producers run in sequence: drop only the last one's contact, then nearly everything.
+                for capacity in (required - 1, 1):
+                    pipeline, _ = collide(capacity, **kwargs)
+                    np.testing.assert_array_equal(pipeline.failure_flags.numpy(), [bit, 0, 0])
+                with test.assertRaisesRegex(RuntimeError, r"SOFT_CONTACT_CAPACITY \(world 0\).*soft_contact_max"):
+                    pipeline.check_failures(strict=True, clear=True)
+                pipeline.check_failures(strict=True)
+
+    with test.subTest("zero_capacity_disables_soft_contacts"):
+        model = _soft_contact_overflow_model(device, "box")
+        pipeline = newton.CollisionPipeline(model, soft_contact_max=0, verify_buffers=False)
+        pipeline.collide(model.state(), pipeline.contacts())
+        pipeline.check_failures(strict=True)
+
+    with test.subTest("tape_backward_does_not_set_flags"):
+        model = _soft_contact_overflow_model(device, "box")
+        state = model.state(requires_grad=True)
+        pipeline = newton.CollisionPipeline(model, soft_contact_max=1, requires_grad=True, verify_buffers=False)
+        contacts = pipeline.contacts()
+        with wp.Tape() as tape:
+            pipeline.collide(state, contacts)
+        np.testing.assert_array_equal(pipeline.failure_flags.numpy(), [bit, 0, 0])
+        pipeline.failure_flags.zero_()
+        tape.backward(grads={contacts.soft_contact_body_pos: wp.ones_like(contacts.soft_contact_body_pos)})
+        np.testing.assert_array_equal(pipeline.failure_flags.numpy(), [0, 0, 0])
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_collision_pipeline_soft_contact_failure_flag",
+    test_collision_pipeline_soft_contact_failure_flag,
+    devices=get_test_devices(),
+    check_output=False,  # The mesh pass prints a capacity warning.
 )
 
 
