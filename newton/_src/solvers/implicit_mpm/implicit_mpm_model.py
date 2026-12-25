@@ -195,6 +195,14 @@ def _apply_shape_transforms(
 
 
 @wp.kernel
+def _refresh_collider_body_mass(
+    body_flags: wp.array[wp.int32], body_mass: wp.array[float], collider_body_mass: wp.array[float]
+):
+    body = wp.tid()
+    collider_body_mass[body] = 0.0 if body_flags[body] & newton.BodyFlags.KINEMATIC else body_mass[body]
+
+
+@wp.kernel
 def _compute_particle_volume_density(
     particle_radius: wp.array[float],
     particle_mass: wp.array[float],
@@ -546,6 +554,17 @@ class ImplicitMPMModel:
                 is_collider_particle[collider_particle_ids_np] = 1
         self._is_collider_particle.assign(is_collider_particle)
 
+    def refresh_collider_body_mass(self):
+        """Refresh the masked copy after the model's body masses change, including proxy overrides."""
+        if self._uses_masked_body_mass:
+            wp.launch(
+                _refresh_collider_body_mass,
+                dim=self.model.body_count,
+                inputs=[self.model.body_flags, self.model.body_mass],
+                outputs=[self.collider_body_mass],
+                device=self.model.device,
+            )
+
     def notify_collider_changed(self, body_mass: np.ndarray | None = None):
         """Refresh cached extrema for collider parameters.
 
@@ -828,6 +847,7 @@ class ImplicitMPMModel:
         if body_com is None:
             body_com = model.body_com
         body_mass_is_explicit = body_mass is not None
+        uses_masked_body_mass = False
         if body_mass is None:
             body_mass = model.body_mass
         if body_inv_inertia is None:
@@ -839,7 +859,11 @@ class ImplicitMPMModel:
         if not body_mass_is_explicit and model.body_flags is not None:
             body_flags = model.body_flags.numpy()
             kinematic_bodies = (body_flags & int(newton.BodyFlags.KINEMATIC)) != 0
-            if np.any(kinematic_bodies & (effective_body_mass != 0.0)):
+            # We only refresh masked masses for the solver's own proxies. Keep external arrays shared when possible.
+            if model is not self.model:
+                kinematic_bodies &= effective_body_mass != 0.0
+            if np.any(kinematic_bodies):
+                uses_masked_body_mass = model is self.model
                 effective_body_mass[kinematic_bodies] = 0.0
                 body_mass = wp.array(effective_body_mass, dtype=body_mass.dtype, device=body_mass.device)
         if self._separate_worlds:
@@ -1079,6 +1103,7 @@ class ImplicitMPMModel:
         self.collider_face_ranges = list(zip(collider_face_offsets, collider_face_counts, strict=True))
         self.collider_material_ranges = [(ids[0], len(ids)) for ids in collider_material_ids]
         self.collider.body_com = body_com
+        self._uses_masked_body_mass = uses_masked_body_mass
         self.collider_body_mass = body_mass
         self.collider_body_inv_inertia = body_inv_inertia
         self.collider_body_q = body_q
