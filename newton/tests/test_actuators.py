@@ -6377,6 +6377,98 @@ def Xform "World"
         self.assertIn("NewtonFooAPI", messages[0])
 
     @requires("pxr.Usd")
+    def test_usd_unknown_vendor_schema_names_requirement(self):
+        """Report the required packages for an unknown vendor schema."""
+        from pxr import UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdPhysics.RevoluteJoint.Define(stage, "/Joint")
+        prim = stage.DefinePrim("/Actuator", "NewtonActuator")
+        prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
+        prim.AddAppliedSchema("NewtonPDControlAPI")
+        prim.AddAppliedSchema("TestMissingOemClampingAPI")
+        prim.SetCustomDataByKey("newton:requires", "newton-test-missing-oem>=1.0")
+        with self.assertWarnsRegex(NewtonWarning, r"TestMissingOemClampingAPI.*newton-test-missing-oem>=1.0"):
+            parse_actuator_prim(prim)
+
+    @requires("pxr.Usd")
+    def test_installed_actuator_package_is_discovered(self):
+        """Discover installed components and log failing entry points."""
+        import importlib  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        from newton._src.actuators import usd_parser  # noqa: PLC0415
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        package = os.path.join(root, "newton_test_oem")
+        os.makedirs(package)
+        with open(os.path.join(package, "__init__.py"), "w") as f:
+            f.write(
+                "from newton.actuators import ActuatorControlPD, ComponentKind, register_actuator_component\n"
+                "def register():\n"
+                "    register_actuator_component('NewtonTestOemControlAPI', ActuatorControlPD, ComponentKind.CONTROL)\n"
+                "def broken():\n"
+                "    raise RuntimeError('broken package')\n"
+            )
+        dist_info = os.path.join(root, "newton_test_oem-0.1.dist-info")
+        os.makedirs(dist_info)
+        with open(os.path.join(dist_info, "METADATA"), "w") as f:
+            f.write("Metadata-Version: 2.1\nName: newton-test-oem\nVersion: 0.1\n")
+        with open(os.path.join(dist_info, "entry_points.txt"), "w") as f:
+            f.write("[newton.actuators]\noem = newton_test_oem:register\nbroken = newton_test_oem:broken\n")
+        sys.path.insert(0, root)
+        self.addCleanup(sys.path.remove, root)
+        self.addCleanup(sys.modules.pop, "newton_test_oem", None)
+        importlib.invalidate_caches()
+        self.addCleanup(usd_parser._SCHEMA_REGISTRY.pop, "NewtonTestOemControlAPI", None)
+
+        self.addCleanup(usd_parser._actuator_plugins.update, dict(usd_parser._actuator_plugins))
+        usd_parser._actuator_plugins["loaded"] = False
+        with self.assertLogs(usd_parser.logger, "ERROR") as logs:
+            schemas = newton.actuators.get_actuator_schemas(kind=newton.actuators.ComponentKind.CONTROL)
+        self.assertIn("broken package", logs.output[0])
+        self.assertIn("NewtonTestOemControlAPI", schemas)
+
+    @requires("pxr.Usd")
+    def test_usd_registered_component_namespace(self):
+        """Read the accepted attributes of components sharing a namespace without a USD schema definition."""
+        from pxr import Sdf, UsdPhysics
+
+        from newton._src.actuators import usd_parser  # noqa: PLC0415
+
+        newton.actuators.register_actuator_component(
+            "VendorTestControlAPI", ActuatorControlPD, newton.actuators.ComponentKind.CONTROL, namespace="vendorTest"
+        )
+        self.addCleanup(usd_parser._SCHEMA_REGISTRY.pop, "VendorTestControlAPI", None)
+        stage = Usd.Stage.CreateInMemory()
+        UsdPhysics.RevoluteJoint.Define(stage, "/Joint")
+        prim = stage.DefinePrim("/Actuator", "NewtonActuator")
+        prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
+        prim.AddAppliedSchema("VendorTestControlAPI")
+        prim.CreateAttribute("vendorTest:kp", Sdf.ValueTypeNames.Float).Set(12.0)
+        prim.CreateAttribute("vendorTest:kd", Sdf.ValueTypeNames.Float).Set(3.0)
+        parsed = parse_actuator_prim(prim)
+        self.assertIs(parsed.control_class, ActuatorControlPD)
+        self.assertEqual(parsed.control_kwargs, {"kp": 12.0, "kd": 3.0})
+
+        newton.actuators.register_actuator_component(
+            "VendorTestClampingAPI", ClampingMaxEffort, newton.actuators.ComponentKind.CLAMPING, namespace="vendorTest"
+        )
+        self.addCleanup(usd_parser._SCHEMA_REGISTRY.pop, "VendorTestClampingAPI", None)
+        prim.AddAppliedSchema("VendorTestClampingAPI")
+        prim.CreateAttribute("vendorTest:maxEffort", Sdf.ValueTypeNames.Float).Set(5.0)
+        prim.CreateAttribute("vendorTest:unused", Sdf.ValueTypeNames.Float).Set(1.0)
+        with self.assertWarnsRegex(NewtonWarning, "unused"):
+            parsed = parse_actuator_prim(prim)
+        self.assertEqual(parsed.control_kwargs, {"kp": 12.0, "kd": 3.0})
+        self.assertEqual(parsed.component_specs, [(ClampingMaxEffort, {"max_effort": 5.0})])
+        self.assertLessEqual(
+            {"kt_estimate", "resistance_estimate", "voltage_estimate"},
+            usd_parser._accepted_arguments(ClampingCurrentDuty),
+        )
+
+    @requires("pxr.Usd")
     def test_usd_registered_sensor_joint_relationship(self):
         """A registered sensor reads its joint parameter from the USD relationship of the same name."""
         from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415

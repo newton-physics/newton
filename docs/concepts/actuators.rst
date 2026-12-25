@@ -1323,6 +1323,97 @@ buffer and writes bounded effort to a destination buffer). A duty clamp uses
 the same base and declares ``input_space = OutputSpace.DUTY``; its
 :meth:`~ClampingBase.modify_forces` also receives the supply voltage.
 
+Actuator packages
+~~~~~~~~~~~~~~~~~
+
+.. experimental::
+
+   Discovery of actuator packages may change without prior notice.
+
+An actuator vendor can ship custom components as a Python package. Once the
+package is installed, Newton imports USD assets that apply its schemas, without
+the user importing the package. The package contains:
+
+* The components, e.g. a subclass of :class:`ActuatorControlBase`.
+* A function without arguments that calls :func:`register_actuator_component`
+  for each schema, with the attribute namespace of its parameters:
+
+  .. code-block:: python
+
+     def register():
+         register_actuator_component(
+             "CustomCascadeControlAPI", CustomCascadeControl, ComponentKind.CONTROL, namespace="custom"
+         )
+
+* An entry point in the ``newton.actuators`` group that names this function:
+
+  .. code-block:: toml
+
+     [project.entry-points."newton.actuators"]
+     custom_actuator = "custom_actuator:register"
+
+Before it parses the first actuator prim, or when an application registers a
+component, Newton calls each registration function, so registrations of the
+application take precedence. A package that fails to load is skipped and
+logged.
+
+With a namespace, the parser passes the authored attributes in that namespace
+to the component, e.g. ``custom:kpVel`` as ``kp_vel``. The schema then does not
+need to be registered with USD, so parsing does not depend on when USD plugins
+are loaded. Several components may share a namespace: each receives the
+attributes it accepts, i.e. the parameters of its constructor, and the import
+warns about attributes that no component accepts. The schema names use
+the vendor's own prefix, e.g. ``CustomCascadeControlAPI``; the ``Newton``
+prefix is reserved for Newton's schemas.
+
+Optionally, the package can also contain a codeless USD schema plugin,
+``plugInfo.json`` and ``generatedSchema.usda``, so that authoring tools such as
+Isaac Sim show the attributes with their types, defaults and documentation.
+Newton does not need it and does not register it; an application registers it
+with USD before USD is first used, e.g. through the ``PXR_PLUGINPATH_NAME``
+environment variable.
+
+A vendor can publish its calibrated actuators as a USD asset of their own.
+Each actuator prim can name the packages it requires in its ``customData``, so
+that applications know what to install:
+
+.. code-block:: usda
+
+   def NewtonActuator "ServoL" (
+       prepend apiSchemas = ["CustomCascadeControlAPI", "NewtonMaxEffortClampingAPI"]
+       customData = {
+           dictionary newton = {
+               string requires = "custom-actuator>=0.1"
+           }
+       }
+   )
+   {
+       float custom:kpPos = 20.0
+       float newton:maxEffort = 330.0
+   }
+
+A robot attaches it to a joint with an actuator prim that references it and
+targets the joint. Local opinions override the referenced values:
+
+.. code-block:: usda
+
+   def NewtonActuator "ShoulderActuator" (
+       prepend references = @custom_servos.usda@</ServoL>
+   )
+   {
+       rel newton:targets = </World/Arm/Shoulder>
+   }
+
+If an actuator prim applies a schema that neither Newton nor an installed
+package provides, the import warns, naming the required packages, and ignores
+the schema. Newton does not check the requirements. Installing packages,
+and choosing the package index to install them from, is left to the
+application, e.g. Isaac Sim or Isaac Lab.
+
+The example ``python -m newton.examples actuators_oem_package`` contains such a
+package for a fictional vendor, with a cascaded servo control, and attaches its
+servos to a robot asset.
+
 See Also
 --------
 
