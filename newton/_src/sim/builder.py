@@ -6072,8 +6072,8 @@ class ModelBuilder:
                 folded (a gear on a multi-DOF joint, a vector gear or a zero gear) are imported as
                 :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT` so that MuJoCo applies the gear.
                 For position-only joint-target drives using ``dampratio``, constructing
-                :class:`~newton.solvers.SolverMuJoCo` initializes zero entries in
-                :attr:`newton.Model.joint_target_kd` with the resolved damping coefficients.
+                :class:`~newton.solvers.SolverMuJoCo` or :class:`~newton.solvers.SolverSteel` initializes zero
+                entries in :attr:`newton.Model.joint_target_kd` with the resolved damping coefficients.
                 Subsequent damping edits use ``joint_target_kd`` as usual.
                 This does not apply to ``CTRL_DIRECT`` actuators: their gains stay in the MuJoCo actuator (in actuator
                 units), and ``joint_target_kd`` is neither written nor read for them.
