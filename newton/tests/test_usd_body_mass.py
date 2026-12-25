@@ -148,7 +148,7 @@ class TestUsdBodyMass(unittest.TestCase):
                 mass_api=MassAPIValues(mass=1.0, diagonal_inertia=(5.0, 5.0, 5.0), inertia=(0.1, 0.2, 0.3, 0, 0, 0)),
             )
         )
-        # A zero-thickness shell with an authored mass alone keeps that mass, with its solid geometry.
+        # A zero-thickness shell with an authored mass alone keeps that mass, with its thin-shell geometry.
         shell_mass = builder.add_body()
         colliders.append(
             MassInputCollider(
@@ -220,11 +220,11 @@ class TestUsdBodyMass(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "centerOfMass must have 3 components, got 1"):
             resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
 
-        # The malformed center of mass is unspecified, so the shell's solid center applies.
+        # The malformed center of mass is unspecified, so the thin spherical shell limit (2/3 m r^2) applies.
         mass, com, inertia = _body_arrays(builder, shell_mass)
         self.assertAlmostEqual(mass, 1.0, places=6)
         np.testing.assert_allclose(com, [0.0, 0.0, 0.0], atol=1e-7)
-        np.testing.assert_allclose(inertia, np.eye(3) * 0.4 * 0.2**2, rtol=1e-5)
+        np.testing.assert_allclose(inertia, np.eye(3) * (2.0 / 3.0) * 0.2**2, rtol=1e-5)
 
         # The first cube's 1/3 geometric inertia moves to its authored center of mass at x = 1.25.
         expected = np.diag([4.0 / 3.0, 13.0 / 3.0, 16.0 / 3.0])
@@ -337,6 +337,230 @@ class TestUsdBodyMass(unittest.TestCase):
         self.assertAlmostEqual(mass, 2.0, places=6)
         np.testing.assert_allclose(com, [0.5, 0.5, 1.0], atol=1e-6)
         np.testing.assert_allclose(inertia, np.diag([2.0 / 12.0, 2.0 / 12.0, 2.0 / 6.0]), atol=1e-6)
+
+    def test_zero_thickness_shell_inertia_limit(self):
+        """Zero-thickness shells with authored mass match the t -> 0+ hollow shell limit across all shapes."""
+        box_mesh = newton.Mesh.create_box(0.2, 0.35, 0.5, duplicate_vertices=False, compute_inertia=False)
+        open_quad = newton.Mesh(
+            np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]], dtype=np.float32),
+            np.array([0, 1, 2, 0, 2, 3], dtype=np.int32),
+            compute_inertia=False,
+        )
+
+        # Verify continuity against a thin finite-thickness shell for every supported GeoType.
+        cases = [
+            ("sphere", newton.GeoType.SPHERE, (0.3, 0.0, 0.0), None, 1e-4, 1e-3),
+            ("box", newton.GeoType.BOX, (0.2, 0.35, 0.5), None, 1e-4, 1e-3),
+            ("capsule", newton.GeoType.CAPSULE, (0.2, 0.45, 0.0), None, 1e-4, 1e-3),
+            ("capsule_zero_h", newton.GeoType.CAPSULE, (0.25, 0.0, 0.0), None, 1e-4, 1e-3),
+            ("cylinder", newton.GeoType.CYLINDER, (0.25, 0.6, 0.0), None, 1e-4, 1e-3),
+            ("barrel_cylinder", newton.GeoType.CYLINDER, (0.25, 0.6, 1.5), None, 1e-4, 1e-3),
+            ("cone", newton.GeoType.CONE, (0.3, 0.5, 0.0), None, 1e-4, 1e-3),
+            ("ellipsoid", newton.GeoType.ELLIPSOID, (0.2, 0.35, 0.55), None, 1e-4, 1e-3),
+            ("mesh", newton.GeoType.MESH, (1.0, 1.0, 1.0), box_mesh, 1e-3, 1e-3),
+            ("convex_mesh", newton.GeoType.CONVEX_MESH, (1.5, 0.8, 1.2), box_mesh, 1e-3, 1e-3),
+        ]
+        authored_mass = 2.5
+
+        for name, geo_type, scale, src, tiny_t, tol in cases:
+            with self.subTest(shape=name):
+                builder = newton.ModelBuilder()
+                b_zero = builder.add_body()
+                b_tiny = builder.add_body()
+                b_body_mass = builder.add_body()
+                b_solid = builder.add_body()
+                colliders = [
+                    MassInputCollider(
+                        body=b_zero,
+                        label=f"/{name}_zero",
+                        type=geo_type,
+                        xform=wp.transform_identity(),
+                        scale=scale,
+                        src=src,
+                        density=1000.0,
+                        is_solid=False,
+                        thickness=0.0,
+                        mass_api=MassAPIValues(mass=authored_mass),
+                    ),
+                    MassInputCollider(
+                        body=b_tiny,
+                        label=f"/{name}_tiny",
+                        type=geo_type,
+                        xform=wp.transform_identity(),
+                        scale=scale,
+                        src=src,
+                        density=1000.0,
+                        is_solid=False,
+                        thickness=tiny_t,
+                        mass_api=MassAPIValues(mass=authored_mass),
+                    ),
+                    MassInputCollider(
+                        body=b_body_mass,
+                        label=f"/{name}_body_mass",
+                        type=geo_type,
+                        xform=wp.transform_identity(),
+                        scale=scale,
+                        src=src,
+                        density=1000.0,
+                        is_solid=False,
+                        thickness=0.0,
+                    ),
+                    MassInputCollider(
+                        body=b_solid,
+                        label=f"/{name}_solid",
+                        type=geo_type,
+                        xform=wp.transform_identity(),
+                        scale=scale,
+                        src=src,
+                        density=1000.0,
+                        is_solid=True,
+                        thickness=0.0,
+                        mass_api=MassAPIValues(mass=authored_mass),
+                    ),
+                ]
+                bodies = [
+                    MassInputBody(body=b_zero, label=f"/{name}_zero_body"),
+                    MassInputBody(body=b_tiny, label=f"/{name}_tiny_body"),
+                    MassInputBody(
+                        body=b_body_mass,
+                        label=f"/{name}_authored_body",
+                        mass_api=MassAPIValues(mass=authored_mass),
+                    ),
+                    MassInputBody(body=b_solid, label=f"/{name}_solid_body"),
+                ]
+                resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
+
+                m_zero, com_zero, I_zero = _body_arrays(builder, b_zero)
+                _m_tiny, com_tiny, I_tiny = _body_arrays(builder, b_tiny)
+                m_bm, com_bm, I_bm = _body_arrays(builder, b_body_mass)
+                _, _, I_solid = _body_arrays(builder, b_solid)
+
+                self.assertAlmostEqual(m_zero, authored_mass, places=6)
+                self.assertAlmostEqual(m_bm, authored_mass, places=6)
+                np.testing.assert_allclose(com_zero, com_tiny, atol=tol)
+                np.testing.assert_allclose(I_zero, I_tiny, rtol=tol, atol=1e-6)
+                np.testing.assert_allclose(com_bm, com_zero, atol=1e-6)
+                np.testing.assert_allclose(I_bm, I_zero, rtol=1e-6, atol=1e-7)
+                # Thin shell always has strictly larger rotational inertia trace than the same-mass solid.
+                self.assertGreater(np.trace(I_zero), np.trace(I_solid))
+
+        # Open (non-watertight) zero-thickness mesh shell with authored mass gets exact surface inertia.
+        builder = newton.ModelBuilder()
+        b_open = builder.add_body()
+        b_no_mass = builder.add_body()
+        b_mixed = builder.add_body()
+        colliders = [
+            MassInputCollider(
+                body=b_open,
+                label="/open_quad",
+                type=newton.GeoType.MESH,
+                xform=wp.transform_identity(),
+                scale=(1.0, 1.0, 1.0),
+                src=open_quad,
+                density=1000.0,
+                is_solid=False,
+                thickness=0.0,
+                mass_api=MassAPIValues(mass=3.0),
+            ),
+            # Without authored mass on collider or body, a zero-thickness shell still contributes zero mass.
+            MassInputCollider(
+                body=b_no_mass,
+                label="/no_mass_shell",
+                type=newton.GeoType.SPHERE,
+                xform=wp.transform_identity(),
+                scale=(0.2, 0.0, 0.0),
+                density=1000.0,
+                is_solid=False,
+                thickness=0.0,
+            ),
+            # Mixed body with a solid collider and an un-massed zero-thickness shell keeps the solid mass limit.
+            MassInputCollider(
+                body=b_mixed,
+                label="/mixed_solid",
+                type=newton.GeoType.SPHERE,
+                xform=wp.transform_identity(),
+                scale=(0.2, 0.0, 0.0),
+                density=1000.0,
+                is_solid=True,
+                thickness=0.0,
+            ),
+            MassInputCollider(
+                body=b_mixed,
+                label="/mixed_zero_shell",
+                type=newton.GeoType.SPHERE,
+                xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()),
+                scale=(0.2, 0.0, 0.0),
+                density=1000.0,
+                is_solid=False,
+                thickness=0.0,
+            ),
+        ]
+        bodies = [
+            MassInputBody(body=b_open, label="/open_body"),
+            MassInputBody(body=b_no_mass, label="/no_mass_body"),
+            MassInputBody(body=b_mixed, label="/mixed_body", mass_api=MassAPIValues(mass=2.0)),
+        ]
+        with self.assertWarnsRegex(UserWarning, "zero mass and inertia"):
+            resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
+
+        m_open, com_open, I_open = _body_arrays(builder, b_open)
+        self.assertAlmostEqual(m_open, 3.0, places=6)
+        np.testing.assert_allclose(com_open, [0.5, 0.5, 1.0], atol=1e-6)
+        np.testing.assert_allclose(I_open, np.diag([3.0 / 12.0, 3.0 / 12.0, 3.0 / 6.0]), atol=1e-6)
+
+        m_none, _, I_none = _body_arrays(builder, b_no_mass)
+        self.assertEqual(m_none, 0.0)
+        np.testing.assert_allclose(I_none, np.zeros((3, 3)), atol=0.0)
+
+        m_mixed, com_mixed, I_mixed = _body_arrays(builder, b_mixed)
+        self.assertAlmostEqual(m_mixed, 2.0, places=6)
+        np.testing.assert_allclose(com_mixed, [0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(I_mixed, np.eye(3) * 0.4 * 2.0 * 0.2**2, rtol=1e-5)
+
+        # Multiple zero-thickness shells on one body with body-level authored mass converge to the uniform t -> 0+ limit.
+        builder_multi = newton.ModelBuilder()
+        b_multi_zero = builder_multi.add_body()
+        b_multi_tiny = builder_multi.add_body()
+        multi_colliders = []
+        for body, t in ((b_multi_zero, 0.0), (b_multi_tiny, 1e-4)):
+            multi_colliders.append(
+                MassInputCollider(
+                    body=body,
+                    label=f"/multi_sphere_{t}",
+                    type=newton.GeoType.SPHERE,
+                    xform=wp.transform((-0.5, 0.0, 0.0), wp.quat_identity()),
+                    scale=(0.2, 0.0, 0.0),
+                    density=1000.0,
+                    is_solid=False,
+                    thickness=t,
+                )
+            )
+            multi_colliders.append(
+                MassInputCollider(
+                    body=body,
+                    label=f"/multi_box_{t}",
+                    type=newton.GeoType.BOX,
+                    xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()),
+                    scale=(0.2, 0.2, 0.2),
+                    density=2000.0,
+                    is_solid=False,
+                    thickness=t,
+                )
+            )
+        resolve_mass_properties(
+            builder_multi,
+            [
+                MassInputBody(body=b_multi_zero, label="/multi_zero", mass_api=MassAPIValues(mass=5.0)),
+                MassInputBody(body=b_multi_tiny, label="/multi_tiny", mass_api=MassAPIValues(mass=5.0)),
+            ],
+            multi_colliders,
+            default_density=1000.0,
+        )
+        m_mz, com_mz, I_mz = _body_arrays(builder_multi, b_multi_zero)
+        _m_mt, com_mt, I_mt = _body_arrays(builder_multi, b_multi_tiny)
+        self.assertAlmostEqual(m_mz, 5.0, places=6)
+        np.testing.assert_allclose(com_mz, com_mt, atol=1e-3)
+        np.testing.assert_allclose(I_mz, I_mt, rtol=1e-3, atol=1e-6)
 
 
 if __name__ == "__main__":
