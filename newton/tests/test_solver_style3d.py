@@ -279,6 +279,20 @@ def test_config_constructor_options(test, device):
                 solver.step(state_in, state_out, control, contacts, 0.01)
             for array, expected in zip(arrays, before, strict=True):
                 np.testing.assert_array_equal(array.numpy(), expected)
+    tiny_smoothing_solver = newton.solvers.SolverStyle3D(
+        model,
+        config=replace(
+            valid_config,
+            self_contact_friction_mu=0.35,
+            self_contact_friction_epsilon=1.4e-45,
+        ),
+    )
+    state_in.particle_qd.zero_()
+    before = [array.numpy().copy() for array in arrays]
+    with test.assertRaisesRegex(ValueError, "must be finite and representable as a positive float32"):
+        tiny_smoothing_solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+    for array, expected in zip(arrays, before, strict=True):
+        np.testing.assert_array_equal(array.numpy(), expected)
     solver.config = replace(valid_config)
     for iterations in (0, -1):
         with test.subTest(invalid_iterations=iterations):

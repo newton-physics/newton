@@ -263,12 +263,25 @@ class SolverStyle3D(SolverBase):
         self_contact_friction_suppress_during_untangling: bool = False
         """Skip friction on faces and edges with active edge-face untangling constraints."""
 
-        def _validate_self_friction(self) -> None:
-            """Raise ValueError for invalid parameters at construction or before stepping."""
+        def _validate_self_friction(self, dt: float | None = None) -> None:
+            """Validate friction settings and their time-scaled smoothing distance."""
             if not math.isfinite(self.self_contact_friction_mu) or self.self_contact_friction_mu < 0.0:
                 raise ValueError("Config.self_contact_friction_mu must be finite and nonnegative.")
             if not math.isfinite(self.self_contact_friction_epsilon) or self.self_contact_friction_epsilon <= 0.0:
                 raise ValueError("Config.self_contact_friction_epsilon must be finite and positive.")
+            if dt is not None and self.self_contact_friction_mu > 0.0:
+                smoothing_distance = self.self_contact_friction_epsilon * dt
+                minimum_float32 = math.ldexp(1.0, -126)
+                if (
+                    not math.isfinite(dt)
+                    or dt <= 0.0
+                    or not math.isfinite(smoothing_distance)
+                    or smoothing_distance < minimum_float32
+                ):
+                    raise ValueError(
+                        "Config.self_contact_friction_epsilon * dt must be finite and representable "
+                        "as a positive float32 value."
+                    )
 
     config: Config
     """Live solver options, retained by reference when supplied at construction.
@@ -716,7 +729,7 @@ class SolverStyle3D(SolverBase):
                 Neither input nor output state is modified in this case.
         """
         self._apply_module_options()
-        self.config._validate_self_friction()
+        self.config._validate_self_friction(dt)
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
         for name, ratio in (
