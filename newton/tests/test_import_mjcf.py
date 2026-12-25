@@ -479,6 +479,44 @@ class TestImportMjcfBasic(unittest.TestCase):
         np.testing.assert_allclose(imported_inv_inertia, np.linalg.inv(imported_inertia), rtol=1.0e-6, atol=1.0e-8)
 
     @requires(*MUJOCO_MODULES)
+    def test_compiler_boundmass_places_massless_body_com(self):
+        """Place the center of mass of bodies raised to boundmass as MuJoCo does."""
+        mjcf = """
+<mujoco>
+    <compiler boundmass="0.001" boundinertia="0.0001"/>
+    <worldbody>
+        <body name="no_geom" pos="0.1 0.2 0.3" quat="0.9 0.1 0.2 0.3">
+            <freejoint/>
+            <frame pos="1 0 0" euler="0 0 90">
+                <body name="zero_mass_geom" pos="0.4 0.5 0.6">
+                    <joint/>
+                    <geom size="0.1" mass="0" pos="1 0 0"/>
+                    <body name="light_geom" pos="0.7 0.8 0.9">
+                        <joint/>
+                        <geom size="0.1" mass="0.0001" pos="1 0 0"/>
+                    </body>
+                    <body name="inertial" pos="0.7 0.8 0.9">
+                        <joint/>
+                        <inertial pos="0 0 0.1" mass="0" diaginertia="0 0 0"/>
+                    </body>
+                </body>
+            </frame>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
+        for scale in (1.0, 2.0):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(mjcf, scale=scale, ignore_inertial_definitions=False)
+            for body, label in enumerate(builder.body_label):
+                name = label.rsplit("/", 1)[-1]
+                with self.subTest(body=name, scale=scale):
+                    expected = scale * native_model.body(name).ipos
+                    np.testing.assert_allclose(builder.body_com[body], expected, atol=1.0e-6)
+
+    @requires(*MUJOCO_MODULES)
     def test_compiler_inertia_guards_apply_bounds_before_validation(self):
         """Match native compiler bounds on negative authored mass and inertia."""
         mujoco, _ = SolverMuJoCo.import_mujoco()
