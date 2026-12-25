@@ -3025,6 +3025,38 @@ class TestUrdfJointFriction(unittest.TestCase):
         self.assertEqual(builder.shape_count, 1)
         self.assertEqual(tuple(builder.shape_color[0]), (1.0, 0.0, 0.0))
 
+    def test_urdf_joint_without_target_uses_limit_midpoint(self):
+        """URDF revolute and prismatic joints without targets fall back to the limit midpoint."""
+        urdf = """
+<robot name="limit_midpoint_test">
+    <link name="base_link">
+        <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    </link>
+    <link name="revolute_link">
+        <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    </link>
+    <link name="prismatic_link">
+        <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    </link>
+    <joint name="revolute_joint" type="revolute">
+        <parent link="base_link"/>
+        <child link="revolute_link"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="0.5" upper="1.5" effort="10" velocity="1"/>
+    </joint>
+    <joint name="prismatic_joint" type="prismatic">
+        <parent link="revolute_link"/>
+        <child link="prismatic_link"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="0.5" upper="1.5" effort="10" velocity="1"/>
+    </joint>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        parse_urdf(urdf, builder)
+        model = builder.finalize(device="cpu")
+        np.testing.assert_allclose(model.joint_target_q.numpy(), [1.0, 1.0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
