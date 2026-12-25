@@ -5934,6 +5934,9 @@ class ModelBuilder:
         Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
         empty unless an authored free joint remains free under ``floating=True``.
 
+        ``<attach>``, ``<replicate>`` and ``<flexcomp>`` elements are not expanded. The bodies and joints
+        they would add are skipped, and a warning naming the elements is logged.
+
         Args:
             source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
             xform: The transform to apply to the imported mechanism.

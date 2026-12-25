@@ -8,6 +8,7 @@ import os
 import re
 import warnings
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -830,6 +831,9 @@ def parse_mjcf(
     suffixes, whereas converted three-hinge ball joints retain the individual hinge names.
     Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
     empty unless an authored free joint remains free under ``floating=True``.
+
+    ``<attach>``, ``<replicate>`` and ``<flexcomp>`` elements are not expanded. The bodies and joints
+    they would add are skipped, and a warning naming the elements is logged.
 
     Args:
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
@@ -4192,6 +4196,20 @@ def parse_mjcf(
     # Geom names taken per label prefix. Authored ones are added before any name is generated, since a
     # generated "{body}_geom_{i}" must not repeat one that comes later; parse_body adds each body's.
     used_geom_names = {root_label_path: authored_geom_names(root.findall("worldbody"))}
+
+    # These elements add bodies and joints that this importer does not expand, so say so instead of
+    # returning a model that is silently missing them.
+    skipped = Counter(
+        elem.tag
+        for world in root.findall("worldbody")
+        for elem in world.iter()
+        if elem.tag in ("attach", "replicate", "flexcomp")
+    )
+    if skipped:
+        logger.warning(
+            "MJCF import skipped unsupported elements %s; the bodies and joints they add are not imported.",
+            ", ".join(f"<{tag}> ({count})" for tag, count in skipped.items()),
+        )
 
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)
     for world in root.findall("worldbody"):
