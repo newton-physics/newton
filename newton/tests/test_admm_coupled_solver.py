@@ -1693,6 +1693,32 @@ class TestAdmmCollisionDetection(unittest.TestCase):
         self.assertAlmostEqual(velocity, expected_velocity, delta=0.65 * expected_velocity)
         self.assertGreater(min_gap, -0.03)
 
+    def test_coupling_body_wrenches_carry_a_resting_box_and_clear_on_masked_reset(self):
+        model, plane_body, box_body = _build_collision_inclined_plane_rigid_box_scene(0.0)
+        solver = _make_collision_admm_inclined_plane_rigid_box_solver(model, plane_body, box_body, 0.0, 0.5)
+        state_0 = model.state()
+        state_1 = model.state()
+        control = model.control()
+
+        np.testing.assert_allclose(solver.get_coupling_body_wrenches().numpy(), 0.0)
+
+        dt = 1.0 / 360.0
+        wrenches = []
+        for _ in range(120):
+            state_0.clear_forces()
+            solver.step(state_0, state_1, control, contacts=None, dt=dt)
+            state_0, state_1 = state_1, state_0
+            wrenches.append(solver.get_coupling_body_wrenches().numpy().copy())
+        wrench = np.mean(wrenches[-40:], axis=0)
+
+        # the plane carries the 1 kg box under 10 m/s^2 gravity and receives the opposite force
+        np.testing.assert_allclose(wrench[box_body, :3], [0.0, 0.0, 10.0], atol=0.5)
+        np.testing.assert_allclose(wrench[plane_body, :3], -wrench[box_body, :3], atol=1.0e-4)
+
+        world_mask = wp.full(model.world_count + 1, True, dtype=wp.bool, device=model.device)
+        solver.reset(state_0, world_mask=world_mask, flags=0)
+        np.testing.assert_allclose(solver.get_coupling_body_wrenches().numpy(), 0.0)
+
     def test_collision_particle_shape_contacts_are_refreshed_in_solver(self):
         model, particle, tray_body, _ = _build_collision_contact_scene()
         solver = SolverCoupledADMM(
