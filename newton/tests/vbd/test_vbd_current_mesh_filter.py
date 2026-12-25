@@ -16,6 +16,7 @@ from newton._src.solvers.vbd.particle_vbd_kernels import (
     scatter_particle_body_contact_force_and_hessian,
 )
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
+    SoftContactAnchors,
     accumulate_body_particle_contacts_per_body,
 )
 from newton.solvers import SolverSemiImplicit, SolverVBD
@@ -131,6 +132,7 @@ def _evaluate(solver, state, contacts, gather, buffers):
                     state.particle_q,
                     solver.friction_epsilon,
                     False,
+                    SoftContactAnchors(),
                     model.particle_radius,
                     contacts.soft_contact_indices,
                     solver._particle_contact_head,
@@ -153,6 +155,7 @@ def _evaluate(solver, state, contacts, gather, buffers):
                     model.particle_colors,
                     solver.friction_epsilon,
                     False,
+                    SoftContactAnchors(),
                     model.particle_radius,
                     contacts.soft_contact_indices,
                     contacts.soft_contact_count,
@@ -182,6 +185,7 @@ def _evaluate(solver, state, contacts, gather, buffers):
             model.shape_body,
             solver.friction_epsilon,
             False,
+            SoftContactAnchors(),
             solver.body_particle_contact_material_ke,
             solver.body_particle_contact_material_kd,
             solver.body_particle_contact_material_mu,
@@ -232,7 +236,7 @@ def test_current_mesh_filter_consumers(test, device):
     """Refresh geometry and activity across force consumers, including CUDA graph replay."""
     # Warp CPU printf capture is unreliable on Windows; verify overflow through its counter.
     test.allowOutputRegex(
-        r"^Warning: Per-body particle contact buffer overflowed \d+ > 256; scanning all stored contacts\.$",
+        r"^Warning: Per-body particle contact buffer overflowed \d+ > 256; scanning all stored contacts\.\r?$",
         stream="stdout",
     )
     model, state, _pipeline, contacts = _scene(device)
@@ -412,7 +416,7 @@ def test_body_candidate_overflow_preserves_reactions(test, device):
     """Retain each body's reactions and feedback when candidate lists overflow."""
     # The counter assertions below verify overflow even when native printf is not captured.
     test.allowOutputRegex(
-        r"^Warning: Per-body particle contact buffer overflowed \d+ > 4; scanning all stored contacts\.$",
+        r"^Warning: Per-body particle contact buffer overflowed \d+ > 4; scanning all stored contacts\.\r?$",
         stream="stdout",
     )
     model, state, _pipeline, contacts = _scene(device, two_bodies=True)
@@ -532,7 +536,7 @@ def test_coupled_mesh_source_overflow(test, device):
     test.allowOutputRegex(
         r"^Mesh soft-contact capacity exceeded: soft_contact_max=2, required=\d+\. "
         r"Increase soft_contact_max to at least \d+ for this collision pass; "
-        r"this collision result is incomplete\.$",
+        r"this collision result is incomplete\.\r?$",
         stream="stdout",
     )
     model, state, _pipeline, _contacts = _scene(device)

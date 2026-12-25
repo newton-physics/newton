@@ -617,6 +617,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._entry_soft_contact_update: dict[str, wp.array] = {}
         self._entry_rigid_contact_src_to_dst: dict[str, wp.array] = {}
         self._entry_soft_contact_src_to_dst: dict[str, wp.array] = {}
+        # The previous filter's soft row map and its ``[source generation, filtered generation]``,
+        # which carry soft contact match indices over to the filtered rows.
+        self._entry_prev_soft_contact_src_to_dst: dict[str, wp.array] = {}
+        self._entry_prev_soft_contact_frame: dict[str, wp.array] = {}
         self._active_observables: SolverCoupled.Observables | None = None
         self._entry_output_state_valid = False
 
@@ -3587,6 +3591,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
         )
         if contact_update_dim > 0:
             wp.launch(
+                _reset_filtered_contact_maps_kernel,
+                dim=max(contacts.rigid_contact_max, contacts.soft_contact_max),
+                inputs=[
+                    contacts.contact_generation,
+                    self._entry_rigid_contact_generation[entry.name],
+                    self._entry_soft_contact_generation[entry.name],
+                    force_contact_update,
+                    self._entry_rigid_contact_src_to_dst[entry.name],
+                    contacts.rigid_contact_max,
+                    self._entry_soft_contact_src_to_dst[entry.name],
+                    self._entry_prev_soft_contact_src_to_dst[entry.name],
+                    contacts.soft_contact_max,
+                ],
+                device=self.model.device,
+            )
+            wp.launch(
                 _prepare_filtered_contact_update_kernel,
                 dim=contact_update_dim,
                 inputs=[
@@ -3605,9 +3625,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     contacts.contact_counters,
                     filtered.contact_counters,
                     min(contacts.contact_counters.shape[0], filtered.contact_counters.shape[0]),
-                    self._entry_rigid_contact_src_to_dst[entry.name],
-                    contacts.rigid_contact_max,
-                    self._entry_soft_contact_src_to_dst[entry.name],
+                    self._entry_prev_soft_contact_frame[entry.name],
                     contacts.soft_contact_max,
                     force_contact_update,
                 ],
@@ -3729,6 +3747,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
+            if contacts.soft_contact_match_index is not None and filtered.soft_contact_match_index is not None:
+                wp.launch(
+                    _copy_filtered_soft_contact_match_index_kernel,
+                    dim=contacts.soft_contact_max,
+                    inputs=[
+                        self._entry_soft_contact_update[entry.name],
+                        soft_src_to_dst,
+                        self._entry_prev_soft_contact_src_to_dst[entry.name],
+                        self._entry_prev_soft_contact_frame[entry.name],
+                        contacts.soft_contact_match_index,
+                        contacts.soft_contact_match_generation,
+                        filtered.soft_contact_match_index,
+                        filtered.soft_contact_match_generation,
+                    ],
+                    device=self.model.device,
+                )
 
         return filtered
 
@@ -3750,6 +3784,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 device=contacts.device,
                 per_contact_shape_properties=contacts.per_contact_shape_properties,
                 contact_matching=contacts.rigid_contact_match_index is not None,
+                soft_contact_matching=contacts.soft_contact_match_index is not None,
                 rigid_contact_surface_velocity=contacts.rigid_contact_surface_velocity is not None,
             )
             self._entry_contact_buffers[entry.name] = filtered
@@ -3788,6 +3823,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 dtype=wp.int32,
                 device=contacts.device,
             )
+            self._entry_prev_soft_contact_src_to_dst[entry.name] = wp.full(
+                contacts.soft_contact_max,
+                -1,
+                dtype=wp.int32,
+                device=contacts.device,
+            )
+            self._entry_prev_soft_contact_frame[entry.name] = wp.full(2, -1, dtype=wp.int32, device=contacts.device)
         filtered._contact_matching_mode = contacts.contact_matching_mode
         # Entry solvers check this stamp; the filtered rows are as reduced as their source.
         filtered._rigid_contact_body_pair_reduced = contacts.rigid_contact_body_pair_reduced
@@ -3831,6 +3873,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             and filtered.requires_grad == contacts.requires_grad
             and filtered.per_contact_shape_properties == contacts.per_contact_shape_properties
             and (filtered.rigid_contact_match_index is not None) == (contacts.rigid_contact_match_index is not None)
+            and (filtered.soft_contact_match_index is not None) == (contacts.soft_contact_match_index is not None)
             and (filtered.rigid_contact_surface_velocity is None) == (contacts.rigid_contact_surface_velocity is None)
         )
 
@@ -4549,9 +4592,7 @@ def _prepare_filtered_contact_update_kernel(
     src_counters: wp.array[wp.int32],
     dst_counters: wp.array[wp.int32],
     counter_count: int,
-    rigid_src_to_dst: wp.array[wp.int32],
-    rigid_contact_max: int,
-    soft_src_to_dst: wp.array[wp.int32],
+    prev_soft_frame: wp.array[wp.int32],
     soft_contact_max: int,
     force_update: int,
 ):
@@ -4565,6 +4606,10 @@ def _prepare_filtered_contact_update_kernel(
     if tid == 0:
         rigid_update_out[0] = rigid_update
         soft_update_out[0] = soft_update
+        if soft_update != 0:
+            # The rows filtered last are the ones the source's soft match indices may refer to.
+            prev_soft_frame[0] = wp.where(force_update != 0, -1, soft_generation[0])
+            prev_soft_frame[1] = dst_generation[0]
         if rigid_update != 0 or soft_update != 0:
             generation = dst_generation[0]
             if generation == 2147483647:
@@ -4593,9 +4638,30 @@ def _prepare_filtered_contact_update_kernel(
         # provenance (including an upstream coupled copy) for the force consumer.
         if soft_update != 0 and counter_count > 3:
             dst_counters[3] = wp.int32(src_counters[1] > soft_contact_max or src_counters[3] != 0)
-    if rigid_update != 0 and tid < rigid_contact_max:
+
+
+@wp.kernel(enable_backward=False)
+def _reset_filtered_contact_maps_kernel(
+    src_generation: wp.array[wp.int32],
+    rigid_generation: wp.array[wp.int32],
+    soft_generation: wp.array[wp.int32],
+    force_update: int,
+    rigid_src_to_dst: wp.array[wp.int32],
+    rigid_contact_max: int,
+    soft_src_to_dst: wp.array[wp.int32],
+    prev_soft_src_to_dst: wp.array[wp.int32],
+    soft_contact_max: int,
+):
+    """Clear the row maps of contacts about to be refiltered, keeping the soft map for match indices.
+
+    Runs before :func:`_prepare_filtered_contact_update_kernel` advances the generations, so every thread
+    sees the same decision.
+    """
+    tid = wp.tid()
+    if tid < rigid_contact_max and (force_update != 0 or src_generation[0] != rigid_generation[0]):
         rigid_src_to_dst[tid] = -1
-    if soft_update != 0 and tid < soft_contact_max:
+    if tid < soft_contact_max and (force_update != 0 or src_generation[0] != soft_generation[0]):
+        prev_soft_src_to_dst[tid] = soft_src_to_dst[tid]
         soft_src_to_dst[tid] = -1
 
 
@@ -4722,6 +4788,35 @@ def _copy_filtered_rigid_contact_match_index_kernel(
         dst_match_index[dst_id] = match_id
     else:
         dst_match_index[dst_id] = -1
+
+
+@wp.kernel(enable_backward=False)
+def _copy_filtered_soft_contact_match_index_kernel(
+    update_filter: wp.array[wp.int32],
+    src_to_dst: wp.array[wp.int32],
+    prev_src_to_dst: wp.array[wp.int32],
+    prev_frame: wp.array[wp.int32],
+    src_match_index: wp.array[wp.int32],
+    src_match_generation: wp.array[wp.int32],
+    dst_match_index: wp.array[wp.int32],
+    dst_match_generation: wp.array[wp.int32],
+):
+    """Point each filtered row's match at the filtered row its source match was copied to last time."""
+    if update_filter[0] == 0:
+        return
+
+    src_id = wp.tid()
+    matches_prev = prev_frame[0] >= 0 and src_match_generation[0] == prev_frame[0]
+    if src_id == 0:
+        dst_match_generation[0] = wp.where(matches_prev, prev_frame[1], -1)
+    dst_id = src_to_dst[src_id]
+    if dst_id < 0:
+        return
+
+    match_id = src_match_index[src_id]
+    dst_match_index[dst_id] = -1
+    if matches_prev and match_id >= 0:
+        dst_match_index[dst_id] = prev_src_to_dst[match_id]
 
 
 @wp.kernel(enable_backward=False)
