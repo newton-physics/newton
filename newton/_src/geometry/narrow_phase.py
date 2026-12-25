@@ -3124,8 +3124,9 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
                     contact_data.gap_sum = gap_sum
                     contact_data.sort_sub_key = vertex_idx
 
-                    if writer_data.contact_count[0] < writer_data.contact_max:
-                        writer_func(contact_data, writer_data, -1)
+                    # The writer filters the contact, reserves its index and drops it in a full buffer, so
+                    # contact_count counts the accepted contacts also past contact_max.
+                    writer_func(contact_data, writer_data, -1)
 
     # Return early if contact reduction is disabled
     if not reduce_contacts:
