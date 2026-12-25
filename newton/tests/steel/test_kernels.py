@@ -272,6 +272,7 @@ def test_defaults(test, device):
     test.assertEqual(solver.joint_limit_activation_gap, float("inf"))
     test.assertFalse(solver.enable_joint_velocity_limits)
     test.assertEqual(solver.velocity_limit_activation_fraction, 0.0)
+    test.assertEqual(solver.velocity_limit_mode, "releasable")
     test.assertEqual(solver.articulation_constraint_max, 32)
     test.assertEqual(solver.free_body_constraint_max, 512)
     test.assertTrue(solver.warn_constraint_overflow)
@@ -289,6 +290,7 @@ def test_constructor_validates_options(test, device):
         ({"velocity_limit_activation_fraction": -0.1}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": 1.5}, "velocity_limit_activation_fraction"),
         ({"velocity_limit_activation_fraction": float("nan")}, "velocity_limit_activation_fraction"),
+        ({"velocity_limit_mode": "clamp"}, "velocity_limit_mode"),
         ({"articulation_constraint_max": 0}, "articulation_constraint_max"),
         ({"articulation_constraint_max": _DENSE_META_MAX_PARENT + 2}, "articulation_constraint_max"),
         ({"free_body_constraint_max": 0}, "free_body_constraint_max"),
@@ -902,7 +904,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
     num_links = 3
     qdot_max = 1.0
 
-    def run(fuse):
+    def run(fuse, velocity_limit_mode="releasable"):
         model = _build_chain_model(device, num_links=num_links, num_worlds=1)
         n = model.joint_dof_count
         model.joint_target_ke.assign(np.full(n, 200.0, dtype=np.float32))
@@ -914,6 +916,7 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
             drive_mode="rows",
             enable_joint_velocity_limits=True,
             fuse_joint_velocity_limits=fuse,
+            velocity_limit_mode=velocity_limit_mode,
             iterations=64,
             articulation_constraint_max=16,
             free_body_constraint_max=16,
@@ -930,11 +933,14 @@ def test_fuse_joint_velocity_limits_clamps_driven_dofs_without_rows(test, device
         return max_speed, int(solver._constraint_count.numpy()[0])
 
     fused_speed, fused_rows = run(True)
-    dedicated_speed, dedicated_rows = run(False)
-    # Both formulations are stateless passes at the end of each iteration and leave the
-    # same small Gauss-Seidel residual above the limit on a coupled chain.
-    test.assertLessEqual(fused_speed, dedicated_speed * 1.05)
+    stateless_speed, dedicated_rows = run(False, "stateless")
+    releasable_speed, _ = run(False)
+    # The fused clamp and stateless rows are both stateless passes at the end of each iteration
+    # and leave the same small Gauss-Seidel residual above the limit on a coupled chain.
+    test.assertLessEqual(fused_speed, stateless_speed * 1.05)
     test.assertLessEqual(fused_speed, qdot_max * 1.25)
+    # Releasable rows (the default) leave no larger residual.
+    test.assertLessEqual(releasable_speed, stateless_speed)
     # The fused clamp drops the two velocity-limit rows of every driven DOF; the drive and
     # position-limit rows remain.
     test.assertGreaterEqual(fused_rows, num_links)
@@ -2672,15 +2678,17 @@ def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
 def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
     """A velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
 
-    The rebuild never sums velocity-limit rows, so a limit spanning the world does not make its response dense.
+    The deferral test leaves velocity-limit rows out, so a limit spanning the world does not make its response dense.
     """
-    for drives in (16, 17):
+    for drives, stateless in itertools.product((16, 17), (False, True)):
         J = np.kron(np.eye(drives), _CHAIN_J)
         mass = np.tile([2.0, 2.0, 0.5], drives)
         entry = np.tile([5.0, 0.0, 6.0], drives)
-        with test.subTest(drives=drives):
-            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
-            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+        with test.subTest(drives=drives, stateless=stateless):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False, stateless=stateless)
+            v_limit, impulses_limit = _solve_momentum_chain(
+                device, mass, entry, 60, J=J, velocity_limit=True, stateless=stateless
+            )
             np.testing.assert_array_equal(v_limit, v)
             np.testing.assert_array_equal(impulses_limit, impulses)
 
@@ -2693,12 +2701,21 @@ _MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
 
 
 def _solve_momentum_chain(
-    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+    device,
+    inverse_mass,
+    v_in,
+    iterations,
+    free_body=False,
+    J=_CHAIN_J,
+    deferred=False,
+    velocity_limit=None,
+    stateless=False,
 ):
     """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
 
     ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
-    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends one never-active limit row on all DOFs.
+    A bool ``velocity_limit`` emits the velocity-limit pass in the mode ``stateless`` picks; ``True`` also appends one
+    never-active limit row on all DOFs.
     """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
     chain_rows, n = J.shape
@@ -2722,6 +2739,7 @@ def _solve_momentum_chain(
         has_dense_velocity_limit_rows=velocity_limit is not None,
         shared_metadata=True,
         nesterov_momentum=True,
+        stateless_velocity_limits=stateless,
     )
     world_J, world_Y = np.zeros((1, row_capacity, dofs)), np.zeros((1, row_capacity, dofs))
     world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
