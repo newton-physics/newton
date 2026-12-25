@@ -166,10 +166,14 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     pool = ParticleStreaming(model, cfg, **pool_args)
     pool.pre_step(state)
     np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 1, 1, 1, 1, 0])
+    # Both grains remain inside the new window, but only the second template site stays dynamic.
+    positions = state.particle_q.numpy().copy()
+    positions[1:3, 0] = [0.025, 0.05]
+    state.particle_q.assign(positions)
     state.mpm.particle_Jp.fill_(0.7)
     state.body_q.assign(np.array([[0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
     pool.pre_step(state)
-    np.testing.assert_allclose(state.particle_q.numpy()[:, 0], [0.375, -0.125, -0.025, 0.075, 0.175, 0.275])
+    np.testing.assert_allclose(state.particle_q.numpy()[:, 0], [0.375, -0.125, 0.05, 0.075, 0.175, 0.275])
     np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
     np.testing.assert_allclose(state.mpm.particle_Jp.numpy(), [1, 1, 0.7, 0.7, 0.7, 1])
     solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
@@ -205,12 +209,33 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     x = state.particle_q.numpy()[:, 0]
     test.assertTrue(np.all((x > 0.4) & (x < 1.0)))
     np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
+    state.mpm.particle_Jp.fill_(0.7)
+    pool.reset(wp.array([False, True], dtype=wp.bool, device=device))
+    pool.pre_step(state)
+    np.testing.assert_allclose(state.mpm.particle_Jp.numpy(), [1, 1, 0.7, 0.7, 0.7, 0.7])
     pool.reset(wp.array([True, False], dtype=wp.bool, device=device))
     pool.pre_step(state)
     np.testing.assert_array_equal(state.mpm.particle_Jp.numpy(), np.ones(6))
     pool.restore()
     np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6))
     np.testing.assert_array_equal(model.particle_inv_mass.numpy(), np.ones(6))
+
+    with test.subTest("mesh exactly fits the pool at float32 precision"):
+        square = wp.Mesh(
+            points=wp.array(surface.points.numpy() * 0.35, dtype=wp.vec3, device=device), indices=surface.indices
+        )
+        exact = dict(pool_args, size=(0.5, 0.5), surface_mesh=[square])
+        with test.assertRaisesRegex(ValueError, "contain"):
+            ParticleStreaming(model, cfg, **dict(exact, size=(0.501, 0.5)))
+        pool = ParticleStreaming(model, cfg, **exact)
+        pool.set_dynamic_particle_density(
+            wp.array([4000.0], dtype=float, device=device), wp.array([True], dtype=wp.bool, device=device)
+        )
+        pool.pre_step(state)
+        pool.check_status()
+        np.testing.assert_allclose(model.particle_mass.numpy(), [0.5] * 5 + [0.0])
+        pool.restore()
+        np.testing.assert_allclose(model.particle_inv_mass.numpy(), 2.0)
 
     with test.subTest("retry only missed reset sites"):
         # The sloping edge leaves a hole at the wrapped site (0.575, 0).
