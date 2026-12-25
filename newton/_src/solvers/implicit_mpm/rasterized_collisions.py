@@ -187,6 +187,17 @@ def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
     if wp.length_sq(q - closest) >= eps_sq:
         return wp.vec3(0.0)
 
+    # Exclude coplanar neighbors whose plane projection lies outside this
+    # triangle. Keep a small tolerance for float32 roundoff at shared edges.
+    det = e1_sq * e2_sq - e1e2 * e1e2
+    if det > 0.0:
+        inv_det = 1.0 / det
+        su = (e2_sq * e1q - e1e2 * e2q) * inv_det
+        tu = (e1_sq * e2q - e1e2 * e1q) * inv_det
+        bary_tol = 1.0e-6
+        if su < -bary_tol or tu < -bary_tol or su + tu > 1.0 + bary_tol:
+            return wp.vec3(0.0)
+
     normal_length = wp.sqrt(normal_sq)
     # Divide all weights by pi; only vertex weights need angles.
     weight = float(2.0)

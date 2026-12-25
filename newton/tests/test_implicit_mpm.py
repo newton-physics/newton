@@ -3412,7 +3412,9 @@ def test_collision_triangle_pseudonormal(test, device):
         device=device,
     )
     expected = np.zeros((len(positions), 3))
-    expected[:, 2] = (2.0, 1.0, 0.5, 0.25, 0.25, 1.0, 0.5, 1.0, 0.0)
+    # Points whose closest-point projection is outside the triangle beyond the
+    # barycentric tolerance contribute no pseudonormal.
+    expected[:, 2] = (2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0)
     np.testing.assert_allclose(normals.numpy(), expected, atol=1.0e-6)
 
 
@@ -3471,6 +3473,99 @@ def _query_collision_distance(
         positions[i], _ALL_COLLIDER_WORLDS, collider, body_q, body_qd, body_q_prev, 0.01
     )
     distances[i] = sdf
+
+
+def test_collision_sdf_coplanar_subdivision(test, device):
+    """Keep a closed mesh's exterior sign when an incident face is split near its closest edge."""
+    model = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0)).finalize(device=device)
+    state = model.state()
+    distances = wp.empty(1, dtype=float, device=device)
+    # Both outward-wound tetrahedra lie in x <= 0, z <= 0 and contain the origin.
+    expected = np.hypot(0.2, 0.02)
+    for winding in (False, True):
+        config = _make_mpm_config()
+        config.collider_winding_number = winding
+        solver = SolverImplicitMPM(model, config)
+        for fraction, shift_y, duplicate in product(
+            (0.0, 1e-5, 0.0005, 1.0 / 2048.0), (0.0, 512.0, 1024.0), (False, True)
+        ):
+            # The smallest split rounds away at the translated coordinates.
+            if fraction == 1e-5 and shift_y != 0.0:
+                continue
+            with test.subTest(winding=winding, fraction=fraction, shift_y=shift_y, duplicate=duplicate):
+                vertices = [(0.0, -0.5, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, -1.0), (-0.5, 0.0, -1.0)]
+                faces = [(0, 2, 1), (1, 2, 3)]
+                if fraction:
+                    # Split edge 0--3 without changing the closed surface.
+                    vertices.append((-0.5 * fraction, -0.5 + 0.5 * fraction, -fraction))
+                    faces.extend(((0, 1, 4), (4, 1, 3), (0, 4, 2), (4, 3, 2)))
+                else:
+                    faces.extend(((0, 1, 3), (0, 3, 2)))
+                vertices = np.array(vertices, dtype=np.float32)
+                indices = np.array(faces).ravel()
+                if duplicate:
+                    vertices = vertices[indices]
+                    indices = np.arange(len(vertices))
+                offset = np.array([0.0, shift_y, 0.0], dtype=np.float32)
+                shifted = vertices + offset
+                if fraction != 0.0005:
+                    np.testing.assert_array_equal(shifted - offset, vertices)
+                points = wp.array(shifted, dtype=wp.vec3, device=device)
+                queries = wp.array([(0.2, shift_y, 0.02)], dtype=wp.vec3, device=device)
+                mesh = wp.Mesh(
+                    points,
+                    wp.array(indices, dtype=int, device=device),
+                    wp.zeros_like(points),
+                    support_winding_number=winding,
+                )
+                solver.setup_collider(collider_meshes=[mesh], collider_margins=[0.0])
+                collider = solver._mpm_model.collider
+                collider.query_max_dist = 0.3
+                wp.launch(
+                    _query_collision_distance,
+                    dim=1,
+                    inputs=[queries, collider, state.body_q, state.body_qd, None],
+                    outputs=[distances],
+                    device=device,
+                )
+                test.assertAlmostEqual(float(distances.numpy()[0]), expected, delta=1.0e-6)
+
+
+def test_collision_sdf_coplanar_subdivision_rotated_edge(test, device):
+    """Keep a closed mesh's exterior sign for a rotated coplanar edge split."""
+    model = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0)).finalize(device=device)
+    state = model.state()
+    distances = wp.empty(1, dtype=float, device=device)
+    expected = np.hypot(0.2, 0.02)
+    angle = 0.7
+    rotation = np.array(
+        ((np.cos(angle), 0.0, np.sin(angle)), (0.0, 1.0, 0.0), (-np.sin(angle), 0.0, np.cos(angle))),
+        dtype=np.float32,
+    )
+    config = _make_mpm_config()
+    solver = SolverImplicitMPM(model, config)
+    vertices = [(0.0, -0.5, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, -1.0), (-0.5, 0.0, -1.0)]
+    fraction = 0.0005
+    vertices.append((-0.5 * fraction, -0.5 + 0.5 * fraction, -fraction))
+    faces = [(0, 2, 1), (1, 2, 3), (0, 1, 4), (4, 1, 3), (0, 4, 2), (4, 3, 2)]
+    points = (np.array(vertices, dtype=np.float32) @ rotation.T).astype(np.float32)
+    query = (np.array([[0.2, 0.0, 0.02]], dtype=np.float32) @ rotation.T).astype(np.float32)
+    mesh = wp.Mesh(
+        wp.array(points, dtype=wp.vec3, device=device),
+        wp.array(np.array(faces).ravel(), dtype=int, device=device),
+        wp.zeros(len(points), dtype=wp.vec3, device=device),
+    )
+    solver.setup_collider(collider_meshes=[mesh], collider_margins=[0.0])
+    collider = solver._mpm_model.collider
+    collider.query_max_dist = 0.3
+    wp.launch(
+        _query_collision_distance,
+        dim=1,
+        inputs=[wp.array(query, dtype=wp.vec3, device=device), collider, state.body_q, state.body_qd, None],
+        outputs=[distances],
+        device=device,
+    )
+    test.assertAlmostEqual(float(distances.numpy()[0]), expected, delta=1.0e-6)
 
 
 def test_collision_sdf_sign_with_sliver_faces(test, device):
@@ -4285,6 +4380,18 @@ add_function_test(
 )
 add_function_test(
     TestImplicitMPM, "test_collision_sdf_zero_average_normal", test_collision_sdf_zero_average_normal, devices=devices
+)
+add_function_test(
+    TestImplicitMPM,
+    "test_collision_sdf_coplanar_subdivision",
+    test_collision_sdf_coplanar_subdivision,
+    devices=devices,
+)
+add_function_test(
+    TestImplicitMPM,
+    "test_collision_sdf_coplanar_subdivision_rotated_edge",
+    test_collision_sdf_coplanar_subdivision_rotated_edge,
+    devices=devices,
 )
 add_function_test(
     TestImplicitMPM, "test_strain_modes_symmetric_cell", test_strain_modes_symmetric_cell, devices=devices
