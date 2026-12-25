@@ -879,12 +879,17 @@ def test_refinement_resting_box_stack(test, device):
         wp.vec3(-1.7543929e-03, -6.8072625e-04, 1.7503396e00),
         wp.quat(1.9580426e-04, -4.9785688e-04, 2.5186999e-05, 9.9999988e-01),
     )
+    hull = newton.Mesh.create_box(0.25, duplicate_vertices=False) if device.is_cuda else None
     for split, swap in product((False, True) if device.is_cuda else (False,), (False, True)):
         with test.subTest(split=split, swap=swap):
             builder = newton.ModelBuilder()
             for pose in (upper, lower) if swap else (lower, upper):
                 body = builder.add_body(xform=pose)
-                builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25)
+                if split:
+                    # Box primitives no longer enter the GJK/MPR refinement queue.
+                    builder.add_shape_convex_hull(body, mesh=hull)
+                else:
+                    builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25)
             model = builder.finalize(device)
             threshold = 0 if split else 10**9
             with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):

@@ -240,6 +240,7 @@ _ANALYTIC_PRIMITIVE_PAIRS = frozenset(
         (int(GeoType.SPHERE), int(GeoType.CAPSULE)),
         (int(GeoType.SPHERE), int(GeoType.BOX)),
         (int(GeoType.CAPSULE), int(GeoType.CAPSULE)),
+        (int(GeoType.BOX), int(GeoType.BOX)),
     }
 )
 
@@ -341,7 +342,7 @@ def _write_contact_at_index(
     writer_data.out_normal[index] = normal_a_to_b
     writer_data.out_margin0[index] = offset_mag_a
     writer_data.out_margin1[index] = offset_mag_b
-    writer_data.out_tids[index] = 0
+    writer_data.out_tids[index] = contact_data.box_slot
 
     if writer_data.out_stiffness.shape[0] > 0:
         writer_data.out_stiffness[index] = contact_data.contact_stiffness
@@ -2699,6 +2700,7 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            has_box_pairs = True
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
             exhaustive_hulls_only = False
@@ -2825,6 +2827,16 @@ class CollisionPipeline:
                             if mesh_sdf_identity_scale_only and runtime_scale_sdf_shapes.size > 0:
                                 unit_scale_sdf_shapes = runtime_scale_sdf_shapes
                 # Per-shape capacity masks: a variant row counts as any variant shape it can hold.
+                # Avoid the clipping stack and register cost in kernels that
+                # cannot receive box pairs. Include all reachable variants.
+                boxes = capacity(route_rows & (route_types == int(GeoType.BOX)))
+                if explicit_pairs_host is not None:
+                    a, b = explicit_pairs_host.T
+                    has_box_pairs = bool(np.any(boxes[a] & boxes[b]))
+                else:
+                    has_box_pairs = np.count_nonzero(boxes) > 1
+                    if has_box_pairs and model.world_count > 1:
+                        has_box_pairs = _compute_per_world_mask_pair_max(model, boxes) > 0
                 mesh_capacity = capacity(mesh_mask)
                 heightfield_capacity = heightfield_mask[:shape_count_routed]
                 plane_capacity = plane_mask[:shape_count_routed]
@@ -3034,6 +3046,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                has_box_pairs=has_box_pairs,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
@@ -3328,6 +3341,27 @@ class CollisionPipeline:
         self._reduces_body_pairs = (
             body_pair_reduction is not None and self.narrow_phase.group_contact_reducer is not None
         )
+        # Prebuilt narrow phases can also use the built-in writer. A custom
+        # writer may use tids for other data, and group reduction can drop rows.
+        builtin_writer = (
+            type(self.narrow_phase).launch_custom_write is NarrowPhase.launch_custom_write
+            and self.narrow_phase._contact_writer is contact_writer
+            and not self._reduces_body_pairs
+        )
+        self._tracks_box_slots = builtin_writer and self.narrow_phase._has_box_pairs
+        if self._tracks_box_slots and narrow_phase is not None:
+            if shape_types is None:
+                shape_types = model.shape_type.numpy()
+            boxes = shape_types == int(GeoType.BOX)
+            if variant_options is not None:
+                boxes = variant_options.may_be(
+                    shape_types, (int(GeoType.BOX),), colliding_only=self.broad_phase_mode != "explicit"
+                )
+            if route_mask is not None:
+                boxes &= route_mask
+            self._tracks_box_slots = np.count_nonzero(boxes) > 1
+        # Each buffer owns its detection poses. Transfer the AABB scratch to the first one.
+        self._unbound_transforms = self.geom_transform if self._tracks_box_slots else None
         pair_capacity = self.narrow_phase.max_mesh_mesh_pairs
         if self._mesh_recovery_pair_max is not None:
             pair_capacity = min(pair_capacity, self._mesh_recovery_pair_max)
@@ -3339,9 +3373,7 @@ class CollisionPipeline:
             and pair_capacity > 0
             and model.body_count > 0
             and self.narrow_phase.shape_pairs_mesh_mesh is not None
-            and type(self.narrow_phase).launch_custom_write is NarrowPhase.launch_custom_write
-            and self.narrow_phase._contact_writer is contact_writer
-            and not self._reduces_body_pairs
+            and builtin_writer
             and not self.requires_grad
             and self.rigid_contact_max > 0
         ):
@@ -3518,6 +3550,7 @@ class CollisionPipeline:
         contacts._contact_matching_mode = self.contact_matching
         contacts._rigid_contact_body_pair_reduced = self._reduces_body_pairs
         self._prepare_mesh_recovery(contacts)
+        self._bind_box_transforms(contacts)
         if self._soft_mesh_contact_data is not None:
             allocate_soft_mesh_contact_buffers(contacts)
             contacts._soft_contact_mesh_data = self._soft_mesh_contact_data
@@ -3746,6 +3779,20 @@ class CollisionPipeline:
             device=model.device,
         )
 
+    def _bind_box_transforms(self, contacts: Contacts):
+        """Keep the transforms produced by the AABB pass with their contact set."""
+        if not self._tracks_box_slots:
+            contacts._box_contact_slots = None
+            return
+        poses = contacts._box_detection_poses
+        if poses is None or poses.shape != self.geom_transform.shape:
+            poses = self._unbound_transforms
+            if poses is None:
+                poses = wp.zeros_like(self.geom_transform)
+            self._unbound_transforms = None
+            contacts._box_detection_poses = poses
+        contacts._box_contact_slots = contacts.rigid_contact_tids
+
     def _prepare_mesh_recovery(self, contacts):
         if self._mesh_recovery_pair_max and contacts.rigid_contact_max > 0:
             # A rejected write can still leave a claim. In deterministic mode
@@ -3832,6 +3879,31 @@ class CollisionPipeline:
             contacts.rigid_contact_max != self._rigid_contact_max or str(contacts.device) != str(self.device)
         ):
             raise ValueError("body_pair_reduction requires a Contacts buffer allocated by this pipeline's contacts()")
+
+        model = self.model
+        # update any additional parameters
+        soft_contact_gap = self.soft_contact_gap
+        if self._speculative_enabled:
+            if dt is None:
+                raise ValueError("dt must be provided when speculative contacts are enabled")
+            collision_update_dt = dt
+            if not np.isfinite(collision_update_dt) or collision_update_dt < 0.0:
+                raise ValueError(f"dt must be a non-negative finite number, got {collision_update_dt!r}")
+            max_speculative_extension = float(self.speculative_contact_gap_max)
+            speculative_active = collision_update_dt > 0.0 and max_speculative_extension > 0.0
+            search_gap = self._shape_search_gap if speculative_active else model.shape_gap
+        else:
+            collision_update_dt = 0.0
+            max_speculative_extension = 0.0
+            speculative_active = False
+            search_gap = model.shape_gap
+
+        shape_gap = model.shape_gap
+        # Eager calls copy the sticky rescale flag to the host and raise on a copy from an earlier call; never syncs.
+        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
+        if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
+            raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
+
         # Keep the buffer's full-surface capability marker in sync with this pipeline on every call.
         # collide() may be handed a Contacts created elsewhere (or by a flag-off pipeline); the edge/
         # face passes below would otherwise populate records while the marker stayed False, so
@@ -3856,34 +3928,14 @@ class CollisionPipeline:
             # Scalar fills preserve every -1 component and avoid slower vector tiling.
             contacts.soft_contact_rigid_indices.view(wp.int32).fill_(-1)
 
-        model = self.model
-        # update any additional parameters
-        soft_contact_gap = self.soft_contact_gap
-        if self._speculative_enabled:
-            if dt is None:
-                raise ValueError("dt must be provided when speculative contacts are enabled")
-            collision_update_dt = dt
-            if not np.isfinite(collision_update_dt) or collision_update_dt < 0.0:
-                raise ValueError(f"dt must be a non-negative finite number, got {collision_update_dt!r}")
-            max_speculative_extension = float(self.speculative_contact_gap_max)
-            speculative_active = collision_update_dt > 0.0 and max_speculative_extension > 0.0
-            search_gap = self._shape_search_gap if speculative_active else model.shape_gap
-        else:
-            collision_update_dt = 0.0
-            max_speculative_extension = 0.0
-            speculative_active = False
-            search_gap = model.shape_gap
+        self._bind_box_transforms(contacts)
+        if self._tracks_box_slots:
+            self.geom_transform = contacts._box_detection_poses
 
-        shape_gap = model.shape_gap
         # Rigid contact detection -- broad phase + narrow phase.
         # These kernels hardcode record_tape=False internally so they are
         # never captured on an active wp.Tape.  The differentiable
         # soft-contact kernels that follow are tape-safe and recorded normally.
-
-        # Eager calls copy the sticky rescale flag to the host and raise on a copy from an earlier call; never syncs.
-        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
-        if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
-            raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
 
         # Compute shape AABBs, zero counters, bump generation.
         # Fuses contacts.clear() + broad_phase_pair_count.zero_() + AABB update.

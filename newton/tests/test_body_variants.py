@@ -49,15 +49,20 @@ def _variant(
     return builder
 
 
-def _scene(world_count: int, *, kinds=("cube", "spheres"), initial: int = 0, height: float = 0.2):
-    """Replicate one body with variants per world above a ground plane."""
+def _scene(
+    world_count: int, *, kinds=("cube", "spheres"), initial: int = 0, height: float = 0.2, box_ground: bool = False
+):
+    """Replicate one body with variants per world above a flat support."""
     env = newton.ModelBuilder()
     body = env.add_body(xform=wp.transform((0.0, 0.0, height), wp.quat_identity()), label="object")
     env.add_body_variants(body, [_variant(kind) for kind in kinds], initial=initial)
     scene = newton.ModelBuilder()
     scene.replicate(env, world_count)
     scene.rigid_gap = 0.01
-    scene.add_ground_plane()
+    if box_ground:
+        scene.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1, xform=wp.transform((0.0, 0.0, -0.1), wp.quat_identity()))
+    else:
+        scene.add_ground_plane()
     return scene
 
 
@@ -646,13 +651,13 @@ def test_rows_keep_their_role(test, device):
 
 
 def test_mujoco_rest_height_follows_selection(test, device):
-    """A falling body settles on the selected variant's geometry and mass."""
-    model = _scene(2, height=0.5).finalize(device=device)
-    # MuJoCo compiles one geom layout for all worlds at construction; select afterwards.
+    """Settle on the selected geometry and transport retained contacts after a variant switch."""
+    model = _scene(2, initial=1, height=0.5, box_ground=True).finalize(device=device)
+    # Only the support is a box when MuJoCo and the collision pipeline choose their layouts.
     solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False)
-    solver.notify_model_changed(_select(model, [0, 1]))
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
+    solver.notify_model_changed(_select(model, [0, 1]))
     state_0, state_1, control = model.state(), model.state(), model.control()
     for _ in range(150):
         pipeline.collide(state_0, contacts)
@@ -661,6 +666,22 @@ def test_mujoco_rest_height_follows_selection(test, device):
     heights = state_0.body_q.numpy()[:, 2]
     # Cube half-extent 0.25; the lower sphere's bottom sits 0.1 below the body origin.
     np.testing.assert_allclose(heights, [0.25, 0.1], atol=0.02)
+
+    # state_1 holds the last detection pose. The cube's contacts must slide
+    # the full distance with its bottom face even without another collision pass.
+    def cube_contact_x():
+        data = solver.mjw_data
+        count = int(data.nacon.numpy()[0])
+        cube = data.contact.worldid.numpy()[:count] == 0
+        test.assertTrue(cube.any())
+        return np.sort(data.contact.pos.numpy()[:count, 0][cube])
+
+    before = cube_contact_x()
+    pose = state_1.body_q.numpy()
+    pose[0, 0] += 0.1
+    state_1.body_q.assign(pose)
+    solver._convert_contacts_to_mjwarp(model, state_1, contacts)
+    np.testing.assert_allclose(cube_contact_x(), before + 0.1, atol=1.0e-5)
 
     with test.assertRaises(NotImplementedError):
         newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=True)

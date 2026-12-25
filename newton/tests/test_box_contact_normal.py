@@ -223,6 +223,7 @@ def test_box_contact_split_reuse(test, device):
         model = builder.finalize(device)
         with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
             pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+        test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, use_mesh)
         state = model.state()
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
@@ -244,7 +245,8 @@ def test_box_contact_split_reuse(test, device):
                 count = int(contacts.rigid_contact_count.numpy()[0])
                 if height == 0.27:
                     test.assertEqual(count, 0)
-                    np.testing.assert_array_equal(pipeline.narrow_phase.split_gjk_work_count.numpy(), (0, 0))
+                    if use_mesh:
+                        np.testing.assert_array_equal(pipeline.narrow_phase.split_gjk_work_count.numpy(), (0, 0))
                     continue
                 test.assertGreater(count, 0)
                 normals = contacts.rigid_contact_normal.numpy()[:count]
@@ -1099,7 +1101,13 @@ def test_crossed_plank_sliver_contact(test, device, *, split=False):
     cfg = newton.ModelBuilder.ShapeConfig(gap=0.01)
     builder.add_shape_box(-1, xform=poses[0], hx=half_extents[0], hy=half_extents[1], hz=half_extents[2], cfg=cfg)
     body = builder.add_body(xform=poses[1])
-    builder.add_shape_box(body, hx=half_extents[0], hy=half_extents[1], hz=half_extents[2], cfg=cfg)
+    if split:
+        # Use the same plank geometry as a hull to exercise the split convex path.
+        builder.add_shape_convex_hull(
+            body, mesh=newton.Mesh.create_box(*half_extents, duplicate_vertices=False), cfg=cfg
+        )
+    else:
+        builder.add_shape_box(body, hx=half_extents[0], hy=half_extents[1], hz=half_extents[2], cfg=cfg)
     model = builder.finalize(device)
     pipeline = newton.CollisionPipeline(model)
     test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)

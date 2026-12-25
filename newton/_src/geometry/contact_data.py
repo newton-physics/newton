@@ -59,6 +59,7 @@ class ContactData:
         contact_stiffness: Contact stiffness. 0.0 means no stiffness was set.
         contact_damping: Contact damping scale. 0.0 means no damping was set.
         contact_friction_scale: Friction scaling factor. 0.0 means no friction was set.
+        box_slot: Retained box slot (zero when no box support is tracked).
         sort_sub_key: Sub-key for deterministic contact sorting (encodes edge/triangle/vertex index).
     """
 
@@ -76,6 +77,7 @@ class ContactData:
     contact_damping: float
     contact_friction_scale: float
     sort_sub_key: int
+    box_slot: int
 
 
 @wp.func

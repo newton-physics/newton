@@ -3616,6 +3616,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
         if contacts.rigid_contact_max > 0:
             rigid_src_to_dst = self._entry_rigid_contact_src_to_dst[entry.name]
+            box_poses = contacts._box_detection_poses if contacts._box_contact_slots is not None else None
+            filtered._box_contact_slots = filtered.rigid_contact_tids if box_poses is not None else None
             wp.launch(
                 _filter_rigid_contacts_global_shape_ids_kernel,
                 dim=contacts.rigid_contact_max,
@@ -3633,6 +3635,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     contacts.rigid_contact_margin0,
                     contacts.rigid_contact_margin1,
                     contacts.rigid_contact_tids,
+                    box_poses,
                     entry.view.shape_flags,
                     int(ShapeFlags.COLLIDE_SHAPES),
                     filtered.rigid_contact_count,
@@ -3647,6 +3650,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     filtered.rigid_contact_margin0,
                     filtered.rigid_contact_margin1,
                     filtered.rigid_contact_tids,
+                    filtered._box_detection_poses,
                     rigid_src_to_dst,
                 ],
                 device=self.model.device,
@@ -3791,6 +3795,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         filtered._contact_matching_mode = contacts.contact_matching_mode
         # Entry solvers check this stamp; the filtered rows are as reduced as their source.
         filtered._rigid_contact_body_pair_reduced = contacts.rigid_contact_body_pair_reduced
+        # The parent can be redetected while an entry still holds its previous rows.
+        if contacts._box_contact_slots is not None and contacts.rigid_contact_max > 0:
+            poses = contacts._box_detection_poses
+            if filtered._box_detection_poses is None or filtered._box_detection_poses.shape != poses.shape:
+                filtered._box_detection_poses = wp.empty_like(poses)
         recovery = contacts._mesh_recovery_contacts
         if recovery is None:
             filtered._mesh_recovery_contacts = None
@@ -4614,6 +4623,7 @@ def _filter_rigid_contacts_global_shape_ids_kernel(
     src_margin0: wp.array[wp.float32],
     src_margin1: wp.array[wp.float32],
     src_tids: wp.array[wp.int32],
+    src_box_poses: wp.array[wp.transform],
     shape_flags: wp.array[wp.int32],
     collide_mask: int,
     dst_count: wp.array[wp.int32],
@@ -4628,12 +4638,20 @@ def _filter_rigid_contacts_global_shape_ids_kernel(
     dst_margin0: wp.array[wp.float32],
     dst_margin1: wp.array[wp.float32],
     dst_tids: wp.array[wp.int32],
+    dst_box_poses: wp.array[wp.transform],
     src_to_dst: wp.array[wp.int32],
 ):
     if update_filter[0] == 0:
         return
 
     contact_id = wp.tid()
+    if src_box_poses and src_count[0] > 0:
+        # Poses use global shape IDs. Stride by the launch size so each visible
+        # shape is copied once, even when shapes outnumber contact slots.
+        shape_count = wp.min(src_box_poses.shape[0], shape_flags.shape[0])
+        for shape in range(contact_id, shape_count, src_shape0.shape[0]):
+            if (shape_flags[shape] & collide_mask) != 0:
+                dst_box_poses[shape] = src_box_poses[shape]
     if contact_id >= src_count[0]:
         return
 
