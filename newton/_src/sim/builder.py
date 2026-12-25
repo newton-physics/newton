@@ -4240,6 +4240,8 @@ class ModelBuilder:
         not invoked during replication. Merged entries may share objects with ``builder`` and across
         the copies; see :meth:`add_builder` for the supported life-cycle.
 
+        Negative collision groups compiled by :meth:`add_mjcf` may be renumbered; see :meth:`add_builder`.
+
         .. deprecated:: 1.8
             ``world_count`` is deprecated. Use ``copy_count`` instead.
 
@@ -6234,6 +6236,8 @@ class ModelBuilder:
         It's the recommended way to add homogeneous worlds (multiple instances
         of the same scene/robot).
 
+        Negative collision groups compiled by :meth:`add_mjcf` may be renumbered; see :meth:`add_builder`.
+
         Args:
             builder: The builder containing entities to add as a new world.
             xform: Optional transform that places the world, applied as in
@@ -6986,6 +6990,14 @@ class ModelBuilder:
 
         The gravity of ``builder`` replaces the gravity of the current world, or this
         builder's gravity outside a world context.
+
+        Builders number negative collision groups independently. A negative group that
+        :meth:`add_mjcf` compiled in ``builder`` and that is already used by a shape the copy can
+        collide with (a shape in the current world or a global shape, or any shape when merging
+        outside a world context) is renumbered to the smallest unused negative group, so merged
+        assets do not suppress each other's contacts. Negative groups assigned by hand (also to
+        shapes imported by :meth:`add_mjcf`), unused negative groups, positive groups and group 0 are
+        kept. A group that also contains a hand-set shape is treated as hand-set.
 
         To add many copies of the same builder to the current world, call
         :meth:`replicate` with ``separate_worlds=False`` instead of calling this method in

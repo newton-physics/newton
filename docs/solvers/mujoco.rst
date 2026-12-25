@@ -1227,6 +1227,13 @@ or disable contacts. When :meth:`~newton.ModelBuilder.add_builder` combines
 separately built models, it gives the copied domains new IDs so they remain
 distinct from domains already in the destination builder.
 
+Each :func:`~newton.utils.parse_mjcf` call also records the collision group it
+compiled for each shape in the internal
+``model.mujoco.compiled_collision_group`` attribute, or 0 for shapes it did not
+compile. The attribute's merge handler renumbers a compiled negative group in
+builder merges only while its shapes still have the recorded group; see
+:doc:`../concepts/collisions`.
+
 **Choosing masks for a MuJoCo solver.**
 
 With ``use_mujoco_contacts=True``, preserved source masks are forwarded
