@@ -18,15 +18,13 @@ arrays. Per-phase intermediates live in shared memory via ``wp.tile``; CR-scalar
 reductions use ``tile_sum``.
 """
 
-from __future__ import annotations
-
 import functools
 
 import warp as wp
 
 from ..core.types import vec6f
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 __all__ = [
     "MAX_BLOCKS_PER_ROW",
@@ -86,7 +84,9 @@ def make_row_index_kernel(max_blocks: int):
     block values are copied.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def row_index_kernel(
         num_nzb: wp.array[wp.int32],
         nzb_start: wp.array[wp.int32],
@@ -130,7 +130,9 @@ def make_fill_sort_kernel():
     is the exclusive end of world ``w``'s block segment.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def fill_sort_kernel(
         num_nzb: wp.array[wp.int32],
         nzb_start: wp.array[wp.int32],
@@ -161,7 +163,9 @@ def make_cursor_kernel():
     block for that body, or ``-1`` if the body has no blocks.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def cursor_kernel(
         num_nzb: wp.array[wp.int32],
         nzb_start: wp.array[wp.int32],
@@ -192,7 +196,9 @@ def make_fill_row_sorted_kernel():
     the transpose hot loop reads ``row_idx_sorted[idx]`` sequentially instead of chasing ``gb``.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def fill_row_sorted_kernel(
         num_nzb: wp.array[wp.int32],
         nzb_start: wp.array[wp.int32],
@@ -429,9 +435,6 @@ def make_fused_cr_kernel(max_rows: int, max_cols: int, max_blocks: int, block_di
         # e lives at tile element [e // BD, e % BD]; the tile carries Warp's barrier on cross-lane
         # gathers and overwrites, so no per-call zeroing). With decoupled joint rows, the joint-space
         # couplings add C vv, with coefficients relative to the coupled row's entry of sv.
-        # Reference the coupling vector types so that Warp resolves the annotations above
-        _ci = CoupledRowsIndex()
-        _cv = CoupledRowsVector()
         pv = ThreadRowsVector()
         for i in range(wp.static(rows_per_thread)):
             pv[i] = p_rowv[i] * vv[i]
@@ -505,7 +508,9 @@ def make_fused_cr_kernel(max_rows: int, max_cols: int, max_blocks: int, block_di
                     out[i] += c_coef1[i] * sv[c1 // _block_dim, c1 % _block_dim]
         return out
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def fused_cr_kernel(
         # Problem dims / offsets:
         ncts: wp.array[wp.int32],

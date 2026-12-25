@@ -6,6 +6,8 @@
 None of these are in the PR gate; run them with e.g. ``uvx --with virtualenv asv run --launch-method spawn --bench bench_steel``.
 """
 
+import math
+
 import numpy as np
 import warp as wp
 from asv_runner.benchmarks.mark import SkipNotImplemented, skip_benchmark_if
@@ -124,6 +126,207 @@ class SteelFrictionPatches:
     def teardown(self, tiles, friction):
         if self.scene is not None:
             self.scene.check_finite()
+
+
+class SteelLargeWorld:
+    """Twenty captured collision and solve steps with one driven hinge and vertical sphere columns."""
+
+    params = [[4096, 8192], [1, 4], ["sap", "tree"]]
+    param_names = ["bodies", "layers", "broad_phase"]
+    number = 1
+    rounds = 2
+    repeat = 7
+    warmup_time = 0
+    timeout = 600
+    graph = None
+
+    def setup(self, bodies, layers, broad_phase):
+        import newton  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        if getattr(self, "_key", None) == (bodies, layers, broad_phase):
+            return
+        builder = newton.ModelBuilder()
+        anchor = wp.transform(wp.vec3(-1.0, 0.0, 1.0), wp.quat_identity())
+        link = builder.add_link(xform=anchor)
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(-1, link, parent_xform=anchor, target_ke=50.0, target_kd=2.0)
+        builder.add_articulation([joint])
+        for i in range(bodies):
+            center = wp.vec3(0.6 * (i % 128), 0.6 * (i // (128 * layers)), 0.1 + 0.2 * ((i // 128) % layers))
+            builder.add_shape_sphere(builder.add_body(xform=wp.transform(center, wp.quat_identity())), radius=0.1)
+        builder.add_ground_plane()
+        m = builder.finalize(device="cuda:0")
+        m.rigid_contact_max = 2 * bodies
+        self.solver = newton.solvers.SolverSteel(
+            m,
+            contact_hertz=80.0,
+            friction_anchor_beta=0.0,
+            iterations=12,
+            velocity_iterations=0,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            articulation_constraint_max=32,
+            propagation_constraint_max=12 * bodies,
+        )
+        self.pipeline = newton.CollisionPipeline(
+            m,
+            broad_phase=broad_phase,
+            shape_pairs_max=4 * bodies,
+            contact_matching="latest",
+            rigid_contact_max=2 * bodies,
+        )
+        self.contacts = self.pipeline.contacts()
+        self.control = m.control()
+        self.states = m.state(), m.state()
+        self._step_pair()
+        with wp.ScopedCapture(device=m.device) as capture:
+            self._step_pair()
+        self.graph = capture.graph
+        wp.capture_launch(self.graph)
+        wp.synchronize_device(m.device)
+        self._key = bodies, layers, broad_phase
+
+    def _step_pair(self):
+        for a, b in (self.states, self.states[::-1]):
+            self.pipeline.collide(a, self.contacts)
+            self.solver.step(a, b, self.control, self.contacts, 1.0 / 240.0)
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def time_simulate(self, bodies, layers, broad_phase):
+        for _ in range(10):
+            wp.capture_launch(self.graph)
+        wp.synchronize_device(self.solver.model.device)
+
+    def teardown(self, bodies, layers, broad_phase):
+        if self.graph is None:
+            return
+        self.solver.check_constraint_capacity()
+        heights = self.states[0].body_q.numpy()[1:, 2]
+        expected = 0.1 + 0.2 * ((np.arange(bodies) // 128) % layers)
+        if not np.allclose(heights, expected, rtol=0.0, atol=0.002):
+            raise RuntimeError("Large-world sphere height error exceeds 2 mm")
+
+
+class SteelContactPlatforms:
+    """Solve one fixed impact sample with 16 box pairs per platform, seven beyond the split prefix."""
+
+    params = [["contact", "compact", "split"]]
+    param_names = ["order"]
+    timeout = 600
+
+    def setup(self, order):
+        import newton  # noqa: PLC0415
+        from newton.tests.steel._fixtures import split_platforms  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        m = split_platforms(0.199)
+        m.rigid_contact_max = 32768
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=m.rigid_contact_max)
+        self.a, self.z, self.contacts = m.state(), m.state(), pipe.contacts()
+        pipe.collide(self.a, self.contacts)
+        self.solver = newton.solvers.SolverSteel(
+            m,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            propagation_constraint_max=131072,
+            propagation_grouped_pairs=True,
+            articulation_constraint_max=32,
+            propagation_color_order=order,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            iterations=12,
+            friction_anchor_beta=0.0,
+        )
+        self.solver.step(self.a, self.z, None, self.contacts, 1.0 / 120)
+        with wp.ScopedCapture(device=m.device) as capture:
+            self.solver.step(self.a, self.z, None, self.contacts, 1.0 / 120)
+        self.graph = capture.graph
+        wp.capture_launch(self.graph)
+        self.solver.check_constraint_capacity()
+        tail = self.solver._split_tail
+        grid = self.solver._grid_coloring
+        compact = self.solver._compact_color_limit is not None
+        if (
+            grid is None
+            or not grid.group_pairs
+            or compact == (order == "contact")
+            or (tail is not None) != (order == "split")
+        ):
+            raise RuntimeError("Expected grouped contact schedule was not selected")
+        if tail is not None and not np.all(tail.degree.numpy()[::17] == 7):
+            raise RuntimeError("Expected seven split pairs per platform")
+        if not np.all(self.z.body_qd.numpy()[::17, 2] < 0.0):
+            raise RuntimeError("Missing downward platform response")
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def time_solve(self, order):
+        wp.capture_launch(self.graph)
+        wp.synchronize_device(self.solver.model.device)
+
+
+class SteelPlankTower:
+    """Measure lateral drift of 40 pinwheel layers without sleeping hiding slow motion."""
+
+    params = [["sticky", "latest"], [False, True]]
+    param_names = ["contact_matching", "temporal_iterations"]
+    timeout = 600
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def track_max_plank_drift(self, contact_matching, temporal_iterations):
+        import newton  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        cfg = builder.ShapeConfig(density=1000.0, gap=0.002)
+        # Four 30 x 2 x 6 cm planks meet end to side. Rotate alternate layers by 45 degrees.
+        for layer in range(40):
+            for side in range(4):
+                yaw = (layer % 2) * math.pi / 4 + side * math.pi / 2
+                x = -0.01 * math.cos(yaw) + 0.15 * math.sin(yaw)
+                y = -0.01 * math.sin(yaw) - 0.15 * math.cos(yaw)
+                rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw)
+                plank = builder.add_body(xform=wp.transform(wp.vec3(x, y, 0.03 + layer * 0.06), rotation))
+                builder.add_shape_box(plank, hx=0.15, hy=0.01, hz=0.03, cfg=cfg)
+        model = builder.finalize(device="cuda:0")
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="sap", contact_matching=contact_matching, shape_pairs_max=20000, rigid_contact_max=20000
+        )
+        solver = newton.solvers.SolverSteel(
+            model,
+            substeps=6,
+            update_mass_matrix_interval=6,
+            iterations=8,
+            velocity_iterations=1,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            contact_hertz=240.0,
+            temporal_iterations=temporal_iterations,
+            contact_warmstart=True,
+            propagation_constraint_max=60000,
+        )
+        contacts = pipeline.contacts()
+        a, b = model.state(), model.state()
+        control = model.control()
+        initial = a.body_q.numpy()[:, :2].copy()
+        with wp.ScopedCapture(device=model.device) as capture:
+            for source, dest in ((a, b), (b, a)):
+                pipeline.collide(source, contacts, dt=1.0 / 120.0)
+                solver.step(source, dest, control, contacts, 1.0 / 120.0)
+
+        # Sample the worst plank every second for ten seconds, including any recovered drift.
+        worst = 0.0
+        for _ in range(10):
+            for _ in range(60):
+                wp.capture_launch(capture.graph)
+            solver.check_constraint_capacity()
+            poses = a.body_q.numpy()
+            if not np.isfinite(poses).all() or contacts.rigid_contact_count.numpy()[0] >= contacts.rigid_contact_max:
+                raise RuntimeError("Invalid tower state or exhausted contact capacity")
+            worst = max(worst, float(np.linalg.norm(poses[:, :2] - initial, axis=1).max()))
+        return 1000.0 * worst
+
+    track_max_plank_drift.unit = "mm"
 
 
 class SteelFrictionPatchBuild:
@@ -352,6 +555,8 @@ if __name__ == "__main__":
     from newton.utils import run_benchmark
 
     benchmark_list = {
+        "SteelLargeWorld": SteelLargeWorld,
+        "SteelContactPlatforms": SteelContactPlatforms,
         "SteelFrictionPatches": SteelFrictionPatches,
         "SteelFrictionPatchBuild": SteelFrictionPatchBuild,
         "SteelFrictionPair": SteelFrictionPair,

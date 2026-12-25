@@ -595,6 +595,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
         if model.tendon_count:
             raise ValueError("SolverCoupled does not yet support partitioning tendon routes; use XPBD or VBD directly")
+        if model.rod_material_count:
+            raise ValueError(f"{type(self).__name__} does not yet support shared rod materials; use SolverVBD directly")
 
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
@@ -818,7 +820,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     body_dynamics_disabled_indices = wp.array(body_dynamics_disabled, dtype=int, device=device)
                     view.disable_body_dynamics(body_dynamics_disabled_indices)
                 if proxy_body_keep:
-                    view.mark_proxy_bodies(wp.array(sorted(proxy_body_keep), dtype=int, device=device))
+                    self._mark_view_proxy_bodies(view, wp.array(sorted(proxy_body_keep), dtype=int, device=device))
 
             if any_particle_owner:
                 proxy_particle_keep = self._entry_proxy_particle_keep_indices(cfg.name)
@@ -1828,7 +1830,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for frequency, count in model.custom_frequency_counts.items():
             rows = selected[frequency]
             world = None
-            for attribute in projections_by_frequency.get(frequency, ()):
+            # Order by the declared world attribute ``<frequency>_world`` before other world references.
+            owner_name = f"{frequency}_world"
+            for attribute in sorted(
+                projections_by_frequency.get(frequency, ()), key=lambda attribute: attribute.name != owner_name
+            ):
                 if attribute.references != model.AttributeFrequency.WORLD:
                     continue
                 value = self._model_attribute_value(attribute.name)
@@ -2619,8 +2625,16 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     def _sync_custom_frequency_namespace_metadata(self, view: ModelView) -> None:
         overrides = object.__getattribute__(view, "_overrides")
+        builtin_counts = set(self.model._ATTRIBUTE_FREQUENCY_COUNT_ATTRS.values())
         for frequency, count in view.custom_frequency_counts.items():
             if ":" not in frequency:
+                # World frequencies without a namespace publish an integer count on the model
+                # itself. Built-in counts such as ``curve_count`` are compacted separately, and
+                # custom arrays that happen to share the name are projected like other attributes.
+                name = f"{frequency}_count"
+                parent_count = getattr(self.model, name, None)
+                if name not in builtin_counts and isinstance(parent_count, int) and not isinstance(parent_count, bool):
+                    setattr(view, name, int(count))
                 continue
             namespace_name, frequency_name = frequency.split(":", 1)
             namespace = overrides.get(namespace_name)
@@ -3540,7 +3554,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         substep_dt = dt / float(entry.substeps)
         if entry.state_tmp is None:
             raise RuntimeError(f"SolverCoupled.Entry {entry.name!r} is missing a substep scratch state")
+        # Solvers write only the rows they own, so both ping-pong states start from the step input.
         _copy_same_view_state(entry.state_0, entry.state_1)
+        _copy_same_view_state(entry.state_0, entry.state_tmp)
         state_in = entry.state_1
         state_out = entry.state_tmp
         for substep in range(entry.substeps):
@@ -3834,7 +3850,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
             if flags & int(ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES):
                 self._refresh_body_inertial_view_overrides(entry)
-                entry.view.mark_proxy_bodies(entry.proxy_body_local_indices)
+            if flags & int(
+                ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES | ModelFlags.MODEL_PROPERTIES
+            ):
+                self._mark_view_proxy_bodies(entry.view, entry.proxy_body_local_indices)
 
             if flags & int(
                 ModelFlags.JOINT_PROPERTIES | ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES
@@ -3885,6 +3904,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
             model_frequency.ATTACHMENT_PARTICLE_BODY: ModelFlags.CONSTRAINT_PROPERTIES,
         }
         return bool(flags & int(frequency_flags.get(attribute.frequency, 0)))
+
+    def _mark_view_proxy_bodies(self, view: ModelView, body_indices: wp.array[int]) -> None:
+        """Mark proxy bodies in an entry view."""
+        view.mark_proxy_bodies(body_indices)
 
     def _refresh_body_inertial_view_overrides(self, entry: SolverEntry) -> None:
         """Refresh base ownership masks derived from parent body inertia."""

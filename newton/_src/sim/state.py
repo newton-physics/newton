@@ -74,15 +74,20 @@ class State:
         ``state_in`` and never writes it, so forces written once persist across substeps until the caller
         clears them."""
 
-        self.tendon_segment_rest_length: wp.array[float] | None = None
-        """Material rest lengths [m], shape (tendon_segment_count,). Initialized on the first solver step."""
+        self.tendon_segment_material_length: wp.array[float] | None = None
+        """Current unstretched material length [m] in each segment, shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_l_local: wp.array[wp.vec3] | None = None
         """Previous left tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_r_local: wp.array[wp.vec3] | None = None
         """Previous right tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_guide_active: wp.array[wp.bool] | None = None
         """Accepted routing activity, shape (tendon_guide_count,). Initialized on the first solver step."""
+        self.tendon_guide_wrap_angle: wp.array[float] | None = None
+        """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
+        self._tendon_wrap_material_prefix: wp.array[wp.float64] | None = None
+        self._tendon_wrap_layout = ""
+        self._tendon_wrap_split_count: wp.array[wp.int32] | None = None
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None
         # First rejected accepted-pose material solve: (status, component segment).
@@ -166,6 +171,8 @@ class State:
         from .model import Model  # noqa: PLC0415
 
         # Top-level array attributes.
+        if self._tendon_wrap_layout != other._tendon_wrap_layout:
+            raise ValueError("Cannot copy tendon state between different elastic wrap layouts")
         _copy_arrays(self, other)
 
         # Discover all AttributeNamespace containers on either state and

@@ -763,7 +763,28 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             setattr(target_obj, f"_{attr_name.removeprefix('_')}", source_value)
             continue
 
-        if attr_name.startswith("_"):
+        # A restored model needs its packed wrap layout to allocate compatible tendon states.
+        if attr_name.startswith("_") and not (
+            target_is_model
+            and attr_name
+            in {
+                "_tendon_wrap_auto",
+                "_tendon_wrap_log_split_ratio",
+                "_tendon_wrap_capacity",
+                "_tendon_wrap_boundary_count",
+                "_tendon_wrap_layout",
+            }
+        ):
+            continue
+
+        if (
+            target_is_model
+            and attr_name == "shape_source_ptr"
+            and isinstance(source_value, wp.array)
+            and source_value.dtype is wp.uint64
+        ):
+            # Older recordings stored geometry source IDs in wp.uint64 arrays.
+            target_obj.shape_source_ptr = source_value.view(wp.handle)
             continue
 
         target_value = getattr(target_obj, attr_name, _MISSING)

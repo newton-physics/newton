@@ -97,6 +97,27 @@ def integrate_particles(
     v_new[tid] = v1
 
 
+@wp.kernel
+def predict_kinematic_particle_velocities(
+    x: wp.array[wp.vec3],
+    v: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    target_q: wp.array[wp.vec3],
+    v_out: wp.array[wp.vec3],
+):
+    """Copy ``v`` and give kinematic particles the velocity :func:`integrate_particles` imposes this step."""
+    tid = wp.tid()
+    if particle_is_kinematic(particle_flags[tid]):
+        x0 = x[tid]
+        x1 = x0
+        if target_q:
+            x1 = target_q[tid]
+        v_out[tid] = (x1 - x0) / dt
+    else:
+        v_out[tid] = v[tid]
+
+
 @wp.func
 def integrate_rigid_body(
     q: wp.transform,
@@ -224,6 +245,27 @@ def _update_effective_inv_mass_inertia(
         eff_inv_inertia[tid] = model_inv_inertia[tid]
 
 
+@wp.kernel(enable_backward=False)
+def _summarize_body_gravity_scale_kernel(
+    body_gravity_scale: wp.array[wp.float32],
+    body_inv_mass: wp.array[float],
+    body_flags: wp.array[wp.int32],
+    summary: wp.array[wp.int32],
+):
+    """Flag non-finite scales, scales other than 1, and those on dynamic and on kinematic bodies with mass."""
+    body = wp.tid()
+    scale = body_gravity_scale[body]
+    if not wp.isfinite(scale):
+        wp.atomic_max(summary, 0, 1)
+    if scale != 1.0:
+        wp.atomic_max(summary, 1, 1)
+        if body_inv_mass[body] > 0.0:
+            if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
+                wp.atomic_max(summary, 3, 1)
+            else:
+                wp.atomic_max(summary, 2, 1)
+
+
 @dataclass(frozen=True)
 class _ObservableField:
     """Immutable allocation metadata stored on a dataclass field."""
@@ -346,6 +388,9 @@ class SolverBase:
 
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
+
+        SOLVER_ITERATIONS = "solver_iterations"
+        """Per-world iteration count of the most recent step; see :ref:`solver_iterations_observable`."""
 
         TENDON_SEGMENT_TENSION = "tendon_segment_tension"
         """Total transmitted axial tension [N], including damping; zero under compression."""
@@ -490,6 +535,17 @@ class SolverBase:
         :ref:`solver_residual_observable`.
         """
 
+        solver_iterations: wp.array[wp.int32] | None = field(  # noqa: RUF009
+            dtype=wp.int32, frequency=Model.AttributeFrequency.WORLD
+        )
+        """Per-world iteration count of the latest step, shape ``(world_count + 1,)``.
+
+        The final entry is global world ``-1``, as in per-world reset masks.
+        Counts the iterations of the solver's main iterative loop; each solver
+        documents what one iteration is, so counts are comparable only within
+        one solver configuration. See :ref:`solver_iterations_observable`.
+        """
+
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
         _solver: SolverBase | None = dataclass_field(default=None, init=False, repr=False)
         # Contacts whose layout each contact-indexed array follows, keyed by kind.
@@ -602,10 +658,6 @@ class SolverBase:
                 if declarations[kind][1].frequency in _CONTACT_FREQUENCIES
             }
 
-        def _has_contact_observables(self) -> bool:
-            """Identify containers that request contact-indexed arrays."""
-            return bool(self._contact_fields())
-
         def contacts_for_kind(self, kind: str) -> Contacts | None:
             """Return the contacts the array of ``kind`` was last produced with.
 
@@ -687,7 +739,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` opts in; passing
+    :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverSteel` and
+    :class:`~newton.solvers.SolverKamino` opt in. Passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
@@ -724,8 +777,14 @@ class SolverBase:
                 slots retain their defaults.
         """
         self.model = model
+        self._particle_qd_force_work: wp.array[wp.vec3] | None = None
         self._module_options: dict[Any, dict[str, Any]] = {}
         self._applied_module_options_revision = -1
+        # Whether some body has a scale other than 1, and whether some kinematic body with mass has one, at the
+        # last check; True until the first check.
+        self._body_gravity_scale_nonunit = True
+        self._body_gravity_scale_kinematic_nonunit = True
+        self._body_gravity_scale_summary: wp.array[wp.int32] | None = None
 
         if collision_pipeline is not None and not self.supports_collision_pipeline:
             raise ValueError(
@@ -1108,6 +1167,50 @@ class SolverBase:
         """
         return self.model.device
 
+    def _notify_body_gravity_scale(self, flags: ModelFlags | int) -> None:
+        """In a solver that does not apply :attr:`~newton.Model.body_gravity_scale`, check it after a notification
+        that can change it or the bodies it applies to; see :meth:`_validate_body_gravity_scale`."""
+        # Mass can make a massless scaled body dynamic, and body flags a kinematic one.
+        if (
+            flags & ModelFlags.MODEL_PROPERTIES
+            or (flags & ModelFlags.BODY_INERTIAL_PROPERTIES and self._body_gravity_scale_nonunit)
+            or (flags & ModelFlags.BODY_PROPERTIES and self._body_gravity_scale_kinematic_nonunit)
+        ):
+            self._validate_body_gravity_scale(applies_scale=False)
+
+    def _validate_body_gravity_scale(self, *, applies_scale: bool, reason: str = "") -> None:
+        """Reject non-finite :attr:`~newton.Model.body_gravity_scale` values, and values other than 1 on
+        dynamic bodies unless the solver applies them.
+
+        Reads a summary of the scales back to the host, so it is skipped during CUDA graph capture.
+        """
+        model = self.model
+        scale = model.body_gravity_scale
+        if scale is None or scale.shape[0] == 0 or model.device.is_capturing:
+            return
+        if self._body_gravity_scale_summary is None:
+            self._body_gravity_scale_summary = wp.empty(4, dtype=wp.int32, device=model.device)
+        summary = self._body_gravity_scale_summary
+        summary.zero_()
+        wp.launch(
+            _summarize_body_gravity_scale_kernel,
+            dim=scale.shape[0],
+            inputs=[scale, model.body_inv_mass, model.body_flags],
+            outputs=[summary],
+            device=model.device,
+        )
+        nonfinite, nonunit, dynamic_nonunit, kinematic_nonunit = (bool(value) for value in summary.numpy())
+        self._body_gravity_scale_nonunit = nonunit
+        self._body_gravity_scale_kinematic_nonunit = kinematic_nonunit
+        if nonfinite:
+            values = scale.numpy()
+            body = int(np.flatnonzero(~np.isfinite(values))[0])
+            raise ValueError(f"Model.body_gravity_scale of body {body} must be finite, got {values[body]}")
+        if dynamic_nonunit and not applies_scale:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support Model.body_gravity_scale values other than 1{reason}"
+            )
+
     def _init_kinematic_state(self):
         """Allocate and populate effective inverse mass/inertia arrays."""
         model = self.model
@@ -1229,6 +1332,61 @@ class SolverBase:
                 outputs=[state_out.particle_q, state_out.particle_qd],
                 device=model.device,
             )
+
+    def _allocate_particle_qd_force_work(self) -> None:
+        """Allocate the non-differentiable :meth:`_particle_force_state` buffer up front.
+
+        Solvers that use :meth:`_particle_force_state` call this from ``__init__`` so that graph
+        capture never has to allocate it, like their other non-differentiable work buffers.
+        """
+        model = self.model
+        if model.particle_count:
+            self._particle_qd_force_work = wp.empty(model.particle_count, dtype=wp.vec3, device=model.device)
+
+    def _particle_force_state(self, state_in: State, control: Control | None, dt: float) -> State:
+        """Return the state that explicit particle force kernels should read.
+
+        :meth:`integrate_particles` moves kinematic particles to
+        :attr:`Control.particle_target_q <newton.Control.particle_target_q>` with velocity
+        ``(target - x) / dt``, or holds them with zero velocity. Velocity-dependent forces evaluated
+        from ``state_in.particle_qd`` would see the previous step's velocity of such a particle, so
+        its neighbors would feel its damping one step late. This returns a shallow copy of
+        ``state_in`` whose ``particle_qd`` is a solver-owned buffer holding that imposed velocity
+        for kinematic particles and ``state_in.particle_qd`` for all others; ``state_in`` itself is
+        not modified.
+
+        Args:
+            state_in: The input state of the step.
+            control: The control of the step, providing kinematic particle targets.
+            dt: The time step [s].
+
+        Returns:
+            A state to pass to the particle force kernels, or ``state_in`` when the model has no
+            particles.
+        """
+        model = self.model
+        if not model.particle_count or state_in.particle_qd is None or model.particle_flags is None:
+            return state_in
+        requires_grad = state_in.requires_grad
+        particle_qd = None if requires_grad else self._particle_qd_force_work
+        if particle_qd is None or particle_qd.shape[0] != model.particle_count:
+            # Differentiable steps use a new buffer that the tape keeps alive for the adjoint.
+            particle_qd = wp.empty(
+                model.particle_count, dtype=wp.vec3, device=model.device, requires_grad=requires_grad
+            )
+            if not requires_grad:
+                self._particle_qd_force_work = particle_qd
+        target_q = None if control is None else control.particle_target_q
+        wp.launch(
+            kernel=predict_kinematic_particle_velocities,
+            dim=model.particle_count,
+            inputs=[state_in.particle_q, state_in.particle_qd, model.particle_flags, dt, target_q],
+            outputs=[particle_qd],
+            device=model.device,
+        )
+        force_state = copy(state_in)
+        force_state.particle_qd = particle_qd
+        return force_state
 
     def _raise_if_kinematic_particles(self) -> None:
         """Raise ``NotImplementedError`` if any active particle sets :attr:`~newton.ParticleFlags.KINEMATIC`."""
@@ -1371,8 +1529,10 @@ class SolverBase:
         * ``ModelFlags.JOINT_DOF_PROPERTIES``: Full joint DOF update, including
           force, armature, and reference-pose properties (legacy behavior).
         * ``ModelFlags.JOINT_DOF_FORCE_PROPERTIES``: Joint friction, damping,
-          target gains/modes, effort limits, passive stiffness, or limit
-          coefficients/bounds have changed.
+          target gains/modes, effort limits, passive stiffness, limit
+          coefficients/bounds, or rod material coefficients and bindings have
+          changed. VBD preserves the input State's relaxation history.
+          See :ref:`vbd-cable-relaxation` for stress-free initialization.
         * ``ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES``: Joint armature has changed.
         * ``ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES``: Joint reference poses
           or spring references have changed, including Rod rest rotations in
@@ -1390,7 +1550,7 @@ class SolverBase:
           :class:`~newton.solvers.SolverVBD`'s body radii for rigid-soft
           contact truncation.
         * ``ModelFlags.MODEL_PROPERTIES``: Model global properties (e.g.,
-          gravity) have changed.
+          gravity) or rigid-body gravity scales have changed.
         * ``ModelFlags.CONSTRAINT_PROPERTIES``: Constraint definitions,
           coefficients, or enable flags have changed.
         * ``ModelFlags.TENDON_PROPERTIES``: Tendon stiffness or related tendon
@@ -1470,10 +1630,9 @@ class SolverBase:
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
         """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`
-        and :class:`~newton.solvers.SolverKamino`, implement this method. Request
-        :attr:`ObservableKind.CONTACT_F` using :meth:`observables` and pass the resulting
-        container to :meth:`step` to obtain contact forces.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`,
+        implement this method. Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
+        and pass the resulting container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.

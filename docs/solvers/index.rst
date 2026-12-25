@@ -41,12 +41,14 @@ method details. For symptom-driven diagnosis and parameter tuning, start with
 Choosing a Solver
 -----------------
 
-MuJoCo, Kamino, VBD, and Steel currently have dedicated backend guides:
+MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
 
 - :doc:`MuJoCo <mujoco>` — generalized-coordinate rigid-body simulation and
   MuJoCo or MJCF workflows.
 - :doc:`Kamino <kamino>` — constrained rigid mechanisms with kinematic loops
   and hard frictional contacts; experimental.
+- :doc:`Style3D <style3d>` — cloth and articulated rigid bodies with two-way
+  particle-shape contact coupling.
 - :doc:`VBD <vbd>` — unified simulation of cloth, soft bodies, and rigid
   bodies in a single VBD-based solver; experimental.
 - :doc:`Steel <steel>`: Skild AI's generalized-coordinate rigid-body solver,
@@ -101,7 +103,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - ❌
+     - ✅ :sup:`3`
    * - :class:`~newton.solvers.SolverKamino`
      - Semi-implicit: Euler, Moreau-Jean
      - ✅ maximal coordinates
@@ -110,7 +112,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - ❌
+     - 🟨 :ref:`See backend support <kamino-determinism>`
    * - :class:`~newton.solvers.SolverMuJoCo`
      - Explicit, Semi-implicit, Implicit-in-velocity
      - ✅ :sup:`1`
@@ -119,7 +121,7 @@ Supported Features
      - ✅ :sup:`4`
      - ✅ :sup:`4`
      - ❌
-     - 🟨 CPU only
+     - 🟨 CPU; partial on GPU
    * - :class:`~newton.solvers.SolverSemiImplicit`
      - Semi-implicit
      - ✅
@@ -140,13 +142,13 @@ Supported Features
      - ✅
    * - :class:`~newton.solvers.SolverStyle3D`
      - Implicit
-     - ❌
-     - ❌
+     - ✅ affine body dynamics
+     - 🟨 :ref:`limited joint support <Joint feature support>`
      - ✅
      - ✅
      - ❌
      - ❌
-     - ❌
+     - ✅
    * - :class:`~newton.solvers.SolverVBD`
      - Implicit
      - ✅
@@ -171,7 +173,9 @@ Supported Features
 | :sup:`2` ``basic`` means Newton includes several examples that use these solvers in diffsim workflows,
   see :ref:`Differentiability` for further details.
 | :sup:`3` Run-to-run determinism with ``deterministic=wp.DeterministicMode.RUN_TO_RUN``
-  (MuJoCo's CPU backend is deterministic regardless of that argument);
+  (MuJoCo's CPU backend is deterministic regardless of that argument; MuJoCo Warp
+  selects its deterministic kernels but does not guarantee bitwise determinism for
+  every model, see :ref:`mujoco-determinism`);
   see :doc:`/concepts/determinism` for limitations and performance trade-offs.
 | :sup:`4` Simulated as MuJoCo flexes; particles that belong to no spring,
   triangle, or tetrahedron are not simulated. See :ref:`mujoco-flexes`.
@@ -217,8 +221,12 @@ formulation.
   API design.
 - ``ke`` / ``kd``: :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`,
-  :class:`~newton.solvers.SolverMuJoCo`, and
-  :class:`~newton.solvers.SolverVBD`. :class:`~newton.solvers.SolverSteel`
+  :class:`~newton.solvers.SolverMuJoCo`,
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts), and
+  :class:`~newton.solvers.SolverVBD`. :class:`~newton.solvers.SolverKamino`
+  PADMM/SCC uses the arithmetic mean of the two shapes for contacts without
+  a per-contact stiffness when ``config.constraints.contact_compliance=True``.
+  :class:`~newton.solvers.SolverSteel`
   and :class:`~newton.solvers.SolverKamino` also use ``kd / ke`` when
   :ref:`hydroelastic damping <hydroelastic-contact-damping>` is enabled with
   ``HydroelasticSDF.Config(generate_damping=True)``; ``kh``
@@ -229,7 +237,8 @@ formulation.
 - ``kf`` / ``ka``: :class:`~newton.solvers.SolverFeatherstone` and
   :class:`~newton.solvers.SolverSemiImplicit`; ``kf`` is also used by
   :class:`~newton.solvers.SolverMuJoCo`
-  (see :ref:`mujoco-contact-friction-solreffriction`).
+  (see :ref:`mujoco-contact-friction-solreffriction`) and
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts).
 - ``restitution``: :class:`~newton.solvers.SolverSteel` (arithmetic mean of
   the two shapes, for contacts closing faster than ``restitution_velocity_threshold``
   at the start of the step, unless ``enable_restitution=False``),
@@ -244,7 +253,8 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, and :class:`~newton.solvers.SolverKamino`
   with the LOX backend (torsional and rolling friction share its elliptic
   friction budget). Other solvers apply sliding friction only, and warn if they
-  solve rigid contacts. :class:`~newton.solvers.SolverSteel` provides
+  solve rigid contacts, except :class:`~newton.solvers.SolverStyle3D`, which
+  does not warn. :class:`~newton.solvers.SolverSteel` provides
   experimental torsion on shapes whose mode enables torsional friction and that also set
   ``steel:min_torsional_patch_radius``, and experimental torsional and rolling
   friction on the contacts of free bodies.
@@ -258,9 +268,11 @@ formulation.
   supports a separate static coefficient through :ref:`Material pair friction`.
 - ``kh``: consumed by hydroelastic contact generation for Newton-generated
   contacts used by :class:`~newton.solvers.SolverFeatherstone`,
-  :class:`~newton.solvers.SolverSemiImplicit`, and
-  :class:`~newton.solvers.SolverMuJoCo` when ``use_mujoco_contacts=False``. See
-  :ref:`Hydroelastic Contacts`.
+  :class:`~newton.solvers.SolverSemiImplicit`,
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts),
+  :class:`~newton.solvers.SolverMuJoCo` when ``use_mujoco_contacts=False``, and
+  :class:`~newton.solvers.SolverSteel` and :class:`~newton.solvers.SolverKamino`
+  with the contact compliance options above. See :ref:`Hydroelastic Contacts`.
 
 .. _Joint feature support:
 
@@ -277,7 +289,9 @@ The maximal-coordinate solvers (:class:`~newton.solvers.SolverSemiImplicit`,
 enforce joints as pairwise body constraints but do not use the articulation kinematic-tree structure.
 :class:`~newton.solvers.SolverVBD` supports a subset of joint types through maximal-coordinate
 constraints, using a compliant augmented-Lagrangian (ALM) formulation.
-:class:`~newton.solvers.SolverStyle3D` and :class:`~newton.solvers.SolverImplicitMPM` do not support joints.
+:class:`~newton.solvers.SolverStyle3D` solves :ref:`joints in affine body coordinates <style3d-joints>`
+when affine body dynamics are enabled.
+:class:`~newton.solvers.SolverImplicitMPM` does not support joints.
 
 **Joint types**
 
@@ -294,7 +308,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - PRISMATIC
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -310,7 +326,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - |yes|
    * - BALL
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -326,7 +344,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - |yes|
    * - FREE
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -342,6 +362,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |no|
      - |no|
+     - |yes|
    * - D6
      - |yes|
      - |yes|
@@ -350,6 +371,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes| :sup:`3`
+     - |yes|
    * - ROD
      - |no|
      - |no|
@@ -358,6 +380,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |yes|
      - |yes| :sup:`4`
+     - |no|
 
 | :sup:`1` DISTANCE joints are treated as FREE (no distance constraint enforcement).
 | :sup:`2` With ``enable_joint_limits=True``, distance limits are enforced on a DISTANCE joint that roots its
@@ -382,6 +405,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - :attr:`~newton.Model.joint_enabled`
      - |no|
      - |no| :sup:`8`
@@ -390,6 +414,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |yes|
      - |no|
+     - |yes|
    * - :attr:`~newton.Model.joint_armature`
      - |yes|
      - |yes|
@@ -398,12 +423,14 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Model.joint_stiffness` / :attr:`~newton.Model.joint_rest_q`
      - REVOLUTE, PRISMATIC, D6
      - REVOLUTE, PRISMATIC, D6
      - REVOLUTE, PRISMATIC, D6
      - |no|
      - Scalar joints and isotropic BALL springs
+     - ROD ``joint_rest_q`` only
      - ROD ``joint_rest_q`` only
      - |no|
    * - :attr:`~newton.Model.joint_friction`
@@ -414,6 +441,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - |no|
    * - :attr:`~newton.Model.joint_limit_lower` / :attr:`~newton.Model.joint_limit_upper`
      - |yes|
      - |yes| :sup:`10`
@@ -422,6 +450,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6, DISTANCE
    * - :attr:`~newton.Model.joint_limit_ke` / :attr:`~newton.Model.joint_limit_kd`
      - |yes|
      - |no|
@@ -429,6 +458,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |yes|
      - |yes| :sup:`7`
+     - |yes| :sup:`16`
      - |no|
    * - :attr:`~newton.Model.joint_effort_limit`
      - |no|
@@ -438,6 +468,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - Target feedback only
    * - :attr:`~newton.Model.joint_velocity_limit`
      - |no|
      - |yes| :sup:`12`
@@ -446,13 +477,15 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |no|
      - |no|
+     - |no|
 
 | :sup:`2` Not enforced for BALL joints in SemiImplicit.
 
-SemiImplicit angular springs use principal coordinates in [-pi, pi). Crossing
-that boundary produces a force jump of ``2*pi*stiffness`` and can destabilize
-motion near it. Use Featherstone or MuJoCo for boundary-crossing or multi-turn
-motion; see :ref:`passive-joint-springs` for details.
+SemiImplicit angular springs use the continuous hinge coordinate carried in
+``State.joint_q`` for REVOLUTE and one-axis D6 joints, so crossing the -pi/pi
+boundary does not produce a force jump. After a body-only reset, call
+``solver.reset(state, world_mask)`` to re-anchor winding from the body poses.
+See :ref:`passive-joint-springs` for details.
 
 **Actuation and control**
 
@@ -469,6 +502,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - :attr:`~newton.Model.joint_target_ke` / :attr:`~newton.Model.joint_target_kd`
      - |yes|
      - |yes|
@@ -477,6 +511,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |yes|
      - |yes| :sup:`7`
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Model.joint_target_mode`
      - |no|
      - |no|
@@ -485,6 +520,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |yes|
      - |no|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Control.joint_f` (feedforward forces)
      - |yes|
      - |yes|
@@ -493,6 +529,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |yes|
      - |yes|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
 
 **Constraints**
 
@@ -509,12 +546,14 @@ motion; see :ref:`passive-joint-springs` for details.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - Equality constraints (CONNECT, WELD, JOINT)
      - |no|
      - |yes| :sup:`15`
      - |no|
      - |no|
      - |yes|
+     - |no|
      - |no|
      - |no|
    * - Mimic joints
@@ -525,6 +564,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |yes| :sup:`6`
      - |yes| :sup:`5`
      - |no|
+     - |no|
    * - Particle-body attachments
      - |no|
      - |no|
@@ -532,6 +572,7 @@ motion; see :ref:`passive-joint-springs` for details.
      - |no|
      - |no|
      - |yes| :sup:`14`
+     - |no|
      - |no|
 
 | :sup:`3` Featherstone eliminates follower degrees of freedom from its reduced dynamics and transfers follower forces and inertia to the reference joint.
@@ -541,13 +582,15 @@ motion; see :ref:`passive-joint-springs` for details.
 | :sup:`7` VBD interprets ``joint_target_kd`` and ``joint_limit_kd`` as absolute damping coefficients in physical units.
 | :sup:`8` Steel rejects models with disabled articulation joints instead of ignoring them; a disabled loop-closing joint starts as a released closure.
 | :sup:`9` Steel enforces dry joint friction of PRISMATIC, REVOLUTE, BALL, and D6 DOFs as one bounded constraint row per DOF when constructed with ``enable_joint_friction=True`` on CUDA (off by default, experimental); ``steel:joint_friction_load_coefficient`` adds the load-proportional joint friction of PhysX articulations before PhysX 5.6.
-| :sup:`10` Steel enforces joint limits as hard unilateral constraint rows when constructed with ``enable_joint_limits=True`` (off by default).
+| :sup:`10` Steel enforces joint limits as hard unilateral constraint rows when constructed with ``enable_joint_limits=True`` (off by default; the default warns at construction when a simulated DOF has a finite limit).
 | :sup:`11` Steel clamps the explicit joint drive force to the effort limit. With the default ``drive_mode="augmented"`` the implicit stiffness and damping response is unbounded, so under a large external load the drive reaction can exceed the limit; the PGS drive rows of ``drive_mode="rows"`` bound the complete reaction.
 | :sup:`12` Steel enforces velocity limits of PRISMATIC, REVOLUTE, and D6 DOFs when constructed with ``enable_joint_velocity_limits=True``. With ``drive_mode="rows"``, driven DOFs are clamped at the end of every solver iteration instead of using velocity-limit rows (``fuse_joint_velocity_limits``).
 | :sup:`13` Steel enforces each mimic relationship within one articulation as one bilateral constraint row per follower coordinate; mimics of BALL, FREE, and DISTANCE joints and mimics across articulations are rejected. MuJoCo joint equalities (``model.mujoco.equality_constraint_*`` rows of type ``JOINT``) between two REVOLUTE or PRISMATIC joints of one articulation are enforced the same way, using their constant and linear ``polycoef`` terms. It also enforces loop-closing BALL joints as point constraints, loop-closing REVOLUTE joints as point constraints plus two hinge-axis constraints, and loop-closing FIXED joints as point constraints plus three rotation constraints. The propagation contact response (``articulated_contact_response="propagation"``) rejects loop-closing joints and solves mimic rows iteratively.
 | :sup:`14` See :ref:`Particle-body attachments` for authoring and semantics. Attachments spanning two
   solvers are coupled by :class:`~newton.solvers.experimental.coupled.SolverCoupledADMM` instead.
 | :sup:`15` Steel enforces JOINT equalities between two REVOLUTE or PRISMATIC joints of one articulation, using their constant and linear ``polycoef`` terms, and CONNECT and WELD equalities through the loop joints the MJCF and USD importers convert them to. It rejects any other enabled equality row.
+| :sup:`16` Kamino's PADMM and SCC backends use positive limit gains as implicit spring-dampers when constructed with
+  ``config.constraints.limit_compliance=True`` (off by default); otherwise, and with LOX, limits are hard.
 
 .. _Particle-body attachments:
 

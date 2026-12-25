@@ -97,12 +97,12 @@ def _validate_primitive_sdf_inputs(
 #   filter uses. Default for hydroelastic contact, where contact-force
 #   precision feeds back into the stress integration over the volume.
 #
-# * :func:`texture_sample_sdf_hw` / :func:`texture_sample_sdf_grad_hw` --
+# * :func:`texture_sample_sdf_hw` / :func:`texture_sample_sdf_grad_only_hw` --
 #   ``"hardware"`` path. One ``wp.texture_sample`` for the value, six
 #   centred-difference samples for the gradient. Far fewer texture fetches
 #   per query in principle; routes everything through the GPU's filter unit
 #   (8-bit fixed-point interpolation weights). Used by the mesh-SDF
-#   narrow phase, where the small extra jitter is absorbed by PGS.
+#   edge search. Accepted contacts use float32 interpolation for depth.
 #
 # Paired storage uses two-channel, ``LINEAR``-filtered textures: channel zero
 # stores the sample at X and channel one its +X neighbor. Scalar storage uses
@@ -293,7 +293,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -306,7 +306,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -319,7 +319,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -332,7 +332,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -343,7 +343,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def check_subgrid_occupied_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         threshold: wp.vec2f,
@@ -372,7 +372,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def accumulate_subgrid_linearity_error_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         background_sdf: wp.array[float],
@@ -452,7 +452,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def build_coarse_sdf_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         background_sdf: wp.array[float],
@@ -486,7 +486,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_float32_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -553,7 +553,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_uint16_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -623,7 +623,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_uint8_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -725,19 +725,6 @@ def _apply_subgrid_linearity_kernel(
     if linearity_errors[tid] < error_threshold:
         subgrid_is_linear[tid] = 1
         subgrid_required[tid] = 0
-
-
-@wp.kernel
-def _sample_volume_at_positions_kernel(
-    volume: wp.uint64,
-    positions: wp.array[wp.vec3],
-    out_values: wp.array[float],
-):
-    """Sample NanoVDB volume at world-space positions."""
-    tid = wp.tid()
-    pos = positions[tid]
-    idx = wp.volume_world_to_index(volume, pos)
-    out_values[tid] = wp.volume_sample_f(volume, idx, wp.Volume.LINEAR)
 
 
 # ============================================================================
@@ -848,20 +835,6 @@ def _texture_sdf_cell_radius(sdf: TextureSDFData, point: wp.vec3) -> float:
 
 
 @wp.func
-def _locate_cell_pair(sdf: TextureSDFData, f0: wp.vec3, f1: wp.vec3) -> tuple[_CellLookup, _CellLookup]:
-    """Resolve two cells while sharing a common subgrid-slot lookup."""
-    loc0 = _locate_cell_coords(sdf, f0)
-    loc1 = _locate_cell_coords(sdf, f1)
-    start_slot0 = sdf.subgrid_start_slots[loc0.x_base, loc0.y_base, loc0.z_base]
-    start_slot1 = start_slot0
-    if loc0.x_base != loc1.x_base or loc0.y_base != loc1.y_base or loc0.z_base != loc1.z_base:
-        start_slot1 = sdf.subgrid_start_slots[loc1.x_base, loc1.y_base, loc1.z_base]
-    loc0.start_slot = start_slot0
-    loc1.start_slot = start_slot1
-    return loc0, loc1
-
-
-@wp.func
 def _read_cell_corners(
     sdf: TextureSDFData,
     f: wp.vec3,
@@ -960,6 +933,132 @@ def _trilinear(corners: vec8f, tx: float, ty: float, tz: float) -> float:
     return c0 + (c1 - c0) * tz
 
 
+@wp.struct
+class TextureSDFCellCache:
+    """The fine cell a segment enclosure read last: its index, corner values and weights."""
+
+    cell: wp.vec3i
+    corners: vec8f
+    weights: wp.vec3
+    scale: float
+
+
+@wp.func
+def texture_sdf_cell_cache() -> TextureSDFCellCache:
+    """Return an empty cell cache for :func:`texture_sdf_segment_bounds_cached`."""
+    cache = TextureSDFCellCache()
+    cache.cell = wp.vec3i(-1073741824, -1073741824, -1073741824)
+    return cache
+
+
+@wp.func
+def texture_sdf_segment_bounds_cached(
+    sdf: TextureSDFData, a: wp.vec3, b: wp.vec3, constant_axes: wp.vec3, cache: TextureSDFCellCache
+) -> tuple[wp.vec3, TextureSDFCellCache]:
+    """Enclose the software-interpolated SDF over the segment ``[a, b]``, reusing the cell read last.
+
+    Gives the same enclosure as :func:`texture_sdf_segment_bounds`. A cell's
+    corner values and weights depend only on the cell, so the cell read last
+    is kept in ``cache`` and is not read again. The nested segments of a
+    search mostly stay in one cell.
+
+    A trilinear field attains its extrema over an axis-aligned box at the box
+    corners. The segment's bounding box is intersected with every fine cell it
+    touches (at most two per axis), and each cell is evaluated with its own
+    interpolation, including coarse fallback and quantization. Values are never
+    interpolated across sparse-grid seams.
+
+    For quantized textures the enclosure bounds the interpolation of decoded
+    texels, while :func:`texture_sample_sdf` decodes the interpolated texel.
+    The two can differ by float32 rounding of the decode, a few ulps of the
+    texture's value range, so a sampled value can lie that far outside the
+    enclosure.
+
+    Args:
+        sdf: Texture SDF data.
+        a: Segment start in the SDF's local frame [m].
+        b: Segment end in the SDF's local frame [m].
+        constant_axes: Nonzero entries mark coordinates that are exactly equal
+            along the segment, so their cell-boundary guard can be omitted.
+        cache: The cell read last on this SDF, or :func:`texture_sdf_cell_cache` for none.
+
+    Returns:
+        ``(lower, upper, state)``. ``state`` is 1 for a valid enclosure, 0 when
+        the segment leaves the SDF domain or reads a non-finite value, and 2
+        when the segment spans too many cells and must be subdivided; and the
+        updated cache.
+    """
+    # Check the endpoints themselves: min and max drop a NaN coordinate.
+    if not wp.isfinite(a) or not wp.isfinite(b):
+        return wp.vec3(0.0, 0.0, 0.0), cache
+    lower = wp.min(a, b)
+    upper = wp.max(a, b)
+    if wp.min(lower - sdf.sdf_box_lower) < 0.0 or wp.min(sdf.sdf_box_upper - upper) < 0.0:
+        return wp.vec3(0.0, 0.0, 0.0), cache
+    fl = wp.cw_mul(lower - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    fu = wp.cw_mul(upper - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    # Include both sides of cell boundaries, including float32 coordinate rounding.
+    guard_size = 4.0e-7 * wp.max(1.0, wp.max(wp.max(wp.abs(fl)), wp.max(wp.abs(fu))))
+    guard = wp.vec3(guard_size)
+    for axis in range(3):
+        if constant_axes[axis] != 0.0:
+            guard[axis] = 0.0
+    il = wp.vec3i(
+        int(wp.floor(fl[0] - guard[0])),
+        int(wp.floor(fl[1] - guard[1])),
+        int(wp.floor(fl[2] - guard[2])),
+    )
+    iu = wp.vec3i(
+        int(wp.floor(fu[0] + guard[0])),
+        int(wp.floor(fu[1] + guard[1])),
+        int(wp.floor(fu[2] + guard[2])),
+    )
+    if iu[0] - il[0] > 1 or iu[1] - il[1] > 1 or iu[2] - il[2] > 1:
+        return wp.vec3(0.0, 0.0, 2.0), cache
+    low = float(1.0e30)
+    high = float(-1.0e30)
+    magnitude = float(0.0)
+    for z in range(il[2], iu[2] + 1):
+        for y in range(il[1], iu[1] + 1):
+            for x in range(il[0], iu[0] + 1):
+                center = wp.vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
+                loc = _locate_cell_coords(sdf, center)
+                if x != cache.cell[0] or y != cache.cell[1] or z != cache.cell[2]:
+                    corners, tx, ty, tz, scale = _read_cell_corners(sdf, center)
+                    cache.cell = wp.vec3i(x, y, z)
+                    cache.corners = corners
+                    cache.weights = wp.vec3(tx, ty, tz)
+                    cache.scale = scale
+                corners = cache.corners
+                scale = cache.scale
+                # The lookup clamps cells at the texture domain endpoints.
+                center = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz)
+                cell = wp.vec3(float(loc.ix), float(loc.iy), float(loc.iz))
+                left = wp.max(fl - guard, cell)
+                right = wp.min(fu + guard, cell + wp.vec3(1.0))
+                left = wp.min(wp.max(left, cell), cell + wp.vec3(1.0))
+                right = wp.min(wp.max(right, cell), cell + wp.vec3(1.0))
+                for j in range(8):
+                    q = wp.vec3(left[0], left[1], left[2])
+                    if j & 1:
+                        q[0] = right[0]
+                    if j & 2:
+                        q[1] = right[1]
+                    if j & 4:
+                        q[2] = right[2]
+                    weights = cache.weights + (q - center) * scale
+                    value = _trilinear(corners, weights[0], weights[1], weights[2])
+                    if not wp.isfinite(value) or not wp.isfinite(corners[j]):
+                        return wp.vec3(0.0, 0.0, 0.0), cache
+                    low = wp.min(low, value)
+                    high = wp.max(high, value)
+                    magnitude = wp.max(magnitude, wp.abs(corners[j]))
+    # Float32 software interpolation is not directed interval arithmetic, so
+    # widen the enclosure to cover its rounding.
+    padding = magnitude * 2.0e-6 + 1.0e-12
+    return wp.vec3(low - padding, high + padding, 1.0), cache
+
+
 @wp.func
 def texture_sdf_segment_bounds(sdf: TextureSDFData, a: wp.vec3, b: wp.vec3, constant_axes: wp.vec3) -> wp.vec3:
     """Enclose the software-interpolated SDF over the segment ``[a, b]``.
@@ -988,68 +1087,8 @@ def texture_sdf_segment_bounds(sdf: TextureSDFData, a: wp.vec3, b: wp.vec3, cons
         the segment leaves the SDF domain or reads a non-finite value, and 2
         when the segment spans too many cells and must be subdivided.
     """
-    # Check the endpoints themselves: min and max drop a NaN coordinate.
-    if not wp.isfinite(a) or not wp.isfinite(b):
-        return wp.vec3(0.0, 0.0, 0.0)
-    lower = wp.min(a, b)
-    upper = wp.max(a, b)
-    if wp.min(lower - sdf.sdf_box_lower) < 0.0 or wp.min(sdf.sdf_box_upper - upper) < 0.0:
-        return wp.vec3(0.0, 0.0, 0.0)
-    fl = wp.cw_mul(lower - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    fu = wp.cw_mul(upper - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    # Include both sides of cell boundaries, including float32 coordinate rounding.
-    guard_size = 4.0e-7 * wp.max(1.0, wp.max(wp.max(wp.abs(fl)), wp.max(wp.abs(fu))))
-    guard = wp.vec3(guard_size)
-    for axis in range(3):
-        if constant_axes[axis] != 0.0:
-            guard[axis] = 0.0
-    il = wp.vec3i(
-        int(wp.floor(fl[0] - guard[0])),
-        int(wp.floor(fl[1] - guard[1])),
-        int(wp.floor(fl[2] - guard[2])),
-    )
-    iu = wp.vec3i(
-        int(wp.floor(fu[0] + guard[0])),
-        int(wp.floor(fu[1] + guard[1])),
-        int(wp.floor(fu[2] + guard[2])),
-    )
-    if iu[0] - il[0] > 1 or iu[1] - il[1] > 1 or iu[2] - il[2] > 1:
-        return wp.vec3(0.0, 0.0, 2.0)
-    low = float(1.0e30)
-    high = float(-1.0e30)
-    magnitude = float(0.0)
-    for z in range(il[2], iu[2] + 1):
-        for y in range(il[1], iu[1] + 1):
-            for x in range(il[0], iu[0] + 1):
-                center = wp.vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
-                loc = _locate_cell(sdf, center)
-                corners, tx, ty, tz, scale = _read_cell_corners(sdf, center)
-                # The lookup clamps cells at the texture domain endpoints.
-                center = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz)
-                cell = wp.vec3(float(loc.ix), float(loc.iy), float(loc.iz))
-                left = wp.max(fl - guard, cell)
-                right = wp.min(fu + guard, cell + wp.vec3(1.0))
-                left = wp.min(wp.max(left, cell), cell + wp.vec3(1.0))
-                right = wp.min(wp.max(right, cell), cell + wp.vec3(1.0))
-                for j in range(8):
-                    q = wp.vec3(left[0], left[1], left[2])
-                    if j & 1:
-                        q[0] = right[0]
-                    if j & 2:
-                        q[1] = right[1]
-                    if j & 4:
-                        q[2] = right[2]
-                    weights = wp.vec3(tx, ty, tz) + (q - center) * scale
-                    value = _trilinear(corners, weights[0], weights[1], weights[2])
-                    if not wp.isfinite(value) or not wp.isfinite(corners[j]):
-                        return wp.vec3(0.0, 0.0, 0.0)
-                    low = wp.min(low, value)
-                    high = wp.max(high, value)
-                    magnitude = wp.max(magnitude, wp.abs(corners[j]))
-    # Float32 software interpolation is not directed interval arithmetic, so
-    # widen the enclosure to cover its rounding.
-    padding = magnitude * 2.0e-6 + 1.0e-12
-    return wp.vec3(low - padding, high + padding, 1.0)
+    bounds, _cache = texture_sdf_segment_bounds_cached(sdf, a, b, constant_axes, texture_sdf_cell_cache())
+    return bounds
 
 
 @wp.func
@@ -1581,6 +1620,35 @@ def _texture_read_voxel_corners_scalar(sdf: TextureSDFData, ix: int, iy: int, iz
 
 
 @wp.func
+def _hardware_address(sdf: TextureSDFData, point: wp.vec3) -> tuple[wp.Texture3D, wp.vec3, bool]:
+    """Translate a clamped SDF point into coarse or packed texture coordinates."""
+    cells = wp.vec3(
+        float(sdf.coarse_texture.width - 1),
+        float(sdf.coarse_texture.height - 1),
+        float(sdf.coarse_texture.depth - 1),
+    )
+    f = wp.cw_mul(point - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    f = wp.min(wp.max(f, wp.vec3(0.0)), cells * sdf.subgrid_size_f)
+    # As in _locate_cell_coords, select the subgrid from the integer voxel.
+    voxel = wp.vec3i(f)
+    base = wp.min(wp.vec3i(wp.vec3(voxel) * sdf.fine_to_coarse), wp.vec3i(cells) - wp.vec3i(1))
+    slot = sdf.subgrid_start_slots[base[0], base[1], base[2]]
+    tex = sdf.coarse_texture
+    uvw = f * sdf.fine_to_coarse + wp.vec3(0.5)
+    if slot < SLOT_LINEAR:
+        block = wp.vec3(
+            float(slot & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(10)) & wp.uint32(0x3FF)),
+            float((slot >> wp.uint32(20)) & wp.uint32(0x3FF)),
+        )
+        tex = sdf.subgrid_texture
+        # Fold the integer texel offset and half-texel shift together before
+        # adding the fractional position, preserving a single rounding.
+        uvw = (block * sdf.subgrid_samples_f - wp.vec3(base) * sdf.subgrid_size_f + wp.vec3(0.5)) + f
+    return tex, uvw, slot < SLOT_LINEAR
+
+
+@wp.func
 def _texture_sample_pair(
     texture0: wp.Texture3D,
     uvw0: wp.vec3f,
@@ -1605,67 +1673,8 @@ def _texture_sample_sdf_hw_clamped_pair_variant(
 ) -> wp.vec2f:
     """Sample two already-clamped SDF positions while overlapping texture latency."""
 
-    f0 = wp.cw_mul(clamped0 - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    f1 = wp.cw_mul(clamped1 - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    loc0, loc1 = _locate_cell_pair(sdf, f0, f1)
-
-    texture0 = sdf.coarse_texture
-    texture1 = sdf.coarse_texture
-    uvw0 = wp.vec3f(0.0)
-    uvw1 = wp.vec3f(0.0)
-
-    if loc0.start_slot >= SLOT_LINEAR:
-        cx0 = float(loc0.x_base)
-        cy0 = float(loc0.y_base)
-        cz0 = float(loc0.z_base)
-        coarse_f0 = (
-            wp.vec3(float(loc0.ix) + loc0.tx, float(loc0.iy) + loc0.ty, float(loc0.iz) + loc0.tz) * sdf.fine_to_coarse
-        )
-        uvw0 = wp.vec3f(
-            cx0 + (coarse_f0[0] - cx0) + 0.5,
-            cy0 + (coarse_f0[1] - cy0) + 0.5,
-            cz0 + (coarse_f0[2] - cz0) + 0.5,
-        )
-    else:
-        texture0 = sdf.subgrid_texture
-        block_x0 = float(loc0.start_slot & wp.uint32(0x3FF))
-        block_y0 = float((loc0.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z0 = float((loc0.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx0 = float(loc0.ix) - float(loc0.x_base) * sdf.subgrid_size_f
-        ly0 = float(loc0.iy) - float(loc0.y_base) * sdf.subgrid_size_f
-        lz0 = float(loc0.iz) - float(loc0.z_base) * sdf.subgrid_size_f
-        uvw0 = wp.vec3f(
-            block_x0 * sdf.subgrid_samples_f + lx0 + 0.5 + loc0.tx,
-            block_y0 * sdf.subgrid_samples_f + ly0 + 0.5 + loc0.ty,
-            block_z0 * sdf.subgrid_samples_f + lz0 + 0.5 + loc0.tz,
-        )
-
-    if loc1.start_slot >= SLOT_LINEAR:
-        cx1 = float(loc1.x_base)
-        cy1 = float(loc1.y_base)
-        cz1 = float(loc1.z_base)
-        coarse_f1 = (
-            wp.vec3(float(loc1.ix) + loc1.tx, float(loc1.iy) + loc1.ty, float(loc1.iz) + loc1.tz) * sdf.fine_to_coarse
-        )
-        uvw1 = wp.vec3f(
-            cx1 + (coarse_f1[0] - cx1) + 0.5,
-            cy1 + (coarse_f1[1] - cy1) + 0.5,
-            cz1 + (coarse_f1[2] - cz1) + 0.5,
-        )
-    else:
-        texture1 = sdf.subgrid_texture
-        block_x1 = float(loc1.start_slot & wp.uint32(0x3FF))
-        block_y1 = float((loc1.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z1 = float((loc1.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx1 = float(loc1.ix) - float(loc1.x_base) * sdf.subgrid_size_f
-        ly1 = float(loc1.iy) - float(loc1.y_base) * sdf.subgrid_size_f
-        lz1 = float(loc1.iz) - float(loc1.z_base) * sdf.subgrid_size_f
-        uvw1 = wp.vec3f(
-            block_x1 * sdf.subgrid_samples_f + lx1 + 0.5 + loc1.tx,
-            block_y1 * sdf.subgrid_samples_f + ly1 + 0.5 + loc1.ty,
-            block_z1 * sdf.subgrid_samples_f + lz1 + 0.5 + loc1.tz,
-        )
-
+    texture0, uvw0, fine0 = _hardware_address(sdf, clamped0)
+    texture1, uvw1, fine1 = _hardware_address(sdf, clamped1)
     values = _texture_sample_pair(texture0, uvw0, texture1, uvw1, paired_samples)
     # Cover texture latency with the independent extrapolation roots.
     diff_mag0 = float(0.0)
@@ -1676,9 +1685,9 @@ def _texture_sample_sdf_hw_clamped_pair_variant(
         diff_mag1 = wp.sqrt(diff_sq1)
     value0 = values[0]
     value1 = values[1]
-    if loc0.start_slot < SLOT_LINEAR:
+    if fine0:
         value0 = value0 * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
-    if loc1.start_slot < SLOT_LINEAR:
+    if fine1:
         value1 = value1 * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
     return wp.vec2f(value0 + diff_mag0, value1 + diff_mag1)
 
@@ -1730,45 +1739,10 @@ def _texture_sample_sdf_hw_clamped_variant(
     paired_samples: bool,
 ) -> float:
     """Sample a hardware SDF from a point already clamped to its domain."""
-    f = wp.cw_mul(clamped - sdf.sdf_box_lower, sdf.inv_sdf_dx)
-    loc = _locate_cell(sdf, f)
-
-    sdf_val = float(0.0)
-
-    if loc.start_slot >= SLOT_LINEAR:
-        # ``cx + tx + 0.5`` lands at the centre of voxel (cx, cy, cz) and
-        # ``+tx`` walks toward (cx+1, ...). The HW filter returns the
-        # interpolated value in one fetch.
-        cx = float(loc.x_base)
-        cy = float(loc.y_base)
-        cz = float(loc.z_base)
-        coarse_f = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz) * sdf.fine_to_coarse
-        sdf_val = _texture_sample_sdf_x0(
-            sdf.coarse_texture,
-            wp.vec3f(
-                cx + (coarse_f[0] - cx) + 0.5,
-                cy + (coarse_f[1] - cy) + 0.5,
-                cz + (coarse_f[2] - cz) + 0.5,
-            ),
-            paired_samples,
-        )
-    else:
-        block_x = float(loc.start_slot & wp.uint32(0x3FF))
-        block_y = float((loc.start_slot >> wp.uint32(10)) & wp.uint32(0x3FF))
-        block_z = float((loc.start_slot >> wp.uint32(20)) & wp.uint32(0x3FF))
-        lx = float(loc.ix) - float(loc.x_base) * sdf.subgrid_size_f
-        ly = float(loc.iy) - float(loc.y_base) * sdf.subgrid_size_f
-        lz = float(loc.iz) - float(loc.z_base) * sdf.subgrid_size_f
-        ox = block_x * sdf.subgrid_samples_f + lx + 0.5
-        oy = block_y * sdf.subgrid_samples_f + ly + 0.5
-        oz = block_z * sdf.subgrid_samples_f + lz + 0.5
-        raw = _texture_sample_sdf_x0(
-            sdf.subgrid_texture,
-            wp.vec3f(ox + loc.tx, oy + loc.ty, oz + loc.tz),
-            paired_samples,
-        )
-        sdf_val = raw * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
-
+    texture, uvw, fine = _hardware_address(sdf, clamped)
+    sdf_val = _texture_sample_sdf_x0(texture, uvw, paired_samples)
+    if fine:
+        sdf_val = sdf_val * sdf.subgrids_sdf_value_range + sdf.subgrids_min_sdf_value
     return sdf_val + diff_mag
 
 
@@ -1794,9 +1768,9 @@ def _texture_sample_sdf_hw_variant(
     coordinate; the texture unit returns the trilinearly filtered value
     using its 8-bit fixed-point interpolation weights. Eight times fewer
     texture fetches than :func:`texture_sample_sdf` for the value-only
-    path; the small interpolation-weight precision loss (~1/256
-    relative) is harmless in PGS / TGS contact solvers but should be
-    avoided in stress-integration paths like hydroelastic contact.
+    path. Use this for search and culling. For contact depths and stress
+    integration, use :func:`texture_sample_sdf` so displacements smaller
+    than 1/256 of a cell still affect the result.
 
     Args:
         sdf: Texture SDF data.
@@ -1901,8 +1875,7 @@ def _texture_sample_sdf_grad_hw_impl_variant(
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, with out-of-box extrapolation.
 
-    Shared body for :func:`texture_sample_sdf_grad_hw` and
-    :func:`texture_sample_sdf_grad_only_hw`. When ``local_pos`` is
+    Body of :func:`texture_sample_sdf_grad_only_hw`. When ``local_pos`` is
     outside the SDF box, returns the unit vector from the clamped
     boundary point to ``local_pos``. This inexpensive contact-normal
     approximation omits tangential field derivatives; use
@@ -1986,44 +1959,15 @@ def _texture_sample_sdf_grad_hw_impl(
 
 
 @wp.func
-def texture_sample_sdf_grad_hw(
-    sdf: TextureSDFData,
-    local_pos: wp.vec3,
-) -> tuple[float, wp.vec3]:
-    """Sample SDF value and gradient via the hardware filter (FD gradient).
-
-    Issues one hardware-filtered fetch for the value and six more
-    (one per ±axis) for a centred-difference gradient. The half-step
-    is ``0.5 / inv_sdf_dx[axis]`` so the metre-scale matches the
-    analytical-gradient path's. All fetches go through the texture
-    unit's filter so the entire SDF read path stays on the hardware
-    side -- pair with :func:`texture_sample_sdf_hw` in narrow-phase
-    contact kernels.
-
-    Args:
-        sdf: texture SDF data
-        local_pos: query position in local SDF space [m]
-
-    Returns:
-        Tuple of (distance [m], gradient [unitless]).
-    """
-    sdf_val = texture_sample_sdf_hw(sdf, local_pos)
-    grad = _texture_sample_sdf_grad_hw_impl(sdf, local_pos)
-    return sdf_val, grad
-
-
-@wp.func
 def texture_sample_sdf_grad_only_hw(
     sdf: TextureSDFData,
     local_pos: wp.vec3,
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, no value sample.
 
-    Companion to :func:`texture_sample_sdf_grad_hw` for callers that
-    already know the SDF value at ``local_pos`` (e.g. the SDF
-    narrow-phase reuses Brent's converged value). Six HW samples
-    instead of seven; the centre value is computed by the caller
-    from prior context.
+    Six hardware samples estimate the gradient. The mesh narrow phase
+    computes the depth separately with :func:`texture_sample_sdf` to
+    preserve small changes in separation.
 
     When ``local_pos`` is outside the SDF box, the gradient is the
     unit vector from the clamped boundary point to ``local_pos``. Unlike
@@ -2117,7 +2061,7 @@ def _build_sparse_sdf(
 
     min_corner_wp = wp.vec3(float(min_corner[0]), float(min_corner[1]), float(min_corner[2]))
     cell_size_wp = wp.vec3(float(cell_size[0]), float(cell_size[1]), float(cell_size[2]))
-    mesh_id = mesh.id if mesh is not None else wp.uint64(0)
+    mesh_id = mesh.id if mesh is not None else wp.handle(0)
     shape_type_wp = wp.int32(shape_type)
     shape_scale_wp = wp.vec3(float(shape_scale[0]), float(shape_scale[1]), float(shape_scale[2]))
 
@@ -2813,359 +2757,6 @@ def create_texture_sdf_from_primitive(
         device=device,
         paired_samples=paired_samples,
     )
-
-
-def create_texture_sdf_from_volume(
-    sparse_volume: wp.Volume,
-    coarse_volume: wp.Volume,
-    *,
-    min_ext: np.ndarray,
-    max_ext: np.ndarray,
-    voxel_size: np.ndarray,
-    narrow_band_range: tuple[float, float] = (-0.1, 0.1),
-    subgrid_size: int = 8,
-    scale_baked: bool = False,
-    linearization_error_threshold: float | None = None,
-    paired_samples: bool = True,
-    device: str = "cuda",
-) -> tuple[TextureSDFData, wp.Texture3D, wp.Texture3D]:
-    """Create texture SDF from existing NanoVDB sparse and coarse volumes.
-
-    Samples the NanoVDB volumes at each texel position to build the texture SDF.
-    This is used during construction for primitive shapes that already have NanoVDB
-    volumes but need texture SDFs for the collision pipeline.
-
-    Args:
-        sparse_volume: NanoVDB sparse volume with SDF values.
-        coarse_volume: NanoVDB coarse (background) volume with SDF values.
-        min_ext: lower corner of the SDF domain [m].
-        max_ext: upper corner of the SDF domain [m].
-        voxel_size: fine grid cell size per axis [m].
-        narrow_band_range: signed narrow-band distance range [m] as ``(inner, outer)``.
-        subgrid_size: cells per subgrid.
-        scale_baked: whether shape scale was baked into the SDF.
-        linearization_error_threshold: maximum absolute SDF error [m] below
-            which an occupied subgrid is considered linear and its high-res
-            data is omitted.  ``None`` auto-computes from domain extents,
-            ``0.0`` disables the optimization.
-        paired_samples: Store adjacent X samples together for faster software interpolation.
-        device: Warp device string.
-
-    Returns:
-        Tuple of ``(texture_sdf, coarse_texture, subgrid_texture)``.
-        Caller must keep texture references alive to prevent GC.
-    """
-    ext = max_ext - min_ext
-    # Compute fine grid dimensions from extents and voxel size.
-    # Use ceiling division so the coarse grid fully covers the NanoVDB domain.
-    cells_per_axis = np.round(ext / voxel_size).astype(int)
-    w = int((cells_per_axis[0] + subgrid_size - 1) // subgrid_size)
-    h = int((cells_per_axis[1] + subgrid_size - 1) // subgrid_size)
-    d = int((cells_per_axis[2] + subgrid_size - 1) // subgrid_size)
-    total_subgrids = w * h * d
-
-    # Padded grid covers w*subgrid_size cells (+ 1 vertex) per axis.
-    # Keep cell_size = voxel_size so voxel indices map 1:1.
-    cell_size = voxel_size.copy()
-    padded_max = min_ext + np.array([w, h, d], dtype=float) * subgrid_size * cell_size
-
-    # Build background/coarse SDF by sampling coarse volume at subgrid corners
-    bg_size_x = w + 1
-    bg_size_y = h + 1
-    bg_size_z = d + 1
-    total_bg = bg_size_x * bg_size_y * bg_size_z
-
-    # Sample coarse grid from the coarse NanoVDB volume using a GPU kernel
-    bg_positions = np.zeros((total_bg, 3), dtype=np.float32)
-    for idx in range(total_bg):
-        z_block = idx // (bg_size_x * bg_size_y)
-        rem = idx - z_block * bg_size_x * bg_size_y
-        y_block = rem // bg_size_x
-        x_block = rem - y_block * bg_size_x
-        bg_positions[idx] = min_ext + np.array(
-            [
-                float(x_block * subgrid_size) * cell_size[0],
-                float(y_block * subgrid_size) * cell_size[1],
-                float(z_block * subgrid_size) * cell_size[2],
-            ]
-        )
-
-    bg_positions_gpu = wp.array(bg_positions, dtype=wp.vec3, device=device)
-    bg_sdf_gpu = wp.zeros(total_bg, dtype=float, device=device)
-    wp.launch(
-        _sample_volume_at_positions_kernel,
-        dim=total_bg,
-        inputs=[coarse_volume.id, bg_positions_gpu, bg_sdf_gpu],
-        device=device,
-    )
-
-    # Check subgrid occupancy by sampling sparse volume at subgrid centers
-    narrow_band_thickness = max(abs(narrow_band_range[0]), abs(narrow_band_range[1]))
-    half_subgrid = subgrid_size * 0.5 * cell_size
-    subgrid_radius = float(np.linalg.norm(half_subgrid))
-
-    subgrid_centers = np.empty((total_subgrids, 3), dtype=np.float32)
-    for idx in range(total_subgrids):
-        bz = idx // (w * h)
-        rem = idx - bz * w * h
-        by = rem // w
-        bx = rem - by * w
-        subgrid_centers[idx, 0] = (bx * subgrid_size + subgrid_size * 0.5) * cell_size[0] + min_ext[0]
-        subgrid_centers[idx, 1] = (by * subgrid_size + subgrid_size * 0.5) * cell_size[1] + min_ext[1]
-        subgrid_centers[idx, 2] = (bz * subgrid_size + subgrid_size * 0.5) * cell_size[2] + min_ext[2]
-
-    center_positions_gpu = wp.array(subgrid_centers, dtype=wp.vec3, device=device)
-    center_sdf_gpu = wp.zeros(total_subgrids, dtype=float, device=device)
-    wp.launch(
-        _sample_volume_at_positions_kernel,
-        dim=total_subgrids,
-        inputs=[sparse_volume.id, center_positions_gpu, center_sdf_gpu],
-        device=device,
-    )
-
-    center_sdf_np = center_sdf_gpu.numpy()
-    threshold_inner = -narrow_band_thickness - subgrid_radius
-    threshold_outer = narrow_band_thickness + subgrid_radius
-
-    subgrid_required = np.zeros(total_subgrids, dtype=np.int32)
-    for idx in range(total_subgrids):
-        val = center_sdf_np[idx]
-        if val > 0:
-            subgrid_required[idx] = 1 if val < threshold_outer else 0
-        else:
-            subgrid_required[idx] = 1 if val > threshold_inner else 0
-
-    # Demote occupied subgrids whose SDF is well-approximated by the coarse
-    # grid (linear field).
-    if linearization_error_threshold is None:
-        linearization_error_threshold = float(1e-6 * np.linalg.norm(ext))
-    subgrid_is_linear = np.zeros(total_subgrids, dtype=np.int32)
-    if linearization_error_threshold > 0.0:
-        bg_sdf_np = bg_sdf_gpu.numpy()
-        samples_per_dim_lin = subgrid_size + 1
-        s_inv = 1.0 / float(subgrid_size)
-
-        occupied_indices = np.nonzero(subgrid_required)[0]
-        if len(occupied_indices) > 0:
-            all_positions = []
-            for idx in occupied_indices:
-                bz = idx // (w * h)
-                rem = idx - bz * w * h
-                by = rem // w
-                bx = rem - by * w
-                for lz in range(samples_per_dim_lin):
-                    for ly in range(samples_per_dim_lin):
-                        for lx in range(samples_per_dim_lin):
-                            gx = bx * subgrid_size + lx
-                            gy = by * subgrid_size + ly
-                            gz = bz * subgrid_size + lz
-                            pos = min_ext + np.array(
-                                [
-                                    float(gx) * cell_size[0],
-                                    float(gy) * cell_size[1],
-                                    float(gz) * cell_size[2],
-                                ]
-                            )
-                            all_positions.append(pos)
-
-            all_positions_gpu = wp.array(np.array(all_positions, dtype=np.float32), dtype=wp.vec3, device=device)
-            all_sdf_gpu = wp.zeros(len(all_positions), dtype=float, device=device)
-            wp.launch(
-                _sample_volume_at_positions_kernel,
-                dim=len(all_positions),
-                inputs=[sparse_volume.id, all_positions_gpu, all_sdf_gpu],
-                device=device,
-            )
-            all_sdf_np = all_sdf_gpu.numpy()
-
-            samples_per_subgrid = samples_per_dim_lin**3
-            for i, idx in enumerate(occupied_indices):
-                bz_i = idx // (w * h)
-                rem_i = idx - bz_i * w * h
-                by_i = rem_i // w
-                bx_i = rem_i - by_i * w
-                max_err = 0.0
-                base = i * samples_per_subgrid
-                for lz in range(samples_per_dim_lin):
-                    for ly in range(samples_per_dim_lin):
-                        for lx in range(samples_per_dim_lin):
-                            local_idx = lz * samples_per_dim_lin * samples_per_dim_lin + ly * samples_per_dim_lin + lx
-                            vol_val = all_sdf_np[base + local_idx]
-
-                            cfx = float(bx_i) + float(lx) * s_inv
-                            cfy = float(by_i) + float(ly) * s_inv
-                            cfz = float(bz_i) + float(lz) * s_inv
-
-                            x0 = max(0, min(int(np.floor(cfx)), bg_size_x - 2))
-                            y0 = max(0, min(int(np.floor(cfy)), bg_size_y - 2))
-                            z0 = max(0, min(int(np.floor(cfz)), bg_size_z - 2))
-                            tx = np.clip(cfx - float(x0), 0.0, 1.0)
-                            ty = np.clip(cfy - float(y0), 0.0, 1.0)
-                            tz = np.clip(cfz - float(z0), 0.0, 1.0)
-
-                            def _bg(xi, yi, zi):
-                                return float(bg_sdf_np[zi * bg_size_x * bg_size_y + yi * bg_size_x + xi])
-
-                            c00 = _bg(x0, y0, z0) * (1.0 - tx) + _bg(x0 + 1, y0, z0) * tx
-                            c10 = _bg(x0, y0 + 1, z0) * (1.0 - tx) + _bg(x0 + 1, y0 + 1, z0) * tx
-                            c01 = _bg(x0, y0, z0 + 1) * (1.0 - tx) + _bg(x0 + 1, y0, z0 + 1) * tx
-                            c11 = _bg(x0, y0 + 1, z0 + 1) * (1.0 - tx) + _bg(x0 + 1, y0 + 1, z0 + 1) * tx
-                            c0 = c00 * (1.0 - ty) + c10 * ty
-                            c1 = c01 * (1.0 - ty) + c11 * ty
-                            coarse_val = c0 * (1.0 - tz) + c1 * tz
-
-                            max_err = max(max_err, abs(vol_val - coarse_val))
-
-                if max_err < linearization_error_threshold:
-                    subgrid_is_linear[idx] = 1
-                    subgrid_required[idx] = 0
-
-    num_required = int(np.sum(subgrid_required))
-
-    # Conservative quantization bounds from narrow band range
-    global_sdf_min = threshold_inner
-    global_sdf_max = threshold_outer
-    sdf_range = global_sdf_max - global_sdf_min
-    if sdf_range < 1e-10:
-        sdf_range = 1.0
-
-    if num_required == 0:
-        subgrid_start_slots = np.full((w, h, d), SLOT_EMPTY, dtype=np.uint32)
-        subgrid_texture_data = np.zeros((1, 1, 1), dtype=np.float32)
-        tex_size = 1
-    else:
-        cubic_root = num_required ** (1.0 / 3.0)
-        tex_blocks_per_dim = max(1, int(np.ceil(cubic_root)))
-        while tex_blocks_per_dim**3 < num_required:
-            tex_blocks_per_dim += 1
-
-        samples_per_dim = subgrid_size + 1
-        tex_size = tex_blocks_per_dim * samples_per_dim
-
-        # Assign sequential addresses to required subgrids
-        subgrid_start_slots = np.full((w, h, d), SLOT_EMPTY, dtype=np.uint32)
-        address = 0
-        for idx in range(total_subgrids):
-            if subgrid_required[idx]:
-                addr_z = address // (tex_blocks_per_dim * tex_blocks_per_dim)
-                addr_rem = address - addr_z * tex_blocks_per_dim * tex_blocks_per_dim
-                addr_y = addr_rem // tex_blocks_per_dim
-                addr_x = addr_rem - addr_y * tex_blocks_per_dim
-                bz = idx // (w * h)
-                rem = idx - bz * w * h
-                by = rem // w
-                bx = rem - by * w
-                subgrid_start_slots[bx, by, bz] = int(addr_x) | (int(addr_y) << 10) | (int(addr_z) << 20)
-                address += 1
-
-        # Build positions array for all subgrid texels, then sample volume
-        total_texel_work = num_required * samples_per_dim**3
-        texel_positions = np.empty((total_texel_work, 3), dtype=np.float32)
-        texel_tex_indices = np.empty(total_texel_work, dtype=np.int32)
-
-        work_idx = 0
-        subgrid_texture_data = np.zeros((tex_size, tex_size, tex_size), dtype=np.float32)
-        for sg_idx in range(total_subgrids):
-            if not subgrid_required[sg_idx]:
-                continue
-            sg_z = sg_idx // (w * h)
-            sg_rem = sg_idx - sg_z * w * h
-            sg_y = sg_rem // w
-            sg_x = sg_rem - sg_y * w
-
-            slot = subgrid_start_slots[sg_x, sg_y, sg_z]
-            addr_x = int(slot & 0x3FF)
-            addr_y = int((slot >> 10) & 0x3FF)
-            addr_z = int((slot >> 20) & 0x3FF)
-
-            for lz in range(samples_per_dim):
-                for ly in range(samples_per_dim):
-                    for lx in range(samples_per_dim):
-                        gx = sg_x * subgrid_size + lx
-                        gy = sg_y * subgrid_size + ly
-                        gz = sg_z * subgrid_size + lz
-                        pos = min_ext + np.array(
-                            [
-                                float(gx) * cell_size[0],
-                                float(gy) * cell_size[1],
-                                float(gz) * cell_size[2],
-                            ]
-                        )
-                        tex_x = addr_x * samples_per_dim + lx
-                        tex_y = addr_y * samples_per_dim + ly
-                        tex_z = addr_z * samples_per_dim + lz
-                        texel_positions[work_idx] = pos
-                        texel_tex_indices[work_idx] = tex_z * tex_size * tex_size + tex_y * tex_size + tex_x
-                        work_idx += 1
-
-        # Sample all texel positions from the sparse volume on GPU
-        texel_positions_gpu = wp.array(texel_positions, dtype=wp.vec3, device=device)
-        texel_sdf_gpu = wp.zeros(total_texel_work, dtype=float, device=device)
-        wp.launch(
-            _sample_volume_at_positions_kernel,
-            dim=total_texel_work,
-            inputs=[sparse_volume.id, texel_positions_gpu, texel_sdf_gpu],
-            device=device,
-        )
-
-        texel_sdf_np = texel_sdf_gpu.numpy()
-
-        # Replace background/corrupted values from sparse volume with
-        # coarse volume samples.  The NanoVDB sparse volume uses 1e18 as
-        # background for unallocated tiles; linear interpolation near tile
-        # boundaries blends this background into texels, corrupting them.
-        bg_threshold = threshold_outer * 2.0
-        outlier_mask = (texel_sdf_np > bg_threshold) | (texel_sdf_np < -bg_threshold)
-        if np.any(outlier_mask):
-            outlier_positions = texel_positions[outlier_mask]
-            outlier_gpu = wp.array(outlier_positions, dtype=wp.vec3, device=device)
-            outlier_sdf_gpu = wp.zeros(len(outlier_positions), dtype=float, device=device)
-            wp.launch(
-                _sample_volume_at_positions_kernel,
-                dim=len(outlier_positions),
-                inputs=[coarse_volume.id, outlier_gpu, outlier_sdf_gpu],
-                device=device,
-            )
-            texel_sdf_np[outlier_mask] = outlier_sdf_gpu.numpy()
-        flat_texture = subgrid_texture_data.ravel()
-        for i in range(total_texel_work):
-            flat_texture[texel_tex_indices[i]] = texel_sdf_np[i]
-        subgrid_texture_data = flat_texture.reshape((tex_size, tex_size, tex_size))
-
-    # Write SLOT_LINEAR for subgrids that overlap the narrow band but were
-    # demoted because their SDF is well-approximated by the coarse grid.
-    if np.any(subgrid_is_linear):
-        for idx in range(total_subgrids):
-            if subgrid_is_linear[idx]:
-                bz = idx // (w * h)
-                rem = idx - bz * w * h
-                by = rem // w
-                bx = rem - by * w
-                subgrid_start_slots[bx, by, bz] = SLOT_LINEAR
-
-    background_sdf_np = bg_sdf_gpu.numpy().reshape((bg_size_z, bg_size_y, bg_size_x))
-
-    sparse_data = {
-        "coarse_sdf": background_sdf_np.astype(np.float32),
-        "subgrid_data": subgrid_texture_data,
-        "subgrid_start_slots": subgrid_start_slots,
-        "coarse_dims": (w, h, d),
-        "subgrid_tex_size": tex_size,
-        "num_subgrids": num_required,
-        "min_extents": min_ext,
-        "max_extents": padded_max,
-        "cell_size": cell_size,
-        "subgrid_size": subgrid_size,
-        "quantization_mode": QuantizationMode.FLOAT32,
-        "subgrids_min_sdf_value": 0.0,
-        "subgrids_sdf_value_range": 1.0,
-        "subgrid_required": subgrid_required,
-    }
-
-    sdf_params, coarse_tex, subgrid_tex = create_sparse_sdf_textures(sparse_data, device, paired_samples)
-    sdf_params.scale_baked = scale_baked
-
-    return sdf_params, coarse_tex, subgrid_tex
 
 
 def create_empty_texture_sdf_data() -> TextureSDFData:

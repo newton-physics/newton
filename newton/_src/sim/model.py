@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import operator
 import warnings
@@ -444,6 +445,9 @@ class Model:
         POINT_SET = 28
         """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
+        ROD_MATERIAL = 29
+        """Experimental frequency for rod material rows (see :attr:`~newton.Model.rod_material_count`)."""
+
     @dataclass(frozen=True)
     class AttributeSpec:
         """Semantic metadata for an indexed model attribute.
@@ -529,6 +533,8 @@ class Model:
         "camera_clipping_range": AttributeSpec(AttributeFrequency.CAMERA),
         "camera_pixel_aspect_ratio": AttributeSpec(AttributeFrequency.CAMERA),
         "tendon_label": AttributeSpec(AttributeFrequency.TENDON),
+        "tendon_compliance": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
+        "tendon_damping": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_world": AttributeSpec(AttributeFrequency.TENDON, references=AttributeFrequency.WORLD),
         "tendon_start": AttributeSpec(
             AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_GUIDE, compaction_policy="start"
@@ -540,22 +546,23 @@ class Model:
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_orientation": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_initial_turns": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_wrap_split_count": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_wrap_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "_tendon_wrap_capacity": AttributeSpec(AttributeFrequency.TENDON),
+        "_tendon_wrap_auto": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "_tendon_wrap_log_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_axis": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
-        "tendon_segment_compliance": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_damping": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_rest_length": AttributeSpec(
+        "tendon_segment_material_length": AttributeSpec(
             AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_attachment_l_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_segment_attachment_r_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_guide_active": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_wrap_angle": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "_tendon_initialized": AttributeSpec(AttributeFrequency.TENDON),
         "_tendon_material_failure": AttributeSpec(AttributeFrequency.TENDON),
         # particles
@@ -589,6 +596,7 @@ class Model:
         "body_mass": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
         "body_inv_mass": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
         "body_flags": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_PROPERTIES),
+        "body_gravity_scale": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.MODEL_PROPERTIES),
         "body_f": AttributeSpec(AttributeFrequency.BODY),
         "body_label": AttributeSpec(AttributeFrequency.BODY),
         "body_world": AttributeSpec(AttributeFrequency.BODY, references=AttributeFrequency.WORLD),
@@ -781,6 +789,12 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_rod_material": AttributeSpec(
+            AttributeFrequency.JOINT,
+            references=AttributeFrequency.ROD_MATERIAL,
+            default=-1,
+            notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -858,6 +872,8 @@ class Model:
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
+        # rod materials
+        "rod_material_label": AttributeSpec(AttributeFrequency.ROD_MATERIAL),
         # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
@@ -950,6 +966,7 @@ class Model:
         AttributeFrequency.TRIANGLE: "tri_count",
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
+        AttributeFrequency.ROD_MATERIAL: "rod_material_count",
         AttributeFrequency.TENDON: "tendon_count",
         AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
@@ -1172,14 +1189,21 @@ class Model:
 
         Body variant rows keep the source they were finalized with; :meth:`select_body_variants`
         updates :attr:`shape_type` and :attr:`shape_source_ptr` on the device only."""
-        self.shape_source_ptr: wp.array[wp.uint64] | None = None
-        """Geometry source pointers to be used inside the Warp kernels which are generated by finalizing the geometry objects, see for example :meth:`newton.Mesh.finalize`, shape [shape_count], uint64."""
+        self.shape_source_ptr: wp.array[wp.handle] | None = None
+        """Geometry source IDs in a ``wp.handle`` array of shape ``[shape_count]``.
+
+        Mesh-backed shapes store Warp mesh IDs. See :meth:`newton.Mesh.finalize`.
+        Gaussian shapes store indices into :attr:`gaussians_data`.
+        Shapes without a geometry source store zero.
+        """
 
         self._shape_support_data: wp.array[wp.vec4i] | None = None
         """Per-shape LUT, vertex-offset, and neighbor-block starts, and resolution.
 
         The final entry packs the LUT resolution in its low 16 bits and the
         strict hull-validity flag in bit 16. Zero resolution disables acceleration.
+        For triangle meshes, bit 17 marks a block of per-triangle coplanar-edge
+        masks at the neighbor-block start (AB, BC, and CA in bits 0, 1, and 2).
         """
         self._convex_support_lut: wp.array[wp.int32] | None = None
         """Packed octahedral directional seed tables shared by convex geometries."""
@@ -1194,6 +1218,7 @@ class Model:
         A verified hull's block starts with its edge count and one ``(a, b, c1, c2)``
         record per edge (vertex indices of the edge and of its two outward faces),
         followed by the CSR vertex neighbors of accelerated hulls.
+        Triangle meshes share this storage for their coplanar-edge mask blocks.
         """
         self.shape_scale: wp.array[wp.vec3] | None = None
         """Shape 3D scale, shape [shape_count], vec3."""
@@ -1345,8 +1370,9 @@ class Model:
         Includes shape scale but excludes margin and gap (those are applied at runtime).
         Used for broadphase AABB computation and voxel-based contact reduction."""
         self._shape_interior_point: wp.array[wp.vec3] | None = None
-        """Scaled local-space point [m] inside each shape, shape [shape_count, 3], float.
-        Convex meshes use their volume centroid; other shapes use their origin."""
+        """Unscaled local-space point inside each shape, shape [shape_count, 3], float.
+        Convex meshes use their volume centroid, multiplied by the current scale during collision preparation.
+        Other shapes use their origin."""
         self._shape_voxel_resolution: wp.array[wp.vec3i] | None = None
         """Voxel grid resolution (nx, ny, nz) for each shape, shape [shape_count, 3], int. Used for voxel-based contact reduction."""
 
@@ -1403,6 +1429,10 @@ class Model:
         """Tendon names, shape (tendon_count,)."""
         self.tendon_world: wp.array[int] | None = None
         """Owning world for each tendon; -1 denotes the global world."""
+        self.tendon_compliance: wp.array[wp.float32] | None = None
+        """Axial strain per unit tension [1/N], shape (tendon_count,). Zero requests an inextensible tendon."""
+        self.tendon_damping: wp.array[wp.float32] | None = None
+        """Axial force per unit strain rate [N·s], shape (tendon_count,). Must be zero where tendon compliance is zero."""
         self.tendon_guide_count: int = 0
         """Total number of tendon guides (waypoints) across all tendons."""
         self.tendon_segment_count: int = 0
@@ -1419,6 +1449,17 @@ class Model:
         """Contact radius [m] for each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_orientation: wp.array[wp.int32] | None = None
         """Winding direction (+1 or -1) for each tendon guide, shape [tendon_guide_count], int."""
+        self.tendon_guide_wrap_split_count: wp.array[wp.int32] | None = None
+        """Initial number of elastic material pieces per roller, shape [tendon_guide_count]."""
+        self.tendon_guide_wrap_split_ratio: wp.array[wp.float64] | None = None
+        """Target tension ratio on automatically split rollers, shape [tendon_guide_count]."""
+        self._tendon_wrap_auto: wp.array[wp.bool] | None = None
+        self._tendon_wrap_log_split_ratio: wp.array[wp.float64] | None = None
+        self._tendon_wrap_boundary_count: int = 0
+        self._tendon_wrap_capacity: np.ndarray | None = None
+        self._tendon_wrap_layout = ""
+        self.tendon_guide_initial_turns: wp.array[wp.int32] | None = None
+        """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
         """Friction coefficient [dimensionless] at each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_flags: wp.array[wp.int32] | None = None
@@ -1427,12 +1468,11 @@ class Model:
         """Local-frame offset of the cable plane center on each body [m], shape [tendon_guide_count], vec3."""
         self.tendon_guide_axis: wp.array[wp.vec3] | None = None
         """Local-frame normal of the cable plane on each body [dimensionless], shape [tendon_guide_count], vec3."""
-        self.tendon_segment_compliance: wp.array[wp.float32] | None = None
-        """Compliance [m/N] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_damping: wp.array[wp.float32] | None = None
-        """Damping [N·s/m] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_rest_length: wp.array[wp.float32] | None = None
-        """Initial rest length [m] for each tendon segment, shape [tendon_segment_count], float."""
+        self.tendon_segment_material_length: wp.array[wp.float32] | None = None
+        """Authored unstretched length [m] of each incoming tendon segment, shape [tendon_segment_count], float.
+
+        A negative value requests automatic measurement from the initial pose.
+        """
 
         self.attachment_particle_body_body: wp.array[wp.int32] | None = None
         """Rigid body indices, shape [attachment_particle_body_count], int."""
@@ -1457,8 +1497,10 @@ class Model:
         """Triangle element activations, shape [tri_count], float."""
         self.tri_materials: wp.array2d[wp.float32] | None = None
         """Triangle element materials, shape [tri_count, 5], float.
-        Components: [0] k_mu [Pa], [1] k_lambda [Pa], [2] k_damp [Pa·s], [3] k_drag [Pa·s], [4] k_lift [Pa].
-        Stored per-element; kernels multiply by rest area internally."""
+        Components: [0] k_mu [N/m], [1] k_lambda [N/m], [2] k_damp [N·s/m], [3] k_drag [kg/m³], [4] k_lift [kg/m³].
+        Stored per-element; kernels multiply by rest area internally, so ``k_mu`` and ``k_lambda`` are
+        a modulus [Pa] times the shell thickness [m]. Contrast :attr:`tet_materials`, which is
+        integrated over volume and stays in [Pa]."""
         self.tri_areas: wp.array[wp.float32] | None = None
         """Triangle element rest areas [m²], shape [tri_count], float."""
         self.tri_color: wp.array[wp.vec3] | None = None
@@ -1546,6 +1588,18 @@ class Model:
         """Rigid body inverse mass [1/kg], shape [body_count], float."""
         self.body_flags: wp.array[wp.int32] | None = None
         """Rigid body flags (:class:`~newton.BodyFlags`), shape [body_count], int."""
+        self.body_gravity_scale: wp.array[wp.float32] | None = None
+        """Scale of the gravity force on each rigid body [dimensionless], shape [body_count], float.
+
+        The gravity force on body ``b`` is ``body_gravity_scale[b] * body_mass[b] * gravity[body_world[b]]``:
+        ``1`` is normal gravity, ``0`` disables it, and any other finite value scales it.
+        :class:`~newton.solvers.SolverFeatherstone`, :class:`~newton.solvers.SolverSteel`,
+        :class:`~newton.solvers.SolverMuJoCo` and the inverse dynamics functions apply this force, so joint
+        reactions such as ``body_parent_f`` exclude the removed weight.
+        :class:`~newton.solvers.SolverStyle3D` applies it to affine bodies. The other rigid-body solvers raise
+        :class:`NotImplementedError` when a dynamic body they integrate has a scale other than ``1``. After
+        changing values in place, call ``notify_model_changed(ModelFlags.MODEL_PROPERTIES)``.
+        """
         self.body_label: list[str] = []
         """Rigid body labels, shape [body_count], str."""
         self.body_world: wp.array[wp.int32] | None = None
@@ -1661,6 +1715,9 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
+        self.joint_rod_material: wp.array[wp.int32] | None = None
+        """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
+        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1806,6 +1863,16 @@ class Model:
 
             num_global_joint_constraints = joint_constraint_world_start[-1] - joint_constraint_world_start[-2] + joint_constraint_world_start[0]
         """
+
+        # rod materials
+        self.rod_material_count: int = 0
+        """Number of experimental rod material rows.
+
+        :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
+        Rows carry no world index.
+        """
+        self.rod_material_label: list[str] = []
+        """Experimental material labels, shape [rod_material_count], str."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.
@@ -2365,9 +2432,9 @@ class Model:
         With ``backend="optix"``, builds :attr:`optix_shapes` instead, which ``backend="optix"``
         cameras and raycasts trace. It is independent of the shape BVH and is not built by
         :meth:`ModelBuilder.finalize`. Each world's shapes must stay within the cube of half-width
-        ``optix_extent`` about the origin, measured by the bounding sphere of each shape's
-        build-time bounds; a refit hides shapes that leave it and sets ``optix_shapes.out_of_cell``
-        on the device. Changing shape scales requires a rebuild. Building is several times slower than the
+        ``optix_extent`` about the centre of the world's build-time bounds, measured by the bounding
+        sphere of each shape's build-time bounds; a refit hides shapes that leave it and sets
+        ``optix_shapes.out_of_cell`` on the device. Changing shape scales requires a rebuild. Building is several times slower than the
         Warp BVH build and refitting is somewhat slower, so build once and refit each frame.
 
         Args:
@@ -2381,8 +2448,9 @@ class Model:
                 :attr:`optix_shapes` (experimental).
             optix_extent: Half-width [m] of the region each world's shapes may occupy with
                 ``backend="optix"``. Defaults to twice the farthest reach of any non-plane shape
-                from the origin at build time, and at least 1 m. Larger values leave room for
+                from its world's centre at build time, and at least 1 m. Larger values leave room for
                 motion but lower precision, since worlds are packed further apart in float32.
+                Global shapes are not limited.
 
         Raises:
             ValueError: If ``backend`` is unknown, ``bvh_constructor`` is given with ``backend="optix"``,
@@ -2613,7 +2681,8 @@ class Model:
             device=device,
         )
         enabled = enabled[: int(num_enabled.numpy()[0])]
-        transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
+        # Each world's centre follows the shape transforms.
+        transforms = wp.empty(shape_count + self.world_count, dtype=wp.transformf, device=device)
         if shape_count:
             wp.launch(
                 kernel=compute_shape_world_transforms,
@@ -2663,11 +2732,23 @@ class Model:
         radii[enabled] = np.linalg.norm(
             np.maximum(np.abs(lowers.numpy() - origins), np.abs(uppers.numpy() - origins)), axis=1
         )
-        # Planes are intersected analytically, outside the cells.
-        bounded = types[enabled] != GeoType.PLANE
-        reach = np.abs(origins).max(axis=1, initial=0.0) + radii[enabled]
-        enabled = np.sort(enabled)
         shape_world = self.shape_world.numpy() if shape_count else np.empty(0, dtype=np.int32)
+        # Each world is packed about the centre of its bounds. Planes are intersected analytically,
+        # outside the cells, and global shapes keep their own coordinates.
+        packed = (types[enabled] != GeoType.PLANE) & (shape_world[enabled] >= 0)
+        packed_worlds = shape_world[enabled[packed]]
+        world_lowers = np.full((self.world_count, 3), np.inf, dtype=np.float32)
+        world_uppers = np.full((self.world_count, 3), -np.inf, dtype=np.float32)
+        np.minimum.at(world_lowers, packed_worlds, lowers.numpy()[packed])
+        np.maximum.at(world_uppers, packed_worlds, uppers.numpy()[packed])
+        occupied = world_lowers[:, 0] <= world_uppers[:, 0]
+        world_centers = np.zeros((self.world_count, 3), dtype=np.float32)
+        world_centers[occupied] = 0.5 * (world_lowers[occupied] + world_uppers[occupied])
+        transforms[shape_count:].assign(
+            np.concatenate([world_centers, np.tile([0.0, 0.0, 0.0, 1.0], (self.world_count, 1))], axis=1)
+        )
+        reach = np.abs(origins[packed] - world_centers[packed_worlds]).max(axis=1, initial=0.0) + radii[enabled[packed]]
+        enabled = np.sort(enabled)
         plane = types[enabled] == GeoType.PLANE
         instance_shapes = enabled[~plane]
         world_plane_shapes = enabled[plane & (shape_world[enabled] >= 0)]
@@ -2677,8 +2758,8 @@ class Model:
         world_planes[plane_worlds, np.arange(len(plane_worlds)) - np.searchsorted(plane_worlds, plane_worlds)] = (
             world_plane_shapes
         )
-        grid = int(np.ceil((self.world_count + 1) ** (1.0 / 3.0)))
-        while grid**3 < self.world_count + 1:
+        grid = int(np.ceil(self.world_count ** (1.0 / 3.0)))
+        while grid**3 < self.world_count:
             grid += 1
         geometry, traversables = optix.build_shape_geometry(self, enabled, types)
         shapes = optix.OptixShapes(
@@ -2694,7 +2775,7 @@ class Model:
             planes=tuple(int(si) for si in enabled[plane & (shape_world[enabled] < 0)]),
             world_planes=wp.array(world_planes, dtype=wp.int32, device=device),
             # Room for shapes to move.
-            extent=extent or max(2.0 * float(reach[bounded].max(initial=0.0)), 1.0),
+            extent=extent or max(2.0 * float(reach.max(initial=0.0)), 1.0),
             out_of_cell=wp.zeros(1, dtype=wp.int32, device=device),
             grid=grid,
             world_count=self.world_count,
@@ -2733,28 +2814,28 @@ class Model:
         if shapes.accel is not None:
             shapes.accel.refit()
 
-    def _variant_row_options(self) -> tuple[np.ndarray, np.ndarray]:
-        """Each variant row with each variant shape it can hold, on the host."""
+    def _variant_set_options(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Per variant set: its bodies' first rows, and each option's row offset and variant shape, on the host.
+
+        Every body of a set can hold each option at its first row plus the option's offset.
+        """
         table = self._variant_row_shape.numpy()
         table_start = self._variant_row_shape_start.numpy()
         body_set = self._body_variant_set
         rows = self._body_variant_rows.numpy()
         first = self._body_variant_first.numpy()
         counts = self._body_variant_count.numpy()
-        row_shapes, variant_shapes = [], []
-        for k in np.unique(body_set[body_set >= 0]).tolist():
-            bodies = np.flatnonzero(body_set == k)
-            body = bodies[0]
-            # Row offset and variant shape of every option of the set, shared by its bodies.
+        bodies = np.flatnonzero(body_set >= 0)
+        bodies = bodies[np.argsort(body_set[bodies], kind="stable")]
+        set_starts = np.flatnonzero(np.diff(body_set[bodies]))
+        set_options = []
+        for set_bodies in np.split(bodies, set_starts + 1) if len(bodies) else ():
+            body = set_bodies[0]
             entries = table[table_start[first[body]] : table_start[first[body] + counts[body]]]
             held = entries >= 0
-            options = entries[held]
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
-            row_shapes.append((rows[bodies, 0][:, None] + offsets[None]).ravel())
-            variant_shapes.append(np.tile(options, len(bodies)))
-        if not row_shapes:
-            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        return np.concatenate(row_shapes), np.concatenate(variant_shapes)
+            set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
+        return set_options
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
@@ -2868,6 +2949,35 @@ class Model:
             )
         return self._deformable_visual_skin_batches
 
+    def _set_tendon_wrap_layout(self, compliance: np.ndarray) -> None:
+        resolved = (self._tendon_wrap_capacity > 0) & (compliance > 0.0)
+        count = int(self._tendon_wrap_capacity[resolved].sum())
+        if count >= 2**31:
+            raise ValueError("Too many tendon wrap boundaries for int32 indexing")
+        self._tendon_wrap_boundary_count = count
+        self._tendon_wrap_layout = ""
+        if count:
+            starts = self.tendon_start.numpy()
+            pieces = self.tendon_guide_wrap_split_count.numpy().copy()
+            if self._tendon_wrap_auto is not None:
+                pieces[self._tendon_wrap_auto.numpy()] = -1  # Adaptive guides reserve the same maximum capacity.
+            pieces[~np.repeat(resolved, np.diff(starts))] = 0
+            layout = hashlib.sha256(starts.astype("<i4").tobytes())
+            layout.update(bytes([self._tendon_wrap_auto is not None]))
+            layout.update(pieces.astype("<i4").tobytes())
+            self._tendon_wrap_layout = layout.hexdigest()
+
+    def _allocate_tendon_wrap_state(self, state: State) -> None:
+        state._tendon_wrap_layout = self._tendon_wrap_layout
+        state._tendon_wrap_split_count = None
+        state._tendon_wrap_material_prefix = None
+        if self._tendon_wrap_boundary_count:
+            if self._tendon_wrap_auto is not None:
+                state._tendon_wrap_split_count = wp.clone(self.tendon_guide_wrap_split_count)
+            state._tendon_wrap_material_prefix = wp.zeros(
+                self._tendon_wrap_boundary_count, dtype=wp.float64, device=self.device
+            )
+
     def state(self, requires_grad: bool | None = None) -> State:
         """
         Create and return a new :class:`State` object for this model.
@@ -2904,10 +3014,12 @@ class Model:
             s.joint_qd = wp.clone(self.joint_qd, requires_grad=requires_grad)
 
         if self.tendon_count:
-            s.tendon_segment_rest_length = wp.clone(self.tendon_segment_rest_length)
+            s.tendon_segment_material_length = wp.clone(self.tendon_segment_material_length)
             s.tendon_segment_attachment_l_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)
+            s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=float, device=self.device)
+            self._allocate_tendon_wrap_state(s)
             s._tendon_initialized = wp.zeros(self.tendon_count, dtype=wp.bool, device=self.device)
             s._tendon_rebaseline = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
             s._tendon_material_failure = wp.full(self.tendon_count, wp.vec2i(0, -1), dtype=wp.vec2i, device=self.device)

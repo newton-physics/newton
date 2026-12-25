@@ -73,6 +73,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         computed using the harmonic mean of the two bodies' contact counts,
         which is symmetric but not exact.
 
+        **Heightfield push-out speed** -- Heightfield contacts separate a
+        penetrating body at a target speed of at most 1 m/s instead of
+        removing the full penetration in one step, so a deeply buried body
+        rises gradually rather than being launched. The limit applies per
+        contact; with ``rigid_contact_con_weighting`` disabled, several
+        contacts on one body add up and can exceed it.
+
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
         approximate.  XPBD applies relaxation factors
@@ -97,6 +104,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a joint with one angular axis is measured within pi of the middle of a limit range narrower
+          than ``2*pi``, so such ranges may extend beyond +-pi. If both limits are at least pi from zero, or absent,
+          it is measured within pi of the position target, kept at least pi inside the limits, so an unlimited
+          drive turns toward its target the shorter way; other wider ranges are measured within pi of zero. Limits
+          are not enforced outside the measured window.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -143,7 +155,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_contact_con_weighting: bool = True,
         angular_damping: float = 0.0,
         enable_restitution: bool = False,
-        tendon_max_sweeps: int = 256,
+        tendon_max_sweeps: int | None = None,
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
@@ -179,21 +191,26 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             enable_restitution: Whether to apply restitution to rigid and particle-shape contacts after the
                 positional solve. Deep thin-wall recovery contacts suppress restitution while they
                 guide the shapes apart. Defaults to ``False``.
-            tendon_max_sweeps: Maximum capstan material-relaxation sweeps per solver iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_max_sweeps: Maximum capstan material sweeps per solve. By default, up to 256,
+                or eight for provisional elastic-wrap solves with early-out. An explicit limit applies at every pose.
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
-            tendon_material_direct: Select the linear finite-friction material projection.
+            tendon_material_direct: Solve material transfer jointly across each anchor-to-anchor route.
 
                 .. experimental::
                     The direct material solver option may change.
 
-                Tendons outside its size or compliance range, or without a verified direct result,
-                use sweeps with the configured count and stopping tolerances.
-                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
-                Not differentiable.
+                Inextensible tendons and rigid-wrap routes with more than 32 segments between anchors use sweeps.
+                Elastic wraps use an extended direct workspace. If direct projection cannot
+                settle a valid tendon, it retries with the configured sweep budget and tolerances.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
             deterministic: Opt-in determinism for this solver's atomic-emitting
                 kernel module. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current
@@ -203,6 +220,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             raise ValueError("SolverXPBD does not support JointType.ROD joints.")
 
         super().__init__(model=model)
+        self._validate_body_gravity_scale(applies_scale=False)
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
         module_options = {
             "deterministic": effective_deterministic,
@@ -294,6 +312,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which model properties
                 changed.
         """
+        self._notify_body_gravity_scale(flags)
         self._ensure_restitution_module_options()
         self._apply_module_options()
         if flags & ModelFlags.TENDON_PROPERTIES:
@@ -703,7 +722,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Route activation is based on the accepted pose at the start
                 # of the step, before the inertial predictor is solved.
                 self._update_tendon_guide_active(model, state_in.body_q)
-                self._prepare_tendon_route(model, state_in.body_q)
+                self._prepare_tendon_route(model)
                 self._rebaseline_tendon_geometry(state_in.body_q)
                 self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
@@ -899,6 +918,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.body_inv_mass_effective,
                             self.body_inv_inertia_effective,
                             model.shape_body,
+                            model.shape_type,
                             contacts.rigid_contact_count,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,
@@ -968,15 +988,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 outputs=[contact_impulse],
                                 device=model.device,
                             )
-
-                        # if model.rigid_contact_count.numpy()[0] > 0:
-                        #     print("rigid_contact_count:", model.rigid_contact_count.numpy().flatten())
-                        #     # print("rigid_active_contact_distance:", rigid_active_contact_distance.numpy().flatten())
-                        #     # print("rigid_active_contact_point0:", rigid_active_contact_point0.numpy().flatten())
-                        #     # print("rigid_active_contact_point1:", rigid_active_contact_point1.numpy().flatten())
-                        #     print("body_deltas:", body_deltas.numpy().flatten())
-
-                        # print(rigid_active_contact_distance.numpy().flatten())
 
                         body_q, body_qd = self._apply_body_deltas(
                             model, state_in, state_out, body_deltas, dt, rigid_contact_inv_weight
@@ -1086,11 +1097,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_type,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
-                                self.tendon_segment_rest_length,
+                                self.tendon_segment_material_length,
                                 self.tendon_segment_length,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_active_damping,
                                 self._tendon_extension_start,
                                 self._tendon_other_rates,
@@ -1124,13 +1135,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_body,
                                 model.tendon_guide_type,
                                 model.tendon_guide_radius,
-                                model.tendon_guide_mu,
+                                self.tendon_guide_cap_ratio,
                                 self.tendon_guide_active,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_material_tension,
                                 self.tendon_segment_damping_tension,
                                 self.tendon_segment_lambda,
@@ -1384,10 +1395,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.tendon_guide_type,
                         model.tendon_guide_offset,
                         model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
+                        self.tendon_segment_material_length,
                         self.tendon_segment_attachment_l,
                         self.tendon_segment_attachment_r,
-                        self.tendon_segment_active_compliance,
+                        self._tendon_elasticity,
                         self.tendon_segment_active_damping,
                         self.tendon_segment_lambda,
                         self._tendon_extension_start,

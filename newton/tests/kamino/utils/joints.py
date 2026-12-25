@@ -5,8 +5,6 @@
 KAMINO: UNIT TESTS: Various utilities related to handling joints
 """
 
-from __future__ import annotations
-
 import logging
 import os
 from collections.abc import Callable

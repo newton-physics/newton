@@ -376,7 +376,7 @@ class ViewerGL(ViewerBase):
         self.renderer.set_title("Newton Viewer")
         self._image_logger = ImageLogger(device=self.device)
 
-        fb_w, fb_h = self.renderer.window.get_framebuffer_size()
+        fb_w, fb_h = self.renderer._screen_width, self.renderer._screen_height
         self.camera = Camera(width=fb_w, height=fb_h, up_axis="Z")
 
         self._paused = paused
@@ -565,11 +565,6 @@ class ViewerGL(ViewerBase):
         point_mesh.update(points, indices, normals, uvs)
         self._point_meshes[str(self.device)] = point_mesh
         return point_mesh
-
-    @override
-    def _arrow_scale(self) -> float:
-        """Contact-arrow length multiplier, sourced from the GL renderer."""
-        return self.renderer.arrow_length_scale
 
     @override
     def _joint_scale(self) -> float:
@@ -826,7 +821,7 @@ class ViewerGL(ViewerBase):
         # Build packed arrays for batched GPU rendering of shape instances
         self._build_packed_vbo_arrays()
 
-        fb_w, fb_h = self.renderer.window.get_framebuffer_size()
+        fb_w, fb_h = self.renderer._screen_width, self.renderer._screen_height
         self.camera = Camera(width=fb_w, height=fb_h, up_axis=model.up_axis if model else "Z")
 
         if prev_camera is not None and model is not None and prev_camera.up_axis == self.camera.up_axis:
@@ -2886,7 +2881,7 @@ class ViewerGL(ViewerBase):
             width: New window width.
             height: New window height.
         """
-        fb_w, fb_h = self.renderer.window.get_framebuffer_size()
+        fb_w, fb_h = self.renderer._screen_width, self.renderer._screen_height
         self.camera.update_screen_size(fb_w, fb_h)
         self._invalidate_pbo()
 

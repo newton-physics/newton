@@ -3,8 +3,6 @@
 
 """KAMINO: Linear Algebra: Sequential LLT (i.e. Cholesky) factorization w/o intra-parallelism"""
 
-from __future__ import annotations
-
 import warp as wp
 
 from ...core.math import FLOAT32_EPS
@@ -24,7 +22,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###

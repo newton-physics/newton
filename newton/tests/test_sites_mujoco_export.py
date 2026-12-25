@@ -4,7 +4,6 @@
 """Tests for site export to MuJoCo."""
 
 import unittest
-import warnings
 
 import numpy as np
 import warp as wp
@@ -37,7 +36,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                     parent = -1
                     if wrapping == "bracket":
                         parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-                        builder.add_joint_fixed(-1, parent)
+                        builder.add_articulation([builder.add_joint_fixed(-1, parent)])
                     sphere = builder.add_shape_sphere(
                         parent, radius=0.4, xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity())
                     )
@@ -48,10 +47,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 model = builder.finalize()
 
                 def make_solver(model=model, cpu=cpu):
-                    with warnings.catch_warnings():
-                        # The bracket is a static body, which only a joint outside articulations creates.
-                        warnings.filterwarnings("ignore", message=".*standalone world roots")
-                        return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                    return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
 
                 solver = make_solver()
                 poses = model.shape_transform.numpy().copy()
@@ -254,7 +250,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu)
 
                 np.testing.assert_allclose(
-                    solver.mjw_model.site_size.numpy(), [[0.1, 0.2, 0.3], [0.05, 0.05, 0.05]], atol=1e-6
+                    solver.mjw_model.site_size.numpy()[0], [[0.1, 0.2, 0.3], [0.05, 0.05, 0.05]], atol=1e-6
                 )
 
                 model.shape_scale.assign(
@@ -264,13 +260,15 @@ class TestMuJoCoSiteExport(unittest.TestCase):
 
                 # Zero components fall back to the first nonzero one, matching export.
                 np.testing.assert_allclose(
-                    solver.mjw_model.site_size.numpy(), [[0.4, 0.5, 0.6], [0.07, 0.07, 0.07]], atol=1e-6
+                    solver.mjw_model.site_size.numpy()[0], [[0.4, 0.5, 0.6], [0.07, 0.07, 0.07]], atol=1e-6
                 )
                 if cpu:
-                    np.testing.assert_allclose(solver.mj_model.site_size, solver.mjw_model.site_size.numpy(), atol=1e-6)
+                    np.testing.assert_allclose(
+                        solver.mj_model.site_size, solver.mjw_model.site_size.numpy()[0], atol=1e-6
+                    )
 
     def test_site_size_updates_batched_worlds(self):
-        """Sync site sizes from uniform runtime scale updates across batched worlds."""
+        """Sync each world's site sizes from runtime scale updates."""
         world = newton.ModelBuilder()
         body = world.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         joint = world.add_joint_free(child=body)
@@ -283,15 +281,17 @@ class TestMuJoCoSiteExport(unittest.TestCase):
         model = builder.finalize()
         solver = SolverMuJoCo(model, disable_contacts=True)
 
-        np.testing.assert_allclose(solver.mjw_model.site_size.numpy(), [[0.1, 0.2, 0.3]], atol=1e-6)
+        np.testing.assert_allclose(solver.mjw_model.site_size.numpy(), [[[0.1, 0.2, 0.3]]] * 2, atol=1e-6)
 
         site_shapes = np.flatnonzero(model.shape_flags.numpy() & int(newton.ShapeFlags.SITE))
         scales = model.shape_scale.numpy()
-        scales[site_shapes] = [0.4, 0.5, 0.6]
+        scales[site_shapes] = [[0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]
         model.shape_scale.assign(scales)
         solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
-        np.testing.assert_allclose(solver.mjw_model.site_size.numpy(), [[0.4, 0.5, 0.6]], atol=1e-6)
+        np.testing.assert_allclose(
+            solver.mjw_model.site_size.numpy(), [[[0.4, 0.5, 0.6]], [[0.7, 0.8, 0.9]]], atol=1e-6
+        )
 
     def test_export_single_site(self):
         """Test that a site is exported to both MuJoCo Warp and regular MuJoCo models."""
