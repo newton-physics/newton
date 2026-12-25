@@ -267,6 +267,8 @@ def test_config_constructor_options(test, device):
     for name, value in (
         ("self_contact_friction_mu", -0.1),
         ("self_contact_friction_mu", np.inf),
+        ("self_contact_friction_mu", 1.0e39),
+        ("self_contact_friction_mu", 1.0e-50),
         ("self_contact_friction_epsilon", 0.0),
         ("self_contact_friction_epsilon", np.nan),
     ):
@@ -1418,7 +1420,10 @@ def test_self_contact_friction_linear_system(test, device):
 
     baseline = assemble(0.0)
     enabled = assemble(mu)
-    for actual, expected in zip(assemble(1.0e38), baseline, strict=True):
+    # Both secant gains overflow float32, but both friction forces still fit.
+    large_mu = 1.0e38
+    large_force, large_diag, large_hx = assemble(large_mu)
+    for actual, expected in zip((large_diag, large_hx), baseline[1:], strict=True):
         np.testing.assert_allclose(actual, expected, atol=2e-5)
     force, diag, hx = (a - b for a, b in zip(enabled, baseline, strict=True))
     for rows, weights, normal, factor in (
@@ -1434,6 +1439,12 @@ def test_self_contact_friction_linear_system(test, device):
             H = gain * jacobian.T @ projector @ jacobian
             expected_diag = np.stack([H[i : i + 3, i : i + 3] for i in range(0, 12, 3)])
             x = probe.numpy()[rows].ravel()
+            np.testing.assert_allclose(
+                (large_force[rows] - baseline[0][rows]).ravel(),
+                -(large_mu / mu) * gain * jacobian.T @ slip,
+                rtol=1e-6,
+                atol=1e-6,
+            )
             np.testing.assert_allclose(force[rows].ravel(), -gain * jacobian.T @ slip, atol=1e-6)
             np.testing.assert_allclose(force[rows].sum(axis=0), 0.0, atol=1e-6)
             np.testing.assert_allclose(diag[rows], expected_diag, atol=1e-5)
@@ -1543,6 +1554,28 @@ def test_self_contact_friction_world_isolation(test, device):
     for actual, expected in zip(suppressed, enabled, strict=True):
         np.testing.assert_allclose(actual, expected, atol=2e-5)
 
+    # A global first vertex must not mask conflicting local owners elsewhere.
+    worlds = np.zeros(model.particle_count, dtype=np.int32)
+    worlds[[0, 3, 6, 12]] = -1
+    model.particle_world.assign(worlds)
+    compatible = assemble(mu)
+    for vertex in (3, 7, 11, 13):
+        test.assertGreater(np.linalg.norm(compatible[0][vertex] - baseline[0][vertex]), 0.0)
+    assemble(mu, suppress=True)
+    test.assertEqual(collision._untangling_faces.numpy()[0], 1)
+    test.assertEqual(collision._untangling_edges.numpy()[2], 1)
+
+    for face_vertex, edge_vertex in ((1, 7), (2, 13)):
+        with test.subTest(face_vertex=face_vertex, edge_vertex=edge_vertex):
+            mixed = worlds.copy()
+            mixed[[face_vertex, edge_vertex]] = 1
+            model.particle_world.assign(mixed)
+            for actual, expected in zip(assemble(mu), baseline, strict=True):
+                np.testing.assert_allclose(actual, expected, atol=2e-5)
+            assemble(mu, suppress=True)
+            np.testing.assert_array_equal(collision._untangling_faces.numpy(), 0)
+            np.testing.assert_array_equal(collision._untangling_edges.numpy(), 0)
+
 
 def test_self_contact_friction_sliding_layers(test, device):
     """Reduce slip between two free cloth layers and preserve their total tangential momentum."""
@@ -1579,6 +1612,18 @@ def test_self_contact_friction_sliding_layers(test, device):
     test.assertIsNone(solver.collision._friction_normals)
     test.assertIsNone(solver.collision._untangling_faces)
     test.assertIsNone(solver.collision._untangling_edges)
+    # Individually representable parameters can still overwhelm the float32 solve.
+    arrays = (state_in.particle_q, state_in.particle_qd, state_out.particle_q, state_out.particle_qd)
+    before = [array.numpy().copy() for array in arrays]
+    for mu, epsilon in ((0.35, 1.0e-35), (1.0e38, 0.01)):
+        with test.subTest(mu=mu, epsilon=epsilon):
+            solver.config.self_contact_friction_mu = mu
+            solver.config.self_contact_friction_epsilon = epsilon
+            with test.assertRaisesRegex(ValueError, "self_contact_friction_epsilon"):
+                layer_velocities()
+            for array, expected in zip(arrays, before, strict=True):
+                np.testing.assert_array_equal(array.numpy(), expected)
+    solver.config.self_contact_friction_epsilon = 0.01
     solver.config.self_contact_friction_mu = 0.35
     sliding = layer_velocities()
     test.assertGreater(baseline[1] - baseline[0], 0.15)

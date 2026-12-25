@@ -362,7 +362,9 @@ For example, configure an existing solver before its next step::
 
 The default coefficient of zero disables self-friction and skips its buffer
 allocations. A positive coefficient couples all four contact vertices in PCG.
-These settings are independent of USD material authoring.
+Self-friction and untangling suppression allow global particles but skip
+contacts that span distinct local worlds. These settings are independent of
+USD material authoring.
 
 For vertex-triangle and edge-edge contacts, friction opposes the relative
 tangential displacement over the current step. Its magnitude increases
@@ -371,6 +373,13 @@ linearly with slip speed up to ``self_contact_friction_epsilon`` (default
 Each nonlinear iteration updates the load and slip. PCG holds the resulting
 tangential stiffness fixed. The solver retains no static friction history
 between steps.
+
+When friction is enabled, the coefficient and the smoothing distance
+(``self_contact_friction_epsilon * dt``) must lie in the positive normal
+float32 range. The solver raises ``ValueError`` before stepping if the
+smoothing distance is less than :math:`2^{-23}` times the coefficient
+times the contact thickness. This limits the ratio of tangential to
+normal stiffness to the precision available in float32.
 
 By default, friction remains active during untangling. Enabling suppression
 skips vertex-triangle friction on the intersected triangle and edge-edge

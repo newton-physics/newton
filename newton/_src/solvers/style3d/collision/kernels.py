@@ -1,16 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any
+
 import warp as wp
 
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
 from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
 
+_vec7i = wp.types.vector(7, wp.int32)
+
 
 @wp.func
-def _self_contact_worlds_compatible(world_a: int, world_b: int) -> bool:
-    return world_a == world_b or world_a == -1 or world_b == -1
+def _self_contact_worlds_compatible(particle_world: wp.array[int], vertices: Any) -> bool:
+    """Allow global particles and at most one distinct local world per contact."""
+    world = int(-1)
+    for i in range(wp.static(len(vertices))):
+        # A boundary edge can lack one of the vertices used for its untangling direction.
+        if vertices[i] >= 0:
+            owner = particle_world[vertices[i]]
+            if owner != -1:
+                if world != -1 and world != owner:
+                    return False
+                world = owner
+    return True
 
 
 @wp.func
@@ -22,14 +36,17 @@ def _self_friction(
     eps_u: float,
 ) -> tuple[wp.vec3, wp.mat33, float]:
     slip = displacement - normal * wp.dot(normal, displacement)
-    # Freeze the secant gain during PCG, including the finite slope at zero slip.
     denominator = wp.max(wp.length(slip), eps_u)
     if denominator <= 0.0 or not wp.isfinite(denominator):
         return wp.vec3(0.0), wp.identity(3, float) * 0.0, 0.0
-    gain = mu * normal_load / denominator
-    if not wp.isfinite(gain):
+    # The bounded slip ratio can give a representable force even when the secant gain overflows.
+    force = -mu * (normal_load * (slip / denominator))
+    if not wp.isfinite(force):
         return wp.vec3(0.0), wp.identity(3, float) * 0.0, 0.0
-    return -gain * slip, gain * (wp.identity(3, float) - wp.outer(normal, normal)), gain
+    gain = (mu / denominator) * normal_load
+    if not wp.isfinite(gain):
+        return force, wp.identity(3, float) * 0.0, 0.0
+    return force, gain * (wp.identity(3, float) - wp.outer(normal, normal)), gain
 
 
 @wp.func
@@ -201,7 +218,7 @@ def handle_vertex_triangle_contacts_kernel(
 
         if (
             mu > 0.0
-            and _self_contact_worlds_compatible(particle_world[vid], particle_world[face[0]])
+            and _self_contact_worlds_compatible(particle_world, wp.vec4i(vid, face[0], face[1], face[2]))
             and (not untangling_faces or untangling_faces[fid] == 0)
         ):
             displacement = (
@@ -307,7 +324,7 @@ def handle_edge_edge_contacts_kernel(
 
             if (
                 mu > 0.0
-                and _self_contact_worlds_compatible(particle_world[edge0[0]], particle_world[edge1[0]])
+                and _self_contact_worlds_compatible(particle_world, wp.vec4i(edge0[0], edge0[1], edge1[0], edge1[1]))
                 and (not untangling_edges or (untangling_edges[eid] == 0 and untangling_edges[idx] == 0))
             ):
                 displacement = wp.lerp(x0 - pos_prev[edge0[0]], x1 - pos_prev[edge0[1]], s) - wp.lerp(
@@ -506,7 +523,9 @@ def solve_untangling_kernel(
         if wp.length(G) < 1.0e-12:
             continue
         G = wp.normalize(G)
-        if untangling_faces and _self_contact_worlds_compatible(particle_world[edge[0]], particle_world[face[0]]):
+        if untangling_faces and _self_contact_worlds_compatible(
+            particle_world, _vec7i(edge[0], edge[1], edge[2], edge[3], face[0], face[1], face[2])
+        ):
             wp.atomic_max(untangling_faces, fid, 1)
             suppress_edge_friction = True
 
