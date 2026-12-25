@@ -23,7 +23,7 @@ from ..core._warnings import _external_warning_stacklevel
 from ..core.types import Transform, Vec3
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Heightfield, Mesh, compute_inertia_shape
-from ..geometry.inertia import _inverse_inertia
+from ..geometry.inertia import _compute_zero_thickness_shell_inertia, _inverse_inertia
 
 if TYPE_CHECKING:
     from ..sim.builder import ModelBuilder
@@ -414,10 +414,10 @@ class _UnitGeometry:
             np.asarray(properties[2], dtype=np.float64).reshape(3, 3),
         )
 
-    def get(self, collider: MassInputCollider, *, solid: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
+    def get(self, collider: MassInputCollider, *, thin_shell: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
         """Return the unit-density volume, center of mass, and inertia in the shape frame.
 
-        With ``solid``, hollow geometry is integrated as solid geometry instead.
+        With ``thin_shell``, hollow geometry uses its zero-thickness thin-shell limit instead.
         """
         use_mjc_mesh = (
             collider.type == GeoType.MESH and collider.mesh_inertia is not None and isinstance(collider.src, Mesh)
@@ -436,7 +436,20 @@ class _UnitGeometry:
                 self._cache[key] = cached
             return cached
 
-        is_solid = True if solid else bool(collider.is_solid)
+        if thin_shell:
+            key = (
+                int(collider.type),
+                tuple(float(s) for s in collider.scale),
+                id(collider.src),
+                "thin_shell",
+            )
+            cached = self._cache.get(key)
+            if cached is None:
+                cached = _compute_zero_thickness_shell_inertia(collider.type, collider.scale, collider.src)
+                self._cache[key] = cached
+            return cached
+
+        is_solid = bool(collider.is_solid)
         key = (
             int(collider.type),
             tuple(float(s) for s in collider.scale),
@@ -464,6 +477,7 @@ def _resolve_colliders(
     body_values: list[_Effective],
     strict_rows: set[int],
     resolver: _MassApiResolver,
+    initial_rows: set[int] = frozenset(),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return each collider's body row, mass, body-frame center of mass, and inertia about it."""
     geometry = _UnitGeometry()
@@ -471,61 +485,18 @@ def _resolve_colliders(
     masses: list[float] = []
     centers: list[np.ndarray] = []
     inertias: list[np.ndarray] = []
+    populated_rows: set[int] = set(initial_rows)
+    deferred_zero_shells: list[tuple[int, MassInputCollider, _Effective, float]] = []
 
-    for collider in colliders:
-        row = row_of_body.get(collider.body)
-        if row is None or collider.type == GeoType.PLANE:
-            continue
-        strict = row in strict_rows
-        values = resolver.resolve(collider.mass_api, collider.label)
-        if values.applied and values.mass is None and values.raw_mass is not None and values.raw_mass != 0.0:
-            resolver.warn_once(
-                collider.label,
-                "mass",
-                f"{collider.label}: authored MassAPI mass must be positive and finite; "
-                "deriving the collider mass from its density.",
-            )
-
-        # As in OpenUSD, mass, inertia, and center of mass are resolved independently.
-        density = None
-        if values.mass is None:
-            body = body_values[row]
-            if values.density is not None:
-                density = values.density
-            elif body.density is not None:
-                density = body.density
-            else:
-                density = collider.density
-            if density <= 0.0:
-                continue
-
-        # Only a fully specified collider can bypass geometry. A shell with authored mass
-        # but no volume uses the solid geometry for whichever quantities are missing.
-        # MuJoCo mesh_inertia modes define their own integration (including zero-thickness shell).
-        if values.mass is None or not values.has_inertia or values.center_of_mass is None:
-            is_mjc_mesh = collider.type == GeoType.MESH and collider.mesh_inertia is not None
-            use_solid = (
-                not is_mjc_mesh and values.mass is not None and not collider.is_solid and collider.thickness == 0.0
-            )
-            geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=use_solid)
-            if (
-                geometry_volume <= 0.0
-                and not is_mjc_mesh
-                and values.mass is not None
-                and not collider.is_solid
-                and not use_solid
-            ):
-                geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=True)
-            if geometry_volume <= 0.0:
-                if strict and not is_mjc_mesh:
-                    warnings.warn(
-                        f"Skipping collider {collider.label} in mass aggregation: "
-                        "unable to derive positive unit-density mass.",
-                        NewtonWarning,
-                        stacklevel=_external_warning_stacklevel(),
-                    )
-                continue
-
+    def _record_collider(
+        row: int,
+        collider: MassInputCollider,
+        values: _Effective,
+        density: float | None,
+        geometry_volume: float,
+        geometry_com: np.ndarray,
+        geometry_inertia: np.ndarray,
+    ) -> None:
         mass = values.mass if values.mass is not None else density * geometry_volume
         shape_position, shape_rotation = _transform_arrays(collider.xform)
         if collider.prim_xform is None or collider.prim_xform is collider.xform:
@@ -557,6 +528,95 @@ def _resolve_colliders(
         masses.append(mass)
         centers.append(center)
         inertias.append(inertia)
+        if mass > 0.0:
+            populated_rows.add(row)
+
+    for collider in colliders:
+        row = row_of_body.get(collider.body)
+        if row is None or collider.type == GeoType.PLANE:
+            continue
+        strict = row in strict_rows
+        values = resolver.resolve(collider.mass_api, collider.label)
+        if values.applied and values.mass is None and values.raw_mass is not None and values.raw_mass != 0.0:
+            resolver.warn_once(
+                collider.label,
+                "mass",
+                f"{collider.label}: authored MassAPI mass must be positive and finite; "
+                "deriving the collider mass from its density.",
+            )
+
+        # As in OpenUSD, mass, inertia, and center of mass are resolved independently.
+        density = None
+        if values.mass is None:
+            body = body_values[row]
+            if values.density is not None:
+                density = values.density
+            elif body.density is not None:
+                density = body.density
+            else:
+                density = collider.density
+            if density <= 0.0:
+                continue
+
+        # Only a fully specified collider can bypass geometry. A zero-thickness shell with
+        # authored mass uses its thin-shell limit (t -> 0+) for whichever quantities are missing.
+        # MuJoCo mesh_inertia modes define their own integration (including zero-thickness shell).
+        geometry_volume = 0.0
+        geometry_com = np.zeros(3, dtype=np.float64)
+        geometry_inertia = np.zeros((3, 3), dtype=np.float64)
+        if values.mass is None or not values.has_inertia or values.center_of_mass is None:
+            is_mjc_mesh = collider.type == GeoType.MESH and collider.mesh_inertia is not None
+            is_zero_shell = not is_mjc_mesh and not collider.is_solid and collider.thickness == 0.0
+            if (
+                is_zero_shell
+                and values.mass is None
+                and body_values[row].mass is not None
+                and not values.has_inertia
+                and row not in initial_rows
+            ):
+                # Body-level authored mass rescales the aggregate; defer so a zero-thickness shell
+                # only uses its thin-shell limit when no positive-volume collider contributes.
+                deferred_zero_shells.append((row, collider, values, density))
+                continue
+            use_thin_shell = is_zero_shell and values.mass is not None
+            geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, thin_shell=use_thin_shell)
+            if (
+                geometry_volume <= 0.0
+                and not is_mjc_mesh
+                and values.mass is not None
+                and not collider.is_solid
+                and not use_thin_shell
+            ):
+                geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, thin_shell=True)
+            if geometry_volume <= 0.0:
+                if strict and not is_mjc_mesh:
+                    warnings.warn(
+                        f"Skipping collider {collider.label} in mass aggregation: "
+                        "unable to derive positive unit-density mass.",
+                        NewtonWarning,
+                        stacklevel=_external_warning_stacklevel(),
+                    )
+                continue
+
+        _record_collider(row, collider, values, density, geometry_volume, geometry_com, geometry_inertia)
+
+    # Snapshot rows that already have positive volume/mass before resolving deferred thin shells,
+    # so multiple zero-thickness shell colliders on the same body all receive thin-shell treatment.
+    base_populated_rows = frozenset(populated_rows)
+    for row, collider, values, density in deferred_zero_shells:
+        strict = row in strict_rows
+        use_thin_shell = row not in base_populated_rows
+        geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, thin_shell=use_thin_shell)
+        if geometry_volume <= 0.0:
+            if strict:
+                warnings.warn(
+                    f"Skipping collider {collider.label} in mass aggregation: "
+                    "unable to derive positive unit-density mass.",
+                    NewtonWarning,
+                    stacklevel=_external_warning_stacklevel(),
+                )
+            continue
+        _record_collider(row, collider, values, density, geometry_volume, geometry_com, geometry_inertia)
 
     if not rows:
         return np.zeros(0, dtype=np.int64), np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3, 3))
@@ -719,10 +779,10 @@ def resolve_mass_properties(
     active_rows = {row for row, needed in enumerate(needs_colliders) if needed}
     row_of_active_body = {body: row for body, row in row_of_body.items() if row in active_rows}
 
-    rows, masses, centers, inertias = _resolve_colliders(
-        colliders, row_of_active_body, body_values, strict_rows, resolver
-    )
     initial = _initial_contributions(builder, bodies)
+    rows, masses, centers, inertias = _resolve_colliders(
+        colliders, row_of_active_body, body_values, strict_rows, resolver, set(initial[0])
+    )
     if initial[0]:
         rows = np.concatenate([np.array(initial[0]), rows]).astype(np.int64)
         masses = np.concatenate([np.array(initial[1]), masses])
