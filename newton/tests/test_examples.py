@@ -2557,6 +2557,8 @@ add_example_test(
             }
             for ordering in ("meca", "rcm")
         ],
+        # Resting on its side, the boxes must settle without contact chatter.
+        {"test_suffix": "on_side", "test_options": {"requires": ("pxr.Usd",), "num-frames": 40, "on-side": True}},
     ],
     use_viewer=True,
 )
