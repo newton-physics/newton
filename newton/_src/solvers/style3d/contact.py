@@ -311,7 +311,7 @@ def friction_load_multiply_kernel(
 @wp.kernel
 def eval_soft_contact_kernel(
     x: wp.array[wp.vec3],
-    x_prev: wp.array[wp.vec3],
+    particle_displacement: wp.array[wp.vec3],
     affine_x: wp.array[wp.vec3],
     affine_prev: wp.array[wp.vec3],
     affine_inertia: wp.array[wp.vec3],
@@ -383,7 +383,7 @@ def eval_soft_contact_kernel(
                 + surface[1] * affine_inertia[start + 2]
                 + surface[2] * affine_inertia[start + 3]
             )
-    velocity = ((x[particle] - x_prev[particle]) - (current - previous)) / dt - surface
+    velocity = (particle_displacement[particle] - (current - previous)) / dt - surface
     vn = wp.dot(n, velocity)
     vt = velocity - vn * n
     contact_mu = wp.sqrt(wp.max(0.0, mu * shape_mu[shape]))
@@ -466,6 +466,7 @@ class Contact:
         x: wp.array[wp.vec3],
         x_prev: wp.array[wp.vec3],
         x_inertia: wp.array[wp.vec3],
+        particle_displacement: wp.array[wp.vec3],
         solver_flags: wp.array[int],
         rhs: wp.array[wp.vec3] | None,
         diag: wp.array[wp.mat33] | None,
@@ -546,7 +547,7 @@ class Contact:
                 dim=contacts.soft_contact_max if export else len(self._soft_tangents),
                 inputs=[
                     x,
-                    x_prev,
+                    particle_displacement,
                     affine_x,
                     affine_prev,
                     affine_inertia,

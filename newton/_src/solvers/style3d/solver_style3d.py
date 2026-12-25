@@ -596,6 +596,8 @@ class SolverStyle3D(SolverBase):
         self._rhs = wp.zeros(self._dof_block_count, dtype=wp.vec3, device=self.device)
         self._x_prev = wp.zeros(self._dof_block_count, dtype=wp.vec3, device=self.device)
         self._x_inertia = wp.zeros(self._dof_block_count, dtype=wp.vec3, device=self.device)
+        self._inertial_displacement = wp.zeros(self._particle_count, dtype=wp.vec3, device=self.device)
+        self._displacement = wp.zeros(self._particle_count, dtype=wp.vec3, device=self.device)
 
         # Per-step scalar mass/PD diagonal, excluding nonlinear contributions.
         self._A_diag_base = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
@@ -750,7 +752,14 @@ class SolverStyle3D(SolverBase):
                 self.model.body_inertia,
                 self.model.body_flags,
             ],
-            outputs=[self._x_inertia, self._A_diag_base, self._dx, self._affine_mass_off_diag],
+            outputs=[
+                self._x_inertia,
+                self._inertial_displacement,
+                self._displacement,
+                self._A_diag_base,
+                self._dx,
+                self._affine_mass_off_diag,
+            ],
             device=self.device,
         )
 
@@ -800,6 +809,8 @@ class SolverStyle3D(SolverBase):
                     dt,
                     self._x,
                     self._x_inertia,
+                    self._inertial_displacement,
+                    self._displacement,
                     self._particle_count,
                     self.model.particle_mass,
                     self.model.body_mass,
@@ -865,7 +876,7 @@ class SolverStyle3D(SolverBase):
                     state_in.body_qd,
                     particle_q,
                     self._rhs[: self._particle_count],
-                    self._x_prev[: self._particle_count],
+                    self._displacement,
                     self._A_diag_base[: self._particle_count],
                     include_body_contacts=self._contact is None,
                 )
@@ -901,6 +912,7 @@ class SolverStyle3D(SolverBase):
                     self._x,
                     self._x_prev,
                     self._x_inertia,
+                    self._displacement,
                     self._particle_flags,
                     self._rhs,
                     self._A_diag,
@@ -944,8 +956,8 @@ class SolverStyle3D(SolverBase):
             wp.launch(
                 nonlinear_step_kernel,
                 dim=self._dof_block_count,
-                inputs=[self._x],
-                outputs=[self._x, self._dx],
+                inputs=[self._particle_count, self._x_prev, self._x],
+                outputs=[self._x, self._displacement, self._dx],
                 device=self.device,
             )
 
@@ -976,6 +988,7 @@ class SolverStyle3D(SolverBase):
                     self._x,
                     self._x_prev,
                     self._x_inertia,
+                    self._displacement,
                     self._particle_flags,
                     None,
                     None,
@@ -990,7 +1003,7 @@ class SolverStyle3D(SolverBase):
                     state_out.body_q,
                     state_in.body_qd,
                     particle_q,
-                    self._x_prev[: self._particle_count],
+                    self._displacement,
                     None,
                     None,
                     contact_f=contact_f[contacts.rigid_contact_max :],
@@ -999,7 +1012,7 @@ class SolverStyle3D(SolverBase):
         wp.launch(
             kernel=update_velocity_kernel,
             dim=self._dof_block_count,
-            inputs=[dt, self._particle_count, self._x_prev, self._x],
+            inputs=[dt, self._particle_count, self._x_prev, self._x, self._displacement],
             outputs=[self._v],
             device=self.device,
         )

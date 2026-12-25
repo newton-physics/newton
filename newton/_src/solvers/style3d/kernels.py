@@ -214,6 +214,8 @@ def init_step_kernel(
     body_flags: wp.array[wp.int32],
     # outputs
     x_inertia: wp.array[wp.vec3],
+    inertial_displacement: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
     A_diag_base: wp.array[float],
     dx: wp.array[wp.vec3],
     affine_mass_off_diag: wp.array[wp.vec3],
@@ -223,8 +225,10 @@ def init_step_kernel(
     if tid < particle_count:
         x_last = x_curr[tid]
         x_prev[tid] = x_last
+        displacement[tid] = wp.vec3(0.0)
 
         if not particle_flags[tid] & ParticleFlags.ACTIVE:
+            inertial_displacement[tid] = wp.vec3(0.0)
             x_inertia[tid] = x_prev[tid]
             A_diag_base[tid] = 0.0
             dx[tid] = wp.vec3(0.0)
@@ -234,7 +238,8 @@ def init_step_kernel(
             A_diag_base[tid] = pd_diag[tid] + mass / (dt * dt)
             world_idx = particle_world[tid]
             world_g = gravity[world_idx]
-            x_inertia[tid] = x_last + v_prev * dt + (world_g + f_ext[tid] / mass) * (dt * dt)
+            inertial_displacement[tid] = v_prev * dt + (world_g + f_ext[tid] / mass) * (dt * dt)
+            x_inertia[tid] = x_last + inertial_displacement[tid]
             dx[tid] = v_prev * dt
     else:
         body = tid - particle_count
@@ -267,6 +272,8 @@ def init_rhs_kernel(
     dt: float,
     x_curr: wp.array[wp.vec3],
     x_inertia: wp.array[wp.vec3],
+    inertial_displacement: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
     particle_count: int,
     particle_masses: wp.array[float],
     body_mass: wp.array[float],
@@ -279,7 +286,7 @@ def init_rhs_kernel(
     tid = wp.tid()
 
     if tid < particle_count:
-        rhs[tid] = (x_inertia[tid] - x_curr[tid]) * particle_masses[tid] / (dt * dt)
+        rhs[tid] = (inertial_displacement[tid] - displacement[tid]) * particle_masses[tid] / (dt * dt)
         return
 
     body = tid - particle_count
@@ -367,13 +374,21 @@ def accept_friction_correction(
 
 @wp.kernel
 def nonlinear_step_kernel(
+    particle_count: int,
+    x_prev: wp.array[wp.vec3],
     x_in: wp.array[wp.vec3],
     # outputs
     x_out: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
     dx: wp.array[wp.vec3],
 ):
     tid = wp.tid()
-    x_out[tid] = x_in[tid] + dx[tid]
+    if tid < particle_count:
+        # Preserve corrections smaller than the spacing between world positions.
+        displacement[tid] = displacement[tid] + dx[tid]
+        x_out[tid] = x_prev[tid] + displacement[tid]
+    else:
+        x_out[tid] = x_in[tid] + dx[tid]
     dx[tid] = wp.vec3(0.0)
 
 
@@ -383,10 +398,11 @@ def update_velocity_kernel(
     particle_count: int,
     prev_pos: wp.array[wp.vec3],
     pos: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
     vel: wp.array[wp.vec3],
 ):
     tid = wp.tid()
     if tid < particle_count:
-        vel[tid] = 0.998 * (pos[tid] - prev_pos[tid]) / dt
+        vel[tid] = 0.998 * displacement[tid] / dt
     else:
         vel[tid] = (pos[tid] - prev_pos[tid]) / dt

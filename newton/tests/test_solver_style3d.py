@@ -727,6 +727,45 @@ def test_global_particles_use_global_gravity(test, device):
     test.assertTrue(np.all(state_1.particle_qd.numpy()[:, 2] < -1.0e-6))
 
 
+def test_small_displacements_far_from_origin(test, device):
+    """Preserve sub-ULP particle corrections across nonlinear iterations."""
+    solver_type = newton.solvers.SolverStyle3D
+    dt = 1.0 / 128.0
+    gravity = 2.0
+    iterations = 3
+    stiffness = 3.0 / dt**2
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+    solver_type.register_custom_attributes(builder)
+    # The inertial target is one float32 spacing above 1024 m and half a spacing above 2048 m.
+    heights = np.array([0.0, 1024.0, 2048.0], dtype=np.float32)
+    for z in heights:
+        newton.solvers.style3d.add_cloth_mesh(
+            builder,
+            pos=(0.0, 0.0, z),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            vertices=[(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+            indices=[0, 1, 2],
+            density=6.0,
+            tri_aniso_ke=wp.vec3(stiffness, stiffness, 0.0),
+        )
+        builder.particle_flags[-2:] = [0, 0]
+    model = builder.finalize(device=device)
+    solver = solver_type(model, config=solver_type.Config(iterations=iterations, linear_iterations=1))
+    state_in, state_out = model.state(), model.state()
+    solver.step(state_in, state_out, None, None, dt)
+
+    # Each free vertex has unit mass and PD diagonal 3 / dt**2, so each iteration
+    # closes one quarter of the remaining gap at these small deflections.
+    expected_dz = gravity * dt**2 * (1.0 - 0.75**iterations)
+    z = state_out.particle_q.numpy()[::3, 2]
+    vz = state_out.particle_qd.numpy()[::3, 2]
+    np.testing.assert_allclose(vz, 0.998 * expected_dz / dt, rtol=1e-5)
+    np.testing.assert_allclose(z[0], expected_dz, rtol=1e-5)
+    # The final position advances by one spacing at 1024 m and rounds back to 2048 m.
+    np.testing.assert_array_equal(z[1:], heights[1:] + np.float32(expected_dz))
+
+
 def test_dynamics_with_empty_ranges(test, device):
     """Advance the selected entities even when a solver range is empty."""
     solver_type = newton.solvers.SolverStyle3D
@@ -1590,6 +1629,30 @@ def test_soft_contact_linear_system(test, device):
                 rtol=1e-6,
             )
 
+    # Slip below half an ULP must still affect both the solve and the exported reaction.
+    config.iterations = 3
+    dt = 1.0 / 128.0
+    contacts.soft_contact_shape.fill_(ground)
+    contacts.soft_contact_body_vel.zero_()
+    state_in.body_qd.zero_()
+    state_in.particle_qd.fill_(wp.vec3(0.005, 0.0, 0.0))
+    positions = state_in.particle_q.numpy().copy()
+    positions[:, 0] -= positions[0, 0]
+    for active_solver, obs in ((solver, observables), (cloth_solver, cloth_observables)):
+        with test.subTest(mode="slow_slip", dynamics=active_solver.dynamics):
+            samples = []
+            for x in (0.0, 2048.0):
+                state_in.particle_q.assign(positions + np.array([x, 0.0, 0.0], dtype=np.float32))
+                contacts.soft_contact_body_pos.fill_(wp.vec3(x, -0.1, 0.0))
+                active_solver.step(state_in, state_out, None, contacts, dt, observables=obs)
+                samples.append((state_out.particle_qd.numpy()[0, 0], obs.contact_f.numpy()[0, 0]))
+            vx, fx = samples[0]
+            test.assertGreater(fx, 0.0)
+            test.assertGreater(vx, 0.0)
+            test.assertLess(vx, 0.998 * 0.005)
+            test.assertEqual(state_out.particle_q.numpy()[0, 0], 2048.0)
+            np.testing.assert_allclose(samples[1], samples[0], rtol=1e-5)
+
 
 def test_deformable_contact_observables(test, device):
     """Export final prescribed-body reactions without changing cloth motion or solver buffers."""
@@ -1676,7 +1739,7 @@ def test_deformable_contact_observables(test, device):
                 state_out.body_q,
                 state_in.body_qd,
                 solver._x,
-                solver._x_prev,
+                solver._displacement,
                 particle_forces,
                 solver.collision.contact_hessian_diags,
                 contact_f=observables.contact_f[contacts.rigid_contact_max :],
@@ -3259,6 +3322,14 @@ add_function_test(
     TestSolverStyle3D,
     "test_global_particles_use_global_gravity",
     test_global_particles_use_global_gravity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_small_displacements_far_from_origin",
+    test_small_displacements_far_from_origin,
     devices=devices,
     check_output=False,
 )
