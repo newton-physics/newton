@@ -107,6 +107,9 @@ class ViewerGui:
             window.push_handlers(on_close=self.close_console)
         self._example_tree: dict[str, list[tuple[str, str]]] | None = None
         """Example names and module paths by category, from the example runner's browser hook."""
+        # Bumped on every configure_example_browser call so the workspace rebuilds
+        # its cached rows even when the host mutates and passes the same dict.
+        self._example_tree_revision = 0
         self._example_switch: Callable[[str], None] | None = None
         self._example_current: str | None = None
         self._frame_camera_pending = False
@@ -993,6 +996,7 @@ class ViewerGui:
         """
         first = self._example_tree is None
         self._example_tree, self._example_switch = tree, callback
+        self._example_tree_revision += 1
         if current is not _KEEP_CURRENT:
             self._example_current = current
         if first and not self.workspace_enabled:

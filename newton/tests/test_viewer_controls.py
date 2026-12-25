@@ -3988,6 +3988,7 @@ def _make_stub_gui(viewer, *, workspace_enabled: bool = True):
     gui.workspace = None
     gui.workspace_enabled = workspace_enabled
     gui._example_tree = None
+    gui._example_tree_revision = 0
     gui._example_switch = None
     gui._example_current = None
     gui._ui_callbacks = {"panel": [], "side": [], "stats": [], "free": [], "rendering": []}
@@ -4269,6 +4270,51 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         ws._example_expanded.discard("robot")
         ws._rebuild_example_rows(catalog)
         self.assertNotIn("robot", ws._example_expanded)
+
+    def test_example_browser_rebuilds_rows_when_same_catalog_is_reconfigured(self):
+        """Show entries appended to the same catalog dict once it is configured again."""
+        viewer = _make_stub_viewer()
+        gui = _make_stub_gui(viewer, workspace_enabled=True)
+        catalog = {"basic": [("pendulum", "newton.examples.basic.example_basic_pendulum")]}
+        viewer.configure_example_browser(catalog, lambda _m: None)
+
+        ws = ViewerWorkspace.__new__(ViewerWorkspace)
+        ws.gui = gui
+        ws.example_search = ""
+        ws._example_expanded = {"basic"}
+        ws._example_rows = []
+        ws._example_all_folders = ()
+        ws._example_stats = (0, 0, 0)
+        ws._example_query = None
+        ws._example_last_current = None
+        ws._example_revealed_key = None
+
+        def draw_gate():
+            # Same cache gate as the start of _example_browser.
+            tree = gui._example_tree
+            cache_key = (
+                id(tree),
+                gui._example_tree_revision,
+                ws.example_search,
+                frozenset(ws._example_expanded),
+                gui._example_current,
+            )
+            if cache_key != ws._example_query:
+                ws._rebuild_example_rows(tree)
+
+        def listed():
+            return sorted(row[4] for row in ws._example_rows if row[0] == "example")
+
+        draw_gate()
+        self.assertEqual(listed(), ["pendulum"])
+
+        catalog["basic"].append(("cartpole", "newton.examples.basic.example_basic_cartpole"))
+        draw_gate()
+        self.assertEqual(listed(), ["pendulum"])
+
+        viewer.configure_example_browser(catalog, lambda _m: None)
+        draw_gate()
+        self.assertEqual(listed(), ["cartpole", "pendulum"])
 
     def test_example_browser_reveals_current_program_when_its_category_changes(self):
         """Reveal the current program's folders again when a new catalog moves it to another category."""

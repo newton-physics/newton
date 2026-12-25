@@ -1414,7 +1414,13 @@ class ViewerWorkspace:
         self._example_rows = rows
         self._example_all_folders = tuple(all_folders)
         self._example_stats = (len(all_folders), matched_examples, total_examples)
-        self._example_query = (id(tree), self.example_search, frozenset(self._example_expanded), current)
+        self._example_query = (
+            id(tree),
+            self.gui._example_tree_revision,
+            self.example_search,
+            frozenset(self._example_expanded),
+            current,
+        )
 
     def _example_browser(self, tree: dict[str, list[tuple[str, str]]]) -> None:
         """Draw the Examples tab as a searchable, clipped folder tree matching the Scene explorer."""
@@ -1424,7 +1430,13 @@ class ViewerWorkspace:
             "##example_search", "Search examples or folders...", self.example_search
         )
         current = self.gui._example_current
-        cache_key = (id(tree), self.example_search, frozenset(self._example_expanded), current)
+        cache_key = (
+            id(tree),
+            self.gui._example_tree_revision,
+            self.example_search,
+            frozenset(self._example_expanded),
+            current,
+        )
         if cache_key != self._example_query:
             self._rebuild_example_rows(tree)
 
