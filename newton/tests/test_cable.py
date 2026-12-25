@@ -4271,6 +4271,54 @@ def _cable_graph_collision_filter_pairs_impl(test: unittest.TestCase, device):
         assert_body_pair_filtered(builder, model, a, b)
 
 
+def _cable_self_overlap_collision_filter_impl(test: unittest.TestCase, device):
+    """Non-incident rod segments overlapping along the rest graph produce zero rest contacts."""
+
+    def is_filtered(builder: newton.ModelBuilder, model: newton.Model, body_a: int, body_b: int) -> bool:
+        sa = int(builder.body_shapes[body_a][0])
+        sb = int(builder.body_shapes[body_b][0])
+        return (min(sa, sb), max(sa, sb)) in model.shape_collision_filter_pairs
+
+    radius = 0.004
+    seg_len = 0.004
+    pts_fine = [wp.vec3(i * seg_len, 0.0, 0.05) for i in range(9)]
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0002)
+    bodies, _ = builder.add_rod(rod=newton.Rod(pts_fine, radius=radius), cfg=cfg)
+    model = builder.finalize(device=device)
+
+    test.assertTrue(is_filtered(builder, model, bodies[0], bodies[2]))
+    test.assertTrue(is_filtered(builder, model, bodies[0], bodies[3]))
+    test.assertFalse(is_filtered(builder, model, bodies[0], bodies[4]))
+
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    n_ring = 24
+    ring_r = (n_ring * seg_len) / (2.0 * np.pi)
+    pts_ring = [
+        wp.vec3(
+            float(ring_r * np.cos(2.0 * np.pi * i / n_ring)),
+            float(ring_r * np.sin(2.0 * np.pi * i / n_ring)),
+            0.05,
+        )
+        for i in range(n_ring)
+    ]
+    pts_ring.append(pts_ring[0])
+    builder_r = newton.ModelBuilder()
+    bodies_r, _ = builder_r.add_rod(rod=newton.Rod(pts_ring, radius=radius, closed=True), cfg=cfg)
+    model_r = builder_r.finalize(device=device)
+    test.assertTrue(is_filtered(builder_r, model_r, bodies_r[0], bodies_r[-2]))
+    test.assertTrue(is_filtered(builder_r, model_r, bodies_r[1], bodies_r[-1]))
+
+    pipeline_r = newton.CollisionPipeline(model_r)
+    contacts_r = pipeline_r.contacts()
+    pipeline_r.collide(model_r.state(), contacts_r)
+    test.assertEqual(int(contacts_r.rigid_contact_count.numpy()[0]), 0)
+
+
 def _collect_rigid_body_contact_forces_impl(test: unittest.TestCase, device):
     """VBD rigid contact-force query returns valid per-contact buffers."""
     builder = newton.ModelBuilder()
@@ -7516,6 +7564,64 @@ class TestCable(unittest.TestCase):
                 rest_rotation=wp.quat(0.0, 0.0, 0.0, 0.0),
             )
 
+    def test_cable_self_overlap_collision_filter_rules(self):
+        """Host-side rest-overlap filter rules for coarse chains, margins, opt-out, and junctions."""
+
+        def is_filtered(builder: newton.ModelBuilder, body_a: int, body_b: int) -> bool:
+            sa = int(builder.body_shapes[body_a][0])
+            sb = int(builder.body_shapes[body_b][0])
+            return (min(sa, sb), max(sa, sb)) in builder.shape_collision_filter_pairs
+
+        radius = 0.004
+        seg_len = 0.004
+        pts_fine = [wp.vec3(i * seg_len, 0.0, 0.05) for i in range(6)]
+        pts_coarse = [wp.vec3(i * 0.012, 0.0, 0.05) for i in range(5)]
+
+        builder_c = newton.ModelBuilder()
+        bodies_c, _ = builder_c.add_rod(rod=newton.Rod(pts_coarse, radius=radius))
+        self.assertFalse(is_filtered(builder_c, bodies_c[0], bodies_c[2]))
+
+        builder_m = newton.ModelBuilder()
+        cfg_m = newton.ModelBuilder.ShapeConfig(margin=0.002)
+        bodies_m, _ = builder_m.add_rod(rod=newton.Rod(pts_coarse, radius=radius), cfg=cfg_m)
+        self.assertTrue(is_filtered(builder_m, bodies_m[0], bodies_m[2]))
+        self.assertFalse(is_filtered(builder_m, bodies_m[0], bodies_m[3]))
+
+        builder_opt = newton.ModelBuilder()
+        bodies_opt, _ = builder_opt.add_rod(
+            rod=newton.Rod(pts_fine, radius=radius),
+            rest_overlap_collision_filter=False,
+        )
+        self.assertTrue(is_filtered(builder_opt, bodies_opt[0], bodies_opt[1]))
+        self.assertFalse(is_filtered(builder_opt, bodies_opt[0], bodies_opt[2]))
+
+        builder_parent_off = newton.ModelBuilder()
+        cfg_parent_off = newton.ModelBuilder.ShapeConfig(collision_filter_parent=False)
+        bodies_po, _ = builder_parent_off.add_rod(rod=newton.Rod(pts_fine, radius=radius), cfg=cfg_parent_off)
+        self.assertFalse(is_filtered(builder_parent_off, bodies_po[0], bodies_po[1]))
+        self.assertTrue(is_filtered(builder_parent_off, bodies_po[0], bodies_po[2]))
+
+        pts_y = [
+            wp.vec3(0.0, 0.0, 0.05),
+            wp.vec3(seg_len, 0.0, 0.05),
+            wp.vec3(0.0, seg_len, 0.05),
+            wp.vec3(-seg_len, 0.0, 0.05),
+        ]
+        builder_y = newton.ModelBuilder()
+        bodies_y, joints_y = builder_y.add_rod(
+            rod=newton.Rod(pts_y, edges=[(0, 1), (0, 2), (0, 3)], radius=radius),
+            junction_collision_filter=False,
+        )
+        jointed_y = {(int(builder_y.joint_parent[j]), int(builder_y.joint_child[j])) for j in joints_y}
+        jointed_y |= {(b, a) for a, b in jointed_y}
+        unfiltered_siblings = [
+            (a, b)
+            for i, a in enumerate(bodies_y)
+            for b in bodies_y[i + 1 :]
+            if (a, b) not in jointed_y and not is_filtered(builder_y, a, b)
+        ]
+        self.assertEqual(len(unfiltered_siblings), 1)
+
 
 add_function_test(
     TestCable,
@@ -7730,6 +7836,12 @@ add_function_test(
     TestCable,
     "test_cable_graph_collision_filter_pairs",
     _cable_graph_collision_filter_pairs_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_cable_self_overlap_collision_filter",
+    _cable_self_overlap_collision_filter_impl,
     devices=devices,
 )
 add_function_test(

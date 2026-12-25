@@ -10,6 +10,7 @@ import ctypes
 import functools
 import gc
 import hashlib
+import heapq
 import logging
 import math
 import operator
@@ -11735,6 +11736,7 @@ class ModelBuilder:
         label: str | None,
         wrap_in_articulation: bool,
         junction_collision_filter: bool,
+        rest_overlap_collision_filter: bool = True,
         color: Vec3 | None,
         warn_deprecated_body_frame_origin: bool = False,
     ) -> tuple[list[int], list[int]]:
@@ -11807,6 +11809,7 @@ class ModelBuilder:
                 closed=rod.closed,
                 label=label,
                 wrap_in_articulation=wrap_in_articulation,
+                rest_overlap_collision_filter=rest_overlap_collision_filter,
                 color=color,
                 warn_deprecated_body_frame_origin=warn_deprecated_body_frame_origin,
             )
@@ -11831,6 +11834,7 @@ class ModelBuilder:
                 wrap_in_articulation=wrap_in_articulation,
                 quaternions=rod_quaternions,
                 junction_collision_filter=junction_collision_filter,
+                rest_overlap_collision_filter=rest_overlap_collision_filter,
                 color=color,
                 warn_deprecated_body_frame_origin=warn_deprecated_body_frame_origin,
             )
@@ -11877,6 +11881,7 @@ class ModelBuilder:
         closed: bool,
         label: str | None,
         wrap_in_articulation: bool,
+        rest_overlap_collision_filter: bool = True,
         color: Vec3 | None,
         warn_deprecated_body_frame_origin: bool = False,
     ) -> tuple[list[int], list[int]]:
@@ -11926,6 +11931,8 @@ class ModelBuilder:
             quaternions=quaternions,
             rest_quaternions=rest_quaternions,
             junction_collision_filter=True,
+            rest_overlap_collision_filter=rest_overlap_collision_filter,
+            closed_loop=closed,
             color=color,
             warn_deprecated_body_frame_origin=warn_deprecated_body_frame_origin,
         )
@@ -12039,6 +12046,7 @@ class ModelBuilder:
         color: Vec3 | None = None,
         body_frame_origin: Literal["com"] = _DEPRECATED_BODY_FRAME_ORIGIN_UNSET,
         junction_collision_filter: bool = True,
+        rest_overlap_collision_filter: bool = True,
     ) -> tuple[list[int], list[int]]:
         """Adds a rod composed of capsule bodies connected by rod joints.
 
@@ -12109,6 +12117,14 @@ class ModelBuilder:
             junction_collision_filter: Whether to suppress self-collisions
                 between incident, non-jointed segments at graph junctions.
                 Has no effect for an ordered chain.
+            rest_overlap_collision_filter: Whether to suppress self-collisions
+                between non-incident segments whose shortest rest arc length
+                along the rod graph does not exceed the sum of their effective
+                capsule radii (``radius + max(0.0, cfg.margin)``). Exclusions
+                are added to :attr:`shape_collision_filter_pairs` and persist
+                throughout simulation. Independent of
+                :attr:`ShapeConfig.collision_filter_parent` and
+                ``junction_collision_filter``. Defaults to True.
 
         Returns:
             A pair ``(body_indices, joint_indices)``. Bodies follow segment
@@ -12199,6 +12215,7 @@ class ModelBuilder:
             label=label,
             wrap_in_articulation=wrap_in_articulation,
             junction_collision_filter=junction_collision_filter,
+            rest_overlap_collision_filter=rest_overlap_collision_filter,
             color=color,
             warn_deprecated_body_frame_origin=body_frame_origin is not _DEPRECATED_BODY_FRAME_ORIGIN_UNSET,
         )
@@ -12252,6 +12269,8 @@ class ModelBuilder:
         articulation_root_node: int | None = None,
         articulation_root_joint_factory: Callable[[int, Transform], int] | None = None,
         warn_deprecated_body_frame_origin: bool = False,
+        rest_overlap_collision_filter: bool = True,
+        closed_loop: bool = False,
     ) -> tuple[list[int], list[int]]:
         """Build a rod graph, optionally using an importer-provided articulation root joint."""
         if cfg is None:
@@ -12685,6 +12704,7 @@ class ModelBuilder:
         else:
             all_joints = _build_joints_forest()
 
+        filtered_body_pairs = set(jointed_body_pairs)
         if junction_collision_filter:
             # Filter collisions among *non-jointed* sibling bodies incident to each junction node
             # (degree >= 3). Jointed parent/child pairs are already filtered by
@@ -12701,9 +12721,10 @@ class ModelBuilder:
                     for j in range(i + 1, len(bodies)):
                         bi = bodies[i]
                         bj = bodies[j]
-                        if (bi, bj) in jointed_body_pairs:
+                        if (bi, bj) in filtered_body_pairs:
                             # Already filtered by add_joint_rod(collision_filter_parent=True).
                             continue
+                        filtered_body_pairs.add((bi, bj))
                         for si in self.body_shapes.get(bi, []):
                             if not self.shape_flags[si] & ShapeFlags.COLLIDE_SHAPES:
                                 continue
@@ -12712,7 +12733,148 @@ class ModelBuilder:
                                     continue
                                 self.add_shape_collision_filter_pair(int(si), int(sj))
 
+        if rest_overlap_collision_filter and cfg.has_shape_collision:
+            self._filter_rod_self_overlap_pairs(
+                edge_u,
+                edge_v,
+                edge_len,
+                edge_bodies,
+                node_incidence,
+                filtered_body_pairs=filtered_body_pairs,
+                closed_loop=closed_loop,
+            )
+
         return edge_bodies, all_joints
+
+    def _filter_rod_graph_self_overlaps(
+        self,
+        edges: Sequence[tuple[int, int]],
+        edge_bodies: Sequence[int],
+        *,
+        closed_loop: bool = False,
+    ) -> None:
+        """Filter rest-overlapping non-incident rod segments using each body's current capsule geometry."""
+        num_edges = len(edge_bodies)
+        if num_edges < 2:
+            return
+        edge_u: list[int] = []
+        edge_v: list[int] = []
+        edge_len: list[float] = []
+        num_nodes = 0
+        for (u, v), body in zip(edges, edge_bodies, strict=True):
+            edge_u.append(u)
+            edge_v.append(v)
+            if u >= num_nodes:
+                num_nodes = u + 1
+            if v >= num_nodes:
+                num_nodes = v + 1
+            shapes = self.body_shapes.get(body, [])
+            edge_len.append(2.0 * float(self.shape_scale[shapes[0]][1]) if shapes else 0.0)
+        node_incidence: list[list[int]] = [[] for _ in range(num_nodes)]
+        for e_idx in range(num_edges):
+            node_incidence[edge_u[e_idx]].append(e_idx)
+            node_incidence[edge_v[e_idx]].append(e_idx)
+        self._filter_rod_self_overlap_pairs(
+            edge_u,
+            edge_v,
+            edge_len,
+            edge_bodies,
+            node_incidence,
+            closed_loop=closed_loop,
+        )
+
+    def _filter_rod_self_overlap_pairs(
+        self,
+        edge_u: Sequence[int],
+        edge_v: Sequence[int],
+        edge_len: Sequence[float],
+        edge_bodies: Sequence[int],
+        node_incidence: Sequence[Sequence[int]],
+        *,
+        filtered_body_pairs: set[tuple[int, int]] | None = None,
+        closed_loop: bool = False,
+    ) -> None:
+        """Filter self-collisions between non-incident rod segments that overlap along the rest graph."""
+        num_edges = len(edge_bodies)
+        if num_edges < 2:
+            return
+
+        edge_shapes: list[list[int]] = []
+        edge_radii: list[float] = []
+        for bi in edge_bodies:
+            shapes = [int(s) for s in self.body_shapes.get(bi, []) if self.shape_flags[s] & ShapeFlags.COLLIDE_SHAPES]
+            edge_shapes.append(shapes)
+            if shapes:
+                edge_radii.append(
+                    max(float(self.shape_scale[s][0]) + max(0.0, float(self.shape_margin[s])) for s in shapes)
+                )
+            else:
+                edge_radii.append(0.0)
+
+        max_radius = max(edge_radii)
+        eps_scale = 1.0 + 1.0e-5
+        if max_radius <= 0.0 or min(edge_len) > 2.0 * max_radius * eps_scale:
+            return
+
+        if filtered_body_pairs is None:
+            filtered_body_pairs = set()
+
+        if closed_loop:
+            last_node = len(node_incidence) - 1
+            eff_u: Sequence[int] = [0 if u == last_node else u for u in edge_u]
+            eff_v: Sequence[int] = [0 if v == last_node else v for v in edge_v]
+            closed_inc: list[list[int]] = [[] for _ in range(last_node)]
+            for e_idx in range(num_edges):
+                closed_inc[eff_u[e_idx]].append(e_idx)
+                closed_inc[eff_v[e_idx]].append(e_idx)
+            eff_inc: Sequence[Sequence[int]] = closed_inc
+        else:
+            eff_u = edge_u
+            eff_v = edge_v
+            eff_inc = node_incidence
+
+        for e_i in range(num_edges):
+            shapes_i = edge_shapes[e_i]
+            if not shapes_i:
+                continue
+            r_i = edge_radii[e_i]
+            edge_cutoff = (r_i + max_radius) * eps_scale
+            bi = edge_bodies[e_i]
+            u_i = eff_u[e_i]
+            v_i = eff_v[e_i]
+            dist: dict[int, float] = {u_i: 0.0, v_i: 0.0}
+            heap: list[tuple[float, int]] = [(0.0, u_i), (0.0, v_i)]
+            while heap:
+                d, node = heapq.heappop(heap)
+                if d > edge_cutoff:
+                    break
+                if d > dist[node]:
+                    continue
+                for e_j in eff_inc[node]:
+                    if e_j == e_i:
+                        continue
+                    u_j = eff_u[e_j]
+                    v_j = eff_v[e_j]
+                    next_node = v_j if u_j == node else u_j
+                    if (
+                        d > 0.0
+                        and e_j > e_i
+                        and edge_shapes[e_j]
+                        and u_j not in (u_i, v_i)
+                        and v_j not in (u_i, v_i)
+                        and d <= (r_i + edge_radii[e_j]) * eps_scale
+                    ):
+                        bj = edge_bodies[e_j]
+                        pair = (bi, bj) if bi <= bj else (bj, bi)
+                        if pair not in filtered_body_pairs:
+                            filtered_body_pairs.add(pair)
+                            for sj in edge_shapes[e_j]:
+                                for si in shapes_i:
+                                    self.add_shape_collision_filter_pair(si, sj)
+                    next_dist = d + edge_len[e_j]
+                    if next_dist <= edge_cutoff and next_dist < dist.get(next_node, float("inf")):
+                        dist[next_node] = next_dist
+                        heapq.heappush(heap, (next_dist, next_node))
 
     # endregion
 
