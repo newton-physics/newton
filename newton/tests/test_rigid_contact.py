@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import unittest
 
 import numpy as np
@@ -9,6 +10,7 @@ import warp as wp
 import newton
 from newton._src.core import quat_between_axes
 from newton._src.geometry.contact_data import ContactData, contact_passes_gap_check
+from newton._src.geometry.sdf_planar_recovery import MeshRecoveryContact, allocate_mesh_recovery
 from newton._src.sim.collide import ContactWriterData, write_contact, write_contact_speculative
 from newton._src.solvers.semi_implicit.kernels_contact import eval_body_contact_forces
 from newton.tests.unittest_utils import (
@@ -799,6 +801,7 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
     seed = wp.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=wp.spatial_vector, device=device)
     direction = np.array([0.6, 0.8])
+    dt = 1.0e-3
 
     # Reuse one contact for both branches, damping, and disabled friction.
     cases = [(speed, 0.5, 1000.0, 0.0) for speed in (0.0, 1.0e-8, 0.01, 0.049, 0.051, 0.5, 5.0)]
@@ -814,7 +817,7 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
             state.body_qd.assign(velocity)
             state.clear_forces()
             with wp.Tape() as tape:
-                eval_body_contact_forces(model, state, contacts, deterministic=deterministic)
+                eval_body_contact_forces(model, state, contacts, dt, deterministic=deterministic)
             force = state.body_f.numpy()[0].copy()
             limit = mu * force[2]
             test.assertGreater(force[2], 0.0)
@@ -847,7 +850,7 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
                     perturbed[0, axis] += sign * epsilon
                     state.body_qd.assign(perturbed)
                     state.clear_forces()
-                    eval_body_contact_forces(model, state, contacts, deterministic=deterministic)
+                    eval_body_contact_forces(model, state, contacts, dt, deterministic=deterministic)
                     forces.append(float(state.body_f.numpy()[0, 0]))
                 finite_difference[axis] = (forces[1] - forces[0]) / (2.0 * epsilon)
             np.testing.assert_allclose(gradient, finite_difference, atol=0.1, rtol=3.0e-3)
@@ -873,6 +876,148 @@ def test_penalty_friction_solver_step(test, device):
             delta_v = state_out.body_qd.numpy()[0, :3] - velocity[:3]
             test.assertGreater(delta_v[2], 0.0)
             np.testing.assert_allclose(delta_v[:2], -0.5 * delta_v[2] * np.array([0.6, 0.8]), atol=2.0e-6)
+
+
+def test_penalty_bounce_gradient(test, device):
+    """Differentiate one bounce of a body, a particle and a pair of particles, and compare with the closed form.
+
+    The damper of a contact acts from touchdown until the bodies stop approaching. The gradient
+    is right only if the step changes continuously with the time of touchdown.
+    """
+    ke, kd, radius, height, speed, duration, steps = 2.5e3, 100.0, 0.1, 0.05, 1.0, 0.3, 144
+
+    def expected(mass):
+        """Return the final distance from the plane and its derivative by the initial normal velocity."""
+        decay = 0.5 * kd / mass
+        frequency = np.sqrt(ke / mass)
+        stop_time = np.arccos(decay / frequency) / np.sqrt(frequency**2 - decay**2)
+        contact_time = stop_time + 0.5 * np.pi / frequency
+        restitution = np.exp(-decay * stop_time)
+        distance = restitution * (speed * (duration - contact_time) - height)
+        return distance, -restitution * (duration - contact_time)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, ke=ke, kd=kd, kf=0.0, mu=0.0)
+    builder.add_ground_plane(cfg=cfg)
+    mass = 3.0
+    ball = builder.add_body(xform=wp.transform((0.0, 0.0, radius + height), wp.quat_identity()), mass=mass)
+    builder.add_shape_sphere(ball, radius=radius, cfg=cfg)
+    builder.body_inertia[ball] = wp.mat33(np.eye(3))
+    builder.joint_qd[2] = -speed
+    builder.add_particle((1.0, 0.0, radius + height), (0.0, 0.0, -speed), mass, radius=radius)
+    # Two particles that approach each other move like one with their reduced mass
+    for side in (-1.0, 1.0):
+        x = 2.0 + side * (radius + 0.5 * height)
+        builder.add_particle((x, 0.0, 1.0), (-0.5 * side * speed, 0.0, 0.0), 2.0 * mass, radius=radius)
+    model = builder.finalize(device=device, requires_grad=True)
+    model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_kf, model.soft_contact_mu = ke, kd, 0.0, 0.0
+    model.particle_ke, model.particle_kd, model.particle_kf, model.particle_mu = ke, kd, 0.0, 0.0
+    distance, gradient = expected(mass)
+    joint_q_grad = wp.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=float, device=device)
+    body_q_grad = wp.array([[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]], dtype=wp.transform, device=device)
+    particle_q_grad = wp.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=wp.vec3, device=device)
+
+    for solver_type in (newton.solvers.SolverSemiImplicit, newton.solvers.SolverFeatherstone):
+        with test.subTest(solver=solver_type.__name__):
+            solver = solver_type(model)
+            pipeline = newton.CollisionPipeline(model)
+            states = [model.state() for _ in range(steps + 1)]
+            newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+            with wp.Tape() as tape:
+                for state_in, state_out in itertools.pairwise(states):
+                    contacts = pipeline.contacts()
+                    pipeline.collide(state_in, contacts)
+                    solver.step(state_in, state_out, None, contacts, duration / steps)
+            particle_q = states[-1].particle_q.numpy()
+            distances = [
+                states[-1].body_q.numpy()[0, 2],
+                particle_q[0, 2],
+                particle_q[2, 0] - particle_q[1, 0] - radius,
+            ]
+            # SolverFeatherstone does not build the grid that finds pairs of particles
+            count = 3 if solver_type is newton.solvers.SolverSemiImplicit else 2
+            np.testing.assert_allclose(distances[:count], radius + distance, atol=0.03 * distance)
+
+            if solver_type is newton.solvers.SolverFeatherstone:
+                seeds = {states[-1].joint_q: joint_q_grad, states[-1].particle_q: particle_q_grad}
+            else:
+                seeds = {states[-1].body_q: body_q_grad, states[-1].particle_q: particle_q_grad}
+            tape.backward(grads=seeds)
+            body_grad = states[0].joint_qd.grad.numpy()[2] + states[0].body_qd.grad.numpy()[0, 2]
+            particle_grad = states[0].particle_qd.grad.numpy()
+            # The relative velocity splits evenly between the two particles
+            pair_grad = 0.5 * (particle_grad[2, 0] - particle_grad[1, 0])
+            np.testing.assert_allclose([body_grad, particle_grad[0, 2], pair_grad][:count], gradient, rtol=0.1)
+
+
+def test_penalty_damper_of_recovery_contact(test, device):
+    """A recovery contact of a thin mesh bounds the elastic force but keeps the full damper.
+
+    This guards behavior from before the damper of other contacts was bounded.
+    """
+    model = _make_penalty_friction_model(device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state = model.state()
+    pipeline.collide(state, contacts)
+    row = MeshRecoveryContact()
+    row.relative_translation = wp.vec3(*state.body_q.numpy()[0, :3])
+    row.thickness, row.initial_depth = 1.0e-3, 1.0e-3
+    row.rotation0 = row.rotation1 = wp.quat_identity()
+    recovery = allocate_mesh_recovery(1, device)
+    recovery.keys.fill_(1)  # the ground plane is shape 0 and the sphere shape 1
+    recovery.active_slots.fill_(1)
+    recovery.generation.assign(contacts.contact_generation)
+    recovery.contacts.fill_(row)
+
+    forces = []
+    for data, speed in itertools.product((None, recovery), (0.0, 0.1)):
+        contacts._mesh_recovery_contacts = data
+        state.body_qd.fill_(wp.spatial_vector(0.0, 0.0, -speed, 0.0, 0.0, 0.0))
+        state.clear_forces()
+        eval_body_contact_forces(model, state, contacts, 1.0e-3)
+        forces.append(state.body_f.numpy()[0, 2])
+    ordinary, ordinary_damped, recovered, recovered_damped = forces
+    test.assertLess(recovered, 0.5 * ordinary)
+    np.testing.assert_allclose([ordinary_damped - ordinary, recovered_damped - recovered], 100.0, rtol=1.0e-3)
+
+
+def test_penalty_damper_of_adhesive_contact(test, device):
+    """In the gap that adhesion bridges, particles are damped with the full velocity and rigid bodies not at all.
+
+    This guards behavior from before the damper of other contacts was bounded.
+    """
+    kd, radius, gap, speed, dt = 100.0, 0.1, 5.0e-3, 0.1, 1.0e-3
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, ke=2.5e3, kd=kd, kf=0.0, mu=0.0, ka=2.0 * gap, gap=2.0 * gap)
+    builder.add_ground_plane(cfg=cfg)
+    ball = builder.add_body(
+        xform=wp.transform((0.0, 0.0, radius + gap), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3))
+    )
+    builder.add_shape_sphere(ball, radius=radius, cfg=cfg)
+    # One particle above the plane, then one above another particle
+    for x, z in ((1.0, radius + gap), (2.0, 1.0), (2.0, 1.0 + 2.0 * radius + gap)):
+        builder.add_particle((x, 0.0, z), (0.0, 0.0, 0.0), 1.0, radius=radius)
+    model = builder.finalize(device=device)
+    model.soft_contact_kd = model.particle_kd = kd
+    model.soft_contact_mu = model.particle_mu = 0.0
+    model.particle_adhesion = model.particle_cohesion = 2.0 * gap
+    solver = newton.solvers.SolverSemiImplicit(model)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+
+    kicks = []
+    for initial in (0.0, -speed):
+        state_in.body_qd.fill_(wp.spatial_vector(0.0, 0.0, initial, 0.0, 0.0, 0.0))
+        state_in.particle_qd.assign([(0.0, 0.0, initial), (0.0, 0.0, 0.0), (0.0, 0.0, initial)])
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, dt)
+        final = [state_out.body_qd.numpy()[0, 2], *state_out.particle_qd.numpy()[[0, 2], 2]]
+        kicks.append(np.subtract(final, initial))
+    test.assertLess(max(kicks[0]), 0.0)  # adhesion pulls all three down
+    damped = kd * speed * dt
+    np.testing.assert_allclose(kicks[1] - kicks[0], [0.0, damped, damped], atol=1.0e-3 * damped)
 
 
 def test_box_drop(test, device, solver_fn):
@@ -1155,6 +1300,19 @@ for deterministic in (False, True):
     )
 add_function_test(
     TestRigidContact, "test_penalty_friction_solver_step", test_penalty_friction_solver_step, devices=devices
+)
+add_function_test(TestRigidContact, "test_penalty_bounce_gradient", test_penalty_bounce_gradient, devices=devices)
+add_function_test(
+    TestRigidContact,
+    "test_penalty_damper_of_recovery_contact",
+    test_penalty_damper_of_recovery_contact,
+    devices=devices,
+)
+add_function_test(
+    TestRigidContact,
+    "test_penalty_damper_of_adhesive_contact",
+    test_penalty_damper_of_adhesive_contact,
+    devices=devices,
 )
 
 

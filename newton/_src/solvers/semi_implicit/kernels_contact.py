@@ -17,11 +17,29 @@ from ..solver import contact_friction_mode
 
 
 @wp.func
-def particle_force(n: wp.vec3, v: wp.vec3, c: float, k_n: float, k_d: float, k_f: float, k_mu: float):
+def damped_velocity(vn: float, gap: float, dt: float) -> float:
+    """Return the closing velocity that a contact damper acts on, zero while ``gap`` is positive.
+
+    In the first step of a contact, only the motion after touchdown counts, so the damping force
+    grows from zero. A damper that starts with its full force makes the step jump at touchdown.
+    A tape does not see that the time of this jump depends on the state, and its gradient then
+    stays wrong at any ``dt``.
+    """
+    if gap >= 0.0 or vn >= 0.0:
+        return 0.0
+    if vn * dt < gap:
+        return gap / dt
+    return vn
+
+
+@wp.func
+def particle_force(
+    n: wp.vec3, v: wp.vec3, c: float, k_n: float, k_d: float, k_f: float, k_mu: float, k_cohesion: float, dt: float
+):
     # compute normal and tangential friction force for a single contact
     vn = wp.dot(n, v)
     jn = c * k_n
-    jd = min(vn, 0.0) * k_d
+    jd = damped_velocity(vn, c - k_cohesion, dt) * k_d
 
     # contact force
     fn = jn + jd
@@ -53,6 +71,7 @@ def eval_particle_contact(
     k_mu: float,
     k_cohesion: float,
     max_radius: float,
+    dt: float,
     # outputs
     particle_f: wp.array[wp.vec3],
 ):
@@ -87,7 +106,7 @@ def eval_particle_contact(
                 n = n / d
                 vrel = v - particle_v[index]
 
-                f += particle_force(n, vrel, err, k_contact, k_damp, k_friction, k_mu)
+                f += particle_force(n, vrel, err, k_contact, k_damp, k_friction, k_mu, k_cohesion, dt)
 
     particle_f[i] += f
 
@@ -177,6 +196,7 @@ def eval_particle_body_contact(
     contact_normal: wp.array[wp.vec3],
     contact_max: int,
     body_f_in_world_frame: bool,
+    dt: float,
     # outputs
     particle_f: wp.array[wp.vec3],
     body_f: wp.array[wp.spatial_vector],
@@ -244,7 +264,7 @@ def eval_particle_body_contact(
     fn = n * c * ke
 
     # contact damping
-    fd = n * wp.min(vn, 0.0) * kd
+    fd = n * damped_velocity(vn, c - particle_ka, dt) * kd
 
     # Coulomb friction (smooth, but gradients are numerically unstable around |vt| = 0)
     ft = wp.normalize(vt) * wp.min(kf * wp.length(vt), abs(mu * c * ke))
@@ -289,6 +309,7 @@ def _eval_body_contact(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     force_in_world_frame: bool,
+    dt: float,
     tid: int,
 ):
     """Evaluate one rigid contact's penalty force.
@@ -377,6 +398,8 @@ def _eval_body_contact(
     if d >= ka:
         return wp.spatial_vector(), wp.spatial_vector(), 0
 
+    # the damper follows the real penetration, also where a recovery contact bounds the elastic one
+    distance = d
     if recovery.keys.shape[0] > 0:
         slot = active_recovery_contact(recovery, contact_generation[0], shape_a, shape_b, X_wb_a, X_wb_b, -n)
         if slot < -1:
@@ -420,7 +443,7 @@ def _eval_body_contact(
     fn = d * ke
 
     # contact damping
-    fd = wp.min(vn, 0.0) * kd * wp.step(d)
+    fd = damped_velocity(vn, distance, dt) * kd
 
     ft = wp.vec3(0.0)
     if d < 0.0:
@@ -473,6 +496,7 @@ def eval_body_contact(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     force_in_world_frame: bool,
+    dt: float,
     body_f: wp.array[wp.spatial_vector],
 ):
     """Add each contact's wrenches to ``body_f`` with atomics."""
@@ -506,6 +530,7 @@ def eval_body_contact(
         recovery,
         contact_generation,
         force_in_world_frame,
+        dt,
         tid,
     )
     if active == 0:
@@ -546,6 +571,7 @@ def eval_body_contact_per_contact(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     force_in_world_frame: bool,
+    dt: float,
     contact_wrench: wp.array[wp.spatial_vector],
 ):
     """Store each contact's wrenches in its own slots ``2 * tid`` (body A) and ``2 * tid + 1`` (body B).
@@ -583,13 +609,14 @@ def eval_body_contact_per_contact(
         recovery,
         contact_generation,
         force_in_world_frame,
+        dt,
         tid,
     )
     contact_wrench[2 * tid] = wrench_a
     contact_wrench[2 * tid + 1] = wrench_b
 
 
-def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.array):
+def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.array, dt: float):
     if model.particle_count > 1 and model.particle_grid is not None:
         wp.launch(
             kernel=eval_particle_contact,
@@ -606,6 +633,7 @@ def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.arra
                 model.particle_mu,
                 model.particle_cohesion,
                 model.particle_max_radius,
+                dt,
             ],
             outputs=[particle_f],
             device=model.device,
@@ -635,6 +663,7 @@ def eval_body_contact_forces(
     model: Model,
     state: State,
     contacts: Contacts | None,
+    dt: float,
     force_in_world_frame: bool = False,
     body_f_out: wp.array | None = None,
     body_q: wp.array | None = None,
@@ -681,6 +710,7 @@ def eval_body_contact_forces(
         contacts._mesh_recovery_contacts or empty_mesh_recovery(model.device.alias),
         contacts.contact_generation,
         force_in_world_frame,
+        dt,
     ]
     if not deterministic or model.body_count == 0:
         wp.launch(
@@ -722,6 +752,7 @@ def eval_particle_body_contact_forces(
     contacts: Contacts | None,
     particle_f: wp.array,
     body_f: wp.array,
+    dt: float,
     body_f_in_world_frame: bool = False,
     body_q: wp.array | None = None,
     body_qd: wp.array | None = None,
@@ -763,6 +794,7 @@ def eval_particle_body_contact_forces(
                 contacts.soft_contact_normal,
                 contacts.soft_contact_max,
                 body_f_in_world_frame,
+                dt,
             ],
             # outputs
             outputs=[particle_f, body_f],

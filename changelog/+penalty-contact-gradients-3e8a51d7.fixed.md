@@ -1,0 +1,1 @@
+Fix gradients of `SolverSemiImplicit` and `SolverFeatherstone` through rigid and particle contacts without adhesion, which stayed wrong at any time step. The contact damper now acts only on the motion after touchdown, which changes trajectories slightly. Gradients through damped contacts become smaller, so learning rates tuned to the old ones may need an increase.
