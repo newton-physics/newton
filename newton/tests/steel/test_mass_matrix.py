@@ -555,13 +555,13 @@ def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"
             masks.append(solver._mass_update_mask.numpy().tolist())
         test.assertEqual(masks, [[0, 0], [0, 0], [0, 0], [1, 1], [0, 0]])
 
-        # Only world 0 requests an extra refresh at phase 2; the shared cadence continues.
+        # At phase 2, world 0 alone refreshes and restarts its cadence, as in a fresh solver; world 1 keeps its own.
         solver.reset(state_0, world_mask=wp.array([True, False, False], dtype=wp.bool, device=device))
         masks = []
-        for _ in range(3):
+        for _ in range(6):
             wp.capture_launch(capture.graph)
             masks.append(solver._mass_update_mask.numpy().tolist())
-        test.assertEqual(masks, [[1, 0], [0, 0], [1, 1]])
+        test.assertEqual(masks, [[1, 0], [0, 0], [0, 1], [0, 0], [1, 0], [0, 0]])
 
 
 def test_stale_factorization_stays_close_to_interval_one(test, device, solve_mode="serial"):
