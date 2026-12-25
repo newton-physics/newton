@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import affine_body as affine_body_kernels
 from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.affine_body import AffineBody
@@ -102,9 +103,10 @@ def test_constructor_precomputes_fixed_pd_matrix(test, device):
         ("drag_bary_coord", "_drag_bary_coord"),
     )
     dynamics = newton.solvers.SolverStyle3D.Dynamics
-    # Include affine blocks and an empty particle range without running extra simulations.
+    # Cover mixed blocks, affine-only storage and an entirely empty system.
     solvers = [solver] + [
-        newton.solvers.SolverStyle3D(model, dynamics=mode) for mode in (dynamics.ALL, dynamics.AFFINE_BODY)
+        newton.solvers.SolverStyle3D(model, dynamics=mode)
+        for mode in (dynamics.ALL, dynamics.AFFINE_BODY, dynamics.NONE)
     ]
     for current_solver in solvers:
         particle_count = model.particle_count if current_solver.dynamics & dynamics.DEFORMABLE else 0
@@ -167,6 +169,9 @@ def test_config_constructor_options(test, device):
 
     solver = newton.solvers.SolverStyle3D(model, config=config)
     test.assertIs(solver.config, config)
+    with test.assertRaises(AttributeError):
+        solver.dynamics = newton.solvers.SolverStyle3D.Dynamics.ALL
+    test.assertEqual(solver.dynamics, newton.solvers.SolverStyle3D.Dynamics.DEFORMABLE)
     with test.assertWarnsRegex(NewtonDeprecationWarning, "config=SolverStyle3D.Config") as warning:
         legacy_solver = newton.solvers.SolverStyle3D(
             model,
@@ -234,6 +239,7 @@ def test_config_constructor_options(test, device):
     np.testing.assert_allclose(actual[1], previous[1], atol=1e-6)
 
     default_config = newton.solvers.SolverStyle3D.Config()
+    test.assertEqual(default_config.augmented_lagrangian_rho_scale, 10.0)
     with test.assertWarnsRegex(NewtonDeprecationWarning, "config=SolverStyle3D.Config"):
         partial_solver = newton.solvers.SolverStyle3D(model, config=None, iterations=2, drag_spring_stiff=0.0)
     test.assertEqual(partial_solver.config, replace(default_config, iterations=2, drag_spring_stiff=0.0))
@@ -268,6 +274,28 @@ def test_config_constructor_options(test, device):
                 solver.step(state_in, state_out, control, contacts, 0.01)
             for array, expected in zip(arrays, before, strict=True):
                 np.testing.assert_array_equal(array.numpy(), expected)
+
+    for name in ("affine_rigidity_ratio", "joint_stiffness_ratio"):
+        for ratio in (-1.0, float("nan"), float("inf")):
+            with test.subTest(invalid_ratio=name, value=ratio):
+                solver.config = replace(valid_config, **{name: ratio})
+                with test.assertRaisesRegex(ValueError, f"Config.{name} must be finite and nonnegative"):
+                    solver.step(state_in, state_out, control, contacts, 0.01)
+                for array, expected in zip(arrays, before, strict=True):
+                    np.testing.assert_array_equal(array.numpy(), expected)
+
+    for rho_scale in (-1.0, float("nan"), float("inf")):
+        with test.subTest(invalid_rho_scale=rho_scale):
+            solver.config = replace(valid_config, augmented_lagrangian_rho_scale=rho_scale)
+            with test.assertRaisesRegex(
+                ValueError, "Config.augmented_lagrangian_rho_scale must be finite and nonnegative"
+            ):
+                solver.step(state_in, state_out, control, contacts, 0.01)
+            for array, expected in zip(arrays, before, strict=True):
+                np.testing.assert_array_equal(array.numpy(), expected)
+
+    solver.config = replace(valid_config, augmented_lagrangian_rho_scale=0.0)
+    solver.step(model.state(), model.state(), control, contacts, 0.01)
 
     none_solver = newton.solvers.SolverStyle3D(
         model,
@@ -358,6 +386,7 @@ class TestSolverStyle3D(unittest.TestCase):
         expected_records = 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
         module_record_bounds = (
             (style3d_kernels, 0),
+            (affine_body_kernels, 0),
             (contact_kernels, 0),
             (collision_kernels.eval_body_contact_kernel.module, 0),
             (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
@@ -435,7 +464,7 @@ class TestSolverStyle3D(unittest.TestCase):
 
 
 def test_invalid_topology_is_rejected_before_precompute(test, device):
-    """Reject malformed cloth topology before Style3D precomputation."""
+    """Reject malformed cloth and unsupported affine joint topology at construction."""
     builder = newton.ModelBuilder()
     newton.solvers.SolverStyle3D.register_custom_attributes(builder)
     newton.solvers.style3d.add_cloth_grid(
@@ -460,6 +489,24 @@ def test_invalid_topology_is_rejected_before_precompute(test, device):
             )
 
     precompute.assert_not_called()
+
+    for case in ("ROD", "linear_axes", "angular_axes"):
+        with test.subTest(case=case):
+            builder = newton.ModelBuilder()
+            parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            root = builder.add_joint_free(parent)
+            if case == "ROD":
+                joint = builder.add_joint_rod(parent, child)
+                message = "ROD"
+            else:
+                axes = [builder.JointDofConfig(axis=axis) for axis in (*np.eye(3), (1.0, 0.0, 0.0))]
+                joint = builder.add_joint_d6(parent, child, **{case: axes})
+                message = "D6"
+            builder.add_articulation([root, joint])
+            model = builder.finalize(device=device)
+            with test.assertRaisesRegex(ValueError, message):
+                newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
 
 
 def test_zero_mass_isolated_particle_remains_finite(test, device):
@@ -725,6 +772,17 @@ def test_dynamics_with_empty_ranges(test, device):
     dynamics = solver_type.Dynamics
     dt = 0.01
     gravity = -2.0
+    # The kinematic-particle restriction applies even when cloth is not advanced.
+    builder = newton.ModelBuilder()
+    builder.add_particle(
+        pos=(0.0, 0.0, 0.0),
+        vel=(0.0, 0.0, 0.0),
+        mass=1.0,
+        flags=newton.ParticleFlags.ACTIVE | newton.ParticleFlags.KINEMATIC,
+    )
+    with test.assertRaisesRegex(NotImplementedError, "ParticleFlags.KINEMATIC"):
+        solver_type(builder.finalize(device=device), dynamics=dynamics.AFFINE_BODY)
+
     for scene in ("cloth", "rigid", "empty"):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
         if scene == "cloth":
@@ -749,10 +807,15 @@ def test_dynamics_with_empty_ranges(test, device):
         for mode in (dynamics.DEFORMABLE, dynamics.AFFINE_BODY, dynamics.ALL, dynamics.NONE):
             with test.subTest(scene=scene, dynamics=mode.name):
                 solver = solver_type(model, dynamics=mode, config=solver_type.Config(iterations=2, linear_iterations=4))
+                if scene == "rigid" and mode & dynamics.AFFINE_BODY:
+                    test.assertEqual(solver._pd_off_diag.nz_ell.shape, (0, 4 * model.body_count))
+                    np.testing.assert_array_equal(solver._pd_off_diag.num_nz.numpy(), 0)
                 state_out.assign(state_in)
                 if scene == "cloth":
+                    state_out.particle_q.fill_(wp.vec3(3.0))
                     state_out.particle_qd.fill_(wp.vec3(7.0))
                 elif scene == "rigid":
+                    state_out.body_q.fill_(wp.transform((3.0, 3.0, 3.0), wp.quat_identity()))
                     state_out.body_qd.fill_(wp.spatial_vector(7.0))
                 contacts = newton.Contacts(2, 0 if scene == "cloth" else 3, device=device)
                 observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
@@ -772,7 +835,7 @@ def test_dynamics_with_empty_ranges(test, device):
                     expected_vz = gravity * dt if advance else 7.0
                 else:
                     continue
-                np.testing.assert_allclose(z, 1.0 + (gravity * dt**2 if advance else 0.0), atol=1e-6)
+                np.testing.assert_allclose(z, 1.0 + gravity * dt**2 if advance else 3.0, atol=1e-6)
                 np.testing.assert_allclose(vz, expected_vz, atol=1e-5)
 
 
@@ -832,7 +895,9 @@ def test_affine_body_linear_system(test, device):
             model.body_inertia.assign(initial_inertia)
             model.body_inv_inertia.assign(initial_inv_inertia)
             model.body_flags.assign(initial_flags)
-            config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+            config = newton.solvers.SolverStyle3D.Config(
+                iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+            )
             solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics)
             state_in, state_out, state_ref = model.state(), model.state(), model.state()
             state_in.body_f.assign(forces)
@@ -1092,9 +1157,16 @@ def test_rigid_contact_linear_system(test, device):
     # Select either material on the second body using the same contact geometry.
     frictionless_shape = builder.add_shape_sphere(1, radius=0.5, cfg=frictionless)
     model = builder.finalize(device=device)
-    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+    config = newton.solvers.SolverStyle3D.Config(
+        iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+    )
+    # Two contacts scatter into the same rows. Fix the accumulation order
+    # so the export and in-place checks can still require bitwise equality.
     solver = newton.solvers.SolverStyle3D(
-        model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+        model,
+        config=config,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
     state_in, state_out = model.state(), model.state()
     contacts = newton.Contacts(
@@ -1230,12 +1302,14 @@ def test_rigid_contact_linear_system(test, device):
             expected[:active_size] += corrected
             np.testing.assert_allclose(solver._x.numpy().reshape(-1), expected, atol=3e-6)
             if mode == "prescribed_slip":
-                solved_q, solved_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
-                rhs_before_export = solver._rhs.numpy()
-                diagonal_before_export = solver._A_diag.numpy()
+                solved_q = state_out.body_q.numpy().copy()
+                solved_qd = state_out.body_qd.numpy().copy()
+                rhs_before_export = solver._rhs.numpy().copy()
+                diagonal_before_export = solver._A_diag.numpy().copy()
                 config.iterations = 3
                 solver.step(state_in, state_out, None, contacts, dt)
-                final_q, final_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
+                final_q = state_out.body_q.numpy().copy()
+                final_qd = state_out.body_qd.numpy().copy()
                 solver.step(state_in, state_out, None, contacts, dt, observables=observables)
                 np.testing.assert_array_equal(state_out.body_q.numpy(), final_q)
                 np.testing.assert_array_equal(state_out.body_qd.numpy(), final_qd)
@@ -1263,7 +1337,7 @@ def test_rigid_contact_linear_system(test, device):
                     )
                 inplace = model.state()
                 inplace.assign(state_in)
-                final_forces = observables.contact_f.numpy()
+                final_forces = observables.contact_f.numpy().copy()
                 solver.step(inplace, inplace, None, contacts, dt, observables=observables)
                 np.testing.assert_array_equal(inplace.body_q.numpy(), final_q)
                 np.testing.assert_array_equal(inplace.body_qd.numpy(), final_qd)
@@ -1344,7 +1418,9 @@ def test_soft_contact_linear_system(test, device):
     model.soft_contact_kd = 3.0
     model.soft_contact_kf = 20.0
     model.soft_contact_mu = 0.2
-    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+    config = newton.solvers.SolverStyle3D.Config(
+        iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+    )
     solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL)
     state_in, state_out = model.state(), model.state()
     contacts = newton.Contacts(0, 2, device=device)
@@ -1627,9 +1703,10 @@ def test_deformable_contact_observables(test, device):
             contacts.soft_contact_body_pos.fill_(point)
             state_out.body_q.fill_(wp.transform((0.1, 0.0, 0.005), wp.quat_identity()))
             solver.step(state_in, state_out, None, contacts, dt)
-            expected_q, expected_qd = state_out.particle_q.numpy(), state_out.particle_qd.numpy()
-            expected_rhs = solver._rhs.numpy()
-            expected_hessian = solver.collision.contact_hessian_diags.numpy()
+            expected_q = state_out.particle_q.numpy().copy()
+            expected_qd = state_out.particle_qd.numpy().copy()
+            expected_rhs = solver._rhs.numpy().copy()
+            expected_hessian = solver.collision.contact_hessian_diags.numpy().copy()
             observables.contact_f.fill_(wp.spatial_vector(17.0))
             solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             np.testing.assert_array_equal(state_out.particle_q.numpy(), expected_q)
@@ -1910,6 +1987,947 @@ def test_rigid_contact_sliding_box(test, device):
                 np.testing.assert_array_equal(norms, -1.0)
 
 
+def test_affine_revolute_axis_stiffness(test, device):
+    """Check the restoring torque for tilted hinge axes at coincident anchors."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    # Rotate joint Z to parent X and child Y. The mean transverse inertias
+    # are (3 + 4) / 2 and (1 + 2) / 2 in the respective body frames.
+    rotation = wp.quat(0.5, 0.5, 0.5, 0.5)
+    cases = []
+    for support in ("dynamic", "kinematic", "fixed", "world"):
+        parent = -1
+        joints = []
+        if support != "world":
+            parent = builder.add_link(
+                mass=2.0, inertia=wp.mat33(np.diag([2.0, 3.0, 4.0])), is_kinematic=support == "kinematic"
+            )
+            root = builder.add_joint_fixed(-1, parent) if support == "fixed" else builder.add_joint_free(parent)
+            joints.append(root)
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 2.0, 2.0])))
+        hinge = builder.add_joint_revolute(
+            parent,
+            child,
+            axis=newton.Axis.Z,
+            parent_xform=wp.transform(wp.vec3(0.0), rotation),
+            child_xform=wp.transform(wp.vec3(0.0), wp.quat_inverse(rotation)),
+        )
+        builder.add_articulation([*joints, hinge])
+        cases.append((support, child))
+
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    # Identity body frames put the two axes at right angles with zero anchor error.
+    frames = np.tile(np.vstack((np.zeros(3), np.eye(3))), (model.body_count, 1))
+    x = wp.array(frames, dtype=wp.vec3, device=device)
+    rhs = wp.zeros_like(x)
+    diag = wp.zeros(len(x), dtype=wp.mat33, device=device)
+    dt = 0.5
+    for iteration in range(2):
+        rhs.zero_()
+        diag.zero_()
+        affine.eval_joints(x, x, rhs, diag, 2.0, dt, rho_scale=3.0)
+        forces = rhs.numpy().reshape(-1, 4, 3)
+        for support, child in cases:
+            with test.subTest(support=support, iteration=iteration):
+                inertia = 1.0 / (1.0 / 1.5 + 1.0 / 3.5) if support == "dynamic" else 1.5
+                stiffness = (2.0 + (iteration + 1) * 3.0) * inertia / dt**2
+                torque = np.cross(np.eye(3), forces[child, 1:]).sum(axis=0)
+                np.testing.assert_allclose(torque, (0.0, 0.0, -stiffness), rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(forces[child, 0], 0.0, atol=1e-6)
+        affine.update_joint_multipliers(dt, rho_scale=3.0)
+
+
+def test_affine_world_welds(test, device):
+    """Follow world anchors and retain the internal weld when the root is released."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    root = builder.add_joint_fixed(-1, parent, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+    weld = builder.add_joint_d6(parent, child, child_xform=wp.transform((-0.5, 0.0, 0.0), wp.quat_identity()))
+    builder.add_articulation([root, weld])
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
+    state, out = model.state(), model.state()
+    dt = 0.01
+    solver.step(state, out, None, None, dt)
+    with test.subTest(case="world anchors"):
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [1.0, 1.5], atol=1e-6)
+        np.testing.assert_array_equal(out.body_qd.numpy(), 0.0)
+
+    # Release the root and pull along the line of centers. Both equal masses
+    # should share the impulse, even though the solver started with both fixed.
+    model.joint_enabled.assign(np.array([False, True]))
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[child, 0] = 100.0
+    out.body_f.assign(forces)
+    solver.step(out, state, None, None, dt)
+    with test.subTest(case="released root"):
+        np.testing.assert_allclose(state.body_qd.numpy()[:, 0], 0.5, atol=0.02)
+
+    with test.subTest(case="kinematic parent"):
+        # The parent's prescribed pose takes precedence over the world weld.
+        model.joint_enabled.fill_(True)
+        flags = model.body_flags.numpy().copy()
+        flags[parent] = int(newton.BodyFlags.KINEMATIC)
+        model.body_flags.assign(flags)
+        poses = state.body_q.numpy().copy()
+        poses[:, 0] = [0.0, 0.5]
+        state.body_q.assign(poses)
+        state.body_qd.zero_()
+        solver.step(state, out, None, None, dt)
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [0.0, 0.5], atol=1e-6)
+
+
+def test_affine_joint_updates(test, device):
+    """Keep joint mass and anchor data current across steps and CUDA graph replays."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    root = builder.add_joint_fixed(-1, parent)
+    ball = builder.add_joint_ball(parent, child)
+    builder.add_articulation([root, ball])
+    # Close the loop so both ends of the ball joint start out fixed.
+    lock = builder.add_joint_fixed(-1, child)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(
+            iterations=1, joint_stiffness_ratio=1.0, augmented_lagrangian_rho_scale=0.0
+        ),
+    )
+    state, out = model.state(), model.state()
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[child, 0] = 100.0
+    state.body_f.assign(forces)
+    dt = 0.01
+    solver.step(state, out, None, None, dt)
+    np.testing.assert_array_equal(out.body_qd.numpy(), 0.0)
+    test.assertEqual(solver._affine_body._joint_tangents.numpy()["pair_count"][ball], 0)
+    graph = None
+    if wp.get_device(device).is_cuda and wp.is_conditional_graph_supported() and not wp.config.verify_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state, out, None, None, dt)
+        graph = capture.graph
+
+    def step():
+        if graph is None:
+            solver.step(state, out, None, None, dt)
+        else:
+            wp.capture_launch(graph)
+
+    enabled = model.joint_enabled.numpy().copy()
+    enabled[[root, lock]] = False
+    model.joint_enabled.assign(enabled)
+    step()
+    with test.subTest(case="release both bodies"):
+        # Two unit masses and a penalty of reduced_mass / dt^2 halve the relative speed.
+        np.testing.assert_allclose(out.body_qd.numpy()[:, 0], [0.25, 0.75], atol=1e-5)
+
+    enabled[root] = True
+    model.joint_enabled.assign(enabled)
+    state.body_f.zero_()
+    frames = model.joint_X_p.numpy().copy()
+    frames[ball, 0] = 0.1
+    model.joint_X_p.assign(frames)
+    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    step()
+    with test.subTest(case="move the ball anchor on a fixed parent"):
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [0.0, 0.05], atol=1e-6)
+
+
+def test_affine_joint_limits(test, device):
+    """Check limit forces and PCG nullspaces in FK coordinates, including changing active sets."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, -1.0)), 0.6)
+    axes = [wp.quat_rotate(rotation, wp.vec3(*axis)) for axis in np.eye(3)]
+    frames = {
+        "parent_xform": wp.transform((0.12, -0.08, 0.04), rotation),
+        "child_xform": wp.transform((-0.03, 0.06, 0.1), wp.quat_inverse(rotation)),
+    }
+    cases = []
+    specs = [(0, 1), (1, 1), (0, 2), (2, 2), (3, 3), (3, 0)]
+    for index, (linear, angular) in enumerate(specs):
+        parent = builder.add_link(
+            xform=wp.transform((0.1, -0.2, 0.4), rotation),
+            mass=2.0,
+            inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])),
+            com=(0.02, -0.01, 0.03),
+            is_kinematic=index % 2 == 1,
+        )
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])), com=(-0.04, 0.02, 0.01))
+        root = builder.add_joint_free(parent)
+        if index == 0:
+            joint = builder.add_joint_revolute(
+                parent, child, axis=axes[0], limit_lower=-0.2, limit_upper=0.35, **frames
+            )
+        else:
+            # Also exercise a left-handed three-axis angular basis.
+            angular_axes = axes if angular < 3 else [axes[0], axes[2], axes[1]]
+            joint = builder.add_joint_d6(
+                parent,
+                child,
+                linear_axes=[
+                    builder.JointDofConfig(axis=axis, limit_lower=-0.2, limit_upper=0.35) for axis in axes[:linear]
+                ],
+                angular_axes=[
+                    builder.JointDofConfig(axis=axis, limit_lower=-0.2, limit_upper=0.35)
+                    for axis in angular_axes[:angular]
+                ],
+                **frames,
+            )
+        builder.add_articulation([root, joint])
+        if index == 1:
+            # Opposite one-sided limits change which compacted slot is angular.
+            dof = builder.joint_qd_start[joint]
+            builder.joint_limit_lower[dof] = -1.0e10
+            builder.joint_limit_upper[dof + 1] = 1.0e10
+        if index == 5:
+            dof = builder.joint_qd_start[joint]
+            builder.joint_limit_lower[dof + 1] = 0.2
+            builder.joint_limit_upper[dof + 1] = 0.2
+        cases.append((joint, child, linear + angular, False))
+    # DISTANCE uses negative endpoints as disabled bounds, not negative lengths.
+    for lower, upper in ((0.2, 0.6), (-1.0, 0.6), (0.2, -1.0), (-1.0, -1.0), (0.4, 0.4)):
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])))
+        joint = builder.add_joint_distance(-1, child, min_distance=lower, max_distance=upper, **frames)
+        builder.add_articulation([joint])
+        cases.append((joint, child, 1, True))
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    q_ref = model.joint_q.numpy().copy()
+    starts, velocity_starts = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy().copy(), model.joint_limit_upper.numpy().copy()
+    state = model.state()
+    size = 4 * model.body_count
+    x = wp.zeros(size, dtype=wp.vec3, device=device)
+    predicted = wp.zeros_like(x)
+    rhs = wp.zeros_like(x)
+    diag = wp.zeros(size, dtype=wp.mat33, device=device)
+    probe = wp.zeros_like(x)
+    product = wp.zeros_like(x)
+    mass_off_diag = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    capacity = len(affine._joint_pair_hessians) // model.joint_count
+    counts = affine._joint_primitives.numpy()["pair_count"].copy()
+
+    def evaluate(ratio=1.0, dt=1.0):
+        rhs.zero_()
+        diag.zero_()
+        affine.eval_joints(x, predicted, rhs, diag, ratio, dt)
+        affine.off_diag_multiply(probe, mass_off_diag, product)
+        return rhs.numpy().copy(), product.numpy() + np.einsum("ijk,ik->ij", diag.numpy(), probe.numpy())
+
+    for position, distance in ((0.1, 0.45), (0.7, 0.9), (-0.6, 0.1), (0.1, 0.45)):
+        with test.subTest(position=position):
+            q = q_ref.copy()
+            expected_errors = np.zeros((model.body_count, 6))
+            expected_counts = counts.copy()
+            for joint, child, count, is_distance in cases:
+                start, dof = starts[joint], velocity_starts[joint]
+                if is_distance:
+                    q[start : start + 3] = (distance, 0.0, 0.0)
+                    lo, hi = lower[dof], upper[dof]
+                    error = distance - lo if lo >= 0.0 and distance < lo else 0.0
+                    if hi >= 0.0 and distance > hi:
+                        error = distance - hi
+                    expected_errors[child, 0] = error
+                else:
+                    q[start : start + count] = position
+                    expected_errors[child, :count] = position - np.clip(
+                        position, lower[dof : dof + count], upper[dof : dof + count]
+                    )
+                expected_counts[joint] += np.count_nonzero(expected_errors[child])
+            model.joint_q.assign(q)
+            model.joint_qd.zero_()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            affine.to_internal_state(state, x, predicted, 0.01)
+            coordinates = x.numpy().copy().reshape(-1, 4, 3)
+            force, _ = evaluate()
+            tangents = affine._joint_tangents.numpy()
+            np.testing.assert_array_equal(tangents["pair_count"], expected_counts)
+            cached = affine._joint_pair_hessians.numpy().reshape(model.joint_count, capacity, 4)
+            for joint, _child, _count, _distance in cases:
+                # Active limits are rank one. Unused slots must never retain an old limit.
+                np.testing.assert_array_equal(cached[joint, counts[joint] : expected_counts[joint], 0], 0.0)
+                np.testing.assert_array_equal(cached[joint, expected_counts[joint] :], 0.0)
+
+            # Independent FK velocities map the affine operator back to joint coordinates.
+            # Its limit-only subspace must be diagonal, with Q_i = -H_ii * violation_i.
+            motions = []
+            for axis in range(6):
+                qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+                for joint, _child, count, _distance in cases:
+                    if axis < count:
+                        qd[velocity_starts[joint] + axis] = 1.0
+                model.joint_qd.assign(qd)
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                velocity = state.body_qd.numpy()
+                motion = np.zeros_like(coordinates)
+                motion[:, 0] = velocity[:, :3]
+                motion[:, 1:] = np.cross(velocity[:, None, 3:], coordinates[:, 1:])
+                motions.append(motion.reshape(model.body_count, 12))
+            motions = np.stack(motions, axis=2)
+            generalized_force = np.einsum("bij,bi->bj", motions, force.reshape(-1, 12))
+            generalized_matrix = np.zeros((model.body_count, 6, 6))
+            for axis in range(6):
+                probe.assign(motions[:, :, axis].reshape(-1, 3))
+                _, response = evaluate()
+                generalized_matrix[:, :, axis] = np.einsum("bij,bi->bj", motions, response.reshape(-1, 12))
+            for _joint, child, count, _distance in cases:
+                matrix = generalized_matrix[child, :count, :count]
+                diagonal = np.diag(matrix)
+                np.testing.assert_allclose(matrix, np.diag(diagonal), atol=3e-6)
+                errors = expected_errors[child, :count]
+                np.testing.assert_allclose(generalized_force[child, :count], -diagonal * errors, atol=4e-6, rtol=2e-4)
+                test.assertTrue(np.all(diagonal[errors != 0] > 0.0))
+                np.testing.assert_allclose(diagonal[errors == 0], 0.0, atol=3e-6)
+
+            # Check both-body cross blocks against independent dense assembly of cached rows.
+            matrix = np.zeros((3 * size, 3 * size))
+            anchors_a = affine._joint_pair_anchors_a.numpy()
+            anchors_b = affine._joint_pair_anchors_b.numpy()
+            for joint, tangent in enumerate(tangents):
+                for index in range(tangent["pair_count"]):
+                    slot = joint * capacity + index
+                    packed = cached[joint, index]
+                    hessian = packed[0] * np.eye(3) + (1.0 if packed[0] == 0.0 else -1.0) * np.outer(
+                        packed[1:], packed[1:]
+                    )
+                    jacobian = np.zeros((3, 3 * size))
+                    translation = 0.0 if tangent["direction_mask"] & (1 << index) else 1.0
+                    for body, anchor, sign in (
+                        (tangent["body_a"], anchors_a[slot], 1.0),
+                        (tangent["body_b"], anchors_b[slot], -1.0),
+                    ):
+                        if body >= 0:
+                            for block, weight in enumerate(np.r_[translation, anchor]):
+                                col = 3 * (4 * body + block)
+                                jacobian[:, col : col + 3] += sign * weight * np.eye(3)
+                    matrix += jacobian.T @ hessian @ jacobian
+            values = np.random.default_rng(42).normal(size=(size, 3)).astype(np.float32)
+            probe.assign(values)
+            _, response = evaluate()
+            np.testing.assert_allclose(response.ravel(), matrix @ values.ravel(), rtol=3e-5, atol=3e-6)
+            if position == 0.7:
+                force_scaled, response_scaled = evaluate(ratio=2.0, dt=0.5)
+                np.testing.assert_allclose(force_scaled, 8.0 * force, rtol=2e-5, atol=2e-6)
+                np.testing.assert_allclose(response_scaled, 8.0 * response, rtol=3e-5, atol=3e-6)
+                evaluate()
+                model.joint_enabled.fill_(False)
+                disabled_force, disabled_response = evaluate()
+                np.testing.assert_array_equal(disabled_force, 0.0)
+                np.testing.assert_array_equal(disabled_response, 0.0)
+                model.joint_enabled.fill_(True)
+                restored_force, restored_response = evaluate()
+                np.testing.assert_allclose(restored_force, force, atol=2e-6)
+                np.testing.assert_allclose(restored_response, response, atol=2e-6)
+
+    # A disabled upper bound must stay inactive after the first multiplier update.
+    affine.begin_augmented_lagrangian()
+    affine.eval_joints(x, predicted, rhs, diag, 1.0, 1.0, rho_scale=1.0)
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    rhs.zero_()
+    diag.zero_()
+    affine.eval_joints(x, predicted, rhs, diag, 1.0, 1.0, rho_scale=1.0)
+    forces = rhs.numpy().reshape(-1, 4, 3)
+    for joint, child, _, is_distance in cases:
+        if is_distance and upper[velocity_starts[joint]] < 0.0:
+            np.testing.assert_array_equal(forces[child], 0.0)
+
+    # Large hinge violations must still produce restoring torque, not the sign
+    # reversal of a chord spring. Other bodies stay in the previous feasible pose.
+    joint, child, _count, _distance = cases[0]
+    for angle in (-2.9, 2.9):
+        q = q_ref.copy()
+        q[starts[joint]] = angle
+        model.joint_q.assign(q)
+        qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        qd[velocity_starts[joint]] = 1.0
+        model.joint_qd.assign(qd)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        affine.to_internal_state(state, x, predicted, 0.01)
+        force, _ = evaluate()
+        frame = x.numpy().reshape(-1, 4, 3)[child]
+        velocity = state.body_qd.numpy()[child]
+        motion = np.vstack((velocity[:3], np.cross(velocity[3:], frame[1:])))
+        torque = np.sum(force.reshape(-1, 4, 3)[child] * motion)
+        test.assertLess(torque * angle, 0.0)
+
+    # A coincident distance pair with a positive minimum has a finite separating
+    # force; the arbitrary fallback direction must not produce NaNs in PCG.
+    model.joint_q.assign(q_ref)
+    model.joint_qd.zero_()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    affine.to_internal_state(state, x, predicted, 0.01)
+    force, response = evaluate()
+    test.assertTrue(np.isfinite(force).all() and np.isfinite(response).all())
+    for _joint, child, _count, is_distance in cases:
+        if is_distance and lower[velocity_starts[_joint]] > 0.0:
+            test.assertGreater(np.linalg.norm(force[4 * child]), 0.0)
+
+
+def test_affine_loaded_joint_limits(test, device):
+    """Upper and lower reactions must converge even when an iterate crosses back inside."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    axis = builder.JointDofConfig(axis=(1.0, 0.0, 0.0), limit_lower=-0.01, limit_upper=0.01)
+    joint = builder.add_joint_d6(-1, body, linear_axes=[axis])
+    builder.add_articulation([joint])
+    free_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    distance = builder.add_joint_distance(-1, free_body, min_distance=-1.0, max_distance=-1.0)
+    builder.add_articulation([distance])
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(joint_stiffness_ratio=1.0),
+    )
+    state, out = model.state(), model.state()
+    # Without a limit, the load moves the body 2 cm. A unit penalty alone
+    # halves the 1 cm overshoot, while AL drives it to zero.
+    for sign in (-1.0, 1.0):
+        state.body_f.fill_(wp.spatial_vector(200.0 * sign, 0.0, 0.0, 0.0, 0.0, 0.0))
+        for rho, expected in ((0.0, 0.015), (10.0, 0.01)):
+            solver.config.augmented_lagrangian_rho_scale = rho
+            for iterations in (8, 9):
+                with test.subTest(sign=sign, rho=rho, iterations=iterations):
+                    solver.config.iterations = iterations
+                    solver.step(state, out, None, None, 0.01)
+                    # Negative distance bounds must never feed back an AL reaction.
+                    np.testing.assert_allclose(out.body_q.numpy()[:, 0], [sign * expected, sign * 0.02], atol=1e-6)
+
+    # A unit upper reaction with rho = 100 N/m survives 2 mm of
+    # inward motion. Its force and tangent disappear together at zero.
+    affine = solver._affine_body
+    affine.begin_augmented_lagrangian()
+    positions = wp.zeros(4 * model.body_count, dtype=wp.vec3, device=device)
+    rhs = wp.zeros_like(positions)
+    diagonal = wp.zeros(len(positions), dtype=wp.mat33, device=device)
+    for x, force, stiffness in ((0.02, -1.0, 100.0), (0.008, -0.8, 100.0), (0.0, 0.0, 0.0)):
+        state.body_q.fill_(wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+        affine.to_internal_state(state, positions, wp.zeros_like(positions), 0.1)
+        rhs.zero_()
+        diagonal.zero_()
+        affine.eval_joints(positions, positions, rhs, diagonal, 0.0, 0.1, rho_scale=1.0)
+        test.assertAlmostEqual(float(rhs.numpy()[0, 0]), force, delta=1e-6)
+        test.assertAlmostEqual(float(diagonal.numpy()[0, 0, 0]), stiffness, delta=1e-4)
+        affine.update_joint_multipliers(0.1, rho_scale=1.0)
+        test.assertAlmostEqual(float(affine._joint_limit_multipliers.numpy()[0, 1]), -force, delta=1e-6)
+
+
+def test_affine_augmented_lagrangian_multipliers(test, device):
+    """Apply SO(3) and point-pair AL multipliers on the next inner solve."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    joint = builder.add_joint_ball(-1, body)
+    builder.add_articulation([joint])
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    state = model.state()
+    x = wp.zeros(4, dtype=wp.vec3, device=device)
+    affine.to_internal_state(state, x, wp.zeros_like(x), 0.01)
+
+    coordinates = x.numpy()
+    coordinates[0, 0] = 0.1
+    coordinates[1, 0] = 1.1
+    x.assign(coordinates)
+    rhs = wp.zeros_like(x)
+    diagonal = wp.zeros(4, dtype=wp.mat33, device=device)
+
+    affine.begin_augmented_lagrangian()
+    affine.eval_orthogonality(x, rhs, diagonal, 0.0, 0.01, rho_scale=1.0)
+    so3_rhs = rhs.numpy().copy()
+    so3_diag = diagonal.numpy().copy()
+    test.assertGreater(np.linalg.norm(rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(diagonal.numpy()), 0.0)
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=1.0)
+    so3_multiplier = affine._orthogonality_multipliers.numpy().copy()
+    test.assertGreater(np.linalg.norm(so3_multiplier), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 0.0, 0.01, rho_scale=2.0)
+    np.testing.assert_allclose(rhs.numpy(), 2.0 * so3_rhs, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(diagonal.numpy(), 2.0 * so3_diag, rtol=2e-6, atol=2e-5)
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=2.0)
+    np.testing.assert_allclose(affine._orthogonality_multipliers.numpy(), 2.0 * so3_multiplier, rtol=2e-6, atol=2e-5)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 1.0, 0.01, rho_scale=1.0)
+    force_before = rhs.numpy().copy()
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=1.0)
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 1.0, 0.01, rho_scale=1.0)
+    # The stretched column gains a restoring force of -rho * 0.1,
+    # with rho = trace(I) / (6 dt^2) for unit AL scale.
+    expected = np.zeros_like(force_before)
+    expected[1, 0] = -0.1 * 0.5 / 0.01**2
+    np.testing.assert_allclose(rhs.numpy() - force_before, expected, rtol=2e-6, atol=2e-5)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 1.0, 1.0, rho_scale=1.0)
+    force_before = rhs.numpy().copy()
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 1.0, 1.0, rho_scale=1.0)
+    # The BALL anchor is displaced by +0.1 m with unit mass and dt = 1 s.
+    expected.fill(0.0)
+    expected[0, 0] = -0.1
+    np.testing.assert_allclose(rhs.numpy() - force_before, expected, atol=1e-6)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 0.0, 1.0, rho_scale=1.0)
+    pair_rhs = rhs.numpy().copy()
+    pair_diag = diagonal.numpy().copy()
+    test.assertGreater(np.linalg.norm(rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(diagonal.numpy()), 0.0)
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    pair_multiplier = affine._joint_pair_multipliers.numpy().copy()
+    test.assertGreater(np.linalg.norm(pair_multiplier), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 0.0, 1.0, rho_scale=2.0)
+    np.testing.assert_allclose(rhs.numpy(), 2.0 * pair_rhs, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(diagonal.numpy(), 2.0 * pair_diag, rtol=2e-6, atol=2e-5)
+    affine.update_joint_multipliers(1.0, rho_scale=2.0)
+    np.testing.assert_allclose(affine._joint_pair_multipliers.numpy(), 2.0 * pair_multiplier, rtol=2e-6, atol=2e-5)
+
+    limit_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    limited_body = limit_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    limit_joint = limit_builder.add_joint_revolute(
+        -1, limited_body, axis=(0.0, 0.0, 1.0), limit_lower=-0.2, limit_upper=0.35
+    )
+    limit_builder.add_articulation([limit_joint])
+    limit_model = limit_builder.finalize(device=device)
+    limit_state = limit_model.state()
+    limit_model.joint_q.assign(np.array([0.7], dtype=np.float32))
+    newton.eval_fk(limit_model, limit_model.joint_q, limit_model.joint_qd, limit_state)
+    limit_affine = AffineBody(limit_model)
+    limit_x = wp.zeros(4, dtype=wp.vec3, device=device)
+    limit_affine.to_internal_state(limit_state, limit_x, wp.zeros_like(limit_x), 0.01)
+    limit_rhs = wp.zeros_like(limit_x)
+    limit_diag = wp.zeros(4, dtype=wp.mat33, device=device)
+    limit_affine.begin_augmented_lagrangian()
+    limit_affine.eval_joints(limit_x, limit_x, limit_rhs, limit_diag, 0.0, 1.0, rho_scale=1.0)
+    limit_rhs_base = limit_rhs.numpy().copy()
+    limit_diag_base = limit_diag.numpy().copy()
+    test.assertGreater(np.linalg.norm(limit_rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(limit_diag.numpy()), 0.0)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    limit_multiplier_base = limit_affine._joint_limit_multipliers.numpy().copy()
+    test.assertGreater(float(np.abs(limit_multiplier_base).max()), 0.0)
+
+    limit_affine.begin_augmented_lagrangian()
+    limit_rhs.zero_()
+    limit_diag.zero_()
+    limit_affine.eval_joints(
+        limit_x,
+        limit_x,
+        limit_rhs,
+        limit_diag,
+        0.0,
+        1.0,
+        rho_scale=2.0,
+    )
+    np.testing.assert_allclose(limit_rhs.numpy(), 2.0 * limit_rhs_base, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(limit_diag.numpy(), 2.0 * limit_diag_base, rtol=2e-6, atol=2e-5)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=2.0)
+    np.testing.assert_allclose(
+        limit_affine._joint_limit_multipliers.numpy(), 2.0 * limit_multiplier_base, rtol=2e-6, atol=2e-5
+    )
+
+    limit_affine.begin_augmented_lagrangian()
+    limit_rhs.zero_()
+    limit_diag.zero_()
+    limit_affine.eval_joints(limit_x, limit_x, limit_rhs, limit_diag, 1.0, 1.0, rho_scale=1.0)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    test.assertGreater(float(np.abs(limit_affine._joint_limit_multipliers.numpy()).max()), 0.0)
+
+    # Displace the BALL joint from the world anchor. In units of m/dt^2,
+    # the inertial and penalty weights are both one. With rho = 1, the
+    # first solve gives x1 = x0 / 3 and the next uses lambda = x1.
+    state_in, state_out = model.state(), model.state()
+    x0 = 0.09
+    state_in.body_q.fill_(wp.transform((x0, 0.0, 0.0), wp.quat_identity()))
+    dt = 0.01
+    for rho, expected_x in ((0.0, x0 / 2.0), (1.0, (x0 - x0 / 3.0) / 3.0)):
+        with test.subTest(rho=rho):
+            solver = newton.solvers.SolverStyle3D(
+                model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    iterations=2, linear_iterations=2, augmented_lagrangian_rho_scale=rho, joint_stiffness_ratio=1.0
+                ),
+            )
+            solver.step(state_in, state_out, None, None, dt)
+            test.assertAlmostEqual(float(state_out.body_q.numpy()[body, 0]), expected_x, delta=1e-6)
+            test.assertAlmostEqual(float(state_out.body_qd.numpy()[body, 0]), (expected_x - x0) / dt, delta=1e-5)
+            if rho == 0.0:
+                np.testing.assert_array_equal(solver._affine_body._orthogonality_multipliers.numpy(), 0.0)
+                np.testing.assert_array_equal(solver._affine_body._joint_pair_multipliers.numpy(), 0.0)
+
+
+def test_affine_joint_drives(test, device):
+    """Compare all drive modes with scalar PD laws through independent FK Jacobians."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, -1.0)), 0.6)
+    axes = [wp.quat_rotate(rotation, wp.vec3(*axis)) for axis in np.eye(3)]
+    frames = {
+        "parent_xform": wp.transform((0.12, -0.08, 0.04), rotation),
+        "child_xform": wp.transform((-0.03, 0.06, 0.1), wp.quat_inverse(rotation)),
+    }
+    cases = []
+    for index, (linear, angular) in enumerate(((1, 0), (0, 1), (1, 1), (2, 2), (3, 3))):
+        parent = -1
+        roots = []
+        if index != 1:
+            parent = builder.add_link(
+                mass=2.0, inertia=wp.mat33(np.eye(3)), com=(0.02, -0.01, 0.03), is_kinematic=index == 2
+            )
+            roots.append(builder.add_joint_free(parent))
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), com=(-0.04, 0.02, 0.01))
+        if index == 0:
+            joint = builder.add_joint_prismatic(parent, child, axis=axes[0], **frames)
+        elif index == 1:
+            joint = builder.add_joint_revolute(parent, child, axis=axes[0], **frames)
+        else:
+            # A left-handed basis catches angular gain/covector scaling errors.
+            joint = builder.add_joint_d6(
+                parent,
+                child,
+                linear_axes=[builder.JointDofConfig(axis=axis) for axis in axes[:linear]],
+                angular_axes=[builder.JointDofConfig(axis=axis) for axis in [axes[0], axes[2], axes[1]][:angular]],
+                **frames,
+            )
+        builder.add_articulation([*roots, joint])
+        cases.append((joint, child, linear + angular))
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    control = model.control(clone_variables=True)
+    state = model.state()
+    size = 4 * model.body_count
+    x = wp.zeros(size, dtype=wp.vec3, device=device)
+    previous = wp.zeros_like(x)
+    predicted = wp.zeros_like(x)
+    rhs = wp.zeros_like(x)
+    diag = wp.zeros(size, dtype=wp.mat33, device=device)
+    probe, product = wp.zeros_like(x), wp.zeros_like(x)
+    mass_off_diag = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    starts, dofs = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    target_starts = model.joint_target_q_start.numpy()
+    dt = 0.02
+    q = model.joint_q.numpy().copy()
+    previous_q = q.copy()
+    target = model.joint_target_q.numpy().copy()
+    velocity = np.zeros(model.joint_dof_count, dtype=np.float32)
+    desired_velocity = velocity.copy()
+    applied = velocity.copy()
+    for joint, _child, count in cases:
+        qs, ds, ts = starts[joint], dofs[joint], target_starts[joint]
+        q[qs : qs + count] = np.linspace(-0.15, 0.3, count)
+        velocity[ds : ds + count] = np.linspace(-0.2, 0.4, count)
+        previous_q[qs : qs + count] = q[qs : qs + count] - dt * velocity[ds : ds + count]
+        target[ts : ts + count] = np.linspace(0.2, -0.1, count)
+        desired_velocity[ds : ds + count] = np.linspace(0.3, -0.4, count)
+        applied[ds : ds + count] = np.linspace(-0.7, 0.9, count)
+    model.joint_q.assign(previous_q)
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    affine.to_internal_state(state, previous, predicted, dt)
+    model.joint_q.assign(q)
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    affine.to_internal_state(state, x, predicted, dt)
+    coordinates = x.numpy().reshape(-1, 4, 3)
+    control.joint_target_q.assign(target)
+    control.joint_target_qd.assign(desired_velocity)
+    control.joint_f.assign(applied)
+    model.joint_target_ke.fill_(12.0)
+    model.joint_target_kd.fill_(3.0)
+
+    motions = []
+    for axis in range(6):
+        qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        for joint, _child, count in cases:
+            if axis < count:
+                qd[dofs[joint] + axis] = 1.0
+        model.joint_qd.assign(qd)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        rigid_velocity = state.body_qd.numpy()
+        motion = np.zeros_like(coordinates)
+        motion[:, 0] = rigid_velocity[:, :3]
+        motion[:, 1:] = np.cross(rigid_velocity[:, None, 3:], coordinates[:, 1:])
+        motions.append(motion.reshape(-1, 12))
+    motions = np.stack(motions, axis=2)
+
+    def evaluate(ratio=0.0):
+        rhs.zero_()
+        diag.zero_()
+        affine.eval_joints(x, predicted, rhs, diag, ratio, dt, x_prev=previous, control=control)
+        affine.off_diag_multiply(probe, mass_off_diag, product)
+
+    # Capture once: changes to modes, targets, effort limits, and enabled flags
+    # must be read on the device on every replay, without rebuilding the solver.
+    evaluate()
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            evaluate()
+        graph = capture.graph
+
+    def run():
+        if graph is None:
+            evaluate()
+        else:
+            wp.capture_launch(graph)
+        force = rhs.numpy().copy()
+        response = product.numpy() + np.einsum("ijk,ik->ij", diag.numpy(), probe.numpy())
+        return force, response
+
+    for mode in newton.JointTargetMode:
+        for effort_limit in (100.0, 0.5, 0.0):
+            with test.subTest(mode=mode, effort_limit=effort_limit):
+                model.joint_target_mode.fill_(int(mode))
+                model.joint_effort_limit.fill_(effort_limit)
+                force, _ = run()
+                generalized_force = np.einsum("bij,bi->bj", motions, force.reshape(-1, 12))
+                matrix = np.zeros((model.body_count, 6, 6))
+                for axis in range(6):
+                    probe.assign(motions[:, :, axis].reshape(-1, 3))
+                    _, response = run()
+                    matrix[:, :, axis] = np.einsum("bij,bi->bj", motions, response.reshape(-1, 12))
+                for joint, child, count in cases:
+                    ds, qs, ts = dofs[joint], starts[joint], target_starts[joint]
+                    position_active = mode in (
+                        newton.JointTargetMode.POSITION,
+                        newton.JointTargetMode.POSITION_VELOCITY,
+                    )
+                    velocity_active = mode in (
+                        newton.JointTargetMode.VELOCITY,
+                        newton.JointTargetMode.POSITION_VELOCITY,
+                    )
+                    kp = 12.0 if position_active else 0.0
+                    kd = 3.0 if position_active or velocity_active else 0.0
+                    v_target = desired_velocity[ds : ds + count] if velocity_active else 0.0
+                    feedback = kp * (target[ts : ts + count] - q[qs : qs + count]) + kd * (
+                        v_target - velocity[ds : ds + count]
+                    )
+                    expected = np.clip(feedback, -effort_limit, effort_limit) + applied[ds : ds + count]
+                    # Saturated feedback uses the touching quadratic upper bound
+                    # of its Huber potential, while its actual force stays clipped.
+                    curvature = (kp + kd / dt) * np.minimum(1.0, effort_limit / np.maximum(np.abs(feedback), 1.0e-20))
+                    # The SVD rotation fit's float32 error is amplified by kd/dt,
+                    # including in the saturated majorizer's denominator.
+                    np.testing.assert_allclose(generalized_force[child, :count], expected, atol=2e-4, rtol=3e-5)
+                    np.testing.assert_allclose(matrix[child, :count, :count], np.diag(curvature), atol=1e-4, rtol=2e-4)
+                test.assertLessEqual(int(affine._joint_tangents.numpy()["pair_count"].max()), 6)
+
+    # Disabling and re-enabling a driven joint must not retain a PCG contribution.
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.POSITION_VELOCITY))
+    model.joint_effort_limit.fill_(100.0)
+    expected_force, expected_response = run()
+    model.joint_enabled.fill_(False)
+    force, response = run()
+    np.testing.assert_array_equal(force, 0.0)
+    np.testing.assert_array_equal(response, 0.0)
+    model.joint_enabled.fill_(True)
+    force, response = run()
+    np.testing.assert_allclose(force, expected_force, atol=1e-6)
+    np.testing.assert_allclose(response, expected_response, atol=1e-6)
+
+    # D6 limits share drive slots and keep their restoring force even if the
+    # actuator is saturated. Compare against the separately evaluated terms.
+    joint, child, count = cases[-1]
+    lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
+    lower[dofs[joint] : dofs[joint] + count] = -0.05
+    upper[dofs[joint] : dofs[joint] + count] = 0.05
+    model.joint_limit_lower.assign(lower)
+    model.joint_limit_upper.assign(upper)
+    model.joint_effort_limit.fill_(0.5)
+    evaluate()
+    drive_force, drive_diag = rhs.numpy().copy(), diag.numpy().copy()
+    evaluate(ratio=1.0)
+    combined_force, combined_diag = rhs.numpy().copy(), diag.numpy().copy()
+    test.assertEqual(affine._joint_tangents.numpy()[joint]["pair_count"], 6)
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+    control.joint_f.zero_()
+    evaluate(ratio=1.0)
+    np.testing.assert_allclose(combined_force, rhs.numpy() + drive_force, atol=2e-5, rtol=3e-5)
+    np.testing.assert_allclose(combined_diag, diag.numpy() + drive_diag, atol=2e-5, rtol=3e-5)
+
+
+def test_affine_joint_drive_step(test, device):
+    """Verify control wiring and implicit integration, including a moving kinematic parent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    root = builder.add_joint_free(parent)
+    slider = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    slide = builder.add_joint_prismatic(parent, slider, axis=newton.Axis.X)
+    builder.add_articulation([root, slide])
+    hinge_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    hinge = builder.add_joint_revolute(-1, hinge_body, axis=newton.Axis.Y)
+    builder.add_articulation([hinge])
+    d6_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    d6 = builder.add_joint_d6(
+        -1,
+        d6_body,
+        linear_axes=[builder.JointDofConfig(axis=newton.Axis.X)],
+        angular_axes=[builder.JointDofConfig(axis=newton.Axis.Y)],
+    )
+    builder.add_articulation([d6])
+    # A planar body's second moment vanishes along its normal. All four
+    # slider markers lie off the plane and must still constrain translation.
+    thin = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 1.0, 2.0])))
+    builder.add_articulation([builder.add_joint_prismatic(-1, thin, axis=newton.Axis.Z)])
+    model = builder.finalize(device=device)
+    qd_starts = model.joint_qd_start.numpy()
+    armatures = model.joint_armature.numpy().copy()
+    armatures[qd_starts[slide]] = 0.25
+    armatures[qd_starts[hinge]] = 0.5
+    armatures[qd_starts[d6] : qd_starts[d6] + 2] = (0.35, 0.6)
+    model.joint_armature.assign(armatures)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        config=newton.solvers.SolverStyle3D.Config(iterations=12, linear_iterations=16),
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+    )
+    state_in, state_out = model.state(), model.state()
+    control = model.control(clone_variables=True)
+    q_indices = np.array([model.joint_q_start.numpy()[j] for j in (slide, hinge, d6)])
+    q_indices = np.r_[q_indices, q_indices[-1] + 1]
+    d_indices = np.array([model.joint_qd_start.numpy()[j] for j in (slide, hinge, d6)])
+    d_indices = np.r_[d_indices, d_indices[-1] + 1]
+    q_ref = model.joint_q.numpy().copy()
+    dt = 0.01
+    generalized_mass = np.array([1.0, 1.0, 1.0, 1.0]) + armatures[d_indices]
+    model.joint_target_ke.fill_(400.0)
+    model.joint_target_kd.fill_(30.0)
+    model.joint_target_q.fill_(0.25)
+    model.joint_target_qd.fill_(-0.6)
+    model.joint_f.fill_(0.8)
+    control.joint_target_q.fill_(-0.1)
+    control.joint_target_qd.fill_(0.3)
+    control.joint_f.fill_(-0.4)
+
+    def reset(position, velocity):
+        q = q_ref.copy()
+        q[q_indices] = position
+        qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        qd[d_indices] = velocity
+        qd[model.joint_qd_start.numpy()[root]] = 0.3
+        model.joint_q.assign(q)
+        model.joint_qd.assign(qd)
+        state_in.joint_q.assign(q)
+        state_in.joint_qd.assign(qd)
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        state_in.clear_forces()
+
+    for mode in newton.JointTargetMode:
+        model.joint_target_mode.fill_(int(mode))
+        for use_control in (False, True):
+            with test.subTest(mode=mode, use_control=use_control):
+                reset(0.1, 0.2)
+                solver.step(state_in, state_out, control if use_control else None, None, dt)
+                newton.eval_ik(model, state_out, state_out.joint_q, state_out.joint_qd)
+                position_active = mode in (newton.JointTargetMode.POSITION, newton.JointTargetMode.POSITION_VELOCITY)
+                velocity_active = mode in (newton.JointTargetMode.VELOCITY, newton.JointTargetMode.POSITION_VELOCITY)
+                kp = 400.0 if position_active else 0.0
+                kd = 30.0 if position_active or velocity_active else 0.0
+                target, target_velocity, effort = (-0.1, 0.3, -0.4) if use_control else (0.25, -0.6, 0.8)
+                target_velocity = target_velocity if velocity_active else 0.0
+                expected_v = (generalized_mass * 0.2 + dt * (kp * (target - 0.1) + kd * target_velocity + effort)) / (
+                    generalized_mass + dt * kd + dt * dt * kp
+                )
+                # Kinematic outputs retain their input pose; account for its internal prediction in IK.
+                q_out = state_out.joint_q.numpy()[q_indices]
+                q_out[0] -= 0.3 * dt
+                np.testing.assert_allclose(q_out, 0.1 + dt * expected_v, atol=3e-5)
+                np.testing.assert_allclose(state_out.joint_qd.numpy()[d_indices], expected_v, atol=2e-3)
+                np.testing.assert_array_equal(state_in.body_q.numpy()[parent], state_out.body_q.numpy()[parent])
+
+    # Large damping stays implicit. Crossing the principal-angle branch must
+    # represent a small positive angular increment, not a spurious -2*pi/dt.
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.VELOCITY))
+    control.joint_target_qd.zero_()
+    control.joint_f.zero_()
+    for position, velocity, damping in ((0.1, 0.2, 2.0e4), (3.13, 2.0, 3.0)):
+        model.joint_target_kd.fill_(damping)
+        reset(position, velocity)
+        solver.step(state_in, state_out, control, None, dt)
+        newton.eval_ik(model, state_out, state_out.joint_q, state_out.joint_qd)
+        increment = state_out.joint_q.numpy()[q_indices] - position
+        increment[0] -= 0.3 * dt
+        increment[[1, 3]] = np.arctan2(np.sin(increment[[1, 3]]), np.cos(increment[[1, 3]]))
+        expected_v = generalized_mass * velocity / (generalized_mass + dt * damping)
+        np.testing.assert_allclose(increment, dt * expected_v, atol=3e-5)
+        np.testing.assert_allclose(state_out.joint_qd.numpy()[d_indices], expected_v, atol=2e-3)
+
+    # With no drives, armature must preserve motion across body-only steps.
+    # The second step deliberately receives stale generalized velocities.
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+    reset(0.1, 0.2)
+    model.joint_qd.zero_()
+    state_out.joint_qd.zero_()
+    forces = np.zeros((model.body_count, 6), dtype=np.float32)
+    forces[thin, :3] = (100.0, 0.0, 100.0)
+    state_in.body_f.assign(forces)
+    solver.step(state_in, state_out, control, None, dt)
+    with test.subTest(case="thin slider"):
+        # Identical impulses along a locked axis and the free axis.
+        np.testing.assert_allclose(state_out.body_qd.numpy()[thin, :3], (0.0, 0.0, 1.0), atol=0.01)
+    state_out.clear_forces()
+    solver.step(state_out, state_in, control, None, dt)
+    newton.eval_ik(model, state_in, state_in.joint_q, state_in.joint_qd)
+    np.testing.assert_allclose(state_in.joint_qd.numpy()[d_indices], 0.2, atol=2e-3)
+
+    # Allegro-scale inertia exposes opposite-branch oscillation when saturated
+    # feedback is given a zero solve tangent. Reuse all three joint types with
+    # small masses/inertias, rebuilding their reference mass coefficients.
+    mass, inertia = 0.05, 5.1458e-5
+    model.body_mass.fill_(mass)
+    model.body_inv_mass.fill_(1.0 / mass)
+    model.body_inertia.fill_(wp.mat33(np.eye(3) * inertia))
+    model.body_inv_inertia.fill_(wp.mat33(np.eye(3) / inertia))
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        config=newton.solvers.SolverStyle3D.Config(iterations=12, linear_iterations=16),
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+    )
+    dt = 0.0025
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.POSITION))
+    model.joint_target_ke.fill_(150.0)
+    model.joint_target_kd.fill_(5.0)
+    generalized_mass = np.array([mass, inertia, mass, inertia]) + armatures[d_indices]
+    for effort_limit in (21.0, 0.05, 0.0):
+        model.joint_effort_limit.fill_(effort_limit)
+        for sign in (-1.0, 1.0):
+            with test.subTest(effort_limit=effort_limit, sign=sign):
+                position, target = sign * 0.6, sign * 0.3
+                control.joint_target_q.fill_(target)
+                reset(position, 0.0)
+                solver.step(state_in, state_out, control, None, dt)
+                newton.eval_ik(model, state_out, state_out.joint_q, state_out.joint_qd)
+                # Solve the scalar backward-Euler balance analytically. Some
+                # rows leave saturation during the step, others remain capped.
+                unconstrained_v = dt * 150.0 * (target - position) / (generalized_mass + dt * 5.0 + dt * dt * 150.0)
+                expected_v = np.clip(
+                    unconstrained_v, -dt * effort_limit / generalized_mass, dt * effort_limit / generalized_mass
+                )
+                q_out = state_out.joint_q.numpy()[q_indices]
+                q_out[0] -= 0.3 * dt
+                np.testing.assert_allclose(q_out, position + dt * expected_v, atol=3e-5)
+                np.testing.assert_allclose(state_out.joint_qd.numpy()[d_indices], expected_v, atol=5e-3)
+
+
 def test_affine_body_state_conversion(test, device):
     """Recover integrated rigid states and fit deformed affine configurations."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -1937,7 +2955,8 @@ def test_affine_body_state_conversion(test, device):
     builder.body_qd[1] = wp.spatial_vector(-0.4, 0.2, 0.7, 8.0, -10.0, 12.0)
     builder.body_qd[3] = wp.spatial_vector(0.0)
     model = builder.finalize(device=device)
-    affine_body = AffineBody(model)
+    solver = newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
+    affine_body = solver._affine_body
     rigid_solver = newton.solvers.SolverBase(model)
     state_in, state_ref, state_out = model.state(), model.state(), model.state()
     inactive_pose = state_out.body_q.numpy()[2].copy()
@@ -2057,6 +3076,50 @@ def test_affine_body_state_conversion(test, device):
     for storage in (storage_x, storage_x_inertia, storage_v):
         np.testing.assert_array_equal(storage.numpy()[[0, 1, -3, -2, -1]], np.full((5, 3), 17.0))
 
+    # The rigid fit discards stretch and shear. Keep them only for bodies whose
+    # pose and twist still match the last output, including on graph replay.
+    solved = x.numpy().copy()
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            affine_body.to_internal_state(state_out, x, x_inertia, dt)
+        graph = capture.graph
+
+    # A new force changes the inertial target even on a cache hit.
+    state_out.body_f.assign(forces)
+    expected_center = solved[0] + dt * (velocities[0, :3] + dt * forces[0, :3] / model.body_mass.numpy()[0])
+    world_mask = wp.array([True, False], dtype=bool, device=device)
+    for change in ("body_q", "body_qd", "reset", "reset_flags_zero", "inertia"):
+        with test.subTest(change=change):
+            x.assign(solved)
+            affine_body.from_internal_state(state_in, state_out, x, v, dt)
+            if change in ("reset", "reset_flags_zero"):
+                pose_before = state_out.body_q.numpy().copy()
+                velocity_before = state_out.body_qd.numpy().copy()
+                solver.reset(state_out, world_mask=world_mask, flags=0 if change == "reset_flags_zero" else None)
+                np.testing.assert_array_equal(state_out.body_q.numpy(), pose_before)
+                np.testing.assert_array_equal(state_out.body_qd.numpy(), velocity_before)
+            elif change == "inertia":
+                solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+            else:
+                field = getattr(state_out, change)
+                values = field.numpy().copy()
+                values[1, 0] = np.nextafter(values[1, 0], np.float32(1.0))
+                field.assign(values)
+            if graph is None:
+                affine_body.to_internal_state(state_out, x, x_inertia, dt)
+            else:
+                wp.capture_launch(graph)
+            actual = x.numpy()
+            np.testing.assert_allclose(x_inertia.numpy()[0], expected_center, atol=2e-6)
+            if change != "inertia":
+                np.testing.assert_array_equal(actual[:4], solved[:4])
+            for i in (0, 1) if change == "inertia" else (1,):
+                pose = state_out.body_q.numpy()[i]
+                rotation = np.array(wp.quat_to_matrix(wp.quat(*pose[3:]))).reshape(3, 3)
+                expected = np.vstack((pose[:3] + rotation @ centers[i], rotation.T))
+                np.testing.assert_allclose(actual[4 * i : 4 * i + 4], expected, atol=2e-6)
+
 
 devices = get_test_devices()
 
@@ -2065,6 +3128,75 @@ add_function_test(
     TestSolverStyle3D,
     "test_deformable_contact_observables",
     test_deformable_contact_observables,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_drives",
+    test_affine_joint_drives,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_drive_step",
+    test_affine_joint_drive_step,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_revolute_axis_stiffness",
+    test_affine_revolute_axis_stiffness,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_world_welds",
+    test_affine_world_welds,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_updates",
+    test_affine_joint_updates,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_limits",
+    test_affine_joint_limits,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_loaded_joint_limits",
+    test_affine_loaded_joint_limits,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_augmented_lagrangian_multipliers",
+    test_affine_augmented_lagrangian_multipliers,
     devices=devices,
     check_output=False,
 )
