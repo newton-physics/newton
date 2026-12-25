@@ -141,6 +141,13 @@ class _ConvexSupportData(NamedTuple):
     vertex_count: int = -1
 
 
+def _per_vertex_or_none(values: np.ndarray | None, vertex_count: int, *, copy: bool = False) -> np.ndarray | None:
+    """Return per-vertex ``values`` if they still have one entry per vertex, otherwise ``None``."""
+    if values is None or len(values) != vertex_count:
+        return None
+    return values.copy() if copy else values
+
+
 class Mesh:
     """
     Represents a triangle mesh for collision and simulation.
@@ -866,7 +873,8 @@ class Mesh:
         Create a copy of this mesh, optionally with new vertices or indices.
 
         Mesh data is copied independently, except that a read-only texture array is shared; the SDF is
-        shared when ``vertices`` and ``indices`` are omitted.
+        shared when ``vertices`` and ``indices`` are omitted. Normals and UVs are kept only when the
+        copy has the same number of vertices.
 
         Args:
             vertices: New vertices to use (default: current vertices).
@@ -891,8 +899,8 @@ class Mesh:
             compute_inertia=recompute_inertia,
             is_solid=self.is_solid,
             maxhullvert=self.maxhullvert,
-            normals=self.normals.copy() if self.normals is not None else None,
-            uvs=self.uvs.copy() if self.uvs is not None else None,
+            normals=_per_vertex_or_none(self.normals, len(vertices), copy=True),
+            uvs=_per_vertex_or_none(self.uvs, len(vertices), copy=True),
             color=self.color,
             opacity=self.opacity,
             # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
@@ -1278,9 +1286,11 @@ class Mesh:
         """Vertex positions [m], shape ``(N, 3)``.
 
         Assigning new vertices invalidates the cached geometry data; editing the
-        array in place does not (see :meth:`invalidate_cache`). Neither refreshes
-        :attr:`mass`, :attr:`com` or :attr:`inertia`; call
-        :meth:`compute_mass_properties` for that.
+        array in place does not (see :meth:`invalidate_cache`). Assigning a
+        different number of vertices also drops :attr:`normals` and :attr:`uvs`,
+        which no longer describe them. Neither refreshes :attr:`mass`,
+        :attr:`com` or :attr:`inertia`; call :meth:`compute_mass_properties`
+        for that.
         """
         return self._vertices
 
@@ -1289,6 +1299,8 @@ class Mesh:
         vertices = np.array(value, dtype=np.float32).reshape(-1, 3)
         self._validate_indices(vertices, self._indices)
         self._vertices = vertices
+        self._normals = _per_vertex_or_none(self._normals, len(vertices))
+        self._uvs = _per_vertex_or_none(self._uvs, len(vertices))
         self.invalidate_cache()
 
     @property
