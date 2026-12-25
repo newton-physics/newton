@@ -6065,11 +6065,12 @@ class ModelBuilder:
                 When multiple position actuators share one joint target, the last supplies both gains.
                 A velocity actuator takes precedence for damping regardless of order. Use ``ctrl_direct=True``
                 to keep independent actuator controls in MuJoCo.
-                A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator is folded into the
-                joint-target drive, so the targets stay in joint units: the actuator is imported with unit gear, ``kp``,
-                ``kv``, ``damping`` and ``armature`` are scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange``
-                by ``1 / gear`` (bounds swapped for a negative ``gear``). Position/velocity actuators whose gear cannot be
-                folded (a gear on a multi-DOF joint, a vector gear or a zero gear) are imported as
+                A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator, or a single-axis rotational
+                ``gear`` on a ball joint, is folded into that DOF's joint-target drive, so the targets stay in joint
+                units: the actuator is imported with unit axis gear, ``kp``, ``kv``, ``damping`` and ``armature`` are
+                scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange`` by ``1 / gear`` (bounds swapped for
+                a negative ``gear``). Position/velocity actuators whose gear cannot be folded (a multi-axis gear, a gear
+                on a free joint, a parent-frame ``jointinparent`` gear, or a zero gear) are imported as
                 :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.CTRL_DIRECT` so that MuJoCo applies the gear.
                 For position-only joint-target drives using ``dampratio``, constructing
                 :class:`~newton.solvers.SolverMuJoCo` initializes zero entries in
