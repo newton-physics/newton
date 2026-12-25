@@ -1,0 +1,1 @@
+Fix USD import silently dropping `physics:filteredPairs` authored on or targeting an articulation (the `PhysicsArticulationRootAPI` prim on a root joint, ancestor or root body); the filter now covers every colliding shape of the articulation's links, and relationships Newton cannot apply, including those authored on unsupported prims, warn once per source prim.

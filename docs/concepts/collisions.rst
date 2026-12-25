@@ -676,7 +676,9 @@ collision groups.
     }
 
 Newton reads these relationships during USD import and converts them to
-:attr:`~ModelBuilder.shape_collision_filter_pairs`.
+:attr:`~ModelBuilder.shape_collision_filter_pairs`. An endpoint can be a collider, a rigid body
+(all of its shapes), or an articulation (all colliding shapes of its links); see
+:ref:`usd_parsing` for the supported endpoints.
 
 **Collision Enabled Flag**
 

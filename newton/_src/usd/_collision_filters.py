@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import collections
 import itertools
+import re
 import warnings
 from typing import TYPE_CHECKING
 
+from ..core._warnings import _external_warning_stacklevel
 from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 
@@ -17,19 +19,6 @@ if TYPE_CHECKING:
     from pxr import Usd
 
     from ..sim.builder import ModelBuilder
-
-
-def _collect_filtered_pairs(prim: Usd.Prim, pairs: set[tuple[str, str]]) -> None:
-    """Collect symmetric authored path pairs without resolving shape indices yet."""
-    if not prim.HasRelationship("physics:filteredPairs"):
-        return
-    src = str(prim.GetPath())
-    for target in prim.GetRelationship("physics:filteredPairs").GetTargets():
-        dst = str(target)
-        # The relationship may be authored on either or both endpoints and Newton's
-        # filter pair is symmetric; canonicalizing dedups both. A self-pair is invalid.
-        if src != dst:
-            pairs.add((src, dst) if src < dst else (dst, src))
 
 
 def _apply_collision_groups(
@@ -112,8 +101,11 @@ def _apply_collision_groups(
 def _apply_filtered_pairs(
     builder: ModelBuilder,
     stage: Usd.Stage,
-    authored_filtered_path_pairs: set[tuple[str, str]],
+    authored_filtered_targets: dict[str, list[str]],
     *,
+    path_articulation_bodies: dict[str, set[str]],
+    root_path: str,
+    ignore_paths: list[str],
     path_shape_map: dict[str, int],
     path_body_map: dict[str, int],
     path_cable_map: dict[str, tuple[list[int], list[int]]],
@@ -126,11 +118,22 @@ def _apply_filtered_pairs(
     def _resolve_collision_shape_ids(path: str) -> tuple[list[int], str | None]:
         """Resolve a filtered-pair endpoint to Newton shape indices, or an unsupported reason.
 
-        Endpoint ownership comes only from the import maps (never path-prefix matching): a
-        native collider is one shape, a rigid body or cable is all of its shapes, and a
-        deformable body prim resolves through its simulation geometry. Cloth and volume
-        deformables are particles, which Newton's shape filter pairs cannot express.
+        Endpoint ownership comes only from the import maps (never path-prefix matching). A valid
+        imported articulation is every colliding shape of its links, even when its prim is also a
+        collider or body; a native collider is one shape, a rigid body or cable is all of its
+        shapes, and a deformable body prim resolves through its simulation geometry. Cloth and
+        volume deformables are particles, which Newton's shape filter pairs cannot express.
         """
+        if path in path_articulation_bodies:
+            shape_ids = sorted(
+                shape
+                for body in path_articulation_bodies[path]
+                for shape in builder.body_shapes.get(path_body_map[body], [])
+                if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES
+            )
+            if not shape_ids:
+                return [], "it is an articulation with no colliding shapes"
+            return shape_ids, None
         if path in path_shape_map:
             return [path_shape_map[path]], None
         if path in path_body_map:
@@ -150,35 +153,67 @@ def _apply_filtered_pairs(
         target_prim = stage.GetPrimAtPath(path)
         if not target_prim or not target_prim.IsValid():
             return [], "the target path does not exist"
+        if root_path != "/" and path != root_path and not path.startswith(root_path.rstrip("/") + "/"):
+            return [], f"it is outside the imported root_path {root_path}"
         return [], "it produced no collision participant (it may be disabled, ignored, malformed, or non-colliding)"
 
-    # Apply the authored filtered pairs: every native shape and cable capsule exists now, and
-    # the deformable maps allow precise unsupported diagnostics. Shape indices are stable from
-    # here on (collapse_fixed_joints only remaps bodies). Seed the dedup set from the builder
-    # so pairs the element-filter pass already added are not appended again.
-    if authored_filtered_path_pairs:
-        existing_filter_pairs = set(builder._materialized_filter_template())
-        for filter_path1, filter_path2 in sorted(authored_filtered_path_pairs):
-            shapes1, reason1 = _resolve_collision_shape_ids(filter_path1)
-            shapes2, reason2 = _resolve_collision_shape_ids(filter_path2)
-            if not shapes1 or not shapes2:
-                bad_path, reason = (filter_path1, reason1) if not shapes1 else (filter_path2, reason2)
-                warnings.warn(
-                    f"{filter_path1} <-> {filter_path2}: physics:filteredPairs was not imported "
-                    f"because {bad_path}: {reason}.",
-                    NewtonWarning,
-                    stacklevel=3,
-                )
+    def _colliding_shape_ids(path: str) -> tuple[list[int], str | None]:
+        """Resolve an endpoint to its colliding shapes, or the reason it has none."""
+        shape_ids, reason = _resolve_collision_shape_ids(path)
+        if reason is not None:
+            return [], reason
+        colliding = [shape for shape in shape_ids if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
+        if not colliding:
+            return [], "its shapes are disabled or visual-only" if shape_ids else "it has no collision shapes"
+        return colliding, None
+
+    # Apply each source's targets: every native shape and cable capsule exists now, and the
+    # deformable maps allow precise unsupported diagnostics. Shape indices are stable from here
+    # on (collapse_fixed_joints only remaps bodies). Seed the dedup set from the builder so pairs
+    # the element-filter pass already added, or reciprocal authoring, are not appended again.
+    if not authored_filtered_targets:
+        return
+    existing_filter_pairs = set(builder._materialized_filter_template())
+    for source in sorted(authored_filtered_targets):
+        if any(re.match(pattern, source) for pattern in ignore_paths):
+            continue
+        targets = [target for target in authored_filtered_targets[source] if target != source]
+        if not targets:
+            continue
+        source_shapes, source_reason = _colliding_shape_ids(source)
+        # (target, the prim the reason is about, reason) for each target whose pairs were not imported.
+        skipped: list[tuple[str, str, str]] = []
+        for target in targets:
+            if source_reason is not None:
+                skipped.append((target, source, source_reason))
                 continue
-            for shape1 in shapes1:
-                if not builder.shape_flags[shape1] & ShapeFlags.COLLIDE_SHAPES:
-                    continue
-                for shape2 in shapes2:
-                    if not builder.shape_flags[shape2] & ShapeFlags.COLLIDE_SHAPES:
-                        continue
+            target_shapes, target_reason = _colliding_shape_ids(target)
+            if target_reason is not None:
+                skipped.append((target, target, target_reason))
+                continue
+            for shape1 in source_shapes:
+                for shape2 in target_shapes:
                     if shape1 == shape2:
                         continue
                     pair = (shape1, shape2) if shape1 < shape2 else (shape2, shape1)
                     if pair not in existing_filter_pairs:
                         existing_filter_pairs.add(pair)
                         builder.add_shape_collision_filter_pair(*pair)
+        if not skipped:
+            continue
+        target, subject, reason = skipped[0]
+        message = f"{source} <-> {target}: physics:filteredPairs was not imported because {subject}: {reason}."
+        if len(targets) > 1:
+            message += f" {len(skipped)} of {len(targets)} targets of {source} were skipped"
+            if len(skipped) > 1:
+                message += "; also " + "; ".join(
+                    f"{t} ({r})" if s == t else f"{t} ({s}: {r})" for t, s, r in skipped[1:_WARNING_SAMPLE]
+                )
+                if len(skipped) > _WARNING_SAMPLE:
+                    message += f" and {len(skipped) - _WARNING_SAMPLE} more"
+            message += "."
+        warnings.warn(message, NewtonWarning, stacklevel=_external_warning_stacklevel())
+
+
+# Skipped targets one filteredPairs warning names; the rest are counted.
+_WARNING_SAMPLE = 4
