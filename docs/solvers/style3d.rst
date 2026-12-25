@@ -358,7 +358,7 @@ For example, configure an existing solver before its next step::
 
    solver.config.self_contact_friction_mu = 0.35
    solver.config.self_contact_friction_epsilon = 0.01
-   solver.config.suppress_self_friction_during_untangling = True
+   solver.config.self_contact_friction_suppress_during_untangling = True
 
 The default coefficient of zero disables self-friction and skips its buffer
 allocations. A positive coefficient couples all four contact vertices in PCG.

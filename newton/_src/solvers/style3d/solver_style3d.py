@@ -260,7 +260,7 @@ class SolverStyle3D(SolverBase):
         self_contact_friction_epsilon: float = 1.0e-2
         """Positive tangential smoothing speed [m/s] for regularized sliding friction."""
 
-        suppress_self_friction_during_untangling: bool = False
+        self_contact_friction_suppress_during_untangling: bool = False
         """Skip friction on faces and edges with active edge-face untangling constraints."""
 
         def _validate_self_friction(self) -> None:
@@ -750,7 +750,7 @@ class SolverStyle3D(SolverBase):
             self.collision.configure_self_friction(
                 self.config.self_contact_friction_mu,
                 self.config.self_contact_friction_epsilon,
-                self.config.suppress_self_friction_during_untangling,
+                self.config.self_contact_friction_suppress_during_untangling,
             )
             self.collision.frame_begin(particle_q, particle_qd, dt)
 
