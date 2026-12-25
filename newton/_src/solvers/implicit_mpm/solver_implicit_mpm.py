@@ -30,6 +30,7 @@ from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
+from .contact_solver_kernels import cache_contact_row_offsets
 from .density_measurement import (
     critical_offset_values,
     deformed_particle_volumes,
@@ -110,9 +111,10 @@ from .implicit_mpm_solver_kernels import (
     inverse_scale_sym_tensor,
     inverse_scale_vector,
     invert_point_particle_indices,
+    load_grid_contact_history,
     load_values_by_lattice_key,
     make_cell_color_kernel,
-    make_contact_cell_keys_kernel,
+    make_contact_group_keys_kernel,
     make_discontinuous_color_block_indices_kernel,
     make_dynamic_color_block_indices_kernel,
     make_inverse_rotate_vectors,
@@ -134,7 +136,7 @@ from .implicit_mpm_solver_kernels import (
     reset_values_by_lattice_key,
     rotate_matrix_columns,
     rotate_matrix_rows,
-    scatter_field_dof_values,
+    save_grid_contact_history,
     scatter_point_dof_values,
     strain_delta_form,
     strain_rhs,
@@ -627,7 +629,7 @@ class ImplicitMPMScratchpad:
             self.collider_velocity_field = collision_space.make_field(space_partition=collision_space_partition)
             self.collider_normal_field = collision_space.make_field(space_partition=collision_space_partition)
 
-            self.background_impulse_field = fem.UniformField(domain, wp.vec3(0.0))
+            self.background_impulse_field = fem.UniformField(domain, wp.vec4(0.0))
         else:
             self.collider_fraction_test.rebind(collider_fraction_space, collision_space_restriction)
             self.collider_distance_field.rebind(collider_fraction_space, collision_space_partition)
@@ -638,6 +640,11 @@ class ImplicitMPMScratchpad:
             self.background_impulse_field.domain = domain
 
         self.impulse_field = collision_space.make_field(space_partition=collision_space_partition)
+        # Keep the physical impulse separate from the mass-scaled grid warm start.
+        self.impulse_history_field = self.impulse_field
+        if not isinstance(collision_basis, fem.PointBasisSpace):
+            history_space = fem.make_collocated_function_space(collision_basis, dtype=wp.vec4)
+            self.impulse_history_field = history_space.make_field(space_partition=collision_space_partition)
         self.collider_position_field = collision_space.make_field(space_partition=collision_space_partition)
         self.collider_ids = wp.empty(collision_space_partition.node_count(), dtype=int)
 
@@ -850,7 +857,7 @@ class LastStepData:
         if self.impulse_values is None or self.impulse_values.shape[0] != node_count:
             self.impulse_keys = wp.full(2 * node_count, NODE_KEY_SENTINEL, dtype=wp.int64, device=device)
             self.impulse_nodes = wp.empty(2 * node_count, dtype=int, device=device)
-            self.impulse_values = wp.zeros(node_count, dtype=wp.vec3, device=device)
+            self.impulse_values = wp.zeros(node_count, dtype=wp.vec4, device=device)
 
     def require_gimp_stress_fields(self, particle_count: int, device: wp.Device):
         """Allocate persistent stress history for each particle's cell overlaps."""
@@ -886,14 +893,15 @@ class LastStepData:
     def require_collision_space_fields(self, scratch: ImplicitMPMScratchpad):
         """Ensure collision-space fields exist and match current spaces."""
         if self.ws_impulse_field is None:
-            self.ws_impulse_field = scratch.impulse_field.space.make_field()
+            self.ws_impulse_field = scratch.impulse_history_field.space.make_field()
 
     def rebind_collision_space_fields(self, scratch: ImplicitMPMScratchpad):
-        if self.ws_impulse_field.geometry != scratch.impulse_field.space.geometry:
+        space = scratch.impulse_history_field.space
+        if self.ws_impulse_field.geometry != space.geometry:
             self.ws_impulse_field.rebind(
-                space=scratch.impulse_field.space,
+                space=space,
                 space_partition=fem.make_space_partition(
-                    space_topology=scratch.impulse_field.space.topology,
+                    space_topology=space.topology,
                     geometry_partition=None,
                 ),
             )
@@ -2390,7 +2398,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         for name, field, scratch_field, field_read in (
             # Rebuildable sparse grids read keyed impulses instead of this field, but on a
             # shared grid those keys carry no world either, so grid impulses always block.
-            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
+            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_history_field, True),
             ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
             if field is None:
@@ -5054,20 +5062,20 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 has_compliance=self._has_compliance,
             )
             contact_temporaries = []
-            contact_cell_offsets = None
-            contact_cell_rows = None
+            contact_group_offsets = None
+            contact_group_rows = None
             if self.gs_colored_contacts:
                 contact_pic = scratch.collision_pic
                 partition = scratch._strain_space_restriction.space_partition
                 cell_count = partition.node_count() // scratch.strain_nodes_per_element
                 node_count = scratch.collider_node_count
-                contact_cell_offsets = fem.borrow_temporary(self.temporary_store, shape=cell_count + 1, dtype=int)
+                contact_group_offsets = fem.borrow_temporary(self.temporary_store, shape=cell_count + 1, dtype=int)
                 keys = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
-                contact_cell_rows = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
-                contact_temporaries = [contact_cell_offsets, keys, contact_cell_rows]
-                contact_cell_offsets.zero_()
+                contact_group_rows = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
+                contact_temporaries.extend((contact_group_offsets, contact_group_rows))
+                contact_group_offsets.zero_()
                 wp.launch(
-                    make_contact_cell_keys_kernel(
+                    make_contact_group_keys_kernel(
                         contact_pic.domain,
                         partition,
                         scratch.strain_nodes_per_element,
@@ -5081,14 +5089,24 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         contact_pic.cell_particle_indices,
                         contact_pic.cell_indices,
                         scratch.collider_matrix.offsets,
+                        scratch.collider_friction,
+                        None,
+                        None,
                         keys,
-                        contact_cell_rows,
-                        contact_cell_offsets,
+                        contact_group_rows,
+                        contact_group_offsets,
                     ],
                     device=self.model.device,
                 )
-                wp.utils.radix_sort_pairs(keys=keys, values=contact_cell_rows, count=node_count)
-                wp.utils.array_scan(contact_cell_offsets, contact_cell_offsets, inclusive=True)
+                wp.utils.radix_sort_pairs(keys=keys, values=contact_group_rows, count=node_count)
+                keys.release()
+                wp.utils.array_scan(contact_group_offsets, contact_group_offsets, inclusive=True)
+                if scratch.velocity_nodes_per_element == 8:
+                    wp.launch(
+                        cache_contact_row_offsets,
+                        dim=cell_count,
+                        inputs=[contact_group_offsets, contact_group_rows, scratch.collider_matrix.offsets],
+                    )
             collision_data = CollisionData(
                 collider_mat=scratch.collider_matrix,
                 transposed_collider_mat=scratch.transposed_collider_matrix,
@@ -5099,8 +5117,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 rigidity_operator=rigidity_operator,
                 collider_impulse=scratch.impulse_field.dof_values,
                 has_colliders=self._mpm_model.collider.collider_mesh.shape[0] > 0,
-                colored_cell_offsets=contact_cell_offsets,
-                colored_cell_rows=contact_cell_rows,
+                contact_group_offsets=contact_group_offsets,
+                contact_group_rows=contact_group_rows,
                 colored_velocity_nodes_per_cell=scratch.velocity_nodes_per_element,
                 collider_environment_offsets=scratch.collider_environment_offsets,
             )
@@ -5370,7 +5388,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # particle/point paths below still apply since they go through the PIC quadrature.
         grid_to_grid_warmstart = not self._sparse_rebuildable
 
-        if isinstance(prev_impulse_field.space.basis, fem.PointBasisSpace):
+        point_contacts = isinstance(prev_impulse_field.space.basis, fem.PointBasisSpace)
+        if point_contacts:
             # point-based collisions, simply copy the previous impulses
             if scratch.contact_pic is not None:
                 scratch.impulse_field.dof_values.zero_()
@@ -5402,7 +5421,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
             fem.interpolate(
                 prev_impulse_field,
-                dest=scratch.impulse_field,
+                dest=scratch.impulse_history_field,
                 at=scratch.collider_fraction_test.space_restriction,
                 reduction="first",
                 temporary_store=self.temporary_store,
@@ -5419,11 +5438,23 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     last_step_data.impulse_keys,
                     last_step_data.impulse_values,
                     last_step_data.impulse_values.shape[0],
-                    scratch.impulse_field.dof_values,
+                    scratch.impulse_history_field.dof_values,
                 ],
             )
         else:
-            scratch.impulse_field.dof_values.zero_()
+            scratch.impulse_history_field.dof_values.zero_()
+
+        if not point_contacts:
+            g = scratch.collider_matrix
+            mapping = (
+                (None, None, None) if self.collider_basis == self.velocity_basis else (g.offsets, g.columns, g.values)
+            )
+            wp.launch(
+                load_grid_contact_history,
+                dim=scratch.collider_node_count,
+                inputs=[scratch.impulse_history_field.dof_values, scratch.inv_mass_matrix, *mapping],
+                outputs=[scratch.impulse_field.dof_values],
+            )
 
         # Interpolate previous stress
         if isinstance(prev_stress_field.space.basis, fem.PointBasisSpace):
@@ -5477,7 +5508,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         wp.launch(
             gather_sorted_node_values,
             dim=node_count,
-            inputs=[last_step_data.impulse_nodes, scratch.impulse_field.dof_values],
+            inputs=[last_step_data.impulse_nodes, scratch.impulse_history_field.dof_values],
             outputs=[last_step_data.impulse_values],
         )
 
@@ -5535,15 +5566,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         ],
                     )
             else:
+                history = scratch.impulse_history_field
                 last_step_data.ws_impulse_field.dof_values.zero_()
                 wp.launch(
-                    scatter_field_dof_values,
-                    dim=scratch.impulse_field.space_partition.node_count(),
+                    save_grid_contact_history,
+                    dim=scratch.collider_node_count,
                     inputs=[
-                        scratch.impulse_field.space_partition.space_node_indices(),
+                        history.space_partition.space_node_indices(),
                         scratch.impulse_field.dof_values,
-                        last_step_data.ws_impulse_field.dof_values,
+                        history.dof_values,
                     ],
+                    outputs=[last_step_data.ws_impulse_field.dof_values],
                 )
                 if self._sparse_rebuildable:
                     self._save_keyed_impulses(scratch, last_step_data)
