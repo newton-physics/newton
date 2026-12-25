@@ -9,6 +9,11 @@ from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_con
 
 
 @wp.func
+def _self_contact_worlds_compatible(world_a: int, world_b: int) -> bool:
+    return world_a == world_b or world_a == -1 or world_b == -1
+
+
+@wp.func
 def _self_friction(
     normal: wp.vec3,
     normal_load: float,
@@ -18,7 +23,12 @@ def _self_friction(
 ) -> tuple[wp.vec3, wp.mat33, float]:
     slip = displacement - normal * wp.dot(normal, displacement)
     # Freeze the secant gain during PCG, including the finite slope at zero slip.
-    gain = mu * normal_load / wp.max(wp.length(slip), eps_u)
+    denominator = wp.max(wp.length(slip), eps_u)
+    if denominator <= 0.0 or not wp.isfinite(denominator):
+        return wp.vec3(0.0), wp.identity(3, float) * 0.0, 0.0
+    gain = mu * normal_load / denominator
+    if not wp.isfinite(gain):
+        return wp.vec3(0.0), wp.identity(3, float) * 0.0, 0.0
     return -gain * slip, gain * (wp.identity(3, float) - wp.outer(normal, normal)), gain
 
 
@@ -143,6 +153,7 @@ def handle_vertex_triangle_contacts_kernel(
     stiff_factor: float,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[int],
+    particle_world: wp.array[int],
     broad_phase_vf: wp.array2d[int],
     static_diags: wp.array[float],
     pos_prev: wp.array[wp.vec3],
@@ -188,7 +199,11 @@ def handle_vertex_triangle_contacts_kernel(
         force = stiff * tri_normal * (thickness - wp.abs(dist)) * wp.sign(dist)
         hess = stiff * wp.outer(tri_normal, tri_normal)
 
-        if mu > 0.0 and (not untangling_faces or untangling_faces[fid] == 0):
+        if (
+            mu > 0.0
+            and _self_contact_worlds_compatible(particle_world[vid], particle_world[face[0]])
+            and (not untangling_faces or untangling_faces[fid] == 0)
+        ):
             displacement = (
                 (x0 - pos_prev[vid])
                 - bary_coord[0] * (x1 - pos_prev[face[0]])
@@ -223,6 +238,7 @@ def handle_edge_edge_contacts_kernel(
     stiff_factor: float,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[int],
+    particle_world: wp.array[int],
     broad_phase_ee: wp.array2d[int],
     static_diags: wp.array[float],
     pos_prev: wp.array[wp.vec3],
@@ -289,7 +305,11 @@ def handle_edge_edge_contacts_kernel(
             force = stiff * dir * (limited_thickness - dist)
             hess = stiff * wp.outer(dir, dir)
 
-            if mu > 0.0 and (not untangling_edges or (untangling_edges[eid] == 0 and untangling_edges[idx] == 0)):
+            if (
+                mu > 0.0
+                and _self_contact_worlds_compatible(particle_world[edge0[0]], particle_world[edge1[0]])
+                and (not untangling_edges or (untangling_edges[eid] == 0 and untangling_edges[idx] == 0))
+            ):
                 displacement = wp.lerp(x0 - pos_prev[edge0[0]], x1 - pos_prev[edge0[1]], s) - wp.lerp(
                     x2 - pos_prev[edge1[0]], x3 - pos_prev[edge1[1]], t
                 )
@@ -402,6 +422,7 @@ def solve_untangling_kernel(
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[int],
     edge_indices: wp.array2d[int],
+    particle_world: wp.array[int],
     broad_phase_ef: wp.array2d[int],
     static_diags: wp.array[float],
     # outputs
@@ -426,6 +447,7 @@ def solve_untangling_kernel(
     hess1 = wp.identity(n=3, dtype=float) * 0.0
     stiff_0 = (static_diags[edge[0]] + static_diags[edge[1]]) / 2.0
     is_collided = wp.int32(0)
+    suppress_edge_friction = bool(False)
 
     # Edge direction
     E = wp.normalize(v0 - v1)
@@ -484,8 +506,9 @@ def solve_untangling_kernel(
         if wp.length(G) < 1.0e-12:
             continue
         G = wp.normalize(G)
-        if untangling_faces:
+        if untangling_faces and _self_contact_worlds_compatible(particle_world[edge[0]], particle_world[face[0]]):
             wp.atomic_max(untangling_faces, fid, 1)
+            suppress_edge_friction = True
 
         # Can be precomputed
         stiff_1 = (static_diags[face[0]] + static_diags[face[1]] + static_diags[face[2]]) / 3.0
@@ -512,7 +535,7 @@ def solve_untangling_kernel(
         is_collided = 1
 
     if is_collided != 0:
-        if untangling_edges:
+        if suppress_edge_friction:
             untangling_edges[eid] = 1
         wp.atomic_add(forces, edge[0], force0)
         wp.atomic_add(forces, edge[1], force1)

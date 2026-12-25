@@ -272,12 +272,8 @@ class SolverStyle3D(SolverBase):
             if dt is not None and self.self_contact_friction_mu > 0.0:
                 smoothing_distance = self.self_contact_friction_epsilon * dt
                 minimum_float32 = math.ldexp(1.0, -126)
-                if (
-                    not math.isfinite(dt)
-                    or dt <= 0.0
-                    or not math.isfinite(smoothing_distance)
-                    or smoothing_distance < minimum_float32
-                ):
+                maximum_float32 = float.fromhex("0x1.fffffep127")
+                if not math.isfinite(dt) or dt <= 0.0 or not minimum_float32 <= smoothing_distance <= maximum_float32:
                     raise ValueError(
                         "Config.self_contact_friction_epsilon * dt must be finite and representable "
                         "as a positive float32 value."

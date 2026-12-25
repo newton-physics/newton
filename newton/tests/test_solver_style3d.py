@@ -279,20 +279,15 @@ def test_config_constructor_options(test, device):
                 solver.step(state_in, state_out, control, contacts, 0.01)
             for array, expected in zip(arrays, before, strict=True):
                 np.testing.assert_array_equal(array.numpy(), expected)
-    tiny_smoothing_solver = newton.solvers.SolverStyle3D(
-        model,
-        config=replace(
-            valid_config,
-            self_contact_friction_mu=0.35,
-            self_contact_friction_epsilon=1.4e-45,
-        ),
-    )
     state_in.particle_qd.zero_()
     before = [array.numpy().copy() for array in arrays]
-    with test.assertRaisesRegex(ValueError, "must be finite and representable as a positive float32"):
-        tiny_smoothing_solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
-    for array, expected in zip(arrays, before, strict=True):
-        np.testing.assert_array_equal(array.numpy(), expected)
+    for epsilon in (1.4e-45, 1.0e41):
+        with test.subTest(smoothing_speed=epsilon):
+            solver.config = replace(valid_config, self_contact_friction_mu=0.35, self_contact_friction_epsilon=epsilon)
+            with test.assertRaisesRegex(ValueError, "must be finite and representable as a positive float32"):
+                solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+            for array, expected in zip(arrays, before, strict=True):
+                np.testing.assert_array_equal(array.numpy(), expected)
     solver.config = replace(valid_config)
     for iterations in (0, -1):
         with test.subTest(invalid_iterations=iterations):
@@ -1423,6 +1418,8 @@ def test_self_contact_friction_linear_system(test, device):
 
     baseline = assemble(0.0)
     enabled = assemble(mu)
+    for actual, expected in zip(assemble(1.0e38), baseline, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=2e-5)
     force, diag, hx = (a - b for a, b in zip(enabled, baseline, strict=True))
     for rows, weights, normal, factor in (
         (slice(0, 4), [-0.625, -0.25, -0.125, 1.0], [0, 0, 1], collision.stiff_vf),
@@ -1465,6 +1462,86 @@ def test_self_contact_friction_linear_system(test, device):
     # A shared translation leaves all gaps and relative tangential displacements unchanged.
     probe.fill_(wp.vec3(1.0, 2.0, 3.0))
     np.testing.assert_allclose(assemble(mu)[2] - assemble(0.0)[2], 0.0, atol=2e-5)
+
+
+def test_self_contact_friction_world_isolation(test, device):
+    """Keep self-friction and untangling suppression within their contact world."""
+    world = newton.ModelBuilder()
+    for pos in (
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.25, 0.125, 1.0 / 256.0),
+        (0.25, 0.25, -0.125),
+        (0.25, 0.25, 0.375),
+        (0.25 + 1.0 / 256.0, -0.125, 0.25),
+        (0.25 + 1.0 / 256.0, 0.375, 0.25),
+    ):
+        world.add_particle(pos, (0.0, 0.0, 0.0), 1.0)
+    world.add_triangle(0, 1, 2)
+    world.add_edge(0, -1, 4, 5, rest=0.0)
+    world.add_edge(1, -1, 6, 7, rest=0.0)
+
+    builder = newton.ModelBuilder()
+    builder.add_world(world)
+    builder.add_world(world)
+    model = builder.finalize(device=device)
+
+    positions = model.particle_q.numpy().copy()
+    positions[4:6] += (5.0, 0.0, 0.0)
+    positions[8:16] += (10.0, 0.0, 0.0)
+    positions[11] = (0.5, 0.125, 1.0 / 256.0)
+    positions[12:14] = np.asarray(
+        ((0.25, 0.25, -0.125), (0.25, 0.25, 0.375)),
+        dtype=np.float32,
+    )
+    model.particle_q.assign(positions)
+    positions[[3, 11], 0] -= 0.003
+    positions[12, 1] -= 0.001
+    previous = wp.array(positions, dtype=wp.vec3, device=device)
+
+    collision = Collision(model)
+    dt, mu, epsilon = 0.01, 0.35, 0.1
+    collision.frame_begin(model.particle_q, model.particle_qd, dt)
+    stiffness = wp.full(model.particle_count, 100.0, dtype=float, device=device)
+    forces = wp.empty_like(model.particle_q)
+    probe = wp.array(np.random.default_rng(4026).normal(size=(model.particle_count, 3)), dtype=wp.vec3, device=device)
+    product = wp.empty_like(model.particle_q)
+
+    def assemble(coefficient, suppress=False):
+        collision.configure_self_friction(coefficient, epsilon, suppress)
+        forces.zero_()
+        collision.accumulate_contact_force(
+            dt,
+            0,
+            None,
+            None,
+            None,
+            None,
+            model.particle_q,
+            forces,
+            previous,
+            stiffness,
+        )
+        collision.hessian_multiply(probe, product)
+        return forces.numpy().copy(), collision.contact_hessian_diagonal().numpy().copy(), product.numpy().copy()
+
+    baseline = assemble(0.0)
+    enabled = assemble(mu)
+    world_diag_delta = enabled[1] - baseline[1]
+    world_hx_delta = enabled[2] - baseline[2]
+    test.assertGreater(np.linalg.norm(enabled[0][3] - baseline[0][3]), 0.0)
+    test.assertGreater(np.linalg.norm(world_diag_delta[3]), 0.0)
+    np.testing.assert_allclose(world_diag_delta[6:8], 0.0, atol=2e-5)
+    np.testing.assert_allclose(world_diag_delta[11:16], 0.0, atol=2e-5)
+    np.testing.assert_allclose(world_hx_delta[11:16], 0.0, atol=2e-5)
+    np.testing.assert_allclose(enabled[0][11:16], baseline[0][11:16], atol=2e-5)
+
+    suppressed = assemble(mu, suppress=True)
+    np.testing.assert_array_equal(collision._untangling_faces.numpy(), 0)
+    np.testing.assert_array_equal(collision._untangling_edges.numpy(), 0)
+    for actual, expected in zip(suppressed, enabled, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=2e-5)
 
 
 def test_self_contact_friction_sliding_layers(test, device):
@@ -1511,10 +1588,24 @@ def test_self_contact_friction_sliding_layers(test, device):
 
     test.assertIsNone(solver.collision._untangling_faces)
     test.assertIsNone(solver.collision._untangling_edges)
+    # Interrupt suppression setup after the face allocation, then retry the same step.
+    solver.config.self_contact_friction_suppress_during_untangling = True
+    faces = wp.empty(model.tri_count, dtype=int, device=device)
+    with (
+        mock.patch.object(wp, "empty", side_effect=[faces, MemoryError("edge allocation")]),
+        test.assertRaisesRegex(MemoryError, "edge allocation"),
+    ):
+        layer_velocities()
+    test.assertIsNone(solver.collision._untangling_faces)
+    test.assertIsNone(solver.collision._untangling_edges)
+    np.testing.assert_allclose(layer_velocities(), sliding, atol=1.0e-6)
+
     solver.config.self_contact_friction_mu = 0.0
     np.testing.assert_allclose(layer_velocities(), baseline, atol=1.0e-6)
     test.assertIsNone(solver.collision._friction_params)
     test.assertIsNone(solver.collision._friction_normals)
+    test.assertIsNone(solver.collision._untangling_faces)
+    test.assertIsNone(solver.collision._untangling_edges)
 
 
 def test_soft_contact_linear_system(test, device):
@@ -3241,6 +3332,13 @@ add_function_test(
     TestSolverStyle3D,
     "test_self_contact_friction_sliding_layers",
     test_self_contact_friction_sliding_layers,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_self_contact_friction_world_isolation",
+    test_self_contact_friction_world_isolation,
     devices=devices,
     check_output=False,
 )

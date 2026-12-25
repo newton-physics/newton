@@ -67,23 +67,29 @@ class Collision:
 
     def configure_self_friction(self, mu: float, epsilon: float, suppress_during_untangling: bool) -> None:
         """Allocate tangential data only for enabled self-friction."""
-        self._self_friction_mu = mu
-        self._self_friction_epsilon = epsilon
         model = self.model
+        normals, params = self._friction_normals, self._friction_params
+        faces, edges = self._untangling_faces, self._untangling_edges
         if mu == 0.0:
-            self._friction_normals = self._friction_params = None
-        elif self._friction_params is None:
+            normals = params = None
+        elif params is None:
             # VF and EE share candidate rows, with vertex columns followed by edge columns.
             shape = (self._BROAD_PHASE_BUFFER_ROWS - 1, model.particle_count + model.edge_count)
-            self._friction_normals = wp.empty(shape, dtype=wp.vec3, device=model.device)
+            normals = wp.empty(shape, dtype=wp.vec3, device=model.device)
             # Two interpolation coordinates and the frozen tangential stiffness.
-            self._friction_params = wp.empty_like(self._friction_normals)
+            params = wp.empty_like(normals)
 
         if not (mu > 0.0 and suppress_during_untangling and self.stiff_ef > 0.0):
-            self._untangling_faces = self._untangling_edges = None
-        elif self._untangling_faces is None:
-            self._untangling_faces = wp.empty(model.tri_count, dtype=int, device=model.device)
-            self._untangling_edges = wp.empty(model.edge_count, dtype=int, device=model.device)
+            faces = edges = None
+        elif faces is None:
+            faces = wp.empty(model.tri_count, dtype=int, device=model.device)
+            edges = wp.empty(model.edge_count, dtype=int, device=model.device)
+
+        # Keep the previous configuration usable if any allocation fails.
+        self._friction_normals, self._friction_params = normals, params
+        self._untangling_faces, self._untangling_edges = faces, edges
+        self._self_friction_mu = mu
+        self._self_friction_epsilon = epsilon
 
     def rebuild_bvh(self, pos: wp.array[wp.vec3]):
         """
@@ -206,6 +212,7 @@ class Collision:
                     self.stiff_vf,
                     particle_q,
                     self.model.tri_indices,
+                    self.model.particle_world,
                     self.broad_phase_vf,
                     particle_stiff,
                     particle_q_prev,
@@ -226,6 +233,7 @@ class Collision:
                     self.stiff_ee,
                     particle_q,
                     self.model.edge_indices,
+                    self.model.particle_world,
                     self.broad_phase_ee,
                     particle_stiff,
                     particle_q_prev,
@@ -265,6 +273,7 @@ class Collision:
                 particle_q,
                 self.model.tri_indices,
                 self.model.edge_indices,
+                self.model.particle_world,
                 self.broad_phase_ef,
                 particle_stiff,
             ],
