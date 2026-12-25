@@ -15,6 +15,7 @@ from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.cloth import _compute_edge_bending_data
 from newton._src.solvers.style3d.collision import Collision
 from newton._src.solvers.style3d.collision import kernels as collision_kernels
 from newton._src.solvers.style3d.linear_solver import PcgSolver
@@ -358,6 +359,65 @@ def test_high_valence_pd_matrix(test, device):
 
 
 class TestSolverStyle3D(unittest.TestCase):
+    def test_flat_rest_bending(self):
+        """Verify that unequal adjacent triangles have zero flat rest curvature at different scales."""
+        panel = np.array([[0.0, 0.0], [1.0, 0.0], [0.3, 1.0], [0.8, -0.5]])
+        triangles = np.array([[0, 1, 2], [1, 0, 3]])
+        for h in (1.0e-3, 1.0e-2, 1.0e-1):
+            with self.subTest(h=h):
+                edges, _, areas, cots, _ = _compute_edge_bending_data(panel * h, triangles, triangles, None)
+                (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+                np.testing.assert_allclose(cots[i], [0.3, 1.6, 0.7, 0.4], rtol=1.0e-14)
+                c1, c2, c3, c4 = cots[i]
+                weights = np.array([-c1 - c3, -c2 - c4, c3 + c4, c1 + c2])
+                # Evaluate the bending stencil in units of h to keep the tolerance scale independent.
+                np.testing.assert_allclose(weights @ panel[edges[i]], 0.0, atol=1.0e-14)
+                self.assertAlmostEqual(areas[i] / h**2, 0.75)
+
+    def test_bending_aspect_limit(self):
+        """Skip hinges when either rest triangle is too thin relative to the shared edge."""
+        triangles = np.array([[0, 1, 2], [1, 0, 3]])
+        # Keep well-shaped triangles and preserve their exact cotangent weights.
+        for x, y in ((0.3, 1.0), (1.0, 0.02), (0.5, 1.0e8)):
+            panel = np.array([[0.0, 0.0], [1.0, 0.0], [x, y], [0.8, -0.5]])
+            edges, _, areas, cots, _ = _compute_edge_bending_data(panel, triangles, triangles, None)
+            (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+            self.assertAlmostEqual(areas[i], 0.5 * (y + 0.5))
+            np.testing.assert_allclose(cots[i], [x / y, 1.6, (1.0 - x) / y, 0.4], rtol=1.0e-14)
+
+        # Rotation makes the two products in the cross product nearly cancel.
+        angle = 0.1320789704211925
+        c, s = np.cos(angle), np.sin(angle)
+        rotation = np.array([[c, s], [-s, c]])
+        boundary = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.01], [0.8, -0.5]])
+        for h in (1.0, 0.1, 1.0e-3):
+            expected = [100.0, 1.6, 0.0, 0.4]
+            for faces, weights in ((triangles, expected), (triangles[::-1], expected[::-1])):
+                for rotated, panel in ((False, boundary), (True, boundary @ rotation)):
+                    with self.subTest(h=h, rotated=rotated, first_face=faces[0].tolist()):
+                        edges, _, areas, cots, _ = _compute_edge_bending_data(h * panel, faces, faces, None)
+                        (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+                        np.testing.assert_allclose(cots[i], weights, rtol=1.0e-14, atol=1.0e-14)
+                        self.assertAlmostEqual(areas[i] / h**2, 0.255)
+
+            for corner in ([0.5, 0.0], [0.0, 0.009], [1.0, 0.009]):
+                panel = h * np.array([[0.0, 0.0], [1.0, 0.0], corner, [0.8, -0.5]])
+                for faces in (triangles, triangles[::-1]):
+                    with self.subTest(h=h, corner=corner, first_face=faces[0].tolist()):
+                        edges, _, areas, cots, _ = _compute_edge_bending_data(panel, faces, faces, None)
+                        (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+                        self.assertGreater(areas[i], 0.0)
+                        np.testing.assert_array_equal(cots[i], np.zeros(4))
+
+    def test_collapsed_bending_edge(self):
+        """Check that a zero-length shared edge contributes no bending stiffness."""
+        panel = np.array([[0.0, 0.0], [0.0, 0.0], [0.3, 1.0], [0.8, -0.5]])
+        triangles = np.array([[0, 1, 2], [1, 0, 3]])
+        edges, _, areas, cots, _ = _compute_edge_bending_data(panel, triangles, triangles, None)
+        (i,) = np.flatnonzero((edges[:, 0] >= 0) & (edges[:, 1] >= 0))
+        self.assertGreater(areas[i], 0.0)
+        np.testing.assert_array_equal(cots[i], np.zeros(4))
+
     @mock.patch.object(Collision, "_BROAD_PHASE_BUFFER_ROWS", 64)
     def test_deterministic_kernel_options(self):
         """Restore deterministic options through steps with increased candidate capacity."""
