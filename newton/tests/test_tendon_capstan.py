@@ -4468,8 +4468,9 @@ def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, dev
                         np.testing.assert_array_equal(seg_tension, 0.0)
                         np.testing.assert_array_equal(output.body_q.numpy(), state.body_q.numpy())
                         np.testing.assert_array_equal(output.body_qd.numpy(), 0.0)
-            # The first span has zero effective mass, so extra iterations must not add impulse.
-            np.testing.assert_allclose(tensions, tensions[0], atol=1.0e-6)
+            with test.subTest(case=name):
+                # The first span has zero effective mass, so extra iterations must not add impulse.
+                np.testing.assert_allclose(tensions, tensions[0], atol=1.0e-6)
 
 
 def test_tendon_slip_uses_active_route_segments(test, device):
