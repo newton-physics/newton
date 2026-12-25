@@ -54,11 +54,9 @@ The consequences for tuning are:
   the same state. See :ref:`vbd-fail-resolution`.
 - **An unfinished solve becomes velocity.** Corrections that did not settle
   inside the step come back as motion in the next step.
-- **DAT caps motion between detections.** DAT keeps contacts penetration-free
-  by limiting how far a vertex may move between two contact detections. That
-  limit, the motion budget, is a fraction of the distance out to which contact
-  pairs are detected, the query radius. A small query radius means a small
-  budget and visible DAT damping. See :ref:`vbd-fail-dat-damping`.
+- **DAT caps motion between detections.** A small query radius gives each
+  vertex a small motion budget. By default even motion shared by a whole
+  sheet consumes this budget. See :ref:`vbd-fail-dat-damping`.
 - **Float32 sets a floor on the time step.** See :ref:`vbd-fail-small-dt`.
 
 Parameter Effects
@@ -71,9 +69,10 @@ particle contacts, it is the self-contact margin, or the particle radius plus
 the shape margin for contact with shapes.
 The **detection slack** is the extra reach of detection beyond
 it, the gap, so that pairs are known before they interact. The **query
-radius** is their sum. The **motion budget** is how far one side of a pair may
-move between two detections under DAT: half of
-``dat_conservative_bound_relaxation`` times the query radius.
+radius** is their sum. The **motion budget** per side between detections is
+half of ``dat_conservative_bound_relaxation`` times the query radius. It
+limits world-space displacement by default and residual displacement with
+:ref:`relative truncation <vbd-relative-truncation>`.
 
 .. _vbd-solver-parameters:
 
@@ -125,6 +124,12 @@ can inherit ``model.vbd`` settings.
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
+   * - ``particle_self_contact_relative_truncation`` (False)
+     - Applies self-contact DAT to the motion left after removing shared
+       translation or an eligible rigid turn.
+     - A free sheet slows down even though its vertices move together.
+     - Extra reductions and a BVH refit for multiple components. Incompatible
+       with rigid-soft DAT.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
        start.
@@ -457,10 +462,9 @@ Particle contacts
 Four distances govern a contact. The **interaction distance** is where the
 contact energy starts to act. The **detection slack** is the extra reach of
 detection, so pairs are known before they interact. The **query radius** is
-their sum. The **motion budget** is how far one side of a pair may move
-between two detections under the Divide and Truncate scheme (DAT), the
-solver's penetration-free truncation (:ref:`vbd-dat`); it scales with the
-query radius. Self-contact pairs are vertex-triangle and edge-edge pairs of
+their sum. The **motion budget** limits displacement between detections in
+the frame used by Divide and Truncate (DAT, :ref:`vbd-dat`). It scales with
+the query radius. Self-contact pairs are vertex-triangle and edge-edge pairs of
 the same particle system; rigid-soft pairs are particles, edges or faces
 against a body or static shape.
 
@@ -528,14 +532,18 @@ toward the plane is cut at the plane, motion away from it or along it passes
 untouched. A pair whose primitives already intersect at detection time has no
 plane and is left unconstrained in that pass.
 
-*Radius truncation* acts on every particle, pair or no pair. The length of the
-accumulated displacement is capped at half of the relaxation factor
-(``dat_conservative_bound_relaxation``) times the query radius. It is
-isotropic: a vertex that wants to move further is slowed
-down in every direction, not only along a contact normal. This cap is what
-makes the scheme safe between detections: two primitives farther apart than the
-query radius at detection cannot meet before the next detection, because each
-side moves at most half of the relaxation factor times that radius.
+*Radius truncation* acts on every particle, even without a detected pair.
+By default it caps the length of the accumulated world-space displacement
+at half the relaxation factor times the query radius. It scales all
+directions equally, so even a freely falling sheet can slow down.
+
+With :ref:`relative truncation <vbd-relative-truncation>`, both tests act
+on the displacement remaining after subtracting the group's shared
+translation. Restoring that translation can carry a vertex farther than
+the radius cap in world space. For an isolated sheet with no fixed
+vertices or contact candidates, the solver can also accept a rigid turn
+of up to 90 degrees if every vertex stays within budget relative to the
+proposed rigid motion.
 
 *Rigid-soft DAT* (``rigid_soft_enable_dat``, off by default) applies both
 parts to contacts between soft geometry and shapes. Both sides of a contact are
@@ -555,9 +563,8 @@ frequency for ``ITERATIONS``; the solver raises otherwise.
 
 Both parts remove motion. A cloth that falls fast onto a shape, or a sheet
 pressed between fingers, can therefore move slower than physics would predict,
-hover at a fixed offset, or stop. This is DAT damping. The radius cap grows with
-the query radius, so the cure is more room: a larger gap first, then a larger
-margin.
+hover at a fixed offset, or stop. See :ref:`vbd-fail-dat-damping` for when
+to use relative truncation or increase the gap.
 
 .. figure:: ../images/vbd_tuning_dat_planar_truncation.svg
    :alt: Planar division for a vertex-triangle pair in four displacement scenarios
@@ -1139,14 +1146,20 @@ DAT damping: slow, hovering or locked motion
 **Symptom.** Near contacts, cloth falls slower than gravity, hovers at a fixed
 offset, or a pinched region stops moving.
 
-**Cause.** The motion budget between detections is too small for the motion the
-scene asks for. The radius truncation caps the displacement since the last
-detection at 0.5 x relaxation x query radius, and the planar truncation stops a
-vertex at its division plane, so a small margin and gap cap the speed.
+**Cause.** By default the radius cap can slow an entire sheet when its
+world-space displacement since detection exceeds the motion budget.
+Planar truncation can also stop individual vertices at a division plane.
 
-**Fix.** Raise ``particle_self_contact_gap`` first, then
-``particle_self_contact_margin``, following :ref:`vbd-margin-gap-guide`. For
-rigid-soft contact raise the pipeline's ``soft_contact_gap``. More frequent
+**Fix.** If the vertices move together, try
+``particle_self_contact_relative_truncation=True`` to reserve the budget
+for relative motion. This requires ``particle_enable_self_contact=True``
+and ``rigid_soft_enable_dat=False``. Check the :ref:`limits on shared translation
+<vbd-relative-truncation>` when sliding along an inclined surface.
+
+If the relative motion itself exceeds the budget, raise
+``particle_self_contact_gap`` first, then ``particle_self_contact_margin``,
+following :ref:`vbd-margin-gap-guide`. For rigid-soft DAT, which requires
+world-space bounds, raise the pipeline's ``soft_contact_gap``. More frequent
 detection also refreshes the budget more often, at a cost.
 
 .. _vbd-fail-asset:
