@@ -11,23 +11,17 @@ import warp as wp
 from ..geometry.support_function import GenericShapeData, GeoTypeEx
 
 
-def load_heightfield_elevation(
-    filename: str,
-    nrow: int,
-    ncol: int,
-) -> np.ndarray:
+def load_heightfield_elevation(filename: str) -> np.ndarray:
     """Load elevation data from a PNG or binary file.
 
-    Supports two formats following MuJoCo conventions:
+    The grid size comes from the file. Supports two formats following MuJoCo conventions:
     - PNG: Grayscale image where white=high, black=low
-      (normalized to [0, 1])
+      (normalized to [0, 1]); 16-bit images are reduced to 8 bits
     - Binary: MuJoCo custom format with int32 header
       (nrow, ncol) followed by float32 data
 
     Args:
         filename: Path to the heightfield file (PNG or binary).
-        nrow: Expected number of rows.
-        ncol: Expected number of columns.
 
     Returns:
         (nrow, ncol) float32 array of elevation values.
@@ -37,11 +31,13 @@ def load_heightfield_elevation(
     if ext == ".png":
         from PIL import Image
 
-        img = Image.open(filename).convert("L")
-        data = np.array(img, dtype=np.float32) / 255.0
-        if data.shape != (nrow, ncol):
-            raise ValueError(f"PNG heightfield dimensions {data.shape} don't match expected ({nrow}, {ncol})")
-        return data
+        with Image.open(filename) as img:
+            if img.mode.startswith("I"):
+                # convert("L") clips 16-bit samples at 255. Keep the high byte, as MuJoCo does.
+                pixels = np.asarray(img) >> 8
+            else:
+                pixels = np.asarray(img.convert("L"))
+        return pixels.astype(np.float32) / 255.0
 
     # Default: MuJoCo binary format
     # Header: (int32) nrow, (int32) ncol; payload: float32[nrow*ncol]
