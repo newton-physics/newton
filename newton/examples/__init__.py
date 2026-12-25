@@ -647,70 +647,71 @@ def run(example, args):
     example_class = type(example)
     render_fps = getattr(args, "render_fps", None)
 
-    if hasattr(viewer, "hide_loading_splash"):
-        viewer.hide_loading_splash()
+    try:
+        if hasattr(viewer, "hide_loading_splash"):
+            viewer.hide_loading_splash()
 
-    perform_test = args is not None and args.test
-    test_post_step = perform_test and hasattr(example, "test_post_step")
-    test_final = perform_test and callable(getattr(example, "test_final", None))
+        perform_test = args is not None and args.test
+        test_post_step = perform_test and hasattr(example, "test_post_step")
+        test_final = perform_test and callable(getattr(example, "test_final", None))
 
-    if perform_test and not test_final:
-        raise NotImplementedError("Examples must implement test_final() to run in test mode")
+        if perform_test and not test_final:
+            raise NotImplementedError("Examples must implement test_final() to run in test mode")
 
-    interactive = (
-        not perform_test
-        and not getattr(args, "headless", False)
-        and not getattr(viewer, "_headless", False)
-        and getattr(args, "benchmark", False) is False
-        and not getattr(viewer, "benchmark", False)
-        and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
-    )
-    browser = _ExampleBrowser(viewer, args) if interactive else None
-    _attach_example(viewer, example)
+        interactive = (
+            not perform_test
+            and not getattr(args, "headless", False)
+            and not getattr(viewer, "_headless", False)
+            and getattr(args, "benchmark", False) is False
+            and not getattr(viewer, "benchmark", False)
+            and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
+        )
+        browser = _ExampleBrowser(viewer, args) if interactive else None
+        _attach_example(viewer, example)
 
-    while viewer.is_running():
-        frame_start_time = time.perf_counter()
+        while viewer.is_running():
+            frame_start_time = time.perf_counter()
 
-        if browser is not None and browser.switch_target is not None:
-            example = None
-            example, example_class = browser.switch(example_class)
-            continue
+            if browser is not None and browser.switch_target is not None:
+                example = None
+                example, example_class = browser.switch(example_class)
+                continue
 
-        if browser is not None and browser._reset_requested:
-            # Scene cleanup releases callbacks and cycles before construction.
-            example = None
-            example = browser.reset(example_class)
-            continue
+            if browser is not None and browser._reset_requested:
+                # Scene cleanup releases callbacks and cycles before construction.
+                example = None
+                example = browser.reset(example_class)
+                continue
 
-        if example is None:
-            viewer.begin_frame(0.0)
-            viewer.end_frame()
+            if example is None:
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+                _throttle_render_fps(frame_start_time, render_fps)
+                continue
+
+            try:
+                if viewer.should_step():
+                    with wp.ScopedTimer("step", active=False):
+                        example.step()
+                if test_post_step:
+                    example.test_post_step()
+
+                with wp.ScopedTimer("render", active=False):
+                    example.render()
+            except (Exception, SystemExit) as error:
+                if browser is None:
+                    # Test/benchmark failures must still propagate to the caller.
+                    raise
+                module_path = browser.current_module or example_class.__module__
+                example = None
+                browser.report_error(error, module_path, phase="run")
+
             _throttle_render_fps(frame_start_time, render_fps)
-            continue
 
-        try:
-            if viewer.should_step():
-                with wp.ScopedTimer("step", active=False):
-                    example.step()
-            if test_post_step:
-                example.test_post_step()
-
-            with wp.ScopedTimer("render", active=False):
-                example.render()
-        except (Exception, SystemExit) as error:
-            if browser is None:
-                # Test/benchmark failures must still propagate to the caller.
-                raise
-            module_path = browser.current_module or example_class.__module__
-            example = None
-            browser.report_error(error, module_path, phase="run")
-
-        _throttle_render_fps(frame_start_time, render_fps)
-
-    if perform_test:
-        example.test_final()
-
-    viewer.close()
+        if perform_test:
+            example.test_final()
+    finally:
+        viewer.close()
 
     if hasattr(viewer, "benchmark_result"):
         result = viewer.benchmark_result()
@@ -800,8 +801,8 @@ def create_parser():
         "--viewer",
         type=str,
         default="gl",
-        choices=["gl", "usd", "rtx", "rerun", "null", "viser"],
-        help="Viewer to use (gl, usd, rtx, rerun, null, or viser).",
+        choices=["gl", "optix", "usd", "rtx", "rerun", "null", "viser"],
+        help="Viewer to use (gl, optix, usd, rtx, rerun, null, or viser).",
     )
     parser.add_argument(
         "--rerun-address",
@@ -823,7 +824,7 @@ def create_parser():
         "--headless",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Whether to initialize the viewer headless (for OpenGL viewer only).",
+        help="Whether to initialize the GL, OptiX, or RTX viewer headless.",
     )
     parser.add_argument(
         "--test",
@@ -1056,11 +1057,15 @@ def init(parser=None):
         _raise_benchmark_priority(realtime=args.realtime)
 
     # Create viewer based on type
-    visible_gl = args.viewer == "gl" and not args.headless
+    visible_window = args.viewer in ("gl", "optix") and not args.headless
     if args.viewer == "gl":
         # The example runner is the application here, so it opts into showing logs in the console.
         viewer = newton.viewer.ViewerGL(
             headless=args.headless, paused=args.paused, num_frames=args.num_frames, capture_logs=True
+        )
+    elif args.viewer == "optix":
+        viewer = newton.viewer.ViewerOptix(
+            device=args.device, headless=args.headless, paused=args.paused, num_frames=args.num_frames
         )
     elif args.viewer == "usd":
         if args.output_path is None:
@@ -1081,14 +1086,14 @@ def init(parser=None):
     else:
         raise ValueError(f"Invalid viewer: {args.viewer}")
 
-    if visible_gl:
+    if visible_window:
         # The example runner uses a module name as argv[0]; direct invocation
         # uses a filename. Both should identify the example during startup.
         name = os.path.basename(sys.argv[0]).removesuffix(".py").rsplit(".", 1)[-1]
         viewer.show_loading_splash(
             f"Loading {name.removeprefix('example_')}..." if name.startswith("example_") else "Loading..."
         )
-        # Pump a few frames so the OS maps the GL surface before kernel
+        # Pump a few frames so the OS maps the window before kernel
         # compilation blocks the main thread.  No portable "window is on
         # screen" signal exists across X11/Wayland/macOS; three frames is
         # a best-effort heuristic that may still come up blank on slow
