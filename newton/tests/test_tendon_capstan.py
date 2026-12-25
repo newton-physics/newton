@@ -4389,7 +4389,7 @@ def test_xpbd_immovable_hard_span_does_not_accumulate_tension(test, device):
                         is_kinematic=not movable,
                     )
                     builder.add_tendon(
-                        [newton.TendonGuide(body=-1), newton.TendonGuide(body=body, compliance=0.0, rest_length=0.9)]
+                        [newton.TendonGuide(body=-1), newton.TendonGuide(body=body, material_length=0.9)]
                     )
                     model = builder.finalize()
                     solver = newton.solvers.SolverXPBD(model, iterations=iterations)
@@ -4426,10 +4426,9 @@ def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, dev
                     body=body,
                     guide_type=int(TendonGuideType.PINHOLE),
                     offset=(0.43, -0.29, 0.37),
-                    compliance=0.0,
-                    rest_length=0.9,
+                    material_length=0.9,
                 ),
-                newton.TendonGuide(body=body, offset=(-0.17, 0.53, 0.11), compliance=0.0, rest_length=0.9),
+                newton.TendonGuide(body=body, offset=(-0.17, 0.53, 0.11), material_length=0.9),
             ]
         )
         return body
@@ -4440,10 +4439,8 @@ def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, dev
         builder.add_tendon(
             [
                 newton.TendonGuide(body=-1),
-                newton.TendonGuide(
-                    body=-1, guide_type=int(TendonGuideType.PINHOLE), offset=(1.0, 0.0, 0.0), compliance=0.0
-                ),
-                newton.TendonGuide(body=body, compliance=0.0),
+                newton.TendonGuide(body=-1, guide_type=int(TendonGuideType.PINHOLE), offset=(1.0, 0.0, 0.0)),
+                newton.TendonGuide(body=body),
             ]
         )
         return body
