@@ -1,0 +1,1 @@
+Keep the `dampratio` placeholder that `SolverMuJoCo` consumes nonpositive when the copied `joint_target_kd` is negative, so a later solver does not resolve a zeroed axis of the same ball or free drive again. `save_to_mjcf` raises `ValueError` for a position drive with negative `joint_target_kd`, which MuJoCo would read back as a damping ratio or as positive damping.
