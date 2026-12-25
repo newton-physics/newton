@@ -13,6 +13,7 @@ from ...sim.articulation import (
 )
 from ...sim.contacts import GENERATION_SENTINEL
 from ..constraint_schedule import reserve_rows
+from ..contact_gather import contact_side_body
 from ..featherstone.kernels import (
     compute_link_transform,
     dense_cholesky,
@@ -3110,6 +3111,21 @@ def _add_point_force(
         wp.atomic_add(body_wrench, body, wp.spatial_vector(force, wp.cross(point - origin, force)))
 
 
+@wp.func
+def _point_wrench(
+    body: int,
+    force: wp.vec3,
+    point: wp.vec3,
+    body_to_articulation: wp.array[int],
+    articulation_origin: wp.array[wp.vec3],
+):
+    """Return ``force`` at world ``point`` as a wrench about ``body``'s articulation origin."""
+    origin = wp.vec3()
+    if body >= 0 and body_to_articulation[body] >= 0:
+        origin = articulation_origin[body_to_articulation[body]]
+    return wp.spatial_vector(force, wp.cross(point - origin, force))
+
+
 @wp.kernel
 def accumulate_contact_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -3143,15 +3159,20 @@ def accumulate_contact_wrenches_from_impulses(
     body_contact_wrench: wp.array[wp.spatial_vector],
     dense_slot_contact: wp.array2d[int],
     propagation_slot_contact: wp.array2d[int],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add each contact's solved force on its two bodies at the points its rows act on.
 
     Wrenches are world-frame force and torque about the body's articulation origin. With slot maps,
-    dense and propagation contacts record their index at their normal slot for spin rows.
+    dense and propagation contacts record their index at their normal slot for spin rows. Given
+    ``side_wrench``, contact sides ``2 * c`` and ``2 * c + 1`` hold the wrenches instead of the bodies.
     """
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max):
         return
+    if side_wrench:
+        side_wrench[2 * c] = wp.spatial_vector()
+        side_wrench[2 * c + 1] = wp.spatial_vector()
     lam = contact_row_impulses(
         c,
         contact_world,
@@ -3191,6 +3212,14 @@ def accumulate_contact_wrenches_from_impulses(
     normal_force = lam[0] * inv_dt * normal
     tangent0, tangent1 = contact_tangent_basis(normal)
     friction_force = (lam[1] * tangent0 + lam[2] * tangent1) * inv_dt
+    if side_wrench:
+        side_wrench[2 * c] = _point_wrench(
+            body_a, normal_force, normal_a, body_to_articulation, articulation_origin
+        ) + _point_wrench(body_a, friction_force, friction_a, body_to_articulation, articulation_origin)
+        side_wrench[2 * c + 1] = _point_wrench(
+            body_b, -normal_force, normal_b, body_to_articulation, articulation_origin
+        ) + _point_wrench(body_b, -friction_force, friction_b, body_to_articulation, articulation_origin)
+        return
     _add_point_force(body_a, normal_force, normal_a, body_to_articulation, articulation_origin, body_contact_wrench)
     _add_point_force(body_b, -normal_force, normal_b, body_to_articulation, articulation_origin, body_contact_wrench)
     _add_point_force(body_a, friction_force, friction_a, body_to_articulation, articulation_origin, body_contact_wrench)
@@ -3219,8 +3248,13 @@ def accumulate_torsion_wrenches_from_impulses(
     inv_dt: float,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
-    """Add each spin row of family ``path`` (0 dense, 2 propagation) to its lead contact's bodies as a torque."""
+    """Add each spin row of family ``path`` (0 dense, 2 propagation) to its lead contact's bodies as a torque.
+
+    Given ``side_wrench``, the torque goes to the lead contact's sides; a lead contact has at most one spin row, so
+    each side has one writer.
+    """
     world, row = wp.tid()
     if row >= world_constraint_count[world] or world_row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION:
         return
@@ -3234,6 +3268,10 @@ def accumulate_torsion_wrenches_from_impulses(
     if contact_path[c] != path or contact_world[c] != world or contact_slot[c] != lead:
         return
     torque = world_impulses[world, row] * inv_dt * (-contact_normal[c])
+    if side_wrench:
+        side_wrench[2 * c] = side_wrench[2 * c] + wp.spatial_vector(wp.vec3(0.0), torque)
+        side_wrench[2 * c + 1] = side_wrench[2 * c + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+        return
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
@@ -3262,8 +3300,10 @@ def accumulate_connect_wrenches_from_impulses(
     world_row_type: wp.array2d[wp.int32],
     world_impulses: wp.array2d[wp.float32],
     inv_dt: float,
+    connect_side_start: int,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
     """Add each loop closure's solved force along its world axes at the parent and child anchors.
 
@@ -3272,9 +3312,14 @@ def accumulate_connect_wrenches_from_impulses(
     child, at the points the row's Jacobian uses. The saved arms are relative to the root COM.
     At a midpoint the two arms coincide, so there is no net couple. A prescribed parent takes its
     world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
-    map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
+    map back to the couple ``e_i * lambda * inv_norm / dt`` the same way. Given ``side_wrench``,
+    sides ``connect_side_start + 2 * k`` (parent) and ``+ 1`` (child) hold the wrenches instead.
     """
     k = wp.tid()
+    side_p = connect_side_start + 2 * k
+    if side_wrench:
+        side_wrench[side_p] = wp.spatial_vector()
+        side_wrench[side_p + 1] = wp.spatial_vector()
     base_slot = connect_slot[k]
     if base_slot < 0:
         return
@@ -3299,6 +3344,13 @@ def accumulate_connect_wrenches_from_impulses(
         e = wp.vec3(0.0)
         e[axis] = 1.0
         force = e * (world_impulses[world, slot] * inv_dt * inv_norm)
+        if side_wrench:
+            wrench_p = wp.spatial_vector(force, wp.cross(arm_a, force))
+            if not parent_in_articulation:
+                wrench_p = _point_wrench(body_p, force, p_a, body_to_articulation, articulation_origin)
+            side_wrench[side_p] = side_wrench[side_p] + wrench_p
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + wp.spatial_vector(-force, wp.cross(arm_b, -force))
+            continue
         if parent_in_articulation:
             wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(force, wp.cross(arm_a, force)))
         else:
@@ -3318,9 +3370,48 @@ def accumulate_connect_wrenches_from_impulses(
         if inv_norm == 0.0:
             continue
         torque = dirs[i] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        if side_wrench:
+            side_wrench[side_p] = side_wrench[side_p] + wp.spatial_vector(wp.vec3(0.0), torque)
+            side_wrench[side_p + 1] = side_wrench[side_p + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+            continue
         if body_p >= 0:
             wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(wp.vec3(0.0), torque))
         wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(wp.vec3(0.0), -torque))
+
+
+@wp.kernel
+def build_parent_wrench_side_keys(
+    contact_count: wp.array[wp.int32],
+    contact_side_count: int,
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
+    connect_body_p: wp.array[int],
+    connect_body_c: wp.array[int],
+    body_count: int,
+    # outputs
+    keys: wp.array[wp.int32],
+    sides: wp.array[wp.int32],
+):
+    """Key each contact side, then each loop-closure side, by the body it acts on; other sides sort last."""
+    side = wp.tid()
+    body = -1
+    if side < contact_side_count:
+        contact = side // 2
+        if contact < contact_count[0]:
+            shape = contact_shape0[contact]
+            if side % 2 == 1:
+                shape = contact_shape1[contact]
+            body = contact_side_body(shape, shape_body)
+    else:
+        k = (side - contact_side_count) // 2
+        body = connect_body_p[k]
+        if side % 2 == 1:
+            body = connect_body_c[k]
+    if body < 0:
+        body = body_count
+    keys[side] = body
+    sides[side] = side
 
 
 @wp.kernel
@@ -7507,8 +7598,10 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
     inv_dt: float,
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
+    side_wrench: wp.array[wp.spatial_vector],
 ):
-    """Add the rolling and spin rows of each free-body contact to its two bodies as world-frame torques."""
+    """Add the rolling and spin rows of each free-body contact to its two bodies as world-frame torques, or to its two
+    sides given ``side_wrench``."""
     c = wp.tid()
     if c >= wp.min(contact_count[0], rigid_contact_max) or contact_path[c] != 1:
         return
@@ -7527,6 +7620,10 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
             if row == slot + 4:
                 axis = t1
         torque += mf_impulses[world, row] * inv_dt * axis
+    if side_wrench:
+        side_wrench[2 * c] = side_wrench[2 * c] + wp.spatial_vector(wp.vec3(0.0), torque)
+        side_wrench[2 * c + 1] = side_wrench[2 * c + 1] + wp.spatial_vector(wp.vec3(0.0), -torque)
+        return
     if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
         wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
     if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
