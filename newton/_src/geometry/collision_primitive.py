@@ -227,10 +227,29 @@ def collide_capsule_capsule(
     mc = wp.dot(axis2, axis2)
     u = -wp.dot(axis1, dif)
     v = wp.dot(axis2, dif)
+
+    # An axis or shaft of zero length is a point. Project it onto the
+    # other finite shaft before solving the two-segment problem.
+    if ma == 0.0 or mc == 0.0:
+        x1 = wp.clamp(u / ma, -1.0, 1.0) if ma > 0.0 else 0.0
+        x2 = wp.clamp(v / mc, -1.0, 1.0) if mc > 0.0 else 0.0
+        dist, pos, normal = collide_sphere_sphere(
+            cap1_pos + axis1 * x1, cap1_radius, cap2_pos + axis2 * x2, cap2_radius
+        )
+        contact_dist[0] = dist
+        contact_pos[0] = pos
+        return contact_dist, contact_pos, normal
+
     det = ma * mc - mb * mb
+    float32_epsilon = 1.1920928955078125e-7
+    # Test the directions directly. The Gram determinant can lose precision
+    # when the shafts are parallel, even if both lengths are well resolved.
+    direction_size = wp.length_sq(cap1_axis) * wp.length_sq(cap2_axis)
+    epsilon_sq = float32_epsilon * float32_epsilon
+    directions_parallel = wp.length_sq(wp.cross(cap1_axis, cap2_axis)) <= epsilon_sq * direction_size
 
     # Non-parallel axes: 1 contact
-    if wp.abs(det) >= MINVAL:
+    if not directions_parallel and wp.abs(det) >= MINVAL:
         inv_det = 1.0 / det
         x1 = (mc * u - mb * v) * inv_det
         x2 = (ma * v - mb * u) * inv_det
@@ -258,24 +277,63 @@ def collide_capsule_capsule(
         contact_pos[0] = pos
         contact_normal = normal
 
-    # Parallel axes: 2 contacts (use first contact's normal for both)
     else:
-        # First contact: positive end of capsule 1
-        vec1 = cap1_pos + axis1
-        x2 = wp.clamp((v - mb) / mc, -1.0, 1.0)
-        vec2 = cap2_pos + axis2 * x2
-        dist, pos, normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
-        contact_dist[0] = dist
-        contact_pos[0] = pos
-        contact_normal = normal  # Use first contact's normal for both
+        # Use the shorter shaft as the reference and work in length units.
+        # Fold the axis magnitudes into the lengths to preserve the supplied segments.
+        direction1 = wp.length(cap1_axis)
+        direction2 = wp.length(cap2_axis)
+        if direction1 > 0.0:
+            cap1_axis = cap1_axis / direction1
+        if direction2 > 0.0:
+            cap2_axis = cap2_axis / direction2
+        cap1_half_length = cap1_half_length * direction1
+        cap2_half_length = cap2_half_length * direction2
+        swapped = cap1_half_length > cap2_half_length
+        if swapped:
+            cap1_pos, cap2_pos = cap2_pos, cap1_pos
+            cap1_axis, cap2_axis = cap2_axis, cap1_axis
+            cap1_radius, cap2_radius = cap2_radius, cap1_radius
+            cap1_half_length, cap2_half_length = cap2_half_length, cap1_half_length
 
-        # Second contact: negative end of capsule 1
-        vec1 = cap1_pos - axis1
-        x2 = wp.clamp((v + mb) / mc, -1.0, 1.0)
-        vec2 = cap2_pos + axis2 * x2
-        dist, pos, _normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
-        contact_dist[1] = dist
-        contact_pos[1] = pos
+        offset = cap2_pos - cap1_pos
+        alignment = wp.dot(cap1_axis, cap2_axis)
+        center = wp.dot(cap1_axis, offset)
+        long_segment = (axis1 if swapped else axis2) * wp.sign(alignment)
+        # Form each relative shaft endpoint before projecting. This avoids
+        # subtracting separately rounded projections near the short shaft.
+        lower = wp.dot(cap1_axis, offset - long_segment)
+        upper = wp.dot(cap1_axis, offset + long_segment)
+        start = wp.clamp(lower, -cap1_half_length, cap1_half_length)
+        end = wp.clamp(upper, -cap1_half_length, cap1_half_length)
+
+        # Account for projection roundoff without suppressing a resolved part
+        # of the short shaft when the lengths differ greatly.
+        tolerance = 4.0 * float32_epsilon * wp.min(cap2_half_length, 4.0 * cap1_half_length)
+        count = int(1)
+        if end - start > tolerance:
+            count = 2
+        if swapped and alignment < 0.0:
+            start, end = end, start
+
+        # Build the witnesses relative to the short center. Separate axial and
+        # transverse coordinates to avoid subtracting far-away world points.
+        transverse_center = wp.cross(cap1_axis, wp.cross(offset, cap1_axis))
+        transverse_axis = cap2_axis - wp.sign(alignment) * cap1_axis
+        transverse_axis = wp.cross(cap1_axis, wp.cross(transverse_axis, cap1_axis))
+        along_other = -wp.dot(cap2_axis, offset)
+        for i in range(count):
+            x1 = end if i == 0 else start
+            x2 = wp.clamp(along_other + alignment * x1, -cap2_half_length, cap2_half_length)
+            y2 = center + alignment * x2
+            if directions_parallel:
+                y2 = wp.clamp(x1, lower, upper)
+            vec1 = cap1_axis * x1
+            vec2 = cap1_axis * y2 + transverse_center + transverse_axis * x2
+            dist, pos, normal = collide_sphere_sphere(vec1, cap1_radius, vec2, cap2_radius)
+            contact_dist[i] = dist
+            contact_pos[i] = cap1_pos + pos
+            if i == 0:
+                contact_normal = -normal if swapped else normal
 
     return contact_dist, contact_pos, contact_normal
 
