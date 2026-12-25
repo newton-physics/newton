@@ -1770,15 +1770,19 @@ class TestMenagerieBase(unittest.TestCase):
         # Sync perturbed joints to Newton's mjwarp qpos
         solver._update_mjc_data(solver.mjw_data, model, state)
 
-        # Copy the same qpos to native so both sides start from identical joint positions
+        # Copy the same qpos to native so both sides start from identical joint positions.
+        # The native data is shared by the class, so restore its qpos once FK has run.
+        native_qpos = self._native_mjw_data.qpos.numpy().copy()
         self._native_mjw_data.qpos.assign(solver.mjw_data.qpos.numpy())
+        try:
+            # Newton side: eval_fk → copy body poses to mjwarp data
+            run_newton_eval_fk(solver, model, state)
 
-        # Newton side: eval_fk → copy body poses to mjwarp data
-        run_newton_eval_fk(solver, model, state)
-
-        # Native side: mjwarp kinematics
-        mjw_smooth.kinematics(self._native_mjw_model, self._native_mjw_data)
-        mjw_smooth.com_pos(self._native_mjw_model, self._native_mjw_data)
+            # Native side: mjwarp kinematics
+            mjw_smooth.kinematics(self._native_mjw_model, self._native_mjw_data)
+            mjw_smooth.com_pos(self._native_mjw_model, self._native_mjw_data)
+        finally:
+            self._native_mjw_data.qpos.assign(native_qpos)
 
         # Compare FK fields
         for field_name in self.fk_fields:
@@ -1922,8 +1926,13 @@ class TestMenagerie_Dynamixel2r(TestMenagerieMJCF):
     """Dynamixel 2R simple arm."""
 
     robot_folder = "dynamixel_2r"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_FrankaEmikaPanda(TestMenagerieMJCF):
@@ -1940,8 +1949,9 @@ class TestMenagerie_FrankaFr3(TestMenagerieMJCF):
     """Franka FR3 arm."""
 
     robot_folder = "franka_fr3"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_FrankaFr3V2(TestMenagerieMJCF):
@@ -1974,72 +1984,93 @@ class TestMenagerie_KinovaGen3(TestMenagerieMJCF):
     """Kinova Gen3 arm."""
 
     robot_folder = "kinova_gen3"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_KukaIiwa14(TestMenagerieMJCF):
     """KUKA iiwa 14 arm."""
 
     robot_folder = "kuka_iiwa_14"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_LowCostRobotArm(TestMenagerieMJCF):
     """Low-cost robot arm."""
 
     robot_folder = "low_cost_robot_arm"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_RethinkSawyer(TestMenagerieMJCF):
     """Rethink Robotics Sawyer arm."""
 
     robot_folder = "rethink_robotics_sawyer"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_TrossenVx300s(TestMenagerieMJCF):
     """Trossen Robotics ViperX 300 S arm."""
 
     robot_folder = "trossen_vx300s"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_TrossenWx250s(TestMenagerieMJCF):
     """Trossen Robotics WidowX 250 S arm."""
 
     robot_folder = "trossen_wx250s"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 class TestMenagerie_TrossenWxai(TestMenagerieMJCF):
     """Trossen Robotics WidowX AI arm."""
 
     robot_folder = "trossen_wxai"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_TrsSoArm100(TestMenagerieMJCF):
     """TRS SO-ARM100 arm."""
 
     robot_folder = "trs_so_arm100"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
-    skip_reason = "Not yet implemented"
+    def _align_models(self, newton_solver, native_mjw_model, mj_model):
+        # No authored integrator: native defaults to Euler, SolverMuJoCo to IMPLICITFAST (#2491).
+        native_mjw_model.opt.integrator = newton_solver.mjw_model.opt.integrator
 
 
 class TestMenagerie_UfactoryLite6(TestMenagerieMJCF):
     """UFACTORY Lite 6 arm."""
 
     robot_folder = "ufactory_lite6"
-
-    skip_reason = "Not yet implemented"
+    # link_base is welded to the world with mass but zero inertia, which MuJoCo
+    # accepts for static bodies; Newton's inertia validation corrects it and warns.
+    skip_reason = "Inertia validation warns on the static link_base (zero inertia)"
 
 
 class TestMenagerie_UfactoryXarm7(TestMenagerieMJCF):
@@ -2492,8 +2523,9 @@ class TestMenagerie_UnitreeZ1(TestMenagerieMJCF):
     """Unitree Z1 arm."""
 
     robot_folder = "unitree_z1"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 # -----------------------------------------------------------------------------
@@ -2563,8 +2595,9 @@ class TestMenagerie_I2rtYam(TestMenagerieMJCF):
     """i2rt YAM (Yet Another Manipulator)."""
 
     robot_folder = "i2rt_yam"
-
-    skip_reason = "Not yet implemented"
+    num_steps = 20
+    fk_enabled = True
+    backfill_model = True
 
 
 # =============================================================================
