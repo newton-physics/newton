@@ -55,7 +55,7 @@ from newton.selection import ArticulationView
 from newton.tests.unittest_utils import MUJOCO_MODULES, get_test_devices, has_module, requires
 
 if has_module("pxr.Usd"):
-    from pxr import Usd
+    from pxr import Sdf, Usd
 
 
 if has_module("torch"):
@@ -3180,6 +3180,182 @@ def _cell_ocv(state_of_charge: float | np.ndarray) -> np.ndarray:
 
 class TestPowerSupply(unittest.TestCase):
     """DC sources and batteries driven directly by the current of their loads."""
+
+    @staticmethod
+    def _coupled_model(*, clamp=False, requires_grad=False, **battery):
+        builder = newton.ModelBuilder()
+        slots = []
+        for i in range(2):
+            joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
+            builder.add_articulation([joint])
+            slots.append(
+                builder.add_actuator(
+                    ActuatorControlPD,
+                    index=builder.joint_qd_start[joint],
+                    kp=1.0,
+                    output_space=OutputSpace.DUTY,
+                    motor=(MotorDC, {"kt": 0.5, "resistance": 0.5, "use_power_supply": True}),
+                    clamping=[(ClampingCurrentDuty, {"max_current": 8.0})] if clamp and i == 0 else None,
+                )
+            )
+        builder.add_power_supply(PowerSupplyBattery, slots, capacity=100.0, ocv_voltage=(24.0, 24.0), **battery)
+        return builder.finalize(requires_grad=requires_grad)
+
+    def test_same_step_discharge(self):
+        """Limit the first pulse, a restart and a load handoff before testing undervoltage."""
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                model = self._coupled_model(resistance=0.2, min_voltage=18.0, max_discharge_current=10.0)
+                system = newton.actuators.ActuatorSystem(model)
+                state, control = model.state(), model.control()
+                current, nxt = system.state(), system.state()
+                with self.assertRaisesRegex(ValueError, "ActuatorSystem"):
+                    model.power_supplies[0].step(control, current.power_supplies[0], nxt.power_supplies[0], 0.01)
+                soc = 1.0
+                for targets, draw in [([1, -1], [5, 5]), ([0, 0], [0, 0]), ([1, 0], [10, 0]), ([0, 1], [0, 10])]:
+                    control.joint_target_q.assign(np.array(targets, dtype=np.float32))
+                    control.joint_f.zero_()
+                    system.step(state, control, current, nxt, 0.01)
+                    pack = nxt.power_supplies[0]
+                    voltage = 24.0 - 0.2 * sum(draw)
+                    torque = np.sign(targets) * np.sqrt(np.array(draw) * voltage / 2)
+                    np.testing.assert_allclose(control.joint_f.numpy(), torque, rtol=2e-6)
+                    np.testing.assert_allclose(control.actuator_supply_current.numpy(), draw, rtol=2e-6)
+                    np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), voltage, rtol=2e-6)
+                    np.testing.assert_allclose(pack.voltage.numpy(), voltage, rtol=2e-6)
+                    np.testing.assert_allclose(pack.current.numpy(), sum(draw), rtol=2e-6)
+                    self.assertEqual(pack.cutoff.numpy()[0], 0)
+                    soc -= 0.01 * sum(draw) / 100.0
+                    self.assertAlmostEqual(pack.state_of_charge.numpy()[0], soc, places=7)
+                    current, nxt = nxt, current
+
+    def test_same_step_live_clamp(self):
+        """Solve a constant-power winding clamp and resistive load on one bus across actuator batches."""
+        model = self._coupled_model(clamp=True, resistance=0.2)
+        system = newton.actuators.ActuatorSystem(model)
+        state, control = model.state(), model.control()
+        control.joint_target_q.fill_(1.0)
+        current, nxt = system.state(), system.state()
+        system.step(state, control, current, nxt, 0.001)
+        # 8 A in the winding draws 32 W. The second motor draws 2 V amperes.
+        voltage = (24.0 + math.sqrt(24.0**2 - 4 * 1.4 * 6.4)) / 2.8
+        np.testing.assert_allclose(nxt.power_supplies[0].voltage.numpy(), voltage, rtol=2e-6)
+        np.testing.assert_allclose(control.joint_f.numpy(), [4.0, voltage], rtol=2e-6)
+        model.power_supplies[0].max_discharge_current.fill_(10.0)
+        control.joint_f.zero_()
+        system.step(state, control, nxt, current, 0.001)
+        np.testing.assert_allclose(current.power_supplies[0].current.numpy(), 10.0, rtol=2e-6)
+
+    def test_same_step_regeneration_and_polarization(self):
+        """Use simultaneous regeneration in the budget and integrate only delivered net current."""
+        model = self._coupled_model(
+            resistance=0.1,
+            polarization_resistance=(0.1,),
+            polarization_time_constant=(0.01,),
+            max_discharge_current=10.0,
+            initial_state_of_charge=0.5,
+            max_charge_current=2.0,
+        )
+        system = newton.actuators.ActuatorSystem(model)
+        state, control = model.state(), model.control()
+        current, nxt = system.state(), system.state()
+        state.joint_qd.assign(np.array([0, 32], dtype=np.float32))
+        control.joint_target_q.assign(np.array([1, 0.5], dtype=np.float32))
+        system.step(state, control, current, nxt, 0.01)
+        pack = nxt.power_supplies[0]
+        drop = 1 - math.exp(-1)
+        voltage = 23 - drop
+        regen = 16 - 0.5 * voltage
+        np.testing.assert_allclose(control.actuator_supply_current.numpy(), [10 + regen, -regen], rtol=2e-6)
+        np.testing.assert_allclose(pack.voltage.numpy(), voltage, rtol=2e-6)
+        np.testing.assert_allclose(pack.polarization_voltage.numpy(), drop, rtol=2e-6)
+        self.assertAlmostEqual(pack.state_of_charge.numpy()[0], 0.499, places=7)
+        control.joint_target_q.assign(np.array([0, 0.5], dtype=np.float32))
+        control.joint_f.zero_()
+        system.step(state, control, nxt, current, 0.01)
+        pack = current.power_supplies[0]
+        drop = math.exp(-1) * drop - 0.2 * (1 - math.exp(-1))
+        np.testing.assert_allclose(pack.voltage.numpy(), 24.2 - drop, rtol=2e-6)
+        self.assertLess(pack.current.numpy()[0], -2)
+        self.assertAlmostEqual(pack.state_of_charge.numpy()[0], 0.4992, places=7)
+
+    def test_same_step_gradient(self):
+        """Differentiate total torque through voltage and current allocation, away from switching points."""
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                model = self._coupled_model(requires_grad=True, resistance=0.2, max_discharge_current=10.0)
+                system = newton.actuators.ActuatorSystem(model)
+                state, control = model.state(), model.control()
+                control.joint_target_q.fill_(0.8)
+                current, nxt = system.state(), system.state()
+                with wp.Tape() as tape:
+                    system.step(state, control, current, nxt, 0.001)
+                tape.backward(grads={control.joint_f: wp.ones_like(control.joint_f)})
+                battery = model.power_supplies[0]
+                # Sum of torques = sqrt(I * (24 - R * I)) for two identical stationary motors.
+                np.testing.assert_allclose(battery.max_discharge_current.grad.numpy(), 10 / math.sqrt(220), rtol=3e-6)
+                np.testing.assert_allclose(battery.resistance.grad.numpy(), -50 / math.sqrt(220), rtol=3e-6)
+
+    def test_same_step_world_reset(self):
+        """Latch an undervoltage trip before applying torque and reset only the selected world's delay and pack."""
+        template = newton.ModelBuilder()
+        joint = template.add_joint_revolute(-1, template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
+        template.add_articulation([joint])
+        slot = template.add_actuator(
+            ActuatorControlPD,
+            index=0,
+            kp=1.0,
+            output_space=OutputSpace.DUTY,
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 1}),
+            motor=(MotorDC, {"kt": 0.5, "resistance": 0.5, "use_power_supply": True}),
+        )
+        template.add_power_supply(
+            PowerSupplyBattery, [slot], capacity=100, ocv_voltage=(20, 24), resistance=0.2, min_voltage=18
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        system = newton.actuators.ActuatorSystem(model)
+        state, control = model.state(), model.control()
+        control.joint_target_q.assign(np.array([1.0, 0.5], dtype=np.float32))
+        current, nxt = system.state(), system.state()
+        system.step(state, control, current, nxt, 0.01)
+        pack = nxt.power_supplies[0]
+        np.testing.assert_array_equal(pack.cutoff.numpy(), [PowerSupplyBattery.Cutoff.UNDERVOLTAGE, 0])
+        # I = V/2 in world 1, and the OCV drops by 4 I dt/Q.
+        voltage = 24 / (1 + 0.5 * (0.2 + 4 * 0.01 / 100))
+        np.testing.assert_allclose(control.joint_f.numpy(), [0, 0.5 * voltage], rtol=2e-6)
+        np.testing.assert_allclose(pack.current.numpy(), [0, 0.5 * voltage], rtol=2e-6)
+        system.reset(control, nxt, world_mask=wp.array([True, False, False], dtype=bool))
+        np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), [24, voltage], rtol=2e-6)
+        np.testing.assert_array_equal(nxt.actuators[0].command_interface_state.num_pushes.numpy(), [0, 1])
+        np.testing.assert_array_equal(pack.cutoff.numpy(), [0, 0])
+
+    def test_same_step_dc_source(self):
+        """Use the loaded DC voltage immediately, including a backward Euler capacitor and fixed-voltage slots."""
+        builder = newton.ModelBuilder()
+        for i in range(3):
+            joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
+            builder.add_articulation([joint])
+            slot = builder.add_actuator(
+                ActuatorControlPD,
+                index=i,
+                kp=1.0,
+                output_space=OutputSpace.DUTY,
+                motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "use_power_supply": i < 2, "supply_voltage": 5.0}),
+            )
+            if i < 2:
+                builder.add_power_supply(
+                    PowerSupplyDCSource, [slot], nominal_voltage=12.0, resistance=1.0, bus_time_constant=0.01 * i
+                )
+        model = builder.finalize()
+        system = newton.actuators.ActuatorSystem(model)
+        state, control = model.state(), model.control()
+        control.joint_target_q.fill_(1.0)
+        current, nxt = system.state(), system.state()
+        system.step(state, control, current, nxt, 0.01)
+        np.testing.assert_allclose(control.joint_f.numpy(), [6, 8, 5], rtol=2e-6)
+        np.testing.assert_allclose(nxt.power_supplies[0].current.numpy(), [6, 8], rtol=2e-6)
 
     def test_dc_source_bus_lag(self):
         """A 10 V source with ``R = 1`` and ``C = 0.5`` under 2 A gives ``V_k = 8 + 2 exp(-k dt / 0.5)``.
@@ -6545,6 +6721,7 @@ def Xform "World"
         for name, value in {
             "capacity": 7200.0,
             "ocv_voltage": (18.0, 22.2, 25.2),
+            "max_discharge_current": math.inf,
             "ocv_state_of_charge": (0.0, 0.2, 1.0),
             "resistance": 0.1,
             "polarization_resistance": (0.02,),
@@ -6555,6 +6732,24 @@ def Xform "World"
         }.items():
             np.testing.assert_allclose(resolved[name], value, rtol=1e-6, err_msg=name)
         self.assertIsNone(_parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/knee")))
+
+    def test_usd_discharge_limit(self):
+        """Apply an authored battery limit to both servos on the first step with the registered USD schema."""
+        stage = self._stage()
+        battery = stage.GetPrimAtPath("/World/Robot/SpareBattery")
+        battery.CreateAttribute("newton:maxDischargeCurrent", Sdf.ValueTypeNames.Float).Set(0.1)
+        for name in ("knee", "ankle"):
+            servo = stage.GetPrimAtPath(f"/World/Robot/{name}_actuator")
+            servo.GetRelationship("newton:powerSupply").SetTargets([battery.GetPath()])
+        builder = newton.ModelBuilder()
+        parse_usd(builder, stage)
+        model = builder.finalize()
+        system = newton.actuators.ActuatorSystem(model)
+        control = model.control()
+        control.joint_target_q.fill_(1.0)
+        nxt = system.state()
+        system.step(model.state(), control, system.state(), nxt, 0.001)
+        np.testing.assert_allclose(nxt.power_supplies[0].current.numpy(), 0.1, rtol=3e-6)
 
     def test_bias_and_deprecated_const_effort(self):
         """newton:bias maps to bias; the deprecated newton:constEffort is used, with a warning, only without it."""
