@@ -513,7 +513,8 @@ repository examples spend tuning effort, not a shared solver API.
        tracked example disables triangle contact with ``enable_tri_contact``.
    * - :class:`~newton.solvers.SolverStyle3D`
      - :class:`~newton.solvers.SolverStyle3D.Config`, including ``iterations``,
-       ``linear_iterations``, ``affine_rigidity_ratio``, ``drag_spring_stiff``,
+       ``linear_iterations``, ``affine_rigidity_ratio``, ``joint_stiffness_ratio``,
+       ``augmented_lagrangian_rho_scale``, ``drag_spring_stiff``,
        and ``enable_mouse_dragging``.
        The public ``solver.config`` object can be edited between steps, and the
        updated values take effect on the next step. Recapture CUDA graphs after
@@ -523,15 +524,17 @@ repository examples spend tuning effort, not a shared solver API.
        ``Config.iterations`` and keep interaction-specific drag knobs
        separate from material stiffness. For affine bodies,
        ``affine_rigidity_ratio`` controls the SO(3) penalty relative to mean
-       directional inertia; it does not set contact stiffness. Rigid contacts
-       use shape material coefficients, while particle-rigid contacts use
-       ``Model.soft_contact_ke``, ``soft_contact_kd``, and ``soft_contact_mu``.
-       When affine body dynamics are enabled, particle-rigid contacts also use
+       directional inertia. ``joint_stiffness_ratio`` scales structural joint
+       and limit penalties. ``augmented_lagrangian_rho_scale`` controls the
+       augmented terms for both rigidity and joints. Set it to zero for
+       penalty-only constraints. Rigid contacts use shape material coefficients.
+       Particle-rigid contacts use ``Model.soft_contact_ke``, ``soft_contact_kd``,
+       and ``soft_contact_mu``. In ``Dynamics.ALL``, they also use
        ``soft_contact_kf``. See :doc:`/solvers/style3d` for formulas and mixing
-       rules. The original constructor keyword
-       options and solver attribute aliases are deprecated as of Newton 1.8;
-       use ``Config`` and ``solver.config`` instead. Deprecated constructor
-       options cannot be combined with an explicit ``config``.
+       rules.
+       The original constructor keyword options and solver attribute aliases
+       are deprecated as of Newton 1.8. Use ``Config`` and ``solver.config`` instead.
+       Deprecated constructor options cannot be combined with an explicit ``config``.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
        ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),

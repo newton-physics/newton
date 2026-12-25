@@ -1029,6 +1029,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             collision_frequency_type=collision_frequency_type,
         )
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
+        # Bodies integrated by another solver get their gravity there.
+        self._validate_body_gravity_scale(applies_scale=not integrates_rigid_bodies)
         # The solver's warm-start setting is authoritative for an owned pipeline:
         # multiplier restores ride the pipeline's matched contact indices, so
         # history without matching silently cold-starts every refresh (k times per
@@ -1405,10 +1407,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_hessians = wp.zeros(self.model.particle_count, dtype=wp.mat33, device=self.device)
 
         # Validation
-        if len(self.model.particle_color_groups) == 0:
+        if not any(group.size for group in model.particle_color_groups):
             raise ValueError(
-                "model.particle_color_groups is empty! When using the SolverVBD you must call ModelBuilder.color() "
-                "or ModelBuilder.set_coloring() before calling ModelBuilder.finalize()."
+                "SolverVBD requires at least one nonempty group in model.particle_color_groups. "
+                "Call ModelBuilder.color() or ModelBuilder.set_coloring() before ModelBuilder.finalize()."
             )
 
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
@@ -1736,6 +1738,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
+        if self._integrates_rigid_bodies:
+            self._notify_body_gravity_scale(flags)
         self._apply_module_options()
         dof_changed = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
         joints_changed = bool(flags & ModelFlags.JOINT_PROPERTIES)

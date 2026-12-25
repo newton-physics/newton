@@ -107,9 +107,10 @@ def _drive_gates(
     qd_start: wp.array[int],
     lead: float,
     dt: float,
-    angles: wp.array[float],
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
+    next_joint_q: wp.array[float],
+    next_joint_qd: wp.array[float],
 ):
     gate = wp.tid()
     hinge = hinges[gate]
@@ -122,10 +123,13 @@ def _drive_gates(
         if routes[i] >= gate and pos[2] > HIGH_Z - 0.22 and front_x < pos[0] and pos[0] < pivot_x + 0.25:
             front_x = pos[0]
             target = wp.where(routes[i] == gate, GATE_ANGLE, 0.0)
-    delta = wp.clamp(target - angles[gate], -GATE_RATE * dt, GATE_RATE * dt)
-    angles[gate] += delta
-    joint_q[q_start[hinge]] = angles[gate]
-    joint_qd[qd_start[hinge]] = delta / dt
+    # Style3D predicts the end pose from the start pose and angular rate.
+    angle = joint_q[q_start[hinge]]
+    delta = wp.clamp(target - angle, -GATE_RATE * dt, GATE_RATE * dt)
+    rate = delta / dt
+    joint_qd[qd_start[hinge]] = rate
+    next_joint_q[q_start[hinge]] = angle + delta
+    next_joint_qd[qd_start[hinge]] = rate
 
 
 def _make_belt_tread(belts):
@@ -209,7 +213,8 @@ def _add_belt(
     body = builder.add_link(xform=xform, is_kinematic=True, label=label)
     belts.append((sections, radius))
     local = sections - origin
-    cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+    cfg = builder.default_shape_cfg.copy()
+    cfg.density = 0.0
     for start, end in pairwise(local):
         builder.add_shape_convex_hull(body, mesh=_deck_panel(start, end), color=BELT_COLOR, cfg=cfg)
     for edge in guard_sides:
@@ -518,7 +523,6 @@ class Example:
         parcel_count = len(self.box_bodies) + len(soft_ranges)
         self.parcel_positions = wp.empty(parcel_count, dtype=wp.vec3, device=device)
         self.hinges = wp.array(hinges, dtype=int, device=device)
-        self.gate_angles = wp.zeros(len(hinges), dtype=float, device=device)
         self.routes = wp.full(parcel_count, -1, dtype=int, device=device)
         self.visits = wp.zeros(parcel_count, dtype=int, device=device)
         self.model.tri_color = wp.array(triangle_colors, dtype=wp.vec3, device=self.model.device)
@@ -594,10 +598,9 @@ class Example:
                     self.model.joint_qd_start,
                     0.24 + abs(self.belt_speed) * GATE_ANGLE / GATE_RATE,
                     dt,
-                    self.gate_angles,
                     self.state_0.joint_q,
-                    self.state_0.joint_qd,
                 ],
+                outputs=[self.state_0.joint_qd, self.state_1.joint_q, self.state_1.joint_qd],
                 device=self.model.device,
             )
             newton.eval_fk(
@@ -610,6 +613,16 @@ class Example:
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
+
+        # Publish the final gate poses for rendering. The solver passes
+        # kinematic poses through unchanged and leaves joint state to the driver.
+        newton.eval_fk(
+            self.model,
+            self.state_0.joint_q,
+            self.state_0.joint_qd,
+            self.state_0,
+            body_flag_filter=newton.BodyFlags.KINEMATIC,
+        )
 
     def step(self):
         if self.graph:

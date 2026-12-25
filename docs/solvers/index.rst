@@ -47,7 +47,7 @@ MuJoCo, Kamino, VBD, Style3D, and Steel currently have dedicated backend guides:
   MuJoCo or MJCF workflows.
 - :doc:`Kamino <kamino>` — constrained rigid mechanisms with kinematic loops
   and hard frictional contacts; experimental.
-- :doc:`Style3D <style3d>` — cloth and free affine rigid bodies with two-way
+- :doc:`Style3D <style3d>` — cloth and articulated rigid bodies with two-way
   particle-shape contact coupling.
 - :doc:`VBD <vbd>` — unified simulation of cloth, soft bodies, and rigid
   bodies in a single VBD-based solver; experimental.
@@ -143,7 +143,7 @@ Supported Features
    * - :class:`~newton.solvers.SolverStyle3D`
      - Implicit
      - ✅ affine body dynamics
-     - ❌
+     - 🟨 :ref:`limited joint support <Joint feature support>`
      - ✅
      - ✅
      - ✅ tetrahedral elasticity
@@ -289,7 +289,9 @@ The maximal-coordinate solvers (:class:`~newton.solvers.SolverSemiImplicit`,
 enforce joints as pairwise body constraints but do not use the articulation kinematic-tree structure.
 :class:`~newton.solvers.SolverVBD` supports a subset of joint types through maximal-coordinate
 constraints, using a compliant augmented-Lagrangian (ALM) formulation.
-:class:`~newton.solvers.SolverStyle3D` and :class:`~newton.solvers.SolverImplicitMPM` do not support joints.
+:class:`~newton.solvers.SolverStyle3D` solves :ref:`joints in affine body coordinates <style3d-joints>`
+when affine body dynamics are enabled.
+:class:`~newton.solvers.SolverImplicitMPM` does not support joints.
 
 **Joint types**
 
@@ -306,7 +308,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - PRISMATIC
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -322,7 +326,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - |yes|
    * - BALL
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -338,7 +344,9 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - |yes|
    * - FREE
+     - |yes|
      - |yes|
      - |yes|
      - |yes|
@@ -354,6 +362,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |no|
      - |no|
+     - |yes|
    * - D6
      - |yes|
      - |yes|
@@ -362,6 +371,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes| :sup:`3`
+     - |yes|
    * - ROD
      - |no|
      - |no|
@@ -370,6 +380,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |yes|
      - |yes| :sup:`4`
+     - |no|
 
 | :sup:`1` DISTANCE joints are treated as FREE (no distance constraint enforcement).
 | :sup:`2` With ``enable_joint_limits=True``, distance limits are enforced on a DISTANCE joint that roots its
@@ -394,6 +405,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - :attr:`~newton.Model.joint_enabled`
      - |no|
      - |no| :sup:`8`
@@ -402,6 +414,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |yes|
      - |no|
+     - |yes|
    * - :attr:`~newton.Model.joint_armature`
      - |yes|
      - |yes|
@@ -410,6 +423,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Model.joint_stiffness` / :attr:`~newton.Model.joint_rest_q`
      - REVOLUTE, PRISMATIC, D6
      - REVOLUTE, PRISMATIC, D6
@@ -418,6 +432,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - Scalar joints and isotropic BALL springs
      - ROD ``joint_rest_q`` only
      - ROD ``joint_rest_q`` only
+     - |no|
    * - :attr:`~newton.Model.joint_friction`
      - |no|
      - |yes| :sup:`9`
@@ -426,6 +441,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - |no|
    * - :attr:`~newton.Model.joint_limit_lower` / :attr:`~newton.Model.joint_limit_upper`
      - |yes|
      - |yes| :sup:`10`
@@ -434,6 +450,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6, DISTANCE
    * - :attr:`~newton.Model.joint_limit_ke` / :attr:`~newton.Model.joint_limit_kd`
      - |yes|
      - |no|
@@ -442,6 +459,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |yes| :sup:`7`
      - |yes| :sup:`16`
+     - |no|
    * - :attr:`~newton.Model.joint_effort_limit`
      - |no|
      - |yes| :sup:`11`
@@ -450,9 +468,11 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+     - Target feedback only
    * - :attr:`~newton.Model.joint_velocity_limit`
      - |no|
      - |yes| :sup:`12`
+     - |no|
      - |no|
      - |no|
      - |no|
@@ -482,6 +502,7 @@ See :ref:`passive-joint-springs` for details.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - :attr:`~newton.Model.joint_target_ke` / :attr:`~newton.Model.joint_target_kd`
      - |yes|
      - |yes|
@@ -490,6 +511,7 @@ See :ref:`passive-joint-springs` for details.
      - |yes|
      - |yes| :sup:`7`
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Model.joint_target_mode`
      - |no|
      - |no|
@@ -498,6 +520,7 @@ See :ref:`passive-joint-springs` for details.
      - |yes|
      - |no|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
    * - :attr:`~newton.Control.joint_f` (feedforward forces)
      - |yes|
      - |yes|
@@ -506,6 +529,7 @@ See :ref:`passive-joint-springs` for details.
      - |yes|
      - |yes|
      - |yes|
+     - REVOLUTE, PRISMATIC, D6
 
 **Constraints**
 
@@ -522,12 +546,14 @@ See :ref:`passive-joint-springs` for details.
      - :class:`~newton.solvers.SolverMuJoCo`
      - :class:`~newton.solvers.SolverVBD`
      - :class:`~newton.solvers.SolverKamino`
+     - :class:`~newton.solvers.SolverStyle3D`
    * - Equality constraints (CONNECT, WELD, JOINT)
      - |no|
      - |yes| :sup:`15`
      - |no|
      - |no|
      - |yes|
+     - |no|
      - |no|
      - |no|
    * - Mimic joints
@@ -538,6 +564,7 @@ See :ref:`passive-joint-springs` for details.
      - |yes| :sup:`6`
      - |yes| :sup:`5`
      - |no|
+     - |no|
    * - Particle-body attachments
      - |no|
      - |no|
@@ -545,6 +572,7 @@ See :ref:`passive-joint-springs` for details.
      - |no|
      - |no|
      - |yes| :sup:`14`
+     - |no|
      - |no|
 
 | :sup:`3` Featherstone eliminates follower degrees of freedom from its reduced dynamics and transfers follower forces and inertia to the reference joint.
