@@ -2197,8 +2197,11 @@ def parse_usd(
     world_root_groups: dict[str, list[str]] = {}
     for group in prospective_orphans:
         child_path = world_joint_child(group[0])
-        if child_path is not None and child_path in body_specs and child_path not in authored_body_paths:
-            world_root_groups.setdefault(child_path, group)
+        if child_path not in body_specs or child_path in authored_body_paths:
+            continue
+        if skip_disabled_rigid_bodies and not body_specs[child_path].rigidBodyEnabled:
+            continue
+        world_root_groups.setdefault(child_path, group)
 
     # Loose chains still require their own explicit articulation roots.
     world_children = set(world_root_groups)

@@ -644,6 +644,35 @@ def Xform "Root" (
         np.testing.assert_array_equal(model.joint_mimic_joint.numpy()[followers], [-1, -1])
 
     @requires("pxr.Usd")
+    def test_disabled_mimic_target_leaves_world_joints_independent(self):
+        """Keep followers apart when the body of their leader is not imported."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        for path in ("/Disabled", "/First", "/Second"):
+            body = UsdGeom.Cube.Define(stage, path)
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim()).CreateRigidBodyEnabledAttr().Set(path != "/Disabled")
+            # With a collider, every OpenUSD version keeps the disabled body as the joint endpoint.
+            UsdPhysics.CollisionAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            joint = UsdPhysics.RevoluteJoint.Define(stage, path + "Joint")
+            joint.CreateBody1Rel().SetTargets([path])
+        for path in ("/First", "/Second"):
+            prim = stage.GetPrimAtPath(path + "Joint")
+            prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+            prim.CreateRelationship("newton:mimicJoint").SetTargets(["/DisabledJoint"])
+
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(newton.NewtonWarning, "leader /DisabledJoint not in path_joint_map"):
+            result = builder.add_usd(stage, load_visual_shapes=False, only_load_enabled_rigid_bodies=True)
+        joints = result["path_joint_map"]
+        followers = [joints["/FirstJoint"], joints["/SecondJoint"]]
+        self.assertNotIn("/DisabledJoint", joints)
+        arts = builder.finalize().joint_articulation.numpy()
+        self.assertNotEqual(arts[followers[0]], arts[followers[1]])
+
+    @requires("pxr.Usd")
     def test_rootless_mimic_aliases_must_agree(self):
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
