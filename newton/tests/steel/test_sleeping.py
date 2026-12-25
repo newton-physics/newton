@@ -1214,6 +1214,71 @@ def test_world_reset_keeps_support_history_read_by_a_global_shape(test, device):
     _expect_support_move_wakes(builder, support, [box], [True, False, False], device)
 
 
+def test_masked_shape_notification_preserves_neighbor_sleep(test, device):
+    """Wake the selected box and preserve the neighboring world's sleep counters."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    sleep = solver._sleeping
+    sleep.art_awake.zero_()
+    sleep.body_awake.zero_()
+    sleep.asleep_steps.fill_(11)
+    sleep.quiet_age.fill_(0.5)
+    sleep.valid.fill_(1)
+    solver._mass_update_requested.zero_()
+    shape = int(np.flatnonzero(model.shape_body.numpy() == 1).item())
+    shape_flags = model.shape_flags.numpy().copy()
+    shape_flags[shape] &= ~int(newton.ShapeFlags.COLLIDE_SHAPES)
+    model.shape_flags.assign(shape_flags)
+    selected = wp.array([False, True, False], dtype=wp.bool, device=device)
+    flags = newton.ModelFlags
+    solver.notify_model_changed(
+        flags.SHAPE_TYPE_AND_SOURCE | flags.SHAPE_PROPERTIES | flags.BODY_INERTIAL_PROPERTIES, world_mask=selected
+    )
+    test.assertEqual(sleep.art_awake.numpy().tolist(), [0, 1], "masked shape wake")
+    np.testing.assert_array_equal(sleep.body_awake.numpy(), [0, 1])
+    np.testing.assert_array_equal(sleep.asleep_steps.numpy(), [11, 0])
+    np.testing.assert_array_equal(sleep.quiet_age.numpy(), [0.5, 0.0])
+    np.testing.assert_array_equal(sleep.valid.numpy(), [1])
+    np.testing.assert_array_equal(solver._mass_update_requested.numpy(), [1, 1])
+
+    sleep.art_awake.zero_()
+    sleep.body_awake.zero_()
+    solver._mass_update_requested.zero_()
+    empty = wp.zeros(3, dtype=wp.bool, device=device)
+    solver.notify_model_changed(flags.SHAPE_TYPE_AND_SOURCE, world_mask=empty)
+    np.testing.assert_array_equal(sleep.art_awake.numpy(), [0, 0])
+    solver.notify_model_changed(flags.SHAPE_TYPE_AND_SOURCE, world_mask=selected)
+    np.testing.assert_array_equal(sleep.art_awake.numpy(), [0, 1])
+    np.testing.assert_array_equal(solver._mass_update_requested.numpy(), [0, 1])
+
+    shared = wp.array([False, False, True], dtype=wp.bool, device=device)
+    for mask in (shared, None):
+        sleep.art_awake.zero_()
+        sleep.body_awake.zero_()
+        sleep.valid.fill_(1)
+        solver.notify_model_changed(flags.SHAPE_TYPE_AND_SOURCE, world_mask=mask)
+        np.testing.assert_array_equal(sleep.art_awake.numpy(), [1, 1])
+        np.testing.assert_array_equal(sleep.body_awake.numpy(), [1, 1])
+        np.testing.assert_array_equal(sleep.valid.numpy(), [0])
+
+
+def test_masked_shape_notification_capture(test, device):
+    """Replay a shape notification after changing its world mask in place."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    sleep = solver._sleeping
+    mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=device)
+    flags = newton.ModelFlags.SHAPE_TYPE_AND_SOURCE | newton.ModelFlags.SHAPE_PROPERTIES
+    solver.notify_model_changed(flags, world_mask=mask)
+    with wp.ScopedCapture(device=device) as capture:
+        solver.notify_model_changed(flags, world_mask=mask)
+    for selected in ([False, True], [True, False]):
+        sleep.art_awake.zero_()
+        sleep.body_awake.zero_()
+        mask.assign(np.array([*selected, False], dtype=bool))
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(sleep.art_awake.numpy(), selected)
+        np.testing.assert_array_equal(sleep.body_awake.numpy(), selected)
+
+
 def test_property_notification_wakes_only_changed_islands(test, device):
     """Wake the island whose mass changed, nothing for a notification without a change, and every island for a
     gravity scale change, as for a gravity change."""
@@ -1720,6 +1785,19 @@ for _name in (
     "test_stiffness_without_a_spring_lets_articulations_sleep",
 ):
     add_function_test(TestSteelSleepingProduction, _name, globals()[_name], devices=devices)
+
+add_function_test(
+    TestSteelSleepingProduction,
+    "test_masked_shape_notification_preserves_neighbor_sleep",
+    test_masked_shape_notification_preserves_neighbor_sleep,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelSleepingProduction,
+    "test_masked_shape_notification_capture",
+    test_masked_shape_notification_capture,
+    devices=devices,
+)
 
 
 def test_fixed_table_does_not_merge_dynamic_islands(test, device):

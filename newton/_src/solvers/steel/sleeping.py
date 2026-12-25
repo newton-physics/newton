@@ -241,8 +241,8 @@ class _SleepState:
             device=device,
         )
 
-    def notify(self, flags):
-        """Wake islands whose per-entity model properties changed, or every island for other changes, on device."""
+    def notify(self, flags, *, world_mask=None):
+        """Wake changed islands and selected shape owners, with a global fallback for unscoped edits."""
         flags = int(flags)
         if not flags:
             return
@@ -275,14 +275,17 @@ class _SleepState:
                 )
         if live_owners:
             self._last_notify_owners = live_owners
-        # Other changes wake every island; the tracked snapshots above still advance past this notification.
-        if flags & ~tracked:
+        # Shape replacement has world ownership even when the tracked property bytes stay equal.
+        untracked = flags & ~tracked
+        shape_mask = world_mask if untracked == int(ModelFlags.SHAPE_TYPE_AND_SOURCE) else None
+        if untracked and shape_mask is None:
             self.wake()
             return
+        scope = [self._unowned_changed, shape_mask, int(self.model.world_count), self.solver._articulation_model_world]
         wp.launch(
-            _wake_arts_if_unowned,
+            _wake_notified_arts,
             dim=self.art_awake.size,
-            inputs=[self._unowned_changed],
+            inputs=scope,
             outputs=[
                 self.art_awake,
                 self.quiet_age,
@@ -293,9 +296,9 @@ class _SleepState:
             device=device,
         )
         wp.launch(
-            _wake_bodies_if_unowned,
+            _wake_notified_bodies,
             dim=self.body_awake.size,
-            inputs=[self._unowned_changed],
+            inputs=[*scope, self.body_nodes],
             outputs=[self.body_awake],
             device=device,
         )
@@ -1688,9 +1691,20 @@ def _diff_update_u8(
             unowned[0] = 1
 
 
+@wp.func
+def _notification_is_global(unowned: wp.array[int], mask: wp.array[wp.bool], world_count: int):
+    # A global collision boundary can support sleepers in every world.
+    if mask:
+        return unowned[0] != 0 or mask[world_count]
+    return unowned[0] != 0
+
+
 @wp.kernel(enable_backward=False)
-def _wake_arts_if_unowned(
+def _wake_notified_arts(
     unowned: wp.array[int],
+    mask: wp.array[wp.bool],
+    world_count: int,
+    world: wp.array[int],
     awake: wp.array[int],
     age: wp.array[float],
     asleep_steps: wp.array[int],
@@ -1698,22 +1712,37 @@ def _wake_arts_if_unowned(
     valid: wp.array[int],
 ):
     i = wp.tid()
-    if unowned[0] == 0:
+    if _notification_is_global(unowned, mask, world_count):
+        if i == 0:
+            valid[0] = 0
+    elif mask:
+        if not reset_world_selected(world[i], mask, world_count):
+            return
+    else:
         return
     if awake[i] == 0:
         requested[i] = 1
     awake[i] = 1
     age[i] = 0.0
     asleep_steps[i] = 0
-    if i == 0:
-        valid[0] = 0
 
 
 @wp.kernel(enable_backward=False)
-def _wake_bodies_if_unowned(unowned: wp.array[int], body_awake: wp.array[int]):
+def _wake_notified_bodies(
+    unowned: wp.array[int],
+    mask: wp.array[wp.bool],
+    world_count: int,
+    world: wp.array[int],
+    nodes: wp.array[int],
+    body_awake: wp.array[int],
+):
     i = wp.tid()
-    if unowned[0] != 0:
+    if _notification_is_global(unowned, mask, world_count):
         body_awake[i] = 1
+    elif mask:
+        node = nodes[i]
+        if node >= 0 and reset_world_selected(world[node], mask, world_count):
+            body_awake[i] = 1
 
 
 _DIFF_UPDATE_KERNELS = {

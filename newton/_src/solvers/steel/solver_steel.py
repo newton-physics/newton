@@ -4529,6 +4529,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
         impulses of the worlds selected by ``world_mask``. With friction patches, shape changes
         also discard the anchors of the bodies whose collision geometry changed, in every world.
+        A masked shape type or source notification wakes the selected worlds. A selected global
+        scope, an unowned property change or another untracked flag can wake all worlds.
 
         Joint, joint DOF (including the DOF inertial, force and reference-pose flags), body
         inertial and shape notifications run on the device without host synchronization, apart
@@ -4582,7 +4584,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._coupling_patch_history_snapshot_pending = False
         self._coupling_patch_history_restore_pending = False
         if self._sleeping is not None:
-            self._sleeping.notify(flags)
+            self._sleeping.notify(flags, world_mask=world_mask)
         dof_inertial = ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         if flags & (
             ModelFlags.JOINT_PROPERTIES
