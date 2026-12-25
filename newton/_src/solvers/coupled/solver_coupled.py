@@ -1752,6 +1752,83 @@ class SolverCoupled(SolverBase, CouplingInterface):
             "articulations",
         )
 
+    def _is_scalar_int_custom_attribute(self, attribute_name: str) -> bool:
+        """Return whether ``attribute_name`` holds one scalar integer per custom-frequency row."""
+        spec = self.model._attribute_spec(attribute_name)
+        if spec is None or spec.row_width != 1:
+            return False
+        value = self._model_attribute_value(attribute_name)
+        # Finalization converts stored values without rewriting the registered default.
+        if isinstance(value, wp.array):
+            return value.ndim == 1 and value.dtype in (wp.int32, wp.int64)
+        if isinstance(value, np.ndarray):
+            return value.ndim == 1 and bool(np.issubdtype(value.dtype, np.integer)) and value.dtype != np.bool_
+        if spec.default is not None and (
+            isinstance(spec.default, bool)
+            or (not isinstance(spec.default, (int, np.integer)) and type(spec.default) not in (wp.int32, wp.int64))
+        ):
+            return False
+        if value is None:
+            return True
+        if isinstance(value, list):
+            return all(
+                (isinstance(item, (int, np.integer)) or type(item) in (wp.int32, wp.int64))
+                and not isinstance(item, bool)
+                for item in value
+            )
+        return False
+
+    def _custom_slice_count_name(self, attribute: _AttributeProjection) -> str | None:
+        """Return the companion ``*_num`` attribute name when ``attribute`` is a scalar custom ``*_adr`` slice start."""
+        if (
+            not isinstance(attribute.frequency, str)
+            or attribute.references is None
+            or attribute.references == self.model.AttributeFrequency.WORLD
+            or attribute.row_width != 1
+            or not attribute.name.endswith("_adr")
+            or not self._is_scalar_int_custom_attribute(attribute.name)
+        ):
+            return None
+        count_name = f"{attribute.name.removesuffix('_adr')}_num"
+        count_spec = self.model._attribute_spec(count_name)
+        if (
+            count_spec is None
+            or count_spec.frequency != attribute.frequency
+            or count_spec.references is not None
+            or not self._is_scalar_int_custom_attribute(count_name)
+        ):
+            return None
+        return count_name
+
+    def _custom_attribute_host_array(
+        self,
+        attribute_name: str,
+        frequency: str,
+        source_count: int,
+    ) -> np.ndarray | None:
+        value = self._model_attribute_value(attribute_name)
+        if value is None:
+            if source_count:
+                raise ValueError(f"Cannot compact reference attribute {attribute_name!r}: registered value is missing")
+            return None
+        if isinstance(value, wp.array):
+            host = value.numpy()
+        elif isinstance(value, np.ndarray):
+            host = value
+        elif isinstance(value, list):
+            host = np.asarray(value)
+        else:
+            raise ValueError(
+                f"Cannot compact reference attribute {attribute_name!r}: expected an indexed container, "
+                f"got {type(value).__name__}"
+            )
+        if host.shape[0] != source_count:
+            raise ValueError(
+                f"Cannot compact reference attribute {attribute_name!r}: expected {source_count} rows for "
+                f"frequency {frequency!r}, got {host.shape[0]}"
+            )
+        return host
+
     def _compact_custom_frequency_orders(
         self,
         built_in_orders: dict[Model.AttributeFrequency, Sequence[int]],
@@ -1759,7 +1836,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """Select custom-frequency rows from declared reference metadata."""
         model = self.model
         selected: dict[Model.AttributeFrequency | str, set[int]] = {
-            frequency: {int(index) for index in order} for frequency, order in built_in_orders.items()
+            frequency: {int(index) for index in order if int(index) >= 0}
+            for frequency, order in built_in_orders.items()
+        }
+        local_positions: dict[Model.AttributeFrequency | str, dict[int, int]] = {
+            frequency: {int(index): local for local, index in enumerate(order) if int(index) >= 0}
+            for frequency, order in built_in_orders.items()
         }
         for frequency, count in model.custom_frequency_counts.items():
             selected[frequency] = set(range(int(count)))
@@ -1769,35 +1851,15 @@ class SolverCoupled(SolverBase, CouplingInterface):
             if isinstance(attribute.frequency, str):
                 projections_by_frequency.setdefault(attribute.frequency, []).append(attribute)
 
-        reference_values: dict[str, list[tuple[object, np.ndarray]]] = {}
+        reference_values: dict[str, list[tuple[object, np.ndarray, np.ndarray | None]]] = {}
         for frequency, attributes in projections_by_frequency.items():
             source_count = int(model.custom_frequency_counts[frequency])
             for attribute in attributes:
                 if attribute.references is None:
                     continue
-                value = self._model_attribute_value(attribute.name)
-                if value is None:
-                    if source_count:
-                        raise ValueError(
-                            f"Cannot compact reference attribute {attribute.name!r}: registered value is missing"
-                        )
+                host = self._custom_attribute_host_array(attribute.name, frequency, source_count)
+                if host is None:
                     continue
-                if isinstance(value, wp.array):
-                    host = value.numpy()
-                elif isinstance(value, np.ndarray):
-                    host = value
-                elif isinstance(value, list):
-                    host = np.asarray(value)
-                else:
-                    raise ValueError(
-                        f"Cannot compact reference attribute {attribute.name!r}: expected an indexed container, "
-                        f"got {type(value).__name__}"
-                    )
-                if host.shape[0] != source_count:
-                    raise ValueError(
-                        f"Cannot compact reference attribute {attribute.name!r}: expected {source_count} rows for "
-                        f"frequency {frequency!r}, got {host.shape[0]}"
-                    )
                 if attribute.references not in selected:
                     raise ValueError(
                         f"Cannot compact reference attribute {attribute.name!r}: unknown reference frequency "
@@ -1805,57 +1867,88 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     )
                 if attribute.references == model.AttributeFrequency.WORLD:
                     continue
-                reference_values.setdefault(frequency, []).append((attribute.references, host))
+                count_name = self._custom_slice_count_name(attribute)
+                counts = (
+                    None
+                    if count_name is None
+                    else self._custom_attribute_host_array(count_name, frequency, source_count)
+                )
+                reference_values.setdefault(frequency, []).append((attribute.references, host, counts))
 
-        changed = True
-        while changed:
-            changed = False
-            for frequency, references in reference_values.items():
-                rows = selected[frequency]
-                retained = set(rows)
-                for row in rows:
-                    for target_frequency, values in references:
-                        for raw_reference in np.asarray(values[row]).reshape(-1):
-                            reference = int(raw_reference)
-                            if reference >= 0 and reference not in selected.get(target_frequency, set()):
-                                retained.discard(row)
+        while True:
+            changed = True
+            while changed:
+                changed = False
+                for frequency, references in reference_values.items():
+                    rows = selected[frequency]
+                    retained = set(rows)
+                    for row in rows:
+                        for target_frequency, values, counts in references:
+                            target_rows = selected.get(target_frequency, set())
+                            if counts is not None:
+                                start = int(np.asarray(values[row]).reshape(-1)[0])
+                                length = int(np.asarray(counts[row]).reshape(-1)[0])
+                                target_pos = local_positions.get(target_frequency)
+                                if length < 0:
+                                    retained.discard(row)
+                                elif length > 0:
+                                    if start < 0 or any(ref not in target_rows for ref in range(start, start + length)):
+                                        retained.discard(row)
+                                    elif target_pos is not None:
+                                        base_local = target_pos[start]
+                                        if any(
+                                            target_pos[start + offset] != base_local + offset
+                                            for offset in range(1, length)
+                                        ):
+                                            retained.discard(row)
+                            else:
+                                for raw_reference in np.asarray(values[row]).reshape(-1):
+                                    reference = int(raw_reference)
+                                    if reference >= 0 and reference not in target_rows:
+                                        retained.discard(row)
+                                        break
+                            if row not in retained:
                                 break
-                        if row not in retained:
-                            break
-                if retained != rows:
-                    selected[frequency] = retained
-                    changed = True
+                    if retained != rows:
+                        selected[frequency] = retained
+                        changed = True
 
-        orders: dict[str, list[int]] = {}
-        for frequency, count in model.custom_frequency_counts.items():
-            rows = selected[frequency]
-            world = None
-            # Order by the declared world attribute ``<frequency>_world`` before other world references.
-            owner_name = f"{frequency}_world"
-            for attribute in sorted(
-                projections_by_frequency.get(frequency, ()), key=lambda attribute: attribute.name != owner_name
-            ):
-                if attribute.references != model.AttributeFrequency.WORLD:
-                    continue
-                value = self._model_attribute_value(attribute.name)
-                if isinstance(value, wp.array):
-                    world = value
-                    break
-            if world is None or len(rows) == int(count):
-                orders[frequency] = sorted(rows)
-                continue
-            ordered = self._ordered_world_subset(
-                rows,
-                world,
-                self._world_start_array(world, int(count)),
-                int(count),
-                frequency,
-                allow_global=True,
-            )
-            if ordered is None:
-                return None
-            orders[frequency] = ordered
-        return orders
+            orders: dict[str, list[int]] = {}
+            reordered_custom = False
+            for frequency, count in model.custom_frequency_counts.items():
+                rows = selected[frequency]
+                world = None
+                # Order by the declared world attribute ``<frequency>_world`` before other world references.
+                owner_name = f"{frequency}_world"
+                for attribute in sorted(
+                    projections_by_frequency.get(frequency, ()), key=lambda attribute: attribute.name != owner_name
+                ):
+                    if attribute.references != model.AttributeFrequency.WORLD:
+                        continue
+                    value = self._model_attribute_value(attribute.name)
+                    if isinstance(value, wp.array):
+                        world = value
+                        break
+                if world is None or len(rows) == int(count):
+                    ordered = sorted(rows)
+                else:
+                    ordered = self._ordered_world_subset(
+                        rows,
+                        world,
+                        self._world_start_array(world, int(count)),
+                        int(count),
+                        frequency,
+                        allow_global=True,
+                    )
+                    if ordered is None:
+                        return None
+                orders[frequency] = ordered
+                new_pos = {int(index): local for local, index in enumerate(ordered)}
+                if local_positions.get(frequency) != new_pos:
+                    local_positions[frequency] = new_pos
+                    reordered_custom = True
+            if not reordered_custom:
+                return orders
 
     def _model_attribute_value(self, full_name: str):
         """Return a finalized model attribute from its full descriptor name."""
@@ -2169,7 +2262,30 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         f"Cannot compact model attribute {full_name!r}: no projection for reference frequency "
                         f"{attribute.references!r}"
                     )
-                if attribute.compaction_policy in {"end", "range_start"}:
+                slice_count_name = self._custom_slice_count_name(attribute)
+                if slice_count_name is not None:
+                    count_value = self._model_attribute_value(slice_count_name)
+                    selected_counts = (
+                        None
+                        if count_value is None
+                        else self._select_attribute_value(
+                            count_value,
+                            indices,
+                            preserve_empty_sentinel=has_empty_sentinel,
+                        )
+                    )
+                    if selected_counts is None:
+                        raise ValueError(
+                            f"Cannot compact model attribute {full_name!r}: companion count {slice_count_name!r} "
+                            f"cannot be projected with indices {indices!r}"
+                        )
+                    selected = self._remap_compact_custom_slice_value(
+                        selected,
+                        selected_counts,
+                        reference_projection,
+                        full_name,
+                    )
+                elif attribute.compaction_policy in {"end", "range_start"}:
                     selected = self._remap_compact_boundary_value(selected, reference_projection, full_name)
                 else:
                     selected = self._remap_compact_reference_value(
@@ -2592,6 +2708,60 @@ class SolverCoupled(SolverBase, CouplingInterface):
             return remap_array(value)
         if isinstance(value, list):
             return remap_array(np.asarray(value)).tolist()
+        return value
+
+    def _remap_compact_custom_slice_value(
+        self,
+        value,
+        counts,
+        projection: _CompactIndexProjection,
+        attribute_name: str,
+    ):
+        """Remap nonempty custom ``*_adr`` slice starts by element index and empty slices by insertion boundary."""
+        if len(value) == 0:
+            return value
+        starts_host = value.numpy() if isinstance(value, wp.array) else np.asarray(value)
+        counts_host = counts.numpy() if isinstance(counts, wp.array) else np.asarray(counts)
+        source_count = len(projection.global_to_local)
+        inverse = np.asarray(projection.global_to_local, dtype=np.int64)
+        retained_globals = np.sort(
+            np.asarray([index for index in projection.local_to_global if index >= 0], dtype=np.int64)
+        )
+        remapped = np.empty(len(starts_host), dtype=np.int64)
+        for row, (raw_start, raw_length) in enumerate(zip(starts_host, counts_host, strict=True)):
+            start = int(raw_start)
+            length = int(raw_length)
+            if length > 0:
+                if start < 0 or start + length > source_count:
+                    raise ValueError(
+                        f"Cannot compact slice attribute {attribute_name!r}: slice [{start}, {start + length}) "
+                        f"exceeds source count {source_count}"
+                    )
+                local_start = int(inverse[start])
+                if local_start < 0 or any(
+                    int(inverse[start + offset]) != local_start + offset for offset in range(1, length)
+                ):
+                    raise ValueError(
+                        f"Cannot compact slice attribute {attribute_name!r}: slice [{start}, {start + length}) "
+                        "does not map to a contiguous compact range"
+                    )
+                remapped[row] = local_start
+            elif length == 0:
+                if start < 0 or start > source_count:
+                    raise ValueError(
+                        f"Cannot compact slice attribute {attribute_name!r}: empty slice boundary {start} "
+                        f"must be within [0, {source_count}]"
+                    )
+                remapped[row] = int(np.searchsorted(retained_globals, start, side="left"))
+            else:
+                raise ValueError(f"Cannot compact slice attribute {attribute_name!r}: negative slice count {length}")
+
+        if isinstance(value, wp.array):
+            return wp.array(remapped, dtype=value.dtype, device=value.device)
+        if isinstance(value, np.ndarray):
+            return remapped.astype(value.dtype, copy=False)
+        if isinstance(value, list):
+            return remapped.tolist()
         return value
 
     def _remap_compact_boundary_value(
