@@ -1140,16 +1140,30 @@ def _build_sparse_bilateral_pairs(path: SparseSCCPath, problem: DualProblem) -> 
     joint_counts = problem.data.njc.numpy().tolist()
     body_offsets = path.model.info.bodies_offset.numpy().tolist()
 
+    world_count = len(counts)
+    reuse_layout = False
+    if world_count > 1 and counts[0] > 0:
+        count = counts[0]
+        first_coords = coords[starts[0] : starts[0] + count]
+        # Compare slices in storage order to preserve the order of contributions
+        # to each entry. Check one world at a time to bound temporary memory.
+        reuse_layout = all(
+            counts[wid] == count
+            and joint_counts[wid] == joint_counts[0]
+            and np.array_equal(coords[starts[wid] : starts[wid] + count], first_coords)
+            for wid in range(1, world_count)
+        )
+
     pair_wid: list[int] = []
     pair_row: list[int] = []
     pair_col: list[int] = []
     pair_bid: list[int] = []
     pair_i: list[int] = []
     pair_j: list[int] = []
-    for wid, count in enumerate(counts):
+    for wid in range(1 if reuse_layout else world_count):
         start = starts[wid]
         njc = joint_counts[wid]
-        world_coords = coords[start : start + count].tolist()
+        world_coords = coords[start : start + counts[wid]].tolist()
         blocks_by_body: dict[int, list[tuple[int, int]]] = {}
         for local_block, (row, body_col) in enumerate(world_coords):
             if row < njc:
@@ -1170,6 +1184,28 @@ def _build_sparse_bilateral_pairs(path: SparseSCCPath, problem: DualProblem) -> 
                     pair_j.append(nzb_j)
 
     pairs, entry_starts = group_bilateral_pairs((pair_wid, pair_row, pair_col, pair_bid, pair_i, pair_j))
+    if reuse_layout:
+        # Grouping already orders entries within a world. Expand in world order,
+        # translating the first world's absolute body and block indices.
+        worlds = np.arange(world_count, dtype=np.int32)
+        body_delta = np.asarray(body_offsets[:world_count], dtype=np.int32) - body_offsets[0]
+        block_delta = np.asarray(starts[:world_count], dtype=np.int32) - starts[0]
+        _, rows, cols, bodies, blocks_i, blocks_j = (np.asarray(values, dtype=np.int32) for values in pairs)
+        pair_count = rows.size
+        pairs = (
+            np.repeat(worlds, pair_count),
+            np.tile(rows, world_count),
+            np.tile(cols, world_count),
+            (body_delta[:, None] + bodies).ravel(),
+            (block_delta[:, None] + blocks_i).ravel(),
+            (block_delta[:, None] + blocks_j).ravel(),
+        )
+        world_pair_starts = worlds * pair_count
+        entry_starts = np.append(
+            (world_pair_starts[:, None] + np.asarray(entry_starts[:-1], dtype=np.int32)).ravel(),
+            np.int32(world_count * pair_count),
+        )
+
     path.bilateral_nzb_pairs = tuple(wp.array(values, dtype=int32, device=path.device) for values in pairs)
     path.bilateral_entry_starts = wp.array(entry_starts, dtype=int32, device=path.device)
 
