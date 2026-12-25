@@ -3459,6 +3459,28 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         self.assertEqual(builder.custom_attributes["test:default_body"].values, {0: 0})
         self.assertEqual(builder.custom_attributes["test:default_body"].default, body_a)
 
+    def test_collapse_declared_world_loop_to_articulation_root(self):
+        """Remap a declared world loop through the fixed mount that places its child."""
+        builder = ModelBuilder()
+        self._add_link_frequency(builder, loop_joint_resolver=lambda b: b.custom_attributes["test:link_joint"].values)
+        # Visit the support before the base if the loop is mistaken for a tree joint.
+        support = builder.add_link(label="support", mass=1.0)
+        base = builder.add_link(label="base", mass=1.0)
+        link = builder.add_link(label="link", mass=1.0)
+        builder.add_articulation([builder.add_joint_free(base), builder.add_joint_revolute(support, link)])
+        offset = wp.transform((0.0, 0.0, 0.2), wp.quat_identity())
+        builder.add_joint_fixed(base, support, parent_xform=offset)
+        grip = builder.add_joint_ball(-1, support, label="grip")
+        builder.add_custom_values(**{"test:link_joint": grip})
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_label, ["base", "link"])
+        grip = builder.custom_attributes["test:link_joint"].values[0]
+        self.assertEqual(builder.joint_label[grip], "grip")
+        self.assertEqual(builder.joint_child[grip], 0)
+        np.testing.assert_allclose(builder.joint_X_c[grip], offset, atol=1e-6)
+
     def test_custom_attribute_loop_joint_resolver(self):
         """Declared loop joints are not reported as loops that collapsing opens."""
 
