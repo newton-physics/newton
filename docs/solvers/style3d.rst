@@ -193,6 +193,34 @@ accepts the correction when it reduces the preconditioned residual norm.
 Finite contact stiffness permits penetration. Tune the contact material
 separately from ``affine_rigidity_ratio``.
 
+Cloth self-contact friction
+---------------------------
+
+To resist sliding between cloth layers, set a positive self-contact
+coefficient independently of shape materials and :attr:`~newton.Model.soft_contact_mu`.
+For example, configure an existing solver before its next step::
+
+   solver.config.self_contact_friction_mu = 0.35
+   solver.config.self_contact_friction_epsilon = 0.01
+   solver.config.suppress_self_friction_during_untangling = True
+
+The default coefficient of zero disables self-friction and skips its buffer
+allocations. A positive coefficient couples all four contact vertices in PCG.
+These settings are independent of USD material authoring.
+
+For vertex-triangle and edge-edge contacts, friction opposes the relative
+tangential displacement over the current step. Its magnitude increases
+linearly with slip speed up to ``self_contact_friction_epsilon`` (default
+0.01 m/s), then stays at the coefficient times the normal penalty load.
+Each nonlinear iteration updates the load and slip. PCG holds the resulting
+tangential stiffness fixed. The solver retains no static friction history
+between steps.
+
+By default, friction remains active during untangling. Enabling suppression
+skips vertex-triangle friction on the intersected triangle and edge-edge
+friction on either participating edge that pierces a triangle. The normal
+penalties and edge-face untangling forces remain active.
+
 .. _style3d-contact-forces:
 
 Contact force observables

@@ -9,6 +9,20 @@ from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_con
 
 
 @wp.func
+def _self_friction(
+    normal: wp.vec3,
+    normal_load: float,
+    displacement: wp.vec3,
+    mu: float,
+    eps_u: float,
+) -> tuple[wp.vec3, wp.mat33, float]:
+    slip = displacement - normal * wp.dot(normal, displacement)
+    # Freeze the secant gain during PCG, including the finite slope at zero slip.
+    gain = mu * normal_load / wp.max(wp.length(slip), eps_u)
+    return -gain * slip, gain * (wp.identity(3, float) - wp.outer(normal, normal)), gain
+
+
+@wp.func
 def triangle_normal(A: wp.vec3, B: wp.vec3, C: wp.vec3):
     n = wp.cross(B - A, C - A)
     ln = wp.length(n)
@@ -131,9 +145,15 @@ def handle_vertex_triangle_contacts_kernel(
     tri_indices: wp.array2d[int],
     broad_phase_vf: wp.array2d[int],
     static_diags: wp.array[float],
+    pos_prev: wp.array[wp.vec3],
+    mu: float,
+    eps_u: float,
+    untangling_faces: wp.array[int],
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    friction_normals: wp.array2d[wp.vec3],
+    friction_params: wp.array2d[wp.vec3],
 ):
     vid = wp.tid()
 
@@ -145,6 +165,8 @@ def handle_vertex_triangle_contacts_kernel(
 
     count = broad_phase_vf[0, vid]
     for i in range(count):
+        if friction_params:
+            friction_params[i, vid] = wp.vec3(0.0)
         fid = broad_phase_vf[i + 1, vid]
         face = wp.vec3i(tri_indices[fid, 0], tri_indices[fid, 1], tri_indices[fid, 2])
         x1 = pos[face[0]]
@@ -165,6 +187,19 @@ def handle_vertex_triangle_contacts_kernel(
 
         force = stiff * tri_normal * (thickness - wp.abs(dist)) * wp.sign(dist)
         hess = stiff * wp.outer(tri_normal, tri_normal)
+
+        if mu > 0.0 and (not untangling_faces or untangling_faces[fid] == 0):
+            displacement = (
+                (x0 - pos_prev[vid])
+                - bary_coord[0] * (x1 - pos_prev[face[0]])
+                - bary_coord[1] * (x2 - pos_prev[face[1]])
+                - bary_coord[2] * (x3 - pos_prev[face[2]])
+            )
+            friction, Ht, gain = _self_friction(tri_normal, wp.length(force), displacement, mu, eps_u)
+            force += friction
+            hess += Ht
+            friction_normals[i, vid] = tri_normal
+            friction_params[i, vid] = wp.vec3(bary_coord[0], bary_coord[1], gain)
 
         force0 += force
         wp.atomic_add(forces, face[0], -force * bary_coord[0])
@@ -190,11 +225,18 @@ def handle_edge_edge_contacts_kernel(
     edge_indices: wp.array2d[int],
     broad_phase_ee: wp.array2d[int],
     static_diags: wp.array[float],
+    pos_prev: wp.array[wp.vec3],
+    mu: float,
+    eps_u: float,
+    untangling_edges: wp.array[int],
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    friction_normals: wp.array2d[wp.vec3],
+    friction_params: wp.array2d[wp.vec3],
 ):
     eid = wp.tid()
+    column = pos.shape[0] + eid
     edge0 = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
     x0 = pos[edge0[0]]
     x1 = pos[edge0[1]]
@@ -209,6 +251,8 @@ def handle_edge_edge_contacts_kernel(
 
     count = broad_phase_ee[0, eid]
     for i in range(count):
+        if friction_params:
+            friction_params[i, column] = wp.vec3(0.0)
         idx = broad_phase_ee[i + 1, eid]
         edge1 = wp.vec4i(edge_indices[idx, 2], edge_indices[idx, 3], edge_indices[idx, 0], edge_indices[idx, 1])
         x2, x3 = pos[edge1[0]], pos[edge1[1]]
@@ -245,6 +289,16 @@ def handle_edge_edge_contacts_kernel(
             force = stiff * dir * (limited_thickness - dist)
             hess = stiff * wp.outer(dir, dir)
 
+            if mu > 0.0 and (not untangling_edges or (untangling_edges[eid] == 0 and untangling_edges[idx] == 0)):
+                displacement = wp.lerp(x0 - pos_prev[edge0[0]], x1 - pos_prev[edge0[1]], s) - wp.lerp(
+                    x2 - pos_prev[edge1[0]], x3 - pos_prev[edge1[1]], t
+                )
+                friction, Ht, gain = _self_friction(dir, stiff * (limited_thickness - dist), displacement, mu, eps_u)
+                force += friction
+                hess += Ht
+                friction_normals[i, column] = dir
+                friction_params[i, column] = wp.vec3(s, t, gain)
+
             force0 += force * (1.0 - s)
             force1 += force * s
             wp.atomic_add(forces, edge1[0], -force * (1.0 - t))
@@ -261,6 +315,67 @@ def handle_edge_edge_contacts_kernel(
         wp.atomic_add(forces, edge0[1], force1)
         wp.atomic_add(hessian_diags, edge0[0], hess0)
         wp.atomic_add(hessian_diags, edge0[1], hess1)
+
+
+@wp.kernel(module="unique")
+def self_friction_multiply_kernel(
+    friction_normals: wp.array2d[wp.vec3],
+    friction_params: wp.array2d[wp.vec3],
+    broad_phase_vf: wp.array2d[int],
+    broad_phase_ee: wp.array2d[int],
+    tri_indices: wp.array2d[int],
+    edge_indices: wp.array2d[int],
+    x: wp.array[wp.vec3],
+    Hx: wp.array[wp.vec3],
+):
+    """Add the off-diagonal tangential blocks for vertex-triangle and edge-edge contacts."""
+    column = wp.tid()
+    eid = column - x.shape[0]
+    count = int(0)
+    if eid < 0:
+        if broad_phase_vf:
+            count = broad_phase_vf[0, column]
+    elif broad_phase_ee:
+        count = broad_phase_ee[0, eid]
+
+    # Every candidate in this column shares the source vertex or edge.
+    source0 = wp.vec3(0.0)
+    source1 = wp.vec3(0.0)
+    ids = wp.vec4i(-1)
+    for i in range(count):
+        params = friction_params[i, column]
+        gain = params[2]
+        if gain == 0.0:
+            continue
+        normal = friction_normals[i, column]
+        s, t = params[0], params[1]
+        if eid < 0:
+            fid = broad_phase_vf[i + 1, column]
+            ids = wp.vec4i(column, tri_indices[fid, 0], tri_indices[fid, 1], tri_indices[fid, 2])
+            weights = wp.vec4(1.0, -s, -t, -(1.0 - s - t))
+        else:
+            other = broad_phase_ee[i + 1, eid]
+            ids = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[other, 2], edge_indices[other, 3])
+            weights = wp.vec4(1.0 - s, s, -(1.0 - t), -t)
+
+        dx = wp.vec3(0.0)
+        for j in range(4):
+            dx += weights[j] * x[ids[j]]
+        for j in range(4):
+            # The diagonal blocks already enter both the product and the Jacobi preconditioner.
+            delta = dx - weights[j] * x[ids[j]]
+            product = weights[j] * gain * (delta - normal * wp.dot(normal, delta))
+            if wp.static(j == 0):
+                source0 += product
+            elif j == 1 and eid >= 0:
+                source1 += product
+            else:
+                wp.atomic_add(Hx, ids[j], product)
+
+    if ids[0] >= 0:
+        wp.atomic_add(Hx, ids[0], source0)
+        if eid >= 0:
+            wp.atomic_add(Hx, ids[1], source1)
 
 
 @wp.func
@@ -292,6 +407,8 @@ def solve_untangling_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    untangling_faces: wp.array[int],
+    untangling_edges: wp.array[int],
 ):
     eid = wp.tid()
     edge = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
@@ -367,6 +484,8 @@ def solve_untangling_kernel(
         if wp.length(G) < 1.0e-12:
             continue
         G = wp.normalize(G)
+        if untangling_faces:
+            wp.atomic_max(untangling_faces, fid, 1)
 
         # Can be precomputed
         stiff_1 = (static_diags[face[0]] + static_diags[face[1]] + static_diags[face[2]]) / 3.0
@@ -393,6 +512,8 @@ def solve_untangling_kernel(
         is_collided = 1
 
     if is_collided != 0:
+        if untangling_edges:
+            untangling_edges[eid] = 1
         wp.atomic_add(forces, edge[0], force0)
         wp.atomic_add(forces, edge[1], force1)
         wp.atomic_add(hessian_diags, edge[0], hess0)

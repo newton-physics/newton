@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from enum import IntFlag
@@ -225,6 +226,22 @@ class SolverStyle3D(SolverBase):
 
         enable_mouse_dragging: bool = False
         """Whether to enable the mouse-dragging kernel."""
+
+        self_contact_friction_mu: float = 0.0
+        """Nonnegative Coulomb coefficient for cloth self-contact. Zero disables self-friction."""
+
+        self_contact_friction_epsilon: float = 1.0e-2
+        """Positive tangential smoothing speed [m/s] for regularized sliding friction."""
+
+        suppress_self_friction_during_untangling: bool = False
+        """Skip friction on faces and edges with active edge-face untangling constraints."""
+
+        def _validate_self_friction(self) -> None:
+            """Raise ValueError for invalid parameters at construction or before stepping."""
+            if not math.isfinite(self.self_contact_friction_mu) or self.self_contact_friction_mu < 0.0:
+                raise ValueError("Config.self_contact_friction_mu must be finite and nonnegative.")
+            if not math.isfinite(self.self_contact_friction_epsilon) or self.self_contact_friction_epsilon <= 0.0:
+                raise ValueError("Config.self_contact_friction_epsilon must be finite and positive.")
 
     config: Config
     """Live solver options, retained by reference when supplied at construction.
@@ -512,6 +529,7 @@ class SolverStyle3D(SolverBase):
                 stacklevel=2,
             )
 
+        config._validate_self_friction()
         if int(dynamics) & ~int(SolverStyle3D.Dynamics.ALL):
             raise ValueError(f"Unsupported dynamics flags: {dynamics!r}.")
 
@@ -616,6 +634,7 @@ class SolverStyle3D(SolverBase):
                 input nor output state is modified in this case.
         """
         self._apply_module_options()
+        self.config._validate_self_friction()
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
         # Reject incompatible contacts before validate_observables records their layout.
@@ -634,6 +653,11 @@ class SolverStyle3D(SolverBase):
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
         if self.collision is not None:
+            self.collision.configure_self_friction(
+                self.config.self_contact_friction_mu,
+                self.config.self_contact_friction_epsilon,
+                self.config.suppress_self_friction_during_untangling,
+            )
             self.collision.frame_begin(particle_q, particle_qd, dt)
 
         wp.launch(
@@ -1071,6 +1095,7 @@ class SolverStyle3D(SolverBase):
             collision_kernels.handle_vertex_triangle_contacts_kernel,
             collision_kernels.handle_edge_edge_contacts_kernel,
             collision_kernels.solve_untangling_kernel,
+            collision_kernels.self_friction_multiply_kernel,
         ):
             self._set_module_options(
                 {
