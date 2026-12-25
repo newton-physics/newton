@@ -220,11 +220,17 @@ def solve_tendon_stretch(
 
     derr = 0.0
     denom = 0.0
+    linear = wp.vec3(0.0)
+    angular = wp.vec3(0.0)
     if body_l == body_r:
         # A shared body has one velocity, so combine its endpoint Jacobians before
         # forming the effective mass instead of treating it as two independent bodies.
-        linear = linear_l + linear_r
-        angular = angular_l + angular_r
+        # Rigid motion cannot change the span between two anchors or pinholes, so keep
+        # those Jacobians exactly zero: a rounding residual would leave a tiny
+        # denominator and a huge impulse.
+        if guide_type_l == int(TendonGuideType.ROLLER) or guide_type_r == int(TendonGuideType.ROLLER):
+            linear = linear_l + linear_r
+            angular = angular_l + angular_r
         derr = wp.dot(linear, vel_l) + wp.dot(angular, omega_l)
         rot_ang = wp.quat_rotate_inv(rot_l, angular)
         denom = wp.length_sq(linear) * m_inv_l + wp.dot(rot_ang, I_inv_l * rot_ang)
@@ -259,6 +265,11 @@ def solve_tendon_stretch(
         linear_denom = (dt + compliance * tangent) * denom + compliance / dt
     if linear_denom > 0.0:
         d_lambda = d_lambda / linear_denom
+    else:
+        # A rigid span with zero effective mass (immovable endpoints, or both
+        # anchors or pinholes on one body) cannot correct its length, so it must
+        # not accumulate an impulse across iterations.
+        d_lambda = 0.0
 
     d_lambda = d_lambda * relaxation
 
@@ -269,23 +280,14 @@ def solve_tendon_stretch(
     seg_delta_lambda[seg] = d_lambda
 
     # apply positional corrections
-    lin_delta_l = linear_l * d_lambda
-    ang_delta_l = angular_l * d_lambda
-    lin_delta_r = linear_r * d_lambda
-    ang_delta_r = angular_r * d_lambda
-
     if body_l == body_r:
         if body_l >= 0:
-            wp.atomic_add(
-                body_deltas,
-                body_l,
-                wp.spatial_vector(lin_delta_l + lin_delta_r, ang_delta_l + ang_delta_r),
-            )
+            wp.atomic_add(body_deltas, body_l, wp.spatial_vector(linear * d_lambda, angular * d_lambda))
     else:
         if body_l >= 0:
-            wp.atomic_add(body_deltas, body_l, wp.spatial_vector(lin_delta_l, ang_delta_l))
+            wp.atomic_add(body_deltas, body_l, wp.spatial_vector(linear_l * d_lambda, angular_l * d_lambda))
         if body_r >= 0:
-            wp.atomic_add(body_deltas, body_r, wp.spatial_vector(lin_delta_r, ang_delta_r))
+            wp.atomic_add(body_deltas, body_r, wp.spatial_vector(linear_r * d_lambda, angular_r * d_lambda))
 
 
 @wp.kernel
