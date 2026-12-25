@@ -1131,6 +1131,29 @@ def solve_body_joints(
             lin_delta_c += linear_c * (d_lambda * linear_relaxation)
             ang_delta_c += angular_c * (d_lambda * angular_relaxation)
 
+    elif lin_axis_count == 0:
+        err_vec = x_c - x_p
+        if wp.length_sq(err_vec) > 1e-18:
+            r_p = x_p - world_com_p
+            r_c = x_c - world_com_c
+            p = compute_anchor_block_correction(
+                err_vec,
+                pose_p,
+                pose_c,
+                m_inv_p,
+                m_inv_c,
+                I_inv_p,
+                I_inv_c,
+                r_p,
+                r_c,
+                linear_compliance,
+                dt,
+            )
+            lin_delta_p -= p * linear_relaxation
+            ang_delta_p -= wp.cross(r_p, p) * angular_relaxation
+            lin_delta_c += p * linear_relaxation
+            ang_delta_c += wp.cross(r_c, p) * angular_relaxation
+
     else:
         # compute joint target, stiffness, damping
         axis_limits = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1777,6 +1800,65 @@ def compute_contact_constraint_delta(
         delta_lambda /= dt * denom
 
     return delta_lambda * relaxation
+
+
+@wp.func
+def compute_anchor_block_correction(
+    err: wp.vec3,
+    tf_a: wp.transform,
+    tf_b: wp.transform,
+    m_inv_a: float,
+    m_inv_b: float,
+    I_inv_a: wp.mat33,
+    I_inv_b: wp.mat33,
+    r_a: wp.vec3,
+    r_b: wp.vec3,
+    compliance: float,
+    dt: float,
+) -> wp.vec3:
+    """Solve the coupled 3x3 linear anchor system for a locked joint."""
+    if dt <= 0.0:
+        return wp.vec3(0.0)
+
+    inv_m = m_inv_a + m_inv_b + compliance / (dt * dt)
+    K = wp.mat33(
+        inv_m,
+        0.0,
+        0.0,
+        0.0,
+        inv_m,
+        0.0,
+        0.0,
+        0.0,
+        inv_m,
+    )
+
+    if I_inv_a[0, 0] + I_inv_a[1, 1] + I_inv_a[2, 2] > 0.0:
+        R_a = wp.quat_to_matrix(wp.transform_get_rotation(tf_a))
+        I_inv_a_w = R_a * I_inv_a * wp.transpose(R_a)
+        rx_a = wp.skew(r_a)
+        K = K - rx_a * I_inv_a_w * rx_a
+
+    if I_inv_b[0, 0] + I_inv_b[1, 1] + I_inv_b[2, 2] > 0.0:
+        R_b = wp.quat_to_matrix(wp.transform_get_rotation(tf_b))
+        I_inv_b_w = R_b * I_inv_b * wp.transpose(R_b)
+        rx_b = wp.skew(r_b)
+        K = K - rx_b * I_inv_b_w * rx_b
+
+    trace = K[0, 0] + K[1, 1] + K[2, 2]
+    if trace <= 0.0:
+        return wp.vec3(0.0)
+
+    inv_trace = 1.0 / trace
+    K_norm = K * inv_trace
+    if wp.determinant(K_norm) > 1e-12:
+        return -(wp.inverse(K_norm) * err) * (inv_trace / dt)
+
+    # Ill-conditioned K: solve a Tikhonov-regularized coupled system instead of falling back to
+    # per-axis diagonal updates, which can amplify the anchor error for strongly anisotropic K.
+    reg = 1.0e-6
+    K_reg = K_norm + wp.mat33(reg, 0.0, 0.0, 0.0, reg, 0.0, 0.0, 0.0, reg)
+    return -(wp.inverse(K_reg) * err) * (inv_trace / dt)
 
 
 @wp.func
