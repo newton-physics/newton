@@ -3058,9 +3058,55 @@ def test_affine_body_state_conversion(test, device):
                 np.testing.assert_allclose(actual[4 * i : 4 * i + 4], expected, atol=2e-6)
 
 
+def test_bend_force_is_translation_invariant(test, device):
+    """The bending force on a curved stencil does not change when it is translated far away (#6202)."""
+    # A bent edge stencil with sides of about 4 cm. Coordinates are multiples of 2**-8 m, so adding
+    # 1024 m keeps them exact in float32 and only the kernel arithmetic can differ.
+    local = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0390625, 0.0],
+            [0.03515625, 0.0234375, 0.0078125],
+            [-0.03515625, 0.015625, 0.01171875],
+        ],
+        dtype=np.float32,
+    )
+    edges = wp.array(np.array([[0, 1, 2, 3]], dtype=np.int32), dtype=wp.int32, device=device)
+    rest_area = wp.array(np.array([1.5e-3], dtype=np.float32), dtype=float, device=device)
+    cot = wp.array(np.array([[0.7, 0.5, 1.2, 0.9]], dtype=np.float32), dtype=wp.vec4, device=device)
+    properties = wp.array(np.array([[1.0e-3, 0.0]], dtype=np.float32), dtype=float, device=device)
+
+    def bend_forces(offset):
+        pos = wp.array(local + np.float32(offset), dtype=wp.vec3, device=device)
+        forces = wp.zeros(4, dtype=wp.vec3, device=device)
+        wp.launch(
+            style3d_kernels.eval_bend_kernel,
+            dim=1,
+            inputs=[pos, rest_area, cot, edges, properties],
+            outputs=[forces],
+            device=device,
+        )
+        return forces.numpy().astype(np.float64)
+
+    c = cot.numpy()[0].astype(np.float64)
+    weights = np.array([-c[0] - c[2], -c[1] - c[3], c[2] + c[3], c[0] + c[1]])
+    expected = -1.0e-3 * (3.0 / 1.5e-3) * np.outer(weights, weights @ local.astype(np.float64))
+    scale = np.abs(expected).max()
+    for offset in (0.0, 1.0, 1024.0):
+        forces = bend_forces(offset)
+        test.assertLess(np.abs(forces - expected).max() / scale, 1.0e-4, msg=f"offset {offset} m")
+        test.assertLess(np.abs(forces.sum(axis=0)).max() / scale, 1.0e-4, msg=f"net force at offset {offset} m")
+
+
 devices = get_test_devices()
 
 
+add_function_test(
+    TestSolverStyle3D,
+    "test_bend_force_is_translation_invariant",
+    test_bend_force_is_translation_invariant,
+    devices=devices,
+)
 add_function_test(
     TestSolverStyle3D,
     "test_deformable_contact_observables",
