@@ -564,6 +564,14 @@ def _positive_float(value: str) -> float:
     return result
 
 
+def _close_viewer_after_held_failure(viewer) -> None:
+    """Close ``viewer``, logging any error so it cannot mask the held check failure, which is the run's real result."""
+    try:
+        viewer.close()
+    except Exception:
+        logger.exception("Viewer cleanup failed after a held test check failure")
+
+
 def _throttle_render_fps(
     frame_start_time: float,
     render_fps: float | None,
@@ -642,6 +650,12 @@ def run(example, args):
 
     Test, headless, benchmark, and noninteractive runs propagate failures to
     the caller so automated jobs retain their normal failure exit status.
+    A test run in a window of a viewer that stops when the window closes
+    (``ViewerGL`` and ``ViewerRTX``) is the one exception for
+    ``test_post_step``: the first failed assertion is logged, the simulation
+    stops stepping and is marked paused so the failing state stays on screen,
+    and the assertion is raised after the window closes. ``test_final`` is
+    skipped in that case.
     """
     viewer = example.viewer
     example_class = type(example)
@@ -657,14 +671,18 @@ def run(example, args):
     if perform_test and not test_final:
         raise NotImplementedError("Examples must implement test_final() to run in test mode")
 
-    interactive = (
-        not perform_test
-        and not getattr(args, "headless", False)
+    windowed = (
+        not getattr(args, "headless", False)
         and not getattr(viewer, "_headless", False)
         and getattr(args, "benchmark", False) is False
         and not getattr(viewer, "benchmark", False)
         and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
     )
+    interactive = windowed and not perform_test
+    # A windowed test run keeps the first failed per-step check on screen instead of raising it, but only on
+    # viewers that stop when the window closes; ViewerViser only stops once close() is called.
+    hold_failure = windowed and test_post_step and getattr(viewer, "_stops_when_window_closes", False)
+    held_failure = None
     browser = _ExampleBrowser(viewer, args) if interactive else None
     _attach_example(viewer, example)
 
@@ -689,16 +707,37 @@ def run(example, args):
             continue
 
         try:
-            if viewer.should_step():
-                with wp.ScopedTimer("step", active=False):
-                    example.step()
-            if test_post_step:
-                example.test_post_step()
+            if held_failure is not None:
+                # The play and step buttons still work, but the loop no longer steps.
+                # Re-assert the pause each frame so the play/pause label matches the frozen state.
+                if hasattr(viewer, "_paused"):
+                    viewer._paused = True
+                if hasattr(viewer, "_step_requested"):
+                    viewer._step_requested = False
+            else:
+                if viewer.should_step():
+                    with wp.ScopedTimer("step", active=False):
+                        example.step()
+                try:
+                    if test_post_step:
+                        example.test_post_step()
+                except AssertionError as error:
+                    if not hold_failure:
+                        raise
+                    held_failure = error
+                    logger.error("Test check failed; the simulation is paused on the failing state", exc_info=True)
+                    if hasattr(viewer, "_paused"):
+                        viewer._paused = True
 
             with wp.ScopedTimer("render", active=False):
                 example.render()
         except (Exception, SystemExit) as error:
             if browser is None:
+                if held_failure is not None:
+                    # The held check failure is the run's real result, so a render error must not
+                    # replace it. The render error stays attached as __cause__.
+                    _close_viewer_after_held_failure(viewer)
+                    raise held_failure from error
                 # Test/benchmark failures must still propagate to the caller.
                 raise
             module_path = browser.current_module or example_class.__module__
@@ -706,6 +745,10 @@ def run(example, args):
             browser.report_error(error, module_path, phase="run")
 
         _throttle_render_fps(frame_start_time, render_fps)
+
+    if held_failure is not None:
+        _close_viewer_after_held_failure(viewer)
+        raise held_failure
 
     if perform_test:
         example.test_final()
