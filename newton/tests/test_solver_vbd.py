@@ -17,7 +17,14 @@ import warp as wp
 import newton
 from newton import NewtonDeprecationWarning
 from newton._src.core.types import MAXVAL
-from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData
+from newton._src.geometry.hashtable import hashtable_insert
+from newton._src.geometry.sdf_planar_recovery import (
+    MeshRecoveryContact,
+    MeshRecoveryData,
+    _pair_key,
+    _recovery_probe_limit,
+    allocate_mesh_recovery,
+)
 from newton._src.geometry.soft_contacts_mesh import _SoftContactFilterData
 from newton._src.geometry.tri_mesh_collision import build_tri_mesh_collision_info
 from newton._src.solvers.vbd import particle_vbd_kernels, rigid_vbd_kernels
@@ -50,9 +57,13 @@ from newton._src.solvers.vbd.rigid_vbd_kernels import (
     _compute_body_particle_contact_force,
     _contact_angular_conditioning_scales,
     _contact_angular_conditioning_scales_from_mobility,
+    _contact_damped_normal_response,
+    _contact_start_compression,
     _contact_tangent_conditioning_scale,
     _eval_body_particle_contact,
     _eval_soft_ef_contact,
+    _evaluate_contact_normal_row,
+    _evaluate_rigid_contact_for_body,
     _evaluate_rigid_soft_contact_force_norm,
     _joint_angular_rho_seed,
     _pack_tangent_metric,
@@ -70,7 +81,6 @@ from newton._src.solvers.vbd.rigid_vbd_kernels import (
     evaluate_body_particle_contact,
     evaluate_linear_constraint_force_hessian,
     evaluate_rigid_contact_angular_friction,
-    evaluate_rigid_contact_normal_sliding,
     init_body_body_contacts_alm,
     init_body_particle_contacts,
     place_dat_division_plane,
@@ -101,6 +111,112 @@ from newton.tests.unittest_utils import (
 devices = get_test_devices()
 cpu_devices = [device for device in devices if device.is_cpu]
 cuda_devices = [device for device in devices if device.is_cuda]
+
+
+@wp.func
+def evaluate_rigid_contact_normal_sliding(
+    body_a_index: int,
+    body_b_index: int,
+    body_q: wp.array[wp.transform],
+    body_q_prev: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    contact_point_a_local: wp.vec3,
+    contact_point_b_local: wp.vec3,
+    contact_surface_velocity: wp.vec3,
+    contact_offset_a_local: wp.vec3,
+    contact_offset_b_local: wp.vec3,
+    contact_normal: wp.vec3,
+    penetration_depth: float,
+    normal_solve_weight: float,
+    contact_material_ke: float,
+    contact_tangent_rho: wp.mat22,
+    contact_kd: float,
+    contact_lam: wp.vec3,
+    friction_mu: float,
+    dt: float,
+    friction_c0: wp.vec3,
+):
+    """Evaluate the body solve's normal row and both bodies' force/Hessian blocks for one contact."""
+    X_wa = body_q[body_a_index] if body_a_index >= 0 else wp.transform_identity()
+    body_a_com_local = body_com[body_a_index] if body_a_index >= 0 else wp.vec3(0.0)
+    X_wb = body_q[body_b_index] if body_b_index >= 0 else wp.transform_identity()
+    body_b_com_local = body_com[body_b_index] if body_b_index >= 0 else wp.vec3(0.0)
+
+    prev_a = contact_point_a_local
+    if body_a_index >= 0:
+        prev_a = wp.transform_point(body_q_prev[body_a_index], contact_point_a_local)
+    prev_b = contact_point_b_local
+    if body_b_index >= 0:
+        prev_b = wp.transform_point(body_q_prev[body_b_index], contact_point_b_local)
+    contact_margin = penetration_depth + wp.dot(
+        contact_normal,
+        wp.transform_point(X_wb, contact_point_b_local) - wp.transform_point(X_wa, contact_point_a_local),
+    )
+    lam_n = wp.dot(contact_lam, contact_normal)
+    normal_active, f_n, normal_primal_k = _evaluate_contact_normal_row(
+        _contact_start_compression(prev_a, prev_b, contact_normal, contact_margin),
+        0.0,
+        penetration_depth,
+        penetration_depth,
+        normal_solve_weight,
+        contact_material_ke,
+        contact_kd,
+        lam_n,
+        dt,
+    )
+    if not normal_active:
+        zero_vec = wp.vec3(0.0)
+        zero_mat = wp.mat33(0.0)
+        return (zero_vec, zero_vec, zero_mat, zero_mat, zero_mat, zero_vec, zero_vec, zero_mat, zero_mat, zero_mat)
+
+    force_a, torque_a, h_ll, h_al_a, h_aa_a = _evaluate_rigid_contact_for_body(
+        True,
+        body_a_index,
+        body_b_index,
+        body_q_prev,
+        body_a_com_local,
+        contact_point_a_local,
+        contact_point_b_local,
+        contact_surface_velocity,
+        contact_offset_a_local,
+        contact_offset_b_local,
+        contact_normal,
+        normal_primal_k,
+        f_n,
+        lam_n,
+        contact_lam,
+        contact_tangent_rho,
+        friction_mu,
+        dt,
+        friction_c0,
+        X_wa,
+        X_wb,
+    )
+    force_b, torque_b, _h_ll_b, h_al_b, h_aa_b = _evaluate_rigid_contact_for_body(
+        False,
+        body_a_index,
+        body_b_index,
+        body_q_prev,
+        body_b_com_local,
+        contact_point_a_local,
+        contact_point_b_local,
+        contact_surface_velocity,
+        contact_offset_a_local,
+        contact_offset_b_local,
+        contact_normal,
+        normal_primal_k,
+        f_n,
+        lam_n,
+        contact_lam,
+        contact_tangent_rho,
+        friction_mu,
+        dt,
+        friction_c0,
+        X_wa,
+        X_wb,
+    )
+
+    return force_a, torque_a, h_ll, h_al_a, h_aa_a, force_b, torque_b, h_ll, h_al_b, h_aa_b
 
 
 @wp.kernel
@@ -508,7 +624,6 @@ def _eval_compliant_sliding_contact_metric_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0, 0.0, 1.0),
         0.01,
-        0.01,
         100.0,
         1000.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -880,6 +995,8 @@ def _eval_contact_damping_kernel(
     damping_hessians[1] = body_particle_hessian_damped - body_particle_hessian_undamped
 
     # Rigid-rigid: body 0 is in contact with a static shape (body index -1).
+    # Seed the elastic force at the initial compression, never in free flight.
+    elastic_seed = normal * (100.0 * wp.max(rigid_depth + wp.dot(normal, relative_translation), 0.0))
     (
         _force_a_damped,
         _torque_a_damped,
@@ -904,12 +1021,11 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         normal,
         rigid_depth,
-        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
         20.0,
-        wp.vec3(0.0),
+        elastic_seed,
         0.0,
         dt,
         wp.vec3(0.0),
@@ -938,18 +1054,88 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         normal,
         rigid_depth,
-        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
         0.0,
-        wp.vec3(0.0),
+        elastic_seed,
         0.0,
         dt,
         wp.vec3(0.0),
     )
     damping_forces[2] = force_b_damped - force_b_undamped
     damping_hessians[2] = h_ll_b_damped - h_ll_b_undamped
+
+
+@wp.kernel
+def _eval_damped_normal_row_scale_kernel(
+    sweeps: int,
+    previous_q: wp.array[wp.transform],
+    out_large_rho: wp.array[wp.vec3],
+    out_stiff: wp.array[wp.vec2],
+    out_branch: wp.array[wp.vec2],
+    out_geometry: wp.array[wp.vec3],
+):
+    # Large rho: rho * increment would overflow float32 if formed directly.
+    f_big, e_big, m_big = _contact_damped_normal_response(1.0e8, 0.0, 1.0e5, 1.0e3, 1.0e32, 10.0, 0.01)
+    out_large_rho[0] = wp.vec3(f_big, e_big, m_big)
+
+    # Stiff-to-rho ratio ((ke + kd/dt) / rho > 2^24) with an overshot warm multiplier during unloading.
+    lam = float(1.0e5)
+    force = float(0.0)
+    for _step in range(sweeps):
+        force, lam, _metric = _contact_damped_normal_response(0.0, 1.0e-4, 2.0e8, 1.0e4, 10.0, lam, 0.01)
+    out_stiff[0] = wp.vec2(force, lam)
+
+    # An opening contact with a warm multiplier above its spring force: the loading branch ends at an opening
+    # increment of 2.5e-4 m, where the elastic force is 100 N. Evaluate 1e-5 m before and after.
+    _f0, e_loading, _m0 = _contact_damped_normal_response(7.6e-4, 1.0e-3, 1.0e5, 1.0e3, 4.0e5, 150.0, 0.01)
+    _f1, e_elastic, _m1 = _contact_damped_normal_response(7.4e-4, 1.0e-3, 1.0e5, 1.0e3, 4.0e5, 150.0, 0.01)
+    out_branch[0] = wp.vec2(e_loading, e_elastic)
+
+    # Exercise the actual geometric normal row. The first case combines a common translation
+    # with a small exact compression; the other two hold previous geometry and bias fixed.
+    for sample in range(3):
+        body_a = 0
+        point_a = wp.vec3(0.0, 0.0, -1.0)
+        point_b = wp.vec3(0.0, 0.0, -0.99902355670928955078125)
+        margin = 0.001953125
+        bias = 0.0
+        rho = 1.0e5
+        retained = 100.0
+        if sample > 0:
+            body_a = 2
+            compression = 0.000030517578125 if sample == 1 else 1.0
+            point_a = wp.vec3(0.0)
+            point_b = wp.vec3(0.0, 0.0, 0.25 - compression)
+            margin = 0.25
+            bias = 0.000000007450580596923828125
+            rho = 1.0
+            retained = 1.0
+        normal = wp.vec3(0.0, 0.0, 1.0)
+        raw = margin - wp.dot(normal, point_b - point_a)
+        penetration = raw - bias
+        _active, force, metric = _evaluate_contact_normal_row(
+            _contact_start_compression(
+                wp.transform_point(previous_q[body_a], wp.vec3(0.0)),
+                wp.transform_point(previous_q[body_a + 1], wp.vec3(0.0)),
+                normal,
+                margin,
+            ),
+            bias,
+            penetration,
+            raw,
+            rho,
+            1.0e5,
+            1.0e4,
+            retained,
+            1.0 / 60.0,
+        )
+        out_geometry[sample] = wp.vec3(force, metric, penetration)
+
+    # The spring is still open, but the damper has compressed by 0.25 m.
+    force, elastic, metric = _contact_damped_normal_response(-0.25, -0.5, 8.0, 2.0, 4.0, 0.0, 0.25)
+    out_geometry[3] = wp.vec3(force, elastic, metric)
 
 
 @wp.kernel
@@ -1214,7 +1400,6 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         contact_normal[sample],
         0.06,
-        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -1247,7 +1432,6 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         contact_normal[sample],
-        0.06,
         0.06,
         100.0,
         100.0,
@@ -1994,11 +2178,17 @@ def _angular_contact_friction_isolates_channels(test, device):
 
 
 def _rigid_contact_structural_support_conditions_tangent_rho(test, device):
-    """Verify step setup caps tangent rho with structural support, not D+S."""
+    """Verify step setup floors tangent rho with the structural support S, whatever the normal rho."""
+    # One dynamic body vs world. At the COM, D = inv_dt^2 / inv_mass = 100 and the tangent inertial A_t = D,
+    # so rho_t = max(A_t, S) = S = 150. The joint block holds the body with 150 in every direction
+    # (rho_n = D + 150 = 250), or leaves the contact normal free (rho_n = D = 100, below S).
+    for joint_ll, expected_normal_rho in ((np.eye(3) * 150.0, 250.0), (np.diag([150.0, 150.0, 0.0]), 100.0)):
+        with test.subTest(normal_rho=expected_normal_rho):
+            _check_structural_tangent_floor(test, device, joint_ll, expected_normal_rho)
+
+
+def _check_structural_tangent_floor(test, device, joint_ll, expected_normal_rho):
     with wp.ScopedDevice(device):
-        # One dynamic body vs world. At the COM, D = inv_dt^2 / inv_mass = 100.
-        # Normal rho adds structural: rho_n = D+S = 250. Tangent inertial A_t = D
-        # only, so the policy gives rho_t = max(A_t, min(rho_n, S)) = S = 150.
         normal_rho = wp.zeros(1, dtype=float, device=device)
         tangent_rho = wp.zeros(1, dtype=wp.mat22, device=device)
 
@@ -2022,6 +2212,12 @@ def _rigid_contact_structural_support_conditions_tangent_rho(test, device):
                 wp.zeros(1, dtype=wp.mat33, device=device),
                 wp.zeros(1, dtype=wp.vec3, device=device),
                 wp.array([150.0], dtype=float, device=device),
+                wp.array([joint_ll], dtype=wp.mat33, device=device),
+                wp.zeros(1, dtype=wp.mat33, device=device),
+                wp.zeros(1, dtype=wp.mat33, device=device),
+                0,
+                wp.zeros(1, dtype=wp.int32, device=device),
+                wp.zeros(1, dtype=wp.int32, device=device),
                 int(newton.BodyFlags.PROXY),
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
                 1.0,
@@ -2033,23 +2229,441 @@ def _rigid_contact_structural_support_conditions_tangent_rho(test, device):
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
                 None,
                 wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.zeros(1, dtype=float, device=device),
+                True,  # mid_step
+                False,  # encode_warm_start
+                None,
+                None,
+                None,
+                None,
             ],
             outputs=[
                 normal_rho,
                 wp.zeros(1, dtype=wp.vec3, device=device),
                 wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.zeros(1, dtype=float, device=device),
                 tangent_rho,
                 wp.zeros(1, dtype=float, device=device),
                 wp.zeros(1, dtype=wp.mat22, device=device),
                 wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.zeros(1, dtype=float, device=device),
+                wp.zeros(1, dtype=wp.uint8, device=device),
+                wp.zeros(1, dtype=wp.uint8, device=device),
             ],
             device=device,
         )
 
-        # A leak of S into the tangent plane metric would lift rho_t to rho_n.
-        test.assertLess(tangent_rho.numpy()[0, 0, 0], normal_rho.numpy()[0])
-        np.testing.assert_allclose(normal_rho.numpy(), [250.0], rtol=1.0e-6)
+        np.testing.assert_allclose(normal_rho.numpy(), [expected_normal_rho], rtol=1.0e-6)
         np.testing.assert_allclose(tangent_rho.numpy()[0, 0], [150.0, 150.0], rtol=1.0e-6)
+
+
+def _rigid_contact_conditioning_follows_joint_directions(test, device):
+    """Verify contact normal conditioning counts a joint only along the directions and rotations it holds.
+
+    A nonzero limit multiplier adds elastic support along its coordinate.
+    """
+    dt = 1.0 / 60.0
+    mass = 1.0
+    radius = 0.1
+    joint_ke = 4.0e4
+    angular_ke = 1.0e5
+    drive_ke = 5.0e3
+    drive_kd = 20.0
+    stretch = 3.0e4
+    shear = 2.0e3
+    com_offset = 0.05
+    mimic_multiplier = 2.0
+    limit_ke = 2.0e4
+    angular_inertial = 0.4 * mass * radius**2 / dt**2
+    soft_twist = 1.0e-8
+    hinge_deflection = math.pi / 6.0
+    hinge_turn = math.pi / 2.0
+
+    def normal_rho(
+        case,
+        radius=radius,
+        mass=mass,
+        com_offset=com_offset,
+        joint_ke=joint_ke,
+        angular_ke=angular_ke,
+        contact_ke=1.0e4,
+        skip_validation_inertia=False,
+        limit=None,
+        steps=1,
+        release_after=None,
+    ):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(density=0.0, ke=contact_ke, kd=0.0, mu=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        rotation = wp.quat_identity()
+        angles = ()
+        if case.startswith("d6_"):
+            angles = (0.5 * math.pi, math.pi / 3.0, 0.0) if case == "d6_drive_offset" else (0.5 * math.pi, 0.0)
+            rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), angles[0]) * wp.quat_from_axis_angle(
+                wp.vec3(0.0, 1.0, 0.0), angles[1]
+            )
+        xform = wp.transform((0.0, 0.0, radius), rotation)
+        inertia = wp.mat33(np.eye(3) * (0.4 * mass * radius**2))
+        com = wp.vec3(com_offset if case.endswith("_offset") else 0.0, 0.0, 0.0)
+        if angles:
+            com = wp.quat_rotate_inv(rotation, com)
+        if case.startswith("free"):
+            body = builder.add_body(xform=xform, com=com, mass=mass, inertia=inertia, lock_inertia=True)
+        else:
+            body = builder.add_link(xform=xform, com=com, mass=mass, inertia=inertia, lock_inertia=True)
+        builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+        if case in ("along", "across", "driven", "along_offset"):
+            axis = (1.0, 0.0, 0.0) if case == "across" else (0.0, 0.0, 1.0)
+            drive = {"target_ke": drive_ke, "target_kd": drive_kd} if case == "driven" else {}
+            if limit is not None:
+                drive = {"limit_lower": limit[0], "limit_upper": limit[1], "limit_ke": limit_ke, "limit_kd": 0.0}
+            joint = builder.add_joint_prismatic(
+                -1, body, parent_xform=xform, child_xform=wp.transform_identity(), axis=axis, **drive
+            )
+            builder.add_articulation([joint])
+        elif case in ("mimic_follower", "mimic_reference"):
+            # Two sliders along the contact normal, tied by a mimic coupling; the second body hangs clear
+            # of the ground. Either joint's body lands on the ground, the other one is the neighbor.
+            other = builder.add_link(
+                xform=wp.transform((1.0, 0.0, 5.0 * radius), wp.quat_identity()),
+                mass=mass,
+                inertia=inertia,
+                lock_inertia=True,
+            )
+            joint = builder.add_joint_prismatic(
+                -1, body, parent_xform=xform, child_xform=wp.transform_identity(), axis=(0.0, 0.0, 1.0)
+            )
+            other_joint = builder.add_joint_prismatic(
+                -1,
+                other,
+                parent_xform=wp.transform((1.0, 0.0, 5.0 * radius), wp.quat_identity()),
+                child_xform=wp.transform_identity(),
+                axis=(0.0, 0.0, 1.0),
+            )
+            builder.add_articulation([joint, other_joint])
+            if case == "mimic_follower":
+                builder.set_joint_mimic(joint, other_joint, coeffs=(0.0, mimic_multiplier))
+            else:
+                builder.set_joint_mimic(other_joint, joint, coeffs=(0.0, mimic_multiplier))
+        elif case == "mimic_shared_parent":
+            # Parallel sibling coordinates share the parent's translation, which cancels from their difference.
+            root = builder.add_joint_free(body)
+            siblings = []
+            for height in (0.5, 0.9):
+                other = builder.add_link(
+                    xform=wp.transform((0.0, 0.0, height), wp.quat_identity()),
+                    mass=mass,
+                    inertia=inertia,
+                    lock_inertia=True,
+                )
+                siblings.append(
+                    builder.add_joint_prismatic(
+                        body,
+                        other,
+                        parent_xform=wp.transform((0.0, 0.0, height - radius), wp.quat_identity()),
+                        axis=(0.0, 0.0, 1.0),
+                    )
+                )
+            builder.add_articulation([root, *siblings])
+            builder.set_joint_mimic(siblings[1], siblings[0], coeffs=(0.0, 1.0))
+        elif angles:
+            # Keep the anchor at the COM; the normal contact has a world-y angular lever.
+            joint = builder.add_joint_d6(
+                -1,
+                body,
+                parent_xform=wp.transform((com_offset, 0.0, radius), wp.quat_identity()),
+                child_xform=wp.transform(com, wp.quat_identity()),
+                angular_axes=[
+                    builder.JointDofConfig(
+                        axis=axis,
+                        target_q=angle,
+                        target_ke=angular_inertial if i == 0 and len(angles) == 3 else 0.0,
+                    )
+                    for i, (axis, angle) in enumerate(zip(np.eye(3)[: len(angles)], angles, strict=True))
+                ],
+            )
+            q_start = builder.joint_q_start[joint]
+            builder.joint_q[q_start : q_start + len(angles)] = angles
+            builder.add_articulation([joint])
+        elif case in ("hinge_offset", "deflected_hinge_offset", "rotated_hinge_offset"):
+            # The hinge anchor is at the center of mass; the contact has a moment arm.
+            anchor = wp.transform((com_offset, 0.0, radius), wp.quat_identity())
+            joint = builder.add_joint_revolute(
+                -1,
+                body,
+                parent_xform=anchor,
+                child_xform=wp.transform((com_offset, 0.0, 0.0), wp.quat_identity()),
+                axis=(0.0, 1.0, 0.0) if case == "hinge_offset" else (0.0, 0.0, 1.0),
+                target_ke=angular_inertial if case == "deflected_hinge_offset" else 0.0,
+            )
+            builder.add_articulation([joint])
+        elif case in ("parent_hinge_offset", "rod_twist_stiffer", "rod_bend_stiffer"):
+            # The parent contacts the ground. The child hangs clear.
+            other = builder.add_link(
+                xform=wp.transform((0.0, 0.0, 5.0 * radius), wp.quat_identity()),
+                mass=mass,
+                inertia=inertia,
+                lock_inertia=True,
+            )
+            root = builder.add_joint_free(body)
+            if case != "parent_hinge_offset":
+                twist_stiffer = case == "rod_twist_stiffer"
+                joint = builder.add_joint_rod(
+                    body,
+                    other,
+                    child_xform=wp.transform(
+                        (0.0, radius, -4.0 * radius), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi)
+                    ),
+                    stretch_stiffness=stretch,
+                    shear_stiffness=shear,
+                    bend_stiffness=(0.5 if twist_stiffer else 1.0) * angular_inertial,
+                    twist_stiffness=(1.0 if twist_stiffer else 0.25) * angular_inertial,
+                )
+            else:
+                joint = builder.add_joint_revolute(
+                    body, other, child_xform=wp.transform((0.0, 0.0, -4.0 * radius), wp.quat_identity()), axis=(0, 1, 0)
+                )
+            builder.add_articulation([root, joint])
+        elif case in ("rod_across", "rod_along", "rod_across_shear_stiffer"):
+            # A rod joint stretches along its local z axis.
+            rotation = wp.quat_identity()
+            if case != "rod_along":
+                rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi)
+            shear_stiffer = case == "rod_across_shear_stiffer"
+            joint = builder.add_joint_rod(
+                -1,
+                body,
+                parent_xform=wp.transform((0.0, 0.0, radius), rotation),
+                child_xform=wp.transform((0.0, 0.0, 0.0), rotation),
+                stretch_stiffness=shear if shear_stiffer else stretch,
+                shear_stiffness=stretch if shear_stiffer else shear,
+                bend_stiffness=1.0,
+                twist_stiffness=soft_twist if case == "rod_along" else 1.0,
+            )
+            builder.add_articulation([joint])
+        builder.color()
+        model = builder.finalize(device=device, skip_validation_inertia=skip_validation_inertia)
+        solver = newton.solvers.SolverVBD(
+            model,
+            iterations=1,
+            rigid_joint_linear_ke=joint_ke,
+            rigid_joint_angular_ke=0.0 if case == "deflected_hinge_offset" else angular_ke,
+        )
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        if case == "rotated_hinge_offset":
+            state_0.joint_q.fill_(hinge_turn)
+        newton.eval_fk(model, state_0.joint_q, model.joint_qd, state_0)
+        if case == "deflected_hinge_offset":
+            poses = state_0.body_q.numpy()
+            poses[body, 3:] = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), hinge_deflection)
+            state_0.body_q.assign(poses)
+        for step in range(steps):
+            if step == release_after:
+                # Move the lower bound out of reach: the limit lets go of the body.
+                lower = model.joint_limit_lower.numpy()
+                lower[model.joint_qd_start.numpy()[joint]] = -0.01
+                model.joint_limit_lower.assign(lower)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, None, contacts, dt)
+            state_0, state_1 = state_1, state_0
+        test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+        if case == "rod_along":
+            # Both rod frames are aligned with world z and both anchors are at the COM.
+            # Only material twist contributes to the angular z diagonal.
+            twist_z = float(solver.body_joint_h_aa.numpy()[body, 2, 2])
+            test.assertAlmostEqual(twist_z, soft_twist, delta=1.0e-5 * soft_twist)
+        return float(solver.body_body_contact_normal_rho.numpy()[0])
+
+    # The contact is under the center of mass, so the inertial scale is m / dt^2.
+    inertial = mass / dt**2
+    extra_axial_compliance = 1.0 / (stretch - shear)
+    # After a turn of 2h about X, the Z drive covector is (0, -h, h cot(h)). Eliminate Z for the Y moment.
+    h = hinge_deflection / 2.0
+    gz = h / math.tan(h)
+    hinge_y_compliance = (1.0 + gz**2) / ((1.0 + h**2 + gz**2) * angular_inertial)
+    expected = {
+        "free": inertial,
+        "along": inertial,
+        "across": inertial + joint_ke,
+        "driven": inertial + drive_ke + drive_kd / dt,
+        # A mimic coupling holds its follower's coordinate with the joint stiffness and its reference's
+        # with the multiplier squared times that, the other joint held.
+        "mimic_follower": inertial + joint_ke,
+        "mimic_reference": inertial + mimic_multiplier**2 * joint_ke,
+        "mimic_shared_parent": inertial,
+        # Let I be angular inertia / dt^2. The parent carries the isotropic linear share at its COM;
+        # the extra axial stiffness acts one radius away. Bend and twist act on the rod's posed strain
+        # rows: at 90 degrees (0, 0, 2) and (0, -2, 0) for bend, (-1, 0, -1) for twist. With bend b and
+        # twist t in units of I, the x-z block is [[1 + t, t], [t, 1 + 4*b + t]]; eliminating z leaves
+        # 1 + t - t^2 / (1 + 4*b + t) about x: 1.75*I for (0.5, 1) and 26/21 = 1.2381*I for (1, 0.25).
+        "rod_twist_stiffer": inertial + shear + 1.0 / (extra_axial_compliance + radius**2 / (1.75 * angular_inertial)),
+        "rod_bend_stiffer": inertial + shear + 1.0 / (extra_axial_compliance + radius**2 / (1.2381 * angular_inertial)),
+        "rod_across": inertial + shear,
+        "rod_along": inertial + stretch,
+        # With the two stiffnesses swapped the shear rows are the stiffer ones, and they act across the rod.
+        "rod_across_shear_stiffer": inertial + stretch,
+        # With the center of mass beside the contact normal a free body also turns. A prismatic joint
+        # holds the rotation, so along its axis the mass alone responds.
+        "free_offset": inertial / (1.0 + com_offset**2 / (0.4 * radius**2)),
+        "along_offset": inertial,
+        # A hinge holds its anchor but lets the body turn about its axis: a contact on a lever about that axis
+        # sees the hinge's linear stiffness in series with the turning inertia, not the two side by side.
+        "hinge_offset": 1.0 / (1.0 / (inertial + joint_ke) + com_offset**2 / (0.4 * mass * radius**2 / dt**2)),
+        "deflected_hinge_offset": 1.0 / (1.0 / (inertial + joint_ke) + com_offset**2 * hinge_y_compliance),
+        # A hinge on the parent side, anchored straight above the contact, holds the contact point itself: its
+        # linear stiffness adds to the free body's scale, with the lever taken from the parent's center of mass.
+        "parent_hinge_offset": inertial / (1.0 + com_offset**2 / (0.4 * radius**2)) + joint_ke,
+        # At (pi/2, pi/3, 0), the first drive covector is (1, sqrt(3), 0), of length 2.
+        # With its stiffness equal to angular_inertial, the y compliance is 2/(5*angular_inertial).
+        "d6_drive_offset": 1.0 / (1.0 / (inertial + joint_ke) + com_offset**2 * 2.0 / (5.0 * angular_inertial)),
+        # Two free axes X/Y at (pi/2, 0) leave the world-y rotation locked.
+        "d6_locked_offset": 1.0 / (1.0 / (inertial + joint_ke) + com_offset**2 / (angular_inertial + angular_ke)),
+    }
+    for case, value in expected.items():
+        with test.subTest(case=case):
+            test.assertAlmostEqual(normal_rho(case), value, delta=1.0e-3 * value)
+
+    # A legal turn about Z leaves the contact moment transverse. The joint solver's quadratic
+    # inverse right Jacobian scales transverse squared lengths by (1 - theta²/12)² + theta²/4.
+    transverse_scale = (1.0 - hinge_turn**2 / 12.0) ** 2 + hinge_turn**2 / 4.0
+    linear_ke = 0.1 * inertial
+    angular_stiffness = angular_inertial * (1.0 + transverse_scale)
+    expected_rho = 1.0 / (1.0 / (inertial + linear_ke) + com_offset**2 / angular_stiffness)
+    with test.subTest(case="rotated_hinge_offset"):
+        rho = normal_rho("rotated_hinge_offset", joint_ke=linear_ke, angular_ke=angular_inertial)
+        test.assertAlmostEqual(rho, expected_rho, delta=1.0e-3 * expected_rho)
+
+    # A limit of the slider along the normal holds its axis once it has carried force: gravity presses the
+    # sphere on a lower limit at its start position, and the second step's setup finds the multiplier. Not
+    # before that, not while the limit is out of reach, not a limit the body moves away from, and no
+    # longer once a loaded limit has let go (its bound is moved away after two steps; two steps later).
+    for case, limit, steps, release_after, value in (
+        ("limit_loaded", (0.0, 10.0), 2, None, inertial + limit_ke),
+        ("limit_cold", (0.0, 10.0), 1, None, inertial),
+        ("limit_clear", (-0.01, 10.0), 2, None, inertial),
+        ("limit_upper", (-10.0, 0.0), 2, None, inertial),
+        ("limit_released", (0.0, 10.0), 4, 2, inertial),
+    ):
+        with test.subTest(case=case):
+            rho = normal_rho("along", limit=limit, steps=steps, release_after=release_after)
+            test.assertAlmostEqual(rho, value, delta=1.0e-3 * value)
+
+    # A sub-millimeter body (inertia below the builder's floor, validation skipped) has two locked rotational
+    # rows in I + W_ang S_aa whose product exceeds float32 determinant range; row scaling keeps the scale exact.
+    with test.subTest(case="submm_hinge_offset"):
+        r_small, m_small, off_small, ke_small = 2.0e-5, 5.0e-9, 1.0e-5, 10.0
+        i_small = 0.4 * m_small * r_small**2
+        test.assertGreater(((dt**2 / i_small) * angular_ke) ** 2, float(np.finfo(np.float32).max))
+        rho_small = normal_rho(
+            "hinge_offset",
+            radius=r_small,
+            mass=m_small,
+            com_offset=off_small,
+            joint_ke=ke_small,
+            contact_ke=10.0,
+            skip_validation_inertia=True,
+        )
+        expected_small = 1.0 / (1.0 / (m_small / dt**2 + ke_small) + off_small**2 / (i_small / dt**2))
+        test.assertAlmostEqual(rho_small, expected_small, delta=1.0e-3 * expected_small)
+
+
+def _rigid_contact_conditioning_counts_holding_contacts(test, device):
+    """Verify a jointed body's other active contacts enter its contact normal conditioning."""
+    dt = 1.0 / 60.0
+    mass = 1.0
+    contact_ke = 1.0e4
+    inertial = mass / dt**2
+    cases = (
+        "static_stop",
+        "touching_stop",
+        "closing_stop",
+        "light_body",
+        "stopped_light_body",
+        "backed_light_slider",
+    )
+    for case in cases:
+        with test.subTest(case=case), wp.ScopedDevice(device):
+            # Dyadic lengths put the touching stop at exactly zero depth in float32.
+            radius, depth = (0.125, 2.0**-10) if case == "touching_stop" else (0.1, 1.0e-3)
+            builder = newton.ModelBuilder()
+            cfg = builder.ShapeConfig(density=0.0, ke=contact_ke, kd=0.0, mu=0.0)
+            builder.add_ground_plane(cfg=cfg)
+            # A slider along the contact normal: its joint holds nothing along z.
+            xform = wp.transform((0.0, 0.0, radius - depth), wp.quat_identity())
+            inertia = wp.mat33(np.eye(3) * (0.4 * mass * radius**2))
+            body = builder.add_link(xform=xform, mass=mass, inertia=inertia, lock_inertia=True)
+            builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+            joint = builder.add_joint_prismatic(
+                -1, body, parent_xform=xform, child_xform=wp.transform_identity(), axis=(0.0, 0.0, 1.0)
+            )
+            builder.add_articulation([joint])
+            if case == "closing_stop":
+                # The slider leaves the ground and reaches the stop, open by ``depth`` now, within the step.
+                builder.joint_qd[-1] = 0.6
+            top_mass = 0.1 * mass
+            top_z = 3.0 * radius - (1.0 if case == "touching_stop" else 3.0) * depth
+            if case == "closing_stop":
+                top_z = 3.0 * radius
+            top_xform = wp.transform((0.0, 0.0, top_z), wp.quat_identity())
+            if case in ("static_stop", "touching_stop", "closing_stop"):
+                builder.add_shape_sphere(-1, xform=top_xform, radius=radius, cfg=cfg)
+            else:
+                top_inertia = wp.mat33(np.eye(3) * (0.4 * top_mass * radius**2))
+                if case == "backed_light_slider":
+                    top = builder.add_link(xform=top_xform, mass=top_mass, inertia=top_inertia, lock_inertia=True)
+                    top_joint = builder.add_joint_prismatic(
+                        -1, top, parent_xform=top_xform, child_xform=wp.transform_identity(), axis=(0.0, 0.0, 1.0)
+                    )
+                    builder.add_articulation([top_joint])
+                else:
+                    top = builder.add_body(xform=top_xform, mass=top_mass, inertia=top_inertia, lock_inertia=True)
+                builder.add_shape_sphere(top, radius=radius, cfg=cfg)
+                if case != "light_body":
+                    # A static stop presses on the light body from above.
+                    stop_xform = wp.transform((0.0, 0.0, 5.0 * radius - 5.0 * depth), wp.quat_identity())
+                    builder.add_shape_sphere(-1, xform=stop_xform, radius=radius, cfg=cfg)
+            builder.color()
+            model = builder.finalize(device=device)
+            # The second sweep of ``closing_stop`` runs with the weight set after the first one.
+            solver = newton.solvers.SolverVBD(model, iterations=2 if case == "closing_stop" else 1)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, None, contacts, dt)
+            # Shapes: 0 the ground plane, 1 the slider, 2 the stop or the light body, 3 the stop on the
+            # light body. Open speculative contacts (light body and ground, slider and upper stop) hold nothing.
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+            shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+            pairs = [{int(a), int(b)} for a, b in zip(shape0, shape1, strict=True)]
+            test.assertEqual(pairs.count({0, 1}), 1)
+            test.assertEqual(pairs.count({1, 2}), 1)
+            ground_row = pairs.index({0, 1})
+            top_row = pairs.index({1, 2})
+            rho = solver.body_body_contact_normal_rho.numpy()
+            if case in ("static_stop", "touching_stop", "closing_stop"):
+                # Each contact sees the slider held by the other one, whose far side is static.
+                # A stop at zero depth holds as well. A stop that closes during the first sweep
+                # counts from the second sweep on, and the ground left behind still counts.
+                expected_ground = inertial + contact_ke
+                expected_top = inertial + contact_ke
+            else:
+                # The light body holds the slider only through its own inertial stiffness, and as a
+                # body without joints keeps its inertial scale; the ground holds the slider with ke.
+                top_inertial = top_mass / dt**2
+                # A stop on the light body backs it only if it has joints. The slider's holder is then two
+                # bodies deep, and the light slider is held by the stop for its own row as well.
+                top_scale = top_inertial + (contact_ke if case == "backed_light_slider" else 0.0)
+                expected_ground = inertial + contact_ke / (1.0 + contact_ke / top_scale)
+                slider_side = inertial + contact_ke
+                expected_top = slider_side * top_scale / (slider_side + top_scale)
+            test.assertAlmostEqual(float(rho[ground_row]), expected_ground, delta=1.0e-3 * expected_ground)
+            test.assertAlmostEqual(float(rho[top_row]), expected_top, delta=1.0e-3 * expected_top)
 
 
 def _history_provenance_matched(device):
@@ -2084,6 +2698,7 @@ def _rigid_contact_history_restore_from_match_index(test, device):
         matched_gen = _history_provenance_matched(device)
         history = RigidContactHistory()
         history.lambda_ = wp.array([[0.5, 0.0, 1.0], [4.0, 5.0, 6.0], [0.0, 0.0, 7.0]], dtype=wp.vec3, device=device)
+        history.lambda_normal = wp.array([1.0, 6.0, 7.0], dtype=float, device=device)
         history.lambda_angular = wp.array([[1.0, 2.0, 3.0]] * 3, dtype=wp.vec3, device=device)
         history.normal = wp.array([[0.0, 0.0, 1.0]] * 3, dtype=wp.vec3, device=device)
 
@@ -2108,6 +2723,7 @@ def _rigid_contact_history_restore_from_match_index(test, device):
                 shape_mu_rolling,
                 wp.array([int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device),
                 1,
+                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -2120,6 +2736,7 @@ def _rigid_contact_history_restore_from_match_index(test, device):
             ],
             outputs=[
                 lam,
+                wp.zeros(4, dtype=float, device=device),
                 lam_angular,
                 material_kd,
                 material_mu,
@@ -2160,6 +2777,7 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
             matched_gen = _history_provenance_matched(device)
             history = RigidContactHistory()
             history.lambda_ = wp.array(hist_lambda, dtype=wp.vec3, device=device)
+            history.lambda_normal = wp.array([row[2] for row in hist_lambda], dtype=float, device=device)
             history.lambda_angular = wp.array([[3.0, 4.0, 5.0]], dtype=wp.vec3, device=device)
             history.normal = wp.array([wp.vec3(0.0, 0.0, 1.0)], dtype=wp.vec3, device=device)
 
@@ -2186,6 +2804,7 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                         [int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device
                     ),
                     latest,
+                    False,
                     match_index,
                     *matched_gen[:3],
                     history,
@@ -2198,6 +2817,7 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                 ],
                 outputs=[
                     contact_lambda,
+                    wp.zeros(1, dtype=float, device=device),
                     contact_lambda_angular,
                     material_kd,
                     material_mu,
@@ -2207,6 +2827,197 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
             )
             np.testing.assert_allclose(contact_lambda.numpy(), expected_lambda)
             np.testing.assert_allclose(contact_lambda_angular.numpy(), expected_lambda_angular)
+
+
+def _rigid_contact_history_damped_refresh_preserves_friction(test, device):
+    """Verify damped history across in-step refresh, kinematic motion, and reset."""
+    with wp.ScopedDevice(device):
+        dt = 0.01
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(
+            density=0.0,
+            gap=1.0e-4,
+            ke=1.0e5,
+            kd=1000.0,
+            mu=0.5,
+            mu_torsional=0.01,
+            mu_rolling=0.01,
+            friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+        )
+        body = builder.add_body(
+            xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()),
+            mass=10.0,
+            inertia=wp.mat33(np.eye(3)),
+            lock_inertia=True,
+        )
+        builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+        platform = builder.add_body(is_kinematic=True)
+        builder.add_shape_plane(body=platform, width=0.0, length=0.0, cfg=cfg)
+        builder.color()
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", rigid_contact_max=4, contact_matching="latest")
+        contacts = pipeline.contacts()
+        solver = newton.solvers.SolverVBD(model, iterations=1, rigid_contact_history=True)
+        state = model.state()
+        initial_q = state.body_q.numpy()
+        start_q = initial_q.copy()
+        start_q[0, 2] = 0.1
+        solver.body_q_prev.assign(start_q)
+
+        pipeline.collide(state, contacts)
+        test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+        solver._refresh_rigid_contact_state(contacts, True)
+        solver._step_body_body_contact_frame(contacts, state.body_q, dt, 1.0)
+        normal = contacts.rigid_contact_normal.numpy()[0]
+        tangent = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        test.assertAlmostEqual(float(np.dot(normal, tangent)), 0.0)
+        # C = delta = .001, k = kd/dt = rho = 1e5. Each saved iterate is restored through each completed
+        # lifecycle, with no body solve: an in-step refresh, a step start with refreshed records and a step start
+        # with reused records. A step start bounds friction by the retained normal multiplier before it rescales
+        # the damped seed; an in-step refresh bounds it by the row's total reaction.
+        linear = np.zeros((contacts.rigid_contact_max, 3), dtype=np.float32)
+        angular = np.zeros_like(linear)
+        # Saved normal, tangent and couple; then per lifecycle the expected normal seed, tangent, couple and
+        # exported normal force.
+        iterates = (
+            # 50 N above the 100 N spring force: the bound is 0.5 * 150 N, then the seed becomes 100 + 50 / 2.
+            (150.0, 90.0, 2.0, (150.0, 90.0, 2.0, 800.0 / 3.0), (125.0, 75.0, 1.5, 400.0 / 3.0)),
+            # No elastic seed. The in-step trial still carries 200 / 3 N.
+            (0.0, 10.0, 0.1, (0.0, 10.0, 0.1, 200.0 / 3.0), (0.0, 0.0, 0.0, 50.0)),
+            # At the spring force (total 200 N): the channels fit the total cone but exceed the elastic cone.
+            (100.0, 80.0, 1.5, (100.0, 80.0, 1.5, 200.0), (100.0, 50.0, 1.0, 100.0)),
+        )
+        for saved_normal, saved_tangent, saved_couple, in_step, step_start in iterates:
+            linear[0] = saved_normal * normal + saved_tangent * tangent
+            angular[0] = saved_couple * normal + saved_couple * tangent
+            solver.body_body_contact_lambda.assign(linear)
+            solver.body_body_contact_lambda_normal.assign(linear @ normal)
+            solver.body_body_contact_lambda_angular.assign(angular)
+            solver._snapshot_rigid_contact_history(contacts)
+
+            pipeline.collide(state, contacts)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+            test.assertEqual(int(contacts.rigid_contact_match_index.numpy()[0]), 0)
+            np.testing.assert_array_equal(contacts.rigid_contact_normal.numpy()[0], normal)
+            for refresh, mid_step, expected in (
+                (True, True, in_step),
+                (True, False, step_start),
+                (False, False, step_start),
+            ):
+                expected_normal, expected_tangent, expected_angular, expected_normal_force = expected
+                with test.subTest(saved_normal=saved_normal, refresh=refresh, mid_step=mid_step):
+                    if not refresh:
+                        solver.body_body_contact_lambda.assign(linear)
+                        solver.body_body_contact_lambda_normal.assign(linear @ normal)
+                        solver.body_body_contact_lambda_angular.assign(angular)
+                    solver.body_q_prev.assign(start_q if mid_step else initial_q)
+                    solver._refresh_rigid_contact_state(contacts, refresh, restore_history=mid_step)
+                    solver._step_body_body_contact_frame(
+                        contacts, state.body_q, dt, 1.0, mid_step=mid_step, encode_warm_start=not mid_step
+                    )
+                    np.testing.assert_allclose(
+                        solver.body_body_contact_lambda.numpy()[0],
+                        expected_normal * normal + expected_tangent * tangent,
+                        rtol=0.0,
+                        atol=1.0e-3,
+                    )
+                    np.testing.assert_allclose(
+                        solver.body_body_contact_lambda_angular.numpy()[0],
+                        expected_angular * (normal + tangent),
+                        rtol=0.0,
+                        atol=1.0e-5,
+                    )
+                    _, _, _, _, force, count = solver.collect_rigid_contact_forces(
+                        state.body_q, solver.body_q_prev, contacts, dt
+                    )
+                    test.assertEqual(int(count.numpy()[0]), 1)
+                    test.assertAlmostEqual(float(np.dot(force.numpy()[0], normal)), expected_normal_force, delta=1.0e-3)
+        np.testing.assert_array_equal(state.body_q.numpy(), initial_q)
+
+        # Zero sweeps isolate public step setup from body/dual convergence.
+        # First use rebases the moved platform; its next move must retain the old pose.
+        solver._snapshot_rigid_contact_history(contacts)
+        solver.iterations = 0
+        state_out = model.state()
+        expected_seed = 100.0
+        # Keep contact midpoint motion safely within the default matching threshold.
+        for first_step, height in ((True, -0.00025), (False, 0.0)):
+            previous_q = wp.clone(solver.body_q_prev)
+            moved_q = state.body_q.numpy()
+            moved_q[platform, 2] = height
+            state.body_q.assign(moved_q)
+            pipeline.collide(state, contacts)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+            test.assertEqual(int(contacts.rigid_contact_match_index.numpy()[0]), 0)
+            solver.step(state, state_out, None, contacts, dt)
+            # K = kd/dt; both transitions are the 0.75 mm baseline, or 75 N.
+            expected_seed = 75.0 + 0.5 * (solver.rigid_avbd_gamma * expected_seed - 75.0)
+            test.assertAlmostEqual(
+                float(np.dot(solver.body_body_contact_lambda.numpy()[0], normal)),
+                expected_seed,
+                delta=1.0e-3,
+            )
+            if not first_step:
+                _, _, _, _, force, _ = solver.collect_rigid_contact_forces(state_out.body_q, previous_q, contacts, dt)
+                expected_force = 75.0 + (2.0 / 3.0) * (2.0 * (expected_seed - 75.0) + 25.0)
+                test.assertAlmostEqual(float(np.dot(force.numpy()[0], normal)), expected_force, delta=1.0e-2)
+            state, state_out = state_out, state
+
+        solver.reset(state, flags=0)
+        pipeline.reset_contact_matching()
+        moved_q = state.body_q.numpy()
+        moved_q[platform, 2] = 0.001
+        state.body_q.assign(moved_q)
+        pipeline.collide(state, contacts)
+        solver.step(state, state_out, None, contacts, dt)
+        np.testing.assert_array_equal(solver.body_body_contact_lambda.numpy()[0], np.zeros(3))
+        np.testing.assert_array_equal(solver.body_q_prev.numpy(), moved_q)
+
+        # Prime a 50 N spring load at 1 mm depth. Prediction gains 0.25 mm, so the second
+        # frame puts the damping transition at 37.5 N with alpha=0.5, down from 50 N.
+        slot = solver.CollisionSlot.RIGID
+        frequency = solver.CollisionFrequencyType
+        solver = newton.solvers.SolverVBD(
+            model,
+            iterations=16,
+            rigid_contact_history=True,
+            collision_pipeline=pipeline,
+            collision_frequency_type={slot: frequency.PRE_INIT},
+        )
+        solver.rigid_contact_alpha = 0.5
+        state, state_out = model.state(), model.state()
+        state.body_f.assign([[0, 0, -50, 0, 0, 0], [0, 0, 0, 0, 0, 0]])
+        observables = solver.observables({solver.ObservableKind.CONTACT_F})
+        solver.step(state, state_out, None, None, dt, observables=observables)
+        test.assertAlmostEqual(abs(float(observables.contact_f.numpy()[0, 2])), 50.0, delta=0.05)
+        state_out.body_qd.assign([[0, 0, -0.025, 0, 0, 0], [0, 0, 0, 0, 0, 0]])
+        solver.set_collision_frequency(collision_frequency_type={slot: frequency.PRE_POST_INIT})
+        solver.iterations = 0
+        solver.step(state_out, state, None, None, dt, observables=observables)
+        # K/(K+rho) = 2/3, and the 0.25 mm increment contributes rho*delta = 25 N.
+        expected = 37.5 + (2.0 / 3.0) * (solver.rigid_avbd_gamma * 50.0 - 37.5 + 25.0)
+        test.assertAlmostEqual(abs(float(observables.contact_f.numpy()[0, 2])), expected, delta=0.05)
+
+        # With no history, a contact first detected after prediction must not inherit the slot's torque.
+        solver = newton.solvers.SolverVBD(
+            model,
+            iterations=1,
+            rigid_contact_history=False,
+            collision_pipeline=pipeline,
+            collision_frequency_type={slot: frequency.PRE_POST_INIT},
+        )
+        state = model.state()
+        state.body_qd.assign([[0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0]])
+        solver.step(state, state_out, None, None, dt)
+        test.assertNotEqual(float(solver.body_body_contact_lambda_angular.numpy()[0, 2]), 0.0)
+        solver.reset(state)
+        pose = state.body_q.numpy().copy()
+        pose[body, 2] = 0.105
+        state.body_q.assign(pose)
+        state.body_qd.assign([[0, 0, -0.6, 0, 0, 0], [0, 0, 0, 0, 0, 0]])
+        solver.step(state, state_out, None, None, dt)
+        test.assertEqual(int(solver._pipeline_contacts.rigid_contact_count.numpy()[0]), 1)
+        test.assertEqual(float(state_out.body_qd.numpy()[body, 5]), 0.0)
 
 
 def _rigid_contact_history_capture_requires_preallocation(test, device):
@@ -2368,42 +3179,52 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
         contact_lambda = wp.zeros(2, dtype=wp.vec3, device=device)
         contact_lambda_angular = wp.zeros(2, dtype=wp.vec3, device=device)
 
-        wp.launch(
-            update_duals_body_body_contacts,
-            dim=2,
-            inputs=[
-                contact_count,
-                shape0,
-                shape1,
-                zeros3,
-                zeros3,
-                zeros3,
-                zeros3,
-                zeros3,
-                normal,
-                margin,
-                margin,
-                shape_body,
-                body_q,
-                body_q_prev,
-                wp.zeros(3, dtype=wp.mat33, device=device),
-                0,
-                0.01,
-                contact_mu,
-                zeros3,
-                MeshRecoveryData(),
-                wp.zeros(1, dtype=int, device=device),
-                0.0,
-                contact_ke,
-                wp.array([wp.mat22(10.0, 10.0, 1.0, 0.0)] * 2, dtype=wp.mat22, device=device),
-                contact_rho,
-                contact_rho,
-                wp.zeros(2, dtype=wp.mat22, device=device),
-                contact_lambda,
-                contact_lambda_angular,
-            ],
-            device=device,
-        )
+        contact_lambda_normal = wp.zeros(2, dtype=float, device=device)
+        # Both rows were applied by a body solve of this sweep and were open at contact setup.
+        contact_applied = wp.array([1, 1], dtype=wp.uint8, device=device)
+        contact_counted = wp.zeros(2, dtype=wp.uint8, device=device)
+        # Only the dynamic bodies and the sweep summary receive a stamp.
+        support_changed = wp.zeros(4, dtype=wp.int32, device=device)
+        inputs = [
+            contact_count,
+            shape0,
+            shape1,
+            zeros3,
+            zeros3,
+            zeros3,
+            zeros3,
+            zeros3,
+            normal,
+            margin,
+            margin,
+            shape_body,
+            body_q,
+            body_q_prev,
+            wp.zeros(3, dtype=wp.mat33, device=device),
+            0,
+            0.01,
+            contact_mu,
+            zeros3,
+            MeshRecoveryData(),
+            wp.zeros(1, dtype=int, device=device),
+            0.0,
+            contact_ke,
+            wp.zeros(2, dtype=float, device=device),
+            wp.zeros(2, dtype=float, device=device),
+            wp.array([wp.mat22(10.0, 10.0, 1.0, 0.0)] * 2, dtype=wp.mat22, device=device),
+            contact_rho,
+            contact_rho,
+            wp.zeros(2, dtype=wp.mat22, device=device),
+            wp.array([0.0, 1.0, 1.0], dtype=float, device=device),
+            0,  # the index of the first sweep
+            contact_lambda,
+            contact_lambda_normal,
+            contact_lambda_angular,
+            support_changed,
+            contact_applied,
+            contact_counted,
+        ]
+        wp.launch(update_duals_body_body_contacts, dim=2, inputs=inputs, device=device)
 
         # With K=rho: s=0.5, k_eff=5 -> lambda_n = k_eff*C_n = 0.5,
         # and the Coulomb limit is mu*lambda_n = 0.25.
@@ -2413,6 +3234,50 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
                 [-0.25, 0.0, 0.5],
                 [0.0, 0.0, 0.5],
             ],
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+        np.testing.assert_allclose(
+            contact_lambda_angular.numpy(),
+            [[0.0, 0.0, -0.25], [0.0, 0.0, 0.0]],
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+
+        # The dual update consumed the applied flags. Both rows took their first load, so they are now
+        # counted and their world and summary slots carry the index of the next sweep.
+        np.testing.assert_array_equal(contact_applied.numpy(), [0, 0])
+        np.testing.assert_array_equal(contact_counted.numpy(), [1, 1])
+        np.testing.assert_array_equal(support_changed.numpy(), [0, 1, 1, 1])
+        support_changed.zero_()
+        # In a second sweep at the same poses only contact 0 is applied: it steps to
+        # s*lambda_n + k_eff*C_n = 0.75, and its friction bounds follow. Contact 1, which no body
+        # solve applied, keeps its stored force. Counted rows do not mark their world again.
+        contact_applied.assign(np.array([1, 0], dtype=wp.uint8))
+        wp.launch(update_duals_body_body_contacts, dim=2, inputs=inputs, device=device)
+        np.testing.assert_array_equal(support_changed.numpy(), [0, 0, 0, 0])
+        np.testing.assert_allclose(contact_lambda_normal.numpy(), [0.75, 0.5], rtol=1.0e-6, atol=1.0e-6)
+        np.testing.assert_allclose(
+            contact_lambda.numpy(),
+            [[-0.375, 0.0, 0.75], [0.0, 0.0, 0.5]],
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+
+        # A newly closed row that no body solve applied yet holds its stored normal multiplier at zero
+        # while bounding sliding and torsional friction by its trial normal load (0.5 * 0.5 = 0.25).
+        contact_lambda.zero_()
+        contact_lambda_normal.zero_()
+        contact_lambda_angular.zero_()
+        contact_applied.zero_()
+        contact_counted.zero_()
+        support_changed.zero_()
+        wp.launch(update_duals_body_body_contacts, dim=2, inputs=inputs, device=device)
+        np.testing.assert_array_equal(support_changed.numpy(), [0, 1, 1, 1])
+        np.testing.assert_allclose(contact_lambda_normal.numpy(), [0.0, 0.0], rtol=1.0e-6, atol=1.0e-6)
+        np.testing.assert_allclose(
+            contact_lambda.numpy(),
+            [[-0.25, 0.0, 0.0], [0.0, 0.0, 0.0]],
             rtol=1.0e-6,
             atol=1.0e-6,
         )
@@ -2446,6 +3311,7 @@ def _rigid_contact_reset_ownership(test, device):
         matched_gen = _history_provenance_matched(device)
         history = RigidContactHistory()
         history.lambda_ = wp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=wp.vec3, device=device)
+        history.lambda_normal = wp.array([3.0, 6.0, 9.0], dtype=float, device=device)
         history.lambda_angular = wp.zeros(3, dtype=wp.vec3, device=device)
         history.normal = wp.array([[0.0, 0.0, 1.0]] * 3, dtype=wp.vec3, device=device)
 
@@ -2472,6 +3338,7 @@ def _rigid_contact_reset_ownership(test, device):
                 wp.zeros(4, dtype=float, device=device),
                 None,
                 1,
+                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -2484,6 +3351,7 @@ def _rigid_contact_reset_ownership(test, device):
             ],
             outputs=[
                 contact_lambda,
+                wp.zeros(3, dtype=float, device=device),
                 contact_lambda_angular,
                 material_kd,
                 material_mu,
@@ -3393,7 +4261,7 @@ def _particle_contact_scatter_solver_step_dispatch(test, device):
 
 
 def _body_body_contact_damping_ignores_rho(test, device):
-    """Keep absolute body-body damping independent of the ALM metric."""
+    """At the converged elastic multiplier, the reported damping force is independent of the ALM metric."""
     with wp.ScopedDevice(device):
         contact_count = wp.array([4], dtype=int, device=device)
         shape0 = wp.zeros(4, dtype=int, device=device)
@@ -3419,9 +4287,11 @@ def _body_body_contact_damping_ignores_rho(test, device):
         contact_normal_rho = wp.array([400.0, 400.0, 100.0, 100.0], dtype=float, device=device)
         material_ke = wp.array([100.0] * 4, dtype=float, device=device)
         material_kd = wp.array([20.0, 0.0, 20.0, 0.0], dtype=float, device=device)
+        start_compression = wp.full(4, 0.05, dtype=float, device=device)
         material_mu = wp.zeros(4, dtype=wp.vec3, device=device)
         contact_tangent_rho = wp.zeros(4, dtype=wp.mat22, device=device)
-        contact_lambda = wp.zeros(4, dtype=wp.vec3, device=device)
+        # The elastic multiplier at the final compression is 100 N/m * (0.10 - 0.04) m.
+        contact_lambda = wp.full(4, wp.vec3(0.0, 0.0, 6.0), dtype=wp.vec3, device=device)
         contact_c0 = wp.zeros(4, dtype=wp.vec3, device=device)
 
         body0 = wp.empty(4, dtype=wp.int32, device=device)
@@ -3454,9 +4324,11 @@ def _body_body_contact_damping_ignores_rho(test, device):
                 contact_normal_rho,
                 material_ke,
                 material_kd,
+                start_compression,
                 material_mu,
                 contact_tangent_rho,
                 contact_lambda,
+                wp.full(4, 6.0, dtype=float, device=device),
                 wp.zeros(4, dtype=wp.vec3, device=device),
                 contact_c0,
                 MeshRecoveryData(),
@@ -3477,10 +4349,9 @@ def _body_body_contact_damping_ignores_rho(test, device):
 def _body_body_contact_damping_stops_thin_plate(test, device):
     """Stop a fast thin plate on a thin support with damped contacts.
 
-    The plate starts each impact step separated and moves twice its thickness per step. If the
-    damper strokes over the free flight before touching, it alone exceeds the stopping force,
-    the iterates alternate between bouncing clear and free flight, and an even iteration count
-    ends below the support.
+    The 2 mm plate starts 5 mm above the support and would travel about 10 mm in its
+    first free step. Damping that initial gap can make the iterates alternate between
+    bouncing clear and falling through the support.
     """
     half_thickness = 0.001
     support_top = 0.1
@@ -3501,29 +4372,39 @@ def _body_body_contact_damping_stops_thin_plate(test, device):
     builder.color()
     model = builder.finalize(device=device)
 
-    # The stabilized contact (deprecated ``rigid_avbd_contact_alpha``) offsets the constraint value,
-    # so it checks that damping starts at geometric touch, not at the offset value.
-    for alpha, iterations in ((None, 10), (1.0, 2)):
+    def land(scene, solver, plate, history=False, tilt=0.0):
+        pipeline = newton.CollisionPipeline(scene, contact_matching="sticky" if history else "disabled")
+        contacts = pipeline.contacts()
+        state_0, state_1 = scene.state(), scene.state()
+        control = scene.control()
+        body_qd = state_0.body_qd.numpy()
+        body_qd[plate, 2] = -5.0
+        state_0.body_qd.assign(body_qd)
+        if tilt:
+            # Keep the same gap at the lower edge of the 30 mm contact patch.
+            pose = state_0.body_q.numpy()
+            pose[plate, 2] += 0.015 * math.sin(tilt) + half_thickness * (math.cos(tilt) - 1.0)
+            pose[plate, 3:] = (math.sin(tilt / 2.0), 0.0, 0.0, math.cos(tilt / 2.0))
+            state_0.body_q.assign(pose)
+        lowest = np.inf
+        for _ in range(25):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 0.002)
+            state_0, state_1 = state_1, state_0
+            height = float(state_0.body_q.numpy()[plate, 2])
+            test.assertTrue(math.isfinite(height))
+            lowest = min(lowest, height)
+        return lowest, state_0
+
+    # Full stabilization offsets the constraint value and tests whether damping still starts at geometric touch.
+    for alpha, iterations in ((None, 2), (None, 10), (1.0, 2)):
         with test.subTest(alpha=alpha, iterations=iterations):
             if alpha is None:
                 solver = newton.solvers.SolverVBD(model, iterations=iterations)
             else:
                 with test.assertWarns(newton.NewtonDeprecationWarning):
                     solver = newton.solvers.SolverVBD(model, iterations=iterations, rigid_avbd_contact_alpha=alpha)
-            pipeline = newton.CollisionPipeline(model)
-            contacts = pipeline.contacts()
-            state_0, state_1 = model.state(), model.state()
-            control = model.control()
-            body_qd = state_0.body_qd.numpy()
-            body_qd[body, 2] = -5.0
-            state_0.body_qd.assign(body_qd)
-
-            lowest = np.inf
-            for _ in range(25):
-                pipeline.collide(state_0, contacts)
-                solver.step(state_0, state_1, control, contacts, 0.002)
-                state_0, state_1 = state_1, state_0
-                lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
+            lowest, state_0 = land(model, solver, body)
 
             # Penetration stays far below the plate thickness, and the plate comes to rest on top.
             test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
@@ -3533,6 +4414,333 @@ def _body_body_contact_damping_stops_thin_plate(test, device):
                 test.assertAlmostEqual(
                     float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3
                 )
+
+    # Two points touch first. The plate should settle without crossing the support.
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    lowest, state_0 = land(model, solver, body, tilt=math.radians(2.0))
+    test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
+    test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+
+    # A block held by a fixed joint 2 mm beside the plate is close enough for contact rows and never touches
+    # the plate. It carries no force, so the 2-sweep landing must not depend on it with or without history.
+    def lowest_height(with_block, history):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        # A joint on the immovable support cannot change the plate's landing weight.
+        support = builder.add_link(is_kinematic=True)
+        builder.add_articulation([builder.add_joint_fixed(-1, support)])
+        builder.add_shape_box(
+            support,
+            xform=wp.transform(wp.vec3(0.0, 0.0, support_top - half_thickness), wp.quat_identity()),
+            hx=0.075,
+            hy=0.015,
+            hz=half_thickness,
+            cfg=cfg,
+        )
+        plate = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, support_top + 0.005 + half_thickness), wp.quat_identity())
+        )
+        builder.add_shape_box(plate, hx=0.015, hy=0.075, hz=half_thickness, cfg=cfg)
+        if with_block:
+            pose = wp.transform(wp.vec3(0.015 + 0.002 + 0.01, 0.0, support_top + 0.02), wp.quat_identity())
+            block = builder.add_link(xform=pose)
+            smooth = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=100.0, mu=0.0, density=2500.0)
+            builder.add_shape_box(block, hx=0.01, hy=0.04, hz=0.03, cfg=smooth)
+            joint = builder.add_joint_fixed(
+                parent=-1, child=block, parent_xform=pose, child_xform=wp.transform_identity()
+            )
+            builder.add_articulation([joint])
+        builder.color()
+        block_model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(block_model, iterations=2, rigid_contact_history=history)
+        lowest, _ = land(block_model, solver, plate, history)
+        return lowest
+
+    for history in (False, True):
+        with test.subTest(history=history):
+            alone = lowest_height(False, history)
+            test.assertGreater(alone, support_top + half_thickness - 0.5e-3)
+            test.assertAlmostEqual(lowest_height(True, history), alone, delta=5.0e-6)
+
+
+@wp.kernel
+def _seed_recovery_neighbor_pads(
+    rec: MeshRecoveryData,
+    body_q: wp.array[wp.transform],
+    body_id: int,
+    initial_depth: float,
+):
+    rec.generation[0] = 5
+    pose_a = wp.transform_identity()
+    pose_b = body_q[body_id]
+    for idx in range(2):
+        key = _pair_key(idx + 1, 3)
+        slot, _ = hashtable_insert(key, rec.keys, rec.active_slots, _recovery_probe_limit(rec))
+        c = MeshRecoveryContact()
+        c.relative_translation = pose_b.p - pose_a.p
+        c.rotation0 = pose_a.q
+        c.rotation1 = pose_b.q
+        c.thickness = 0.01
+        c.initial_depth = initial_depth
+        c.sweep_radii = wp.vec2(0.05, 0.05)
+        rec.contacts[slot] = c
+
+
+def _body_body_contact_damping_impact_weight_scope(test, device):
+    """Keep the impact weight of a landing plate off a plate that rests or slides at two sweeps.
+
+    A weight that acts on every closing contact makes the resting plate hop, because its
+    velocity changes sign from step to step, and holds the sliding one, because the contact
+    then carries a multiple of the plate's weight.
+    """
+    half_thickness = 0.001
+
+    def plate_on_plane(slope_deg, mu):
+        slope = math.radians(slope_deg)
+        builder = newton.ModelBuilder(gravity=(9.81 * math.sin(slope), 0.0, -9.81 * math.cos(slope)))
+        cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=30.0, mu=mu, density=2700.0)
+        builder.add_shape_plane(plane=(0.0, 0.0, 1.0, 0.0), width=0.0, length=0.0, cfg=cfg)
+        plate = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, half_thickness), wp.quat_identity()))
+        builder.add_shape_box(plate, hx=0.075, hy=0.015, hz=half_thickness, cfg=cfg)
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(model, iterations=2)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        for _ in range(60):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+            state_0, state_1 = state_1, state_0
+        return float(state_0.body_q.numpy()[plate, 0]), float(np.linalg.norm(state_0.body_qd.numpy()[plate, :3]))
+
+    with test.subTest(case="rest"):
+        _, rest_speed = plate_on_plane(0.0, 0.5)
+        test.assertLess(rest_speed, 5.0e-3)
+    with test.subTest(case="slide"):
+        # Coulomb sliding covers 0.5 * g * (sin(20 deg) - 0.2 * cos(20 deg)) = 0.756 m in the first second.
+        travel, _ = plate_on_plane(20.0, 0.2)
+        test.assertGreater(travel, 0.45)
+        test.assertLess(travel, 0.85)
+
+    def centered_drop_penetration(hz_body, com_z_offset=0.0):
+        support_top = 0.1
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=100.0, mu=0.4, density=2700.0)
+        builder.add_shape_box(
+            -1,
+            xform=wp.transform(wp.vec3(0.0, 0.0, support_top - half_thickness), wp.quat_identity()),
+            hx=0.075,
+            hy=0.025,
+            hz=half_thickness,
+            cfg=cfg,
+        )
+        hx_b, hy_b = (0.015, 0.075) if com_z_offset != 0.0 else (0.025, 0.025)
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, support_top + 0.005 + hz_body), wp.quat_identity())
+        )
+        builder.add_shape_box(body, hx=hx_b, hy=hy_b, hz=hz_body, cfg=cfg)
+        if com_z_offset != 0.0:
+            builder.body_com[body] = wp.vec3(0.0, 0.0, com_z_offset)
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(model, iterations=2)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        qd = state_0.body_qd.numpy()
+        qd[body, 2] = -5.0
+        state_0.body_qd.assign(qd)
+        deepest = -np.inf
+        for _ in range(25):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 0.002)
+            state_0, state_1 = state_1, state_0
+            deepest = max(deepest, support_top - (float(state_0.body_q.numpy()[body, 2]) - hz_body))
+        return deepest
+
+    with test.subTest(case="thick_box"):
+        test.assertLess(centered_drop_penetration(0.006), 0.5e-3)
+    with test.subTest(case="com_offset"):
+        test.assertLess(centered_drop_penetration(half_thickness, com_z_offset=-0.015), 0.5e-3)
+
+    def pad_impact(neighbor_ke, recovery_depth=None):
+        mass, width = 0.01, 0.02
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+
+        def pad_cfg(ke_val, kd_val):
+            return newton.ModelBuilder.ShapeConfig(ke=ke_val, kd=kd_val, mu=0.0, density=0.0, margin=0.0, gap=0.004)
+
+        pads = [(0.0, 2.0e5, 200.0)]
+        if neighbor_ke is not None:
+            pads.extend((x_pos, neighbor_ke, 0.0) for x_pos in (-0.01, 0.01))
+        for x_pos, ke_val, kd_val in pads:
+            builder.add_shape_sphere(
+                -1,
+                radius=0.003,
+                xform=wp.transform(wp.vec3(x_pos, 0.0, -0.003), wp.quat_identity()),
+                cfg=pad_cfg(ke_val, kd_val),
+            )
+        inertia = np.diag([width**2 + half_thickness**2, width**2 + half_thickness**2, 2.0 * width**2]) * (mass / 3.0)
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, half_thickness + 0.001), wp.quat_identity()),
+            mass=mass,
+            inertia=wp.mat33(inertia),
+            lock_inertia=True,
+        )
+        builder.add_shape_box(body, hx=width, hy=width, hz=half_thickness, cfg=pad_cfg(0.0, 0.0))
+        builder.body_qd[body] = (0.0, 0.0, -1.0, 0.0, 0.0, 0.0)
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(model, iterations=2, rigid_contact_history=False)
+        pipeline = newton.CollisionPipeline(model, contact_matching="disabled")
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        pipeline.collide(state_0, contacts)
+        if recovery_depth is not None:
+            contacts.contact_generation.assign(np.array([5], dtype=np.int32))
+            rec = allocate_mesh_recovery(16, device=device, deterministic=True)
+            wp.launch(
+                _seed_recovery_neighbor_pads,
+                dim=1,
+                inputs=[rec, state_0.body_q, body, recovery_depth],
+                device=device,
+            )
+            contacts._mesh_recovery_contacts = rec
+        solver.step(state_0, state_1, model.control(), contacts, 0.002)
+        cnt = int(contacts.rigid_contact_count.numpy()[0])
+        s0_arr = contacts.rigid_contact_shape0.numpy()[:cnt]
+        s1_arr = contacts.rigid_contact_shape1.numpy()[:cnt]
+        live = next(idx for idx in range(cnt) if s0_arr[idx] == 0 or s1_arr[idx] == 0)
+        return float(solver.body_body_contact_normal_rho.numpy()[live]), float(state_1.body_qd.numpy()[body, 2])
+
+    ref_rho, ref_vz = pad_impact(None)
+    for label, nke, rdepth in (
+        ("disabled_pad", 0.0, None),
+        ("ultrasoft_pad", 0.02, None),
+        ("stale_recovery_pad", 2.0e5, 0.0),
+        ("active_recovery_pad", 2.0e5, 0.002),
+    ):
+        with test.subTest(case=label):
+            got_rho, got_vz = pad_impact(nke, recovery_depth=rdepth)
+            test.assertAlmostEqual(got_rho, ref_rho, delta=1.0e-3)
+            if rdepth is None or rdepth == 0.0:
+                test.assertAlmostEqual(got_vz, ref_vz, delta=1.0e-4)
+
+
+def _body_body_contact_damping_lands_spinning_box(test, device):
+    """Land a light spinning box on the ground with damped contacts without gaining energy.
+
+    A contact weight far above the body's inertial stiffness makes the body solve alternate between
+    contact sets when the box lands on an edge, and the box passes through the ground and leaves it
+    faster than it arrived. Contacts store energy and dampers remove it, so the box's height plus
+    its kinetic energy over its weight never exceeds the start value.
+    """
+    half, mass, gravity = 0.02, 0.05, 9.81
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -gravity))
+    cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=1000.0, mu=0.5, density=mass / (8.0 * half**3))
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, half + 0.005), wp.quat_identity()))
+    builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    body_qd = state_0.body_qd.numpy()
+    body_qd[body, 2] = -3.0
+    body_qd[body, 3] = 5.0
+    state_0.body_qd.assign(body_qd)
+    inertia = float(np.trace(model.body_inertia.numpy()[body])) / 3.0
+
+    def sample_energy_and_corner(state):
+        q = state.body_q.numpy()[body]
+        qd = state.body_qd.numpy()[body]
+        kinetic = 0.5 * mass * float(qd[:3] @ qd[:3]) + 0.5 * inertia * float(qd[3:6] @ qd[3:6])
+        rotation = np.array(wp.quat_to_matrix(wp.quat(*[float(x) for x in q[3:7]]))).reshape(3, 3)
+        corner_z = float(q[2]) - half * float(np.abs(rotation[2]).sum())
+        return float(q[2]) + kinetic / (mass * gravity), corner_z
+
+    start, _ = sample_energy_and_corner(state_0)
+    peak, lowest = -np.inf, np.inf
+    for _ in range(60):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+        e_h, c_z = sample_energy_and_corner(state_0)
+        peak = max(peak, e_h)
+        lowest = min(lowest, c_z)
+
+    test.assertLess(peak, start + 1.0e-3)
+    # A single undamped contact spring of this stiffness stops the box within 2.2 mm.
+    test.assertGreater(lowest, -2.5e-3)
+    qd_end = state_0.body_qd.numpy()[body]
+    test.assertLess(float(np.linalg.norm(qd_end[:3])), 0.02)
+    test.assertLess(float(np.linalg.norm(qd_end[3:6])), 0.25)
+
+
+def _rigid_contact_history_light_slider_stack_stays_down(test, device):
+    """Keep a light slider stack with contact history from rising.
+
+    Three spheres on vertical sliders (0.1, 0.1 and 3 kg) start 0.5 mm apart and settle. A sweep
+    that closes a contact would raise its multiplier before any body solve has answered it, and
+    with contact history that multiplier is kept: the light spheres leave upward.
+
+    A stiffer stack (0.05, 2 and 5 kg, touching, 1e6 N/m, sticky matching, nine iterations)
+    rebounds by a fraction of a millimetre after its first step, so its lower contacts start the
+    next step open. An open contact counted as no holder, so the weight of the row below fell
+    while that row kept its force; a kept force pushes over force / weight, and the stack was thrown
+    by metres. The contacts within reach of a row's kept force hold the body too.
+
+    Nothing lifts a passive stack, so no sphere may rise by more than the solve's own rebound.
+    """
+    radius = 0.1
+
+    def settle(masses, gap, ke, matching, iterations, steps):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(density=0.0, ke=ke, kd=0.0, mu=0.0, mu_torsional=0.0, mu_rolling=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        heights = [(2.0 * level + 1.0) * radius + (level + 1) * gap for level in range(len(masses))]
+        for height, mass in zip(heights, masses, strict=True):
+            xform = wp.transform((0.0, 0.0, height), wp.quat_identity())
+            body = builder.add_link(
+                xform=xform, mass=mass, inertia=wp.mat33(np.eye(3) * 0.004 * mass), lock_inertia=True
+            )
+            joint = builder.add_joint_prismatic(
+                parent=-1, child=body, parent_xform=xform, child_xform=wp.transform_identity(), axis=(0.0, 0.0, 1.0)
+            )
+            builder.add_articulation([joint])
+            builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+        builder.color()
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching=matching)
+        solver = newton.solvers.SolverVBD(model, iterations=iterations, rigid_contact_history=True)
+        contacts = pipeline.contacts()
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        rise = 0.0
+        for _ in range(steps):
+            state_0.clear_forces()
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, None, contacts, 1.0 / 60.0)
+            state_0, state_1 = state_1, state_0
+            rise = max(rise, float((state_0.body_q.numpy()[:, 2] - np.array(heights)).max()))
+        return rise, state_0.body_q.numpy()[:, 2], state_0.body_qd.numpy()[:, 2]
+
+    with test.subTest(case="closing"):
+        rise, z_end, vz_end = settle((0.1, 0.1, 3.0), 0.5e-3, 1.0e5, "latest", 10, 60)
+        test.assertLess(rise, 1.0e-3)
+        test.assertLess(float(np.max(np.abs(vz_end))), 0.02)
+        for level, z_val in enumerate(z_end):
+            test.assertAlmostEqual(float(z_val), (2.0 * level + 1.0) * radius, delta=2.0e-3)
+    with test.subTest(case="loaded"):
+        rise, z_end, _vz_end = settle((0.05, 2.0, 5.0), 0.0, 1.0e6, "sticky", 9, 120)
+        test.assertLess(rise, 1.0e-3)
+        for level, z_val in enumerate(z_end):
+            test.assertAlmostEqual(float(z_val), (2.0 * level + 1.0) * radius, delta=1.0e-3)
 
 
 def _body_particle_contact_damping_lands_particle(test, device):
@@ -3563,6 +4771,191 @@ def _body_particle_contact_damping_lands_particle(test, device):
                 heights.append(float(state_0.particle_q.numpy()[0, 2]))
             test.assertGreater(min(heights), 0.5 * radius)
             test.assertAlmostEqual(heights[-1], radius, delta=0.05 * radius)
+
+    # Verify float32 precision on nanometer touch after a centimeter free-flight step:
+    # approach = max(dot(n, du), d - r) avoids cancelling du (~-0.04 m) against prior_gap (~+0.04 m).
+    @wp.kernel
+    def _eval_shallow_particle_touch(out_vals: wp.array[float]):
+        f, h = newton._src.solvers.vbd.rigid_vbd_kernels._compute_body_particle_contact_force(
+            0.0009999985,
+            0.001,
+            wp.vec3(0.0, 0.0, 1.0),
+            wp.vec3(0.0, 0.0, -0.04),
+            1.0e4,
+            1000.0,
+            0.0,
+            1.0e-4,
+            0.00012,
+            False,
+        )
+        out_vals[0] = f[2]
+        out_vals[1] = h[2, 2]
+
+    with wp.ScopedDevice(device):
+        out_vals = wp.zeros(2, dtype=float, device=device)
+        wp.launch(_eval_shallow_particle_touch, dim=1, inputs=[out_vals], device=device)
+        got_fz, got_hzz = (float(x) for x in out_vals.numpy())
+        pen_f32 = float(np.float32(0.001) - np.float32(0.0009999985))
+        expected_hzz = float(np.float32(1.0e4) + np.float32(1000.0) / np.float32(0.00012))
+        expected_fz = expected_hzz * pen_f32
+        test.assertAlmostEqual(got_fz, expected_fz, places=5)
+        np.testing.assert_allclose(got_hzz, expected_hzz, rtol=1.0e-6)
+
+
+def _contact_conditioning_oblique_stiff_drive_and_overflow_safety(test, device):
+    """Check free motion with stiff oblique linear and angular drives
+    and overflow-safe elastic-share recovery when ``ke + kd/dt`` overflows float32.
+    """
+
+    @wp.kernel
+    def _eval_oblique_and_overflow(
+        point_local: wp.array[wp.vec3],
+        normal: wp.array[wp.vec3],
+        shape_body: wp.array[wp.int32],
+        body_q: wp.array[wp.transform],
+        body_com: wp.array[wp.vec3],
+        inv_mass: wp.array[float],
+        inv_inertia: wp.array[wp.mat33],
+        h_ll: wp.array[wp.mat33],
+        h_al: wp.array[wp.mat33],
+        h_aa: wp.array[wp.mat33],
+        zeros_i32: wp.array[wp.int32],
+        inv_dt_sq: float,
+        out: wp.array[float],
+    ):
+        out[0] = rigid_vbd_kernels._contact_body_conditioning_scale(
+            0,
+            point_local[0],
+            normal[0],
+            shape_body,
+            body_q,
+            body_com,
+            inv_mass,
+            inv_inertia,
+            h_ll,
+            h_al,
+            h_aa,
+            -1,
+            normal[0],
+            0,
+            zeros_i32,
+            zeros_i32,
+            zeros_i32,
+            zeros_i32,
+            point_local,
+            point_local,
+            normal,
+            inv_mass,
+            inv_mass,
+            inv_mass,
+            rigid_vbd_kernels.MeshRecoveryData(),
+            zeros_i32,
+            inv_dt_sq,
+            0.0,
+        )
+        tot, el, pk = rigid_vbd_kernels._contact_damped_normal_response(1.0e-3, 0.0, 2.0e38, 2.0e38, 1.0e5, 0.0, 1.0)
+        out[1] = tot
+        out[2] = el
+        out[3] = pk
+
+    axis = np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0)
+    h_drive = ((2.0**28) * np.outer(axis, axis)).astype(np.float32)
+    h_lin_mod = np.eye(3, dtype=np.float32) * 1.0e5
+    zero = np.zeros((3, 3), dtype=np.float32)
+    pt_diag = 0.1 / math.sqrt(2.0)
+    # In the third case w_m * max_h_ll = 27.8 stays on the angular Schur path while float32
+    # angular_compliance remains positive yet loses free rotational compliance along (1, -1, 0).
+    for point, normal_axis, inv_m, inv_i, inv_dt2, linear_drive, angular_drive, expected_scale, tol in (
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 64.0, 1.0e4, 64.0, h_drive, zero, 2.0, 1.0e-5),
+        (
+            (0.1, 0.1, 0.0),
+            (0.0, 0.0, 1.0),
+            64.0,
+            1.0e4,
+            64.0,
+            zero,
+            h_drive,
+            64.0 / (64.0 + 2 * 0.1**2 * 1.0e4),
+            1.0e-5,
+        ),
+        (
+            (pt_diag, pt_diag, 0.0),
+            (0.0, 0.0, 1.0),
+            1.0,
+            250.0,
+            3600.0,
+            h_lin_mod,
+            h_drive,
+            1.0 / (1.0 / (3600.0 + 1.0e5) + 0.01 / 14.4),
+            1.0e-2,
+        ),
+    ):
+        out = wp.zeros(4, dtype=float, device=device)
+        wp.launch(
+            _eval_oblique_and_overflow,
+            dim=1,
+            inputs=[
+                wp.array([point], dtype=wp.vec3, device=device),
+                wp.array([normal_axis], dtype=wp.vec3, device=device),
+                wp.zeros(1, dtype=wp.int32, device=device),
+                wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=wp.transform, device=device),
+                wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.array([inv_m], dtype=float, device=device),
+                wp.array([np.eye(3, dtype=np.float32) * inv_i], dtype=wp.mat33, device=device),
+                wp.array([linear_drive], dtype=wp.mat33, device=device),
+                wp.zeros(1, dtype=wp.mat33, device=device),
+                wp.array([angular_drive], dtype=wp.mat33, device=device),
+                wp.zeros(1, dtype=wp.int32, device=device),
+                inv_dt2,
+                out,
+            ],
+            device=device,
+        )
+        got_scale, got_tot, got_el, got_pk = (float(x) for x in out.numpy())
+        test.assertAlmostEqual(got_scale, expected_scale, delta=tol)
+        test.assertAlmostEqual(got_tot, 100.0, places=3)
+        test.assertAlmostEqual(got_el, 50.0, places=3)
+        test.assertAlmostEqual(got_pk, 1.0e5, places=1)
+
+
+def _rigid_contact_history_disconnected_joint_invariance(test, device):
+    """Ensure an unrelated fixed joint elsewhere in the model does not alter free-body contact history."""
+
+    def run_drop(with_disconnected_fixed_joint: bool) -> np.ndarray:
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=1000.0, mu=0.5, density=0.05 / (8.0 * 0.02**3))
+        builder.add_ground_plane(cfg=cfg)
+        rot = wp.quat_from_axis_angle(wp.vec3(math.sqrt(0.5), math.sqrt(0.5), 0.0), math.radians(35.0))
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.04), rot))
+        builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, cfg=cfg)
+        if with_disconnected_fixed_joint:
+            far_xform = wp.transform(wp.vec3(12.0, 0.0, 10.0), wp.quat_identity())
+            anchor_body = builder.add_link(xform=far_xform, mass=1.0, inertia=wp.mat33(np.eye(3)))
+            j = builder.add_joint_fixed(-1, anchor_body, parent_xform=far_xform)
+            builder.add_articulation([j])
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(model, iterations=5, rigid_contact_history=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", contact_matching="sticky")
+        contacts = pipeline.contacts()
+        s0, s1 = model.state(), model.state()
+        qd = s0.body_qd.numpy()
+        qd[body, 2] = -3.0
+        qd[body, 3] = 5.0
+        s0.body_qd.assign(qd)
+        for _ in range(30):
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, None, contacts, 1.0 / 60.0)
+            s0, s1 = s1, s0
+        return np.concatenate([s0.body_q.numpy()[body], s0.body_qd.numpy()[body]])
+
+    if str(device).startswith("cpu"):
+        np.testing.assert_array_equal(run_drop(False), run_drop(True))
+    else:
+        # Compare angular velocity at the box half-width using the same linear speed tolerance.
+        a, b = run_drop(False), run_drop(True)
+        np.testing.assert_allclose(a[:-3], b[:-3], rtol=0.0, atol=1.0e-4)
+        np.testing.assert_allclose(a[-3:], b[-3:], rtol=0.0, atol=1.0e-4 / 0.02)
 
 
 def _spring_damping_is_axial(test, device):
@@ -3998,7 +5391,8 @@ def _contact_damping_direction(test, device):
 
         # The vertex moves 3 cm over 0.1 s. Both rigid rows use kd / dt = 200 N/m.
         normal = np.array([0.0, 0.0, 1.0])
-        normal_hessians = np.array([500.0, 200.0, 200.0])[:, None, None] * np.outer(normal, normal)
+        # With rho=100, the series stiffness changes from 50 to 75 N/m while closing.
+        normal_hessians = np.array([500.0, 200.0, 25.0])[:, None, None] * np.outer(normal, normal)
         # Above the rigid row's 1 nm cutoff but below half a float32 ULP at 4 cm of travel.
         tiny_depth = 1.5e-9
         for direction, travel, depth, expected in (
@@ -4023,8 +5417,333 @@ def _contact_damping_direction(test, device):
                 forces = damping_forces.numpy()
                 hessians = damping_hessians.numpy()
                 np.testing.assert_allclose(forces[0], 15.0 * normal if direction < 0 else 0.0, atol=1.0e-5)
-                np.testing.assert_allclose(forces[1:], np.array([expected, expected])[:, None] * normal, rtol=1.0e-5)
+                np.testing.assert_allclose(
+                    forces[1:], np.array([expected, expected * (25.0 / 200.0)])[:, None] * normal, rtol=1.0e-5
+                )
                 np.testing.assert_allclose(hessians, normal_hessians if direction < 0 else 0.0, atol=1.0e-5)
+
+
+def _contact_damping_matches_closed_form(test, device):
+    """Verify first-touch and two-body contact damping against the implicit step.
+
+    Without gravity or friction, a sphere approaches at ``speed`` from compression ``p`` (negative for a gap).
+    For these closing contacts, ``A = m / dt^2`` (reduced mass for a pair), ``D = kd / dt``, and
+    ``A (p + speed dt - C) = ke C + D (C - max(p, 0))`` determines the end compression ``C``.
+
+    Check ground contact at ten and eleven iterations to catch alternating first-touch responses,
+    and a same-color dynamic pair with and without an initial gap to check coupled damping.
+    The exported normal force must match the momentum change, including the damper.
+    """
+    radius, speed, dt = 0.1, 1.0, 1.0 / 60.0
+    # Partner mass [kg] (None: the ground plane), start compression [m], kd [N*s/m], iterations, tolerance [m/s].
+    cases = (
+        (None, -0.012, 100.0, (10, 11), 1.0e-4),
+        (100.0, 0.001, 1.0e4, (10,), 2.0e-3),
+        (100.0, -0.012, 1.0e4, (10,), 2.0e-3),
+    )
+    for partner_mass, start, kd, iteration_counts, tolerance in cases:
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(density=0.0, mu=0.0, kd=kd, mu_torsional=0.0, mu_rolling=0.0)
+        if partner_mass is None:
+            builder.add_ground_plane(cfg=cfg)
+            masses, heights, reduced_mass = (1.0,), (radius - start,), 1.0
+        else:
+            masses, heights = (partner_mass, 1.0), (0.0, 2.0 * radius - start)
+            reduced_mass = partner_mass / (partner_mass + 1.0)
+        for mass, height in zip(masses, heights, strict=True):
+            body = builder.add_body(
+                xform=wp.transform((0.0, 0.0, height), wp.quat_identity()),
+                mass=mass,
+                inertia=wp.mat33(np.eye(3) * 0.004 * mass),
+                lock_inertia=True,
+            )
+            builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+        builder.color()
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+        support, dashpot = reduced_mass / dt**2, kd / dt
+        compression = (support * (start + speed * dt) + dashpot * max(start, 0.0)) / (support + cfg.ke + dashpot)
+        for iterations in iteration_counts:
+            with test.subTest(partner_mass=partner_mass, start=start, iterations=iterations):
+                solver = newton.solvers.SolverVBD(model, iterations=iterations)
+                contacts = pipeline.contacts()
+                state_0, state_1 = model.state(), model.state()
+                body_qd = state_0.body_qd.numpy()
+                body_qd[-1, 2] = -speed
+                state_0.body_qd.assign(body_qd)
+                pipeline.collide(state_0, contacts)
+                start_body_q = wp.clone(state_0.body_q)  # the step advances the input state's poses in place
+                solver.step(state_0, state_1, None, contacts, dt)
+                body_qd = state_1.body_qd.numpy()
+                closing_velocity = body_qd[-1, 2] - (0.0 if partner_mass is None else body_qd[0, 2])
+                test.assertAlmostEqual(float(closing_velocity), (start - compression) / dt, delta=tolerance)
+                # The exported contact force is the applied one, damper included: it is what turned the moving
+                # sphere's momentum in this step.
+                _body_0, body_1, _point_0, _point_1, force_on_body_1, _count = solver.collect_rigid_contact_forces(
+                    state_1.body_q, start_body_q, contacts, dt
+                )
+                side = 1.0 if int(body_1.numpy()[0]) == model.body_count - 1 else -1.0
+                applied = masses[-1] * (float(body_qd[-1, 2]) + speed) / dt
+                test.assertAlmostEqual(side * float(force_on_body_1.numpy()[0, 2]), applied, delta=0.02 * applied)
+
+
+def _contact_damping_keeps_sphere_stack_at_rest(test, device):
+    """Verify mixed-color settling and bound the warm-started stack's upward hop.
+
+    ``mixed_color`` splits ``[0, 1]`` and ``[2]`` across color groups, catching a damper coupled only
+    on same-color contacts (1.2 m/s blowup). ``warm_started`` enables sticky contact history, catching
+    an unrescaled retained multiplier (31 mm upward hop when amplified by ``1 + kd / (dt ke)``).
+    The warm-started assertion bounds the hop only; it does not establish settling.
+    """
+    radius, dt = 0.1, 1.0 / 60.0
+    for mode, steps in (("mixed_color", 60), ("warm_started", 120)):
+        with test.subTest(mode=mode):
+            builder = newton.ModelBuilder()
+            cfg = builder.ShapeConfig(density=0.0, ke=1.0e5, kd=1.0e4, mu=0.0, mu_torsional=0.0, mu_rolling=0.0)
+            builder.add_ground_plane(cfg=cfg)
+            for level in range(3):
+                body = builder.add_body(
+                    xform=wp.transform((0.0, 0.0, (2.0 * level + 1.0) * radius), wp.quat_identity()),
+                    mass=1.0,
+                    inertia=wp.mat33(np.eye(3) * 0.004),
+                    lock_inertia=True,
+                )
+                builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+            builder.color()
+            if mode == "mixed_color":
+                builder.body_color_groups = [np.array([0, 1], dtype=np.int32), np.array([2], dtype=np.int32)]
+            model = builder.finalize(device=device)
+            use_history = mode == "warm_started"
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="nxn", contact_matching="sticky" if use_history else "disabled"
+            )
+            solver = newton.solvers.SolverVBD(model, iterations=10, rigid_contact_history=use_history)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            top_start = float(state_0.body_q.numpy()[2, 2])
+            top_peak, peak_speed = top_start, 0.0
+            for _ in range(steps):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, None, contacts, dt)
+                state_0, state_1 = state_1, state_0
+                body_q, body_qd = state_0.body_q.numpy(), state_0.body_qd.numpy()
+                test.assertTrue(np.isfinite(body_q).all(), "Stack poses must remain finite")
+                test.assertTrue(np.isfinite(body_qd).all(), "Stack velocities must remain finite")
+                top_peak = max(top_peak, float(body_q[2, 2]))
+                peak_speed = max(peak_speed, float(np.abs(body_qd[:, 2]).max()))
+            if use_history:
+                test.assertLess(top_peak - top_start, 1.0e-3)
+            else:
+                test.assertLess(peak_speed, 0.2)
+                test.assertLess(float(np.abs(state_0.body_qd.numpy()[:, 2]).max()), 1.0e-3)
+
+
+def _mimic_joint_properties_notify_is_graph_capturable(test, device):
+    """Verify D6 mimic fan-in updates its material blocks in captured and deterministic execution."""
+    builder = newton.ModelBuilder()
+    # 96 six-DOF followers contribute 1152 matrix updates per target, above the
+    # default 1024-record floor. Reuse this model across modes.
+    follower_count = 96
+    joints = []
+    axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    for index in range(follower_count + 1):
+        body = builder.add_link(
+            xform=wp.transform((0.2 * index, 0.0, 0.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3)),
+            lock_inertia=True,
+        )
+        if index < 2:
+            builder.add_shape_sphere(body, radius=0.05, cfg=builder.ShapeConfig(density=0.0))
+        joints.append(
+            builder.add_joint_d6(
+                -1,
+                body,
+                linear_axes=[builder.JointDofConfig(axis=axis) for axis in axes],
+                angular_axes=[builder.JointDofConfig(axis=axis) for axis in axes],
+            )
+        )
+    builder.add_articulation(joints)
+    for follower in joints[1:]:
+        builder.set_joint_mimic(follower, joints[0], coeffs=(0.0, 2.0))
+    builder.color()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state = model.state()
+    expected = np.broadcast_to(np.eye(3), (follower_count + 1, 3, 3)).copy()
+    expected[0] *= 4.0 * follower_count
+    modes = [wp.DeterministicMode.NOT_GUARANTEED]
+    if wp.get_device(device).is_cuda:
+        modes.append(wp.DeterministicMode.RUN_TO_RUN)
+    for mode in modes:
+        with test.subTest(deterministic=mode):
+            model.joint_enabled.fill_(True)
+            solver = newton.solvers.SolverVBD(
+                model, rigid_joint_linear_ke=1.0e4, rigid_joint_angular_ke=2.0e4, deterministic=mode
+            )
+            solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+            np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), 1.0e4 * expected)
+            np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), 2.0e4 * expected)
+            test.assertEqual(solver._non_graphable_model_flags() & int(newton.ModelFlags.JOINT_PROPERTIES), 0)
+            model.joint_enabled.assign(np.array([True] + [False] * follower_count, dtype=bool))
+            if wp.get_device(device).is_cuda:
+                with wp.ScopedDevice(device), wp.ScopedCapture() as cap:
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                    solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+                wp.capture_launch(cap.graph)
+            else:
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+            np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), np.zeros_like(expected))
+            np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), np.zeros_like(expected))
+            if wp.get_device(device).is_cuda:
+                model.joint_enabled.fill_(True)
+                wp.capture_launch(cap.graph)
+                np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), 1.0e4 * expected)
+                np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), 2.0e4 * expected)
+
+
+def _ground_friction_during_damped_impact_and_sliding(test, device):
+    """Verify Coulomb braking follows the total normal reaction during a damped impact and ``mu * g`` once settled."""
+    ke, kd, mu, gravity, dt = 2.5e3, 100.0, 0.5, 9.81, 1.0 / 60.0
+    vx_0, vz_0 = 3.0, -0.5
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(density=25.0, ke=ke, kd=kd, mu=mu, mu_torsional=0.0, mu_rolling=0.0)
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+    state_0, state_1 = model.state(), model.state()
+    qd = state_0.body_qd.numpy()
+    qd[0, 0], qd[0, 2] = vx_0, vz_0
+    state_0.body_qd.assign(qd)
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    speeds_x, speeds_z = [], []
+    for _step in range(23):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, None, contacts, dt)
+        state_0, state_1 = state_1, state_0
+        qd_now = state_0.body_qd.numpy()[0]
+        speeds_x.append(float(qd_now[0]))
+        speeds_z.append(float(qd_now[2]))
+    # Step 1 starts at zero penetration, so the spring carries only ke / (ke + kd / dt) = 0.29 of the normal
+    # impulse and the closing damper the rest. Coulomb friction is bounded by their sum; bounding it by the
+    # spring's share alone would brake at 0.29 of this value.
+    total_normal_accel = (speeds_z[0] - vz_0) / dt + gravity
+    impact_decel = (vx_0 - speeds_x[0]) / dt
+    expected_impact_decel = mu * total_normal_accel
+    test.assertAlmostEqual(impact_decel, expected_impact_decel, delta=0.05 * expected_impact_decel)
+    # Once the damped landing settles, steady sliding decelerates at mu * g.
+    deceleration = (speeds_x[14] - speeds_x[22]) / (8.0 * dt)
+    test.assertAlmostEqual(deceleration, mu * gravity, delta=0.02 * mu * gravity)
+
+
+def _oblique_damped_impact_preserves_normal_force(test, device):
+    """Friction much larger than the elastic normal force must not contaminate the damped reaction."""
+    radius, ke, kd, dt = 0.1, 1.0e-6, 100.0, 0.01
+    normal = np.array([0.5, 0.0, math.sqrt(0.75)])
+    tangent = np.array([normal[2], 0.0, -normal[0]])
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = builder.ShapeConfig(density=0.0, ke=ke, kd=kd, mu=0.5)
+    builder.add_shape_plane(plane=(*normal, 0.0), width=0.0, length=0.0, cfg=cfg)
+    body = builder.add_body(
+        xform=wp.transform(radius * normal, wp.quat_identity()),
+        mass=1.0,
+        inertia=wp.mat33(np.eye(3) * (0.4 * radius**2)),
+        lock_inertia=True,
+    )
+    builder.add_shape_sphere(body, radius=radius, cfg=cfg)
+    velocity = 4.0 * tangent - normal
+    builder.body_qd[body] = wp.spatial_vector(*velocity, 0.0, 0.0, 0.0)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=15)
+    state_in, state_out = model.state(), model.state()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    previous_q = wp.clone(state_in.body_q)
+    solver.step(state_in, state_out, None, contacts, dt)
+    # The normal goes through the sphere center. Its implicit one-step velocity is independent of slip.
+    expected_speed = -1.0 / (1.0 + dt * kd + dt**2 * ke)
+    test.assertAlmostEqual(float(state_out.body_qd.numpy()[body, :3] @ normal), expected_speed, delta=1.0e-4)
+    _, _, _, _, forces, count = solver.collect_rigid_contact_forces(state_out.body_q, previous_q, contacts, dt)
+    test.assertEqual(int(count.numpy()[0]), 1)
+    normal_force = float(forces.numpy()[0] @ contacts.rigid_contact_normal.numpy()[0])
+    test.assertAlmostEqual(normal_force, (expected_speed + 1.0) / dt, delta=0.01)
+
+
+def _contact_damping_row_keeps_float32_scale(test, device):
+    """Verify damped-row scale, branch continuity, and its geometric activation threshold."""
+    sweeps = 10_000
+    out_large_rho = wp.zeros(1, dtype=wp.vec3, device=device)
+    out_stiff = wp.zeros(1, dtype=wp.vec2, device=device)
+    out_branch = wp.zeros(1, dtype=wp.vec2, device=device)
+    out_geometry = wp.zeros(4, dtype=wp.vec3, device=device)
+    previous_q = wp.array(
+        [wp.transform((0.0, 0.0, z), wp.quat_identity()) for z in (1.0, 1.0 + 2.0**-10, 0.0, 0.25 - 2.0**-25)],
+        dtype=wp.transform,
+        device=device,
+    )
+    wp.launch(
+        _eval_damped_normal_row_scale_kernel,
+        dim=1,
+        inputs=[sweeps, previous_q],
+        outputs=[out_large_rho, out_stiff, out_branch, out_geometry],
+        device=device,
+    )
+    large_rho = out_large_rho.numpy()[0]
+    stiff = out_stiff.numpy()[0]
+    np.testing.assert_allclose(large_rho, np.array([2.0e13, 1.0e13, 2.0e5]), rtol=1.0e-5)
+    # In this loading branch the elastic multiplier decays by K / (K + rho) per sweep (K = ke + kd/dt).
+    elastic = 1.0e5 * (2.01e8 / (2.01e8 + 10.0)) ** sweeps
+    total = elastic + 1.0e6 * (elastic / 2.0e8 - 1.0e-4)
+    np.testing.assert_allclose(stiff, [total, elastic], rtol=0.0, atol=sweeps * np.spacing(np.float32(1.0e5)))
+    test.assertLess(float(stiff[1]), 1.0e5)
+    # The elastic force is continuous across the end of the loading branch: the elastic branch starts from the
+    # converted multiplier (from the stored one it would return 89.2 N on the far side).
+    np.testing.assert_allclose(out_branch.numpy()[0], [100.0 + 2.0 / 3.0, 99.2], rtol=1.0e-4)
+
+    def scalar_reference(compression, activation, rho, retained):
+        # Independently solve F(x) + rho*x = L + rho*C, with the physical law
+        # F(x) = k*x + D*max(x-activation, 0), using scalar double bisection.
+        stiffness, damping = 1.0e5, 6.0e5
+        load = retained + damping * max(retained / stiffness - activation, 0.0)
+        rhs = load + rho * compression
+        low, high = 0.0, rhs / (stiffness + rho)
+        for _ in range(64):
+            auxiliary = 0.5 * (low + high)
+            value = (stiffness + rho) * auxiliary + damping * max(auxiliary - activation, 0.0)
+            if value < rhs:
+                low = auxiliary
+            else:
+                high = auxiliary
+        auxiliary = 0.5 * (low + high)
+        force = stiffness * auxiliary + damping * max(auxiliary - activation, 0.0)
+        slope = stiffness + (damping if auxiliary > activation else 0.0)
+        return force, rho * slope / (rho + slope)
+
+    # Binary endpoint differences and previous compression are exact. The last current
+    # compression rounds to 1 in float32; its fixed previous activation must not round to zero.
+    compressions = np.array([2.0**-10 + 2.0**-23, 2.0**-15 - 2.0**-27, 1.0], dtype=np.float32)
+    cases = ((2.0**-10, 1.0e5, 100.0), (3.0 * 2.0**-27, 1.0, 1.0), (3.0 * 2.0**-27, 1.0, 1.0))
+    expected = np.array([scalar_reference(float(c), *case) for c, case in zip(compressions, cases, strict=True)])
+    responses = out_geometry.numpy().astype(np.float64)
+    np.testing.assert_allclose(responses[3], [2.0, 0.0, 8.0])
+    geometry = responses[:3]
+    eps = np.finfo(np.float32).eps
+    np.testing.assert_allclose(geometry[:, 2], compressions, rtol=4.0 * eps)
+    np.testing.assert_allclose(geometry[:, :2], expected, rtol=32.0 * eps)
+
+    # On the active loading branch, a fixed previous state has an affine force response to
+    # current compression. Its intercept must stay fixed as the current iterate changes scale.
+    intercept = geometry[1:, 0] - geometry[1:, 1] * geometry[1:, 2]
+    error_scale = np.max(np.abs(geometry[1:, 0]) + np.abs(geometry[1:, 1] * geometry[1:, 2]))
+    np.testing.assert_allclose(intercept, np.full(2, intercept[0]), rtol=0.0, atol=32.0 * eps * error_scale)
 
 
 def _d6_fully_free_structural_slots_are_inactive(test, device):
@@ -5122,6 +6841,7 @@ def _rigid_contact_reset_lifecycle(test, device):
             saved_lambda[slot] = normal[i] * mag
             saved_normal[slot] = normal[i]
         solver._prev_contact_lambda.assign(saved_lambda)
+        solver._prev_contact_lambda_normal.assign(np.sum(saved_lambda * saved_normal, axis=1))
         solver._prev_contact_normal.assign(saved_normal)
         return n, rw, normal
 
@@ -5144,6 +6864,9 @@ def _rigid_contact_reset_lifecycle(test, device):
     lam2 = solver.body_body_contact_lambda.numpy()[:n2]
     expected2 = np.where(rw2[:, None] == 0, 0.0, normal2 * 8.0 * retention)
     np.testing.assert_allclose(lam2, expected2, atol=1.0e-3)
+    np.testing.assert_allclose(
+        solver.body_body_contact_lambda_normal.numpy()[:n2], np.where(rw2 == 0, 0.0, 8.0 * retention)
+    )
 
     # Frame 3: the reset was one-shot, so both worlds warm-restore their seeds.
     pipeline.collide(state_in, contacts)
@@ -5438,6 +7161,7 @@ def _rigid_contact_history_snapshot_copies_active_rows(test, device):
         lam_angular = wp.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]], dtype=wp.vec3, device=device)
 
         prev_lambda = wp.zeros(3, dtype=wp.vec3, device=device)
+        prev_lambda_normal = wp.zeros(3, dtype=float, device=device)
         prev_lambda_angular = wp.zeros(3, dtype=wp.vec3, device=device)
         prev_normal = wp.zeros(3, dtype=wp.vec3, device=device)
         history_frame = wp.zeros(2, dtype=wp.int32, device=device)
@@ -5445,9 +7169,18 @@ def _rigid_contact_history_snapshot_copies_active_rows(test, device):
         wp.launch(
             snapshot_body_body_contact_history,
             dim=3,
-            inputs=[contact_count, normal, lam, lam_angular, wp.array([7], dtype=wp.int32, device=device), 3],
+            inputs=[
+                contact_count,
+                normal,
+                lam,
+                wp.array([3.0, 5.0, 7.0], dtype=float, device=device),
+                lam_angular,
+                wp.array([7], dtype=wp.int32, device=device),
+                3,
+            ],
             outputs=[
                 prev_lambda,
+                prev_lambda_normal,
                 prev_lambda_angular,
                 prev_normal,
                 history_frame,
@@ -5458,6 +7191,7 @@ def _rigid_contact_history_snapshot_copies_active_rows(test, device):
         np.testing.assert_allclose(prev_lambda.numpy()[:2], lam.numpy()[:2])
         np.testing.assert_allclose(prev_lambda_angular.numpy()[:2], lam_angular.numpy()[:2])
         np.testing.assert_allclose(prev_normal.numpy()[:2], normal.numpy()[:2])
+        np.testing.assert_array_equal(prev_lambda_normal.numpy(), [3.0, 5.0, 0.0])
         np.testing.assert_allclose(prev_lambda.numpy()[2], [0.0, 0.0, 0.0])
         np.testing.assert_allclose(prev_lambda_angular.numpy()[2], [0.0, 0.0, 0.0])
         # The snapshotted contact set: buffer id and its contact generation.
@@ -7197,6 +8931,7 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
         for name, match_generation, contact_generation, buffer_id, frame, expected in cases:
             history = RigidContactHistory()
             history.lambda_ = wp.array(hist_lambda, dtype=wp.vec3, device=device)
+            history.lambda_normal = wp.array([row[2] for row in hist_lambda], dtype=float, device=device)
             history.lambda_angular = wp.zeros(2, dtype=wp.vec3, device=device)
             history.normal = wp.array([[0.0, 0.0, 1.0]] * 2, dtype=wp.vec3, device=device)
             lam = wp.zeros(2, dtype=wp.vec3, device=device)
@@ -7217,6 +8952,7 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
                     wp.zeros(2, dtype=float, device=device),
                     None,
                     1,
+                    False,
                     wp.array([1, 0], dtype=wp.int32, device=device),
                     wp.array([match_generation], dtype=wp.int32, device=device),
                     wp.array([contact_generation], dtype=wp.int32, device=device),
@@ -7229,7 +8965,7 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
                     None,
                     None,
                 ],
-                outputs=[lam, lam_angular, *material],
+                outputs=[lam, wp.zeros(2, dtype=float, device=device), lam_angular, *material],
                 device=device,
             )
             np.testing.assert_allclose(lam.numpy(), expected, err_msg=name)
@@ -7668,9 +9404,14 @@ class TestSolverVBD(unittest.TestCase):
 
         kernels = (
             accumulate_body_body_contacts_per_body,
+            rigid_vbd_kernels.create_accumulate_body_body_contacts_per_body(True),
             compute_rigid_contact_forces,
             update_duals_body_body_contacts,
-            rigid_vbd_kernels.create_update_duals_body_body_contacts(False),
+            rigid_vbd_kernels.create_update_duals_body_body_contacts(False, False, False),
+            rigid_vbd_kernels.create_update_duals_body_body_contacts(False, True, False),
+            rigid_vbd_kernels.create_update_duals_body_body_contacts(False, True, True),
+            rigid_vbd_kernels.create_update_duals_body_body_contacts(True, False, False),
+            rigid_vbd_kernels.create_update_duals_body_body_contacts(True, True, False),
             update_duals_joint,
             solver._solve_rigid_body_kernel,
         )
@@ -7710,10 +9451,17 @@ class TestSolverVBD(unittest.TestCase):
             for module in fast_modules:
                 self.assertEqual(wp.get_module_options(module=module)["fast_math"], enable_fast_math)
             self.assertFalse(wp.get_module_options(module=rigid_vbd_kernels)["fast_math"])
-            for kernel in (accumulate_body_body_contacts_per_body, compute_rigid_contact_forces):
-                self.assertFalse(wp.get_module_options(module=kernel.module)["fast_math"])
-            for refresh in (False, True):
-                kernel = rigid_vbd_kernels.create_update_duals_body_body_contacts(refresh)
+            for kernel in (
+                accumulate_body_body_contacts_per_body,
+                rigid_vbd_kernels.create_accumulate_body_body_contacts_per_body(True),
+                compute_rigid_contact_forces,
+                update_duals_body_body_contacts,
+                rigid_vbd_kernels.create_update_duals_body_body_contacts(False, False, False),
+                rigid_vbd_kernels.create_update_duals_body_body_contacts(False, True, False),
+                rigid_vbd_kernels.create_update_duals_body_body_contacts(False, True, True),
+                rigid_vbd_kernels.create_update_duals_body_body_contacts(True, False, False),
+                rigid_vbd_kernels.create_update_duals_body_body_contacts(True, True, False),
+            ):
                 self.assertFalse(wp.get_module_options(module=kernel.module)["fast_math"])
 
     def test_rigid_block_dim(self):
@@ -7880,6 +9628,12 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
+    "test_rigid_contact_history_damped_refresh_preserves_friction",
+    _rigid_contact_history_damped_refresh_preserves_friction,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
     "test_rigid_joint_angular_rho_seed_uses_mean_mobility",
     _rigid_joint_angular_rho_seed_uses_mean_mobility,
     devices=devices,
@@ -7918,6 +9672,18 @@ add_function_test(
     TestSolverVBD,
     "test_rigid_contact_structural_support_conditions_tangent_rho",
     _rigid_contact_structural_support_conditions_tangent_rho,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_conditioning_follows_joint_directions",
+    _rigid_contact_conditioning_follows_joint_directions,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_conditioning_counts_holding_contacts",
+    _rigid_contact_conditioning_counts_holding_contacts,
     devices=devices,
 )
 add_function_test(
@@ -8060,6 +9826,36 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
+    "test_body_body_contact_damping_impact_weight_scope",
+    _body_body_contact_damping_impact_weight_scope,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_body_contact_damping_lands_spinning_box",
+    _body_body_contact_damping_lands_spinning_box,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_history_light_slider_stack_stays_down",
+    _rigid_contact_history_light_slider_stack_stays_down,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_contact_conditioning_oblique_stiff_drive_and_overflow_safety",
+    _contact_conditioning_oblique_stiff_drive_and_overflow_safety,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_history_disconnected_joint_invariance",
+    _rigid_contact_history_disconnected_joint_invariance,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
     "test_body_particle_contact_damping_lands_particle",
     _body_particle_contact_damping_lands_particle,
     devices=devices,
@@ -8110,6 +9906,42 @@ add_function_test(
     TestSolverVBD,
     "test_contact_damping_direction",
     _contact_damping_direction,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_contact_damping_matches_closed_form",
+    _contact_damping_matches_closed_form,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_contact_damping_keeps_sphere_stack_at_rest",
+    _contact_damping_keeps_sphere_stack_at_rest,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_mimic_joint_properties_notify_is_graph_capturable",
+    _mimic_joint_properties_notify_is_graph_capturable,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_ground_friction_during_damped_impact_and_sliding",
+    _ground_friction_during_damped_impact_and_sliding,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_oblique_damped_impact_preserves_normal_force",
+    _oblique_damped_impact_preserves_normal_force,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_contact_damping_row_keeps_float32_scale",
+    _contact_damping_row_keeps_float32_scale,
     devices=devices,
 )
 add_function_test(

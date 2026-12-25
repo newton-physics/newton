@@ -151,6 +151,18 @@ def _alm_relaxed_ascent(lam: Any, R: Any, material_k: float, rho: float) -> Any:
 
 
 @wp.func
+def _alm_relaxed_ascent_and_stiffness(lam: float, R: float, material_k: float, rho: float):
+    """Return ``(lam_new, k_eff)``: :func:`_alm_relaxed_ascent` and the row's primal stiffness.
+
+    Both come from one coefficient set.
+    """
+    s, k_eff, a = _compliant_alm_coefficients(material_k, rho)
+    if material_k >= rho:
+        return lam + (k_eff * R - a * lam), k_eff
+    return s * lam + k_eff * R, k_eff
+
+
+@wp.func
 def _material_force_terms(rho: float, material_k: float, dual: Any):
     """Return ``(k_eff, s * dual)``, the ``(k, lam_eff)`` pair of a row force ``k*C + lam_eff``.
 
@@ -232,14 +244,12 @@ def _contact_auto_normal_rho(
 @wp.func
 def _contact_auto_tangent_rho(
     tangent_support: wp.mat22,
-    normal_rho: float,
     structural_support: float,
 ):
     """Apply the structural floor to both cached tangent eigenvalues."""
-    floor = wp.min(normal_rho, structural_support)
     return wp.mat22(
-        wp.max(tangent_support[0, 0], floor),
-        wp.max(tangent_support[0, 1], floor),
+        wp.max(tangent_support[0, 0], structural_support),
+        wp.max(tangent_support[0, 1], structural_support),
         tangent_support[1, 0],
         tangent_support[1, 1],
     )
@@ -253,6 +263,7 @@ def _contact_auto_tangent_rho(
 @wp.struct
 class RigidContactHistory:
     lambda_: wp.array[wp.vec3]
+    lambda_normal: wp.array[float]
     lambda_angular: wp.array[wp.vec3]
     normal: wp.array[wp.vec3]
 
@@ -768,48 +779,84 @@ def _regularized_coulomb_scale(u_norm: float, eps_u: float) -> float:
 
 
 @wp.func
-def _compliant_contact_dual_step(
-    lam_old: wp.vec3,
-    normal: wp.vec3,
-    normal_residual: float,
-    tangent_residual: wp.vec3,
-    material_k: float,
-    mu: float,
-    rho_n: float,
-    rho_t: wp.mat22,
-):
-    """Advance a finite-normal/ideal-Coulomb contact multiplier.
+def _contact_start_compression(prev_a: wp.vec3, prev_b: wp.vec3, normal: wp.vec3, contact_margin: float):
+    """Return a row's compression at its previous poses in its current contact frame.
 
-    The normal dual is updated and projected first. The tangent trial is then
-    projected into the Coulomb disk defined by that normal update.
+    The poses are fixed during a step, so contact setup stores this once per row. The closing
+    damper acts on compression gained above it, less the row's normal stabilization bias.
     """
-    lam_n_old = wp.dot(lam_old, normal)
-    lam_t_old = lam_old - normal * lam_n_old
-
-    lam_n_new = wp.max(_alm_relaxed_ascent(lam_n_old, normal_residual, material_k, rho_n), 0.0)
-
-    cone_limit = mu * lam_n_new
-    lam_t_new = _project_friction_update_force_only(lam_t_old, tangent_residual, normal, rho_t, cone_limit)
-
-    return normal * lam_n_new + lam_t_new
+    return wp.max(contact_margin - wp.dot(normal, prev_b - prev_a), 0.0)
 
 
 @wp.func
-def _contact_force_terms(
-    normal_rho: float,
-    material_k: float,
-    lam: wp.vec3,
-    normal: wp.vec3,
-):
-    """Apply the ALM scaling to a contact multiplier's normal component only.
+def _contact_damping_activation(start_compression: float, normal_bias: float, stabilize_normal: bool):
+    activation = start_compression - normal_bias
+    # With stabilization off, the tangential anchor can still project onto the normal at roundoff.
+    return activation if stabilize_normal else wp.max(activation, 0.0)
 
-    Returns the ``(k, lam_eff)`` pair of the force ``k*C + lam_eff``. Friction is
-    a Coulomb bound with no material stiffness, so it passes through unscaled.
+
+@wp.func
+def _contact_damped_normal_response(
+    penetration: float,
+    activation_penetration: float,
+    material_k: float,
+    material_kd: float,
+    rho: float,
+    lambda_normal: float,
+    dt: float,
+):
+    """Eliminate a unilateral spring and closing damper (``material_kd > 0``), using an elastic normal multiplier.
+
+    ``activation_penetration`` is the row's step-start compression less its normal stabilization
+    bias. The damper acts on geometric compression gained above that threshold.
+    Return ``(total_force, elastic_force, primal_k)``: ``total_force`` is the row's
+    reaction and the Coulomb normal load, ``elastic_force`` the stored multiplier.
     """
-    lambda_n = wp.dot(lam, normal)
-    normal_primal_k, lambda_n_eff = _material_force_terms(normal_rho, material_k, lambda_n)
-    lam_n = normal * lambda_n
-    return normal_primal_k, normal * lambda_n_eff + (lam - lam_n)
+    if material_k <= 0.0 or rho <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    if activation_penetration < 0.0:
+        # The damper can load before the stabilized spring. Keep the spring multiplier elastic.
+        elastic, spring_metric = _alm_relaxed_ascent_and_stiffness(lambda_normal, penetration, material_k, rho)
+        if elastic <= 0.0:
+            elastic = 0.0
+            spring_metric = 0.0
+        stroke = penetration - activation_penetration
+        if stroke > 0.0:
+            damping_k = material_kd / dt
+            return elastic + damping_k * stroke, elastic, spring_metric + damping_k
+        return elastic, elastic, spring_metric
+
+    increment = penetration - activation_penetration
+    transition_force = material_k * activation_penetration
+    damping_k = material_kd / dt
+
+    # Only the spring's part of the reaction is stored. Its excess above the transition force
+    # (the spring force before this step's compression) is material_k * d for the compression d
+    # gained in this step, and the damper adds damping_k * d for the same d: the total excess is
+    # the stored excess times (1 + damping_k / material_k). Contact setup scales a retained
+    # excess so that this holds for it too.
+    total_lambda = wp.max(lambda_normal, 0.0)
+    coupled_lam_excess = total_lambda - transition_force
+    if coupled_lam_excess > 0.0:
+        coupled_lam_excess += damping_k * (coupled_lam_excess / material_k)
+        total_lambda = transition_force + coupled_lam_excess
+    # Loading branch: spring and damper share the row.
+    total_k = material_k + damping_k
+    force_excess, total_primal_k = _alm_relaxed_ascent_and_stiffness(coupled_lam_excess, increment, total_k, rho)
+    if force_excess > 0.0:
+        elastic_excess = material_k * (force_excess / total_k)
+        if wp.isinf(total_k) and not wp.isinf(damping_k):
+            elastic_excess = force_excess * ((0.5 * material_k) / (0.5 * material_k + 0.5 * damping_k))
+        elastic_force = transition_force + elastic_excess
+        return transition_force + force_excess, elastic_force, total_primal_k
+
+    # Elastic branch: the plain compliant row. A converted seed stays converted here, which keeps the
+    # response continuous where the loading branch ends.
+    force, elastic_k = _alm_relaxed_ascent_and_stiffness(total_lambda, penetration, material_k, rho)
+    if force <= 0.0:
+        return 0.0, 0.0, 0.0
+    return force, force, elastic_k
 
 
 @wp.func
@@ -840,6 +887,317 @@ def _contact_delassus_w(
 
 
 @wp.func
+def _invert_identity_plus_mat33(a: wp.mat33):
+    """Return ``(I + a)^-1``, scaling the rows first so the float32 determinant of ``wp.inverse`` cannot overflow."""
+    m = wp.identity(3, float) + a
+    s = wp.diag(
+        wp.vec3(
+            1.0 / wp.max(wp.max(wp.abs(m[0])), 1.0),
+            1.0 / wp.max(wp.max(wp.abs(m[1])), 1.0),
+            1.0 / wp.max(wp.max(wp.abs(m[2])), 1.0),
+        )
+    )
+    # (S M)^-1 S = M^-1 for the diagonal row scale S.
+    return wp.inverse(s * m) * s
+
+
+@wp.func
+def _invert_identity_plus_mat33_f64(a: wp.mat33d):
+    """Return ``(I + a)^-1`` in float64 when stiff oblique joint blocks exceed float32 conditioning."""
+    one = wp.float64(1.0)
+    m = wp.identity(3, wp.float64) + a
+    s = wp.diag(
+        wp.vec3d(
+            one / wp.max(wp.max(wp.abs(m[0])), one),
+            one / wp.max(wp.max(wp.abs(m[1])), one),
+            one / wp.max(wp.max(wp.abs(m[2])), one),
+        )
+    )
+    return wp.inverse(s * m) * s
+
+
+@wp.func
+def _contact_opposing_holder(
+    body_id: int,
+    contact: int,
+    push: wp.vec3,
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    shape_body: wp.array[wp.int32],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
+    reach: float,
+):
+    """Return ``(material_k, w_other, on_shape0)`` of a contact that holds ``body_id`` against ``push``.
+
+    ``material_k`` is zero unless the contact touches, penetrates or closes when the body travels
+    ``reach`` along ``push``, its normal pushes the body against ``push``,
+    and its material stiffness is positive and finite; hard recovery rows use their cached finite
+    stiffness, and a recovery row rejected by the solve cannot hold. ``w_other`` is the Delassus term
+    along the normal of the body on the contact's other side, zero for a world, static, or kinematic
+    shape. ``on_shape0`` tells whether ``body_id`` owns the contact's shape 0.
+    """
+    s0 = rigid_contact_shape0[contact]
+    s1 = rigid_contact_shape1[contact]
+    b0 = shape_body[s0] if s0 >= 0 else -1
+    b1 = shape_body[s1] if s1 >= 0 else -1
+    on_shape0 = b0 == body_id
+    # The normal points from shape 0 to shape 1: the contact pushes body 1 along it and body 0 against it.
+    n = rigid_contact_normal[contact]
+    p0 = rigid_contact_point0[contact]
+    p1 = rigid_contact_point1[contact]
+    other = b0
+    other_point = p0
+    push_j = n
+    if on_shape0:
+        other = b1
+        other_point = p1
+        push_j = -n
+    if wp.dot(push, push_j) >= 0.0:
+        return 0.0, 0.0, on_shape0
+    # A recovery row rejected by the solve cannot hold another contact.
+    if _recovery_slot(recovery, contact_generation, s0, s1, b0, b1, body_q, n) < -1:
+        return 0.0, 0.0, on_shape0
+    material_k = contact_material_ke[contact]
+    if material_k <= 0.0 or wp.isinf(material_k):
+        return 0.0, 0.0, on_shape0
+    cp0 = wp.transform_point(body_q[b0], p0) if b0 >= 0 else p0
+    cp1 = wp.transform_point(body_q[b1], p1) if b1 >= 0 else p1
+    penetration = -contact_surface_separation(
+        cp0, cp1, n, rigid_contact_margin0[contact], rigid_contact_margin1[contact]
+    )
+    # A contact at zero depth holds: it carries load as soon as the body is pushed into it. So does an
+    # open contact that closes while the pushing row's stored force carries the body over ``reach``
+    # along ``push``: the gap shrinks by that travel times the cosine between the two pushes.
+    if penetration < reach * wp.dot(push, push_j):
+        return 0.0, 0.0, on_shape0
+    w_other = float(0.0)
+    if other >= 0:
+        w_other = _contact_delassus_w(other, other_point, n, body_q, body_com, body_inv_mass, body_inv_inertia)
+    return material_k, w_other, on_shape0
+
+
+@wp.func
+def _contact_holder_backing(
+    body_id: int,
+    holder: int,
+    row: int,
+    push: wp.vec3,
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    shape_body: wp.array[wp.int32],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
+    inv_dt_sq: float,
+    reach: float,
+):
+    """Return the stiffness along ``push`` with which the other contacts of ``body_id`` back it.
+
+    ``body_id`` is the body behind the contact ``holder``, which pushes it along the unit vector
+    ``push`` while holding another body against the row ``row``. Each contact that holds ``body_id``
+    against ``push`` (:func:`_contact_opposing_holder`) adds its material stiffness, in series with
+    the inertial stiffness behind it, times the squared cosine between its normal and ``push``.
+    """
+    backing = float(0.0)
+    num_contacts = wp.min(body_contact_counts[body_id], body_contact_buffer_pre_alloc)
+    for slot in range(num_contacts):
+        j = body_contact_indices[body_id * body_contact_buffer_pre_alloc + slot]
+        if j == holder or j == row:
+            continue
+        material_k, w_other, _on_shape0 = _contact_opposing_holder(
+            body_id,
+            j,
+            push,
+            rigid_contact_shape0,
+            rigid_contact_shape1,
+            rigid_contact_point0,
+            rigid_contact_point1,
+            rigid_contact_normal,
+            rigid_contact_margin0,
+            rigid_contact_margin1,
+            contact_material_ke,
+            shape_body,
+            body_q,
+            body_com,
+            body_inv_mass,
+            body_inv_inertia,
+            recovery,
+            contact_generation,
+            reach,
+        )
+        if material_k > 0.0:
+            along = wp.dot(rigid_contact_normal[j], push)
+            backing += along * along * (material_k / (1.0 + material_k * w_other / inv_dt_sq))
+    return backing
+
+
+@wp.func
+def _contact_opposing_support(
+    body_id: int,
+    own_contact: int,
+    push: wp.vec3,
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    shape_body: wp.array[wp.int32],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
+    inv_dt_sq: float,
+    reach: float,
+):
+    """Return the ``(ll, al, aa)`` Hessian blocks with which a body's other contacts hold it against ``push``.
+
+    ``push`` is the direction in which the row ``own_contact`` pushes the body. This translational
+    approximation selects touching or penetrating contacts whose normals push against it
+    (:func:`_contact_opposing_holder`); support arising only through lever-arm coupling is omitted.
+    ``reach`` is the distance over which the row's stored force would carry the body alone in this
+    step; an open contact that this travel closes holds too, and so does what backs the neighbor
+    within it, since the body pushes its neighbor no farther than it travels itself.
+    Each holder is a spring along its normal at its lever from the COM, in the layout of the joint
+    blocks.
+
+    A holder's stiffness is its material stiffness in series with the stiffness of the body behind
+    it: the inertial stiffness ``inv_dt_sq / w_other`` for its Delassus term ``w_other`` along the
+    normal, plus, for a body with joint stiffness, the stiffness with which its own opposing
+    contacts back it (:func:`_contact_holder_backing`). A body without joints answers with its
+    inertia, as it does for its own rows. A body is held no more firmly than its neighbor, and
+    what holds the neighbor, can answer within the step. ``w_other = 0`` (world, static, or
+    kinematic shape) leaves the material stiffness.
+    """
+    h_ll = wp.mat33(0.0)
+    h_al = wp.mat33(0.0)
+    h_aa = wp.mat33(0.0)
+    rotation = wp.transform_get_rotation(body_q[body_id])
+    num_contacts = wp.min(body_contact_counts[body_id], body_contact_buffer_pre_alloc)
+    previous_body = int(-1)
+    previous_push = wp.vec3(0.0)
+    backing = float(0.0)
+    for slot in range(num_contacts):
+        j = body_contact_indices[body_id * body_contact_buffer_pre_alloc + slot]
+        if j == own_contact:
+            continue
+        material_k, w_other, on_shape0 = _contact_opposing_holder(
+            body_id,
+            j,
+            push,
+            rigid_contact_shape0,
+            rigid_contact_shape1,
+            rigid_contact_point0,
+            rigid_contact_point1,
+            rigid_contact_normal,
+            rigid_contact_margin0,
+            rigid_contact_margin1,
+            contact_material_ke,
+            shape_body,
+            body_q,
+            body_com,
+            body_inv_mass,
+            body_inv_inertia,
+            recovery,
+            contact_generation,
+            reach,
+        )
+        if material_k <= 0.0:
+            continue
+        n = rigid_contact_normal[j]
+        point = rigid_contact_point1[j]
+        other_shape = rigid_contact_shape0[j]
+        push_other = -n
+        if on_shape0:
+            point = rigid_contact_point0[j]
+            other_shape = rigid_contact_shape1[j]
+            push_other = n
+        if w_other > 0.0:
+            # A dynamic body behind the holder. With joint stiffness it is backed by its own opposing
+            # contacts: add their stiffness to its inertial stiffness inv_dt_sq / w_other.
+            other = shape_body[other_shape]
+            if wp.trace(body_joint_h_ll[other]) + wp.trace(body_joint_h_aa[other]) > 0.0:
+                # Holders with the same neighbor and the same signed normal share one backing: the
+                # backing depends on the holder only through them, since a holder pushes its neighbor
+                # along that normal and so never backs it. Reuse it for the next such holder.
+                if (
+                    other != previous_body
+                    or push_other[0] != previous_push[0]
+                    or push_other[1] != previous_push[1]
+                    or push_other[2] != previous_push[2]
+                ):
+                    backing = _contact_holder_backing(
+                        other,
+                        j,
+                        own_contact,
+                        push_other,
+                        body_contact_buffer_pre_alloc,
+                        body_contact_counts,
+                        body_contact_indices,
+                        rigid_contact_shape0,
+                        rigid_contact_shape1,
+                        rigid_contact_point0,
+                        rigid_contact_point1,
+                        rigid_contact_normal,
+                        rigid_contact_margin0,
+                        rigid_contact_margin1,
+                        contact_material_ke,
+                        shape_body,
+                        body_q,
+                        body_com,
+                        body_inv_mass,
+                        body_inv_inertia,
+                        recovery,
+                        contact_generation,
+                        inv_dt_sq,
+                        reach,
+                    )
+                    previous_body = other
+                    previous_push = push_other
+                w_other = w_other / (1.0 + w_other * backing / inv_dt_sq)
+        k = material_k / (1.0 + material_k * w_other / inv_dt_sq)
+        if k > 0.0:
+            # A normal contact at arm r contributes k J J^T for J = (n, r x n).
+            angular = wp.cross(wp.quat_rotate(rotation, point - body_com[body_id]), n)
+            h_ll = h_ll + k * wp.outer(n, n)
+            h_al = h_al + k * wp.outer(angular, n)
+            h_aa = h_aa + k * wp.outer(angular, angular)
+    return h_ll, h_al, h_aa
+
+
+@wp.func
 def _contact_body_conditioning_scale(
     shape_id: int,
     point_local: wp.vec3,
@@ -849,14 +1207,38 @@ def _contact_body_conditioning_scale(
     body_com: wp.array[wp.vec3],
     body_inv_mass: wp.array[float],
     body_inv_inertia: wp.array[wp.mat33],
-    body_structural_k: wp.array[float],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_al: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    own_contact: int,
+    push: wp.vec3,
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
     inv_dt_sq: float,
+    stored_force: float,
 ):
-    """Return one body's contact conditioning scale, ``D_b + S_b``.
+    """Return one body's contact conditioning scale along the normal.
 
-    ``D_b = 1/(dt^2*w_b)`` is the inertial stiffness at the contact point and
-    ``S_b`` the body's structural summary. World, static, and kinematic shapes
-    return zero.
+    The inverse of the body's own response at the contact point, with its joints'
+    neighbors held: ``1 / (j^T (M/dt^2 + H)^-1 j)``, ``j = (n, r x n)``. A
+    body without joints gives the inertial stiffness ``1/(dt^2*w_b)``; a joint
+    adds stiffness only along the directions it holds. A jointed body is also
+    held by its other active contacts that push it against ``push``, the direction
+    in which the row ``own_contact`` pushes it (:func:`_contact_opposing_support`), and by those the
+    row's stored force ``stored_force`` would close in this step: the body alone would travel
+    ``stored_force * dt^2 * w_b`` under it.
+    World, static, and kinematic shapes return zero.
     """
     if shape_id < 0:
         return 0.0
@@ -866,7 +1248,104 @@ def _contact_body_conditioning_scale(
     w_b = _contact_delassus_w(body_id, point_local, n, body_q, body_com, body_inv_mass, body_inv_inertia)
     if w_b <= 0.0:
         return 0.0
-    return inv_dt_sq / w_b + body_structural_k[body_id]
+    inertial = inv_dt_sq / w_b
+    if body_joint_h_ll.shape[0] == 0:
+        return inertial
+    joint_ll = body_joint_h_ll[body_id]
+    joint_aa = body_joint_h_aa[body_id]
+    if wp.trace(joint_ll) + wp.trace(joint_aa) <= 0.0:
+        return inertial
+    # A jointed body held between this contact and one that pushes the other way.
+    support_ll, support_al, support_aa = _contact_opposing_support(
+        body_id,
+        own_contact,
+        push,
+        body_contact_buffer_pre_alloc,
+        body_contact_counts,
+        body_contact_indices,
+        rigid_contact_shape0,
+        rigid_contact_shape1,
+        rigid_contact_point0,
+        rigid_contact_point1,
+        rigid_contact_normal,
+        rigid_contact_margin0,
+        rigid_contact_margin1,
+        contact_material_ke,
+        shape_body,
+        body_q,
+        body_com,
+        body_inv_mass,
+        body_inv_inertia,
+        body_joint_h_ll,
+        body_joint_h_aa,
+        recovery,
+        contact_generation,
+        inv_dt_sq,
+        stored_force / inertial,
+    )
+    # H contains joint stiffness and the selected contact support.
+    h_ll = joint_ll + support_ll
+    h_al = body_joint_h_al[body_id] + support_al
+    h_aa = joint_aa + support_aa
+    # Rewrite (M/dt^2 + H)^-1 as (I_6 + W_0 H)^-1 W_0, with W_0 = dt^2 M^-1,
+    # so body_inv_inertia is used directly and never inverted (it is singular when rotational
+    # axes are locked and can overflow float32 on tiny bodies).
+    dt_sq = 1.0 / inv_dt_sq
+    inv_m = body_inv_mass[body_id]
+    w_m = inv_m * dt_sq
+    q = wp.transform_get_rotation(body_q[body_id])
+    rotation = wp.quat_to_matrix(q)
+    max_h_ll = wp.max(wp.max(wp.abs(h_ll[0])), wp.max(wp.max(wp.abs(h_ll[1])), wp.max(wp.abs(h_ll[2]))))
+    # Promote the 6x6 Schur-complement solve to float64 when w_m * |H_ll| approaches float32
+    # cancellation (1 + w_m * k losing orthogonal free compliance on stiff oblique drives).
+    if w_m * max_h_ll > 2.0e4:
+        one_d = wp.float64(1.0)
+        zero_d = wp.float64(0.0)
+        inv_dt_sq_d = wp.float64(inv_dt_sq)
+        inv_m_d = wp.float64(inv_m)
+        w_m_d = inv_m_d / inv_dt_sq_d
+        h_ll_d = wp.mat33d(h_ll)
+        h_al_d = wp.mat33d(h_al)
+        h_aa_d = wp.mat33d(h_aa)
+        c_ll_d = w_m_d * _invert_identity_plus_mat33_f64(w_m_d * h_ll_d)
+        rot_d = wp.mat33d(rotation)
+        w_ang_d = (one_d / inv_dt_sq_d) * (rot_d * wp.mat33d(body_inv_inertia[body_id]) * wp.transpose(rot_d))
+        n_d = wp.vec3d(n)
+        lever_d = wp.cross(rot_d * wp.vec3d(point_local - body_com[body_id]), n_d)
+        ll_inv_n_d = c_ll_d * n_d
+        residual_d = lever_d - h_al_d * ll_inv_n_d
+        schur_aa_d = h_aa_d - h_al_d * c_ll_d * wp.transpose(h_al_d)
+        theta_d = _invert_identity_plus_mat33_f64(w_ang_d * schur_aa_d) * (w_ang_d * residual_d)
+        compliance_d = wp.dot(n_d, ll_inv_n_d) + wp.dot(residual_d, theta_d)
+        scale_d = inv_dt_sq_d / inv_m_d + wp.max(wp.dot(n_d, h_ll_d * n_d), zero_d)
+        if compliance_d > zero_d:
+            scale_d = wp.min(one_d / compliance_d, scale_d)
+        return wp.max(float(scale_d), inertial)
+    w_ang = dt_sq * (rotation * body_inv_inertia[body_id] * wp.transpose(rotation))
+    c_ll = w_m * _invert_identity_plus_mat33(w_m * h_ll)
+    lever_normal = wp.cross(wp.quat_rotate(q, point_local - body_com[body_id]), n)
+    ll_inv_n = c_ll * n
+    residual = lever_normal - h_al * ll_inv_n
+    schur_aa = h_aa - h_al * c_ll * wp.transpose(h_al)
+    rhs = w_ang * residual
+    w_schur = w_ang * schur_aa
+    theta = _invert_identity_plus_mat33(w_schur) * rhs
+    angular_compliance = wp.dot(residual, theta)
+    max_w_schur = wp.max(wp.max(wp.abs(w_schur[0])), wp.max(wp.max(wp.abs(w_schur[1])), wp.max(wp.abs(w_schur[2]))))
+    # A positive mobility along the load gives positive compliance after finite joint stiffening;
+    # promote to float64 when float32 sign flips or stiff oblique coupling loses free compliance.
+    if (angular_compliance <= 0.0 or max_w_schur > 2.0e6) and wp.dot(residual, rhs) > 0.0:
+        w_ang_d = wp.mat33d(w_ang)
+        residual_d = wp.vec3d(residual)
+        theta_d = _invert_identity_plus_mat33_f64(w_ang_d * wp.mat33d(schur_aa)) * (w_ang_d * residual_d)
+        angular_compliance = float(wp.dot(residual_d, theta_d))
+    compliance = wp.dot(n, ll_inv_n) + angular_compliance
+    # Pure translation (v = n, omega = 0) gives the upper bound m / dt^2 + n^T H_ll n
+    # (w_b > 0 implies inv_m > 0); clamp 1 / compliance into [inertial, upper bound].
+    scale = inv_dt_sq / inv_m + wp.max(wp.dot(n, h_ll * n), 0.0)
+    if compliance > 0.0:
+        scale = wp.min(1.0 / compliance, scale)
+    return wp.max(scale, inertial)
 
 
 @wp.func
@@ -895,14 +1374,33 @@ def _contact_conditioning_scale(
     body_com: wp.array[wp.vec3],
     body_inv_mass: wp.array[float],
     body_inv_inertia: wp.array[wp.mat33],
-    body_structural_k: wp.array[float],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_al: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    own_contact: int,
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
     inv_dt_sq: float,
+    stored_force: float,
 ):
-    """Combine per-body ``D_b + S_b`` scales through contact compliance.
+    """Combine the per-body scales through contact compliance.
 
-    For dynamic bodies ``b``, the pair scale is
-    ``A = 1 / sum_b(1 / (D_b + S_b))``. It reduces to the ordinary normal
-    Delassus scale when ``S_b=0`` and to ``D_b+S_b`` against the world.
+    For dynamic bodies ``b`` with scale ``A_b`` (the body's own response along
+    the normal, joints included), the pair scale is ``A = 1 / sum_b(1 / A_b)``.
+    It reduces to the ordinary normal Delassus scale without joints and to
+    ``A_b`` against the world. The normal points from shape 0 to shape 1, so the row
+    ``own_contact`` pushes body 0 along ``-n`` and body 1 along ``n``.
     """
     scale_0 = _contact_body_conditioning_scale(
         shape_id_0,
@@ -913,8 +1411,26 @@ def _contact_conditioning_scale(
         body_com,
         body_inv_mass,
         body_inv_inertia,
-        body_structural_k,
+        body_joint_h_ll,
+        body_joint_h_al,
+        body_joint_h_aa,
+        own_contact,
+        -n,
+        body_contact_buffer_pre_alloc,
+        body_contact_counts,
+        body_contact_indices,
+        rigid_contact_shape0,
+        rigid_contact_shape1,
+        rigid_contact_point0,
+        rigid_contact_point1,
+        rigid_contact_normal,
+        rigid_contact_margin0,
+        rigid_contact_margin1,
+        contact_material_ke,
+        recovery,
+        contact_generation,
         inv_dt_sq,
+        stored_force,
     )
     scale_1 = _contact_body_conditioning_scale(
         shape_id_1,
@@ -925,8 +1441,26 @@ def _contact_conditioning_scale(
         body_com,
         body_inv_mass,
         body_inv_inertia,
-        body_structural_k,
+        body_joint_h_ll,
+        body_joint_h_al,
+        body_joint_h_aa,
+        own_contact,
+        n,
+        body_contact_buffer_pre_alloc,
+        body_contact_counts,
+        body_contact_indices,
+        rigid_contact_shape0,
+        rigid_contact_shape1,
+        rigid_contact_point0,
+        rigid_contact_point1,
+        rigid_contact_normal,
+        rigid_contact_margin0,
+        rigid_contact_margin1,
+        contact_material_ke,
+        recovery,
+        contact_generation,
         inv_dt_sq,
+        stored_force,
     )
     if scale_0 > 0.0 and scale_1 > 0.0:
         return _series_scale(scale_0, scale_1)
@@ -1878,13 +2412,11 @@ def _evaluate_rigid_contact_for_body(
     offset_a_local: wp.vec3,
     offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
-    geometric_depth: float,
     normal_primal_k: float,
     f_n: float,
     lam_n: float,
-    contact_lam_eff: wp.vec3,
+    contact_lam: wp.vec3,
     contact_tangent_rho: wp.mat22,
-    contact_kd: float,
     friction_mu: float,
     dt: float,
     friction_c0: wp.vec3,
@@ -1893,80 +2425,58 @@ def _evaluate_rigid_contact_for_body(
 ):
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
-    The caller applies the normal law and activity rule and passes ``normal_primal_k``, ``f_n``,
-    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and
-    metric. ``geometric_depth`` is the unstabilized penetration ``C_n``: the stabilization offset
-    in the constraint value ``f_n`` is built from does not mark when the surfaces touch.
-
-    Normal damping strokes only over the penetration gained in this step: a contact separated at
-    the step start is damped from the moment it touches, not over the free flight before it. The
-    normal force then vanishes continuously as the penetration does, so the iterations reach a
-    fixed point even when the damper alone could stop the approach.
-    The body solve calls this for its own body; :func:`evaluate_rigid_contact_normal_sliding`
-    calls it for both bodies.
+    The caller supplies the active normal row and adds torsional/rolling friction separately.
+    ``f_n`` is the total compressive reaction used for the normal force and Coulomb limit.
+    The body solve evaluates its own body; force export evaluates body 0.
 
     Returns:
         5-tuple: (force, torque, H_ll, H_al, H_aa) on body a if ``is_body_a`` else on body b.
     """
-    X_wa_prev = body_q_prev[body_a_index] if body_a_index >= 0 else wp.transform_identity()
-    X_wb_prev = body_q_prev[body_b_index] if body_b_index >= 0 else wp.transform_identity()
+    X_own = X_wa if is_body_a else X_wb
+    x_com_own = wp.transform_point(X_own, body_com_own)
+    x_s_own_now = wp.transform_point(X_own, cp_a_local if is_body_a else cp_b_local)
+    r_s = x_s_own_now - x_com_own
 
-    # Normal response uses geometric (skeleton) points; friction uses the surface anchor.
-    x_s_a_now = wp.transform_point(X_wa, cp_a_local)
-    x_s_b_now = wp.transform_point(X_wb, cp_b_local)
-    x_s_a_prev = wp.transform_point(X_wa_prev, cp_a_local)
-    x_s_b_prev = wp.transform_point(X_wb_prev, cp_b_local)
-
-    x_c_a_now = contact_surface_point(X_wa, cp_a_local, offset_a_local)
-    x_c_b_now = contact_surface_point(X_wb, cp_b_local, offset_b_local)
-    x_c_a_prev = contact_surface_point(X_wa_prev, cp_a_local, offset_a_local)
-    x_c_b_prev = contact_surface_point(X_wb_prev, cp_b_local, offset_b_local)
-
-    # Clamp geometric closing travel directly to preserve small penetrations after free flight.
-    closing_travel = -wp.dot(contact_normal, (x_s_b_now - x_s_b_prev) - (x_s_a_now - x_s_a_prev))
-    damping_stroke = wp.max(0.0, wp.min(closing_travel, geometric_depth))
-
-    # Tangential slip from the surface anchor (required for finite-radius friction).
-    v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
-    v_t = v_rel_t - contact_normal * wp.dot(contact_normal, v_rel_t)
-
-    # Normal block (force + optional normal damping), applied at the geometric lever.
+    # Normal block at the geometric contact point.
     n_outer = wp.outer(contact_normal, contact_normal)
     f_n_vec = contact_normal * f_n
     K_n = normal_primal_k * n_outer
-    if contact_kd > 0.0 and f_n > 0.0 and damping_stroke > 0.0:
-        f_n_vec = f_n_vec + (contact_kd / dt) * damping_stroke * contact_normal
-        K_n = K_n + (contact_kd / dt) * n_outer
+
+    r_s_skew = wp.skew(r_s)
+    r_s_skew_T = wp.transpose(r_s_skew)
+    h_al = -(r_s_skew_T * K_n)
+    h_aa = r_s_skew_T * K_n * r_s_skew
 
     # Tangential friction block, applied at the surface-anchor lever.
     f_t_vec = wp.vec3(0.0)
     K_t = wp.mat33(0.0)
+    r_c = wp.vec3(0.0)
     if friction_mu > 0.0 and f_n > 0.0:
+        X_wa_prev = body_q_prev[body_a_index] if body_a_index >= 0 else wp.transform_identity()
+        X_wb_prev = body_q_prev[body_b_index] if body_b_index >= 0 else wp.transform_identity()
+        x_c_a_now = contact_surface_point(X_wa, cp_a_local, offset_a_local)
+        x_c_b_now = contact_surface_point(X_wb, cp_b_local, offset_b_local)
+        x_c_a_prev = contact_surface_point(X_wa_prev, cp_a_local, offset_a_local)
+        x_c_b_prev = contact_surface_point(X_wb_prev, cp_b_local, offset_b_local)
+        # Tangential slip from the surface anchor (required for finite-radius friction).
+        v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
+        v_t = v_rel_t - contact_normal * wp.dot(contact_normal, v_rel_t)
         # Coulomb projection of rho_t*(disp + friction_c0) + lambda_t.
         # friction_c0 is (1-alpha)*C0_t from the caller.
         tangential_disp = -(v_t * dt)
-        lam_t = contact_lam_eff - contact_normal * lam_n
+        lam_t = contact_lam - contact_normal * lam_n
         cone_limit = friction_mu * f_n
         f_t_vec, K_t = _project_friction_update(
             lam_t, tangential_disp + friction_c0, contact_normal, contact_tangent_rho, cone_limit
         )
+        r_c = (x_c_a_now if is_body_a else x_c_b_now) - x_com_own
+        r_c_skew = wp.skew(r_c)
+        r_c_skew_T = wp.transpose(r_c_skew)
+        h_al -= r_c_skew_T * K_t
+        h_aa += r_c_skew_T * K_t * r_c_skew
 
     f_total = f_n_vec + f_t_vec
     K_total = K_n + K_t
-
-    # Geometric lever for the normal block, surface-anchor lever for friction.
-    X_own = X_wa if is_body_a else X_wb
-    x_com_own = wp.transform_point(X_own, body_com_own)
-    r_s = (x_s_a_now if is_body_a else x_s_b_now) - x_com_own
-    r_c = (x_c_a_now if is_body_a else x_c_b_now) - x_com_own
-
-    r_s_skew = wp.skew(r_s)
-    r_c_skew = wp.skew(r_c)
-    r_s_skew_T = wp.transpose(r_s_skew)
-    r_c_skew_T = wp.transpose(r_c_skew)
-
-    h_al = -(r_s_skew_T * K_n + r_c_skew_T * K_t)
-    h_aa = r_s_skew_T * K_n * r_s_skew + r_c_skew_T * K_t * r_c_skew
 
     force_own = -f_total if is_body_a else f_total
     f_n_own = -f_n_vec if is_body_a else f_n_vec
@@ -1977,144 +2487,58 @@ def _evaluate_rigid_contact_for_body(
 
 
 @wp.func
-def evaluate_rigid_contact_normal_sliding(
-    body_a_index: int,
-    body_b_index: int,
-    body_q: wp.array[wp.transform],
-    body_q_prev: wp.array[wp.transform],
-    body_com: wp.array[wp.vec3],
-    contact_point_a_local: wp.vec3,
-    contact_point_b_local: wp.vec3,
-    contact_surface_velocity: wp.vec3,
-    contact_offset_a_local: wp.vec3,
-    contact_offset_b_local: wp.vec3,
-    contact_normal: wp.vec3,
+def _evaluate_contact_normal_row(
+    start_compression: float,
+    normal_bias: float,
     penetration_depth: float,
-    geometric_depth: float,
+    raw_penetration_depth: float,
     normal_solve_weight: float,
     contact_material_ke: float,
-    contact_tangent_rho: wp.mat22,
     contact_kd: float,
-    contact_lam: wp.vec3,
-    friction_mu: float,
+    lambda_normal: float,
     dt: float,
-    friction_c0: wp.vec3,
+    stabilize_normal: bool = False,
 ):
-    """Compute normal/sliding contact forces and 3x3 Hessian blocks for a contact pair.
+    """Evaluate the normal reaction and primal metric, including closing damping on finite-stiffness rows.
 
-    Contacts use displacement-based projected Coulomb friction.
-    Normal damping acts only while the gap closes, over the penetration gained since touching.
-    ``penetration_depth`` is the stabilized constraint value the normal force is built from;
-    ``geometric_depth`` is the unstabilized penetration that marks when the surfaces touch.
-
-    Torsional and rolling friction contribute separate pure torques;
-    see :func:`evaluate_rigid_contact_angular_friction`.
+    The reaction also bounds Coulomb friction. Hard recovery rows use the undamped normal law.
 
     Returns:
-        10-tuple: (force_a, torque_a, H_ll_a, H_al_a, H_aa_a,
-                   force_b, torque_b, H_ll_b, H_al_b, H_aa_b)
+        (active, normal force, primal stiffness), all zero for an inactive row.
     """
-    normal_primal_k, contact_lam_eff = _contact_force_terms(
-        normal_solve_weight, contact_material_ke, contact_lam, contact_normal
+    if raw_penetration_depth <= _SMALL_LENGTH_EPS and lambda_normal <= 0.0:
+        return False, 0.0, 0.0
+
+    normal_primal_k, lam_n_eff = _material_force_terms(normal_solve_weight, contact_material_ke, lambda_normal)
+    damped = contact_kd > 0.0 and not wp.isinf(contact_material_ke)
+    geometric_loading = (
+        damped and stabilize_normal and start_compression < normal_bias and raw_penetration_depth > start_compression
     )
+    if normal_primal_k <= 0.0 or (
+        penetration_depth <= _SMALL_LENGTH_EPS and lam_n_eff <= 0.0 and not geometric_loading
+    ):
+        return False, 0.0, 0.0
 
-    lam_n = wp.dot(contact_lam_eff, contact_normal)
-
-    if penetration_depth <= _SMALL_LENGTH_EPS and lam_n <= 0.0:
-        zero_vec = wp.vec3(0.0)
-        zero_mat = wp.mat33(0.0)
-        return (zero_vec, zero_vec, zero_mat, zero_mat, zero_mat, zero_vec, zero_vec, zero_mat, zero_mat, zero_mat)
-
-    f_n = normal_primal_k * penetration_depth + lam_n
-    if normal_primal_k <= 0.0:
-        zero_vec = wp.vec3(0.0)
-        zero_mat = wp.mat33(0.0)
-        return (zero_vec, zero_vec, zero_mat, zero_mat, zero_mat, zero_vec, zero_vec, zero_mat, zero_mat, zero_mat)
-    f_n = wp.max(f_n, 0.0)
-
+    f_n = float(0.0)
+    if damped:
+        activation_penetration = _contact_damping_activation(start_compression, normal_bias, stabilize_normal)
+        # The row's whole reaction, spring and closing damper together, also bounds Coulomb friction.
+        f_n, _elastic_force, normal_primal_k = _contact_damped_normal_response(
+            penetration_depth,
+            activation_penetration,
+            contact_material_ke,
+            contact_kd,
+            normal_solve_weight,
+            lambda_normal,
+            dt,
+        )
+    else:
+        f_n = wp.max(normal_primal_k * penetration_depth + lam_n_eff, 0.0)
     # Release the Hessian so separated contacts do not resist free motion.
-    if f_n == 0.0:
-        zero_vec = wp.vec3(0.0)
-        zero_mat = wp.mat33(0.0)
-        return (zero_vec, zero_vec, zero_mat, zero_mat, zero_mat, zero_vec, zero_vec, zero_mat, zero_mat, zero_mat)
+    if f_n <= 0.0:
+        return False, 0.0, 0.0
 
-    if body_a_index < 0:
-        X_wa = wp.transform_identity()
-        body_a_com_local = wp.vec3(0.0)
-    else:
-        X_wa = body_q[body_a_index]
-        body_a_com_local = body_com[body_a_index]
-
-    if body_b_index < 0:
-        X_wb = wp.transform_identity()
-        body_b_com_local = wp.vec3(0.0)
-    else:
-        X_wb = body_q[body_b_index]
-        body_b_com_local = body_com[body_b_index]
-
-    force_a, torque_a, h_ll, h_al_a, h_aa_a = _evaluate_rigid_contact_for_body(
-        True,
-        body_a_index,
-        body_b_index,
-        body_q_prev,
-        body_a_com_local,
-        contact_point_a_local,
-        contact_point_b_local,
-        contact_surface_velocity,
-        contact_offset_a_local,
-        contact_offset_b_local,
-        contact_normal,
-        geometric_depth,
-        normal_primal_k,
-        f_n,
-        lam_n,
-        contact_lam_eff,
-        contact_tangent_rho,
-        contact_kd,
-        friction_mu,
-        dt,
-        friction_c0,
-        X_wa,
-        X_wb,
-    )
-    force_b, torque_b, _h_ll_b, h_al_b, h_aa_b = _evaluate_rigid_contact_for_body(
-        False,
-        body_a_index,
-        body_b_index,
-        body_q_prev,
-        body_b_com_local,
-        contact_point_a_local,
-        contact_point_b_local,
-        contact_surface_velocity,
-        contact_offset_a_local,
-        contact_offset_b_local,
-        contact_normal,
-        geometric_depth,
-        normal_primal_k,
-        f_n,
-        lam_n,
-        contact_lam_eff,
-        contact_tangent_rho,
-        contact_kd,
-        friction_mu,
-        dt,
-        friction_c0,
-        X_wa,
-        X_wb,
-    )
-
-    return (
-        force_a,
-        torque_a,
-        h_ll,
-        h_al_a,
-        h_aa_a,
-        force_b,
-        torque_b,
-        h_ll,
-        h_al_b,
-        h_aa_b,
-    )
+    return True, f_n, normal_primal_k
 
 
 @wp.func
@@ -2168,8 +2592,7 @@ def _compute_body_particle_contact_force(
     resolved by the caller.  This function only computes the contact force and
     Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
     the penetration gained in this step: a contact separated at the step start is damped from the
-    moment it touches, not over the free flight before it (see
-    :func:`_evaluate_rigid_contact_for_body`).
+    moment it touches, not over the free flight before it.
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
@@ -3843,6 +4266,173 @@ def refresh_body_structural_k(
 
 
 @wp.kernel
+def refresh_body_joint_hessian(
+    adjacency: RigidForceElementAdjacencyInfo,
+    joint_type: wp.array[int],
+    joint_enabled: wp.array[bool],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_constraint_start: wp.array[wp.int32],
+    joint_constraint_dim: wp.array[wp.int32],
+    joint_material_k: wp.array[float],
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_limit_ke: wp.array[float],
+    joint_limit_lambda: wp.array[float],
+    inv_dt: float,
+    body_q: wp.array[wp.transform],
+    body_q_rest: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_al: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    contact_support_changed: wp.array[wp.int32],
+):
+    """Accumulate each body's enabled joint stiffness into its 6x6 diagonal block (dim = body_count).
+
+    With neighboring bodies held, a linear stiffness ``K`` at arm ``r`` contributes ``K``,
+    ``[r]_x K`` and ``-[r]_x K [r]_x`` to the linear, angular-linear and angular blocks.
+    Rod stretch/shear uses the force solve's anchor arms. Rod bend/twist uses the solve's posed
+    strain rows.
+    Drive damping enters as ``target_kd / dt``. Mimic rows are added separately.
+    A nonzero available limit multiplier adds elastic stiffness along its coordinate as a lagged
+    support estimate. Structural joint damping is excluded. Bodies without joints keep their
+    zero-initialized blocks.
+    """
+    body_id = wp.tid()
+    if contact_support_changed:
+        # One stamp per body and a shared early-out flag for the sweep.
+        contact_support_changed[body_id] = 0
+        if body_id == 0:
+            contact_support_changed[contact_support_changed.shape[0] - 1] = 0
+    num_joints = get_body_num_adjacent_joints(adjacency, body_id)
+    if num_joints == 0:
+        return
+    h_ll = wp.mat33(0.0)
+    h_al = wp.mat33(0.0)
+    h_aa = wp.mat33(0.0)
+    com_world = wp.transform_point(body_q[body_id], body_com[body_id])
+    for local_joint in range(num_joints):
+        # The adjacency lists only joints with constraint rows.
+        joint_id = get_body_adjacent_joint_id(adjacency, body_id, local_joint)
+        if not joint_enabled[joint_id]:
+            continue
+        c_dim = joint_constraint_dim[joint_id]
+        c_start = joint_constraint_start[joint_id]
+        parent_id = joint_parent[joint_id]
+        X_wp = joint_X_p[joint_id]
+        if parent_id >= 0:
+            X_wp = body_q[parent_id] * X_wp
+        q_wp = wp.transform_get_rotation(X_wp)
+
+        jt = joint_type[joint_id]
+        k_lin = wp.mat33(0.0)
+        k_ang = wp.mat33(0.0)
+        if jt == JointType.ROD:
+            X_wc = body_q[joint_child[joint_id]] * joint_X_c[joint_id]
+            stretch = wp.max(joint_material_k[c_start], 0.0)
+            shear = wp.max(joint_material_k[c_start + 1], 0.0)
+            # The isotropic share acts at each body's anchor. The remaining material rows act at the child anchor.
+            k_lin = wp.min(stretch, shear) * wp.identity(3, float)
+            if stretch != shear:
+                t = quat_rotate_local_z(q_wp)
+                if stretch > shear:
+                    k_material = (stretch - shear) * wp.outer(t, t)
+                else:
+                    tx = wp.skew(t)
+                    k_material = (shear - stretch) * (wp.transpose(tx) * tx)
+                rx = wp.skew(wp.transform_get_translation(X_wc) - com_world)
+                h_ll = h_ll + k_material
+                h_al = h_al + rx * k_material
+                h_aa = h_aa + wp.transpose(rx) * k_material * rx
+            bend = wp.max(joint_material_k[c_start + 2], 0.0)
+            twist = wp.max(joint_material_k[c_start + 3], 0.0)
+            if bend > 0.0 or twist > 0.0:
+                # The rod solve's bend/twist block for this body: the material stiffness on its posed strain rows.
+                measure = measure_rod_bend_twist_z(q_wp, wp.transform_get_rotation(X_wc))
+                jacobian = rod_bend_twist_jacobian_z_from_measure(measure, parent_id == body_id)
+                k_ang = wp.transpose(jacobian) * _diag_mul_mat33(wp.vec3(bend, bend, twist), jacobian)
+        else:
+            linear_count = 0
+            angular_count = 0
+            if jt == JointType.PRISMATIC:
+                linear_count = 1
+            elif jt == JointType.REVOLUTE:
+                angular_count = 1
+            elif jt == JointType.D6:
+                linear_count = joint_dof_dim[joint_id, 0]
+                angular_count = joint_dof_dim[joint_id, 1]
+            qd_start = joint_qd_start[joint_id]
+            P_lin, P_ang = build_joint_projectors(jt, joint_axis, qd_start, linear_count, angular_count, q_wp)
+            angular_covectors = wp.mat33(0.0)
+            if jt == JointType.D6 and angular_count >= 2:
+                X_wc = body_q[joint_child[joint_id]] * joint_X_c[joint_id]
+                _, angular_covectors = eval_angular_coordinates(
+                    joint_axis,
+                    qd_start + linear_count,
+                    angular_count,
+                    q_wp,
+                    wp.transform_get_rotation(X_wc),
+                )
+            if joint_material_k[c_start] > 0.0:
+                k_lin = joint_material_k[c_start] * P_lin
+            if c_dim > 1 and angular_count < 3 and joint_material_k[c_start + 1] > 0.0:
+                if jt == JointType.D6 and angular_count == 2:
+                    # The third D6 coordinate is the locked rotation.
+                    locked = angular_covectors[2]
+                    k_ang = joint_material_k[c_start + 1] * wp.outer(locked, locked)
+                else:
+                    k_ang = joint_material_k[c_start + 1] * P_ang
+            for free_axis in range(linear_count + angular_count):
+                dof = qd_start + free_axis
+                k_drive = wp.max(joint_target_ke[dof], 0.0) + wp.max(joint_target_kd[dof], 0.0) * inv_dt
+                # Available limit history estimates support along this coordinate.
+                if joint_limit_lambda[dof] != 0.0:
+                    k_drive = k_drive + wp.max(joint_limit_ke[dof], 0.0)
+                if k_drive > 0.0:
+                    if free_axis < linear_count:
+                        axis_world = wp.normalize(wp.quat_rotate(q_wp, joint_axis[dof]))
+                        k_lin = k_lin + k_drive * wp.outer(axis_world, axis_world)
+                    else:
+                        if angular_count == 1:
+                            axis = wp.normalize(joint_axis[dof])
+                        else:
+                            axis = angular_covectors[free_axis - linear_count]
+                        k_ang = k_ang + k_drive * wp.outer(axis, axis)
+            if angular_count < 2 and wp.trace(k_ang) > 0.0:
+                # These angular rows act on the rest-relative rotation vector.
+                child_id = joint_child[joint_id]
+                X_cj = joint_X_c[joint_id]
+                X_wp_rest = joint_X_p[joint_id]
+                if parent_id >= 0:
+                    X_wp_rest = body_q_rest[parent_id] * X_wp_rest
+                _, J_world = compute_kappa_and_jacobian(
+                    q_wp,
+                    wp.transform_get_rotation(body_q[child_id] * X_cj),
+                    wp.transform_get_rotation(X_wp_rest),
+                    wp.transform_get_rotation(body_q_rest[child_id] * X_cj),
+                )
+                k_ang = J_world * (k_ang * wp.transpose(J_world))
+
+        # The joint's anchor on this body: the parent's side of the joint frame, or the child's.
+        anchor = wp.transform_get_translation(X_wp)
+        if parent_id != body_id:
+            anchor = wp.transform_point(body_q[body_id], wp.transform_get_translation(joint_X_c[joint_id]))
+        skew_r = wp.skew(anchor - com_world)
+        h_ll = h_ll + k_lin
+        h_al = h_al + skew_r * k_lin
+        h_aa = h_aa + (k_ang - skew_r * k_lin * skew_r)
+    body_joint_h_ll[body_id] = h_ll
+    body_joint_h_al[body_id] = h_al
+    body_joint_h_aa[body_id] = h_aa
+
+
+@wp.kernel
 def refresh_joint_material_params(
     joint_type: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -4555,7 +5145,7 @@ def step_joint_C0_lambda_rho(
 
 
 @wp.kernel
-def init_body_body_contact_materials(
+def init_body_body_contacts_cold(
     rigid_contact_count: wp.array[int],
     rigid_contact_shape0: wp.array[int],
     rigid_contact_shape1: wp.array[int],
@@ -4566,16 +5156,20 @@ def init_body_body_contact_materials(
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     # Outputs
+    contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_material_kd: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
     contact_material_ke: wp.array[float],
 ):
-    """Cache the material properties averaged from both shapes.
+    """Cold-start the linear multiplier and cache the material properties averaged from both shapes.
 
     Rho has a single owner: the per-step setup
     kernel ``step_body_body_contact_C0_lambda`` resolves it every step.
     """
     i = wp.tid()
+    contact_lambda[i] = wp.vec3()
+    contact_lambda_normal[i] = 0.0
     if i >= rigid_contact_count[0]:
         return
 
@@ -4619,6 +5213,7 @@ def init_body_body_contacts_alm(
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     restore_compliant_tangent_warmstart: int,
+    defer_friction_projection: bool,
     # Pipeline-owned correspondence and VBD-owned cross-step state
     match_index: wp.array[wp.int32],
     match_generation: wp.array[wp.int32],
@@ -4634,6 +5229,7 @@ def init_body_body_contacts_alm(
     body_world: wp.array[wp.int32],
     # Outputs
     contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_lambda_angular: wp.array[wp.vec3],
     contact_material_kd: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
@@ -4646,10 +5242,13 @@ def init_body_body_contacts_alm(
     the snapshotted set) and starts cold otherwise.
 
     Always restore matched ``lambda_n``; with ``latest`` matching also
-    restore cone-clamped ``lambda_t``. Sticky matching keeps tangent memory in
+    restore ``lambda_t``. Sticky matching keeps tangent memory in
     the replayed material anchor (via C0), not in ``lambda_t``. Matched contacts
-    restore bounded angular multipliers in the current contact frame.
-    C0/retention live in :func:`step_body_body_contact_C0_lambda`.
+    restore angular multipliers in the current contact frame. At a step start,
+    clamp restored friction against the retained elastic normal load. An in-step
+    refresh of closing-damped rows defers that clamp to the immediately following
+    :func:`step_body_body_contact_C0_lambda`, which has the geometry needed for
+    the current total normal load. No solve or force export occurs between them.
     """
     i = wp.tid()
     if i >= rigid_contact_count[0]:
@@ -4657,6 +5256,7 @@ def init_body_body_contacts_alm(
 
     # Every unmatched row remains zero; matched multiplier paths overwrite it.
     contact_lambda[i] = wp.vec3(0.0)
+    contact_lambda_normal[i] = 0.0
     contact_lambda_angular[i] = wp.vec3(0.0)
     s0 = rigid_contact_shape0[i]
     s1 = rigid_contact_shape1[i]
@@ -4692,29 +5292,64 @@ def init_body_body_contacts_alm(
         lam_hist = history.lambda_[slot]
         n_new = rigid_contact_normal[i]
         n_old = history.normal[slot]
-        lam_n = wp.dot(lam_hist, n_old)
+        lam_n = history.lambda_normal[slot]
         normal_load = wp.max(lam_n, 0.0)
+        defer_projection = defer_friction_projection and avg_kd > 0.0 and avg_ke > 0.0 and not wp.isinf(avg_ke)
         lam_new = n_new * lam_n
         if restore_compliant_tangent_warmstart == 1:
             lam_t_old = lam_hist - n_old * lam_n
             lam_t_new = lam_t_old - n_new * wp.dot(lam_t_old, n_new)
-            lam_t_new = _project_coulomb_tangent(
-                lam_t_new,
-                wp.length(lam_t_new),
-                avg_mu * normal_load,
-            )
+            if not defer_projection:
+                lam_t_new = _project_coulomb_tangent(
+                    lam_t_new,
+                    wp.length(lam_t_new),
+                    avg_mu * normal_load,
+                )
             lam_new += lam_t_new
         contact_lambda[i] = lam_new
+        contact_lambda_normal[i] = lam_n
         lam_angular_hist = history.lambda_angular[slot]
         lam_torsional = n_new * wp.dot(lam_angular_hist, n_old)
         lam_rolling = lam_angular_hist - n_old * wp.dot(lam_angular_hist, n_old)
         lam_rolling = lam_rolling - n_new * wp.dot(lam_rolling, n_new)
-        contact_lambda_angular[i] = _project_angular_friction(
-            lam_torsional + lam_rolling,
-            n_new,
-            avg_mu_torsional * normal_load,
-            avg_mu_rolling * normal_load,
-        )
+        lam_angular_new = lam_torsional + lam_rolling
+        if not defer_projection:
+            lam_angular_new = _project_angular_friction(
+                lam_angular_new,
+                n_new,
+                avg_mu_torsional * normal_load,
+                avg_mu_rolling * normal_load,
+            )
+        contact_lambda_angular[i] = lam_angular_new
+
+
+@wp.kernel
+def clamp_reused_contact_friction(
+    rigid_contact_count: wp.array[int],
+    rigid_contact_normal: wp.array[wp.vec3],
+    contact_material_mu: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
+    contact_lambda: wp.array[wp.vec3],
+    contact_lambda_angular: wp.array[wp.vec3],
+):
+    """Bound in-place friction by the retained normal force before step-start seed rescaling."""
+    i = wp.tid()
+    if i >= rigid_contact_count[0]:
+        return
+    n = rigid_contact_normal[i]
+    lam = contact_lambda[i]
+    normal_load = contact_lambda_normal[i]
+    if normal_load <= 0.0:
+        return  # Frame setup drops unsupported warm starts.
+    mu = contact_material_mu[i]
+    tangent = lam - n * normal_load
+    length = wp.length(tangent)
+    if length > mu[0] * normal_load:
+        contact_lambda[i] = n * normal_load + _project_coulomb_tangent(tangent, length, mu[0] * normal_load)
+    torque = contact_lambda_angular[i]
+    torsion = wp.dot(torque, n)
+    if wp.abs(torsion) > mu[1] * normal_load or wp.length(torque - n * torsion) > mu[2] * normal_load:
+        contact_lambda_angular[i] = _project_angular_friction(torque, n, mu[1] * normal_load, mu[2] * normal_load)
 
 
 @wp.kernel
@@ -4722,11 +5357,13 @@ def snapshot_body_body_contact_history(
     rigid_contact_count: wp.array[int],
     rigid_contact_normal: wp.array[wp.vec3],
     contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_lambda_angular: wp.array[wp.vec3],
     contact_generation: wp.array[wp.int32],
     contact_buffer_id: int,
     # Persistent outputs, in RigidContactHistory order
     prev_lambda: wp.array[wp.vec3],
+    prev_lambda_normal: wp.array[float],
     prev_lambda_angular: wp.array[wp.vec3],
     prev_normal: wp.array[wp.vec3],
     history_frame: wp.array[wp.int32],
@@ -4745,8 +5382,237 @@ def snapshot_body_body_contact_history(
         return
 
     prev_lambda[i] = contact_lambda[i]
+    prev_lambda_normal[i] = contact_lambda_normal[i]
     prev_normal[i] = rigid_contact_normal[i]
     prev_lambda_angular[i] = contact_lambda_angular[i]
+
+
+@wp.kernel
+def refresh_body_body_contact_normal_rho(
+    rigid_contact_count: wp.array[int],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    shape_body: wp.array[int],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    body_com: wp.array[wp.vec3],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_al: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    body_q: wp.array[wp.transform],
+    inv_dt_sq: float,
+    contact_material_ke: wp.array[float],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
+    support_stamp: int,
+    contact_support_changed: wp.array[wp.int32],
+    contact_normal_rho: wp.array[float],
+    contact_counted: wp.array[wp.uint8],
+):
+    """Recompute the normal contact weight of rows on jointed bodies from the current poses.
+
+    A jointed body's weight counts the contacts that hold it. The step start sets it before any
+    sweep, so a holder that closes during the early sweeps is missing there; this pass sees it.
+    Rows between bodies without joint stiffness keep their weight: no contact state enters it.
+    """
+    any_slot = contact_support_changed.shape[0] - 1
+    if contact_support_changed[any_slot] != support_stamp:
+        return
+    i = wp.tid()
+    if i >= rigid_contact_count[0] or contact_normal_rho[i] <= 0.0:
+        return
+    s0 = rigid_contact_shape0[i]
+    s1 = rigid_contact_shape1[i]
+    body0 = shape_body[s0] if s0 >= 0 else -1
+    body1 = shape_body[s1] if s1 >= 0 else -1
+    # Only a jointed endpoint or the body behind one of its holders can change this estimate.
+    refresh = bool(False)
+    for side in range(2):
+        body = body0 if side == 0 else body1
+        if body < 0 or body_inv_mass[body] <= 0.0:
+            continue
+        if wp.trace(body_joint_h_ll[body]) + wp.trace(body_joint_h_aa[body]) <= 0.0:
+            continue
+        if contact_support_changed[body] == support_stamp:
+            refresh = True
+            break
+        for slot in range(wp.min(body_contact_counts[body], body_contact_buffer_pre_alloc)):
+            j = body_contact_indices[body * body_contact_buffer_pre_alloc + slot]
+            a = rigid_contact_shape0[j]
+            b = rigid_contact_shape1[j]
+            if a >= 0 and b >= 0:
+                other = shape_body[a] if shape_body[b] == body else shape_body[b]
+                if other >= 0 and contact_support_changed[other] == support_stamp:
+                    refresh = True
+                    break
+    if not refresh:
+        return
+    normal_support = _contact_conditioning_scale(
+        s0,
+        s1,
+        rigid_contact_point0[i],
+        rigid_contact_point1[i],
+        rigid_contact_normal[i],
+        shape_body,
+        body_q,
+        body_com,
+        body_inv_mass,
+        body_inv_inertia,
+        body_joint_h_ll,
+        body_joint_h_al,
+        body_joint_h_aa,
+        i,
+        body_contact_buffer_pre_alloc,
+        body_contact_counts,
+        body_contact_indices,
+        rigid_contact_shape0,
+        rigid_contact_shape1,
+        rigid_contact_point0,
+        rigid_contact_point1,
+        rigid_contact_normal,
+        rigid_contact_margin0,
+        rigid_contact_margin1,
+        contact_material_ke,
+        recovery,
+        contact_generation,
+        inv_dt_sq,
+        0.0,
+    )
+    # A holder seen at the step start or here counts: the weight only rises within a step. A lower
+    # weight would lengthen the reach of the row's stored force (force over weight).
+    refreshed = _contact_auto_normal_rho(normal_support, contact_material_ke[i])
+    contact_normal_rho[i] = wp.max(contact_normal_rho[i], refreshed)
+    point0 = wp.transform_point(body_q[body0], rigid_contact_point0[i]) if body0 >= 0 else rigid_contact_point0[i]
+    point1 = wp.transform_point(body_q[body1], rigid_contact_point1[i]) if body1 >= 0 else rigid_contact_point1[i]
+    sep = contact_surface_separation(
+        point0, point1, rigid_contact_normal[i], rigid_contact_margin0[i], rigid_contact_margin1[i]
+    )
+    contact_counted[i] = wp.uint8(1) if sep <= 0.0 else wp.uint8(0)
+
+
+@wp.func
+def _body_has_joint_conditioning(
+    body_id: int,
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+):
+    if body_id < 0 or body_joint_h_ll.shape[0] == 0:
+        return False
+    return wp.trace(body_joint_h_ll[body_id]) + wp.trace(body_joint_h_aa[body_id]) > 0.0
+
+
+@wp.func
+def _body_impact_support(
+    body_id: int,
+    ref_n_out: wp.vec3,
+    dt_step: float,
+    ref_cap: float,
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
+    rigid_contact_shape0: wp.array[int],
+    rigid_contact_shape1: wp.array[int],
+    rigid_contact_point0: wp.array[wp.vec3],
+    rigid_contact_point1: wp.array[wp.vec3],
+    rigid_contact_normal: wp.array[wp.vec3],
+    rigid_contact_margin0: wp.array[float],
+    rigid_contact_margin1: wp.array[float],
+    contact_material_ke: wp.array[float],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    recovery: MeshRecoveryData,
+    contact_generation: wp.array[int],
+):
+    """Estimate impact support from the spread and closing travel of nearly parallel contacts.
+
+    Scale each contribution by its stiffness up to the reference cap. A very soft
+    pad then changes the weight gradually. Exclude active mesh recovery rows.
+    """
+    twist = body_qd[body_id]
+    vel = wp.spatial_top(twist)
+    omega = wp.spatial_bottom(twist)
+    pose = body_q[body_id]
+    rot = wp.transform_get_rotation(pose)
+    com_world = wp.transform_point(pose, body_com[body_id])
+    num_c = wp.min(body_contact_counts[body_id], body_contact_buffer_pre_alloc)
+    has_recovery = recovery.keys.shape[0] > 0
+    gen = contact_generation[0] if has_recovery else 0
+    eff_cnt = float(0.0)
+    normal_moment_sum = wp.vec3(0.0)
+    rot_m = wp.quat_to_matrix(rot)
+    inv_inertia_world = rot_m * body_inv_inertia[body_id] * wp.transpose(rot_m)
+    moment_square_sum = float(0.0)
+    travel = float(0.0)
+    compression = float(0.0)
+    for slot_idx in range(num_c):
+        j = body_contact_indices[body_id * body_contact_buffer_pre_alloc + slot_idx]
+        sj0 = rigid_contact_shape0[j]
+        sj1 = rigid_contact_shape1[j]
+        ke_j = contact_material_ke[j]
+        if sj0 < 0 or sj1 < 0 or ke_j <= 0.0:
+            continue
+        bj0 = shape_body[sj0]
+        bj1 = shape_body[sj1]
+        nj = rigid_contact_normal[j]
+        if has_recovery:
+            pose0 = body_q[bj0] if bj0 >= 0 else wp.transform_identity()
+            pose1 = body_q[bj1] if bj1 >= 0 else wp.transform_identity()
+            if active_recovery_contact(recovery, gen, sj0, sj1, pose0, pose1, nj) != -1:
+                continue
+        on0 = bj0 == body_id
+        other = bj1 if on0 else bj0
+        pj0 = wp.transform_point(body_q[bj0], rigid_contact_point0[j]) if bj0 >= 0 else rigid_contact_point0[j]
+        pj1 = wp.transform_point(body_q[bj1], rigid_contact_point1[j]) if bj1 >= 0 else rigid_contact_point1[j]
+        sep = contact_surface_separation(pj0, pj1, nj, rigid_contact_margin0[j], rigid_contact_margin1[j])
+        if other >= 0 and body_inv_mass[other] > 0.0:
+            if sep <= 0.0:
+                return 0.0
+            continue
+        n_out = -nj if on0 else nj
+        if wp.dot(n_out, ref_n_out) < 0.99:
+            continue
+        pt_mov = pj0 if on0 else pj1
+        lever = pt_mov - com_world
+        v_other = wp.vec3(0.0)
+        if other >= 0:
+            twist_other = body_qd[other]
+            pt_other = pj1 if on0 else pj0
+            com_other = wp.transform_point(body_q[other], body_com[other])
+            v_other = wp.spatial_top(twist_other) + wp.cross(wp.spatial_bottom(twist_other), pt_other - com_other)
+        vn = wp.dot(vel + wp.cross(omega, lever) - v_other, n_out)
+        if vn < 0.0 and -vn * dt_step > wp.abs(sep):
+            w_j = wp.clamp(ke_j / ref_cap, 0.0, 1.0)
+            travel += w_j * (-vn * dt_step)
+            compression += w_j * (-vn * dt_step - wp.max(sep, 0.0))
+            eff_cnt += w_j
+            moment = wp.cross(lever, n_out)
+            moment_square_sum += w_j * wp.dot(moment, inv_inertia_world * moment)
+            normal_moment_sum = normal_moment_sum + w_j * moment
+    if eff_cnt <= 1.0:
+        return 0.0
+    # A pair of nearly coincident points can act like a single off-center hit.
+    # Require the angular spread of the patch to cover the resultant offset.
+    mean_moment = normal_moment_sum / eff_cnt
+    angular = wp.dot(mean_moment, inv_inertia_world * mean_moment)
+    spread = moment_square_sum / eff_cnt - angular
+    # Limit rotation from arresting the incoming translation to the energy
+    # scale of the predicted motion after touch.
+    fraction = compression / travel
+    if angular > wp.min(spread, fraction * fraction * body_inv_mass[body_id]):
+        return 0.0
+    return eff_cnt
 
 
 @wp.kernel
@@ -4767,6 +5633,12 @@ def step_body_body_contact_C0_lambda(
     body_inv_inertia: wp.array[wp.mat33],
     body_com: wp.array[wp.vec3],
     body_structural_k: wp.array[float],
+    body_joint_h_ll: wp.array[wp.mat33],
+    body_joint_h_al: wp.array[wp.mat33],
+    body_joint_h_aa: wp.array[wp.mat33],
+    body_contact_buffer_pre_alloc: int,
+    body_contact_counts: wp.array[wp.int32],
+    body_contact_indices: wp.array[wp.int32],
     proxy_flag: int,
     body_q: wp.array[wp.transform],
     lambda_retention: float,
@@ -4778,20 +5650,38 @@ def step_body_body_contact_C0_lambda(
     step_start_q: wp.array[wp.transform],
     recovery_body: wp.array[int],
     contact_material_mu: wp.array[wp.vec3],
+    contact_material_kd: wp.array[float],
+    mid_step: bool,
+    encode_warm_start: bool,
+    body_q_prev: wp.array[wp.transform],
+    body_world: wp.array[wp.int32],
+    pose_rebaseline_mask: wp.array[wp.bool],
+    body_qd: wp.array[wp.spatial_vector],
     # In/out
     contact_normal_rho: wp.array[float],
     contact_C0: wp.array[wp.vec3],
     contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_tangent_rho: wp.array[wp.mat22],
     contact_torsional_rho: wp.array[float],
     contact_rolling_rho: wp.array[wp.mat22],
     contact_lambda_angular: wp.array[wp.vec3],
+    contact_start_compression: wp.array[float],
+    contact_applied: wp.array[wp.uint8],
+    contact_counted: wp.array[wp.uint8],
 ):
     """Apply per-step lambda retention and refresh contact C0 and ALM rho.
 
-    ALM retention needs a compressive warm-start (``lambda·n > 0``), a live row
+    ALM retention needs a positive elastic normal multiplier, a live row
     (``ke > 0`` and ``rho_n > 0``), and positive ``lambda_retention``.
-    ALM rho is automatic from support and independent of history.
+    Normal rho is recomputed from support. The retained normal force can bring
+    open contacts into that estimate.
+    For finite-stiffness damped rows, ``body_q_prev`` supplies the poses used to
+    compute starting compression (input poses for first/reset worlds).
+    Encode retained load against the last contact frame before the first sweep,
+    since a refresh after prediction can change the row's transition force.
+    During a mid-step refresh, project transported friction against the current total reaction.
+    Hard recovery keeps its elastic bound.
     """
     i = wp.tid()
     if i >= rigid_contact_count[0]:
@@ -4826,7 +5716,8 @@ def step_body_body_contact_C0_lambda(
     a1 = wp.transform_point(body_q[b1], anchor1_local) if b1 >= 0 else anchor1_local
     d_surf = a1 - a0
     C0_t = -(d_surf - n * wp.dot(n, d_surf))
-    normal_bias = normal_alpha * C0_n
+    normal_bias = normal_alpha * wp.max(C0_n, 0.0)
+    slot = int(-1)
     if recovery.keys.shape[0] > 0:
         pose0 = body_q[b0] if b0 >= 0 else wp.transform_identity()
         pose1 = body_q[b1] if b1 >= 0 else wp.transform_identity()
@@ -4834,7 +5725,12 @@ def step_body_body_contact_C0_lambda(
         if slot < -1:
             contact_C0[i] = wp.vec3()
             contact_lambda[i] = wp.vec3()
+            contact_lambda_normal[i] = 0.0
             contact_lambda_angular[i] = wp.vec3()
+            if contact_applied:
+                contact_applied[i] = wp.uint8(0)
+            if contact_counted:
+                contact_counted[i] = wp.uint8(1)
             return
         if slot >= 0:
             if recovery_body and ke > 0.0:
@@ -4860,8 +5756,25 @@ def step_body_body_contact_C0_lambda(
         body_com,
         body_inv_mass,
         body_inv_inertia,
-        body_structural_k,
+        body_joint_h_ll,
+        body_joint_h_al,
+        body_joint_h_aa,
+        i,
+        body_contact_buffer_pre_alloc,
+        body_contact_counts,
+        body_contact_indices,
+        rigid_contact_shape0,
+        rigid_contact_shape1,
+        rigid_contact_point0,
+        rigid_contact_point1,
+        rigid_contact_normal,
+        rigid_contact_margin0,
+        rigid_contact_margin1,
+        contact_material_ke,
+        recovery,
+        contact_generation,
         inv_dt_sq,
+        wp.max(contact_lambda_normal[i], 0.0) * lambda_retention,
     )
     normal_rho = _contact_auto_normal_rho(normal_support, ke)
     tangent_support = _contact_tangent_conditioning_scale(
@@ -4885,7 +5798,7 @@ def step_body_body_contact_C0_lambda(
         body_structural_k,
         proxy_flag,
     )
-    tangent_rho = _contact_auto_tangent_rho(tangent_support, normal_rho, structural_support)
+    tangent_rho = _contact_auto_tangent_rho(tangent_support, structural_support)
 
     if mu_torsional > 0.0 or mu_rolling > 0.0:
         torsional_support, rolling_support = _contact_angular_conditioning_scales(
@@ -4904,10 +5817,14 @@ def step_body_body_contact_C0_lambda(
     # Primal, dual, and readback use the same normal stabilization.
     contact_C0[i] = n * normal_bias + C0_t
 
-    # Retention needs compressive support on a live row; a channel without friction or rho drops its angular part.
+    # A disabled channel or one without a solve weight drops its angular part.
+    lam_n = contact_lambda_normal[i]
+    lam_n_kept = lam_n * lambda_retention
     lam_new = lam * lambda_retention
     lam_angular_new = wp.vec3(0.0)
-    if wp.dot(lam, n) > 0.0 and ke > 0.0 and normal_rho > 0.0 and lambda_retention > 0.0:
+    # In-step damping can support friction even at zero elastic load. Project against the total load below.
+    defer_projection = mid_step and contact_material_kd[i] > 0.0 and not wp.isinf(ke)
+    if (lam_n > 0.0 or defer_projection) and ke > 0.0 and normal_rho > 0.0 and lambda_retention > 0.0:
         drop_torsional = mu_torsional <= 0.0 or torsional_rho <= 0.0
         drop_rolling = mu_rolling <= 0.0 or rolling_rho[0, 0] <= 0.0
         if not (drop_torsional and drop_rolling):
@@ -4921,11 +5838,140 @@ def step_body_body_contact_C0_lambda(
             lam_angular_new = lam_torsional + lam_rolling
     else:
         lam_new = wp.vec3(0.0)
+        lam_n_kept = 0.0
+    start_compression = float(0.0)
+    if body_q_prev and contact_material_kd[i] > 0.0 and not wp.isinf(ke):
+        # A step-start setup precedes forward integration, which rebases selected worlds to the input poses.
+        prev0 = cp0
+        prev1 = cp1
+        if b0 >= 0 and (mid_step or not _world_selected(body_world[b0], pose_rebaseline_mask)):
+            prev0 = wp.transform_point(body_q_prev[b0], p0)
+        if b1 >= 0 and (mid_step or not _world_selected(body_world[b1], pose_rebaseline_mask)):
+            prev1 = wp.transform_point(body_q_prev[b1], p1)
+        start_compression = _contact_start_compression(
+            prev0, prev1, n, rigid_contact_margin0[i] + rigid_contact_margin1[i]
+        )
+        if encode_warm_start and slot < 0 and lam_n_kept > 0.0 and start_compression >= normal_bias:
+            # Undo the normal row's seed conversion so it reconstructs the retained force without amplification.
+            lam_n_spring = ke * wp.max(start_compression - normal_bias, 0.0)
+            if lam_n_kept > lam_n_spring:
+                damping_k = contact_material_kd[i] * wp.sqrt(inv_dt_sq)
+                total_k = ke + damping_k
+                elastic_share = ke / total_k
+                if wp.isinf(total_k) and not wp.isinf(damping_k):
+                    elastic_share = (0.5 * ke) / (0.5 * ke + 0.5 * damping_k)
+                excess = (lam_n_kept - lam_n_spring) * elastic_share
+                tangent = lam_new - n * lam_n_kept
+                lam_n_kept = lam_n_spring + excess
+                lam_new = tangent + n * lam_n_kept
+        if mid_step:
+            # The history restore left this row's friction unprojected (``defer_friction_projection``).
+            # Project it with the load of the same geometry, material and normal law as the body solve.
+            normal_load = wp.max(lam_n_kept, 0.0)
+            if slot < 0 and ke > 0.0:
+                _active, normal_load, _metric = _evaluate_contact_normal_row(
+                    start_compression,
+                    normal_bias,
+                    C0_n - normal_bias,
+                    C0_n,
+                    normal_rho,
+                    ke,
+                    contact_material_kd[i],
+                    lam_n_kept,
+                    1.0 / wp.sqrt(inv_dt_sq),
+                    normal_alpha > 0.0,
+                )
+            lam_t = lam_new - n * lam_n_kept
+            lam_new = n * lam_n_kept + _project_coulomb_tangent(lam_t, wp.length(lam_t), friction_mu[0] * normal_load)
+            lam_angular_new = _project_angular_friction(
+                lam_angular_new, n, mu_torsional * normal_load, mu_rolling * normal_load
+            )
+    if contact_applied:
+        contact_applied[i] = wp.uint8(0)
+    dyn0 = b0 >= 0 and body_inv_mass[b0] > 0.0
+    dyn1 = b1 >= 0 and body_inv_mass[b1] > 0.0
+    direct_joint = (dyn0 and _body_has_joint_conditioning(b0, body_joint_h_ll, body_joint_h_aa)) or (
+        dyn1 and _body_has_joint_conditioning(b1, body_joint_h_ll, body_joint_h_aa)
+    )
+    if (
+        not mid_step
+        and slot < 0
+        and not direct_joint
+        and normal_rho > 0.0
+        and contact_material_kd[i] > 0.0
+        and not wp.isinf(ke)
+        and body_qd
+    ):
+        if int(dyn0) + int(dyn1) == 1:
+            dt_step = 1.0 / wp.sqrt(inv_dt_sq)
+            damp_cap = wp.min(ke, contact_material_kd[i] / dt_step)
+            if damp_cap > normal_rho:
+                b_mov = b0 if dyn0 else b1
+                b_sup = b1 if dyn0 else b0
+                n_out = -n if dyn0 else n
+                pt_mov = cp0 if dyn0 else cp1
+                pt_sup = cp1 if dyn0 else cp0
+                com_mov = wp.transform_point(body_q[b_mov], body_com[b_mov])
+                tw_mov = body_qd[b_mov]
+                v_mov = wp.spatial_top(tw_mov) + wp.cross(wp.spatial_bottom(tw_mov), pt_mov - com_mov)
+                v_sup = wp.vec3(0.0)
+                if b_sup >= 0:
+                    tw_sup = body_qd[b_sup]
+                    com_sup = wp.transform_point(body_q[b_sup], body_com[b_sup])
+                    v_sup = wp.spatial_top(tw_sup) + wp.cross(wp.spatial_bottom(tw_sup), pt_sup - com_sup)
+                vn_i = wp.dot(v_mov - v_sup, n_out)
+                # Impact: the predicted travel towards the support exceeds the start gap or depth.
+                # A body at rest or sliding closes too, but stays at its depth.
+                if vn_i < 0.0 and -vn_i * dt_step > wp.abs(C0_n):
+                    eff_cnt = _body_impact_support(
+                        b_mov,
+                        n_out,
+                        dt_step,
+                        damp_cap,
+                        body_contact_buffer_pre_alloc,
+                        body_contact_counts,
+                        body_contact_indices,
+                        rigid_contact_shape0,
+                        rigid_contact_shape1,
+                        rigid_contact_point0,
+                        rigid_contact_point1,
+                        rigid_contact_normal,
+                        rigid_contact_margin0,
+                        rigid_contact_margin1,
+                        contact_material_ke,
+                        shape_body,
+                        body_q,
+                        body_qd,
+                        body_com,
+                        body_inv_mass,
+                        body_inv_inertia,
+                        recovery,
+                        contact_generation,
+                    )
+                    if eff_cnt > 1.0:
+                        # Smooth the onset so a soft second contact has no first-order effect.
+                        weight = wp.clamp(eff_cnt - 1.0, 0.0, 1.0)
+                        blend = weight * weight * (3.0 - 2.0 * weight)
+                        trans_k = (12.0 / eff_cnt) * (inv_dt_sq / body_inv_mass[b_mov])
+                        # The elastic branch has the smaller active slope. Invert k * rho / (k + rho)
+                        # before applying the material cap to keep the same floor on both branches.
+                        target_rho = damp_cap
+                        if trans_k < damp_cap:
+                            target_rho = wp.min(trans_k / (1.0 - trans_k / ke), damp_cap)
+                        if target_rho > normal_rho:
+                            normal_rho = normal_rho + blend * (target_rho - normal_rho)
+    if contact_counted:
+        counted = wp.uint8(1)
+        if C0_n < 0.0 and direct_joint:
+            counted = wp.uint8(0)
+        contact_counted[i] = counted
+    contact_start_compression[i] = start_compression
     contact_normal_rho[i] = normal_rho
     contact_tangent_rho[i] = tangent_rho
     contact_torsional_rho[i] = torsional_rho
     contact_rolling_rho[i] = rolling_rho
     contact_lambda[i] = lam_new
+    contact_lambda_normal[i] = lam_n_kept
     contact_lambda_angular[i] = lam_angular_new
 
 
@@ -5192,7 +6238,7 @@ def _normal_material(material_k: float, slot: int):
 
 
 @functools.cache
-def create_accumulate_body_body_contacts_per_body():
+def create_accumulate_body_body_contacts_per_body(track_applied: bool = False):
     """Create the rigid contact accumulation kernel."""
 
     @wp.kernel(module="unique")
@@ -5205,11 +6251,13 @@ def create_accumulate_body_body_contacts_per_body():
         contact_normal_rho: wp.array[float],
         contact_material_ke: wp.array[float],
         contact_material_kd: wp.array[float],
+        contact_start_compression: wp.array[float],
         contact_material_mu: wp.array[wp.vec3],
         contact_tangent_rho: wp.array[wp.mat22],
         contact_torsional_rho: wp.array[float],
         contact_rolling_rho: wp.array[wp.mat22],
         contact_lambda: wp.array[wp.vec3],
+        contact_lambda_normal: wp.array[float],
         contact_lambda_angular: wp.array[wp.vec3],
         contact_C0: wp.array[wp.vec3],
         recovery: MeshRecoveryData,
@@ -5235,6 +6283,7 @@ def create_accumulate_body_body_contacts_per_body():
         body_hessian_ll: wp.array[wp.mat33],
         body_hessian_al: wp.array[wp.mat33],
         body_hessian_aa: wp.array[wp.mat33],
+        contact_applied: wp.array[wp.uint8],
     ):
         """
         Per-body compliant-ALM contact force/Hessian accumulation
@@ -5292,7 +6341,7 @@ def create_accumulate_body_body_contacts_per_body():
             margin1 = rigid_contact_margin1[contact_idx]
             normal_solve_weight = contact_normal_rho[contact_idx]
             material_k = _normal_material(contact_material_ke[contact_idx], slot)
-            lam_vec = contact_lambda[contact_idx]
+            lam_n = contact_lambda_normal[contact_idx]
             C0_vec = contact_C0[contact_idx]
 
             X_wa = body_q[b0] if b0 >= 0 else wp.transform_identity()
@@ -5309,31 +6358,29 @@ def create_accumulate_body_body_contacts_per_body():
                 margin1,
             )
 
-            lam_n = wp.dot(lam_vec, contact_normal)
             C0_n = wp.dot(contact_normal, C0_vec)
             C_eff = C_n - C0_n
             friction_c0 = (1.0 - stab_alpha) * (C0_vec - contact_normal * C0_n)
 
-            if C_n <= _SMALL_LENGTH_EPS and lam_n <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
-                continue
-
-            # Normal law and activity rule of evaluate_rigid_contact_normal_sliding; keep the two in step.
-            normal_primal_k, contact_lam_eff = _contact_force_terms(
-                normal_solve_weight, material_k, lam_vec, contact_normal
+            normal_active, f_n, normal_primal_k = _evaluate_contact_normal_row(
+                contact_start_compression[contact_idx],
+                C0_n,
+                C_eff,
+                C_n,
+                normal_solve_weight,
+                material_k,
+                contact_material_kd[contact_idx],
+                lam_n,
+                dt,
+                stab_alpha > 0.0,
             )
-            lam_n_eff = wp.dot(contact_lam_eff, contact_normal)
-            if C_eff <= _SMALL_LENGTH_EPS and lam_n_eff <= 0.0:
+            if not normal_active:
                 i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
-            f_n = normal_primal_k * C_eff + lam_n_eff
-            if normal_primal_k <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
-                continue
-            f_n = wp.max(f_n, 0.0)
-            if f_n == 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
-                continue
+            if wp.static(track_applied):
+                # Same-color bodies read the same poses. Let only one write the shared flag.
+                if bodies[2] == 0 or body_id == b0:
+                    contact_applied[contact_idx] = wp.uint8(1)
 
             surface_velocity = wp.vec3(0.0)
             if rigid_contact_surface_velocity:
@@ -5356,13 +6403,11 @@ def create_accumulate_body_body_contacts_per_body():
                 rigid_contact_offset0[contact_idx],
                 rigid_contact_offset1[contact_idx],
                 contact_normal,
-                C_n,
                 normal_primal_k,
                 f_n,
-                lam_n_eff,
-                contact_lam_eff,
+                lam_n,
+                contact_lambda[contact_idx],
                 contact_tangent_rho[contact_idx],
-                contact_material_kd[contact_idx],
                 friction_mu[0],
                 dt,
                 friction_c0,
@@ -5436,9 +6481,11 @@ def _evaluate_body_body_contact_slot(
     contact_normal_rho: wp.array[float],
     contact_material_ke: wp.array[float],
     contact_material_kd: wp.array[float],
+    contact_start_compression: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
     contact_tangent_rho: wp.array[wp.mat22],
     contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_lambda_angular: wp.array[wp.vec3],
     contact_C0: wp.array[wp.vec3],
     recovery: MeshRecoveryData,
@@ -5451,9 +6498,11 @@ def _evaluate_body_body_contact_slot(
     point1_world, force_0, torque_0, force_1, pure_torque_1)``: the bodies of shape 0 and shape 1 (``-1`` for a
     static shape, or both ``-1`` for an invalid slot), the offset-shifted world-space surface
     points, the force on body 0 with its torque about body 0's COM (the world origin for a static
-    shape), the force on body 1, and its solved angular-friction couple. Forces use
-    :func:`evaluate_rigid_contact_normal_sliding`. Invalid slots return zeros; separated or
-    inactive contacts return zero forces with valid bodies and points.
+    shape), the force on body 1, and its solved angular-friction couple. Forces use the body
+    solve's normal row (:func:`_evaluate_contact_normal_row`) and
+    :func:`_evaluate_rigid_contact_for_body` for body 0; body 1 receives the opposite force.
+    Invalid slots return zeros. Inactive rows return zero forces with valid bodies and points.
+    A retained load can remain positive across a gap until the iterations release it.
     """
     zero = wp.vec3(0.0)
     s0 = rigid_contact_shape0[contact_idx]
@@ -5491,19 +6540,37 @@ def _evaluate_body_body_contact_slot(
     normal_solve_weight = contact_normal_rho[contact_idx]
     material_k = _normal_material(contact_material_ke[contact_idx], slot)
 
-    lam_vec = contact_lambda[contact_idx]
-    lam_n = wp.dot(lam_vec, contact_normal)
+    lam_n = contact_lambda_normal[contact_idx]
     C0_vec = contact_C0[contact_idx]
     C0_n = wp.dot(contact_normal, C0_vec)
     C_eff = C_n - C0_n
     friction_c0 = (1.0 - stab_alpha) * (C0_vec - contact_normal * C0_n)
 
-    normal_primal_k, lambda_n_eff = _material_force_terms(normal_solve_weight, material_k, lam_n)
-    f_n_check = normal_primal_k * C_eff + lambda_n_eff
-    if (C_n <= _SMALL_LENGTH_EPS or f_n_check <= 0.0) and lam_n <= 0.0:
+    start_compression = float(0.0)
+    if contact_start_compression:
+        start_compression = contact_start_compression[contact_idx]
+    elif contact_material_kd[contact_idx] > 0.0 and not wp.isinf(material_k):
+        # Coupled feedback can span several VBD substeps and supplies its own previous poses.
+        prev0 = wp.transform_point(body_q_prev[b0], cp0_local) if b0 >= 0 else cp0_local
+        prev1 = wp.transform_point(body_q_prev[b1], cp1_local) if b1 >= 0 else cp1_local
+        start_compression = _contact_start_compression(
+            prev0, prev1, contact_normal, rigid_contact_margin0[contact_idx] + rigid_contact_margin1[contact_idx]
+        )
+    normal_active, f_n, normal_primal_k = _evaluate_contact_normal_row(
+        start_compression,
+        C0_n,
+        C_eff,
+        C_n,
+        normal_solve_weight,
+        material_k,
+        contact_material_kd[contact_idx],
+        lam_n,
+        dt,
+        stab_alpha > 0.0,
+    )
+    if not normal_active:
         return b0, b1, point0_world, point1_world, zero, zero, zero, zero
 
-    contact_kd = contact_material_kd[contact_idx]
     # Friction record: (sliding, torsional, rolling).
     friction_mu = contact_material_mu[contact_idx]
 
@@ -5511,52 +6578,37 @@ def _evaluate_body_body_contact_slot(
     if rigid_contact_surface_velocity:
         surface_velocity = rigid_contact_surface_velocity[contact_idx]
 
-    (
-        force_0,
-        torque_0,
-        _h_ll_0,
-        _h_al_0,
-        _h_aa_0,
-        force_1,
-        _torque_1,
-        _h_ll_1,
-        _h_al_1,
-        _h_aa_1,
-    ) = evaluate_rigid_contact_normal_sliding(
+    X_w0 = body_q[b0] if b0 >= 0 else wp.transform_identity()
+    X_w1 = body_q[b1] if b1 >= 0 else wp.transform_identity()
+    body_0_com_local = body_com[b0] if b0 >= 0 else zero
+    force_0, torque_0, _h_ll_0, _h_al_0, _h_aa_0 = _evaluate_rigid_contact_for_body(
+        True,
         int(b0),
         int(b1),
-        body_q,
         body_q_prev,
-        body_com,
+        body_0_com_local,
         cp0_local,
         cp1_local,
         surface_velocity,
         cp0_offset_local,
         cp1_offset_local,
         contact_normal,
-        C_eff,
-        C_n,
-        normal_solve_weight,
-        material_k,
+        normal_primal_k,
+        f_n,
+        lam_n,
+        contact_lambda[contact_idx],
         contact_tangent_rho[contact_idx],
-        contact_kd,
-        lam_vec,
         friction_mu[0],
         dt,
         friction_c0,
+        X_w0,
+        X_w1,
     )
+    force_1 = -force_0
 
-    # The evaluator above supplies normal/sliding moments only. Report the solved angular
-    # multiplier directly; the final dual update already projected it.
-    pure_torque_1 = wp.vec3(0.0)
-    normal_primal_k, contact_lam_eff = _contact_force_terms(normal_solve_weight, material_k, lam_vec, contact_normal)
-    lambda_n_eff = wp.dot(contact_lam_eff, contact_normal)
-    if (
-        normal_primal_k > 0.0
-        and normal_primal_k * C_eff + lambda_n_eff > 0.0
-        and (C_eff > _SMALL_LENGTH_EPS or lambda_n_eff > 0.0)
-    ):
-        pure_torque_1 = contact_lambda_angular[contact_idx]
+    # Preserve the solved angular couple. Normal/sliding are reevaluated above, so at finite
+    # iterations their reported normal load can differ from the load that bounded this dual.
+    pure_torque_1 = contact_lambda_angular[contact_idx]
     torque_0 -= pure_torque_1
     return b0, b1, point0_world, point1_world, force_0, torque_0, force_1, pure_torque_1
 
@@ -5589,9 +6641,11 @@ def create_compute_rigid_contact_forces():
         contact_normal_rho: wp.array[float],
         contact_material_ke: wp.array[float],
         contact_material_kd: wp.array[float],
+        contact_start_compression: wp.array[float],
         contact_material_mu: wp.array[wp.vec3],
         contact_tangent_rho: wp.array[wp.mat22],
         contact_lambda: wp.array[wp.vec3],
+        contact_lambda_normal: wp.array[float],
         contact_lambda_angular: wp.array[wp.vec3],
         contact_C0: wp.array[wp.vec3],
         recovery: MeshRecoveryData,
@@ -5639,9 +6693,11 @@ def create_compute_rigid_contact_forces():
             contact_normal_rho,
             contact_material_ke,
             contact_material_kd,
+            contact_start_compression,
             contact_material_mu,
             contact_tangent_rho,
             contact_lambda,
+            contact_lambda_normal,
             contact_lambda_angular,
             contact_C0,
             recovery,
@@ -5687,9 +6743,11 @@ def compute_body_body_contact_forces(
     contact_normal_rho: wp.array[float],
     contact_material_ke: wp.array[float],
     contact_material_kd: wp.array[float],
+    contact_start_compression: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
     contact_tangent_rho: wp.array[wp.mat22],
     contact_lambda: wp.array[wp.vec3],
+    contact_lambda_normal: wp.array[float],
     contact_lambda_angular: wp.array[wp.vec3],
     contact_C0: wp.array[wp.vec3],
     recovery: MeshRecoveryData,
@@ -5702,10 +6760,9 @@ def compute_body_body_contact_forces(
 
     One thread per rigid-contact slot. Each active record is written as the force on body 0 (the
     body of shape 0) with its torque about that body's COM -- the world origin for a static
-    shape -- in world frame, exactly as the solve applies it (see
+    shape -- in world frame, using the final contact estimates (see
     :func:`_evaluate_body_body_contact_slot`). Slots at or beyond the active count, invalid slots,
-    and separated contacts are zero. This is a read-only evaluation: nothing is accumulated into
-    solver state.
+    and inactive rows are zero. This read-only evaluation leaves solver state unchanged.
     """
     contact_idx = wp.tid()
     if contact_idx >= rigid_contact_count[0]:
@@ -5732,9 +6789,11 @@ def compute_body_body_contact_forces(
         contact_normal_rho,
         contact_material_ke,
         contact_material_kd,
+        contact_start_compression,
         contact_material_mu,
         contact_tangent_rho,
         contact_lambda,
+        contact_lambda_normal,
         contact_lambda_angular,
         contact_C0,
         recovery,
@@ -7102,13 +8161,19 @@ def update_duals_joint(
 
 
 @functools.cache
-def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = True):
+def create_update_duals_body_body_contacts(
+    refresh_angular_conditioning: bool = True,
+    track_applied: bool = True,
+    track_support_changes: bool = True,
+):
     """Create the rigid contact dual update kernel.
 
     Args:
         refresh_angular_conditioning: Compile the angular-conditioning refresh selected by the
             ``refresh_contact_angular_conditioning`` launch flag. The solver sets that flag on one
             iteration per refresh and launches a ``False`` specialization on the others.
+        track_applied: Freeze normal-multiplier rises on rows that no body solve applied in this sweep.
+        track_support_changes: Mark dynamic bodies when a new contact on a jointed body takes load.
     """
 
     @wp.kernel(module="unique")
@@ -7136,18 +8201,31 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
         contact_generation: wp.array[int],
         stab_alpha: float,
         contact_material_ke: wp.array[float],
+        contact_material_kd: wp.array[float],
+        contact_start_compression: wp.array[float],
         contact_tangent_rho: wp.array[wp.mat22],
         contact_normal_rho: wp.array[float],
         contact_torsional_rho: wp.array[float],
         contact_rolling_rho: wp.array[wp.mat22],
+        body_inv_mass: wp.array[float],
+        support_stamp: int,
         # Input/output
         contact_lambda: wp.array[wp.vec3],
+        contact_lambda_normal: wp.array[float],
         contact_lambda_angular: wp.array[wp.vec3],
+        contact_support_changed: wp.array[wp.int32],
+        contact_applied: wp.array[wp.uint8],
+        contact_counted: wp.array[wp.uint8],
     ):
         """Update body-body contact duals."""
         idx = wp.tid()
         if idx >= rigid_contact_count[0]:
             return
+        applied = int(1)
+        if wp.static(track_applied):
+            if contact_applied:
+                applied = int(contact_applied[idx])
+                contact_applied[idx] = wp.uint8(0)
 
         shape_id_0 = rigid_contact_shape0[idx]
         shape_id_1 = rigid_contact_shape1[idx]
@@ -7171,6 +8249,7 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
         )
         if slot < -1:
             contact_lambda[idx] = wp.vec3()
+            contact_lambda_normal[idx] = 0.0
             contact_lambda_angular[idx] = wp.vec3()
             return
 
@@ -7217,8 +8296,10 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
         C0_t_vec = C0_vec - n * C0_n
 
         # Bypass C0 stabilization on separation so normal support releases fully.
+        normal_bias = C0_n
         if C_n_raw < 0.0:
             C_stab_n = C_n_raw
+            normal_bias = 0.0
 
         rel_disp = (a0_world - a0_prev) - (a1_world - a1_prev)
         if rigid_contact_surface_velocity:
@@ -7226,16 +8307,45 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
         tangential_disp = rel_disp - n * wp.dot(n, rel_disp)
         tangent_residual = tangential_disp + (1.0 - stab_alpha) * C0_t_vec
 
-        lam_new = _compliant_contact_dual_step(
-            lam_vec,
-            n,
-            C_stab_n,
-            tangent_residual,
-            material_k,
-            mu,
-            rho_n,
-            contact_tangent_rho[idx],
+        lam_n_old = contact_lambda_normal[idx]
+        lam_n_new = float(0.0)
+        normal_load = float(0.0)
+        if contact_material_kd[idx] > 0.0 and not wp.isinf(material_k):
+            if (
+                C_stab_n > 0.0
+                or lam_n_old > 0.0
+                or (
+                    stab_alpha > 0.0
+                    and contact_start_compression[idx] < normal_bias
+                    and C_n_raw > contact_start_compression[idx]
+                )
+            ):
+                activation_penetration = _contact_damping_activation(
+                    contact_start_compression[idx], normal_bias, stab_alpha > 0.0
+                )
+                normal_load, lam_n_new, _metric = _contact_damped_normal_response(
+                    C_stab_n, activation_penetration, material_k, contact_material_kd[idx], rho_n, lam_n_old, dt
+                )
+        else:
+            lam_n_new = wp.max(_alm_relaxed_ascent(lam_n_old, C_stab_n, material_k, rho_n), 0.0)
+            normal_load = lam_n_new
+        if wp.static(track_support_changes):
+            if contact_counted[idx] == wp.uint8(0) and lam_n_new > 0.0:
+                contact_counted[idx] = wp.uint8(1)
+                next_stamp = support_stamp + 1
+                wp.atomic_max(contact_support_changed, contact_support_changed.shape[0] - 1, next_stamp)
+                if body_id_0 >= 0 and body_inv_mass[body_id_0] > 0.0:
+                    wp.atomic_max(contact_support_changed, body_id_0, next_stamp)
+                if body_id_1 >= 0 and body_inv_mass[body_id_1] > 0.0:
+                    wp.atomic_max(contact_support_changed, body_id_1, next_stamp)
+        if wp.static(track_applied):
+            if applied == 0 and lam_n_new > lam_n_old:
+                lam_n_new = wp.max(lam_n_old, 0.0)
+        # The tangent trial is projected into the Coulomb disk of the updated normal load.
+        lam_t_new = _project_friction_update_force_only(
+            lam_vec - n * lam_n_old, tangent_residual, n, contact_tangent_rho[idx], mu * normal_load
         )
+        lam_new = n * lam_n_new + lam_t_new
 
         # Read everything before the first store; a load after a may-alias store waits for it.
         # Contact-frame setup zeroed the angular multiplier of a row without angular friction.
@@ -7258,19 +8368,18 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
                 if mu_rolling > 0.0 and wp.isfinite(refreshed_rolling_rho[0, 0]) and refreshed_rolling_rho[0, 0] > 0.0:
                     rolling_rho = refreshed_rolling_rho
 
-            # Use the body solve's angular law with the updated normal multiplier,
+            # Use the body solve's angular law with the updated normal load,
             # omitting the unused 3x3 solve metric.
-            normal_load_ang = wp.max(wp.dot(lam_new, n), 0.0)
             lam_angular_new = wp.vec3(0.0)
-            if normal_load_ang > 0.0:
+            if normal_load > 0.0:
                 ang_disp = -_relative_angular_displacement(body_id_0, body_id_1, body_q, body_q_prev)
                 ang_disp_n = wp.dot(ang_disp, n)
-                tor_lim = mu_torsional * normal_load_ang
+                tor_lim = mu_torsional * normal_load
                 tor_trial = wp.dot(contact_lambda_angular[idx], n) + torsional_rho * ang_disp_n
                 # Remove the spin before the rolling projection scales its float32 residual by rho.
                 rol_disp = ang_disp - n * ang_disp_n
                 rol_torque = _project_friction_update_force_only(
-                    contact_lambda_angular[idx], rol_disp, n, rolling_rho, mu_rolling * normal_load_ang
+                    contact_lambda_angular[idx], rol_disp, n, rolling_rho, mu_rolling * normal_load
                 )
                 lam_angular_new = n * wp.clamp(tor_trial, -tor_lim, tor_lim) + rol_torque
             if wp.static(refresh_angular_conditioning) and refresh_contact_angular_conditioning == 1:
@@ -7278,6 +8387,7 @@ def create_update_duals_body_body_contacts(refresh_angular_conditioning: bool = 
                 contact_rolling_rho[idx] = rolling_rho
             contact_lambda_angular[idx] = lam_angular_new
         contact_lambda[idx] = lam_new
+        contact_lambda_normal[idx] = lam_n_new
 
     # ``module="unique"`` kernels do not inherit this file's module options.
     wp.set_module_options({"enable_backward": False}, module=update_duals_body_body_contacts.module)

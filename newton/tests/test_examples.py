@@ -2241,6 +2241,11 @@ add_contact_example_test(
     test_suffix="style3d",
     expect_output_regexes=[(_PYRAMID_BUILD_OUTPUT_RE, "stdout")],
 )
+add_contact_example_test(
+    name="vbd.example_rigid_contact_damping",
+    devices=test_devices,
+    use_viewer=True,
+)
 
 
 class TestMultiphysicsExamples(NewtonTestCase):

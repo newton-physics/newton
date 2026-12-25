@@ -3683,6 +3683,54 @@ class TestSolverVBDCouplingHooks(unittest.TestCase):
                 self.assertLess(undamped[2], 0.0, "the particle must press on the box top")
                 np.testing.assert_allclose(damped, undamped, rtol=1.0e-2, atol=1.0e-3)
 
+    def test_rigid_proxy_wrench_uses_entry_interval(self):
+        """Harvest the damping force between the start and end of the coupled entry."""
+        dt, radius, ke, kd = 0.02, 0.1, 2500.0, 50.0
+        start_gap = 0.002
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(density=0.0, ke=ke, kd=kd, mu=0.0, gap=0.005)
+        for mass, height in ((5.0, 0.0), (1.0, 2.0 * radius + start_gap)):
+            body = builder.add_body(
+                xform=wp.transform((0.0, 0.0, height), wp.quat_identity()),
+                mass=mass,
+                inertia=wp.mat33(np.eye(3) * 0.004 * mass),
+                lock_inertia=True,
+            )
+            builder.add_shape_sphere(body=body, radius=radius, cfg=cfg)
+        builder.body_qd[1] = (0.0, 0.0, -0.8, 0.0, 0.0, 0.0)
+        builder.color()
+        model = builder.finalize(device="cpu")
+        for substeps in (1, 2):
+            with self.subTest(substeps=substeps):
+                coupled = SolverCoupledProxy(
+                    model=model,
+                    entries=[
+                        SolverCoupled.Entry("source", SolverSemiImplicit, bodies=[0]),
+                        SolverCoupled.Entry(
+                            "vbd", lambda view: SolverVBD(view, iterations=12), bodies=[1], substeps=substeps
+                        ),
+                    ],
+                    coupling=SolverCoupledProxy.Config(
+                        proxies=[
+                            SolverCoupledProxy.Proxy(
+                                source="source",
+                                destination="vbd",
+                                bodies=[0],
+                                collision_pipeline=lambda view: newton.CollisionPipeline(view, broad_phase="nxn"),
+                            )
+                        ],
+                    ),
+                )
+                coupled.step(model.state(), model.state(), None, None, dt)
+                heights = coupled.entry_state("vbd").body_q.numpy()[:, 2]
+                compression = 2.0 * radius - abs(heights[1] - heights[0])
+                self.assertGreater(compression, 0.0)
+                # Damping uses only the compression gained after touch over the full entry interval.
+                # Including the initial gap in the approach would add kd * start_gap / dt to the force.
+                expected = (ke + kd / dt) * compression
+                force_z = coupled._proxy_mappings[0].coupling_forces.numpy()[0, 2]
+                np.testing.assert_allclose(-force_z, expected, rtol=1.0e-3)
+
     def test_proxy_particle_harvest_ignores_damping_without_relative_motion(self):
         """Harvest the same proxy-particle force with and without contact damping for a co-moving contact."""
         for substeps in (1, 2):
