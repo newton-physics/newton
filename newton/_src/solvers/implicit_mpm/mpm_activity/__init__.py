@@ -6,8 +6,8 @@
 .. experimental::
 """
 
-from .cached_streaming import CachedParticleStreaming, surface_meshes_from_shapes
+from .cached_streaming import ParticleStreamingCached, surface_meshes_from_shapes
 from .sleeping import ParticleSleeping
 from .streaming import ParticleStreaming
 
-__all__ = ["CachedParticleStreaming", "ParticleSleeping", "ParticleStreaming", "surface_meshes_from_shapes"]
+__all__ = ["ParticleSleeping", "ParticleStreaming", "ParticleStreamingCached", "surface_meshes_from_shapes"]

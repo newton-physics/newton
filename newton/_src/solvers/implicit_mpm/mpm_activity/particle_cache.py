@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPU-resident particle history with a per-world hash table of world-XY tiles.
+"""GPU-resident particle history with a per-world hash table of world-relative XY tiles.
 
 Departed particles are stored in a fixed pool of records chained into one list per tile; the tile-to-list map is an
-open-addressing hash table per world. Simulation slots and records are handed out by atomic recycle stacks with a
-bump pointer, so resetting a world is constant time. All launches have fixed sizes and no host reads, so the update
+open-addressing hash table per world. Simulation slots and records use separate recycle stacks.
+All launches have fixed sizes and no host reads, so the update
 can be recorded in a CUDA graph with the rest of the physics step. Capacity problems set bits in a per-world error
 array that :meth:`ParticleStateCache.check_errors` reports on request.
 """
@@ -21,6 +21,7 @@ import newton
 
 from .particle_cache_kernels import (
     ERROR_RECORDS,
+    ERROR_SURFACE,
     ERROR_TILES,
     TILE_OFFSET,
     TILE_RANGE,
@@ -121,7 +122,18 @@ def clamp_particle_state(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: floa
 
 
 def get_particle_settled_state(
-    positions, size, material, mass, radius, plastic, voxel_size, settle_time_s, settle_speed, settle_dt, device
+    positions,
+    size,
+    material,
+    mass,
+    radius,
+    plastic,
+    voxel_size,
+    settle_time_s,
+    settle_speed,
+    settle_dt,
+    device,
+    gravity,
 ):
     """Relax a block of particles under gravity between frictionless mirror walls for a fixed duration.
 
@@ -137,6 +149,7 @@ def get_particle_settled_state(
         settle_speed: Fastest particle allowed at the end of the run [m/s].
         settle_dt: Time step of the run [s].
         device: Device of the settling simulation.
+        gravity: Reference acceleration [m/s²].
 
     Returns:
         The settled positions [m] and material states by record field name.
@@ -146,7 +159,7 @@ def get_particle_settled_state(
     """
     from ..solver_implicit_mpm import SolverImplicitMPM  # noqa: PLC0415
 
-    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=gravity)
     SolverImplicitMPM.register_custom_attributes(builder)
     builder.add_ground_plane()
     wall = newton.ModelBuilder.ShapeConfig(mu=0.0)
@@ -217,6 +230,7 @@ class SettledParticleStateTemplate:
 
     Args:
         model: Model whose first particle gives the material parameters.
+        first_slots: Index of a representative particle for each particle in its world.
         positions: Positions [m] of one tile's particles, shape ``(count, 3)``; Z is relative to the surface.
         radius: Particle radius [m].
         tile_size: Side of a tile [m].
@@ -235,6 +249,7 @@ class SettledParticleStateTemplate:
         radius,
         *,
         tile_size,
+        first_slots,
         voxel_size,
         mass,
         plastic,
@@ -243,9 +258,12 @@ class SettledParticleStateTemplate:
         settle_dt,
     ):
         device = model.device
-        material = {
-            name: float(getattr(model.mpm, name).numpy()[0]) for name in MATERIAL_KEYS if hasattr(model.mpm, name)
-        }
+        material = {}
+        for name in MATERIAL_KEYS:
+            values = getattr(model.mpm, name).numpy()
+            if np.any(values != values[first_slots]):
+                raise ValueError(f"Cached particles must share {name} within each world.")
+            material[name] = float(values[0])
         # Settle a block of three by three tiles and keep the middle one. A tile settled alone slumps toward
         # the walls of its box, which leaves a mound in every generated tile.
         count = len(positions)
@@ -266,6 +284,7 @@ class SettledParticleStateTemplate:
                 settle_speed,
                 settle_dt,
                 device,
+                tuple(model.gravity.numpy()[model.particle_world.numpy()[0]]),
             )
         middle = slice(4 * count, 5 * count)
         self.count = count
@@ -287,11 +306,11 @@ class ParticleStateCache:
 
     There is one tile table and one record store per world, even when world coordinates overlap. Loading consumes
     saved records; a particle is never both simulated and cached. The update runs entirely on the device.
-    :meth:`stored_tiles`, :meth:`loaded_tiles` and :meth:`saved_records` read the tables back for drawing and tests;
-    the update does not use them.
+    :meth:`visited_tiles` and :meth:`saved_records` read the tables back for drawing.
 
     Args:
-        pool: The :class:`~newton.solvers.experimental.mpm_activity.CachedParticleStreaming` pool that owns the cache.
+        pool: The :class:`~newton.solvers.experimental.mpm_activity.ParticleStreamingCached` pool that owns the cache.
+        origins: World origins [m], shape ``(world_count, 3)``.
         layer_depth: Thickness of the particle layer [m].
         max_cached_particles_per_world: Maximum saved particle records per world.
         max_visited_tiles_per_world: Maximum distinct tiles remembered per world, including empty tiles.
@@ -305,6 +324,7 @@ class ParticleStateCache:
         self,
         pool,
         *,
+        origins,
         layer_depth,
         max_cached_particles_per_world,
         max_visited_tiles_per_world,
@@ -316,8 +336,7 @@ class ParticleStateCache:
         self.pool = pool
         self.tile_size = pool.tile_size
         self.device = pool.model.device
-        # Keep reserve slots outside the surface, including the sparse grid's
-        # boundary cells. Inactive flags alone do not exclude quadrature points.
+        # Keep reserve slots outside the surface.
         bounds = pool.surface_bounds  # (world_count, 2, 3)
         self.inactive_position = wp.vec3(*(bounds[:, 0].min(axis=0) - max(pool.pool_size) - layer_depth))
         self.worlds = pool.particle_world.numpy()
@@ -333,22 +352,30 @@ class ParticleStateCache:
         self.slot_capacity = int(capacities[0])
         order = np.argsort(self.worlds, kind="stable")
         starts = np.cumsum(counts) - counts
-        slot_table = np.full((self.world_count, self.slot_capacity), -1, dtype=np.int64)
-        slot_table[self.worlds[order], np.arange(len(order)) - starts[self.worlds[order]]] = order
-        self.slot_table = wp.array(slot_table.ravel(), dtype=int, device=self.device)
+        slot_indices = np.empty_like(order)
+        worlds = self.worlds[order]
+        slot_indices[order] = worlds * self.slot_capacity + np.arange(len(order)) - starts[worlds]
+        self.slot_indices = wp.array(slot_indices, dtype=int, device=self.device)
+        masses = pool.particle_dynamic_mass.numpy()
+        if np.any(masses != masses[order[starts[self.worlds]]]):
+            raise ValueError("Particles within each cached world must have uniform initial mass.")
         self.record_capacity = int(max_cached_particles_per_world)
         self.max_visited = int(max_visited_tiles_per_world)
+        if self.record_capacity < 0 or self.max_visited < 1:
+            raise ValueError("The record capacity must be nonnegative and visited tile capacity positive.")
         self.table_capacity = 1 << max(4, (2 * self.max_visited - 1).bit_length())
 
         self.tile_shape = np.rint(np.asarray(pool.pool_size) / self.tile_size).astype(int)
         # Tile range each world's pool may occupy, shape (world_count, 2).
         limits = pool.surface_limits  # (world_count, 4)
-        tile_lower = np.ceil(limits[:, :2] / self.tile_size).astype(int)
-        tile_upper = np.floor(limits[:, 2:] / self.tile_size).astype(int) - self.tile_shape
+        # Surface and origin coordinates come from float32 meshes. Allow roundoff at exact fits.
+        xy = origins[:, :2]
+        tol = 4 * np.finfo(np.float32).eps * np.maximum(np.abs(xy), self.tile_size)
+        tile_lower = np.ceil((limits[:, :2] - xy - tol) / self.tile_size).astype(int)
+        tile_upper = np.floor((limits[:, 2:] - xy + tol) / self.tile_size).astype(int) - self.tile_shape
         if np.any(tile_upper < tile_lower):
-            raise ValueError("Each surface must contain at least one full tile-aligned particle pool")
-        extent = np.max(np.abs(bounds[:, :, :2])) / self.tile_size + np.max(self.tile_shape) + 2
-        if extent >= int(TILE_OFFSET):
+            raise ValueError("Each world needs a tile-aligned particle pool within the world's surface mesh.")
+        if np.any(tile_lower <= -int(TILE_OFFSET)) or np.any(tile_upper + self.tile_shape > int(TILE_OFFSET)):
             raise ValueError("The surface is too large for the packed tile keys of the particle cache")
         self.tile_lower = wp.array(tile_lower, dtype=wp.vec2i, device=self.device)
         self.tile_upper = wp.array(tile_upper, dtype=wp.vec2i, device=self.device)
@@ -369,14 +396,12 @@ class ParticleStateCache:
         shape = (self.world_count, self.table_capacity)
         self.table_keys = wp.full(shape, -1, dtype=int, device=self.device)
         self.table_heads = wp.full(shape, -1, dtype=int, device=self.device)
-        self.table_revisions = wp.zeros(shape, dtype=int, device=self.device)
         self.table_loaded_once = wp.zeros(shape, dtype=int, device=self.device)
         self.visited_count = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.record_next = wp.full(record_count, -1, dtype=int, device=self.device)
         self.record_bump = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.record_free_count = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.record_free = wp.zeros(record_count, dtype=int, device=self.device)
-        self.slot_bump = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.slot_free_count = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.slot_free = wp.zeros(self.slot_capacity * self.world_count, dtype=int, device=self.device)
         # per-update bookkeeping
@@ -384,13 +409,10 @@ class ParticleStateCache:
         self.tile_begins = wp.full(pool.tracked_bodies.shape, _NO_TILE, dtype=wp.vec2i, device=self.device)
         self.prev_begins = wp.full(pool.tracked_bodies.shape, _NO_TILE, dtype=wp.vec2i, device=self.device)
         self.flags = wp.zeros(8, dtype=int, device=self.device)
-        self.changed = wp.zeros(1, dtype=int, device=self.device)
         self.revision = wp.zeros(1, dtype=int, device=self.device)
-        self.tile_counter = wp.zeros(1, dtype=int, device=self.device)
-        self.generation = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.errors = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.fresh_capacity = self.world_count * regions * int(np.prod(self.tile_shape))
-        self.fresh = wp.empty(self.fresh_capacity, dtype=wp.vec3i, device=self.device)
+        self.fresh = wp.empty(self.fresh_capacity, dtype=wp.vec4i, device=self.device)
 
         self.radius = pool.tile_radius
         self.template = SettledParticleStateTemplate(
@@ -398,6 +420,7 @@ class ParticleStateCache:
             pool.tile_template,
             self.radius,
             tile_size=self.tile_size,
+            first_slots=order[starts[self.worlds]],
             voxel_size=pool.voxel_size,
             mass=float(pool.particle_dynamic_mass.numpy()[0]),
             plastic=float(pool.initial_particle_plastic_volume_ratio.numpy()[0]),
@@ -411,7 +434,7 @@ class ParticleStateCache:
         self.live.flags = pool.particle_flags
 
     def update(self, state: newton.State) -> None:
-        """Save departing particles and restore or generate entering tiles; ``self.changed`` tells whether any moved.
+        """Save departing particles and restore or generate entering tiles.
 
         Only launches kernels: no host reads, no allocation, so it can be recorded in a CUDA graph.
 
@@ -420,9 +443,8 @@ class ParticleStateCache:
         """
         pool = self.pool
         tile = self.tile_size
-        tile64 = wp.float64(tile)
         shape = wp.vec2i(*(int(v) for v in self.tile_shape))
-        size = wp.vec2(*pool.patch_size)
+        size = wp.vec2(*pool.size)
         regions = pool.tracked_bodies.shape[1]
         count = pool.model.particle_count
         self.live.q, self.live.qd = state.particle_q, state.particle_qd
@@ -438,7 +460,10 @@ class ParticleStateCache:
             dim=pool.tracked_bodies.shape,
             inputs=[
                 self.tracked_body_counts,
-                tile64,
+                state.body_q,
+                pool.tracked_bodies,
+                pool.origins,
+                tile,
                 shape,
                 self.tile_lower,
                 self.tile_upper,
@@ -459,6 +484,7 @@ class ParticleStateCache:
                 pool.patch_centers,
                 pool.reset_requested,
                 size,
+                pool.origins,
                 self.tile_begins,
                 shape,
                 tile,
@@ -467,6 +493,8 @@ class ParticleStateCache:
                 self.outgoing_ids,
                 self.outgoing_tiles,
                 self.flags,
+                self.slot_indices,
+                self.slot_free,
             ],
             device=self.device,
         )
@@ -477,10 +505,10 @@ class ParticleStateCache:
                 pool.reset_requested,
                 self.record_bump,
                 self.record_free_count,
-                self.slot_bump,
+                self.slot_capacity,
                 self.slot_free_count,
                 self.visited_count,
-                self.generation,
+                self.errors,
                 self.prev_begins,
                 self.flags,
             ],
@@ -493,7 +521,6 @@ class ParticleStateCache:
                 pool.reset_requested,
                 self.table_keys,
                 self.table_heads,
-                self.table_revisions,
                 self.table_loaded_once,
             ],
             device=self.device,
@@ -505,6 +532,7 @@ class ParticleStateCache:
                 self.live,
                 self.frozen,
                 self.layers,
+                self.next_layers,
                 pool.particle_world,
                 self.outgoing_ids,
                 self.outgoing_tiles,
@@ -517,10 +545,8 @@ class ParticleStateCache:
                 self.record_next,
                 self.table_keys,
                 self.table_heads,
-                self.table_revisions,
                 self.visited_count,
                 self.max_visited,
-                self.tile_counter,
                 self.slot_capacity,
                 self.slot_free_count,
                 self.slot_free,
@@ -535,6 +561,7 @@ class ParticleStateCache:
                 self.live,
                 self.frozen,
                 self.inactive_position,
+                pool.particle_dynamic_mass,
                 self.layers,
                 self.next_layers,
                 pool.particle_is_dynamic,
@@ -553,24 +580,22 @@ class ParticleStateCache:
                 shape,
                 self.saved,
                 pool.initial_particle_plastic_volume_ratio,
+                pool.particle_dynamic_mass,
                 self.live,
                 self.frozen,
                 self.table_keys,
                 self.table_heads,
-                self.table_revisions,
                 self.table_loaded_once,
                 self.visited_count,
                 self.max_visited,
-                self.tile_counter,
                 self.record_capacity,
                 self.record_free_count,
                 self.record_free,
                 self.record_next,
                 self.slot_capacity,
-                self.slot_bump,
+                self.template.count,
                 self.slot_free_count,
                 self.slot_free,
-                self.slot_table,
                 pool.patch_centers,
                 size,
                 self.layers,
@@ -597,6 +622,7 @@ class ParticleStateCache:
                 self.template.plastic,
                 self.template.count,
                 tile,
+                pool.origins,
                 pool.surface_ids,
                 pool.ray_z,
                 pool.ray_length,
@@ -611,12 +637,7 @@ class ParticleStateCache:
                 pool.particle_reset_positions,
                 pool.particle_inv_mass,
                 state.particle_f,
-                pool.surface_miss_count,
-                self.slot_capacity,
-                self.slot_bump,
-                self.slot_free_count,
                 self.slot_free,
-                self.slot_table,
                 self.errors,
             ],
             device=self.device,
@@ -624,18 +645,19 @@ class ParticleStateCache:
         wp.launch(
             finalize_update,
             dim=(self.world_count, regions),
-            inputs=[self.flags, self.tile_begins, self.prev_begins, self.changed, self.revision],
+            inputs=[self.flags, self.tile_begins, self.prev_begins, self.errors, self.revision],
             device=self.device,
         )
 
     def check_errors(self) -> None:
-        """Raise if any capacity was exceeded since the last check. Reads one small array from the device."""
+        """Raise if a world has faulted since its last reset. Reads one small array from the device."""
         errors = self.errors.numpy()
         if not errors.any():
             return
-        self.errors.zero_()
         world = int(np.flatnonzero(errors)[0])
         bits = int(errors[world])
+        if bits & ERROR_SURFACE:
+            raise RuntimeError(f"World {world}: particle template missed the surface mesh.")
         if bits & ERROR_RECORDS:
             raise RuntimeError(
                 f"World {world}: particle cache capacity exceeded. Increase max_cached_particles_per_world."
@@ -653,19 +675,11 @@ class ParticleStateCache:
         used = self.record_bump.numpy() - self.record_free_count.numpy()
         return tuple(int(v) for v in used)
 
-    def stored_tiles(self, world: int) -> np.ndarray:
-        """Return the tiles of a world that hold saved particles, shape ``(count, 2)``. Reads from the device."""
-        keys = self.table_keys[world].numpy()
-        keys = keys[(keys >= 0) & (self.table_heads[world].numpy() >= 0)]
+    def visited_tiles(self, world: int) -> np.ndarray:
+        """Return all visited tiles, including emptied ones."""
+        keys = self.table_keys[world].numpy()[self.table_loaded_once[world].numpy() != 0]
         offset, span = int(TILE_OFFSET), int(TILE_RANGE)
         return np.stack((keys // span - offset, keys % span - offset), axis=1)
-
-    def loaded_tiles(self, world: int) -> np.ndarray:
-        """Return the tiles under the pools of a world, shape ``(count, 2)``. Reads from the device."""
-        begins = self.tile_begins[world].numpy()[: self.pool.tracked_body_counts[world]]
-        begins = begins[begins[:, 0] != _NO_TILE]
-        cells = np.stack(np.meshgrid(*(np.arange(n) for n in self.tile_shape), indexing="ij"), axis=-1)
-        return (begins[:, None, :] + cells.reshape(1, -1, 2)).reshape(-1, 2)
 
     def saved_records(self, world: int) -> np.ndarray:
         """Return the indices into :attr:`saved` of the records a world holds. Reads from the device.

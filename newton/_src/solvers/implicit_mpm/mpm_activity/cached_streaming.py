@@ -15,7 +15,6 @@ import newton
 
 from ....core.reset import normalize_reset_world_mask
 from .particle_cache import CACHE_PROPERTIES, ParticleStateCache
-from .particle_cache_kernels import update_patch_center
 from .streaming import _pin_ring_particles
 
 
@@ -39,7 +38,9 @@ def _set_world_dynamic_mass(
     i = wp.tid()
     world = particle_world[i]
     if selected[world]:
-        dynamic_mass[i] = density[world] * (8.0 * radius * radius * radius)
+        value = density[world] * (8.0 * radius * radius * radius)
+        if wp.isfinite(value) and value > 0.0:
+            dynamic_mass[i] = value
 
 
 def surface_meshes_from_shapes(model: newton.Model, shape_ids: Sequence[int]) -> list[wp.Mesh]:
@@ -113,20 +114,17 @@ def _world_surfaces(surface_mesh, world_count: int, device):
     return meshes, ids, np.asarray(bounds, dtype=np.float32)
 
 
-class CachedParticleStreaming:
+class ParticleStreamingCached:
     """Pool of particles that follows tracked bodies and remembers the sand it leaves behind.
 
-    The terms used here:
-
-    * **Patch**: the rectangle of sand that is simulated, of size ``patch_size``, centered on a tracked body.
-    * **Margin**: a ring of sand of width ``patch_margin`` around the patch. It is kinematic: held in place,
+    * **Patch**: the rectangle of sand that is simulated, of size ``size``, centered on a tracked body.
+    * **Margin**: a ring of sand of width ``margin`` around the patch. It is kinematic: held in place,
       it supports the sand at the patch's edge.
     * **Pool**: the patch and its margin together, of size ``pool_size``. It is all the sand that is loaded
       for one tracked body.
     * **Tile**: a square of side ``tile_size``. The tiles are fixed on the ground and the patch moves by
       whole tiles.
-    * **Surface**: the mesh or collision shapes on which the sand lies. A pool stays within the extent of its
-      world's surface, ``surface_center`` and ``surface_size``.
+    * **Surface**: the mesh or collision shapes on which the sand lies. A pool stays within its world's surface.
 
     Each tracked body loads the tiles of its pool. When a pool moves, the tiles it leaves are saved to a
     per-world record store and their simulation slots are freed. A record keeps the particle's position and
@@ -135,14 +133,16 @@ class CachedParticleStreaming:
     they were never visited. Spare simulation slots hold no sand until a tile needs them. A world that holds
     no particles has no pool.
 
-    The record store, the tile table and the simulation slots have fixed sizes. When one of them is full,
-    the sand that cannot be stored or loaded is dropped and :meth:`check_status` raises. Discard the rollout
-    and increase the capacity; a reset of the world clears its store.
+    The record store, tile table and simulation slots have fixed capacities. Discard the rollout on a
+    capacity error or surface miss. :meth:`check_status` reports the error until the affected world is reset.
 
     .. experimental::
 
         Standalone Z-up PIC with grid contacts and grid strain. The helper owns the model's particle masses,
-        inverse masses, radii and flags.
+        inverse masses, radii and flags. Use uniform material properties within each world, including
+        after randomization. All worlds start from a shared template settled under the first particle's
+        gravity and material parameters. The pool and its evolving history are runtime-only and are
+        not authored in USD.
 
     Call :meth:`pre_step` before each step, then notify the solver with ``ModelFlags.PARTICLE_PROPERTIES``, and
     call :meth:`post_step` after stepping. All three only launch kernels, so they can be recorded in a CUDA
@@ -153,8 +153,8 @@ class CachedParticleStreaming:
         config: Configuration used to construct the implicit MPM solver.
         body_indices: Tracked bodies of each world, shape ``(world_count,)`` or ``(world_count, bodies)``. A world
             with fewer tracked bodies pads its row with -1 at the end.
-        patch_size: Size of the simulated patch along X and Y [m].
-        patch_margin: Width of the kinematic ring around the patch [m].
+        size: Size of the simulated patch along X and Y [m].
+        margin: Width of the kinematic ring around the patch [m].
         tile_size: Side of a tile [m], at most the margin. The pool must be a whole number of tiles wide.
         surface_mesh: Static world-space surface for downward ray casts: one mesh, or one per world.
         world_origins: Origins from which each world's tile grid is measured [m], shape ``(world_count, 3)``.
@@ -170,7 +170,9 @@ class CachedParticleStreaming:
         world_bounds: Rectangle that holds each world's pool when the worlds share a mesh but have separate
             grounds, shape ``(world_count, 4)``: X min, Y min, X max, Y max [m]. The pool stays inside both the
             rectangle and the surface. None uses each surface's extent.
-        cache_property: Names from ``CACHE_PROPERTIES`` that a saved record keeps. None keeps all.
+        cache_property: Optional subset of ``particle_qd``, ``particle_qd_grad``, ``particle_elastic_strain``,
+            ``particle_Jp``, ``particle_stress`` and ``particle_transform`` to keep in saved records. None keeps
+            all. Position, mass, radius and flags are always saved. Resident particles keep their full state.
     """
 
     def __init__(
@@ -179,8 +181,8 @@ class CachedParticleStreaming:
         config: newton.solvers.SolverImplicitMPM.Config,
         *,
         body_indices: Sequence[int] | Sequence[Sequence[int]],
-        patch_size: Sequence[float],
-        patch_margin: float,
+        size: Sequence[float],
+        margin: float,
         tile_size: float,
         surface_mesh: wp.Mesh | Sequence[wp.Mesh],
         world_origins: Sequence[Sequence[float]],
@@ -207,29 +209,39 @@ class CachedParticleStreaming:
         self.voxel_size = float(config.voxel_size)
         device = model.device
         world_count = model.world_count
-        self.patch_size = tuple(float(v) for v in patch_size)
-        self.patch_margin = float(patch_margin)
+        self.size = tuple(float(v) for v in size)
+        self.margin = float(margin)
         self.tile_size = float(tile_size)
-        if len(self.patch_size) != 2 or not all(
-            math.isfinite(v) and v > 0.0 for v in (*self.patch_size, self.patch_margin, self.tile_size)
+        if len(self.size) != 2 or not all(
+            math.isfinite(v) and v > 0.0 for v in (*self.size, self.margin, self.tile_size)
         ):
             raise ValueError("Streaming patch size, patch margin and tile size must be positive and finite.")
-        if self.tile_size > self.patch_margin:
+        if self.tile_size > self.margin:
             raise ValueError("Streaming tile size must not exceed the patch margin.")
-        self.pool_size = tuple(v + 2.0 * self.patch_margin for v in self.patch_size)
+        self.pool_size = tuple(v + 2.0 * self.margin for v in self.size)
         tiles = np.asarray(self.pool_size) / self.tile_size
         if np.any(np.abs(tiles - np.rint(tiles)) > 1.0e-6):
             raise ValueError("The patch with its margin on both sides must be a whole number of tiles along X and Y.")
 
-        indices = np.asarray(body_indices, dtype=np.int32)
+        indices = np.asarray(body_indices)
         if indices.ndim == 1:
             indices = indices[:, None]
-        if indices.ndim != 2 or indices.shape[0] != world_count or indices.shape[1] == 0 or np.any(indices[:, 0] < 0):
+        if (
+            indices.ndim != 2
+            or indices.shape[0] != world_count
+            or indices.shape[1] == 0
+            or not np.issubdtype(indices.dtype, np.integer)
+            or np.any(indices[:, 0] < 0)
+        ):
             raise ValueError("Particle streaming needs at least one tracked body index per world.")
         if np.any((indices[:, 1:] >= 0) & (indices[:, :-1] < 0)):
             raise ValueError("A world with fewer tracked bodies pads its row of body indices with -1 at the end only.")
-        if np.any(indices >= model.body_count):
-            raise ValueError("Streaming tracked body indices must be valid body rows.")
+        if np.any(indices < -1) or np.any(indices >= model.body_count):
+            raise ValueError("Streaming tracked body indices must be valid body rows or -1 for padding.")
+        rows, cols = np.nonzero(indices >= 0)
+        body_worlds = model.body_world.numpy()[indices[rows, cols]]
+        if np.any((body_worlds >= 0) & (body_worlds != rows)):
+            raise ValueError("Each pool must track bodies in its own world.")
         self.tracked_body_counts = (indices >= 0).sum(axis=1).astype(np.int32)
         self.tracked_bodies = wp.array(indices, dtype=int, device=device)
 
@@ -273,7 +285,6 @@ class CachedParticleStreaming:
             raise ValueError("Initial particle masses must be positive and finite.")
         self.initial_particle_plastic_volume_ratio = wp.clone(model.mpm.particle_Jp)
         self.reset_requested = wp.ones(world_count, dtype=int, device=device)
-        self.surface_miss_count = wp.zeros(1, dtype=int, device=device)
 
         # The meshes are kept so that their IDs stay valid.
         self.surface_meshes, self.surface_ids, bounds = _world_surfaces(surface_mesh, world_count, device)
@@ -289,28 +300,27 @@ class CachedParticleStreaming:
         limits = np.concatenate((bounds[:, 0, :2], bounds[:, 1, :2]), axis=1)
         if world_bounds is not None:
             requested = np.asarray(world_bounds, dtype=np.float32)
-            if requested.shape != (world_count, 4):
+            if requested.shape != (world_count, 4) or not np.isfinite(requested).all():
                 raise ValueError("World bounds need one rectangle per world: X min, Y min, X max, Y max.")
             # A pool lies inside its world's rectangle and on its surface mesh.
             limits = np.concatenate(
                 (np.maximum(requested[:, :2], limits[:, :2]), np.minimum(requested[:, 2:], limits[:, 2:])), axis=1
             )
-            if np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
-                raise ValueError("Each world's bounds must hold a pool within the world's surface mesh.")
         self.surface_limits = limits
-        self.surface_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
-        self.surface_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
         if not all(math.isfinite(v) and v > 0.0 for v in (settle_time_s, settle_speed, settle_dt)):
             raise ValueError("Settling time, speed limit and time step must be positive and finite.")
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
         if self.tile_template.ndim != 2 or self.tile_template.shape[1] != 3 or len(self.tile_template) == 0:
             raise ValueError("The tile template needs particle positions of shape (count, 3).")
+        if not np.isfinite(self.tile_template).all():
+            raise ValueError("Tile template positions must be finite.")
         if not (math.isfinite(self.tile_radius) and self.tile_radius > 0.0):
             raise ValueError("The tile radius must be positive and finite.")
         self.layer_depth = float(np.ptp(self.tile_template[:, 2])) + 2.0 * self.tile_radius
         self.particle_cache = ParticleStateCache(
             self,
+            origins=origins,
             layer_depth=self.layer_depth,
             max_cached_particles_per_world=max_cached_particles_per_world,
             max_visited_tiles_per_world=max_visited_tiles_per_world,
@@ -341,20 +351,13 @@ class CachedParticleStreaming:
         top = max(1, round(len(heights) / layers))
         return float(np.partition(heights, -top)[-top:].mean()) + self.tile_radius
 
-    def sand_tiles(self, world: int) -> np.ndarray:
-        """Return the tiles of a world that hold sand: those under its pools and those with saved sand.
+    def visited_tiles(self, world: int) -> np.ndarray:
+        """Return visited tile indices, including excavated tiles that no longer hold sand.
 
-        Tile ``(i, j)`` covers ``[i, i + 1) * tile_size`` along X and ``[j, j + 1) * tile_size`` along Y in world
-        coordinates. The set only changes when :attr:`resting_revision` advances. Reads from the device.
-
-        Args:
-            world: Index of the world.
-
-        Returns:
-            Tile indices, shape ``(count, 2)``.
+        Tile ``(i, j)`` begins at the world origin plus ``(i, j) * tile_size`` in XY. The returned array has
+        shape ``(count, 2)``. Reads from the device. Refresh it when :attr:`resting_revision` changes.
         """
-        tiles = np.concatenate((self.particle_cache.loaded_tiles(world), self.particle_cache.stored_tiles(world)))
-        return np.unique(tiles, axis=0).astype(np.int64)
+        return self.particle_cache.visited_tiles(world)
 
     def resting_particles(self, world: int) -> tuple[wp.array[wp.vec3], wp.array[float]]:
         """Return the sand of a world that is not being simulated, for example to draw it.
@@ -392,21 +395,6 @@ class CachedParticleStreaming:
             raise ValueError("Tracked body poses must match the model body count and device.")
         if state.particle_q.shape != self.particle_mass.shape or state.particle_q.device != model.device:
             raise ValueError("Particle state must match the model particle count and device.")
-        wp.launch(
-            update_patch_center,
-            dim=self.tracked_bodies.shape,
-            inputs=[
-                state.body_q,
-                self.tracked_bodies,
-                self.origins,
-                self.surface_center,
-                self.surface_size,
-                wp.vec2(*self.pool_size),
-                self.tile_size,
-            ],
-            outputs=[self.patch_centers],
-            device=model.device,
-        )
         self.particle_cache.update(state)
         self.reset_requested.zero_()
 
@@ -440,12 +428,16 @@ class CachedParticleStreaming:
             )
 
     def set_dynamic_particle_density(self, density: wp.array[float], world_mask: wp.array[wp.bool]) -> None:
-        """Update the mass given to newly generated dynamic particles after a material density change.
+        """Set the density [kg/m³] applied to live and restored material by the next :meth:`pre_step`.
 
-        Args:
-            density: Nominal material density [kg/m^3] per world.
-            world_mask: Boolean mask selecting the worlds whose stored masses are updated.
+        Supply one value and one selection flag per world. The optional global mask entry is ignored.
+        Invalid densities leave the previous mass unchanged.
         """
+        n, device = self.model.world_count, self.model.device
+        if density.shape != (n,) or density.dtype != wp.float32 or density.device != device:
+            raise ValueError("Expected one float32 density per world on the model device.")
+        if world_mask.shape not in ((n,), (n + 1,)) or world_mask.dtype != wp.bool or world_mask.device != device:
+            raise ValueError("Expected a boolean selection per world on the model device.")
         wp.launch(
             _set_world_dynamic_mass,
             dim=self.model.particle_count,
@@ -455,8 +447,5 @@ class CachedParticleStreaming:
         )
 
     def check_status(self) -> None:
-        """Raise if a generated particle missed the surface or a capacity was exceeded. Reads from the device."""
-        if self.surface_miss_count.numpy()[0]:
-            self.surface_miss_count.zero_()
-            raise RuntimeError("Generated particles left the streaming surface mesh.")
+        """Report surface and capacity errors until the next reset of the affected world. Reads from the device."""
         self.particle_cache.check_errors()

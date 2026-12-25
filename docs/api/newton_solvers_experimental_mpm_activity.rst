@@ -13,11 +13,11 @@ Experimental policies for implicit MPM particle activity.
 
 .. rubric:: Classes
 
-.. autoclass:: CachedParticleStreaming
-
 .. autoclass:: ParticleSleeping
 
 .. autoclass:: ParticleStreaming
+
+.. autoclass:: ParticleStreamingCached
 
 
 .. rubric:: Functions
