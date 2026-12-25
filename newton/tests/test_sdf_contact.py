@@ -429,6 +429,41 @@ def test_mesh_mesh_sdf_surface_witnesses(test, device, box_sdf, *, probe_sdf=Fal
                     np.testing.assert_allclose(box_points[:, 2], 0.5, atol=sdf_tolerance)
 
 
+def test_mesh_sdf_baked_scale_normal(test, device):
+    """Keep a separated probe's normal axial at a nonuniformly scaled ellipsoid tip."""
+    with wp.ScopedDevice(device):
+        scale = (1.0, 0.875, 0.875)
+        sphere = newton.Mesh.create_sphere(1.0, num_latitudes=24, num_longitudes=32)
+        sphere.build_sdf(scale=scale, margin=0.2, narrow_band_range=(-0.2, 0.2), max_resolution=64)
+        sdf = sphere.sdf.to_texture_kernel_data()
+        test.assertTrue(sdf.scale_baked)
+        # Beyond one voxel radius, a one-sided derivative at the symmetry
+        # plane tilts the normal toward the selected cell.
+        test.assertGreater(0.08, sdf.voxel_radius)
+        probe = newton.Mesh(
+            np.array([[1.08, 0, 0], [1.08, 0.001, 0], [1.08, 0, 0.001]], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int32),
+            compute_inertia=False,
+        )
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(density=0.0, margin=0.0, gap=0.1)
+        builder.add_shape_mesh(-1, mesh=sphere, scale=scale, cfg=cfg)
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        # The opposite mesh query also emits contacts from adjacent faces.
+        # Select the witness closest to the tip, independent of contact order.
+        points = contacts.rigid_contact_point0.numpy()[:count]
+        tip = np.argmin(np.linalg.norm(points - [1, 0, 0], axis=1))
+        np.testing.assert_allclose(points[tip], [1, 0, 0], atol=1e-4)
+        np.testing.assert_allclose(contacts.rigid_contact_normal.numpy()[tip], [1, 0, 0], atol=1e-4)
+
+
 def test_mesh_sdf_depth_tracks_small_displacement(test, device):
     """A sub-voxel translation changes the gap without moving the floor witness."""
     floor = newton.Mesh.create_box(2.0, 2.0, 0.25)
@@ -1460,6 +1495,12 @@ add_function_test(
     devices=get_test_devices(),
 )
 
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_baked_scale_normal",
+    test_mesh_sdf_baked_scale_normal,
+    devices=get_cuda_test_devices(),
+)
 add_function_test(
     TestSDFContact,
     "test_mesh_sdf_depth_tracks_small_displacement",
