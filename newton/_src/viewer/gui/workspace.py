@@ -178,6 +178,7 @@ class ViewerWorkspace:
         self._example_query = None
         self._example_expanded: set[str] = set()
         self._example_last_current: str | None = None
+        self._example_revealed_key: tuple[str | None, tuple[str, ...]] | None = None
         self._example_all_folders: tuple[str, ...] = ()
         self._example_stats: tuple[int, int, int] = (0, 0, 0)
         self.left_width = 280.0
@@ -1377,8 +1378,15 @@ class ViewerWorkspace:
 
         if current != self._example_last_current:
             self._example_last_current = current
-            if current_ancestors:
-                self._example_expanded.update(current_ancestors)
+            self._example_revealed_key = None
+        # Reveal the current program once it is in the catalog, including when a
+        # later catalog first lists it; do not reopen folders the user collapsed.
+        # Keyed by the current program and its ancestor folders, so a replacement
+        # catalog that lists the same current under another category reveals it again.
+        reveal_key = (current, tuple(current_ancestors))
+        if current_ancestors and reveal_key != self._example_revealed_key:
+            self._example_expanded.update(current_ancestors)
+            self._example_revealed_key = reveal_key
 
         all_folders: list[str] = []
 
@@ -1406,7 +1414,13 @@ class ViewerWorkspace:
         self._example_rows = rows
         self._example_all_folders = tuple(all_folders)
         self._example_stats = (len(all_folders), matched_examples, total_examples)
-        self._example_query = (id(tree), self.example_search, frozenset(self._example_expanded), current)
+        self._example_query = (
+            id(tree),
+            self.gui._example_tree_revision,
+            self.example_search,
+            frozenset(self._example_expanded),
+            current,
+        )
 
     def _example_browser(self, tree: dict[str, list[tuple[str, str]]]) -> None:
         """Draw the Examples tab as a searchable, clipped folder tree matching the Scene explorer."""
@@ -1416,7 +1430,13 @@ class ViewerWorkspace:
             "##example_search", "Search examples or folders...", self.example_search
         )
         current = self.gui._example_current
-        cache_key = (id(tree), self.example_search, frozenset(self._example_expanded), current)
+        cache_key = (
+            id(tree),
+            self.gui._example_tree_revision,
+            self.example_search,
+            frozenset(self._example_expanded),
+            current,
+        )
         if cache_key != self._example_query:
             self._rebuild_example_rows(tree)
 
@@ -2068,8 +2088,15 @@ class ViewerWorkspace:
         return self._live_cache[key]
 
     def can_edit_control(self) -> bool:
-        """Allow live inputs while running or paused, but never during historical replay."""
-        return self._at_live_frame()
+        """Allow live inputs when permitted by the host policy, never during historical replay."""
+        if not self._at_live_frame():
+            return False
+        policy = getattr(self.viewer, "_control_editing_policy", None)
+        if policy is None:
+            return True
+        if callable(policy):
+            return bool(policy())
+        return bool(policy)
 
     def _capture_control_initial(self) -> None:
         """Keep one device-side baseline per example's Control, before GUI edits."""
@@ -2087,7 +2114,11 @@ class ViewerWorkspace:
     def reset_control(self, *, zero: bool = False) -> bool:
         """Reset the complete live Control in place, preserving CUDA graph bindings."""
         if not self.can_edit_control():
-            self.message = "Return to the live frame to reset Control inputs."
+            self.message = (
+                "Control inputs are read only."
+                if self._at_live_frame()
+                else "Return to the live frame to reset Control inputs."
+            )
             return False
         self._capture_control_initial()
         arrays = _component_arrays(self.bindings.control)
@@ -2670,7 +2701,11 @@ class ViewerWorkspace:
             self.message = "Read only: only Control inputs can be edited in the inspector."
             return False
         if not self.can_edit_control():
-            self.message = "Return to the live frame to edit Control inputs."
+            self.message = (
+                "Control inputs are read only."
+                if self._at_live_frame()
+                else "Return to the live frame to edit Control inputs."
+            )
             return False
         array = getattr(owner, attr, None)
         if not isinstance(array, wp.array):

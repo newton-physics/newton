@@ -667,6 +667,44 @@ class ViewerBase(ABC):
         """
         return not self.is_paused()
 
+    def is_step_requested(self) -> bool:
+        """Report whether a single-step request is pending without consuming it.
+
+        Unlike :meth:`should_step`, calling this method neither clears the
+        pending request nor advances recorded history playback.
+
+        Returns:
+            bool: True when a single-step request is pending.
+        """
+        return False
+
+    def is_live_step_requested(self) -> bool:
+        """Report whether a pending single-step will advance live simulation.
+
+        Distinguishes a pending live single-step from a step request that will
+        advance history playback, without consuming the request or advancing
+        replay.
+
+        Returns:
+            bool: True when a single-step is pending and history is not replaying.
+        """
+        return self.is_step_requested() and not self.is_replaying_history()
+
+    def is_replaying_history(self) -> bool:
+        """Report whether the viewer is currently replaying recorded history.
+
+        Returns:
+            bool: True while recorded history playback is active.
+        """
+        return False
+
+    def clear_history(self) -> None:
+        """Discard recorded inspection history frames and return to the live frame.
+
+        Backends without history recording ignore this method.
+        """
+        return None
+
     def is_rendering_paused(self) -> bool:
         """Report whether updates to the displayed image are paused.
 

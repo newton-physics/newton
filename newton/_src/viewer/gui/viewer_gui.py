@@ -43,6 +43,13 @@ if TYPE_CHECKING:
 _SIDEBAR_WIDTH_PX = 300.0
 
 
+class _KeepCurrent:
+    """Sentinel type for an omitted ``current`` argument."""
+
+
+_KEEP_CURRENT: Any = _KeepCurrent()
+
+
 class ViewerGui:
     """Shared ImGui rendering for concrete viewers (GL / RTX)."""
 
@@ -100,6 +107,9 @@ class ViewerGui:
             window.push_handlers(on_close=self.close_console)
         self._example_tree: dict[str, list[tuple[str, str]]] | None = None
         """Example names and module paths by category, from the example runner's browser hook."""
+        # Bumped on every configure_example_browser call so the workspace rebuilds
+        # its cached rows even when the host mutates and passes the same dict.
+        self._example_tree_revision = 0
         self._example_switch: Callable[[str], None] | None = None
         self._example_current: str | None = None
         self._frame_camera_pending = False
@@ -970,16 +980,25 @@ class ViewerGui:
             self.workspace.detach()
 
     def configure_example_browser(
-        self, tree: dict[str, list[tuple[str, str]]], callback: Callable[[str], None]
+        self,
+        tree: dict[str, list[tuple[str, str]]],
+        callback: Callable[[str], None],
+        current: str | None = _KEEP_CURRENT,
     ) -> None:
         """List examples in the workspace explorer, or in a legacy sidebar header.
 
         Args:
             tree: Example names and module paths grouped by category.
             callback: Function called with the selected module path.
+            current: Optional module path or program identifier to highlight as
+                active without invoking ``callback``. Omitting it keeps the
+                current highlight; passing ``None`` clears it.
         """
         first = self._example_tree is None
         self._example_tree, self._example_switch = tree, callback
+        self._example_tree_revision += 1
+        if current is not _KEEP_CURRENT:
+            self._example_current = current
         if first and not self.workspace_enabled:
             self.register_ui_callback(self._draw_example_browser, position="panel")
 
