@@ -22,6 +22,7 @@ Runs:
 - `python -m newton.examples robot_allegro_hand --world-count 16`
   - 16 floating Allegro hands appear.
 - `python -m newton.examples robot_allegro_hand --solver kamino`
+- `python -m newton.examples robot_allegro_hand --solver style3d`
 """
 
 import numpy as np
@@ -170,6 +171,14 @@ class Example:
             )
             solver_config.scc.use_schur_complement = True
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    linear_iterations=15,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -259,12 +268,14 @@ class Example:
         parser = newton.examples.create_parser()
         add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=None)
         return parser
 
     def test_post_step(self):
         """Accumulate finger and cube checks on device throughout the trajectory."""
+        if self.solver_type == "style3d":
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
         if self._test_metrics is None:
             self._test_metrics = wp.zeros(self.world_count, dtype=_TestMetrics, device=self.device)
             self._test_first_finger_targets = wp.clone(self.control.joint_target_q)
