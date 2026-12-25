@@ -3726,7 +3726,8 @@ class TestShapePairsMaxScaling(unittest.TestCase):
                 self.assertEqual(read_pairs.call_count, 1)
                 self.assertEqual(pipeline.narrow_phase.max_mesh_mesh_pairs, 0)
                 self.assertEqual(pipeline.narrow_phase.max_mesh_plane_pairs, 0)
-                self.assertEqual(pipeline.narrow_phase.has_generic_convex_pairs, geometry != "heightfield")
+                self.assertEqual(pipeline.narrow_phase.has_generic_convex_pairs, geometry == "convex")
+                self.assertEqual(pipeline.narrow_phase._has_box_pairs, geometry == "box")
 
     def test_stages_skip_shapes_outside_every_contact_pair(self):
         """Skip mesh and heightfield stages for shapes that can never reach the narrow phase."""
@@ -4819,7 +4820,7 @@ def test_box_box_with_sdf_keeps_primitive_route(test, device):
     gjk_pair_count = int(pipeline.narrow_phase.gjk_candidate_pairs_count.numpy()[0])
     contact_count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertEqual(sdf_pair_count, 0)
-    test.assertGreater(gjk_pair_count, 0)
+    test.assertEqual(gjk_pair_count, 0)
     test.assertGreater(contact_count, 0)
 
 
@@ -5473,7 +5474,9 @@ def test_split_gjk_mpr_matches_fused_under_graph_capture(test, device):
         replay_q[inactive, 2] += 100.0
         state.body_q.assign(replay_q)
         wp.capture_launch(capture.graph)
-        test.assertEqual(int(fused.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), 2 * active_worlds)
+        # Each active world has an analytic box pair and one hull pair for GJK.
+        test.assertEqual(int(fused.broad_phase_pair_count.numpy()[0]), 2 * active_worlds)
+        test.assertEqual(int(fused.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), active_worlds)
         replay_count = int(fused_contacts.rigid_contact_count.numpy()[0])
         test.assertEqual(replay_count, int(split_contacts.rigid_contact_count.numpy()[0]))
         if active_worlds:
@@ -5494,11 +5497,13 @@ add_function_test(
 def test_split_gjk_mpr_uses_natural_pair_bound(test, device):
     """Keep the fused path when only an oversized pair buffer crosses the split threshold."""
     builder = newton.ModelBuilder()
+    hull = newton.Mesh.create_box(0.3, duplicate_vertices=False)
     for x in (-0.2, 0.2):
         body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0)))
-        builder.add_shape_box(body, hx=0.3, hy=0.3, hz=0.3)
+        builder.add_shape_convex_hull(body, mesh=hull)
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=4096)
+    test.assertTrue(pipeline.narrow_phase.has_generic_convex_pairs)
     test.assertFalse(pipeline.narrow_phase.split_gjk_mpr)
 
 
