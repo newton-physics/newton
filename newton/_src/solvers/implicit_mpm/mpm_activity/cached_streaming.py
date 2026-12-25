@@ -15,7 +15,7 @@ import newton
 
 from ....core.reset import normalize_reset_world_mask
 from .particle_cache import CACHE_PROPERTIES, ParticleStateCache
-from .streaming import _pin_ring_particles
+from .streaming import _pin_ring_particles, _validate_density, _world_surfaces
 
 
 @wp.kernel(enable_backward=False)
@@ -93,25 +93,6 @@ def surface_meshes_from_shapes(model: newton.Model, shape_ids: Sequence[int]) ->
                 )
             )
     return meshes
-
-
-def _world_surfaces(surface_mesh, world_count: int, device):
-    """Return the surface meshes, the mesh ID of each world, and each world's bounds [m], shape ``(world_count, 2, 3)``."""
-    meshes = [surface_mesh] if isinstance(surface_mesh, wp.Mesh) else list(surface_mesh)
-    if len(meshes) not in (1, world_count):
-        raise ValueError("Provide one streaming surface mesh, or one per world.")
-    bounds = []
-    for mesh in meshes:
-        if mesh.points.device != device or mesh.points.shape[0] == 0:
-            raise ValueError("The streaming surface mesh must be nonempty and on the particle device.")
-        points = mesh.points.numpy()
-        if not np.isfinite(points).all():
-            raise ValueError("Streaming surface mesh vertices must be finite.")
-        bounds.append((points.min(axis=0), points.max(axis=0)))
-    if len(meshes) == 1:
-        meshes, bounds = meshes * world_count, bounds * world_count
-    ids = wp.array([mesh.id for mesh in meshes], dtype=wp.uint64, device=device)
-    return meshes, ids, np.asarray(bounds, dtype=np.float32)
 
 
 class ParticleStreamingCached:
@@ -433,11 +414,7 @@ class ParticleStreamingCached:
         Supply one value and one selection flag per world. The optional global mask entry is ignored.
         Invalid densities leave the previous mass unchanged.
         """
-        n, device = self.model.world_count, self.model.device
-        if density.shape != (n,) or density.dtype != wp.float32 or density.device != device:
-            raise ValueError("Expected one float32 density per world on the model device.")
-        if world_mask.shape not in ((n,), (n + 1,)) or world_mask.dtype != wp.bool or world_mask.device != device:
-            raise ValueError("Expected a boolean selection per world on the model device.")
+        _validate_density(self.model, density, world_mask)
         wp.launch(
             _set_world_dynamic_mass,
             dim=self.model.particle_count,
