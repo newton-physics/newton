@@ -52,6 +52,7 @@ class _ProxyEntityMapping:
     destination_local_to_proxy_global: wp.array = field(default=None)
     coupling_forces: wp.array = field(default=None)
     coupling_forces_previous: wp.array = field(default=None)
+    coupling_forces_start: wp.array = field(default=None)
     proxy_qd_before: wp.array = field(default=None)
     mass_scale: float = 1.0
     mode: int = 0
@@ -90,6 +91,7 @@ class _ProxyCollisionConfig:
     pipeline: object | None = None
     contacts: Contacts | None = None
     collide_counter: int = 0
+    refresh_pending: bool = False
 
 
 class _ProxyMode(IntEnum):
@@ -322,10 +324,15 @@ class SolverCoupledProxy(SolverCoupled):
         Args:
             proxies: Directed proxy mappings between solver entries.
             iterations: Positive number of proxy relaxation passes per step.
+            correct_source: After the last pass, solve the source once more from
+                the original step input with the newly relaxed feedback. This
+                requires a single direction of lagged particle proxies and a source
+                that supports iteration restarts. Defaults to False.
         """
 
         proxies: Sequence[SolverCoupledProxy.Proxy]
         iterations: int = 1
+        correct_source: bool = field(default=False, kw_only=True)
 
     def __init__(
         self,
@@ -371,6 +378,12 @@ class SolverCoupledProxy(SolverCoupled):
         coupling: SolverCoupledProxy.Config,
     ) -> None:
         cls._positive_integer(coupling.iterations, "Proxy coupling iterations")
+        if coupling.correct_source:
+            directions = {(p.source, p.destination) for p in coupling.proxies}
+            if len(directions) != 1 or any(
+                p.bodies or p.joints or cls._proxy_mode_value(p.mode) != _ProxyMode.LAGGED for p in coupling.proxies
+            ):
+                raise ValueError("correct_source requires one direction of lagged particle proxies only")
         entry_names = {entry.name for entry in entries}
         for proxy in coupling.proxies:
             if proxy.source not in entry_names:
@@ -778,8 +791,10 @@ class SolverCoupledProxy(SolverCoupled):
                 proxy_keep.update(int(i) for i in mapping.proxy_joint_ids_global.numpy())
         return proxy_keep
 
-    def _iteration_restarts_possible(self) -> bool:
-        return int(self._coupling.iterations) > 1
+    def _iteration_restarts_possible(self, entry_name: str) -> bool:
+        return int(self._coupling.iterations) > 1 or (
+            self._coupling.correct_source and entry_name == self._coupling.proxies[0].source
+        )
 
     def _after_entries_constructed(self) -> None:
         self._refresh_proxy_view_maps()
@@ -1033,9 +1048,13 @@ class SolverCoupledProxy(SolverCoupled):
             return config.contacts, False
 
         contacts_freshly_detected = config.collide_counter % config.collide_interval == 0
-        if contacts_freshly_detected:
+        if contacts_freshly_detected and not config.refresh_pending:
             config.pipeline.collide(state, config.contacts)
-        config.collide_counter += 1
+            # The provider may already have advanced contact-matching history.
+            # Keep this detection for an identical retry if source replay fails.
+            config.refresh_pending = self._coupling.correct_source
+        if not self._coupling.correct_source:
+            config.collide_counter += 1
         return config.contacts, contacts_freshly_detected
 
     def get_proxy_contacts(self, source: str, destination: str) -> Contacts | None:
@@ -1048,11 +1067,18 @@ class SolverCoupledProxy(SolverCoupled):
         return {key: config.collide_counter for key, config in self._proxy_collision_configs.items()}
 
     def restore_proxy_collision_state(self, state: dict[tuple[str, str], int]) -> None:
-        """Restore host-side proxy collision cadence state."""
+        """Restore host-side proxy collision cadence state.
+
+        An unchanged counter keeps any completed detection cached for a retry.
+        """
         for key, collide_counter in state.items():
             config = self._proxy_collision_configs.get(key)
-            if config is not None:
-                config.collide_counter = int(collide_counter)
+            if config is None:
+                continue
+            counter = int(collide_counter)
+            if counter != config.collide_counter:
+                config.collide_counter = counter
+                config.refresh_pending = False
 
     def _after_entry_states_created(self) -> None:
         super()._after_entry_states_created()
@@ -1072,6 +1098,8 @@ class SolverCoupledProxy(SolverCoupled):
         device = self.model.device
         proxy_count = mapping.proxy_ids_global.shape[0]
         mapping.coupling_forces = wp.zeros(entity_count, dtype=force_dtype, device=device)
+        if self._coupling.correct_source:
+            mapping.coupling_forces_start = wp.empty(proxy_count, dtype=force_dtype, device=device)
         if mapping.proxy_relaxation != 1.0 or int(mapping.proxy_relaxation_mode) == int(_ProxyRelaxationMode.AITKEN):
             mapping.coupling_forces_previous = wp.zeros(proxy_count, dtype=force_dtype, device=device)
         if int(mapping.proxy_relaxation_mode) == int(_ProxyRelaxationMode.AITKEN):
@@ -1144,6 +1172,9 @@ class SolverCoupledProxy(SolverCoupled):
         for config in self._proxy_collision_configs.values():
             if world_mask is None:
                 config.collide_counter = 0
+                config.refresh_pending = False
+            # A masked reset retains cached contacts, including detection already
+            # completed for a failed step. Invalidate selected history at the next refresh.
             if config.pipeline is not None:
                 self._reset_collision_provider_contact_matching(config.pipeline, world_mask)
             if world_mask is None and config.contacts is not None:
@@ -1372,14 +1403,28 @@ class SolverCoupledProxy(SolverCoupled):
         del state_out
         self._reset_aitken_iteration_state()
         iterations = int(self._coupling.iterations)
-        for k in range(iterations):
-            # Some solvers use state_in arrays as temporary buffers during a
-            # step. Proxy iterations are repeated solves over the same top-level
-            # interval, so relaxation restarts copy the original distributed
-            # input state and only carry harvested feedback buffers forward.
-            if k > 0:
-                self._distribute_state(state_in, dt=dt, iteration_restart=True)
-            self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
+        if self._coupling.correct_source:
+            # Relaxation overwrites its own snapshot on every pass. A retry needs
+            # the feedback from before the first pass, even with multiple passes.
+            for proxy in self._proxy_particle_mappings:
+                wp.copy(proxy.coupling_forces_start, proxy.coupling_forces[proxy.proxy_ids_global])
+        try:
+            for k in range(iterations):
+                # Restore inputs used as scratch by sub-solvers, carrying only
+                # harvested feedback forward across relaxation passes.
+                if k > 0:
+                    self._distribute_state(state_in, dt=dt, iteration_restart=True)
+                self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
+            if self._coupling.correct_source:
+                self._step_proxy(state_in, control, contacts, dt, source_only=True)
+                for config in self._proxy_collision_configs.values():
+                    config.collide_counter += 1
+                    config.refresh_pending = False
+        except Exception:
+            if self._coupling.correct_source:
+                for proxy in self._proxy_particle_mappings:
+                    wp.copy(proxy.coupling_forces[proxy.proxy_ids_global], proxy.coupling_forces_start)
+            raise
 
     def _reset_aitken_iteration_state(self) -> None:
         for proxy in [*self._proxy_mappings, *self._proxy_particle_mappings]:
@@ -1420,6 +1465,8 @@ class SolverCoupledProxy(SolverCoupled):
         contacts: Contacts | None,
         dt: float,
         iteration_restart: bool = False,
+        *,
+        source_only: bool = False,
     ) -> None:
         """Run one lagged-impulse proxy coupling pass."""
         for (src_name, dst_name), group in self._proxy_groups.items():
@@ -1429,10 +1476,13 @@ class SolverCoupledProxy(SolverCoupled):
             src = self._entries[src_name]
             dst = self._entries[dst_name]
 
-            for proxy in body_proxies:
-                self._stash_proxy_feedback(proxy)
-            for proxy in particle_proxies:
-                self._stash_proxy_feedback(proxy)
+            if source_only:
+                self._distribute_entry_state(src, state_in, dt=dt, iteration_restart=True)
+            else:
+                for proxy in body_proxies:
+                    self._stash_proxy_feedback(proxy)
+                for proxy in particle_proxies:
+                    self._stash_proxy_feedback(proxy)
 
             if src.has_body_force_input and (src.body_indices.shape[0] > 0 or body_proxies):
                 self._clear_body_force_input(src)
@@ -1457,6 +1507,8 @@ class SolverCoupledProxy(SolverCoupled):
                 self._notify_input_state_update(src, StateFlags.PARTICLE_F, dt=dt)
 
             self._step_entry(src, control, contacts, dt)
+            if source_only:
+                continue
 
             for proxy in body_proxies:
                 is_staggered = int(proxy.mode) == int(_ProxyMode.STAGGERED)
@@ -1497,7 +1549,9 @@ class SolverCoupledProxy(SolverCoupled):
 
             for proxy in particle_proxies:
                 is_staggered = int(proxy.mode) == int(_ProxyMode.STAGGERED)
-                sync_particle_q = src.state_1.particle_q if is_staggered else src.state_0.particle_q
+                # XPBD can reuse the local input positions as scratch. Read
+                # lagged positions from the unmodified parent input instead.
+                sync_particle_q = src.state_1.particle_q if is_staggered else state_in.particle_q
 
                 wp.launch(
                     sync_proxy_particles_kernel,
@@ -1505,6 +1559,7 @@ class SolverCoupledProxy(SolverCoupled):
                     inputs=[
                         sync_particle_q,
                         src.state_1.particle_qd,
+                        None if is_staggered else src.particle_local_to_global,
                         proxy.source_local_to_proxy_local,
                         dst.state_0.particle_q,
                         dst.state_0.particle_qd,
