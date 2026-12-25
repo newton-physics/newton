@@ -295,6 +295,7 @@ def ray_intersect_cylinder(
     capsule: bool = False,
     max_t: float = 1.0e9,
     z_low: float = 0.0,
+    unit_normal: bool = True,
 ) -> tuple[float, wp.vec3]:
     """Intersect a straight or barrel cylinder, or its hemispherically capped variant (capsule).
 
@@ -311,6 +312,7 @@ def ray_intersect_cylinder(
         capsule: Use hemispherical caps instead of flat disks.
         max_t: Exclusive upper bound on the local ray parameter.
         z_low: Sub-ULP axial offset of the origin for tall shapes.
+        unit_normal: Normalize here unless the caller normalizes after rotating to world space.
 
     Returns:
         The distance and local-space normal of the intersection point along the ray, or -1.0 and a zero vector if there is no intersection.
@@ -421,7 +423,7 @@ def ray_intersect_cylinder(
             normal_local = wp.vec3(hit_local[0] * radial_scale, hit_local[1] * radial_scale, hit_local[2])
         else:
             normal_local = wp.vec3(hit_local[0], hit_local[1], 0.0)
-        normal = wp.normalize(normal_local)
+        normal = wp.normalize(normal_local) if unit_normal else normal_local
 
     return t_hit, normal
 
@@ -662,11 +664,17 @@ def ray_intersect_mesh_anyhit(
 
 @wp.func
 def _intersect_round_shape(
-    size: wp.vec3, geomtype: int, origin: wp.vec3, direction: wp.vec3, max_t: float = 1.0e9, z_low: float = 0.0
+    size: wp.vec3,
+    geomtype: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_t: float = 1.0e9,
+    z_low: float = 0.0,
+    unit_normal: bool = True,
 ) -> tuple[float, wp.vec3]:
     """Intersect a straight or barrel cylinder, or a cylinder with spherical caps."""
     return ray_intersect_cylinder(
-        origin, direction, size[0], size[1], size[2], geomtype == GeoType.CAPSULE, max_t, z_low
+        origin, direction, size[0], size[1], size[2], geomtype == GeoType.CAPSULE, max_t, z_low, unit_normal
     )
 
 
@@ -698,7 +706,23 @@ def ray_intersect_shape_local(
 
 
 @wp.func_native("""
-    const double anchor = wp::dot(wp::sub(_pose.p, _origin), _direction);
+    const bool rotated = _pose.q.x != 0.0f || _pose.q.y != 0.0f || _pose.q.z != 0.0f;
+    const double radius = double(_size[0]) + (_size[2] > 0.0f ? _size[1] : 0.0f);
+    const wp::vec3 offset = wp::sub(_pose.p, _origin);
+    // Inside the expanded box, a round trip to the anchor can erase a nearby side offset.
+    // A sphere enclosing the box cheaply excludes distant origins (2*sqrt(3) < 4).
+    const float bound = _size[1] + 4.0f * static_cast<float>(radius);
+    if (wp::dot(offset, offset) <= bound * bound) {
+        wp::vec3d p = wp::sub(wp::vec3d(_origin), wp::vec3d(_pose.p));
+        if (rotated) {
+            p = wp::quat_rotate_inv(wp::quat_t<double>(_pose.q), p);
+        }
+        if (::fabs(p[0]) <= 2.0 * radius && ::fabs(p[1]) <= 2.0 * radius && ::fabs(p[2]) <= _size[1] + 2.0 * radius) {
+            return wp::vec4d(p[0], p[1], p[2], 0.0);
+        }
+    }
+
+    const double anchor = wp::dot(offset, _direction);
     wp::vec3d residual;
     for (int i = 0; i < 3; ++i) {
         // Subtract shared translations first, retaining any sub-ULP offset (FastTwoSum).
@@ -708,19 +732,19 @@ def ray_intersect_shape_local(
         residual[i] = ::fma(anchor, double(_direction[i]), double(delta)) + low;
     }
 
-    // Start just outside an expanded local AABB. A bounding sphere would
-    // put the origin too far from the side of a long, narrow cylinder.
+    // A compact shape fits tightly in a world-space cube; rotate just the
+    // shifted point. For long shapes use local bounds to stay near the side.
+    const bool rotate_after = rotated && _size[1] <= radius;
     wp::vec3d o = residual, d(_direction);
-    if (_pose.q.x != 0.0f || _pose.q.y != 0.0f || _pose.q.z != 0.0f) {
+    if (rotated && !rotate_after) {
         const wp::quat_t<double> q(_pose.q);
         o = wp::quat_rotate_inv(q, o);
         d = wp::quat_rotate_inv(q, d);
     }
-    const double radius = double(_size[0]) + (_size[2] > 0.0f ? _size[1] : 0.0f);
     // Compare entry parameters as ratios and divide only for the limiting slab.
     double num = -anchor, den = 1.0;
     for (int i = 0; i < 3; ++i) {
-        const double extent = 2.0 * radius + (i == 2 ? _size[1] : 0.0f);
+        const double extent = 2.0 * radius + (i == 2 || rotate_after ? _size[1] : 0.0f);
         const double entry = (d[i] > 0.0 ? -o[i] : o[i]) - extent;
         const double speed = ::fabs(d[i]);
         if (speed > 0.0 && entry * den > num * speed) {
@@ -728,8 +752,11 @@ def ray_intersect_shape_local(
             den = speed;
         }
     }
-    const double shift = num / den;
-    const wp::vec3d p = wp::add(o, wp::mul(d, shift));
+    const double shift = den == 1.0 ? num : num / den;
+    wp::vec3d p = wp::add(o, wp::mul(d, shift));
+    if (rotate_after) {
+        p = wp::quat_rotate_inv(wp::quat_t<double>(_pose.q), p);
+    }
     return wp::vec4d(p[0], p[1], p[2], anchor + shift);
 """)
 def _shift_ray_precise(_pose: wp.transform, _size: wp.vec3, _origin: wp.vec3, _direction: wp.vec3) -> wp.vec4d: ...
@@ -791,7 +818,7 @@ def _make_ray_intersect_shape(compute_normal: bool):
             if wp.dot(ray_origin_local, ray_origin_local) >= limit * limit or size[1] >= limit:
                 ray_origin_local, hi, lo, z_low = _shift_ray(geom_to_world, size, ray_origin, ray_direction)
             t_hit, normal_local = _intersect_round_shape(
-                size, geomtype, ray_origin_local, ray_direction_local, MAXVAL, z_low
+                size, geomtype, ray_origin_local, ray_direction_local, MAXVAL, z_low, unit_normal=False
             )
             if t_hit >= 0.0:
                 t_hit = hi + (lo + t_hit)

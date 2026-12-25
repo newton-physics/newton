@@ -1080,18 +1080,23 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
     builder = newton.ModelBuilder()
     far = 2.0**31
     half_height = 4.0 * far
-    for add_shape in (builder.add_shape_capsule, builder.add_shape_cylinder):
-        builder.begin_world()
-        add_shape(-1, radius=1.0, half_height=half_height)
-        builder.end_world()
-    builder.begin_world()
-    builder.add_shape_cylinder(-1, radius=2.0**-10, half_height=far - 256.0)
-    builder.end_world()
-    builder.begin_world()
     z = 2.0**60
-    pose = wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity())
-    builder.add_shape_cylinder(-1, radius=2.0**25, half_height=1.0, xform=pose)
-    builder.end_world()
+    translated = wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity())
+    raised = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    rotated = wp.transform(wp.vec3(0.0), wp.quat(0.5, 0.5, 0.5, 0.5))
+    for add_shape, radius, height, pose in (
+        (builder.add_shape_capsule, 1.0, half_height, None),
+        (builder.add_shape_cylinder, 1.0, half_height, None),
+        (builder.add_shape_cylinder, 2.0**-10, far - 256.0, None),
+        (builder.add_shape_cylinder, 2.0**25, 1.0, translated),
+        (builder.add_shape_capsule, 1.0, 2.0**56, None),
+        (builder.add_shape_cylinder, 1.0, 2.0**56, None),
+        (builder.add_shape_cylinder, 1.0, far, raised),
+        (builder.add_shape_cylinder, 1.0, 1.0, rotated),
+    ):
+        builder.begin_world()
+        add_shape(-1, radius=radius, half_height=height, xform=pose)
+        builder.end_world()
     model = builder.finalize(device=device)
 
     dx = np.sqrt(0.75)
@@ -1105,6 +1110,13 @@ def test_intersect_ray_distant_side_normals(test: TestRaycast, device: str):
         (2, (-(2**20), 0, 16), (2.0**-11, 0, 1.0 - 2.0**-23), -1.0, (0, 0, 0)),
         # A shared world translation must not obscure a nearby cap.
         (3, (2**24, 0, z), (dx, 0, 0.5), 2.0, (0, 0, 1)),
+        # From inside a very tall shape the side is only one unit away.
+        (4, (0.5, 0, 2**55), (0.5, 0, dx), 1.0, (1, 0, 0)),
+        (5, (0.5, 0, 2**55), (0.5, 0, -dx), 1.0, (1, 0, 0)),
+        # The origin is one unit below the cap even though float32 rounds its local Z to far.
+        (6, (0, 0, far), (0, 0, 1), 1.0, (0, 0, 1)),
+        # The rotated cylinder has its axis along world X.
+        (7, (0, 0, -far), (0, 0, 1), far, (0, 0, -1)),
     ]
     worlds, origins, directions, distances, normals = zip(*cases, strict=True)
     dist = wp.empty(len(cases), dtype=float, device=device)
