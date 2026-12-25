@@ -843,6 +843,7 @@ def compute_link_transform(
 def eval_rigid_fk(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
+    joint_order: wp.array[int],  # parent-first joint order, None if the joints are in that order
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -864,7 +865,8 @@ def eval_rigid_fk(
     start = articulation_start[index]
     end = articulation_end[index]
 
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         compute_link_transform(
             i,
             joint_type,
@@ -1331,6 +1333,7 @@ def eval_rigid_id(
     articulation_mask: wp.array[bool],  # can be None, mask to filter articulations
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
+    joint_order: wp.array[int],  # parent-first joint order, None if the joints are in that order
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1369,7 +1372,7 @@ def eval_rigid_id(
 
     solve_origin = wp.vec3()
     if start < end:
-        root = start
+        root = joint_order[start] if joint_order else start
         root_type = joint_type[root]
         if root_type == JointType.FREE or root_type == JointType.DISTANCE:
             # Floating roots are the numerically sensitive case: translating
@@ -1378,7 +1381,8 @@ def eval_rigid_id(
             solve_origin = wp.transform_get_translation(body_q_com[joint_child[root]])
 
     # compute link velocities and coriolis forces in the internal solve frame
-    for i in range(start, end):
+    for slot in range(start, end):
+        i = joint_order[slot] if joint_order else slot
         compute_link_velocity(
             i,
             solve_origin,
@@ -1414,6 +1418,7 @@ def eval_rigid_tau(
     articulation_mask: wp.array[bool],  # can be None, mask to filter articulations
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
+    joint_order: wp.array[int],  # parent-first joint order, None if the joints are in that order
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1458,7 +1463,8 @@ def eval_rigid_tau(
     # compute joint forces
     for offset in range(count):
         # for backwards traversal
-        i = end - offset - 1
+        slot = end - offset - 1
+        i = joint_order[slot] if joint_order else slot
 
         type = joint_type[i]
         parent = joint_parent[i]
@@ -2198,6 +2204,7 @@ def copy_kinematic_joint_state(
 def eval_single_articulation_fk_with_velocity_conversion(
     joint_start: int,
     joint_end: int,
+    joint_order: wp.array[int],
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
     joint_q_start: wp.array[int],
@@ -2214,7 +2221,8 @@ def eval_single_articulation_fk_with_velocity_conversion(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
 ):
-    for i in range(joint_start, joint_end):
+    for slot in range(joint_start, joint_end):
+        i = joint_order[slot] if joint_order else slot
         parent = joint_parent[i]
         child = joint_child[i]
 
@@ -2363,6 +2371,7 @@ def eval_single_articulation_fk_with_velocity_conversion(
 def eval_articulation_fk_with_velocity_conversion(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
+    joint_order: wp.array[int],  # parent-first joint order, None if the joints are in that order
     articulation_count: int,  # total number of articulations
     articulation_mask: wp.array[
         bool
@@ -2409,6 +2418,7 @@ def eval_articulation_fk_with_velocity_conversion(
     eval_single_articulation_fk_with_velocity_conversion(
         joint_start,
         joint_end,
+        joint_order,
         joint_q,
         joint_qd,
         joint_q_start,
@@ -2431,6 +2441,7 @@ def eval_articulation_fk_with_velocity_conversion(
 def eval_articulation_fk_with_velocity_conversion_from_joint(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
+    joint_order: wp.array[int],  # parent-first joint order, None if the joints are in that order
     articulation_indices: wp.array[int],
     articulation_joint_start: wp.array[int],
     joint_q: wp.array[float],
@@ -2457,6 +2468,7 @@ def eval_articulation_fk_with_velocity_conversion_from_joint(
     eval_single_articulation_fk_with_velocity_conversion(
         joint_start,
         joint_end,
+        joint_order,
         joint_q,
         joint_qd,
         joint_q_start,
@@ -2515,6 +2527,7 @@ def eval_fk_with_velocity_conversion(
         inputs=[
             model.articulation_start,
             model.articulation_end,
+            model._fk_joint_order,
             model.articulation_count,
             mask,
             indices,
@@ -2555,6 +2568,7 @@ def eval_fk_with_velocity_conversion_from_joint_starts(
         inputs=[
             model.articulation_start,
             model.articulation_end,
+            model._fk_joint_order,
             articulation_indices,
             articulation_joint_start,
             joint_q,
