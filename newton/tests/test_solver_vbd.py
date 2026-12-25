@@ -7657,7 +7657,8 @@ class TestSolverVBD(unittest.TestCase):
     def test_contact_kernel_modules_follow_deterministic_mode(self):
         """Apply VBD deterministic options to the separately compiled rigid kernels."""
         builder = newton.ModelBuilder()
-        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        body = builder.add_body()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         builder.color()
         model = builder.finalize(device="cpu")
 
@@ -7667,7 +7668,8 @@ class TestSolverVBD(unittest.TestCase):
         )
 
         kernels = (
-            accumulate_body_body_contacts_per_body,
+            solver._body_body_contact_kernel,
+            solver._body_particle_contact_kernel,
             compute_rigid_contact_forces,
             update_duals_body_body_contacts,
             rigid_vbd_kernels.create_update_duals_body_body_contacts(False),
