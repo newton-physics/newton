@@ -858,6 +858,9 @@ What Can Go Wrong and How to Fix It
    * - Cloth passes through itself
      - Candidate buffers overflow, or an exclusion filter
      - :ref:`vbd-fail-tunneling`
+   * - A rigid object passes through cloth or a soft body
+     - Vertex-only rigid-soft contacts, or crossing between detections
+     - :ref:`vbd-fail-rigid-through-soft`
    * - Unexpected rigid-body or cable motion at startup
      - Initial overlaps, rest geometry, or joint attachment frames
      - :ref:`Startup checks <vbd-rigid-fail-startup>`
@@ -1275,6 +1278,34 @@ size is a measured overflow. The result struct is reachable as
 change. If a filter is the cause, lower
 ``particle_rest_shape_contact_exclusion_radius`` or check the external filter
 maps you passed.
+
+.. _vbd-fail-rigid-through-soft:
+
+Rigid objects pass through cloth or soft bodies
+'''''''''''''''''''''''''''''''''''''''''''''''
+
+**Symptom.** A rigid object passes through cloth or a soft body, typically at
+an edge, a corner, or a thin feature, while flat rigid surfaces collide
+correctly.
+
+**Cause.** By default, the :class:`~newton.CollisionPipeline` generates
+rigid-soft contacts only for soft vertices. A rigid feature that fits between
+the vertices of a soft triangle produces no contact. Separately, a fast rigid
+body can cross the cloth between two collision detections.
+
+**Fix.** Construct the :class:`~newton.CollisionPipeline` with
+``enable_rigid_soft_full_surface_contact=True``. It adds contacts between rigid
+surfaces and soft edges and faces. It is an option of the pipeline, not of
+:class:`~newton.solvers.SolverVBD`, and only VBD consumes these contacts. On
+fine meshes it increases contact storage and collision cost; see
+:ref:`full-surface-mesh-contact-costs`. If objects still cross between
+detections, pass the pipeline to the solver as ``collision_pipeline`` and set
+``rigid_soft_enable_dat=True`` (see :ref:`vbd-contact-handling`). The solver
+then runs collision detection itself, so pass ``contacts=None`` to ``step()``.
+Rigid-soft DAT is not available with
+``integrate_with_external_rigid_solver=True``. Rigid-soft DAT
+caps the motion of every dynamic body and particle between detections, so it
+can slow fast motion; see :ref:`vbd-fail-dat-damping`.
 
 .. _vbd-rigid-problems:
 
