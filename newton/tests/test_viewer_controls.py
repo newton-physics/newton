@@ -685,6 +685,7 @@ class TestViewerUI(unittest.TestCase):
             _viewer=viewer,
             console_capture=None,
             _example_tree=example_tree,
+            _example_tree_revision=0,
             _example_current="newton.examples.basic.example_basic_shapes",
             select_example=selected.append,
         )
@@ -3989,6 +3990,7 @@ def _make_stub_gui(viewer, *, workspace_enabled: bool = True):
     gui.workspace_enabled = workspace_enabled
     gui._example_tree = None
     gui._example_tree_revision = 0
+    gui.console_capture = None
     gui._example_switch = None
     gui._example_current = None
     gui._ui_callbacks = {"panel": [], "side": [], "stats": [], "free": [], "rendering": []}
@@ -4278,29 +4280,24 @@ class TestViewerWorkspaceHooks(unittest.TestCase):
         catalog = {"basic": [("pendulum", "newton.examples.basic.example_basic_pendulum")]}
         viewer.configure_example_browser(catalog, lambda _m: None)
 
-        ws = ViewerWorkspace.__new__(ViewerWorkspace)
-        ws.gui = gui
-        ws.example_search = ""
+        try:
+            ui_backend = _offscreen_imgui_backend(self)
+        except ImportError:
+            self.skipTest("imgui_bundle is required to draw the example browser")
+        gui.ui = ui_backend
+        ws = ViewerWorkspace(gui)
         ws._example_expanded = {"basic"}
-        ws._example_rows = []
-        ws._example_all_folders = ()
-        ws._example_stats = (0, 0, 0)
-        ws._example_query = None
-        ws._example_last_current = None
-        ws._example_revealed_key = None
 
         def draw_gate():
-            # Same cache gate as the start of _example_browser.
-            tree = gui._example_tree
-            cache_key = (
-                id(tree),
-                gui._example_tree_revision,
-                ws.example_search,
-                frozenset(ws._example_expanded),
-                gui._example_current,
-            )
-            if cache_key != ws._example_query:
-                ws._rebuild_example_rows(tree)
+            # Draw the browser itself so the production cache gate decides whether rows rebuild.
+            ui = ui_backend.imgui
+            ui_backend.begin_frame()
+            try:
+                ui.begin("TestExamples")
+                ws._example_browser(gui._example_tree)
+                ui.end()
+            finally:
+                ui_backend.end_frame()
 
         def listed():
             return sorted(row[4] for row in ws._example_rows if row[0] == "example")
