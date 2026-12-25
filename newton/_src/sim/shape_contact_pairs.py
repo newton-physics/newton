@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import weakref
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,10 @@ _PAIR_CHUNK_SIZE = 262144
 # Column sentinels for per-shape sums: a value matching every partner, and one matching none.
 _ANY = -2
 _NONE = -3
+# Mask-independent filter pairs of each topology, see _ShapeContactPairs._candidate_filters.
+_CANDIDATE_FILTERS: weakref.WeakKeyDictionary[_ShapeContactPairs, tuple[np.ndarray, np.ndarray]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _ShapeContactPairs:
@@ -53,18 +58,34 @@ class _ShapeContactPairs:
             active &= shape_mask
         return active
 
-    def _active_filters(self, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _candidate_filters(self, retain: bool) -> tuple[np.ndarray, np.ndarray]:
+        """Filter pairs that would collide if both shapes were active; independent of the active mask.
+
+        ``retain`` keeps the result for later calls. Only the cached masked counts of
+        :func:`_shape_contact_pair_counts` ask for that: they come in batches, while a model
+        that never requests one should not hold the decoded pairs.
+        """
+        # Cached outside the instance: recordings serialize the instance attributes.
+        cached = _CANDIDATE_FILTERS.get(self)
+        if cached is not None:
+            return cached
         first = (self.filter_pairs >> 32).astype(np.int32)
         second = (self.filter_pairs & 0xFFFFFFFF).astype(np.int32)
         world_a, world_b = self.shape_world[first], self.shape_world[second]
         group_a, group_b = self.shape_group[first], self.shape_group[second]
         keep = (
-            active[first]
-            & active[second]
-            & (self.shape_body[first] != self.shape_body[second])
+            (self.shape_body[first] != self.shape_body[second])
             & ((world_a == world_b) | (world_a == -1) | (world_b == -1))
             & np.where(group_a > 0, (group_a == group_b) | (group_b < 0), group_a != group_b)
         )
+        cached = (first[keep], second[keep])
+        if retain:
+            _CANDIDATE_FILTERS[self] = cached
+        return cached
+
+    def _active_filters(self, active: np.ndarray, *, retain: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        first, second = self._candidate_filters(retain)
+        keep = active[first] & active[second]
         return first[keep], second[keep]
 
     @cached_property
@@ -78,8 +99,12 @@ class _ShapeContactPairs:
         *,
         categories: np.ndarray | None = None,
         weights: np.ndarray | None = None,
+        retain_filters: bool = False,
     ) -> np.ndarray:
-        """Count pairs or sum symmetric category weights without enumerating pairs."""
+        """Count pairs or sum symmetric category weights without enumerating pairs.
+
+        ``retain_filters`` keeps the decoded filter pairs for later counts under other masks.
+        """
         active = self._active(shape_mask)
         indices = np.flatnonzero(active)
         counts = np.zeros(self.world_count + 1, dtype=np.int64)
@@ -144,7 +169,7 @@ class _ShapeContactPairs:
                 cross = np.sum(weighted[valid] * hist[globals_][clipped[valid]], axis=1)
                 np.add.at(values, rows[valid], coefficients[valid] * cross)
         np.add.at(counts, context_slots, np.where(context_owners == 0, values, -values))
-        first, second = self._active_filters(active)
+        first, second = self._active_filters(active, retain=retain_filters)
         np.subtract.at(
             counts,
             np.maximum(self.shape_world[first], self.shape_world[second]) + 1,
@@ -471,6 +496,9 @@ def _shape_contact_pair_counts(model: Model | ModelView, *, shape_mask: np.ndarr
         shape_mask = np.asarray(shape_mask)
         if shape_mask.dtype != np.bool_ or shape_mask.shape != (model.shape_count,):
             raise ValueError("shape_mask must be a boolean array of length shape_count")
+        if shape_mask.all():
+            # Selecting every shape is the unmasked count, which finalization already holds.
+            shape_mask = None
     key = None if shape_mask is None else np.packbits(shape_mask).tobytes()
     supplied, pairs = _shape_contact_pair_override(model)
     # Supplied arrays can change without invalidating summaries.
@@ -487,7 +515,8 @@ def _shape_contact_pair_counts(model: Model | ModelView, *, shape_mask: np.ndarr
                 worlds = model.shape_world.numpy()
                 counts = np.bincount(np.max(worlds[pairs], axis=1) + 1, minlength=model.world_count + 1)
     else:
-        counts = _shape_contact_pair_topology(model).count_pairs(shape_mask)
+        topology = _shape_contact_pair_topology(model)
+        counts = topology.counts if shape_mask is None else topology.count_pairs(shape_mask, retain_filters=True)
     counts.setflags(write=False)
     if cache is not None:
         cache[key] = counts

@@ -1250,6 +1250,23 @@ def _warn_constraint_row_overflow(
             )
 
 
+def _concatenated_ranges(starts: np.ndarray, ends: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the indices of the half-open ranges ``[starts[i], ends[i])`` in order, and the range of each index."""
+    starts = np.asarray(starts, dtype=np.int64)
+    counts = np.maximum(np.asarray(ends, dtype=np.int64) - starts, 0)
+    owners = np.repeat(np.arange(len(starts), dtype=np.int64), counts)
+    indices = np.arange(int(counts.sum()), dtype=np.int64) + np.repeat(starts - (np.cumsum(counts) - counts), counts)
+    return indices, owners
+
+
+def _world_grouped(items: np.ndarray, worlds: np.ndarray, world_count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Group ``items`` by world keeping their order: per-world starts (``world_count + 1``) and the grouped items."""
+    order = np.argsort(worlds, kind="stable")
+    starts = np.zeros(world_count + 1, dtype=np.int32)
+    np.cumsum(np.bincount(worlds, minlength=world_count)[:world_count], out=starts[1:])
+    return starts, items[order].astype(np.int32)
+
+
 @dataclass(frozen=True)
 class _SteelModelPlan:
     """Immutable articulation and generalized-response plan."""
@@ -1281,7 +1298,7 @@ class _SteelModelPlan:
         articulation_dof_start = np.zeros(articulation_count, dtype=np.int32)
         articulation_world = np.zeros(articulation_count, dtype=np.int32)
         is_free_rigid = np.zeros(articulation_count, dtype=np.int32)
-        free_rigid_body_indices: list[int] = []
+        free_rigid_body_indices = np.zeros(0, dtype=np.int32)
 
         model_articulation_world = np.zeros(articulation_count, dtype=np.int32)
         if articulation_count:
@@ -1307,13 +1324,18 @@ class _SteelModelPlan:
             body_articulation[joint_child[owned]] = joint_articulation[owned]
             closure = (joint_articulation < 0) & (joint_child >= 0)
             loop_joint_articulation[closure] = body_articulation[joint_child[closure]]
-            for art in range(articulation_count):
-                first_joint = int(articulation_start[art])
-                last_joint = int(articulation_start[art + 1])
-                # A loop joint appended after a later articulation's joints falls into that
-                # articulation's range, so the tree is found by ownership, not by position.
-                tree_end = first_joint
-                for joint in range(first_joint, last_joint):
+            first_joints = articulation_start[:articulation_count].astype(np.int64)
+            # A loop joint appended after a later articulation's joints falls into that
+            # articulation's range, so the tree is found by ownership, not by position.
+            range_joint, range_art = _concatenated_ranges(first_joints, articulation_start[1 : articulation_count + 1])
+            owned_in_range = joint_articulation[range_joint] == range_art
+            tree_count = np.bincount(range_art[owned_in_range], minlength=articulation_count)
+            # The owned joints of a range form its tree only as a contiguous prefix.
+            stray = owned_in_range & (range_joint - first_joints[range_art] >= tree_count[range_art])
+            if np.any(stray):
+                art = int(range_art[stray][0])
+                tree_end = int(first_joints[art])
+                for joint in range(tree_end, int(articulation_start[art + 1])):
                     if int(joint_articulation[joint]) != art:
                         continue
                     if joint != tree_end:
@@ -1322,18 +1344,15 @@ class _SteelModelPlan:
                             f"(joint {joint} follows the foreign joint {tree_end})."
                         )
                     tree_end = joint + 1
-                articulation_joint_end[art] = tree_end
-                first_dof = int(joint_qd_start[first_joint])
-                last_dof = int(joint_qd_start[tree_end])
-                articulation_dof_start[art] = first_dof
-                articulation_dof_count[art] = last_dof - first_dof
-                if (
-                    tree_end - first_joint == 1
-                    and int(joint_type[first_joint]) == int(JointType.FREE)
-                    and int(joint_parent[first_joint]) == -1
-                ):
-                    is_free_rigid[art] = 1
-                    free_rigid_body_indices.append(int(joint_child[first_joint]))
+            tree_ends = first_joints + tree_count
+            articulation_joint_end[:] = tree_ends
+            articulation_dof_start[:] = joint_qd_start[first_joints]
+            articulation_dof_count[:] = joint_qd_start[tree_ends] - joint_qd_start[first_joints]
+            single = np.flatnonzero(tree_count == 1)
+            single_joint = first_joints[single]
+            free_rigid = single[(joint_type[single_joint] == int(JointType.FREE)) & (joint_parent[single_joint] == -1)]
+            is_free_rigid[free_rigid] = 1
+            free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
         # A fully kinematic free body has no response of its own. Elide it unless it is
         # the only responding articulation of its world, which keeps the exact
@@ -1341,18 +1360,13 @@ class _SteelModelPlan:
         prescribed = np.zeros(articulation_count, dtype=np.int32)
         if articulation_count and model.joint_count:
             candidates = np.zeros(articulation_count, dtype=np.int32)
-            for art in range(articulation_count):
-                if is_free_rigid[art] == 0 or articulation_dof_count[art] != 6:
-                    continue
-                dof_start = int(articulation_dof_start[art])
-                dof_end = dof_start + int(articulation_dof_count[art])
-                if np.all(kinematic_dof_mask[dof_start:dof_end] != 0):
-                    candidates[art] = 1
+            six_dof = np.flatnonzero((is_free_rigid != 0) & (articulation_dof_count == 6))
+            if six_dof.size:
+                dofs = articulation_dof_start[six_dof].astype(np.int64)[:, None] + np.arange(6)
+                candidates[six_dof[np.all(np.asarray(kinematic_dof_mask)[dofs] != 0, axis=1)]] = 1
             retained = (articulation_dof_count > 0) & (candidates == 0)
-            for world in range(int(np.max(articulation_world)) + 1):
-                in_world = articulation_world == world
-                if np.any(in_world & retained):
-                    prescribed[in_world & (candidates != 0)] = 1
+            world_retains = np.bincount(articulation_world[retained], minlength=int(np.max(articulation_world)) + 1) > 0
+            prescribed[(candidates != 0) & world_retains[articulation_world]] = 1
             # A global kinematic body touches the bodies of every world, so it is elided
             # whenever any world keeps a response.
             if np.any(retained):
@@ -6331,8 +6345,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             sprung &= model.joint_articulation.numpy() >= 0
             if self._local_joints is not None:
                 sprung[self._local_joints.joints.numpy()] = True
-            for joint in np.flatnonzero(sprung):
-                spring_dof_mask[qd_start[joint] : qd_start[joint + 1]] = 1
+            spring_dofs = np.repeat(sprung, np.diff(qd_start))
+            spring_dof_mask[: len(spring_dofs)] = spring_dofs
             # Loop-closing REVOLUTE joints warn about their ignored inputs separately.
             unsprung = ~sprung
             unsprung[self._revolute_loop_joints] = False
@@ -6391,57 +6405,23 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _compute_articulation_indices(self, model):
         # calculate total size and offsets of Jacobian and mass matrices for entire system
         if model.joint_count:
-            self._J_size = 0
-            self._M_size = wp.int64(0)
-            self._H_size = 0
-
-            articulation_J_start = []
-            articulation_M_start = []
-            articulation_H_start = []
-
-            articulation_M_rows = []
-            articulation_H_rows = []
-            articulation_J_rows = []
-            articulation_J_cols = []
-
-            articulation_dof_start = []
-            articulation_coord_start = []
-
             articulation_start = model.articulation_start.numpy()
-            joint_q_start = model.joint_q_start.numpy()
             if self._model_plan is None:
                 raise RuntimeError("Steel model plan must be built before articulation metadata")
 
-            for i in range(model.articulation_count):
-                first_joint = int(articulation_start[i])
-                last_joint = int(self._model_plan.articulation_joint_end[i])
-
-                first_coord = joint_q_start[first_joint]
-
-                first_dof = int(self._model_plan.articulation_dof_start[i])
-                joint_count = last_joint - first_joint
-                dof_count = int(self._model_plan.articulation_dof_count[i])
-
-                articulation_J_start.append(self._J_size)
-                articulation_M_start.append(int(self._M_size))
-                articulation_H_start.append(self._H_size)
-                articulation_dof_start.append(first_dof)
-                articulation_coord_start.append(first_coord)
-
-                articulation_M_rows.append(joint_count * 6)
-                articulation_H_rows.append(dof_count)
-                articulation_J_rows.append(joint_count * 6)
-                articulation_J_cols.append(dof_count)
-
-                self._J_size += 6 * joint_count * dof_count
-                self._M_size = wp.int64(self._M_size + wp.int64(joint_count * 36))
-                self._H_size += dof_count * dof_count
+            plan = self._model_plan
+            joint_counts = plan.articulation_joint_end.astype(np.int64) - articulation_start[: model.articulation_count]
+            dof_counts = plan.articulation_dof_count.astype(np.int64)
+            articulation_H_rows = plan.articulation_dof_count.astype(np.int32)
+            articulation_dof_start = plan.articulation_dof_start.astype(np.int32)
+            self._J_size = int(np.sum(6 * joint_counts * dof_counts))
+            self._M_size = int(np.sum(joint_counts * 36))
+            self._H_size = int(np.sum(dof_counts * dof_counts))
             self._articulation_H_rows = wp.array(articulation_H_rows, dtype=wp.int32, device=model.device)
 
             self._articulation_dof_start = wp.array(articulation_dof_start, dtype=wp.int32, device=model.device)
 
-            self._articulation_max_dofs = int(max(articulation_H_rows)) if articulation_H_rows else 0
-            self._M_size = int(self._M_size)
+            self._articulation_max_dofs = int(articulation_H_rows.max()) if articulation_H_rows.size else 0
         else:
             self._M_size = 0
             self._articulation_max_dofs = 0
@@ -6469,16 +6449,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation_start = model.articulation_start.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
 
-        root_is_free = np.zeros(model.articulation_count, dtype=np.int32)
-        root_dof_start = np.zeros(model.articulation_count, dtype=np.int32)
-
-        for art in range(model.articulation_count):
-            root_joint = articulation_start[art]
-            root_dof_start[art] = int(joint_qd_start[root_joint])
-            jt = int(joint_type[root_joint])
-            jp = int(joint_parent[root_joint])
-            if jp == -1 and (jt == int(JointType.FREE) or jt == int(JointType.DISTANCE)):
-                root_is_free[art] = 1
+        root_dof_start = joint_qd_start[articulation_start[: model.articulation_count]].astype(np.int32)
         self._articulation_root_dof_start = wp.array(root_dof_start, dtype=wp.int32, device=model.device)
 
     def _setup_size_grouping(self, model):
@@ -6504,15 +6475,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._n_arts_by_size = {size: int(np.sum(response_dof_count == size)) for size in solve_sizes}
 
         art_group_idx = np.full(model.articulation_count, -1, dtype=np.int32)
-        group_to_art = {size: np.zeros(self._n_arts_by_size[size], dtype=np.int32) for size in solve_sizes}
-        size_counters = dict.fromkeys(solve_sizes, 0)
-        for art, size in enumerate(response_dof_count):
-            if size == 0:
-                continue
-            group_index = size_counters[int(size)]
-            art_group_idx[art] = group_index
-            group_to_art[int(size)][group_index] = art
-            size_counters[int(size)] += 1
+        group_to_art = {size: np.flatnonzero(response_dof_count == size).astype(np.int32) for size in solve_sizes}
+        for arts in group_to_art.values():
+            art_group_idx[arts] = np.arange(len(arts), dtype=np.int32)
 
         self._articulation_response_dof_count = wp.array(response_dof_count, dtype=wp.int32, device=model.device)
         self._art_group_idx = wp.array(art_group_idx, dtype=wp.int32, device=model.device)
@@ -6531,21 +6496,26 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_type,
             (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)),
         )
+        limit_joints_before = np.concatenate(([0], np.cumsum(limit_joint)))
+        tree_has_limit = (
+            limit_joints_before[self._model_plan.articulation_joint_end]
+            > limit_joints_before[articulation_start[: model.articulation_count]]
+        )
         self._joint_limit_sizes = frozenset(
-            int(response_dof_count[art])
-            for art in range(model.articulation_count)
-            if response_dof_count[art] > 0
-            and np.any(limit_joint[articulation_start[art] : self._model_plan.articulation_joint_end[art]])
+            int(size) for size in np.unique(response_dof_count[(response_dof_count > 0) & tree_has_limit])
         )
         joint_q_start = model.joint_q_start.numpy().astype(np.int32, copy=False)
         joint_qd_start = model.joint_qd_start.numpy().astype(np.int32, copy=False)
         joint_dof_dim = model.joint_dof_dim.numpy().astype(np.int32, copy=False)
         limit_q_index = np.full(model.joint_dof_count, -1, dtype=np.int32)
-        for joint in np.flatnonzero(limit_joint):
-            axis_count = int(joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1])
-            dof = int(joint_qd_start[joint])
-            coord = int(joint_q_start[joint])
-            limit_q_index[dof : dof + axis_count] = np.arange(coord, coord + axis_count, dtype=np.int32)
+        limit_joints = np.flatnonzero(limit_joint)
+        axis_counts = joint_dof_dim[limit_joints, 0] + joint_dof_dim[limit_joints, 1]
+        limit_dofs, owner = _concatenated_ranges(
+            joint_qd_start[limit_joints], joint_qd_start[limit_joints].astype(np.int64) + axis_counts
+        )
+        limit_q_index[limit_dofs] = joint_q_start[limit_joints][owner] + (
+            limit_dofs - joint_qd_start[limit_joints][owner]
+        )
         self._joint_limit_q_index = wp.array(limit_q_index, dtype=wp.int32, device=model.device)
         self._joint_limit_q_index_host = limit_q_index
         # A size group may mix fixed and floating bases. Skip the first six
@@ -6639,26 +6609,34 @@ class SolverSteel(SolverBase, CouplingInterface):
             arts = np.flatnonzero(plan.response_dof_count == size)
             if not arts.size or np.any(free_rigid[arts]):
                 continue
-            reference = None
-            for art in arts:
-                start, end = int(articulation_start[art]), int(joint_end[art])
-                dof_start = int(plan.articulation_dof_start[art])
-                # Local joint of each response DOF, and the local parent of each joint.
-                dof_joint = np.full(int(size), -1, dtype=np.int32)
-                for joint in range(start, end):
-                    first = max(0, int(joint_qd_start[joint]) - dof_start)
-                    last = min(int(size), int(joint_qd_start[joint + 1]) - dof_start)
-                    dof_joint[first:last] = joint - start
-                parents = joint_ancestor[start:end].astype(np.int32, copy=True)
-                parents = np.where(parents >= start, parents - start, -1).astype(np.int32)
-                if reference is None:
-                    reference = (dof_joint, parents)
-                elif not (np.array_equal(dof_joint, reference[0]) and np.array_equal(parents, reference[1])):
-                    reference = None
-                    break
-            if reference is None:
+            starts = articulation_start[arts].astype(np.int64)
+            joint_counts = joint_end[arts] - starts
+            if np.any(joint_counts != joint_counts[0]):
                 continue
-            dof_joint, parents = reference
+            local_joints = np.arange(int(joint_counts[0]), dtype=np.int64)
+            dof_starts = plan.articulation_dof_start[arts].astype(np.int64)
+            # The first two articulations settle most mixed groups before the whole group is gathered.
+            uniform = True
+            for rows in (slice(0, 2), slice(None)):
+                joints = starts[rows, None] + local_joints
+                # Response-DOF range of every joint; joints without response DOFs all compare equal.
+                first = np.clip(joint_qd_start[joints] - dof_starts[rows, None], 0, int(size))
+                last = np.clip(joint_qd_start[joints + 1] - dof_starts[rows, None], 0, int(size))
+                empty = first >= last
+                first[empty] = 0
+                last[empty] = 0
+                all_parents = joint_ancestor[joints].astype(np.int64)
+                all_parents = np.where(all_parents >= starts[rows, None], all_parents - starts[rows, None], -1)
+                if np.any(first != first[0]) or np.any(last != last[0]) or np.any(all_parents != all_parents[0]):
+                    uniform = False
+                    break
+            if not uniform:
+                continue
+            # Local joint of each response DOF, and the local parent of each joint.
+            dof_joint = np.full(int(size), -1, dtype=np.int32)
+            for local in range(local_joints.size):
+                dof_joint[int(first[0, local]) : int(last[0, local])] = local
+            parents = all_parents[0].astype(np.int32)
             # Every DOF has its own joint, and no DOF joint is an ancestor of another.
             if np.any(dof_joint < 0) or np.unique(dof_joint).size != dof_joint.size:
                 continue
@@ -7327,16 +7305,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_qd_start = model.joint_qd_start.numpy()
         joint_child = model.joint_child.numpy()
         # Every articulation of the group must share one local topology.
-        reference = None
-        for art in articulated:
-            start, end = int(articulation_start[art]), int(joint_end[art])
-            parents = joint_ancestor[start:end].astype(np.int32, copy=True)
-            parents = np.where(parents >= start, parents - start, -1).astype(np.int32)
-            counts = np.diff(joint_qd_start[start : end + 1]).astype(np.int32)
-            if reference is None:
-                reference = (parents, counts)
-            elif not (np.array_equal(parents, reference[0]) and np.array_equal(counts, reference[1])):
-                return
+        starts = articulation_start[articulated].astype(np.int64)
+        joint_counts = joint_end[articulated].astype(np.int64) - starts
+        if np.any(joint_counts != joint_counts[0]):
+            return
+        joints = starts[:, None] + np.arange(int(joint_counts[0]), dtype=np.int64)
+        parents = joint_ancestor[joints].astype(np.int64)
+        parents = np.where(parents >= starts[:, None], parents - starts[:, None], -1)
+        counts = joint_qd_start[joints + 1] - joint_qd_start[joints]
+        if np.any(parents != parents[0]) or np.any(counts != counts[0]):
+            return
+        reference = (parents[0].astype(np.int32), counts[0].astype(np.int32))
         try:
             factor_plan = _SparseMassMatrixPlan.build(*reference)
         except ValueError:
@@ -7467,28 +7446,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_count = max(int(self._world_count), 0)
         for size in self._size_groups:
             # The diagonal accumulator must retain every solved articulation.
-            per_world: list[list[int]] = [[] for _ in range(world_count)]
-            response_per_world: list[list[int]] = [[] for _ in range(world_count)]
-            for art in np.where(art_size_np == int(size))[0]:
-                world = int(art_to_world_np[int(art)])
-                if 0 <= world < world_count:
-                    response_per_world[world].append(int(art))
-                    if is_free_rigid_np[art] == 0:
-                        per_world[world].append(int(art))
-
-            starts = np.zeros(world_count + 1, dtype=np.int32)
-            flat: list[int] = []
-            response_starts = np.zeros(world_count + 1, dtype=np.int32)
-            response_flat: list[int] = []
-            for world, arts in enumerate(per_world):
-                starts[world] = len(flat)
-                flat.extend(arts)
-                response_starts[world] = len(response_flat)
-                response_flat.extend(response_per_world[world])
-            starts[world_count] = len(flat)
-            response_starts[world_count] = len(response_flat)
-            flat_np = np.asarray(flat, dtype=np.int32)
-            response_flat_np = np.asarray(response_flat, dtype=np.int32)
+            arts = np.flatnonzero(art_size_np == int(size))
+            worlds = art_to_world_np[arts]
+            placed = (worlds >= 0) & (worlds < world_count)
+            arts, worlds = arts[placed], worlds[placed]
+            response_starts, response_flat_np = _world_grouped(arts, worlds, world_count)
+            dense = is_free_rigid_np[arts] == 0
+            starts, flat_np = _world_grouped(arts[dense], worlds[dense], world_count)
             self._world_group_art_start[int(size)] = wp.array(starts, dtype=wp.int32, device=device)
             self._world_group_to_art[int(size)] = wp.array(flat_np, dtype=wp.int32, device=device)
             self._world_response_group_art_start[int(size)] = wp.array(response_starts, dtype=wp.int32, device=device)
@@ -7502,13 +7466,25 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_parent = model.joint_parent.numpy()
         articulation_start = model.articulation_start.numpy()
         joint_end = self._model_plan.articulation_joint_end
-        parents = {
-            int(joint_parent[joint])
-            for articulation in range(model.articulation_count)
-            for joint in range(int(articulation_start[articulation]), int(joint_end[articulation]))
-            if joint_parent[joint] >= 0 and body_to_articulation[joint_parent[joint]] < 0
-        }
-        return np.array(sorted(parents), dtype=np.int32)
+        tree_joints, _ = _concatenated_ranges(articulation_start[: model.articulation_count], joint_end)
+        parents = joint_parent[tree_joints]
+        parents = parents[parents >= 0]
+        return np.unique(parents[body_to_articulation[parents] < 0]).astype(np.int32)
+
+    @staticmethod
+    def _raise_cyclic_ancestry(
+        body: int, body_to_joint: np.ndarray, body_to_articulation: np.ndarray, joint_ancestor: np.ndarray
+    ) -> None:
+        """Report the first revisited joint on the ancestor chain of ``body``."""
+        joint = int(body_to_joint[body])
+        visited_joints: set[int] = set()
+        while joint not in visited_joints:
+            visited_joints.add(joint)
+            joint = int(joint_ancestor[joint])
+        raise ValueError(
+            "SolverSteel: cyclic joint ancestry while building body response maps "
+            f"(body {body}, articulation {int(body_to_articulation[body])}, joint {joint})."
+        )
 
     def _build_body_maps(self, model):
         if not model.body_count or not model.articulation_count:
@@ -7525,55 +7501,75 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation_dof_start = self._model_plan.articulation_dof_start
         response_dof_count = self._model_plan.response_dof_count
 
-        body_to_joint = [-1] * model.body_count
-        body_to_articulation = [-1] * model.body_count
+        body_count = model.body_count
+        body_to_joint = np.full(body_count, -1, dtype=np.int32)
+        body_to_articulation = np.full(body_count, -1, dtype=np.int32)
 
-        for articulation in range(model.articulation_count):
-            joint_start = articulation_start[articulation]
-            # Tree joints only: a loop joint must not replace its child's inbound tree joint.
-            joint_end = int(self._model_plan.articulation_joint_end[articulation])
+        # Tree joints only: a loop joint must not replace its child's inbound tree joint.
+        starts = articulation_start[: model.articulation_count].astype(np.int64)
+        joint_end = np.asarray(self._model_plan.articulation_joint_end, dtype=np.int64)
+        tree_joint, tree_articulation = _concatenated_ranges(starts, joint_end)
+        placed = joint_child[tree_joint] >= 0
+        tree_joint, tree_articulation = tree_joint[placed], tree_articulation[placed]
+        tree_child = joint_child[tree_joint]
+        if tree_child.size and np.bincount(tree_child).max() > 1:
+            # A body under several tree joints keeps the last one, as a sequential fill does.
+            _, last = np.unique(tree_child[::-1], return_index=True)
+            keep = np.sort(tree_child.size - 1 - last)
+            tree_joint, tree_articulation, tree_child = tree_joint[keep], tree_articulation[keep], tree_child[keep]
+        body_to_joint[tree_child] = tree_joint
+        body_to_articulation[tree_child] = tree_articulation
 
-            for joint_index in range(joint_start, joint_end):
-                child = joint_child[joint_index]
-                if child < 0:
-                    continue
-
-                body_to_joint[child] = joint_index
-                body_to_articulation[child] = articulation
-
-        body_has_response_dofs = np.zeros(model.body_count, dtype=np.int32)
-        body_response_dof_mask = np.zeros(model.body_count, dtype=np.uint32)
-        body_single_response_dof = np.full(model.body_count, -1, dtype=np.int32)
-        for body, joint in enumerate(body_to_joint):
-            articulation = body_to_articulation[body]
-            if joint < 0 or articulation < 0:
-                continue
-            response_start = int(articulation_dof_start[articulation])
-            response_end = response_start + int(response_dof_count[articulation])
-            ancestor_joint = joint
-            visited_joints: set[int] = set()
-            response_dofs = []
-            while ancestor_joint >= 0:
-                if ancestor_joint in visited_joints:
-                    raise ValueError(
-                        "SolverSteel: cyclic joint ancestry while building body response maps "
-                        f"(body {body}, articulation {articulation}, joint {ancestor_joint})."
+        body_has_response_dofs = np.zeros(body_count, dtype=np.int32)
+        body_response_dof_mask = np.zeros(body_count, dtype=np.uint32)
+        body_single_response_dof = np.full(body_count, -1, dtype=np.int32)
+        # Walk every body's ancestor chain one level per pass, over the bodies still on a chain.
+        bodies = np.flatnonzero((body_to_joint >= 0) & (body_to_articulation >= 0))
+        response_start = np.asarray(articulation_dof_start, dtype=np.int64)[body_to_articulation[bodies]]
+        response_end = response_start + np.asarray(response_dof_count, dtype=np.int64)[body_to_articulation[bodies]]
+        ancestor_joint = body_to_joint[bodies].astype(np.int64)
+        qd_start = joint_qd_start.astype(np.int64)
+        response_dof_total = np.zeros(body_count, dtype=np.int64)
+        mask64 = np.zeros(body_count, dtype=np.uint64)
+        one = np.uint64(1)
+        # No chain of a well-formed model is longer than its articulation; the first one that is prompts a
+        # single search for cycles.
+        chain_limit = (joint_end - starts)[body_to_articulation[bodies]]
+        cycles_ruled_out = False
+        for level in range(model.joint_count + 1):
+            if not bodies.size:
+                break
+            if not cycles_ruled_out and (chain_limit <= level).any():
+                cycles_ruled_out = True
+                # Joints whose ancestor chain never ends, by pointer doubling.
+                endless = joint_ancestor.astype(np.int64)
+                for _ in range(int(model.joint_count).bit_length() + 1):
+                    endless = np.where(endless >= 0, endless[endless], -1)
+                on_cycle = endless[ancestor_joint] >= 0
+                if on_cycle.any():
+                    self._raise_cyclic_ancestry(
+                        int(bodies[on_cycle][0]), body_to_joint, body_to_articulation, joint_ancestor
                     )
-                visited_joints.add(ancestor_joint)
-                joint_dof_start = int(joint_qd_start[ancestor_joint])
-                joint_dof_end = int(joint_qd_start[ancestor_joint + 1])
-                overlap_start = max(joint_dof_start, response_start)
-                overlap_end = min(joint_dof_end, response_end)
-                if overlap_start < overlap_end:
-                    body_has_response_dofs[body] = 1
-                    for global_dof in range(overlap_start, overlap_end):
-                        response_dofs.append(global_dof)
-                        local_dof = global_dof - response_start
-                        if local_dof < 32:
-                            body_response_dof_mask[body] |= np.uint32(1 << local_dof)
-                ancestor_joint = int(joint_ancestor[ancestor_joint])
-            if len(response_dofs) == 1:
-                body_single_response_dof[body] = response_dofs[0]
+            overlap_start = np.maximum(qd_start[ancestor_joint], response_start)
+            overlap_end = np.minimum(qd_start[ancestor_joint + 1], response_end)
+            hit = overlap_start < overlap_end
+            if hit.any():
+                hit_bodies = bodies[hit]
+                response_dof_total[hit_bodies] += overlap_end[hit] - overlap_start[hit]
+                body_single_response_dof[hit_bodies] = overlap_start[hit]
+                low = np.minimum(overlap_start[hit] - response_start[hit], 32).astype(np.uint64)
+                high = np.minimum(overlap_end[hit] - response_start[hit], 32).astype(np.uint64)
+                mask64[hit_bodies] |= ((one << high) - one) ^ ((one << low) - one)
+            ancestor_joint = joint_ancestor[ancestor_joint].astype(np.int64)
+            alive = ancestor_joint >= 0
+            if not alive.all():
+                bodies, ancestor_joint, chain_limit = bodies[alive], ancestor_joint[alive], chain_limit[alive]
+                response_start, response_end = response_start[alive], response_end[alive]
+        else:
+            self._raise_cyclic_ancestry(int(bodies[0]), body_to_joint, body_to_articulation, joint_ancestor)
+        body_has_response_dofs[response_dof_total > 0] = 1
+        body_response_dof_mask[:] = mask64.astype(np.uint32)
+        body_single_response_dof[response_dof_total != 1] = -1
 
         device = model.device
         self._body_to_joint = wp.array(body_to_joint, dtype=wp.int32, device=device)
@@ -7654,7 +7650,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         response_dof_count = self._model_plan.response_dof_count
         articulation_dof_start = self._model_plan.articulation_dof_start
         articulation_world_dof_offset = np.full(model.articulation_count, -1, dtype=np.int32)
-        world_indices: list[list[int]] = [[] for _ in range(self._world_count)]
+        world_count = self._world_count
 
         # Propagation stages free twists directly. Per-body limits use those
         # twists too, so neither needs space in the dense articulation sweep.
@@ -7670,26 +7666,27 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compact_mixed = self._compact_free and not self._propagation_only_sizes
         self._dense_row_sizes = tuple(size for size in self._size_groups if size not in self._propagation_only_sizes)
 
-        for world in range(self._world_count):
-            articulations = np.nonzero((articulation_world == world) & (response_dof_count > 0))[0]
-            articulations = sorted(articulations, key=lambda art: int(articulation_dof_start[art]))
-            for art in articulations:
-                if self._compact_free and self._model_plan.is_free_rigid[art]:
-                    continue
-                articulation_world_dof_offset[art] = len(world_indices[world])
-                start = int(articulation_dof_start[art])
-                count = int(response_dof_count[art])
-                world_indices[world].extend(range(start, start + count))
-
-        world_dof_count = np.asarray([len(indices) for indices in world_indices], dtype=np.int32)
+        # Responding articulations by world, then by first DOF.
+        responding = (response_dof_count > 0) & (articulation_world >= 0) & (articulation_world < world_count)
+        if self._compact_free:
+            responding &= self._model_plan.is_free_rigid == 0
+        arts = np.flatnonzero(responding)
+        arts = arts[np.lexsort((articulation_dof_start[arts], articulation_world[arts]))]
+        worlds = articulation_world[arts].astype(np.int64)
+        counts = response_dof_count[arts].astype(np.int64)
+        world_dof_count = np.bincount(worlds, weights=counts, minlength=world_count).astype(np.int32)
+        world_first = np.concatenate(([0], np.cumsum(world_dof_count, dtype=np.int64)))[worlds]
+        offsets = np.cumsum(counts) - counts - world_first
+        articulation_world_dof_offset[arts] = offsets
         self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
-        _check_int32_index_range(worlds=self._world_count, dense_rows=0, world_dofs=self._max_world_dofs)
+        _check_int32_index_range(worlds=world_count, dense_rows=0, world_dofs=self._max_world_dofs)
         if self._propagation_only_sizes:
             # Keep the dense kernel's static extent positive for all-free worlds.
             self._max_world_dofs = max(1, self._max_world_dofs)
-        padded_indices = np.full((self._world_count, self._max_world_dofs), -1, dtype=np.int32)
-        for world, indices in enumerate(world_indices):
-            padded_indices[world, : len(indices)] = indices
+        padded_indices = np.full((world_count, self._max_world_dofs), -1, dtype=np.int32)
+        starts = articulation_dof_start[arts].astype(np.int64)
+        dofs, owner = _concatenated_ranges(starts, starts + counts)
+        padded_indices[worlds[owner], offsets[owner] + dofs - starts[owner]] = dofs
 
         self._articulation_world_dof_offset = wp.array(
             articulation_world_dof_offset, dtype=wp.int32, device=model.device

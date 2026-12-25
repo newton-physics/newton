@@ -433,6 +433,9 @@ def advance_world_contact_counters(
 _KINEMATICS_KERNEL_MODULE = _steel_module(f"{__name__}.kinematics")
 _INVERSE_DYNAMICS_KERNEL_MODULE = _steel_module(f"{__name__}.inverse_dynamics")
 _MASS_DYNAMICS_KERNEL_MODULE = _steel_module(f"{__name__}.mass_dynamics")
+# The per-articulation walks of the dense path take ``module="unique"`` for the same reason: their
+# block dimension follows the articulation count, so each would otherwise recompile its module's
+# other kernels at every block-size tier of the world count.
 
 # Owner of a world's dense and free-body rows in the matrix-free solve: the general
 # world sweep, or one of the articulation-local solves (one articulation, one
@@ -1872,7 +1875,7 @@ def _compute_body_net_wrench(
 _FLOAT32_MAX = wp.constant(3.4028234663852886e38)
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def eval_joint_friction_load(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
@@ -2495,7 +2498,7 @@ def compute_composite_inertia(
             body_I_c[joint_child[parent_joint]] += body_I_c[joint_child[joint_i]]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def cholesky_loop(
     H_group: wp.array3d[float],  # [n_arts, n_dofs, n_dofs]
     R_group: wp.array2d[float],  # [n_arts, n_dofs]
@@ -3335,7 +3338,7 @@ def zero_unattached_parent_wrenches(
         body_parent_f[body] = wp.spatial_vector()
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def eval_post_solve_parent_wrenches(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
@@ -3634,7 +3637,7 @@ def allocate_mimic_slots(
     )
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def populate_mimic_J_for_size(
     articulation_dof_start: wp.array[int],
     art_to_world: wp.array[int],
@@ -3994,7 +3997,7 @@ CONNECT_MAX_ROWS = 6
 """Rows of the largest closure (FIXED); the connect kernel runs this many threads per closure."""
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def populate_connect_J_for_size(
     articulation_dof_start: wp.array[int],
     art_to_world: wp.array[int],
@@ -4324,7 +4327,7 @@ def preelim_solve(
     return x
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def preelim_setup_for_size(
     group_to_art: wp.array[int],
     art_to_preelim: wp.array[int],
@@ -4476,7 +4479,7 @@ def preelim_correct_Y_for_size(
         Y_group[group_idx, i, d] -= acc
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def preelim_project_velocity_for_size(
     group_to_art: wp.array[int],
     art_to_world: wp.array[int],
@@ -4659,7 +4662,7 @@ def allocate_joint_velocity_limit_slots(
                 velocity_limit_sign[upper_idx] = -1.0
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def populate_joint_velocity_limit_J_for_size(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
@@ -4782,7 +4785,7 @@ def allocate_physx_drive_slots(
                 drive_slot[dof] = slot
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def populate_physx_drive_J_for_size(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
@@ -6249,7 +6252,7 @@ def finalize_world_constraint_counts(
     world_constraint_count[world] = count
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def invert_lower_factor_grouped(
     group_to_art: wp.array[int],
     mass_update_mask: wp.array[int],
@@ -8455,7 +8458,7 @@ def crba_fill_par_dof(
         curr = joint_ancestor[curr]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def trisolve_loop(
     L_group: wp.array3d[float],  # [n_arts_of_size, n_dofs, n_dofs]
     group_to_art: wp.array[int],
@@ -8605,7 +8608,7 @@ def hinv_jt_diagonal(
             Y_world[world, c, dof_offset + i] = response
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def gather_tau_to_groups(
     joint_tau: wp.array[float],  # [total_dofs]
     group_to_art: wp.array[int],
@@ -8627,7 +8630,7 @@ def gather_tau_to_groups(
         tau_group[idx, i, 0] = joint_tau[dof_start + i]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def scatter_qdd_from_groups(
     qdd_group: wp.array3d[float],  # [n_arts, n_dofs, 1]
     group_to_art: wp.array[int],
@@ -8649,7 +8652,7 @@ def scatter_qdd_from_groups(
         joint_qdd[dof_start + i] = qdd_group[idx, i, 0]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def build_joint_limit_rows(
     articulation_dof_start: wp.array[int],
     art_to_world: wp.array[int],
@@ -8710,7 +8713,7 @@ def build_joint_limit_rows(
             world_target_velocity[world, slot] = 0.0
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def build_distance_limit_rows(
     articulation_dof_start: wp.array[int],
     art_to_world: wp.array[int],
@@ -10445,7 +10448,7 @@ def flatten_propagation_joint_S(
             propagation_joint_S_flat[dof, 3 + k] = ang[k]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def factor_propagation_tree_for_size(
     group_to_art: wp.array[int],
     articulation_active: wp.array[int],
@@ -10972,7 +10975,7 @@ def compute_ordered_tree_response(
                 response_split[target, r, c] = response[target, r, c] + extra[r, c]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def compute_propagation_tree_body_response_for_size(
     body_seen: wp.array[int],
     body_to_joint: wp.array[int],
@@ -11054,7 +11057,7 @@ def compute_propagation_tree_body_response_for_size(
         response_split[target, c, r] = value + extra
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def refresh_propagation_tree_body_qd_for_size(
     group_to_art: wp.array[int],
     articulation_active: wp.array[int],
@@ -11139,7 +11142,7 @@ def refresh_propagation_free_body_qd_from_vout(
         propagation_body_qd[body, r] = v_out[dof_start + r]
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options=WARP_DETERMINISM_OFF, enable_backward=False)
 def propagate_tree_impulses_for_size(
     group_to_art: wp.array[int],
     articulation_active: wp.array[int],
