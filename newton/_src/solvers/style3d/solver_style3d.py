@@ -19,7 +19,7 @@ from . import affine_body as affine_body_kernels
 from . import contact as contact_kernels
 from . import kernels as style3d_kernels
 from .affine_body import AffineBody, update_joint_primitives
-from .builder import PDMatrixBuilder, _compute_max_neighbors
+from .builder import PDMatrixBuilder, _compute_max_neighbors, _PDMatrixOverflow
 from .collision import Collision
 from .collision import kernels as collision_kernels
 from .contact import Contact
@@ -30,11 +30,13 @@ from .kernels import (
     eval_bend_kernel,
     eval_drag_force_kernel,
     eval_stretch_kernel,
+    eval_tet_constraint_kernel,
     form_friction_correction_candidate,
     init_rhs_kernel,
     init_step_kernel,
     nonlinear_step_kernel,
     prepare_jacobi_preconditioner_kernel,
+    reset_tet_volume_targets_kernel,
     update_velocity_kernel,
 )
 from .linear_solver import NonZeroEntry, PcgSolver, SparseMatrixELL
@@ -78,10 +80,10 @@ def _warn_legacy_internal_attribute(
 
 
 class SolverStyle3D(SolverBase):
-    r"""Implicit solver for cloth and rigid bodies using affine body dynamics.
+    r"""Implicit solver for cloth, tetrahedral solids, and rigid bodies using affine body dynamics.
 
     Select :attr:`Dynamics.DEFORMABLE` (the default), :attr:`Dynamics.AFFINE_BODY`,
-    or :attr:`Dynamics.ALL` to advance cloth, rigid bodies, or both together.
+    or :attr:`Dynamics.ALL` to advance deformable particles, rigid bodies, or both together.
     Affine bodies use one point pair per enabled ball joint and two per revolute joint.
     Each enabled prismatic joint uses four point-segment constraints on two parallel lines.
     Segment bounds follow the model's prismatic limits, including one-sided and unlimited travel.
@@ -231,9 +233,9 @@ class SolverStyle3D(SolverBase):
         affine_rigidity_ratio: float = 1e2
         """Dimensionless SO(3) stiffness ratio relative to mean directional inertia.
 
-        Zero disables the user penalty; the augmented-Lagrangian term remains
-        active when ``augmented_lagrangian_rho_scale`` is positive. See
-        :doc:`/solvers/style3d` for the stiffness
+        Must be finite and nonnegative. Zero disables the user penalty.
+        The augmented-Lagrangian term remains active when
+        ``augmented_lagrangian_rho_scale`` is positive. See :doc:`/solvers/style3d` for the stiffness
         formula and its distinction from contact stiffness.
         """
 
@@ -568,10 +570,20 @@ class SolverStyle3D(SolverBase):
         self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         self._validate_body_gravity_scale(applies_scale=True)
+        if enable_deformable and model.particle_count and not hasattr(model, "style3d"):
+            raise AttributeError(
+                "Style3D custom attributes are missing from the model. "
+                "Call SolverStyle3D.register_custom_attributes() before building the model."
+            )
         self._style3d_attr = getattr(model, "style3d", None)
         self._dynamics = dynamics
         self.config = config
-
+        self._tet_volume_targets = wp.full(
+            model.tet_count if enable_deformable else 0,
+            wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            dtype=wp.mat33,
+            device=model.device,
+        )
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
         self._particle_count = model.particle_count if enable_deformable else 0
         self._affine_body_count = model.body_count if enable_affine_body else 0
@@ -625,11 +637,39 @@ class SolverStyle3D(SolverBase):
         world_mask: wp.array[wp.bool] | None = None,
         flags: StateFlags | int | None = None,
     ) -> None:
-        """Discard affine history for the selected worlds, regardless of ``flags``.
+        """Reset tetrahedral projection and affine body history after restoring state.
 
-        The supplied ``state`` is left unchanged.
+        Selected tetrahedral volume targets return to identity, matching a new
+        solver. Affine history is discarded for the selected worlds regardless
+        of ``flags``. Both updates preserve storage for captured CUDA graphs.
+
+        Args:
+            state: Restored simulation state. Its arrays are not modified.
+            world_mask: Optional world selection as described in
+                :meth:`~newton.solvers.SolverBase.reset`. A tetrahedron's
+                history is reset if any of its vertices belongs to a selected world.
+            flags: Reset tetrahedral history when particle positions or velocities
+                are selected. ``None`` selects all state flags.
         """
+        if state is None:
+            raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
+        flags_value = int(StateFlags.ALL if flags is None else flags)
+        if len(self._tet_volume_targets) and flags_value & int(StateFlags.PARTICLE):
+            wp.launch(
+                reset_tet_volume_targets_kernel,
+                dim=len(self._tet_volume_targets),
+                inputs=[
+                    self.model.tet_indices,
+                    self.model.particle_world,
+                    world_mask,
+                    world_mask is None,
+                    self.model.world_count,
+                ],
+                outputs=[self._tet_volume_targets],
+                device=self.model.device,
+            )
+
         if self._affine_body is None:
             return
         if world_mask is None:
@@ -834,6 +874,20 @@ class SolverStyle3D(SolverBase):
                         self._style3d_attr.edge_bending_cot,
                         self.model.edge_indices,
                         self.model.edge_bending_properties,
+                    ],
+                    outputs=[self._rhs],
+                    device=self.device,
+                )
+
+                wp.launch(
+                    eval_tet_constraint_kernel,
+                    dim=self.model.tet_count,
+                    inputs=[
+                        particle_q,
+                        self.model.tet_indices,
+                        self.model.tet_poses,
+                        self.model.tet_materials,
+                        self._tet_volume_targets,
                     ],
                     outputs=[self._rhs],
                     device=self.device,
@@ -1147,19 +1201,23 @@ class SolverStyle3D(SolverBase):
             tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
             edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
             edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
+            tet_indices = model.tet_indices.numpy() if model.tet_count > 0 else []
+            tet_poses = model.tet_poses.numpy() if model.tet_count > 0 else []
+            tet_materials = model.tet_materials.numpy() if model.tet_count > 0 else []
 
             def assemble(max_neighbors):
                 """Assemble from scratch so failed attempts never contribute partial entries."""
                 matrix = PDMatrixBuilder(self._dof_block_count, max_neighbor=max_neighbors)
                 matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
                 matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
+                matrix.add_tet_constraints(tet_indices, tet_poses, tet_materials)
                 return matrix
 
             try:
                 pd_matrix_builder = assemble(32)
-            except ValueError:
-                # Only overflowing meshes pay for counting stretch and bending connections.
-                max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
+            except _PDMatrixOverflow:
+                # Only overflowing meshes pay for counting surface and tetrahedral connections.
+                max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices, tet_indices)
                 pd_matrix_builder = assemble(max_neighbors)
             self._pd_diag, self._pd_off_diag.num_nz, self._pd_off_diag.nz_ell = pd_matrix_builder.finalize(self.device)
 

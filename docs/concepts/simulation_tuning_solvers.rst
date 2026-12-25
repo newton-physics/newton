@@ -532,6 +532,9 @@ repository examples spend tuning effort, not a shared solver API.
        and ``soft_contact_mu``. In ``Dynamics.ALL``, they also use
        ``soft_contact_kf``. See :doc:`/solvers/style3d` for formulas and mixing
        rules.
+       The original constructor keyword options and solver attribute aliases
+       are deprecated as of Newton 1.8. Use ``Config`` and ``solver.config`` instead.
+       Deprecated constructor options cannot be combined with an explicit ``config``.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
        ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
