@@ -455,6 +455,354 @@ def Xform "Root" (
         self.assertEqual(builder.finalize().articulation_count, 1)
 
     @requires("pxr.Usd")
+    def test_rootless_mimic_world_joints_share_an_articulation(self):
+        """Group coupled world joints across an unrelated joint in source order."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for schema, target_property, coefficient in (
+            ("NewtonMimicAPI", "newton:mimicJoint", "newton:mimicCoef1"),
+            ("PhysxMimicJointAPI:rotZ", "physxMimicJoint:rotZ:referenceJoint", "physxMimicJoint:rotZ:gearing"),
+        ):
+            with self.subTest(schema=schema):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                for i, name in enumerate(("Leader", "Separate", "Follower")):
+                    cube = UsdGeom.Cube.Define(stage, f"/World/{name}")
+                    cube.AddTranslateOp().Set(Gf.Vec3d(2.0 * i, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+                    UsdPhysics.MassAPI.Apply(cube.GetPrim()).CreateMassAttr().Set(1.0)
+                    UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+                    joint = UsdPhysics.RevoluteJoint.Define(stage, f"/World/Joint{name}")
+                    joint.CreateBody1Rel().SetTargets([cube.GetPath()])
+                    joint.CreateAxisAttr().Set("Z")
+
+                follower = stage.GetPrimAtPath("/World/JointFollower")
+                follower.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+                follower.CreateRelationship(target_property).SetTargets(["/World/JointLeader"])
+                follower.CreateAttribute(coefficient, Sdf.ValueTypeNames.Float).Set(
+                    2.0 if schema == "NewtonMimicAPI" else -2.0
+                )
+
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(stage, load_visual_shapes=False, enable_self_collisions=False)
+                model = builder.finalize()
+                joints = result["path_joint_map"]
+                follower_idx, leader_idx, separate_idx = (
+                    joints[f"/World/Joint{name}"] for name in ("Follower", "Leader", "Separate")
+                )
+                articulations = model.joint_articulation.numpy()
+                self.assertEqual(model.articulation_count, 2)
+                self.assertGreaterEqual(articulations[leader_idx], 0)
+                self.assertEqual(articulations[follower_idx], articulations[leader_idx])
+                self.assertNotEqual(articulations[separate_idx], articulations[leader_idx])
+                self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
+                np.testing.assert_allclose(model.joint_mimic_coeffs.numpy()[follower_idx], [0.0, 2.0])
+                self.assertFalse(builder.shape_collision_filter_pairs)
+
+    @requires("pxr.Usd")
+    def test_rootless_mimic_joint_can_join_an_authored_articulation(self):
+        """Place a rootless world joint with its coupled authored articulation."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        robot = UsdGeom.Xform.Define(stage, "/Robot")
+        UsdPhysics.ArticulationRootAPI.Apply(robot.GetPrim())
+        for i, path in enumerate(("/Robot/Base", "/Robot/Link", "/External", "/Separate")):
+            cube = UsdGeom.Cube.Define(stage, path)
+            cube.AddTranslateOp().Set(Gf.Vec3d(2.0 * i, 0.0, 0.0))
+            UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+            UsdPhysics.MassAPI.Apply(cube.GetPrim()).CreateMassAttr().Set(1.0)
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+
+        root = UsdPhysics.RevoluteJoint.Define(stage, "/Robot/RootJoint")
+        root.CreateBody1Rel().SetTargets(["/Robot/Base"])
+        inside = UsdPhysics.RevoluteJoint.Define(stage, "/Robot/Inside")
+        inside.CreateBody0Rel().SetTargets(["/Robot/Base"])
+        inside.CreateBody1Rel().SetTargets(["/Robot/Link"])
+        outside = UsdPhysics.RevoluteJoint.Define(stage, "/Outside")
+        outside.CreateBody1Rel().SetTargets(["/External"])
+        separate = UsdPhysics.RevoluteJoint.Define(stage, "/SeparateJoint")
+        separate.CreateBody1Rel().SetTargets(["/Separate"])
+
+        def author_mimic(follower: UsdPhysics.Joint, leader: UsdPhysics.Joint) -> None:
+            prim = follower.GetPrim()
+            prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+            prim.CreateRelationship("newton:mimicJoint").SetTargets([leader.GetPath()])
+
+        for follower, leader in ((outside, inside), (inside, outside)):
+            with self.subTest(follower=follower.GetPath()):
+                leader.GetPrim().ClearMetadata("apiSchemas")
+                author_mimic(follower, leader)
+
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(stage, load_visual_shapes=False, enable_self_collisions=False)
+                joint_map = result["path_joint_map"]
+                model = builder.finalize()
+                arts = model.joint_articulation.numpy()
+                follower_idx = joint_map[str(follower.GetPath())]
+                leader_idx = joint_map[str(leader.GetPath())]
+                self.assertEqual(model.articulation_count, 2)
+                self.assertEqual(arts[follower_idx], arts[joint_map["/Robot/RootJoint"]])
+                self.assertEqual(arts[follower_idx], arts[leader_idx])
+                self.assertNotEqual(arts[follower_idx], arts[joint_map["/SeparateJoint"]])
+                self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
+                shapes = result["path_shape_map"]
+                robot_pair = tuple(sorted((shapes["/Robot/Base"], shapes["/Robot/Link"])))
+                self.assertEqual(set(builder.shape_collision_filter_pairs), {robot_pair})
+
+        author_mimic(outside, separate)
+        for unused_follower, options in ((inside, {"ignore_paths": [r".*/Inside$"]}), (root, {"floating": False})):
+            with self.subTest(unused_follower=unused_follower.GetPath()):
+                inside.GetPrim().ClearMetadata("apiSchemas")
+                author_mimic(unused_follower, outside)
+                builder = newton.ModelBuilder()
+                joint_map = builder.add_usd(stage, load_visual_shapes=False, **options)["path_joint_map"]
+                model = builder.finalize()
+                outside_idx = joint_map["/Outside"]
+                separate_idx = joint_map["/SeparateJoint"]
+                arts = model.joint_articulation.numpy()
+                self.assertNotIn(str(unused_follower.GetPath()), joint_map)
+                self.assertGreaterEqual(arts[outside_idx], 0)
+                self.assertEqual(arts[outside_idx], arts[separate_idx])
+                self.assertEqual(model.joint_mimic_joint.numpy()[outside_idx], separate_idx)
+
+    @requires("pxr.Usd")
+    def test_replaced_mimic_world_joint_does_not_claim_an_articulation(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        for robot in ("/First", "/Second"):
+            UsdPhysics.ArticulationRootAPI.Apply(UsdGeom.Xform.Define(stage, robot).GetPrim())
+            for suffix in ("/Base", "/Link"):
+                body = UsdGeom.Cube.Define(stage, robot + suffix)
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            root = UsdPhysics.RevoluteJoint.Define(stage, robot + "/Root")
+            root.CreateBody1Rel().SetTargets([robot + "/Base"])
+            inside = UsdPhysics.RevoluteJoint.Define(stage, robot + "/Inside")
+            inside.CreateBody0Rel().SetTargets([robot + "/Base"])
+            inside.CreateBody1Rel().SetTargets([robot + "/Link"])
+
+        body = UsdGeom.Cube.Define(stage, "/External")
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+        outside = UsdPhysics.RevoluteJoint.Define(stage, "/Outside")
+        outside.CreateBody1Rel().SetTargets(["/External"])
+        for path in ("/First/Inside", "/Second/Root"):
+            prim = stage.GetPrimAtPath(path)
+            prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+            prim.CreateRelationship("newton:mimicJoint").SetTargets([outside.GetPath()])
+
+        builder = newton.ModelBuilder()
+        joints = builder.add_usd(stage, load_visual_shapes=False, floating=False)["path_joint_map"]
+        model = builder.finalize()
+        follower = joints["/First/Inside"]
+        leader = joints["/Outside"]
+        arts = model.joint_articulation.numpy()
+        self.assertNotIn("/Second/Root", joints)
+        self.assertEqual(model.articulation_count, 2)
+        self.assertEqual(arts[follower], arts[leader])
+        self.assertNotEqual(arts[leader], arts[joints["/Second/Inside"]])
+        self.assertEqual(model.joint_mimic_joint.numpy()[follower], leader)
+
+        prim = stage.GetPrimAtPath("/Second/Inside")
+        prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+        prim.CreateRelationship("newton:mimicJoint").SetTargets([outside.GetPath()])
+        with self.assertRaisesRegex(ValueError, "Mimic joints must belong to the same articulation"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False, floating=False)
+
+    @requires("pxr.Usd")
+    def test_collapsed_fixed_mimic_target_leaves_world_joints_independent(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        for path in ("/Fixed", "/First", "/Second"):
+            body = UsdGeom.Cube.Define(stage, path)
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+        target = UsdPhysics.FixedJoint.Define(stage, "/FixedTarget")
+        target.CreateBody1Rel().SetTargets(["/Fixed"])
+        for path in ("/First", "/Second"):
+            follower = UsdPhysics.RevoluteJoint.Define(stage, path + "Follower")
+            follower.CreateBody1Rel().SetTargets([path])
+            prim = follower.GetPrim()
+            prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["NewtonMimicAPI"]))
+            prim.CreateRelationship("newton:mimicJoint").SetTargets([target.GetPath()])
+
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(newton.NewtonWarning, "leader /FixedTarget not in path_joint_map"):
+            joints = builder.add_usd(stage, load_visual_shapes=False, collapse_fixed_joints=True)["path_joint_map"]
+        model = builder.finalize()
+        followers = [joints["/FirstFollower"], joints["/SecondFollower"]]
+        self.assertNotIn("/FixedTarget", joints)
+        self.assertEqual(model.articulation_count, 2)
+        arts = model.joint_articulation.numpy()
+        self.assertNotEqual(arts[followers[0]], arts[followers[1]])
+        np.testing.assert_array_equal(model.joint_mimic_joint.numpy()[followers], [-1, -1])
+
+    @requires("pxr.Usd")
+    def test_rootless_mimic_aliases_must_agree(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        for name in ("First", "Second", "Follower"):
+            body = UsdGeom.Cube.Define(stage, f"/Rig/{name}")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            for axis in ("X", "Y"):
+                joint = UsdPhysics.RevoluteJoint.Define(stage, f"/Rig/{name}{axis}")
+                joint.CreateBody1Rel().SetTargets([body.GetPath()])
+                joint.CreateAxisAttr().Set(axis)
+
+        for axis in ("X", "Y"):
+            prim = stage.GetPrimAtPath(f"/Rig/Follower{axis}")
+            schema = f"PhysxMimicJointAPI:rot{axis}"
+            prim.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+            prim.CreateRelationship(f"physxMimicJoint:rot{axis}:referenceJoint").SetTargets([f"/Rig/First{axis}"])
+
+        builder = newton.ModelBuilder()
+        joints = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        model = builder.finalize()
+        self.assertEqual(joints["/Rig/FirstX"], joints["/Rig/FirstY"])
+        self.assertEqual(joints["/Rig/FollowerX"], joints["/Rig/FollowerY"])
+        self.assertEqual(model.articulation_count, 2)
+        self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/FirstX"])
+
+        follower_x = stage.GetPrimAtPath("/Rig/FollowerX")
+        follower_y = stage.GetPrimAtPath("/Rig/FollowerY")
+        reference_x = follower_x.GetRelationship("physxMimicJoint:rotX:referenceJoint")
+        reference_y = follower_y.GetRelationship("physxMimicJoint:rotY:referenceJoint")
+        follower_y.ClearMetadata("apiSchemas")
+        with self.subTest("partial axis coverage"), self.assertRaisesRegex(ValueError, "cover only 1 of 2 coordinates"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        follower_y.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["PhysxMimicJointAPI:rotY"]))
+
+        gearing_y = follower_y.CreateAttribute("physxMimicJoint:rotY:gearing", Sdf.ValueTypeNames.Float)
+        gearing_y.Set(2.0)
+        with self.subTest("different coefficients"), self.assertRaisesRegex(ValueError, "different coefficients"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        gearing_y.Set(1.0)
+
+        reference_x.SetTargets(["/Rig/FirstY"])
+        reference_y.SetTargets(["/Rig/FirstX"])
+        with self.subTest("crossed axes"), self.assertRaisesRegex(ValueError, "different coordinate offsets"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        reference_x.SetTargets(["/Rig/FirstX"])
+
+        follower_y.ApplyAPI("NewtonMimicAPI")
+        reference = follower_y.CreateRelationship("newton:mimicJoint")
+        reference.SetTargets(["/Rig/FirstY"])
+        follower_y.CreateAttribute("newton:mimicCoef1", Sdf.ValueTypeNames.Float).Set(-1.0)
+        with self.assertWarnsRegex(newton.NewtonWarning, "follower was merged into a multi-DOF joint"):
+            builder = newton.ModelBuilder()
+            joints = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        model = builder.finalize()
+        self.assertEqual(model.articulation_count, 2)
+        self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/FirstX"])
+
+        reference.SetTargets(["/Rig/SecondY"])
+        with (
+            self.subTest("different references across schemas"),
+            self.assertWarnsRegex(newton.NewtonWarning, "follower was merged into a multi-DOF joint"),
+            self.assertRaisesRegex(ValueError, "different reference joints"),
+        ):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        follower_y.RemoveAPI("NewtonMimicAPI")
+
+        reference_y.SetTargets(["/Rig/SecondY"])
+        with self.assertRaisesRegex(ValueError, "USD mimic aliases.*different reference joints"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        # An authored articulation can still contain aliases with different references.
+        UsdPhysics.ArticulationRootAPI.Apply(UsdGeom.Xform.Define(stage, "/Rig").GetPrim())
+        base = UsdGeom.Cube.Define(stage, "/Rig/Base")
+        UsdPhysics.RigidBodyAPI.Apply(base.GetPrim())
+        UsdPhysics.MassAPI.Apply(base.GetPrim()).CreateMassAttr().Set(1.0)
+        root = UsdPhysics.FixedJoint.Define(stage, "/Rig/Root")
+        root.CreateBody1Rel().SetTargets([base.GetPath()])
+        for name in ("First", "Second", "Follower"):
+            for axis in ("X", "Y"):
+                joint = UsdPhysics.RevoluteJoint.Get(stage, f"/Rig/{name}{axis}")
+                joint.CreateBody0Rel().SetTargets([base.GetPath()])
+
+        builder = newton.ModelBuilder()
+        joints = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        model = builder.finalize()
+        self.assertEqual(model.articulation_count, 1)
+        self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/SecondY"])
+
+    @requires("pxr.Usd")
+    def test_rootless_physx_mimic_covers_native_d6_axes(self):
+        """Require coverage and matching offsets for newly grouped native D6 joints."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        joints = {}
+        for name in ("Leader", "Follower"):
+            body = UsdGeom.Cube.Define(stage, f"/Rig/{name}")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            joint = UsdPhysics.Joint.Define(stage, f"/Rig/{name}Joint")
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ"):
+                limit = UsdPhysics.LimitAPI.Apply(joint.GetPrim(), axis)
+                bound = 90.0 if axis in ("rotX", "rotY") else 0.0
+                limit.CreateLowAttr().Set(-bound)
+                limit.CreateHighAttr().Set(bound)
+            joints[name] = joint
+
+        follower = joints["Follower"].GetPrim()
+        limit_schemas = list(follower.GetAppliedSchemas())
+
+        def set_mimic_axes(*axes):
+            schemas = limit_schemas + [f"PhysxMimicJointAPI:{axis}" for axis in axes]
+            follower.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=schemas))
+            for axis in axes:
+                follower.CreateRelationship(f"physxMimicJoint:{axis}:referenceJoint").SetTargets(
+                    [joints["Leader"].GetPath()]
+                )
+
+        set_mimic_axes("rotX")
+        with self.subTest("partial coverage"), self.assertRaisesRegex(ValueError, "cover only 1 of 2 coordinates"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        set_mimic_axes("rotX", "rotY")
+        with self.subTest("default reference axis"), self.assertRaisesRegex(ValueError, "different coordinate offsets"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        reference_axis = follower.CreateAttribute("physxMimicJoint:rotY:referenceJointAxis", Sdf.ValueTypeNames.Token)
+        reference_axis.Set("rotZ")
+        with self.subTest("locked reference axis"), self.assertRaisesRegex(ValueError, "no active D6 coordinate"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        reference_axis.Set("rotY")
+        builder = newton.ModelBuilder()
+        paths = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        self.assertEqual(builder.articulation_count, 1)
+        self.assertEqual(builder.joint_mimic_joint[paths["/Rig/FollowerJoint"]], paths["/Rig/LeaderJoint"])
+
+        # Preserve the behavior of joints that already share an authored articulation.
+        set_mimic_axes("rotX")
+        UsdPhysics.ArticulationRootAPI.Apply(UsdGeom.Xform.Define(stage, "/Rig").GetPrim())
+        base = UsdGeom.Cube.Define(stage, "/Rig/Base")
+        UsdPhysics.RigidBodyAPI.Apply(base.GetPrim())
+        UsdPhysics.MassAPI.Apply(base.GetPrim()).CreateMassAttr().Set(1.0)
+        root = UsdPhysics.FixedJoint.Define(stage, "/Rig/Root")
+        root.CreateBody1Rel().SetTargets([base.GetPath()])
+        for joint in joints.values():
+            joint.CreateBody0Rel().SetTargets([base.GetPath()])
+
+        builder = newton.ModelBuilder()
+        paths = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        self.assertEqual(builder.articulation_count, 1)
+        self.assertEqual(builder.joint_mimic_joint[paths["/Rig/FollowerJoint"]], paths["/Rig/LeaderJoint"])
+
+    @requires("pxr.Usd")
     def test_rootless_multi_joint_body_is_merged(self):
         """Retain all MJCF DOFs when merging multiple world joints on one orphan body."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
