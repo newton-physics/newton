@@ -1407,10 +1407,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_hessians = wp.zeros(self.model.particle_count, dtype=wp.mat33, device=self.device)
 
         # Validation
-        if len(self.model.particle_color_groups) == 0:
+        if not any(group.size for group in model.particle_color_groups):
             raise ValueError(
-                "model.particle_color_groups is empty! When using the SolverVBD you must call ModelBuilder.color() "
-                "or ModelBuilder.set_coloring() before calling ModelBuilder.finalize()."
+                "SolverVBD requires at least one nonempty group in model.particle_color_groups. "
+                "Call ModelBuilder.color() or ModelBuilder.set_coloring() before ModelBuilder.finalize()."
             )
 
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
