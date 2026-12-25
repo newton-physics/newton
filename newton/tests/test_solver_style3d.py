@@ -1474,6 +1474,31 @@ def test_self_contact_friction_linear_system(test, device):
     probe.fill_(wp.vec3(1.0, 2.0, 3.0))
     np.testing.assert_allclose(assemble(mu)[2] - assemble(0.0)[2], 0.0, atol=2e-5)
 
+    # At the minimum smoothing distance, an oblique zero-slip contact must
+    # retain positive normal curvature even though its tangent is much stiffer.
+    collision.stiff_ee = collision.stiff_ef = 0.0
+    normal = np.array([-1.0, -1.0, -1.0]) / np.sqrt(3.0)
+    oblique = np.full((8, 3), 10.0, dtype=np.float32)
+    oblique[:3] = ((0.0, 0.0, 0.0), (-1.0, 1.0, 0.0), (3.0, 0.0, -3.0))
+    oblique[3] = 0.25 * (oblique[1] + oblique[2]) + 1.0e-5 * normal
+    q.assign(oblique)
+    q_prev.assign(oblique)
+    probe_values = np.zeros((8, 3), dtype=np.float32)
+    probe_values[3] = normal
+    probe.assign(probe_values)
+    collision.frame_begin(q, model.particle_qd, dt)
+    epsilon = 2.0**-23 * mu * (2.0 * collision.radius) / dt
+    baseline_force, baseline_diag, baseline_product = assemble(0.0)
+    zero_slip_force, diag, hx = assemble(mu)
+    np.testing.assert_allclose(zero_slip_force, baseline_force, atol=1e-6)
+    for actual, expected in (
+        (normal @ diag[3] @ normal, normal @ baseline_diag[3] @ normal),
+        (normal @ hx[3], normal @ baseline_product[3]),
+    ):
+        test.assertGreater(expected, 0.0)
+        # The assembled float32 entries can round by a fraction of the normal stiffness.
+        np.testing.assert_allclose(actual, expected, rtol=0.5)
+
 
 def test_self_contact_friction_world_isolation(test, device):
     """Keep self-friction and untangling suppression within their contact world."""

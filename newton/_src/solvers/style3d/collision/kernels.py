@@ -28,6 +28,13 @@ def _self_contact_worlds_compatible(particle_world: wp.array[int], vertices: Any
 
 
 @wp.func
+def _self_friction_tangent(normal: wp.vec3, gain: float) -> wp.mat33:
+    # Form the Gram matrix without subtracting an outer product of a rounded unit normal.
+    cross = wp.skew(wp.sqrt(gain) * normal)
+    return wp.transpose(cross) @ cross
+
+
+@wp.func
 def _self_friction(
     normal: wp.vec3,
     normal_load: float,
@@ -46,7 +53,7 @@ def _self_friction(
     gain = (mu / denominator) * normal_load
     if not wp.isfinite(gain):
         return force, wp.identity(3, float) * 0.0, 0.0
-    return force, gain * (wp.identity(3, float) - wp.outer(normal, normal)), gain
+    return force, _self_friction_tangent(normal, gain), gain
 
 
 @wp.func
@@ -384,7 +391,7 @@ def self_friction_multiply_kernel(
         gain = params[2]
         if gain == 0.0:
             continue
-        normal = friction_normals[i, column]
+        tangent = _self_friction_tangent(friction_normals[i, column], gain)
         s, t = params[0], params[1]
         if eid < 0:
             fid = broad_phase_vf[i + 1, column]
@@ -401,7 +408,7 @@ def self_friction_multiply_kernel(
         for j in range(4):
             # The diagonal blocks already enter both the product and the Jacobi preconditioner.
             delta = dx - weights[j] * x[ids[j]]
-            product = weights[j] * gain * (delta - normal * wp.dot(normal, delta))
+            product = weights[j] * (tangent * delta)
             if wp.static(j == 0):
                 source0 += product
             elif j == 1 and eid >= 0:
