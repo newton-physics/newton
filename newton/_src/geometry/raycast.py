@@ -928,6 +928,7 @@ def intersect_ray(
     ray_worlds: wp.array[wp.int32],
     ray_count: wp.array[wp.int32] | None = None,
     enable_global_world: bool = True,
+    shape_group: str | None = None,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
     out_normal: wp.array[wp.vec3] | None = None,
@@ -966,6 +967,9 @@ def intersect_ray(
             The array must be on the model device and is read on every launch or graph replay. Omit it to cast
             all ``num_rays = ray_origins.shape[0]`` rays.
         enable_global_world: Whether to enable global world raycasting.
+        shape_group: Shape group to intersect, which must be in the shape BVH (see
+            :attr:`ModelBuilder.BvhConfig.shape_groups <newton.ModelBuilder.BvhConfig.shape_groups>`), or
+            ``None`` for the shapes of the ``shape_flags`` of :meth:`~newton.Model.bvh_build_shapes`; see :ref:`shape-groups`.
         out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
         out_normal: Optional output hit normals, shape [num_rays, 3].
@@ -976,7 +980,8 @@ def intersect_ray(
             the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
 
     Raises:
-        ValueError: If ``backend`` is unknown or ``ray_count`` is supplied with the OptiX backend.
+        ValueError: If ``backend`` is unknown, ``ray_count`` or ``shape_group`` is supplied with the OptiX
+            backend, or ``shape_group`` is not in the shape BVH.
         RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
             :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
@@ -986,6 +991,8 @@ def intersect_ray(
     if backend == "optix":
         if ray_count is not None:
             raise ValueError("The OptiX backend does not support ray_count")
+        if shape_group is not None:
+            raise ValueError("The OptiX backend does not support shape_group")
         try:
             from .optix import intersect_rays  # noqa: PLC0415
         except ImportError as exc:
@@ -1004,7 +1011,8 @@ def intersect_ray(
         )
         return
 
-    if model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0:
+    query_shapes = model._get_bvh_query_shapes(shape_group)
+    if model.bvh_shape_count_enabled == 0:
         # The shape BVH was built but no shape was selected, so every active ray misses.
         if ray_count is None:
             if out_dist is not None:
@@ -1145,7 +1153,7 @@ def intersect_ray(
         inputs=[
             model.bvh_shapes.id,
             model.bvh_shapes_group_roots,
-            model._bvh_shape_active_leaves,
+            query_shapes,
             model.bvh_shape_world_transforms,
             model.shape_type,
             model.shape_scale,

@@ -820,6 +820,9 @@ def parse_mjcf(
     mesh-file appearance and primitive palette colors are retained for compatibility.
     Other PBR texture layers are not imported.
 
+    Each geom is put in the shape group ``"mujoco_group_<g>"`` of its MuJoCo ``group`` ``g``;
+    sites are not. These group names are stable; see :ref:`shape-groups`.
+
     A body's hinge and slide joints are merged into one Newton joint. See the
     :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
 
@@ -2061,6 +2064,7 @@ def parse_mjcf(
             shape_cfg.has_shape_collision = not just_visual
             shape_cfg.has_particle_collision = not just_visual
             shape_cfg.density = 0.0 if primitive_shell_inertia else geom_density
+            shape_cfg.groups = (*shape_cfg.groups, f"mujoco_group_{geom_group}")
 
             # Respect MJCF contype/conaffinity=0: disable automatic broadphase contacts
             # while keeping the shape as a collider for explicit <pair> contacts.

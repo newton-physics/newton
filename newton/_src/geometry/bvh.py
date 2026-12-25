@@ -148,63 +148,36 @@ def compute_ellipsoid_bounds(transform: wp.transformf, size: wp.vec3f) -> tuple[
     return compute_box_bounds(transform, extent)
 
 
-@wp.func
-def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
-    if shape_type == GeoType.BOX:
-        return True
-    if shape_type == GeoType.CAPSULE:
-        return True
-    if shape_type == GeoType.CYLINDER:
-        return True
-    if shape_type == GeoType.ELLIPSOID:
-        return True
-    if shape_type == GeoType.PLANE:
-        return True
-    if shape_type == GeoType.SPHERE:
-        return True
-    if shape_type == GeoType.CONE:
-        return True
-    if shape_type == GeoType.MESH:
-        return True
-    if shape_type == GeoType.CONVEX_MESH:
-        return True
-    if shape_type == GeoType.HFIELD:
-        return True
-    if shape_type == GeoType.GAUSSIAN:
-        return True
-    return False
-
-
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""BVH leaf entry of an empty variant row in ``Model._bvh_shape_active_leaves``; ray queries skip it."""
+"""Shape index of a shape BVH entry that ray queries skip: a shape outside the query or an inactive variant row."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
-    bvh_shape_leaves: wp.array[wp.uint32],
-    shape_variant_row: wp.array[wp.bool],
+    variant_entries: wp.array[wp.int32],
+    flags_mask: wp.int32,
+    bvh_shape_enabled: wp.array[wp.uint32],
+    shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
-    shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
-    out_shape_enabled: wp.array[wp.uint32],
+    query_shapes: wp.array[wp.uint32],
 ):
-    """Copy the BVH leaf shapes, replacing variant rows that :func:`compute_enabled_shapes` would
-    exclude now, such as empty or fully transparent rows, by :data:`BVH_SHAPE_INACTIVE`."""
-    tid = wp.tid()
-    shape = bvh_shape_leaves[tid]
+    """Mark the BVH entries of a query's variant rows that are empty, or hold a shape with none of ``flags_mask``
+    if it is nonzero, by :data:`BVH_SHAPE_INACTIVE`, and restore the others."""
+    entry = variant_entries[wp.tid()]
+    shape = bvh_shape_enabled[entry]
     s = wp.int32(shape)
-    active = True
-    if shape_variant_row[s]:
+    active = shape_variant_shape[s] >= 0
+    if active and flags_mask != 0:
         flags = shape_flags[s]
         if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
             flags = flags & ~_SHAPE_FLAG_VISIBLE
-        active = (flags & shape_flags_mask) != 0
-    out_shape_enabled[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
+        active = (flags & flags_mask) != 0
+    query_shapes[entry] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
 @wp.kernel(enable_backward=False)
 def compute_enabled_shapes(
-    shape_type: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
@@ -221,9 +194,6 @@ def compute_enabled_shapes(
         flags = flags & ~_SHAPE_FLAG_VISIBLE
 
     if not bool(flags & shape_flags_mask):
-        return
-
-    if not is_supported_shape_type(shape_type[tid]):
         return
 
     index = wp.atomic_add(out_shape_enabled_count, 0, 1)
