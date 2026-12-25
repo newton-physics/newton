@@ -2381,6 +2381,8 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
             if not particle_is_dynamic:
                 if thread_idx == 0:
                     particle_displacements[particle_index] = wp.vec3(0.0)
+                    particle_forces[particle_index] = wp.vec3(0.0)
+                    particle_hessians[particle_index] = wp.mat33(0.0)
                 return
 
         f = wp.vec3(0.0)
@@ -2627,6 +2629,8 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
             if wp.static(two_particles_per_warp):
                 if not particle_is_dynamic:
                     particle_displacements[particle_index] = wp.vec3(0.0)
+                    particle_forces[particle_index] = wp.vec3(0.0)
+                    particle_hessians[particle_index] = wp.mat33(0.0)
                     return
             dt_sqr_reciprocal = 1.0 / (dt * dt)
             if wp.static(use_cloth_tile):
@@ -2659,6 +2663,9 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
             elif world_residual and not wp.isfinite(det):
                 # A non-finite Hessian also skips the update; report it instead of dropping the particle.
                 record_world_residual(world_residual, particle_world[particle_index], wp.inf)
+            # Clear the consumed accumulators (see solve_elasticity).
+            particle_forces[particle_index] = wp.vec3(0.0)
+            particle_hessians[particle_index] = wp.mat33(0.0)
 
     return solve_elasticity_tile_kernel
 
@@ -3095,6 +3102,8 @@ def solve_elasticity(
 
     if vbd_particle_is_fixed(particle_flags[particle_index], mass[particle_index]):
         particle_displacements[particle_index] = wp.vec3(0.0)
+        particle_forces[particle_index] = wp.vec3(0.0)
+        particle_hessians[particle_index] = wp.mat33(0.0)
         return
 
     dt_sqr_reciprocal = 1.0 / (dt * dt)
@@ -3143,6 +3152,11 @@ def solve_elasticity(
     # fmt: on
     h = h + particle_hessians[particle_index]
     f = f + particle_forces[particle_index]
+    # Clear the consumed accumulators. The attachment, contact and spring kernels add only to particles of
+    # the active color and this kernel is their only reader, so the next iteration finds zeros without a
+    # separate zero-fill of both arrays.
+    particle_forces[particle_index] = wp.vec3(0.0)
+    particle_hessians[particle_index] = wp.mat33(0.0)
 
     det = wp.determinant(h)
     if abs(det) > 1e-8:
