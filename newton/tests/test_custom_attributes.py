@@ -3488,6 +3488,51 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loop_joint_resolver returned joint indices outside"):
             builder.collapse_fixed_joints()
 
+    def test_custom_attribute_defaults_match_warp_scalar_and_ndarray(self):
+        """Comparing Warp scalar defaults against 1-element ndarrays avoids DeprecationWarning."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertTrue(
+                ModelBuilder._custom_attribute_defaults_match(wp.float32(0.0), np.zeros(1, dtype=np.float32))
+            )
+            self.assertFalse(
+                ModelBuilder._custom_attribute_defaults_match(wp.float32(0.0), np.ones(1, dtype=np.float32))
+            )
+            self.assertTrue(ModelBuilder._custom_attribute_defaults_match(wp.int32(5), np.array([5], dtype=np.int32)))
+            self.assertFalse(ModelBuilder._custom_attribute_defaults_match(wp.int32(5), np.array([6], dtype=np.int32)))
+            self.assertTrue(
+                ModelBuilder._custom_attribute_defaults_match(
+                    wp.mat22(1.0, 2.0, 3.0, 4.0), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+                )
+            )
+            self.assertFalse(
+                ModelBuilder._custom_attribute_defaults_match(
+                    wp.mat22(1.0, 2.0, 3.0, 4.0), np.array([[1.0, 2.0], [3.0, 5.0]], dtype=np.float32)
+                )
+            )
+
+            target = ModelBuilder()
+            source = ModelBuilder()
+            target.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="scalar_default",
+                    frequency=AttributeFrequency.BODY,
+                    dtype=wp.float32,
+                    default=wp.float32(0.0),
+                    namespace="test",
+                )
+            )
+            source.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="scalar_default",
+                    frequency=AttributeFrequency.BODY,
+                    dtype=wp.float32,
+                    default=np.zeros(1, dtype=np.float32),
+                    namespace="test",
+                )
+            )
+            target.add_builder(source)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
