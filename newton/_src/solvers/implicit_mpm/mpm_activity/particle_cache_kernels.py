@@ -1,0 +1,612 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Device-side particle state, tile tables, allocators and transition kernels of the streaming particle cache.
+
+Everything here runs with fixed launch sizes and without host synchronization, so the cache update can be recorded
+in a CUDA graph with the rest of the physics step. Capacity problems set bits in a per-world error array that the
+host checks on request.
+"""
+
+import warp as wp
+
+TILE_OFFSET = wp.constant(16384)
+TILE_RANGE = wp.constant(32768)
+"""Tile coordinates are packed as ``(x + OFFSET) * RANGE + (y + OFFSET)``, which needs ``|coordinate| < OFFSET``."""
+EMPTY = wp.constant(-1)
+NO_TILE = wp.constant(1_000_000_000)
+"""Begin coordinate of an unused or reset tile window; no tile lies inside it."""
+ERROR_RECORDS = wp.constant(1)
+ERROR_TILES = wp.constant(2)
+ERROR_SLOTS = wp.constant(4)
+ERROR_SURFACE = wp.constant(8)
+
+FLAG_OUTGOING = wp.constant(0)
+FLAG_LAYER_CHANGES = wp.constant(1)
+FLAG_FRESH = wp.constant(2)
+FLAG_RESTORED = wp.constant(3)
+FLAG_RESET = wp.constant(4)
+FLAG_MOVED = wp.constant(5)
+
+
+@wp.struct
+class ParticleState:
+    q: wp.array[wp.vec3]
+    qd: wp.array[wp.vec3]
+    grad: wp.array[wp.mat33]
+    elastic: wp.array[wp.mat33]
+    plastic: wp.array[float]
+    stress: wp.array[wp.mat33]
+    transform: wp.array[wp.mat33]
+    mass: wp.array[float]
+    radius: wp.array[float]
+    flags: wp.array[int]
+
+
+@wp.func
+def surface_height(mesh: wp.uint64, x: float, y: float, ray_z: float, ray_length: float):
+    """Cast downward at world XY [m] and return whether the mesh was hit and its height [m]."""
+    query = wp.mesh_query_ray(mesh, wp.vec3(x, y, ray_z), wp.vec3(0.0, 0.0, -1.0), ray_length)
+    height = ray_z - query.t
+    return query.result, height
+
+
+@wp.func
+def copy_particle(source: ParticleState, i: int, target: ParticleState, j: int):
+    target.q[j] = source.q[i]
+    target.qd[j] = source.qd[i]
+    target.grad[j] = source.grad[i]
+    target.elastic[j] = source.elastic[i]
+    target.plastic[j] = source.plastic[i]
+    target.stress[j] = source.stress[i]
+    target.transform[j] = source.transform[i]
+    target.mass[j] = source.mass[i]
+    target.radius[j] = source.radius[i]
+    target.flags[j] = source.flags[i]
+
+
+@wp.func
+def save_particle(source: ParticleState, i: int, saved: ParticleState, j: int):
+    """Store a particle in a record. The arrays of properties that are not cached are empty."""
+    saved.q[j] = source.q[i]
+    saved.mass[j] = source.mass[i]
+    saved.radius[j] = source.radius[i]
+    saved.flags[j] = source.flags[i]
+    if saved.qd.shape[0] > 0:
+        saved.qd[j] = source.qd[i]
+    if saved.grad.shape[0] > 0:
+        saved.grad[j] = source.grad[i]
+    if saved.elastic.shape[0] > 0:
+        saved.elastic[j] = source.elastic[i]
+    if saved.plastic.shape[0] > 0:
+        saved.plastic[j] = source.plastic[i]
+    if saved.stress.shape[0] > 0:
+        saved.stress[j] = source.stress[i]
+    if saved.transform.shape[0] > 0:
+        saved.transform[j] = source.transform[i]
+
+
+@wp.func
+def restore_particle(saved: ParticleState, j: int, target: ParticleState, i: int, initial_plastic: float):
+    """Load a particle from a record. Properties that are not cached get the default material state."""
+    target.q[i] = saved.q[j]
+    target.mass[i] = saved.mass[j]
+    target.radius[i] = saved.radius[j]
+    target.flags[i] = saved.flags[j]
+    target.qd[i] = wp.vec3(0.0)
+    target.grad[i] = wp.mat33(0.0)
+    target.elastic[i] = wp.identity(n=3, dtype=float)
+    target.plastic[i] = initial_plastic
+    target.stress[i] = wp.mat33(0.0)
+    target.transform[i] = wp.identity(n=3, dtype=float)
+    if saved.qd.shape[0] > 0:
+        target.qd[i] = saved.qd[j]
+    if saved.grad.shape[0] > 0:
+        target.grad[i] = saved.grad[j]
+    if saved.elastic.shape[0] > 0:
+        target.elastic[i] = saved.elastic[j]
+    if saved.plastic.shape[0] > 0:
+        target.plastic[i] = saved.plastic[j]
+    if saved.stress.shape[0] > 0:
+        target.stress[i] = saved.stress[j]
+    if saved.transform.shape[0] > 0:
+        target.transform[i] = saved.transform[j]
+
+
+@wp.kernel(enable_backward=False)
+def plan_transitions(
+    live: ParticleState,
+    frozen: ParticleState,
+    worlds: wp.array[int],
+    centers: wp.array2d[wp.vec2],
+    reset: wp.array[int],
+    size: wp.vec2,
+    origins: wp.array[wp.vec3],
+    tile_begins: wp.array2d[wp.vec2i],
+    tile_shape: wp.vec2i,
+    tile_size: float,
+    layers: wp.array[int],
+    next_layers: wp.array[int],
+    outgoing_ids: wp.array[int],
+    outgoing_tiles: wp.array[wp.vec2i],
+    counts: wp.array[int],
+    slot_indices: wp.array[int],
+    slot_free: wp.array[int],
+):
+    """Classify particles without mutating physics; collect departing slots for capacity checks."""
+    i = wp.tid()
+    world = worlds[i]
+    layer = layers[i]
+    new_layer = int(0)
+    if reset[world] != 0:
+        slot_free[slot_indices[i]] = i
+    elif layer != 0:
+        p = live.q[i]
+        if layer == 2:
+            p = frozen.q[i]
+        relative = (p - origins[world]) / tile_size
+        tile = wp.vec2i(int(wp.floor(relative[0])), int(wp.floor(relative[1])))
+        for region in range(centers.shape[1]):
+            delta = wp.vec2(p[0], p[1]) - centers[world, region]
+            begin = tile_begins[world, region]
+            if (
+                tile[0] >= begin[0]
+                and tile[0] < begin[0] + tile_shape[0]
+                and tile[1] >= begin[1]
+                and tile[1] < begin[1] + tile_shape[1]
+            ):
+                if new_layer == 0:
+                    new_layer = 2
+                if wp.abs(delta[0]) < size[0] * 0.5 and wp.abs(delta[1]) < size[1] * 0.5:
+                    new_layer = 1
+        if new_layer == 0:
+            index = wp.atomic_add(counts, 0, 1)
+            outgoing_ids[index] = i
+            outgoing_tiles[index] = tile
+    next_layers[i] = new_layer
+    if layer != new_layer:
+        wp.atomic_add(counts, 1, 1)
+
+
+@wp.kernel(enable_backward=False)
+def apply_transitions(
+    live: ParticleState,
+    frozen: ParticleState,
+    inactive_position: wp.vec3,
+    masses: wp.array[float],
+    layers: wp.array[int],
+    next_layers: wp.array[int],
+    dynamic: wp.array[int],
+    anchors: wp.array[wp.vec3],
+    inv_mass: wp.array[float],
+):
+    """Freeze the original state before imposing kinematics; thaw from that original state."""
+    i = wp.tid()
+    old, new = layers[i], next_layers[i]
+    if old == 2:
+        copy_particle(frozen, i, live, i)
+    if old == 1 and new == 2:
+        copy_particle(live, i, frozen, i)
+    if new == 0:
+        live.q[i] = inactive_position
+        live.flags[i] = 0
+        live.mass[i] = 0.0
+        live.qd[i] = wp.vec3(0.0)
+        live.grad[i] = wp.mat33(0.0)
+    elif new == 2:
+        live.mass[i] = 0.0
+        live.qd[i] = wp.vec3(0.0)
+        live.grad[i] = wp.mat33(0.0)
+    anchors[i] = live.q[i]
+    layers[i] = new
+    dynamic[i] = int(new == 1)
+    inv_mass[i] = 0.0
+    if new == 1:
+        live.mass[i] = masses[i]
+        inv_mass[i] = 1.0 / live.mass[i]
+
+
+@wp.func
+def finish_loading(
+    live: ParticleState,
+    frozen: ParticleState,
+    i: int,
+    centers: wp.array2d[wp.vec2],
+    world: int,
+    size: wp.vec2,
+    layers: wp.array[int],
+    dynamic: wp.array[int],
+    anchors: wp.array[wp.vec3],
+    inv_mass: wp.array[float],
+    forces: wp.array[wp.vec3],
+):
+    copy_particle(live, i, frozen, i)
+    if forces:
+        forces[i] = wp.vec3(0.0)
+    p = live.q[i]
+    is_dynamic = bool(False)
+    for region in range(centers.shape[1]):
+        center = centers[world, region]
+        if wp.abs(p[0] - center[0]) < 0.5 * size[0] and wp.abs(p[1] - center[1]) < 0.5 * size[1]:
+            is_dynamic = True
+    dynamic[i] = int(is_dynamic)
+    layers[i] = wp.where(is_dynamic, 1, 2)
+    anchors[i] = p
+    inv_mass[i] = 0.0
+    if is_dynamic:
+        inv_mass[i] = 1.0 / live.mass[i]
+    else:
+        live.mass[i] = 0.0
+        live.qd[i] = wp.vec3(0.0)
+        live.grad[i] = wp.mat33(0.0)
+
+
+@wp.func
+def pack_tile(tx: int, ty: int) -> int:
+    return (tx + TILE_OFFSET) * TILE_RANGE + (ty + TILE_OFFSET)
+
+
+@wp.func
+def tile_hash(key: int, capacity: int) -> int:
+    h = wp.uint32(key) * wp.uint32(-1640531535)
+    return int(h >> wp.uint32(7)) & (capacity - 1)
+
+
+@wp.func
+def find_or_insert(keys: wp.array2d[int], visited_count: wp.array[int], world: int, key: int):
+    """Return ``(entry, inserted)`` for a tile of one world; ``entry`` is -1 when the table is full."""
+    capacity = keys.shape[1]
+    start = tile_hash(key, capacity)
+    entry = int(-1)
+    inserted = int(0)
+    for n in range(capacity):
+        idx = (start + n) & (capacity - 1)
+        old = wp.atomic_cas(keys, world, idx, EMPTY, key)
+        if old == EMPTY:
+            wp.atomic_add(visited_count, world, 1)
+            entry = idx
+            inserted = 1
+            break
+        if old == key:
+            entry = idx
+            break
+    return entry, inserted
+
+
+@wp.func
+def alloc_record(
+    bump: wp.array[int], free_count: wp.array[int], free_stack: wp.array[int], world: int, capacity: int
+) -> int:
+    """Pop a recycled record of this world, else take the next never-used one; -1 when the pool is exhausted."""
+    top = wp.atomic_add(free_count, world, -1) - 1
+    if top >= 0:
+        return free_stack[world * capacity + top]
+    wp.atomic_add(free_count, world, 1)
+    b = wp.atomic_add(bump, world, 1)
+    if b < capacity:
+        return world * capacity + b
+    wp.atomic_add(bump, world, -1)
+    return -1
+
+
+@wp.func
+def reserve_slots(free_count: wp.array[int], world: int, count: int) -> int:
+    """Reserve a whole tile or a single record. The stack is only popped in this launch."""
+    base = wp.atomic_add(free_count, world, -count) - count
+    if base < 0:
+        wp.atomic_add(free_count, world, count)
+        return -1
+    return base
+
+
+@wp.func
+def inside_window(tile: wp.vec2i, begin: wp.vec2i, shape: wp.vec2i) -> bool:
+    return (
+        tile[0] >= begin[0] and tile[0] < begin[0] + shape[0] and tile[1] >= begin[1] and tile[1] < begin[1] + shape[1]
+    )
+
+
+@wp.kernel(enable_backward=False)
+def compute_tile_begins(
+    tracked_body_counts: wp.array[int],
+    body_q: wp.array[wp.transform],
+    tracked_bodies: wp.array2d[int],
+    origins: wp.array[wp.vec3],
+    tile_size: float,
+    shape: wp.vec2i,
+    lower: wp.array[wp.vec2i],
+    upper: wp.array[wp.vec2i],
+    centers: wp.array2d[wp.vec2],
+    prev_begins: wp.array2d[wp.vec2i],
+    begins: wp.array2d[wp.vec2i],
+    flags: wp.array[int],
+):
+    """Quantize the lower corner once, relative to the world's origin, including for odd tile counts."""
+    w, r = wp.tid()
+    if r < tracked_body_counts[w]:
+        o = origins[w]
+        p = (wp.transform_get_translation(body_q[tracked_bodies[w, r]]) - o) / tile_size
+        half = wp.vec2(float(shape[0]), float(shape[1])) * 0.5
+        bx = wp.clamp(int(wp.floor(p[0] - half[0] + 0.5)), lower[w][0], upper[w][0])
+        by = wp.clamp(int(wp.floor(p[1] - half[1] + 0.5)), lower[w][1], upper[w][1])
+        begins[w, r] = wp.vec2i(bx, by)
+        centers[w, r] = wp.vec2(o[0], o[1]) + (wp.vec2(float(bx), float(by)) + half) * tile_size
+    else:
+        begins[w, r] = wp.vec2i(NO_TILE, NO_TILE)
+        centers[w, r] = wp.vec2(1.0e20)
+    if not (begins[w, r] == prev_begins[w, r]):
+        wp.atomic_add(flags, FLAG_MOVED, 1)
+
+
+@wp.kernel(enable_backward=False)
+def reset_worlds(
+    reset: wp.array[int],
+    record_bump: wp.array[int],
+    record_free_count: wp.array[int],
+    slot_capacity: int,
+    slot_free_count: wp.array[int],
+    visited_count: wp.array[int],
+    errors: wp.array[int],
+    prev_begins: wp.array2d[wp.vec2i],
+    flags: wp.array[int],
+):
+    """Forget the history of reset worlds in constant time: no pool is refilled."""
+    w = wp.tid()
+    if reset[w] != 0:
+        record_bump[w] = 0
+        record_free_count[w] = 0
+        slot_free_count[w] = slot_capacity
+        visited_count[w] = 0
+        errors[w] = 0
+        flags[FLAG_RESET] = 1
+        for r in range(prev_begins.shape[1]):
+            prev_begins[w, r] = wp.vec2i(NO_TILE, NO_TILE)
+
+
+@wp.kernel(enable_backward=False)
+def clear_tile_tables(
+    reset: wp.array[int],
+    keys: wp.array2d[int],
+    heads: wp.array2d[int],
+    loaded_once: wp.array2d[int],
+):
+    w, j = wp.tid()
+    if reset[w] != 0:
+        keys[w, j] = EMPTY
+        heads[w, j] = EMPTY
+        loaded_once[w, j] = 0
+
+
+@wp.kernel(enable_backward=False)
+def save_outgoing(
+    live: ParticleState,
+    frozen: ParticleState,
+    layers: wp.array[int],
+    next_layers: wp.array[int],
+    worlds: wp.array[int],
+    outgoing_ids: wp.array[int],
+    outgoing_tiles: wp.array[wp.vec2i],
+    flags: wp.array[int],
+    saved: ParticleState,
+    record_capacity: int,
+    record_bump: wp.array[int],
+    record_free_count: wp.array[int],
+    record_free: wp.array[int],
+    record_next: wp.array[int],
+    keys: wp.array2d[int],
+    heads: wp.array2d[int],
+    visited_count: wp.array[int],
+    max_visited: int,
+    slot_capacity: int,
+    slot_free_count: wp.array[int],
+    slot_free: wp.array[int],
+    errors: wp.array[int],
+):
+    """Move each departing particle into a record of its tile's list and free its simulation slot.
+
+    No simulation slot is taken in this launch, so freeing them here is safe.
+    """
+    k = wp.tid()
+    if k >= flags[FLAG_OUTGOING]:
+        return
+    slot = outgoing_ids[k]
+    w = worlds[slot]
+    tile = outgoing_tiles[k]
+    # The tile is found before a record is taken, so that a failure never has a record to hand back while
+    # other threads of this launch take records.
+    entry = int(-1)
+    if wp.abs(tile[0]) < TILE_OFFSET and wp.abs(tile[1]) < TILE_OFFSET:
+        entry, _inserted = find_or_insert(keys, visited_count, w, pack_tile(tile[0], tile[1]))
+    if entry < 0 or wp.atomic_add(visited_count, w, 0) > max_visited:
+        wp.atomic_or(errors, w, ERROR_TILES)
+        next_layers[slot] = layers[slot]
+        return
+    record = alloc_record(record_bump, record_free_count, record_free, w, record_capacity)
+    if record < 0:
+        wp.atomic_or(errors, w, ERROR_RECORDS)
+        next_layers[slot] = layers[slot]
+        return
+    if layers[slot] == 2:
+        save_particle(frozen, slot, saved, record)
+    else:
+        save_particle(live, slot, saved, record)
+    record_next[record] = wp.atomic_exch(heads, w, entry, record)
+    top = wp.atomic_add(slot_free_count, w, 1)
+    slot_free[w * slot_capacity + top] = slot
+
+
+@wp.kernel(enable_backward=False)
+def restore_entering_tiles(
+    tracked_body_counts: wp.array[int],
+    begins: wp.array2d[wp.vec2i],
+    prev_begins: wp.array2d[wp.vec2i],
+    shape: wp.vec2i,
+    saved: ParticleState,
+    initial_plastic: wp.array[float],
+    masses: wp.array[float],
+    live: ParticleState,
+    frozen: ParticleState,
+    keys: wp.array2d[int],
+    heads: wp.array2d[int],
+    loaded_once: wp.array2d[int],
+    visited_count: wp.array[int],
+    max_visited: int,
+    record_capacity: int,
+    record_free_count: wp.array[int],
+    record_free: wp.array[int],
+    record_next: wp.array[int],
+    slot_capacity: int,
+    template_count: int,
+    slot_free_count: wp.array[int],
+    slot_free: wp.array[int],
+    centers: wp.array2d[wp.vec2],
+    size: wp.vec2,
+    layers: wp.array[int],
+    dynamic: wp.array[int],
+    anchors: wp.array[wp.vec3],
+    inv_mass: wp.array[float],
+    forces: wp.array[wp.vec3],
+    fresh: wp.array[wp.vec4i],
+    flags: wp.array[int],
+    errors: wp.array[int],
+):
+    """Restore the saved particles of each tile that entered a window, or queue a never-visited tile."""
+    tid = wp.tid()
+    tiles_per_window = shape[0] * shape[1]
+    regions = begins.shape[1]
+    w = tid // (regions * tiles_per_window)
+    r = (tid // tiles_per_window) % regions
+    t = tid % tiles_per_window
+    if r >= tracked_body_counts[w] or (wp.atomic_or(errors, w, 0) & ~ERROR_SLOTS) != 0:
+        return
+    begin = begins[w, r]
+    tile = wp.vec2i(begin[0] + t // shape[1], begin[1] + t % shape[1])
+    # A tile covered by several windows is handled once, by the first window that holds it.
+    for other in range(r):
+        if inside_window(tile, begins[w, other], shape):
+            return
+    # A tile that was already inside a window of the previous update is not entering.
+    for other in range(regions):
+        if inside_window(tile, prev_begins[w, other], shape):
+            return
+    entry, _inserted = find_or_insert(keys, visited_count, w, pack_tile(tile[0], tile[1]))
+    if entry < 0 or wp.atomic_add(visited_count, w, 0) > max_visited:
+        wp.atomic_or(errors, w, ERROR_TILES)
+        return
+    # A tile can hold saved particles pushed there before it was ever loaded. It still needs its untouched
+    # material, so "has saved particles" and "has been loaded" are tracked separately.
+    if loaded_once[w, entry] == 0:
+        base = reserve_slots(slot_free_count, w, template_count)
+        if base < 0:
+            wp.atomic_or(errors, w, ERROR_SLOTS)
+            return
+        loaded_once[w, entry] = 1
+        index = wp.atomic_add(flags, FLAG_FRESH, 1)
+        fresh[index] = wp.vec4i(w, tile[0], tile[1], w * slot_capacity + base)
+    record = heads[w, entry]
+    while record >= 0:
+        base = reserve_slots(slot_free_count, w, 1)
+        if base < 0:
+            wp.atomic_or(errors, w, ERROR_SLOTS)
+            break
+        slot = slot_free[w * slot_capacity + base]
+        following = record_next[record]
+        restore_particle(saved, record, live, slot, initial_plastic[slot])
+        live.mass[slot] = masses[slot]
+        finish_loading(live, frozen, slot, centers, w, size, layers, dynamic, anchors, inv_mass, forces)
+        top = wp.atomic_add(record_free_count, w, 1)
+        record_free[w * record_capacity + top] = record
+        wp.atomic_add(flags, FLAG_RESTORED, 1)
+        record = following
+    heads[w, entry] = record
+
+
+@wp.kernel(enable_backward=False)
+def generate_fresh_tiles(
+    fresh: wp.array[wp.vec4i],
+    flags: wp.array[int],
+    template_q: wp.array[wp.vec3],
+    template_elastic: wp.array[wp.mat33],
+    template_transform: wp.array[wp.mat33],
+    template_stress: wp.array[wp.mat33],
+    template_plastic: wp.array[float],
+    template_count: int,
+    tile_size: float,
+    origins: wp.array[wp.vec3],
+    meshes: wp.array[wp.uint64],
+    ray_z: float,
+    ray_length: float,
+    masses: wp.array[float],
+    radius: float,
+    live: ParticleState,
+    frozen: ParticleState,
+    centers: wp.array2d[wp.vec2],
+    size: wp.vec2,
+    layers: wp.array[int],
+    dynamic: wp.array[int],
+    anchors: wp.array[wp.vec3],
+    inv_mass: wp.array[float],
+    forces: wp.array[wp.vec3],
+    slot_free: wp.array[int],
+    errors: wp.array[int],
+):
+    """Generate the undeformed template particles of each never-visited tile on its world's surface mesh."""
+    k = wp.tid()
+    f = k // template_count
+    if f >= flags[FLAG_FRESH]:
+        return
+    j = k % template_count
+    request = fresh[f]
+    w = request[0]
+    tile = wp.vec2i(request[1], request[2])
+    # all worlds share one settled template
+    entry = j
+    p = template_q[entry]
+    # Alternating tiles are mirrored, so that neighbors meet with matching states at their shared walls.
+    dx = wp.where(tile[0] % 2 == 0, 1.0, -1.0)
+    dy = wp.where(tile[1] % 2 == 0, 1.0, -1.0)
+    mirror = wp.diag(wp.vec3(dx, dy, 1.0))
+    p = wp.vec3(wp.where(dx < 0.0, tile_size - p[0], p[0]), wp.where(dy < 0.0, tile_size - p[1], p[1]), p[2])
+    x = origins[w][0] + float(tile[0]) * tile_size + p[0]
+    y = origins[w][1] + float(tile[1]) * tile_size + p[1]
+    hit, height = surface_height(meshes[w], x, y, ray_z, ray_length)
+    if not hit:
+        wp.atomic_or(errors, w, ERROR_SURFACE)
+        return
+    i = slot_free[request[3] + j]
+    live.q[i] = wp.vec3(x, y, height + p[2])
+    live.qd[i] = wp.vec3(0.0)
+    live.grad[i] = wp.mat33(0.0)
+    live.elastic[i] = mirror * template_elastic[entry] * mirror
+    live.plastic[i] = template_plastic[entry]
+    live.stress[i] = mirror * template_stress[entry] * mirror
+    live.transform[i] = mirror * template_transform[entry] * mirror
+    live.mass[i] = masses[i]
+    live.radius[i] = radius
+    live.flags[i] = 1
+    finish_loading(live, frozen, i, centers, w, size, layers, dynamic, anchors, inv_mass, forces)
+
+
+@wp.kernel(enable_backward=False)
+def finalize_update(
+    flags: wp.array[int],
+    begins: wp.array2d[wp.vec2i],
+    prev_begins: wp.array2d[wp.vec2i],
+    errors: wp.array[int],
+    revision: wp.array[int],
+):
+    """Remember this update's windows and publish whether a window moved or any particle changed state."""
+    w, r = wp.tid()
+    # Retry pending loads when slots become available. Already loaded tiles cannot emit twice.
+    prev_begins[w, r] = wp.where((errors[w] & ERROR_SLOTS) != 0, wp.vec2i(NO_TILE, NO_TILE), begins[w, r])
+    if w == 0 and r == 0:
+        total = (
+            flags[FLAG_OUTGOING]
+            + flags[FLAG_LAYER_CHANGES]
+            + flags[FLAG_FRESH]
+            + flags[FLAG_RESTORED]
+            + flags[FLAG_RESET]
+            + flags[FLAG_MOVED]
+        )
+        if total > 0:
+            revision[0] = revision[0] + 1
