@@ -7,5 +7,6 @@
 """
 
 from .sleeping import ParticleSleeping
+from .streaming import ParticleStreaming
 
-__all__ = ["ParticleSleeping"]
+__all__ = ["ParticleSleeping", "ParticleStreaming"]
