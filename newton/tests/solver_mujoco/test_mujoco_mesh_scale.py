@@ -132,7 +132,8 @@ class TestSolverMuJoCoMirroredMeshScale(unittest.TestCase):
                 self.assertEqual(solver.mj_model.nsite, 1)
                 self.assertGreater(float(solver.mj_model.site_size[0][0]), 0.0)
 
-    @requires("pxr.Usd", "newton_usd_schemas")
+    @requires("pxr.Usd")
+    @requires("newton_usd_schemas")
     def test_usd_negative_scale_mesh_exports_outward(self):
         """Export negatively scaled USD collision meshes with outward winding and step them."""
         usd_source = """#usda 1.0
