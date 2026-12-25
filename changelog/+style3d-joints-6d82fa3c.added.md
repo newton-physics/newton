@@ -1,0 +1,1 @@
+Add joint constraints, limits, drives, and armature to the affine body modes of `SolverStyle3D`. Use `Config.joint_stiffness_ratio` to tune structural and limit penalties and `Config.augmented_lagrangian_rho_scale` to tune augmented Lagrangian updates for joints and affine rigidity.

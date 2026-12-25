@@ -19,11 +19,12 @@ robotics and simulation research, built on `NVIDIA Warp
 
 Newton is an umbrella project that brings many physics solvers together:
 `MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`__, Disney
-Research's Kamino, Skild AI's Steel, VBD, implicit MPM, Style3D's cloth solver,
-Featherstone, XPBD, and more. All of them simulate the same scene description,
-so you can pick the solver that fits your problem, switch between solvers that
-support your scene with little extra setup, or couple several solvers in one simulation, for example
-a MuJoCo robot arm handling a VBD cable or rigid boxes falling into MPM sand.
+Research's Kamino, Skild AI's Steel, VBD, implicit MPM, Style3D's solver for
+cloth and articulated rigid bodies, Featherstone, XPBD, and more. All of them
+simulate the same scene description, so you can pick the solver that fits your
+problem, switch between solvers that support your scene with little extra setup,
+or couple several solvers in one simulation, for example a MuJoCo robot arm
+handling a VBD cable or rigid boxes falling into MPM sand.
 
 Around the solvers, Newton provides a modular toolbox of the components you
 need to write a high-performance, accurate simulator: common
