@@ -24,6 +24,7 @@ from newton._src.geometry.soft_contacts_sdf import (
 )
 from newton._src.solvers.vbd.rigid_vbd_kernels import compute_body_particle_contact_forces
 from newton.solvers.experimental.coupled import SolverCoupled
+from newton.tests.test_differentiable_contacts import _soft_contact_gap_kernel
 from newton.tests.unittest_utils import (
     StdOutCapture,
     add_function_test,
@@ -458,7 +459,7 @@ def test_large_heightfield_task_contacts(test, device):
         pipeline.collide(state, contacts)
     test.assertNotIn(soft_contacts_heightfield.find_heightfield_task_contacts, [launch[0] for launch in tape.launches])
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
-    counts, offsets, _winners = contacts._soft_heightfield_work
+    counts, offsets, *_ = contacts._soft_heightfield_work
     np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))
     np.testing.assert_array_equal(offsets.numpy(), (0, 4, 4, 4, 8))
     if device.is_cuda:
@@ -483,12 +484,27 @@ def test_large_heightfield_task_contacts(test, device):
         pipeline.collide(state, contacts)
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
 
-    # Differentiable pipelines still use the serial heightfield scan.
+    # Differentiable pipelines run the same scans off the tape, so a backward pass leaves the records alone.
     grad_model = builder.finalize(device=device, requires_grad=True)
     grad_pipeline = newton.CollisionPipeline(
         grad_model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.05
     )
-    test.assertIsNone(grad_pipeline.contacts()._soft_heightfield_work)
+    grad_state, grad_contacts = grad_model.state(), grad_pipeline.contacts()
+    with wp.Tape() as tape:
+        grad_pipeline.collide(grad_state, grad_contacts)
+    tape.backward(grads={grad_contacts.soft_contact_body_pos: wp.ones_like(grad_contacts.soft_contact_body_pos)})
+    counts, *_ = grad_contacts._soft_heightfield_work
+    np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))
+    np.testing.assert_allclose(records(grad_contacts), expected, atol=1.0e-6)
+    if device.is_cuda and wp.is_conditional_graph_supported():
+        # Conditional bodies cannot allocate, so the scan must use its preallocated storage.
+        enabled = wp.ones(1, dtype=wp.int32, device=device)
+        for p, s, c in ((pipeline, state, contacts), (grad_pipeline, grad_state, grad_contacts)):
+            with wp.ScopedCapture(device=device) as capture:
+                wp.capture_if(enabled, on_true=p.collide, state=s, contacts=c)
+            c.soft_contact_count.zero_()
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(records(c), expected, atol=1.0e-6)
 
 
 def test_particle_gradient_after_pipeline_reuse(test, device):
@@ -515,6 +531,71 @@ def test_particle_gradient_after_pipeline_reuse(test, device):
         gradients.append(state.particle_q.grad.numpy().copy())
     test.assertGreater(float(np.linalg.norm(gradients[0])), 0.5)
     np.testing.assert_allclose(gradients[1], gradients[0], atol=1.0e-6)
+
+
+def test_full_surface_contacts_after_pipeline_reuse(test, device):
+    """Match non-differentiable edge and face contacts and keep their gap gradients after a later collision."""
+    builder = newton.ModelBuilder()
+    body = builder.add_body()
+    builder.add_shape_sphere(body=body, radius=1.0)
+    # Beside its long axis, the approximate ellipsoid distance is far too small beyond the tip.
+    # Only the bounding-box cull rejects this shape, which shows that the cull runs.
+    builder.add_shape_ellipsoid(
+        body=body, xform=wp.transform(wp.vec3(2.55, 0.1, 0.0), wp.quat_identity()), rx=1.0, ry=0.1, rz=0.1
+    )
+    for point in ((1.05, -0.8, 0.0), (1.05, 0.8, 0.0), (1.05, -0.8, -0.4), (1.05, 0.8, -0.4), (1.05, 0.0, 0.8)):
+        builder.add_particle(pos=wp.vec3(*point), vel=wp.vec3(), mass=1.0, radius=0.0)
+    builder.add_edge(-1, -1, 0, 1)
+    builder.add_triangle(2, 3, 4)
+    records = []
+    for requires_grad in (False, True):
+        model = builder.finalize(device=device, requires_grad=requires_grad)
+        pipeline = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True, soft_contact_gap=0.2)
+        state, later_state = model.state(), model.state()
+        later_state.body_q.assign(np.array(((10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),), dtype=np.float32))
+        contacts = pipeline.contacts()
+        loss = wp.zeros(1, dtype=float, device=device, requires_grad=requires_grad)
+        # Bounds left over from this call would cull both contacts of the next one.
+        pipeline.collide(later_state, pipeline.contacts())
+        with wp.Tape() as tape:
+            pipeline.collide(state, contacts)
+            pipeline.collide(later_state, pipeline.contacts())
+            wp.launch(
+                _soft_contact_gap_kernel,
+                dim=contacts.soft_contact_max,
+                inputs=[
+                    contacts.soft_contact_count,
+                    contacts.soft_contact_indices,
+                    contacts.soft_contact_barycentric,
+                    contacts.soft_contact_shape,
+                    contacts.soft_contact_body_pos,
+                    contacts.soft_contact_normal,
+                    state.particle_q,
+                    model.shape_body,
+                    state.body_q,
+                ],
+                outputs=[loss],
+                device=device,
+            )
+        if requires_grad:
+            tape.backward(loss)
+        count = int(contacts.soft_contact_count.numpy()[0])
+        test.assertEqual(count, 2)
+        records.append(
+            (
+                contacts.soft_contact_tids.numpy(),
+                contacts.soft_contact_shape.numpy()[:count],
+                contacts.soft_contact_indices.numpy()[:count],
+                contacts.soft_contact_barycentric.numpy()[:count],
+                contacts.soft_contact_body_pos.numpy()[:count],
+                contacts.soft_contact_normal.numpy()[:count],
+            )
+        )
+    for expected, actual in zip(*records, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1.0e-6)
+    # The gap gradient of each vertex is its barycentric weight times the contact normal.
+    expected = np.array(((1 / 2, 0.0, 0.0),) * 2 + ((1 / 3, 0.0, 0.0),) * 3)
+    np.testing.assert_allclose(state.particle_q.grad.numpy(), expected, atol=5.0e-3)
 
 
 def test_finite_plane_penetrating_face(test, device):
@@ -2246,6 +2327,7 @@ for device in get_test_devices():
         test_soft_contact_accumulation_thread_counts,
         test_soft_contact_workspace_storage,
         test_particle_gradient_after_pipeline_reuse,
+        test_full_surface_contacts_after_pipeline_reuse,
         test_finite_plane_penetrating_face,
         test_cloth_under_finite_plane_shelf,
         test_cloth_settles_on_heightfield_stairs,
