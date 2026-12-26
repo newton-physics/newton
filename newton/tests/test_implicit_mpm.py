@@ -65,7 +65,7 @@ def test_sparse_contact_preserves_first_interpolation(test, device):
         SolverImplicitMPM.register_custom_attributes(builder)
         for xyz in list(product((0, 1), repeat=3))[:7]:
             builder.add_particle(tuple(0.025 + 0.1 * x for x in xyz), (0.0, 0.0, 0.0), 0.01, radius=0.01)
-        builder.add_ground_plane(height=0.05)
+        builder.add_ground_plane(height=0.1)
         model = builder.finalize(device=device)
         config = _make_mpm_config(grid_type="sparse")
         config.separate_worlds = False
@@ -3870,6 +3870,29 @@ def test_sparse_grid_node_planes_align_with_dense(test, device):
                 sparse_unique = {tuple(np.round(p).astype(int)) for p in sparse_nodes}
                 dense_unique = {tuple(np.round(p).astype(int)) for p in dense_nodes}
                 test.assertTrue(sparse_unique.issubset(dense_unique))
+
+        with test.subTest(case="single_rebuildable"):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverImplicitMPM.register_custom_attributes(builder)
+            builder.add_particle(pos=(0.025, 0.025, 0.025), vel=(2.0, 0.0, 0.0), mass=1.0, radius=0.01)
+            model = builder.finalize(device=device)
+            state = model.state()
+            solver = SolverImplicitMPM(
+                model,
+                SolverImplicitMPM.Config(
+                    voxel_size=voxel_size,
+                    grid_type="sparse",
+                    grid_padding=0,
+                    max_active_cell_count=64,
+                ),
+            )
+            for _ in range(3):
+                solver.step(state, state, None, None, 0.05)
+                grid = solver._scratchpad.grid
+                n_nodes = grid.vertex_grid.get_active_stats().voxel_count
+                test.assertGreater(n_nodes, 0)
+                nodes = fem.make_polynomial_space(grid, degree=1).node_positions().numpy()[:n_nodes] / voxel_size
+                np.testing.assert_allclose(nodes, np.round(nodes), atol=1.0e-5)
 
         # GIMP overlap across a whole-voxel cell face (x = 1.0) should match dense and sparse.
         with test.subTest(case="gimp_whole_voxel_face"):
