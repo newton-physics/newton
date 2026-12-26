@@ -9541,6 +9541,18 @@ class ModelBuilder:
                 continue
 
             child = joint["child"]
+            if any(joint["qd"]):
+                # Shift the authored joint velocity to the merged COM; parent terms cancel.
+                joint_rotation = wp.transform_get_rotation(wp.transform(*joint["q"]))
+                child_rotation = wp.transform_get_rotation(joint["child_xform"])
+                com_offset = wp.quat_rotate(
+                    joint_rotation * wp.quat_inverse(child_rotation),
+                    body_data[child]["com"] - axis_to_vec3(self.body_com[child]),
+                )
+                linear_velocity = wp.vec3(*joint["qd"][:3]) + wp.cross(wp.vec3(*joint["qd"][3:]), com_offset)
+                joint["qd"] = [*linear_velocity, *joint["qd"][3:]]
+                continue
+
             child_qd = body_data[child]["qd"]
             linear_velocity = wp.spatial_top(child_qd)
             angular_velocity = wp.spatial_bottom(child_qd)
