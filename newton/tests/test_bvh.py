@@ -61,7 +61,11 @@ class TestModelBvh(unittest.TestCase):
         state = model.state()
 
         self.assertIsNotNone(model.bvh_shapes)
-        model.bvh_refit_shapes(state)
+        with mock.patch.object(wp, "copy", wraps=wp.copy) as copy_mock:
+            model.bvh_refit_shapes(state)
+        # Without variant rows there is no mask to maintain on refit.
+        self.assertEqual(model._bvh_shape_active_leaves.ptr, model.bvh_shape_enabled.ptr)
+        copy_mock.assert_not_called()
 
         particle_model = self._build_single_particle_scene()
         particle_state = particle_model.state()
