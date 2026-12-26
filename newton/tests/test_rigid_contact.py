@@ -951,9 +951,9 @@ def test_penalty_bounce_gradient(test, device):
 
 
 def test_penalty_damper_of_recovery_contact(test, device):
-    """A recovery contact of a thin mesh bounds the elastic force but keeps the full damper.
+    """A recovery contact of a thin mesh bounds the elastic force but keeps the full damper at any speed.
 
-    This guards behavior from before the damper of other contacts was bounded.
+    The damper of an ordinary contact sees at most the speed that covers the 1 mm penetration in one step.
     """
     model = _make_penalty_friction_model(device)
     pipeline = newton.CollisionPipeline(model)
@@ -964,30 +964,34 @@ def test_penalty_damper_of_recovery_contact(test, device):
     row.relative_translation = wp.vec3(*state.body_q.numpy()[0, :3])
     row.thickness, row.initial_depth = 1.0e-3, 1.0e-3
     row.rotation0 = row.rotation1 = wp.quat_identity()
-    recovery = allocate_mesh_recovery(1, device)
-    recovery.keys.fill_(1)  # the ground plane is shape 0 and the sphere shape 1
-    recovery.active_slots.fill_(1)
-    recovery.generation.assign(contacts.contact_generation)
-    recovery.contacts.fill_(row)
+    recovery, other_pair = (allocate_mesh_recovery(1, device) for _ in range(2))
+    for data, key in ((recovery, 1), (other_pair, 2)):  # the ground plane is shape 0 and the sphere shape 1
+        data.keys.fill_(key)
+        data.active_slots.fill_(1)
+        data.generation.assign(contacts.contact_generation)
+        data.contacts.fill_(row)
 
     forces = []
-    for data, speed in itertools.product((None, recovery), (0.0, 0.1)):
+    for data, speed in itertools.product((None, other_pair, recovery), (0.0, 0.1, 2.0)):
         contacts._mesh_recovery_contacts = data
         state.body_qd.fill_(wp.spatial_vector(0.0, 0.0, -speed, 0.0, 0.0, 0.0))
         state.clear_forces()
         eval_body_contact_forces(model, state, contacts, 1.0e-3)
         forces.append(state.body_f.numpy()[0, 2])
-    ordinary, ordinary_damped, recovered, recovered_damped = forces
-    test.assertLess(recovered, 0.5 * ordinary)
-    np.testing.assert_allclose([ordinary_damped - ordinary, recovered_damped - recovered], 100.0, rtol=1.0e-3)
+    ordinary, unrelated, recovered = np.reshape(forces, (3, 3))
+    np.testing.assert_array_equal(unrelated, ordinary)
+    test.assertLess(recovered[0], 0.5 * ordinary[0])
+    np.testing.assert_allclose(ordinary[1:] - ordinary[0], [100.0, 1000.0], rtol=1.0e-3)
+    np.testing.assert_allclose(recovered[1:] - recovered[0], [100.0, 2000.0], rtol=1.0e-3)
 
 
 def test_penalty_damper_of_adhesive_contact(test, device):
-    """In the gap that adhesion bridges, particles are damped with the full velocity and rigid bodies not at all.
+    """In the gap that adhesion bridges, particles are damped from the edge of the gap and rigid bodies not at all.
 
-    This guards behavior from before the damper of other contacts was bounded.
+    Well inside the gap, the damper of a particle sees the full velocity. In the first step after the edge, it sees
+    only the motion since the particle crossed the edge.
     """
-    kd, radius, gap, speed, dt = 100.0, 0.1, 5.0e-3, 0.1, 1.0e-3
+    kd, radius, gap, speed, dt = 100.0, 0.1, 5.0e-3, 1.0, 1.0e-3
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     cfg = newton.ModelBuilder.ShapeConfig(density=0.0, ke=2.5e3, kd=kd, kf=0.0, mu=0.0, ka=2.0 * gap, gap=2.0 * gap)
     builder.add_ground_plane(cfg=cfg)
@@ -1007,17 +1011,21 @@ def test_penalty_damper_of_adhesive_contact(test, device):
     contacts = pipeline.contacts()
     state_in, state_out = model.state(), model.state()
 
-    kicks = []
-    for initial in (0.0, -speed):
-        state_in.body_qd.fill_(wp.spatial_vector(0.0, 0.0, initial, 0.0, 0.0, 0.0))
-        state_in.particle_qd.assign([(0.0, 0.0, initial), (0.0, 0.0, 0.0), (0.0, 0.0, initial)])
-        pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, None, contacts, dt)
-        final = [state_out.body_qd.numpy()[0, 2], *state_out.particle_qd.numpy()[[0, 2], 2]]
-        kicks.append(np.subtract(final, initial))
-    test.assertLess(max(kicks[0]), 0.0)  # adhesion pulls all three down
-    damped = kd * speed * dt
-    np.testing.assert_allclose(kicks[1] - kicks[0], [0.0, damped, damped], atol=1.0e-3 * damped)
+    for depth, damped_speed in ((gap, speed), (0.5 * speed * dt, 0.5 * speed)):
+        height = radius + 2.0 * gap - depth  # the edge of the adhesion gap is at 2 * gap
+        state_in.body_q.assign([wp.transform((0.0, 0.0, height), wp.quat_identity())])
+        state_in.particle_q.assign([(1.0, 0.0, height), (2.0, 0.0, 1.0), (2.0, 0.0, 1.0 + radius + height)])
+        kicks = []
+        for initial in (0.0, -speed):
+            state_in.body_qd.fill_(wp.spatial_vector(0.0, 0.0, initial, 0.0, 0.0, 0.0))
+            state_in.particle_qd.assign([(0.0, 0.0, initial), (0.0, 0.0, 0.0), (0.0, 0.0, initial)])
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, None, contacts, dt)
+            final = [state_out.body_qd.numpy()[0, 2], *state_out.particle_qd.numpy()[[0, 2], 2]]
+            kicks.append(np.subtract(final, initial))
+        test.assertLess(max(kicks[0]), 0.0)  # adhesion pulls all three down
+        damped = kd * damped_speed * dt
+        np.testing.assert_allclose(kicks[1] - kicks[0], [0.0, damped, damped], atol=2.0e-3 * damped)
 
 
 def test_box_drop(test, device, solver_fn):

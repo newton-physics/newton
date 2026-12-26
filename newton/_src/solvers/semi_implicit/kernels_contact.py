@@ -23,7 +23,7 @@ def damped_velocity(vn: float, gap: float, dt: float) -> float:
     In the first step of a contact, only the motion after touchdown counts, so the damping force
     grows from zero. A damper that starts with its full force makes the step jump at touchdown.
     A tape does not see that the time of this jump depends on the state, and its gradient then
-    stays wrong at any ``dt``.
+    stays wrong at any ``dt``. With ``dt = 0``, the damper always acts on the full velocity.
     """
     if gap >= 0.0 or vn >= 0.0:
         return 0.0
@@ -398,14 +398,15 @@ def _eval_body_contact(
     if d >= ka:
         return wp.spatial_vector(), wp.spatial_vector(), 0
 
-    # the damper follows the real penetration, also where a recovery contact bounds the elastic one
-    distance = d
+    damper_dt = dt
     if recovery.keys.shape[0] > 0:
         slot = active_recovery_contact(recovery, contact_generation[0], shape_a, shape_b, X_wb_a, X_wb_b, -n)
         if slot < -1:
             return wp.spatial_vector(), wp.spatial_vector(), 0
         if slot >= 0:
             d = -recovery_step_depth(recovery.contacts[slot].thickness, -d)
+            # The spring is weak here, so a limited damper would let more fast bodies pass the wall
+            damper_dt = 0.0
 
     # compute contact point velocity
     bv_a = wp.vec3(0.0)
@@ -443,7 +444,7 @@ def _eval_body_contact(
     fn = d * ke
 
     # contact damping
-    fd = damped_velocity(vn, distance, dt) * kd
+    fd = damped_velocity(vn, d, damper_dt) * kd
 
     ft = wp.vec3(0.0)
     if d < 0.0:

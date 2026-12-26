@@ -1190,7 +1190,8 @@ recovery contact. VBD can support an external load while limiting the outward
 correction per step using a temporary hard normal constraint. Steel bounds
 the penetration used for its corrective velocity and skips restitution on
 recovery contacts. The semi-implicit and Featherstone solvers use a bounded
-penetration depth for the elastic contact force. Kamino and Style3D have no
+penetration depth for the elastic contact force and always damp the full closing
+velocity. Kamino and Style3D have no
 recovery-specific handling and resolve these contacts like any other.
 MuJoCo Warp with Newton contacts temporarily
 uses recovery stiffness and damping to limit its separation speed, then resumes
@@ -2550,7 +2551,9 @@ This section covers rigid shape-shape contacts in the penalty contact model of
 ``kf``, ``ka`` and ``mu`` of the two shapes. Particle-shape contacts in these
 solvers work differently: ``kf`` is averaged with ``Model.soft_contact_kf``, the
 shape's ``ka`` is ignored in favor of ``Model.particle_adhesion``, and damping
-and friction also act inside the adhesion zone. For
+and friction also act inside the adhesion zone. The term :math:`d / \Delta t` in
+the damping force below then uses the distance from the edge of that zone,
+:math:`d` minus ``Model.particle_adhesion``. For
 :class:`~newton.solvers.SolverMuJoCo`, see
 :ref:`mujoco-contact-friction-solreffriction`.
 
