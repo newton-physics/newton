@@ -3605,6 +3605,7 @@ class TestModelJoints(unittest.TestCase):
                 assert_np_equal(state.body_qd.numpy()[0], expected)
 
     def test_collapse_fixed_joints_keeps_authored_joint_velocity(self):
+        """Keep an authored joint velocity, shifted to the merged COM, when a free joint's child absorbs a body."""
         builder = ModelBuilder()
         base = builder.add_link(mass=1.0, inertia=wp.mat33(1.0))
         root = builder.add_link(mass=1.0, inertia=wp.mat33(1.0))
